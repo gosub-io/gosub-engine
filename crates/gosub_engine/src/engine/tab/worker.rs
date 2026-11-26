@@ -2124,9 +2124,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
         ))
     }
 
-    /// What the parser of the document `nav_id` loads runs its inline scripts through, and
-    /// `None` when they do not run. The script thread behind it becomes the tab's when the
-    /// navigation commits.
+    /// Where the document `nav_id` loads is parsed and its scripts run, and `None` when they
+    /// do not run. The script thread behind it becomes the tab's when the navigation commits.
     fn document_scripts(&mut self, nav_id: NavigationId) -> Option<Arc<dyn crate::html::ScriptHostSource>> {
         use crate::engine::script;
 
@@ -2140,7 +2139,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let tab_id = self.tab_id;
         let event_tx = self.zone_context.event_tx.clone();
-        Some(Arc::new(script::ParserScripts {
+        Some(Arc::new(script::DocumentScripts {
             thread,
             limit: self.script_time_limit(),
             on_error: Arc::new(move |error| {

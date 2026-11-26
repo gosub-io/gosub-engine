@@ -1,19 +1,27 @@
 //! Running scripts for a tab's page.
 //!
-//! A page's [`ScriptHost`] lives on a thread of its own. A script engine ties its global
-//! scope to the thread that made it, and a script runs for as long as it likes, which a tab
-//! worker cannot afford to wait for. The worker hands over source text and gets the result
-//! back as data; a script that runs past its time limit is terminated from here.
+//! A page's [`ScriptHost`] lives on a thread of its own, which also parses the page's
+//! document: a script engine ties its global scope to the thread that made it, and the
+//! scripts of a parse run there with no thread between them and the parser. A script runs
+//! for as long as it likes, which a tab worker cannot afford to wait for. The worker hands
+//! over source text and gets the result back as data; a script that runs past its time
+//! limit is terminated from here.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures::future::BoxFuture;
 
 use gosub_interface::script::{
     ConsoleLevel, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+
+use crate::html::DocumentParse;
 
 #[cfg(feature = "js")]
 mod console;
@@ -28,6 +36,8 @@ const TERMINATE_RETRY: Duration = Duration::from_millis(50);
 
 type ScriptResult = Result<ScriptValue, ScriptError>;
 type HostFactory = Box<dyn FnOnce() -> Result<Box<dyn ScriptHost>, ScriptError> + Send>;
+/// Where the scripts of a parse that fail are reported.
+pub(crate) type ErrorSink = Arc<dyn Fn(&ScriptError) + Send + Sync>;
 
 /// Limits for the host of one page.
 #[derive(Clone, Copy, Debug)]
@@ -74,28 +84,57 @@ struct Job {
     reply: Box<dyn FnOnce(ScriptResult) + Send>,
 }
 
+/// The parse of the page's document, which runs its scripts on this thread as it finds them.
+struct ParseJob {
+    parse: DocumentParse,
+    on_error: ErrorSink,
+    /// Sent when `parse` has returned.
+    finished: oneshot::Sender<()>,
+}
+
+enum Work {
+    Script(Job),
+    Parse(ParseJob),
+}
+
+/// The script the thread is running.
+#[derive(Clone, Copy)]
+struct Running {
+    id: u64,
+    since: std::time::Instant,
+    /// Run by a parse, whose waiting side ends it (see [`ScriptThread::watch_parse`]).
+    by_parse: bool,
+}
+
 struct Shared {
-    /// The job the thread is running and when it started. A script is only terminated with
-    /// this held and naming it, so that a request never lands on the script after it.
-    running: Mutex<Option<(u64, std::time::Instant)>>,
+    /// The script the thread is running. A script is only terminated with this held and
+    /// naming it, so that a request never lands on the script after it.
+    running: Mutex<Option<Running>>,
     /// Set once the host exists.
     terminator: std::sync::OnceLock<ScriptTerminator>,
     /// URL of the script that is running, or ran last.
     origin: Arc<Mutex<String>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 enum Queue {
-    /// No script yet, so no thread and no host.
+    /// Nothing queued yet, so no thread and no host.
     Idle(Option<HostFactory>),
-    Started(mpsc::Sender<Job>),
+    Started(mpsc::Sender<Work>),
 }
 
-/// The script thread of one page. It starts with the first script. Dropping this ends the
-/// thread once the script it is running returns.
+/// The script thread of one page: it parses the page's document and runs its scripts. It
+/// starts with the parse or the first script, and makes the host for the first script.
+/// Dropping this ends the thread once the work it is doing returns.
 pub(crate) struct ScriptThread {
     queue: Mutex<Queue>,
     shared: Arc<Shared>,
-    next_id: std::sync::atomic::AtomicU64,
 }
 
 impl ScriptThread {
@@ -108,8 +147,8 @@ impl ScriptThread {
                 running: Mutex::new(None),
                 terminator: std::sync::OnceLock::new(),
                 origin,
+                next_id: std::sync::atomic::AtomicU64::new(1),
             }),
-            next_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -121,20 +160,42 @@ impl ScriptThread {
         origin: ScriptOrigin,
         reply: Box<dyn FnOnce(ScriptResult) + Send>,
     ) -> Result<u64, ScriptError> {
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let job = Job {
+        let id = self.shared.next_id();
+        self.queue(Work::Script(Job {
             id,
             source,
             origin,
             reply,
-        };
+        }))?;
 
+        Ok(id)
+    }
+
+    /// Queues the parse of the page's document: `parse` runs on the script thread with the
+    /// page's host, and `on_error` gets the scripts that fail. The receiver hears when
+    /// `parse` has returned.
+    pub(crate) fn submit_parse(
+        &self,
+        parse: DocumentParse,
+        on_error: ErrorSink,
+    ) -> Result<oneshot::Receiver<()>, ScriptError> {
+        let (finished, done) = oneshot::channel();
+        self.queue(Work::Parse(ParseJob {
+            parse,
+            on_error,
+            finished,
+        }))?;
+
+        Ok(done)
+    }
+
+    fn queue(&self, work: Work) -> Result<(), ScriptError> {
         let mut queue = self.queue.lock();
         if let Queue::Idle(make) = &mut *queue {
             let make = make
                 .take()
                 .ok_or_else(|| unavailable("the script thread did not start"))?;
-            let (jobs, incoming) = mpsc::channel::<Job>();
+            let (jobs, incoming) = mpsc::channel::<Work>();
             let shared = Arc::clone(&self.shared);
             std::thread::Builder::new()
                 .name("gosub-script".to_owned())
@@ -144,7 +205,7 @@ impl ScriptThread {
         }
 
         match &*queue {
-            Queue::Started(jobs) if jobs.send(job).is_ok() => Ok(id),
+            Queue::Started(jobs) if jobs.send(work).is_ok() => Ok(()),
             _ => Err(unavailable("the script thread is gone")),
         }
     }
@@ -154,7 +215,16 @@ impl ScriptThread {
     pub(crate) async fn watch(&self, id: u64, limit: Duration, mut done: oneshot::Receiver<()>) {
         let mut wait = limit;
         while tokio::time::timeout(wait, &mut done).await.is_err() {
-            wait = self.check(id, limit);
+            wait = self.check(|running| running.id == id, limit);
+        }
+    }
+
+    /// Ends each script of a parse that is still running `limit` after it started. Returns
+    /// when `done` does: when the parse has.
+    pub(crate) async fn watch_parse(&self, limit: Duration, mut done: oneshot::Receiver<()>) {
+        let mut wait = limit;
+        while tokio::time::timeout(wait, &mut done).await.is_err() {
+            wait = self.check(|running| running.by_parse, limit);
         }
     }
 
@@ -177,34 +247,13 @@ impl ScriptThread {
         result.await.map_err(|_| unavailable("the script thread is gone"))?
     }
 
-    /// The same for a thread that may block: the HTML parser's.
-    pub(crate) fn execute_blocking(&self, source: String, origin: ScriptOrigin, limit: Duration) -> ScriptResult {
-        let (reply, result) = mpsc::channel();
-        let id = self.submit(
-            source,
-            origin,
-            Box::new(move |result| {
-                let _ = reply.send(result);
-            }),
-        )?;
-
-        let mut wait = limit;
-        loop {
-            match result.recv_timeout(wait) {
-                Ok(result) => return result,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(unavailable("the script thread is gone")),
-                Err(mpsc::RecvTimeoutError::Timeout) => wait = self.check(id, limit),
-            }
-        }
-    }
-
-    /// Terminates script `id` if it has run for `limit`, and returns how long to wait
-    /// before looking again.
-    fn check(&self, id: u64, limit: Duration) -> Duration {
+    /// Terminates the running script if `ours` says it is the one watched and it has run
+    /// for `limit`, and returns how long to wait before looking again.
+    fn check(&self, ours: impl Fn(&Running) -> bool, limit: Duration) -> Duration {
         let running = self.shared.running.lock();
         match *running {
-            Some((running_id, since)) if running_id == id => {
-                let ran = since.elapsed();
+            Some(running) if ours(&running) => {
+                let ran = running.since.elapsed();
                 if ran < limit {
                     return limit - ran;
                 }
@@ -215,36 +264,89 @@ impl ScriptThread {
                 // the script starts, where the host drops it.
                 TERMINATE_RETRY
             }
-            // still queued behind another script: its time has not started
+            // still queued behind other work, or between the scripts of a parse: its time
+            // has not started
             _ => limit,
         }
     }
 }
 
-fn run_jobs(make: HostFactory, queue: &mpsc::Receiver<Job>, shared: &Shared) {
-    let mut host = make();
-    if let Ok(host) = &host {
-        let _ = shared.terminator.set(host.terminator());
-    }
+/// The page's host, made for the first script.
+struct Host {
+    make: Option<HostFactory>,
+    made: Option<Result<Box<dyn ScriptHost>, ScriptError>>,
+}
 
-    for job in queue {
-        shared.origin.lock().clone_from(&job.origin.url);
-        *shared.running.lock() = Some((job.id, std::time::Instant::now()));
-        let result = match &mut host {
-            Ok(host) => run(host.as_mut(), &job),
-            Err(e) => Err(e.clone()),
-        };
-        *shared.running.lock() = None;
-
-        (job.reply)(result);
+impl Host {
+    fn get(&mut self, shared: &Shared) -> &mut Result<Box<dyn ScriptHost>, ScriptError> {
+        let make = &mut self.make;
+        self.made.get_or_insert_with(|| {
+            let host = make
+                .take()
+                .map_or_else(|| Err(unavailable("the script thread did not start")), |make| make());
+            if let Ok(host) = &host {
+                let _ = shared.terminator.set(host.terminator());
+            }
+            host
+        })
     }
 }
 
-fn run(host: &mut dyn ScriptHost, job: &Job) -> ScriptResult {
+fn run_jobs(make: HostFactory, queue: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
+    let host = Rc::new(RefCell::new(Host {
+        make: Some(make),
+        made: None,
+    }));
+
+    for work in queue {
+        match work {
+            Work::Script(job) => {
+                let result = run_script(&host, shared, job.id, false, &job.source, &job.origin);
+                (job.reply)(result);
+            }
+            Work::Parse(job) => {
+                (job.parse)(Box::new(ParseHost {
+                    host: Rc::clone(&host),
+                    shared: Arc::clone(shared),
+                    on_error: job.on_error,
+                }));
+                let _ = job.finished.send(());
+            }
+        }
+    }
+}
+
+/// Runs one script on the script thread, marked as running while it does.
+fn run_script(
+    host: &RefCell<Host>,
+    shared: &Shared,
+    id: u64,
+    by_parse: bool,
+    source: &str,
+    origin: &ScriptOrigin,
+) -> ScriptResult {
+    let mut host = host.borrow_mut();
+    let host = host.get(shared);
+    shared.origin.lock().clone_from(&origin.url);
+    *shared.running.lock() = Some(Running {
+        id,
+        since: std::time::Instant::now(),
+        by_parse,
+    });
+    let result = match host {
+        Ok(host) => run(host.as_mut(), source, origin),
+        Err(e) => Err(e.clone()),
+    };
+    *shared.running.lock() = None;
+
+    result
+}
+
+fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin) -> ScriptResult {
     // A request to stop that came too late for the previous script is not for this one.
     // One that is still meant is made again (`TERMINATE_RETRY`).
     host.forget_termination();
-    let result = host.execute(&job.source, &job.origin);
+    let result = host.execute(source, origin);
     // A script that threw still has the promise jobs it queued run now, before the next
     // script. One that was ended does not: there is no telling what its jobs would do.
     if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
@@ -258,27 +360,18 @@ fn run(host: &mut dyn ScriptHost, job: &Job) -> ScriptResult {
     Ok(value)
 }
 
-/// A page's script thread as the HTML parser sees it: a host that runs each inline script
-/// there and waits for it. `on_error` gets the scripts that fail.
-#[derive(Clone)]
-pub(crate) struct ParserScripts {
-    pub thread: Arc<ScriptThread>,
-    /// How long one script may run.
-    pub limit: Duration,
-    pub on_error: Arc<dyn Fn(&ScriptError) + Send + Sync>,
+/// The page's host as the parser holds it, on the script thread: each script runs there and
+/// then, with no thread between the parse and the host.
+struct ParseHost {
+    host: Rc<RefCell<Host>>,
+    shared: Arc<Shared>,
+    on_error: ErrorSink,
 }
 
-impl std::fmt::Debug for ParserScripts {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParserScripts").field("limit", &self.limit).finish()
-    }
-}
-
-impl ScriptHost for ParserScripts {
+impl ScriptHost for ParseHost {
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> ScriptResult {
-        let result = self
-            .thread
-            .execute_blocking(source.to_owned(), origin.clone(), self.limit);
+        let id = self.shared.next_id();
+        let result = run_script(&self.host, &self.shared, id, true, source, origin);
         if let Err(e) = &result {
             (self.on_error)(e);
         }
@@ -286,20 +379,40 @@ impl ScriptHost for ParserScripts {
         result
     }
 
-    /// Nothing to do: the script thread runs a script's promise jobs right after it.
+    /// Nothing to do: a script's promise jobs run right after it.
     fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
         Ok(())
     }
 
-    /// The thread ends a script that runs past the limit; nothing else stops one.
+    /// The parse's waiting side ends a script that runs past the limit; nothing else stops one.
     fn terminator(&self) -> ScriptTerminator {
         ScriptTerminator::noop()
     }
 }
 
-impl crate::html::ScriptHostSource for ParserScripts {
-    fn host(&self) -> Box<dyn ScriptHost + Send> {
-        Box::new(self.clone())
+/// A page's script thread as the parse of its document sees it: the parse runs there.
+/// `on_error` gets the scripts that fail.
+#[derive(Clone)]
+pub(crate) struct DocumentScripts {
+    pub thread: Arc<ScriptThread>,
+    /// How long one script may run.
+    pub limit: Duration,
+    pub on_error: ErrorSink,
+}
+
+impl std::fmt::Debug for DocumentScripts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentScripts").field("limit", &self.limit).finish()
+    }
+}
+
+impl crate::html::ScriptHostSource for DocumentScripts {
+    fn parse_on_thread(&self, parse: DocumentParse) -> Result<BoxFuture<'static, ()>, ScriptError> {
+        let done = self.thread.submit_parse(parse, Arc::clone(&self.on_error))?;
+        let thread = Arc::clone(&self.thread);
+        let limit = self.limit;
+
+        Ok(Box::pin(async move { thread.watch_parse(limit, done).await }))
     }
 }
 
@@ -501,39 +614,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_parsers_host_runs_scripts_on_the_thread_and_reports_the_failures() {
-        let (thread, checkpoints) = stub_thread();
-        let origin_cell = Arc::clone(&thread.shared.origin);
+    /// Runs `parse` the way the parse of a document is run, and returns what it returned.
+    async fn parse_with<T: Send + 'static>(
+        source: &DocumentScripts,
+        parse: impl FnOnce(&mut dyn ScriptHost) -> T + Send + 'static,
+    ) -> T {
+        let (parsed, result) = oneshot::channel();
+        let watch = crate::html::ScriptHostSource::parse_on_thread(
+            source,
+            Box::new(move |mut host| {
+                let _ = parsed.send(parse(host.as_mut()));
+            }),
+        )
+        .unwrap();
+        watch.await;
+
+        result.await.unwrap()
+    }
+
+    fn document_scripts(thread: ScriptThread, limit: Duration) -> (DocumentScripts, Arc<AtomicUsize>) {
         let failures = Arc::new(AtomicUsize::new(0));
         let failed = Arc::clone(&failures);
-        let source = ParserScripts {
+        let source = DocumentScripts {
             thread: Arc::new(thread),
-            limit: Duration::from_millis(50),
+            limit,
             on_error: Arc::new(move |_| {
                 failed.fetch_add(1, Ordering::SeqCst);
             }),
         };
-        let mut host = crate::html::ScriptHostSource::host(&source);
+
+        (source, failures)
+    }
+
+    #[tokio::test]
+    async fn a_parse_runs_its_scripts_on_its_own_thread_and_reports_the_failures() {
+        let (thread, checkpoints) = stub_thread();
+        let origin_cell = Arc::clone(&thread.shared.origin);
+        let (source, failures) = document_scripts(thread, Duration::from_millis(50));
         let origin = ScriptOrigin {
             url: "https://example.test/page".to_owned(),
             line: 3,
         };
 
-        assert_eq!(host.execute("abc", &origin), Ok(ScriptValue::Number(3.0)));
-        assert_eq!(*origin_cell.lock(), "https://example.test/page");
-        // the thread ran the promise jobs; the parser's own checkpoint adds nothing
-        assert_eq!(host.microtask_checkpoint(), Ok(()));
-        assert_eq!(checkpoints.load(Ordering::SeqCst), 1);
-        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        let (results, parsed_on) = parse_with(&source, move |host| {
+            let results = [
+                host.execute("abc", &origin),
+                // the promise jobs ran with the script; the parser's checkpoint adds nothing
+                host.microtask_checkpoint().map(|()| ScriptValue::Undefined),
+                // over the limit: terminated, and reported
+                host.execute("spin", &origin),
+                host.execute("ab", &origin),
+            ];
+            (results, std::thread::current().name().map(str::to_owned))
+        })
+        .await;
 
-        // over the limit: terminated, and reported
-        assert_eq!(
-            host.execute("spin", &origin).map_err(|e| e.kind),
-            Err(ScriptErrorKind::Terminated)
-        );
+        assert_eq!(parsed_on.as_deref(), Some("gosub-script"));
+        assert_eq!(results[0], Ok(ScriptValue::Number(3.0)));
+        assert_eq!(results[1], Ok(ScriptValue::Undefined));
+        assert_eq!(results[2].clone().map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(results[3], Ok(ScriptValue::Number(2.0)));
+        assert_eq!(*origin_cell.lock(), "https://example.test/page");
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 2);
         assert_eq!(failures.load(Ordering::SeqCst), 1);
-        assert_eq!(host.execute("ab", &origin), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_of_a_parse_counts_per_script() {
+        let (thread, _) = stub_thread();
+        let (source, failures) = document_scripts(thread, Duration::from_millis(300));
+
+        // a parse that waits for a stylesheet longer than a script may run, then runs one
+        // that keeps well within it
+        let result = parse_with(&source, |host| {
+            std::thread::sleep(Duration::from_millis(400));
+            host.execute("sleep 50", &ScriptOrigin::default())
+        })
+        .await;
+
+        assert_eq!(result, Ok(ScriptValue::Null));
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_page_scripts_run_after_the_parse_on_the_same_host() {
+        let (thread, _) = stub_thread();
+        let (source, _) = document_scripts(thread, LONG);
+
+        let parsed_on = parse_with(&source, |_| std::thread::current().id()).await;
+        let (reply, result) = oneshot::channel();
+        source
+            .thread
+            .submit(
+                "x".to_owned(),
+                ScriptOrigin::default(),
+                Box::new(move |_| {
+                    let _ = reply.send(std::thread::current().id());
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(result.await.unwrap(), parsed_on);
+    }
+
+    #[tokio::test]
+    async fn a_parse_without_scripts_makes_no_host() {
+        let made = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&made);
+        let thread = ScriptThread::new(
+            Box::new(move || {
+                seen.store(true, Ordering::SeqCst);
+                Err(unavailable("unused"))
+            }),
+            Arc::default(),
+        );
+        let (source, _) = document_scripts(thread, LONG);
+
+        parse_with(&source, |_| ()).await;
+        assert!(!made.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -549,7 +747,17 @@ mod tests {
         );
 
         assert!(matches!(&*thread.queue.lock(), Queue::Idle(Some(_))));
-        let _ = thread.execute_blocking("1".to_owned(), ScriptOrigin::default(), LONG);
+        let (reply, result) = mpsc::channel();
+        thread
+            .submit(
+                "1".to_owned(),
+                ScriptOrigin::default(),
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            )
+            .unwrap();
+        let _ = result.recv();
         assert!(made.load(Ordering::SeqCst));
     }
 
