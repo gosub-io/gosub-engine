@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use v8::IsolateHandle;
@@ -58,6 +59,10 @@ impl std::error::Error for V8Error {}
 pub struct V8Terminator(IsolateHandle);
 
 impl V8Terminator {
+    pub(crate) fn new(isolate: &v8::Isolate) -> Self {
+        Self(isolate.thread_safe_handle())
+    }
+
     /// Returns false when the context is gone.
     pub fn terminate(&self) -> bool {
         self.0.terminate_execution()
@@ -72,18 +77,55 @@ pub(crate) struct HeapLimit {
 
 impl HeapLimit {
     pub(crate) fn install(isolate: &mut v8::Isolate, limit: usize) -> Box<Self> {
-        let heap = Box::new(Self {
-            limit,
-            hit: AtomicBool::new(false),
-            isolate: isolate.thread_safe_handle(),
-        });
+        let heap = Box::new(Self::new(isolate, limit));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
 
         heap
     }
 
+    /// As [`HeapLimit::install`], shared: for a realm, whose scopes reach it through the
+    /// isolate.
+    pub(crate) fn install_shared(isolate: &mut v8::Isolate, limit: usize) -> Rc<Self> {
+        let heap = Rc::new(Self::new(isolate, limit));
+        isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
+
+        heap
+    }
+
+    fn new(isolate: &v8::Isolate, limit: usize) -> Self {
+        Self {
+            limit,
+            hit: AtomicBool::new(false),
+            isolate: isolate.thread_safe_handle(),
+        }
+    }
+
     fn data(&self) -> *mut c_void {
         self as *const Self as *mut c_void
+    }
+
+    /// Whether the running script was ended for reaching the limit.
+    pub(crate) fn was_hit(&self) -> bool {
+        self.hit.load(Ordering::SeqCst)
+    }
+
+    /// Puts the limit back after `near_heap_limit` raised it. False when it was not hit.
+    pub(crate) fn restore(&self, isolate: &mut v8::Isolate) -> bool {
+        if !self.hit.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+
+        // collect what the ended script left behind first, or the old limit is exceeded at once
+        isolate.low_memory_notification();
+        isolate.remove_near_heap_limit_callback(near_heap_limit, self.limit);
+        isolate.add_near_heap_limit_callback(near_heap_limit, self.data());
+
+        true
+    }
+
+    /// Stops V8 from calling back into this before it goes.
+    pub(crate) fn uninstall(&self, isolate: &mut v8::Isolate) {
+        isolate.remove_near_heap_limit_callback(near_heap_limit, 0);
     }
 }
 
@@ -93,7 +135,8 @@ impl HeapLimit {
 /// process down. Seen with the JIT on, where an optimized allocation loop can run past the
 /// termination request; not seen jitless.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, _initial_limit: usize) -> usize {
-    // SAFETY: `data` is the `HeapLimit` boxed in the `V8Ctx` that owns the isolate.
+    // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
+    // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
     heap.hit.store(true, Ordering::SeqCst);
     heap.isolate.terminate_execution();
@@ -108,20 +151,14 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, _i
 impl V8Ctx {
     /// Puts the heap limit back after `near_heap_limit` raised it.
     fn restore_heap_limit(&mut self) -> bool {
-        let Some(heap) = &self.heap else {
+        // taken out for the call, and put back: moving the box does not move the callback's data
+        let Some(heap) = self.heap.take() else {
             return false;
         };
-        if !heap.hit.swap(false, Ordering::SeqCst) {
-            return false;
-        }
+        let restored = heap.restore(self.isolate());
+        self.heap = Some(heap);
 
-        let (limit, data) = (heap.limit, heap.data());
-        // collect what the ended script left behind first, or the old limit is exceeded at once
-        self.isolate().low_memory_notification();
-        self.isolate().remove_near_heap_limit_callback(near_heap_limit, limit);
-        self.isolate().add_near_heap_limit_callback(near_heap_limit, data);
-
-        true
+        restored
     }
 }
 

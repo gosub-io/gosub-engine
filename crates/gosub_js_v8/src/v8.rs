@@ -4,9 +4,9 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 
-use v8::{CreateParams, Exception, Global, Isolate, Local, PinScope, Value};
+use v8::{CreateParams, Exception, Global, Isolate, Local, PinScope, SharedRef, Value};
 
 pub use array::*;
 pub use compile::*;
@@ -31,6 +31,10 @@ mod value;
 // status of the V8 engine
 static V8_INITIALIZING: AtomicBool = AtomicBool::new(false);
 static V8_INITIALIZED: Once = Once::new();
+/// The platform V8 was initialized with, once it was.
+static PLATFORM: OnceLock<SharedRef<v8::Platform>> = OnceLock::new();
+/// V8 was started with `--expose-gc`, which `V8Scope::collect_garbage_for_testing` needs.
+static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
 //V8 keeps track of the state internally, so this is just a dummy struct for the wrapper
 pub struct V8Engine;
@@ -90,8 +94,15 @@ impl V8Engine {
                 v8::new_unprotected_default_platform(0, false)
             }
             .make_shared();
-            v8::V8::initialize_platform(platform);
+            v8::V8::initialize_platform(platform.clone());
             v8::V8::initialize();
+            // A realm makes its own cppgc heap on this platform (`V8Realm::new`). No
+            // `cppgc::initialize_process`: `V8::initialize` did that, and a second call aborts.
+            let _ = PLATFORM.set(platform);
+            EXPOSE_GC.store(
+                flags.iter().any(|f| f == "--expose-gc" || f == "--expose_gc"),
+                Ordering::SeqCst,
+            );
             V8_INITIALIZING.store(false, Ordering::SeqCst);
             applied = true;
         });
@@ -102,6 +113,15 @@ impl V8Engine {
     pub fn new() -> Self {
         Self::initialize();
         Self
+    }
+
+    /// The platform V8 runs on; `None` before it is initialized.
+    pub(crate) fn platform() -> Option<SharedRef<v8::Platform>> {
+        PLATFORM.get().cloned()
+    }
+
+    pub(crate) fn gc_exposed() -> bool {
+        EXPOSE_GC.load(Ordering::SeqCst)
     }
 }
 

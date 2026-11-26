@@ -1,0 +1,347 @@
+//! Native classes: a function template per class and realm, instances wrapping a cppgc
+//! object that holds the Rust data.
+
+use std::any::TypeId;
+use std::ffi::{c_void, CStr};
+use std::rc::Rc;
+
+use gosub_js::{
+    class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, JsResult, Member, NamedProps, Scope,
+    Trace,
+};
+use v8::cppgc::{GarbageCollected, Visitor};
+use v8::{Local, PropertyAttribute};
+
+use crate::js::gc::V8Tracer;
+use crate::js::realm::broken;
+use crate::js::scope::V8Scope;
+use crate::js::{native, props, V8};
+
+/// The tag every wrapper of this crate is made with.
+const TAG: u16 = 1;
+
+/// Deeper than any class chain should be: a `PARENT` that loops ends here.
+const MAX_DEPTH: usize = 64;
+
+/// A class as set up in one realm.
+pub(crate) struct ClassEntry {
+    template: v8::Global<v8::FunctionTemplate>,
+    /// The ids of the class and its ancestors, root first: the class is at its depth.
+    chain: Box<[TypeId]>,
+    /// The data of its interceptors. Read by them for as long as the realm lives.
+    props: Box<Props>,
+}
+
+/// The indexed and named properties of a class, its own or inherited.
+pub(crate) struct Props {
+    pub(crate) indexed: Option<IndexedProps<V8>>,
+    pub(crate) named: Option<NamedProps<V8>>,
+}
+
+/// What every wrapped object holds first, whatever its data: `unwrap` reads it before it
+/// knows the data's type.
+#[repr(C)]
+struct Head {
+    /// The chain of the object's class, in its [`ClassEntry`]. The entry lives as long as
+    /// the realm, and so as long as any object made in it can be reached.
+    chain: *const [TypeId],
+    data: TypeId,
+}
+
+/// The cppgc object behind an instance. Aligned to 16, cppgc's largest alignment, so the
+/// head is at the same offset in every `Gc<T>`: rusty_v8 puts the value after a header
+/// and aligns it for its type.
+#[repr(C, align(16))]
+struct Gc<T> {
+    head: Head,
+    data: T,
+}
+
+// SAFETY: `trace` reports every traced slot the data holds, as `Trace` requires of it.
+unsafe impl<T: Trace<V8>> GarbageCollected for Gc<T> {
+    fn trace(&self, visitor: &mut Visitor) {
+        self.data.trace(&mut V8Tracer(visitor));
+    }
+
+    fn get_name(&self) -> &'static CStr {
+        c"gosub_js native data"
+    }
+}
+
+/// The class `info` in this realm, set up (with its ancestors) on first use.
+fn entry(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, depth: usize) -> JsResult<Rc<ClassEntry>> {
+    let state = s.state();
+    if let Some(entry) = state.classes.borrow().get(&info.id) {
+        return Ok(Rc::clone(entry));
+    }
+    if depth > MAX_DEPTH {
+        return Err(s.throw_error(ErrorKind::TypeError, &format!("class {}: its parents loop", info.name)));
+    }
+
+    let parent = match info.parent {
+        Some(parent) => {
+            let parent = parent();
+            // `unwrap` hands out the data of a subclass instance as the class's own
+            if parent.data != info.data {
+                let message = format!("class {} carries other data than its parent {}", info.name, parent.name);
+                return Err(s.throw_error(ErrorKind::TypeError, &message));
+            }
+            Some(entry(s, &parent, depth + 1)?)
+        }
+        None => None,
+    };
+
+    let entry = Rc::new(build(s, info, parent.as_deref())?);
+    state.classes.borrow_mut().insert(info.id, Rc::clone(&entry));
+
+    Ok(entry)
+}
+
+fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>) -> JsResult<ClassEntry> {
+    let name = s.key(info.name)?;
+    let template = match info.constructor {
+        Constructor::Illegal => v8::FunctionTemplate::builder(native::illegal_constructor).build(s.pin()),
+        Constructor::Native { length, call } => {
+            let data = native::data(s.pin(), call);
+            v8::FunctionTemplate::builder(native::constructor)
+                .data(data)
+                .length(length_of(length))
+                .build(s.pin())
+        }
+    };
+    template.set_class_name(name);
+    // WebIDL: the interface object's `prototype` is neither writable nor configurable
+    template.read_only_prototype();
+    if let Some(parent) = parent {
+        template.inherit(Local::new(s.pin(), &parent.template));
+    }
+
+    let prototype = template.prototype_template(s.pin());
+    // WebIDL: what `Object.prototype.toString` shows; not writable, not enumerable
+    let tag = v8::Symbol::get_to_string_tag(s.pin());
+    prototype.set_with_attr(
+        tag.into(),
+        name.into(),
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+    );
+    let instance = template.instance_template(s.pin());
+    for member in info.members {
+        define(
+            s,
+            member,
+            Target::Object(prototype),
+            Target::Object(instance),
+            Some(template),
+        )?;
+    }
+    for member in info.statics {
+        define(s, member, Target::Function(template), Target::Function(template), None)?;
+    }
+
+    // V8 does not carry interceptors over to a subclass's instances: each class has them
+    let props = Box::new(Props {
+        indexed: info.indexed.or_else(|| parent.and_then(|parent| parent.props.indexed)),
+        named: info.named.or_else(|| parent.and_then(|parent| parent.props.named)),
+    });
+    let data: Local<v8::Value> = v8::External::new(s.pin(), &*props as *const Props as *mut c_void).into();
+    if props.indexed.is_some() {
+        instance.set_indexed_property_handler(props::indexed(data));
+    }
+    if let Some(named) = &props.named {
+        instance.set_named_property_handler(props::named(data, named.override_builtins));
+    }
+
+    let mut chain = parent.map(|parent| parent.chain.to_vec()).unwrap_or_default();
+    chain.push(info.id);
+
+    Ok(ClassEntry {
+        template: v8::Global::new(s.pin(), template),
+        chain: chain.into_boxed_slice(),
+        props,
+    })
+}
+
+/// Where a member goes: a prototype or instance template, or a constructor's template.
+#[derive(Clone, Copy)]
+enum Target<'s> {
+    Object(Local<'s, v8::ObjectTemplate>),
+    Function(Local<'s, v8::FunctionTemplate>),
+}
+
+impl Target<'_> {
+    fn data(self, key: Local<v8::Name>, value: Local<v8::Data>, attributes: PropertyAttribute) {
+        match self {
+            Self::Object(template) => template.set_with_attr(key, value, attributes),
+            Self::Function(template) => template.set_with_attr(key, value, attributes),
+        }
+    }
+
+    fn accessor(
+        self,
+        key: Local<v8::Name>,
+        get: Local<v8::FunctionTemplate>,
+        set: Option<Local<v8::FunctionTemplate>>,
+        attributes: PropertyAttribute,
+    ) {
+        match self {
+            Self::Object(template) => template.set_accessor_property(key, Some(get), set, attributes),
+            Self::Function(template) => template.set_accessor_property(key, Some(get), set, attributes),
+        }
+    }
+}
+
+/// Defines `member` on `target`, or on `unforgeable` (the instance template) for a
+/// `[LegacyUnforgeable]` one. A constant also goes on `constructor`, when given.
+fn define<'s>(
+    s: &mut V8Scope<'s>,
+    member: &Member<V8>,
+    target: Target<'s>,
+    unforgeable: Target<'s>,
+    constructor: Option<Local<'s, v8::FunctionTemplate>>,
+) -> JsResult<()> {
+    let key: Local<v8::Name> = s.key(member.name())?.into();
+    match member {
+        Member::Operation {
+            name,
+            length,
+            call,
+            flags,
+            ..
+        } => {
+            let function = function(s, name, *length, *call)?;
+            let mut attributes = hidden(flags.hidden);
+            let target = if flags.unforgeable {
+                attributes = attributes | PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE;
+                unforgeable
+            } else {
+                target
+            };
+            target.data(key, function.into(), attributes);
+        }
+        Member::Attribute {
+            name, get, set, flags, ..
+        } => {
+            let getter = function(s, &format!("get {name}"), 0, *get)?;
+            let setter = match set {
+                Some(set) => Some(function(s, &format!("set {name}"), 1, *set)?),
+                None => None,
+            };
+            let mut attributes = hidden(flags.hidden);
+            let target = if flags.unforgeable {
+                attributes = attributes | PropertyAttribute::DONT_DELETE;
+                unforgeable
+            } else {
+                target
+            };
+            target.accessor(key, getter, setter, attributes);
+        }
+        Member::Constant { value, .. } => {
+            let value: Local<v8::Data> = match *value {
+                Constant::Bool(value) => v8::Boolean::new(s.pin(), value).into(),
+                Constant::Number(value) => v8::Number::new(s.pin(), value).into(),
+            };
+            // WebIDL: enumerable, neither writable nor configurable
+            let constant = || PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE;
+            target.data(key, value, constant());
+            if let Some(constructor) = constructor {
+                Target::Function(constructor).data(key, value, constant());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn hidden(hidden: bool) -> PropertyAttribute {
+    if hidden {
+        PropertyAttribute::DONT_ENUM
+    } else {
+        PropertyAttribute::NONE
+    }
+}
+
+/// The template of a method or accessor function: not a constructor, as WebIDL's are not.
+fn function<'s>(
+    s: &mut V8Scope<'s>,
+    name: &str,
+    length: u32,
+    call: gosub_js::NativeFn<V8>,
+) -> JsResult<Local<'s, v8::FunctionTemplate>> {
+    let name = s.key(name)?;
+    let data = native::data(s.pin(), call);
+    let template = v8::FunctionTemplate::builder(native::native)
+        .data(data)
+        .length(length_of(length))
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(s.pin());
+    template.set_class_name(name);
+
+    Ok(template)
+}
+
+fn length_of(length: u32) -> i32 {
+    i32::try_from(length).unwrap_or(i32::MAX)
+}
+
+pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data) -> JsResult<Local<'s, v8::Object>> {
+    let entry = entry(s, &class_info::<V8, C>(), 0)?;
+    let template = Local::new(s.pin(), &entry.template);
+    // made from the instance template: the constructor (which may be illegal) does not run
+    let object = template.instance_template(s.pin()).new_instance(s.pin());
+    let object = s.check(object)?;
+
+    let gc = Gc {
+        head: Head {
+            chain: &*entry.chain,
+            data: TypeId::of::<C::Data>(),
+        },
+        data,
+    };
+    let Some(heap) = s.pin().get_cpp_heap() else {
+        broken("a realm without a cppgc heap");
+    };
+    // SAFETY: wrapped into `object` before anything else can allocate, and from then on
+    // reached through it
+    let member = unsafe { v8::cppgc::make_garbage_collected(heap, gc) };
+    // SAFETY: `TAG` is this crate's, and nothing else in the realm's heap wraps
+    unsafe { v8::Object::wrap::<TAG, Gc<C::Data>>(s.pin(), object, &member) };
+
+    Ok(object)
+}
+
+pub(crate) fn unwrap<'s, C: Class<V8>>(s: &mut V8Scope<'s>, object: Local<'s, v8::Object>) -> Option<&'s C::Data> {
+    // `Object::unwrap` reads any object as a wrapper
+    if !object.is_api_wrapper() {
+        return None;
+    }
+    // no instance of a class that was never set up in this realm
+    let depth = s.state().classes.borrow().get(&TypeId::of::<C>())?.chain.len() - 1;
+
+    // SAFETY: an API wrapper; one that holds no cppgc object under `TAG` gives `None`. The
+    // pointer is used right here, while `object` keeps it alive.
+    let gc = unsafe { v8::Object::unwrap::<TAG, Gc<()>>(s.pin(), object) }?;
+    // SAFETY: every object wrapped under `TAG` holds a `Gc<_>` (`new_instance`), whose head
+    // is at the same offset whatever its data
+    let gc: *const Gc<()> = unsafe { gc.as_ref() };
+    // SAFETY: as above; only the head is read
+    let head = unsafe { &(*gc).head };
+    if head.data != TypeId::of::<C::Data>() {
+        return None;
+    }
+    // SAFETY: the chain is in the realm's class entry, which outlives the object
+    let chain = unsafe { &*head.chain };
+    if chain.get(depth) != Some(&TypeId::of::<C>()) {
+        return None;
+    }
+
+    // SAFETY: the head says `C::Data`. The object is held by a handle of `'s`, and cppgc
+    // does not move what it allocated, so the data stays where it is for `'s`.
+    Some(unsafe { &(*gc.cast::<Gc<C::Data>>()).data })
+}
+
+pub(crate) fn constructor<'s, C: Class<V8>>(s: &mut V8Scope<'s>) -> JsResult<Local<'s, v8::Function>> {
+    let entry = entry(s, &class_info::<V8, C>(), 0)?;
+    let template = Local::new(s.pin(), &entry.template);
+    let function = template.get_function(s.pin());
+    s.check(function)
+}

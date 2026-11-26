@@ -1,0 +1,204 @@
+//! `Realm` on V8: an isolate, its cppgc heap and one context.
+
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gosub_js::{InitError, Realm, RealmOptions};
+
+use crate::js::class::ClassEntry;
+use crate::js::scope::V8Scope;
+use crate::js::V8;
+use crate::v8::HeapLimit;
+use crate::{V8Engine, V8Terminator};
+
+static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The realm whose scope is open on this thread, if any.
+    static OPEN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A realm: one isolate with its own heap, limits and termination, and one context in it.
+/// Made with [`Realm::new`] after [`Runtime::init`](gosub_js::Runtime::init).
+pub struct V8Realm {
+    // dropped before the isolate
+    context: v8::Global<v8::Context>,
+    // Never replaced: the realm's state and handles belong to this one.
+    isolate: v8::OwnedIsolate,
+    id: u64,
+}
+
+/// What the realm's scopes share, in an isolate slot.
+pub(crate) struct RealmState {
+    pub(crate) id: u64,
+    /// How many natives are running, one inside the other.
+    pub(crate) in_callback: Cell<usize>,
+    pub(crate) heap: Option<Rc<HeapLimit>>,
+    /// The classes set up so far, by class id.
+    pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
+    /// `Reflect.set`, as the realm started with it.
+    pub(crate) reflect_set: v8::Global<v8::Function>,
+}
+
+impl RealmState {
+    pub(crate) fn of(isolate: &v8::Isolate) -> Rc<Self> {
+        match isolate.get_slot::<Rc<Self>>() {
+            Some(state) => Rc::clone(state),
+            // a scope of this crate is only ever opened on a realm's isolate
+            None => broken("a scope without a realm"),
+        }
+    }
+}
+
+/// An invariant of this crate does not hold: stop, as V8 does in that case.
+pub(crate) fn broken(what: &str) -> ! {
+    log::error!("gosub_js_v8: {what}");
+    std::process::abort()
+}
+
+/// The thread's claim on an open scope, released when the scope ends.
+struct Open;
+
+impl Open {
+    fn claim(realm: u64) -> Self {
+        OPEN.with(|open| {
+            if open.get().is_some_and(|other| other != realm) {
+                // the handles of both realms would be alive, and nothing in their types
+                // tells them apart
+                broken("a realm was entered while a scope of another realm was open");
+            }
+            open.set(Some(realm));
+        });
+        Self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.with(|open| open.set(None));
+    }
+}
+
+/// The isolate is the thread's current one while this lives.
+struct Entered(*mut v8::Isolate);
+
+impl Entered {
+    fn new(isolate: &mut v8::Isolate) -> Self {
+        // SAFETY: left again in `drop`, in the reverse order of entering
+        unsafe { isolate.enter() };
+        Self(isolate)
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        // SAFETY: entered in `new`; the isolate outlives this guard, which lives in a
+        // function that borrows the realm
+        unsafe { (*self.0).exit() }
+    }
+}
+
+impl V8Realm {
+    fn make(options: &RealmOptions) -> Result<Self, InitError> {
+        let Some(platform) = V8Engine::platform() else {
+            return Err(InitError("V8 is not initialized: call `V8::init` first".to_owned()));
+        };
+        // marks and sweeps on this thread, inside engine calls, never concurrently
+        let heap = v8::cppgc::Heap::create(
+            platform,
+            v8::cppgc::HeapCreateParams {
+                marking_support: v8::cppgc::MarkingType::Atomic,
+                sweeping_support: v8::cppgc::SweepingType::Atomic,
+            },
+        );
+        let mut params = v8::CreateParams::default().cpp_heap(heap);
+        if let Some(limit) = options.heap_limit {
+            params = params.heap_limits(0, limit);
+        }
+        let mut isolate = v8::Isolate::new(params);
+        // jobs run when the host checkpoints (`Scope::run_jobs`), not when a script returns
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+
+        let made = {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            reflect_set(scope).map(|f| (v8::Global::new(scope, context), v8::Global::new(scope, f)))
+        };
+        let Some((context, reflect_set)) = made else {
+            return Err(InitError("the realm's context could not be set up".to_owned()));
+        };
+
+        // installed once nothing can fail, so the state that owns it outlives the callback
+        let heap = options
+            .heap_limit
+            .map(|limit| HeapLimit::install_shared(&mut isolate, limit));
+        let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
+        isolate.set_slot(Rc::new(RealmState {
+            id,
+            in_callback: Cell::new(0),
+            heap,
+            classes: RefCell::new(HashMap::new()),
+            reflect_set,
+        }));
+        // V8 enters an isolate when it is made. Left here, and entered for each use:
+        // another realm on this thread may be used in between.
+        // SAFETY: it is the current isolate, having just been made
+        unsafe { isolate.exit() };
+
+        Ok(Self { context, isolate, id })
+    }
+}
+
+fn reflect_set<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "Reflect")?;
+    let reflect: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+    let key = v8::String::new(scope, "set")?;
+    reflect.get(scope, key.into())?.try_into().ok()
+}
+
+impl Realm<V8> for V8Realm {
+    fn new(options: &RealmOptions) -> Result<Self, InitError> {
+        Self::make(options)
+    }
+
+    fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut V8Scope<'s>) -> T) -> T {
+        let _open = Open::claim(self.id);
+        let _entered = Entered::new(&mut self.isolate);
+
+        v8::scope!(let scope, &mut self.isolate);
+        let context = v8::Local::new(scope, &self.context);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let scope: &mut v8::PinScope<'_, '_> = scope;
+        // SAFETY: the realm's context is entered, and its isolate has the realm's state.
+        // A termination nothing caught is cleared by V8 when the outermost call returns.
+        f(unsafe { V8Scope::from_pin(scope) })
+    }
+
+    fn terminator(&self) -> V8Terminator {
+        V8Terminator::new(&self.isolate)
+    }
+
+    fn forget_termination(&mut self) {
+        self.isolate.cancel_terminate_execution();
+    }
+}
+
+impl Drop for V8Realm {
+    fn drop(&mut self) {
+        // An isolate is dropped as the current one, which it leaves itself.
+        // SAFETY: not left again; `OwnedIsolate::drop` exits it
+        unsafe { self.isolate.enter() };
+        if let Some(state) = self.isolate.remove_slot::<Rc<RealmState>>() {
+            // the near-heap-limit callback points into the state
+            if let Some(heap) = &state.heap {
+                heap.uninstall(&mut self.isolate);
+            }
+            drop(state);
+        }
+    }
+}
