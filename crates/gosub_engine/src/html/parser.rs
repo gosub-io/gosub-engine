@@ -66,9 +66,9 @@ pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
 
 /// Where a document whose scripts run is parsed: on the thread its scripts run on.
 pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {
-    /// Queues `parse` on that thread, which calls it with the host. The future ends once
-    /// `parse` has returned, and ends a script that runs past its time meanwhile, so it is
-    /// to be awaited. `Err` when there is no thread to run `parse` on; it is dropped.
+    /// Queues `parse` on that thread, which calls it with the host, and ends a script of it
+    /// that runs past its time. The future ends once `parse` has returned. `Err` when there
+    /// is no thread to run `parse` on; it is dropped.
     fn parse_on_thread(&self, parse: DocumentParse) -> Result<futures::future::BoxFuture<'static, ()>, ScriptError>;
 }
 

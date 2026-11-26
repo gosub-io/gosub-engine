@@ -411,8 +411,13 @@ impl crate::html::ScriptHostSource for DocumentScripts {
         let done = self.thread.submit_parse(parse, Arc::clone(&self.on_error))?;
         let thread = Arc::clone(&self.thread);
         let limit = self.limit;
+        // A task of its own, so that a parse whose waiting side has gone still has its
+        // scripts ended.
+        let watch = tokio::spawn(async move { thread.watch_parse(limit, done).await });
 
-        Ok(Box::pin(async move { thread.watch_parse(limit, done).await }))
+        Ok(Box::pin(async move {
+            let _ = watch.await;
+        }))
     }
 }
 
@@ -677,6 +682,28 @@ mod tests {
         assert_eq!(*origin_cell.lock(), "https://example.test/page");
         assert_eq!(checkpoints.load(Ordering::SeqCst), 2);
         assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_parse_nobody_waits_for_still_has_its_runaway_script_ended() {
+        let (thread, _) = stub_thread();
+        let (source, _) = document_scripts(thread, Duration::from_millis(50));
+        let (parsed, result) = oneshot::channel();
+
+        let watch = crate::html::ScriptHostSource::parse_on_thread(
+            &source,
+            Box::new(move |mut host| {
+                let _ = parsed.send(host.execute("spin", &ScriptOrigin::default()));
+            }),
+        )
+        .unwrap();
+        drop(watch);
+
+        let spin = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the script was not ended")
+            .unwrap();
+        assert_eq!(spin.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
     }
 
     #[tokio::test]
