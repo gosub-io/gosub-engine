@@ -76,9 +76,11 @@ source text in, plain data out (`ScriptValue`, `ScriptError`). No script value c
 
 `gosub_engine::engine::script` holds the V8-backed host (`script/v8.rs`, the only file in
 the engine that names `gosub_js_v8`) and `ScriptThread`: each document gets a thread of its
-own with one global scope, which parses the document, started by the parse or the first
-script and dropped when the tab commits another document. The host is made for the first
-script. V8 runs jitless there, provided the host is what starts V8 in the
+own with one global scope, dropped when the tab commits another document. With JavaScript
+on (zone and engine-wide), the thread is started by the parse, which runs on it, or by the
+first `ExecuteScript`. The host is made for the first script; a parse that ran no script lets
+the thread go, and the next script starts one again. With JavaScript off the document is
+parsed on the blocking pool and no thread starts. V8 runs jitless there, provided the host is what starts V8 in the
 process: V8 is initialized once, and an embedder that starts it first with other options
 (`V8Engine::new()`) keeps those.
 

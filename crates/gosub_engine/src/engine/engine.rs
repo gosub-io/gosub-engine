@@ -6830,22 +6830,35 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
-    /// A page whose parse is held up by a script is replaced: the next page loads without
-    /// waiting for it, and nothing of the first one is left in the page that replaced it.
+    /// A page whose parse is held up by a script is replaced: nothing of the first page is
+    /// left in the one that replaced it, or runs after it. (The replacement waits for that
+    /// script to end, as it did before parses ran on the script thread.)
     #[cfg(feature = "js")]
     #[tokio::test]
     async fn a_page_replaced_while_its_script_runs_leaves_nothing_behind() {
         use crate::events::{NavigationEvent, TabCommand};
 
         let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(3000))
+            .expect("setting");
         tab.send(TabCommand::LoadHtml {
-            html: "<script>const from = Date.now(); while (Date.now() - from < 1000) {} var first = 1</script>\
+            html: "<script>console.log('entered'); var first = 1; for (;;) {}</script>\
                    <script>console.log('first page')</script>"
                 .to_owned(),
             base_url: "https://example.test/first.html".into(),
         })
         .await
         .expect("load");
+        let entered = wait_for(
+            &mut events,
+            |ev| matches!(ev, EngineEvent::ConsoleMessage { text, .. } if text == "entered"),
+        )
+        .await;
+        assert!(entered, "the first page's script did not start");
+
+        let replaced = std::time::Instant::now();
         tab.send(TabCommand::LoadHtml {
             html: "<script>var second = 2</script>".to_owned(),
             base_url: "https://example.test/second.html".into(),
@@ -6854,32 +6867,47 @@ mod tests {
         .expect("load");
 
         let mut logged = Vec::new();
+        let mut record = |ev: &EngineEvent| {
+            if let EngineEvent::ConsoleMessage { text, .. } = ev {
+                logged.push(text.clone());
+            }
+        };
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage { text, .. }) => logged.push(text),
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Finished { url, .. },
                         ..
                     }) if url.path() == "/second.html" => break,
-                    Ok(_) => continue,
+                    Ok(ev) => record(&ev),
                     Err(e) => panic!("event stream closed: {e}"),
                 }
             }
         })
         .await
         .expect("the second page did not load");
-
-        assert_eq!(
-            script_value(script_answer(&tab, &mut events, "typeof first + ' ' + second").await),
-            serde_json::json!("undefined 2")
-        );
-        // the first page's parse went on, and ran nothing more once it was replaced
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        while let Ok(ev) = events.try_recv() {
-            if let EngineEvent::ConsoleMessage { text, .. } = ev {
-                logged.push(text);
+        tab.send(TabCommand::ExecuteScript {
+            source: "typeof first + ' ' + second".to_owned(),
+        })
+        .await
+        .expect("send script");
+        let answer = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => return result,
+                    Ok(ev) => record(&ev),
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
             }
+        })
+        .await
+        .expect("no answer to the script");
+        assert_eq!(answer, serde_json::json!("undefined 2"));
+
+        // the first page's script is ended, and its parse runs nothing after it
+        tokio::time::sleep(Duration::from_millis(3500).saturating_sub(replaced.elapsed())).await;
+        while let Ok(ev) = events.try_recv() {
+            record(&ev);
         }
         assert_eq!(logged, [] as [&str; 0]);
 
