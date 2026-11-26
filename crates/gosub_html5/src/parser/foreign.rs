@@ -226,6 +226,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             let old_insertion_point = self.insertion_point;
             self.insertion_point = Some(self.tokenizer.get_location().offset);
 
+            // As for an HTML script: a blocking one waits for the stylesheets before it,
+            // whether or not anything runs it.
+            if self.svg_script_blocks(script) {
+                self.settle_stylesheets();
+            }
+
             self.script_nesting_level += 1;
 
             let ran = self.run_script(script);
