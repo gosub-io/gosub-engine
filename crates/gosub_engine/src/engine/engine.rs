@@ -6780,6 +6780,112 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_inline_script_that_fills_the_heap_is_ended_and_the_page_loads() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.heap_limit_mb", gosub_config::settings::Setting::UInt(32))
+            .expect("setting");
+        tab.send(crate::events::TabCommand::LoadHtml {
+            html: "<script>(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()</script>\
+                   <script>var after = 1</script>"
+                .to_owned(),
+            base_url: "https://example.test/".into(),
+        })
+        .await
+        .expect("load");
+
+        let (message, ..) = script_error(
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Ok(ev @ EngineEvent::JavaScriptError { .. }) => return ev,
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the script was not ended"),
+        );
+        assert_eq!(message, "script reached the heap limit");
+        let finished = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: crate::events::NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(finished, "the page did not load");
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "after").await),
+            serde_json::json!(1.0)
+        );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page whose parse is held up by a script is replaced: the next page loads without
+    /// waiting for it, and nothing of the first one is left in the page that replaced it.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_page_replaced_while_its_script_runs_leaves_nothing_behind() {
+        use crate::events::{NavigationEvent, TabCommand};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>const from = Date.now(); while (Date.now() - from < 1000) {} var first = 1</script>\
+                   <script>console.log('first page')</script>"
+                .to_owned(),
+            base_url: "https://example.test/first.html".into(),
+        })
+        .await
+        .expect("load");
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>var second = 2</script>".to_owned(),
+            base_url: "https://example.test/second.html".into(),
+        })
+        .await
+        .expect("load");
+
+        let mut logged = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::ConsoleMessage { text, .. }) => logged.push(text),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not load");
+
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "typeof first + ' ' + second").await),
+            serde_json::json!("undefined 2")
+        );
+        // the first page's parse went on, and ran nothing more once it was replaced
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while let Ok(ev) = events.try_recv() {
+            if let EngineEvent::ConsoleMessage { text, .. } = ev {
+                logged.push(text);
+            }
+        }
+        assert_eq!(logged, [] as [&str; 0]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Serves `page` at `/` and `console.log('<name>')` at `/<name>.js` (404 for
     /// `/missing.js`), loads the page in a tab, and returns what its scripts logged and how
     /// often each path was requested.
