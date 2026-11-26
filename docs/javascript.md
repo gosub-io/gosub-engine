@@ -76,8 +76,9 @@ source text in, plain data out (`ScriptValue`, `ScriptError`). No script value c
 
 `gosub_engine::engine::script` holds the V8-backed host (`script/v8.rs`, the only file in
 the engine that names `gosub_js_v8`) and `ScriptThread`: each document gets a thread of its
-own with one global scope, started by its first script and dropped when the tab commits
-another document. V8 runs jitless there, provided the host is what starts V8 in the
+own with one global scope, which parses the document, started by the parse or the first
+script and dropped when the tab commits another document. The host is made for the first
+script. V8 runs jitless there, provided the host is what starts V8 in the
 process: V8 is initialized once, and an embedder that starts it first with other options
 (`V8Engine::new()`) keeps those.
 
@@ -101,11 +102,12 @@ text, after the stylesheets before it have settled, and runs a microtask checkpo
 no script is left on the stack. Not run as inline: a script with a `src` (see below).
 Not run at all: a `type` that is not
 JavaScript (modules included), a script in a `<template>` or a fragment, and anything when
-scripting is disabled. A script that fails does not stop the parse. The engine hands the
-parser a host that forwards to the script thread of the document being loaded
-(`ParserScripts`); that thread becomes the tab's when the navigation commits, so
-`ExecuteScript` sees what the page's scripts left. A failing page script is a
-`JavaScriptError` event.
+scripting is disabled. A script that fails does not stop the parse. In-process, the engine
+parses a document whose scripts run on the script thread of that document
+(`DocumentScripts`), and the parser calls the host there directly, as it does in a renderer
+process; the tab's side of the parse ends a script that runs past `scripting.max_run_ms`.
+That thread becomes the tab's when the navigation commits, so `ExecuteScript` sees what the
+page's scripts left. A failing page script is a `JavaScriptError` event.
 
 External scripts come through `Html5ParserOptions::script_sources` (`ScriptSource`, the
 counterpart of `StylesheetSource`). A blocking `<script src>` is fetched and run at its
