@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -1590,6 +1591,64 @@ fn check_traced<R: Runtime + Collect>() {
     });
 }
 
+/// A key from somewhere else, with no `Trace` impl: a wrapper map's `NodeId`.
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Key(u32);
+
+/// Wrappers by key, as a document keeps them for its nodes.
+struct Wrappers<R: Runtime> {
+    by_hash: RefCell<HashMap<Key, Pin<Box<Traced<R>>>>>,
+    by_order: RefCell<BTreeMap<Key, Pin<Box<Traced<R>>>>>,
+}
+
+// SAFETY: reports both maps, whose values are every slot it has; no key holds one
+unsafe impl<R: Runtime> Trace<R> for Wrappers<R> {
+    fn trace(&self, tracer: &mut R::Tracer<'_>) {
+        self.by_hash.trace(tracer);
+        self.by_order.trace(tracer);
+    }
+}
+
+struct Document;
+
+impl<R: Runtime> Class<R> for Document {
+    type Data = Wrappers<R>;
+    const NAME: &'static str = "Document";
+}
+
+fn check_traced_maps<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        let document = s
+            .new_instance::<Document>(Wrappers {
+                by_hash: RefCell::new(HashMap::new()),
+                by_order: RefCell::new(BTreeMap::new()),
+            })
+            .unwrap();
+        put::<R>(s, "doc", document.into());
+        let wrappers = s.unwrap::<Document>(document).unwrap();
+        s.nested(|s| {
+            // SAFETY: each slot goes into a map of the document's data before it is stored
+            // to, the maps are reported by `Wrappers::trace`, and no slot leaves them
+            wrappers.by_hash.borrow_mut().insert(Key(1), unsafe { Traced::boxed() });
+            wrappers
+                .by_order
+                .borrow_mut()
+                .insert(Key(2), unsafe { Traced::boxed() });
+            let one = eval::<R>(s, "({ node: 1 })");
+            let two = eval::<R>(s, "({ node: 2 })");
+            s.store(wrappers.by_hash.borrow()[&Key(1)].as_ref(), Some(one));
+            s.store(wrappers.by_order.borrow()[&Key(2)].as_ref(), Some(two));
+        });
+        R::collect(s);
+        R::collect(s);
+        let one = s.load(wrappers.by_hash.borrow()[&Key(1)].as_ref()).unwrap();
+        let two = s.load(wrappers.by_order.borrow()[&Key(2)].as_ref()).unwrap();
+        put::<R>(s, "one", one);
+        put::<R>(s, "two", two);
+        check!(s, "one.node === 1 && two.node === 2");
+    });
+}
+
 // ---------------------------------------------------------------- roots
 
 fn check_roots<R: Runtime + Collect>() {
@@ -1936,6 +1995,11 @@ fn indexed_and_named_properties() {
 #[test]
 fn traced_slots() {
     check_traced::<V8>();
+}
+
+#[test]
+fn traced_slots_in_maps() {
+    check_traced_maps::<V8>();
 }
 
 #[test]
