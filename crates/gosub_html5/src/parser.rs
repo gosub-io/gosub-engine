@@ -1457,6 +1457,8 @@ mod test {
             r#"<svg><script async>1</script></svg>"#,
             r#"<svg><script href="/s.js"></script></svg>"#,
             r#"<svg><script xlink:href="/s.js"></script></svg>"#,
+            r#"<svg><script href="/s.js"/></svg>"#,
+            r#"<svg><script xlink:href="/s.js"/></svg>"#,
             r#"<svg><g><script>1</script></g></svg>"#,
             r#"<div><svg><foreignObject><svg><script>1</script></svg></foreignObject></svg></div>"#,
         ];
@@ -1510,6 +1512,29 @@ mod test {
             url::Url::parse("http://example.test/page.html").unwrap(),
         ));
         let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let asked = source.asked.lock().clone();
+        assert!(asked.is_empty(), "expected no wait, got {asked:?}");
+    }
+
+    /// A fragment runs no scripts, so none of them block it.
+    #[test]
+    fn an_svg_script_in_a_fragment_waits_for_nothing() {
+        let source = Arc::new(RecordingSheets::default());
+        let options = Html5ParserOptions {
+            stylesheets: Some(source.clone()),
+            ..Default::default()
+        };
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(
+            url::Url::parse("http://example.test/page.html").unwrap(),
+        ));
+        let context = doc.create_element("div", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let mut stream = ByteStream::from_str(
+            r#"<link rel="stylesheet" href="/a.css"><svg><script>1</script></svg>"#,
+            Encoding::UTF8,
+        );
+        let _ =
+            Html5Parser::<Config>::parse_fragment(&mut stream, &mut doc, context, Some(options), Location::default());
 
         let asked = source.asked.lock().clone();
         assert!(asked.is_empty(), "expected no wait, got {asked:?}");
