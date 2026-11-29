@@ -6840,6 +6840,7 @@ mod tests {
         use crate::events::{NavigationEvent, TabCommand};
 
         const GATE: &str = "a-page-replaced-while-its-script-runs";
+        let _release = test_gate::OpenOnDrop(GATE);
         let (mut engine, mut events, tab) = script_tab(true).await;
         // far longer than the test: the gate ends the script, not the limit
         engine
