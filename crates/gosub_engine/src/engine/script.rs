@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -232,7 +232,9 @@ impl ScriptThread {
         if let Queue::Idle = &*queue {
             let (jobs, incoming) = mpsc::channel::<Work>();
             let shared = Arc::clone(&self.shared);
-            let retire = Arc::clone(&self.queue);
+            // weak: the queue holds the sender, and a thread that kept it would never see
+            // its page go
+            let retire = Arc::downgrade(&self.queue);
             std::thread::Builder::new()
                 .name("gosub-script".to_owned())
                 .spawn(move || run_jobs(&incoming, &shared, &retire))
@@ -298,7 +300,7 @@ impl Host {
     }
 }
 
-fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, queue: &Mutex<Queue>) {
+fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, queue: &Weak<Mutex<Queue>>) {
     let host = Rc::new(RefCell::new(Host { made: None }));
 
     for work in incoming {
@@ -317,6 +319,10 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, queue: &Mutex
                 drop(job.finished);
                 // A page without scripts keeps no thread; one starts again for its first.
                 if host.borrow().made.is_none() {
+                    // gone with the page: the sender went with it, and the loop ends
+                    let Some(queue) = queue.upgrade() else {
+                        continue;
+                    };
                     let mut queue = queue.lock();
                     if shared.pending.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                         *queue = Queue::Idle;
@@ -820,26 +826,49 @@ mod tests {
         assert_eq!(spin.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
     }
 
-    #[tokio::test]
-    async fn a_parse_script_right_after_an_ended_one_gets_its_own_limit() {
+    #[test]
+    fn a_script_over_its_limit_is_asked_again_no_later_than_the_limit() {
         let (thread, _) = stub_thread();
-        let (source, _) = document_scripts(thread, Duration::from_millis(10));
+        let shared = &thread.shared;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let _ = shared.terminator.set(ScriptTerminator::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        let started = |ago: Duration| {
+            *shared.running.lock() = Some(Running {
+                id: 1,
+                since: std::time::Instant::now() - ago,
+                by_parse: true,
+            });
+        };
+        let parse = |running: &Running| running.by_parse;
 
-        // the second starts as the first is ended, and runs past the limit by less than
-        // the time between two requests to stop
-        let results = parse_with(&source, |host| {
-            [
-                host.execute("spin", &ScriptOrigin::default()),
-                host.execute("sleep 30", &ScriptOrigin::default()),
-            ]
-        })
-        .await;
-
-        let kinds: Vec<_> = results.into_iter().map(|r| r.map_err(|e| e.kind)).collect();
-        assert_eq!(
-            kinds,
-            [Err(ScriptErrorKind::Terminated), Err(ScriptErrorKind::Terminated)]
+        // within the limit: looked at again when it is up, not stopped
+        started(Duration::from_millis(100));
+        let wait = shared.check(parse, Duration::from_secs(10));
+        assert!(
+            wait <= Duration::from_millis(9900) && wait > Duration::from_secs(9),
+            "{wait:?}"
         );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // over it: stopped, and asked again after the retry interval
+        started(Duration::from_secs(2));
+        assert_eq!(shared.check(parse, Duration::from_secs(1)), TERMINATE_RETRY);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // a limit below that interval: the next script of a parse, starting right after
+        // this one, is looked at within its own limit
+        let short = TERMINATE_RETRY / 5;
+        assert_eq!(shared.check(parse, short), short);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+        // not the watched script, or none running: its time has not started
+        assert_eq!(shared.check(|running| running.id == 2, short), short);
+        *shared.running.lock() = None;
+        assert_eq!(shared.check(parse, Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -867,6 +896,72 @@ mod tests {
             .unwrap();
         let _ = result.recv();
         assert!(made.load(Ordering::SeqCst));
+    }
+
+    /// Answers every script; says when it is dropped.
+    struct DropHost(Arc<AtomicBool>);
+
+    impl ScriptHost for DropHost {
+        fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> ScriptResult {
+            Ok(ScriptValue::Null)
+        }
+        fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+            Ok(())
+        }
+        fn terminator(&self) -> ScriptTerminator {
+            ScriptTerminator::noop()
+        }
+    }
+
+    impl Drop for DropHost {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn drop_host_thread() -> (ScriptThread, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        let thread = ScriptThread::new(
+            Box::new(move || Ok(Box::new(DropHost(flag)) as Box<dyn ScriptHost>)),
+            Arc::default(),
+        );
+
+        (thread, dropped)
+    }
+
+    fn assert_goes(dropped: &AtomicBool) {
+        let since = std::time::Instant::now();
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(since.elapsed() < Duration::from_secs(5), "the host outlived its page");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_thread_and_its_host_go_with_the_page_after_a_script() {
+        let (thread, dropped) = drop_host_thread();
+
+        thread
+            .execute("1".to_owned(), ScriptOrigin::default(), LONG)
+            .await
+            .unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(thread);
+        assert_goes(&dropped);
+    }
+
+    #[tokio::test]
+    async fn the_thread_and_its_host_go_with_the_page_after_a_parse_that_ran_a_script() {
+        let (thread, dropped) = drop_host_thread();
+        let (source, _) = document_scripts(thread, LONG);
+
+        parse_with(&source, |host| host.execute("1", &ScriptOrigin::default()))
+            .await
+            .unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(source);
+        assert_goes(&dropped);
     }
 
     #[test]
