@@ -935,9 +935,14 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                             // hook, which sees only the reference: a page still loads
                             // after the tab's top level has moved to a navigation's
                             // target, and its loads are judged against the page.
-                            if let (Some(tab), Some(reference), Some(document)) =
-                                (tab_id, REF_REGISTRY.from_net(req.reference), load_document(&req))
-                            {
+                            // A source fetch is made in no document but its own: the
+                            // top-level document it would be as a navigation.
+                            let reference = REF_REGISTRY.from_net(req.reference);
+                            let document = match reference {
+                                Some(RequestReference::Source(_)) => Some(&req.url),
+                                _ => load_document(&req),
+                            };
+                            if let (Some(tab), Some(reference), Some(document)) = (tab_id, reference, document) {
                                 router.tab_identities().note_document(tab, reference, document.clone());
                             }
                             let identity = tab_id.and_then(|id| router.tab_identities().get(id));

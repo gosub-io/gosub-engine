@@ -297,7 +297,7 @@ pub use crate::engine::cookies::ThirdPartyCookiePolicy;
 pub mod events {
     pub use crate::engine::events::{
         CursorShape, DownloadId, DownloadOfferId, EngineEvent, HitTestResponse, HitTestToken, Modifiers, MouseButton,
-        PendingDownload, PickerKind, TabCommand,
+        PendingDownload, PickerKind, SourceBody, SourceToken, TabCommand,
     };
     pub use crate::engine::events::{NavigationEvent, ResourceEvent, ResourceUpdate};
     pub use crate::engine::types::RequestId;

@@ -4955,6 +4955,686 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A server for the source-fetch tests. `/set` sets a `Strict` and a `Lax` cookie, `/given`
+    /// sets a `Lax` one, `/redirect` answers 302 to `/page`, `/slow` the same after 1.5 s,
+    /// `/away?to=<url>` 302 to `<url>`, `/cached` a page fresh for ten minutes,
+    /// `/missing` 404 with a body, `/big` a 4 KiB body, anything else `page`. Records each
+    /// request's path and `Cookie` header.
+    async fn source_site(page: &'static str) -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+        use cow_utils::CowUtils;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).cow_to_ascii_lowercase().into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let cookie = request
+                        .lines()
+                        .find_map(|l| l.strip_prefix("cookie: "))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    log.lock().push((path.clone(), cookie));
+                    if path == "/slow" {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                    let (status, extra, body) = match path.as_str() {
+                        "/redirect" | "/slow" => ("302 Found", "Location: /page\r\n".to_string(), String::new()),
+                        p if p.starts_with("/away?to=") => (
+                            "302 Found",
+                            format!("Location: {}\r\n", &path["/away?to=".len()..]),
+                            String::new(),
+                        ),
+                        "/cached" => (
+                            "200 OK",
+                            "Cache-Control: max-age=600\r\n".to_string(),
+                            "<html><body>cached</body></html>".to_string(),
+                        ),
+                        "/given" => (
+                            "200 OK",
+                            "Set-Cookie: given=1; SameSite=Lax; Path=/\r\n".to_string(),
+                            "<html><body>given</body></html>".to_string(),
+                        ),
+                        "/set" => (
+                            "200 OK",
+                            "Set-Cookie: strict=1; SameSite=Strict; Path=/\r\n\
+                             Set-Cookie: lax=1; SameSite=Lax; Path=/\r\n"
+                                .to_string(),
+                            "<html><body>set</body></html>".to_string(),
+                        ),
+                        "/missing" => (
+                            "404 Not Found",
+                            String::new(),
+                            "<html><body>gone</body></html>".to_string(),
+                        ),
+                        "/big" => ("200 OK", String::new(), "x".repeat(4096)),
+                        _ => ("200 OK", String::new(), page.to_string()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Sends `FetchSource` and waits for its answer. Fails the test on a navigation starting or
+    /// making progress in between, or on download progress: a source fetch must show up as
+    /// neither.
+    async fn fetch_source(
+        tab: &crate::tab::TabHandle,
+        events: &mut broadcast::Receiver<EngineEvent>,
+        url: &str,
+        token: u64,
+    ) -> Result<crate::events::SourceBody, String> {
+        refetch_source(tab, events, url, token, None).await
+    }
+
+    /// [`fetch_source`] with a `reload` mode.
+    async fn refetch_source(
+        tab: &crate::tab::TabHandle,
+        events: &mut broadcast::Receiver<EngineEvent>,
+        url: &str,
+        token: u64,
+        reload: Option<bool>,
+    ) -> Result<crate::events::SourceBody, String> {
+        use crate::events::{SourceToken, TabCommand};
+        tab.send(TabCommand::FetchSource {
+            url: url.to_string(),
+            token: SourceToken(token),
+            reload,
+        })
+        .await
+        .expect("send");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::SourceFetched {
+                        token: SourceToken(t),
+                        result,
+                        ..
+                    }) if t == token => return result,
+                    Ok(
+                        ev @ (EngineEvent::Navigation {
+                            event:
+                                crate::events::NavigationEvent::Started { .. }
+                                | crate::events::NavigationEvent::Progress { .. },
+                            ..
+                        }
+                        | EngineEvent::DownloadProgress { .. }),
+                    ) => panic!("a source fetch showed up as {ev:?}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no SourceFetched")
+    }
+
+    /// The source of a page on another site is fetched as the user's own navigation to it
+    /// would be: both `SameSite` cookies go along, and the HTML comes back although it is of
+    /// another origin than the page the tab shows. The tab stays on that page.
+    #[tokio::test]
+    async fn a_source_fetch_is_the_users_own_request() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>logged in</body></html>").await;
+        let (other_port, _) = source_site("<html><head><title>other</title></head></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{site_port}/set"))
+            .await
+            .expect("set");
+        assert!(wait_for(&mut events, finished).await, "the cookie page never finished");
+        let other = format!("http://localhost:{other_port}/");
+        tab.navigate(other.clone()).await.expect("other");
+        assert!(wait_for(&mut events, finished).await, "the other site never finished");
+        let back = tab.can_go_back();
+        let title = tab.title();
+        let security = tab.security();
+
+        let source = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{site_port}/page"), 1)
+            .await
+            .expect("fetched");
+        assert_eq!(source.status, 200);
+        assert_eq!(&source.body[..], b"<html><body>logged in</body></html>");
+        let cookie = site_seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the page was asked for");
+        assert!(cookie.contains("strict=1"), "no Strict cookie: {cookie:?}");
+        assert!(cookie.contains("lax=1"), "no Lax cookie: {cookie:?}");
+
+        assert_eq!(tab.url().map(|u| u.to_string()), Some(other));
+        assert_eq!(tab.can_go_back(), back);
+        assert_eq!(tab.title(), title);
+        assert!(match (tab.security(), security) {
+            (Some(now), Some(before)) => Arc::ptr_eq(&now, &before),
+            (now, before) => now.is_none() && before.is_none(),
+        });
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Cookies follow a redirect within the site, and a tab that never loaded a page sends them
+    /// too: the source of a page is asked for as typing its URL into a new tab would ask.
+    #[tokio::test]
+    async fn a_source_fetch_on_a_new_tab_follows_a_redirect_with_the_cookies() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("<html><body>after</body></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let setter = zone.tab_builder().create().await.expect("tab");
+        setter
+            .navigate(format!("http://127.0.0.1:{port}/set"))
+            .await
+            .expect("set");
+        assert!(wait_for(&mut events, finished).await, "the cookie page never finished");
+
+        let fresh = zone.tab_builder().create().await.expect("tab");
+        let source = fetch_source(&fresh, &mut events, &format!("http://127.0.0.1:{port}/redirect"), 1)
+            .await
+            .expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>after</body></html>");
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the redirect was followed");
+        assert!(cookie.contains("strict=1") && cookie.contains("lax=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A redirect to another site keeps the `Lax` cookies a navigation keeps (a cross-site
+    /// top-level GET), and drops the `Strict` ones.
+    #[tokio::test]
+    async fn a_source_fetch_redirected_from_another_site_is_judged_as_a_navigation() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>landed</body></html>").await;
+        let (other_port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{site_port}/set"))
+            .await
+            .expect("set");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let url = format!("http://localhost:{other_port}/away?to=http://127.0.0.1:{site_port}/page");
+        let source = fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>landed</body></html>");
+        let cookie = site_seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the redirect was followed");
+        assert!(cookie.contains("lax=1"), "{cookie:?}");
+        assert!(!cookie.contains("strict=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The source of a page the tab just loaded comes from the cache the load filled: a source
+    /// fetch shares the user's navigation's cache partition.
+    #[tokio::test]
+    async fn a_source_fetch_is_served_from_the_navigations_cache() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let url = format!("http://127.0.0.1:{port}/cached");
+        tab.navigate(url.clone()).await.expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let source = fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>cached</body></html>");
+        let asked = seen.lock().iter().filter(|(p, _)| p == "/cached").count();
+        assert_eq!(asked, 1, "the server was asked again");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A reload of a source view asks the server again, as a reload of the page does, though
+    /// the first look came from the cache.
+    #[tokio::test]
+    async fn a_reloaded_source_fetch_goes_past_the_cache() {
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let url = format!("http://127.0.0.1:{port}/cached");
+        let asked = || seen.lock().iter().filter(|(p, _)| p == "/cached").count();
+
+        fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        fetch_source(&tab, &mut events, &url, 2).await.expect("fetched");
+        assert_eq!(asked(), 1, "a second look is served from the cache");
+        refetch_source(&tab, &mut events, &url, 3, Some(false))
+            .await
+            .expect("reloaded");
+        assert_eq!(asked(), 2, "a reload revalidates");
+        refetch_source(&tab, &mut events, &url, 4, Some(true))
+            .await
+            .expect("reloaded");
+        assert_eq!(asked(), 3, "a reload ignoring the cache fetches again");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A `data:` URL is its own source.
+    #[tokio::test]
+    async fn a_source_fetch_reads_a_data_url() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let source = fetch_source(&tab, &mut events, "data:text/html,%3Cp%3Ehi%3C%2Fp%3E", 1)
+            .await
+            .expect("fetched");
+        assert_eq!(&source.body[..], b"<p>hi</p>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The engine's own protocols build their pages; a source view shows none of them, and
+    /// the server is never asked. (Loopback is out of their reach here anyway, so the error
+    /// says which refusal it was.)
+    #[tokio::test]
+    async fn a_source_fetch_of_another_scheme_is_refused_unasked() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = stream.write_all(b"iA menu line\t\t\t\r\n.\r\n").await;
+            }
+        });
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        for (token, url) in [
+            (1, format!("gopher://127.0.0.1:{port}/")),
+            (2, format!("finger://127.0.0.1:{port}/x")),
+        ] {
+            let refused = fetch_source(&tab, &mut events, &url, token).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with("no source to show")),
+                "{url}: {refused:?}"
+            );
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What a source fetch records for its loads goes with it: a tab's record of its page's
+    /// loads is not crowded out by source views.
+    #[tokio::test]
+    async fn a_source_fetch_leaves_no_record_behind() {
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let context = engine.context.clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        for token in 1..=3 {
+            fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/page"), token)
+                .await
+                .expect("fetched");
+        }
+        let sources = || {
+            context.tab_identities.get(tab.tab_id).map_or(0, |identity| {
+                identity
+                    .documents
+                    .iter()
+                    .filter(|(r, _)| matches!(r, crate::net::req_ref_tracker::RequestReference::Source(_)))
+                    .count()
+            })
+        };
+        for _ in 0..100 {
+            if sources() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sources(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A cookie the response sets is kept, as a navigation's would be.
+    #[tokio::test]
+    async fn a_source_fetch_keeps_the_cookies_it_is_given() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/given"), 1)
+            .await
+            .expect("fetched");
+        tab.navigate(format!("http://127.0.0.1:{port}/after"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/after")
+            .map(|(_, c)| c.clone())
+            .expect("asked");
+        assert!(cookie.contains("given=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Under a jar that blocks third-party cookies, a source fetch is judged by its own URL, as
+    /// the user's navigation to it is, not by the page the tab shows: it gets the cookies that
+    /// navigation gets.
+    #[tokio::test]
+    async fn a_source_fetch_is_first_party_to_itself_under_a_third_party_block() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>logged in</body></html>").await;
+        let (other_port, _) = source_site("<html><body>other</body></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut services = services();
+        services.cookie_jar = Some(
+            crate::cookies::DefaultCookieJar::new()
+                .with_policy(crate::ThirdPartyCookiePolicy::Block)
+                .into(),
+        );
+        let mut zone = engine.zone_builder().services(services).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let other = format!("http://localhost:{other_port}/");
+        for url in [
+            format!("http://127.0.0.1:{site_port}/set"),
+            other.clone(),
+            format!("http://127.0.0.1:{site_port}/navigated"),
+            other,
+        ] {
+            tab.navigate(url).await.expect("navigate");
+            assert!(wait_for(&mut events, finished).await, "a page never finished");
+        }
+
+        fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{site_port}/page"), 1)
+            .await
+            .expect("fetched");
+        let cookie_at = |path: &str| {
+            site_seen
+                .lock()
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, c)| c.clone())
+                .expect("asked")
+        };
+        let navigated = cookie_at("/navigated");
+        assert!(
+            navigated.contains("strict=1"),
+            "the navigation itself got {navigated:?}"
+        );
+        assert_eq!(cookie_at("/page"), navigated);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Tokens are the embedder's and need only be unique per tab: two fetches in flight under
+    /// one token, in two tabs, each keep their own cookies all the way through a redirect.
+    #[tokio::test]
+    async fn source_fetches_under_one_token_in_two_tabs_stay_apart() {
+        use crate::events::{NavigationEvent, SourceToken, TabCommand};
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let first = zone.tab_builder().create().await.expect("tab");
+        let second = zone.tab_builder().create().await.expect("tab");
+        first
+            .navigate(format!("http://127.0.0.1:{port}/set"))
+            .await
+            .expect("set");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let fetch = |path: &str| TabCommand::FetchSource {
+            url: format!("http://127.0.0.1:{port}{path}"),
+            token: SourceToken(7),
+            reload: None,
+        };
+        first.send(fetch("/slow")).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        second.send(fetch("/quick")).await.expect("send");
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut answers = 0;
+            while answers < 2 {
+                if let Ok(EngineEvent::SourceFetched { result, .. }) = events.recv().await {
+                    assert!(result.is_ok(), "{result:?}");
+                    answers += 1;
+                }
+            }
+        })
+        .await;
+        assert!(answered.is_ok(), "both fetches were not answered");
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the slow redirect was followed");
+        assert!(
+            cookie.contains("strict=1"),
+            "the redirected hop lost its cookies: {cookie:?}"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A 404 still has a source: the status and its body come back, for the embedder to judge.
+    #[tokio::test]
+    async fn a_source_fetch_answers_an_error_status_with_its_body() {
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let source = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/missing"), 2)
+            .await
+            .expect("fetched");
+        assert_eq!(source.status, 404);
+        assert_eq!(&source.body[..], b"<html><body>gone</body></html>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What cannot be fetched is answered, not dropped: an embedder waiting on the token
+    /// would otherwise wait for good.
+    #[tokio::test]
+    async fn a_source_fetch_that_cannot_be_made_is_an_error() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let invalid = fetch_source(&tab, &mut events, "not a url", 3).await;
+        assert!(invalid.is_err_and(|e| e.contains("invalid URL")));
+        let refused = fetch_source(&tab, &mut events, "ftp://127.0.0.1/", 4).await;
+        assert!(refused.is_err(), "ftp came back as {refused:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The body is held to `net.document.max_bytes`, and a larger one is refused rather than
+    /// cut off: a source view that silently ends early would mislead.
+    #[tokio::test]
+    async fn a_source_fetch_over_the_document_limit_is_an_error() {
+        use gosub_config::settings::Setting;
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        engine
+            .settings()
+            .set("net.document.max_bytes", Setting::UInt(1024))
+            .expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let big = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/big"), 5).await;
+        assert!(big.is_err(), "4 KiB came back under a 1 KiB limit");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A local file is read the way a typed `file:` URL is, from any page: save-link-as refuses
+    /// one from an http page, a source fetch does not.
+    #[tokio::test]
+    async fn a_source_fetch_reads_a_local_file() {
+        use crate::events::NavigationEvent;
+        let (port, _) = source_site("<html><body>web</body></html>").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.html");
+        std::fs::write(&path, "<p>local</p>").unwrap();
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let url = url::Url::from_file_path(&path).unwrap();
+        let source = fetch_source(&tab, &mut events, url.as_str(), 6).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<p>local</p>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// With `net.file.enabled` off a local file is refused here too.
+    #[tokio::test]
+    async fn a_source_fetch_of_a_file_follows_the_file_switch() {
+        use gosub_config::settings::Setting;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.html");
+        std::fs::write(&path, "<p>local</p>").unwrap();
+        let mut engine = engine_with_max_zones(1);
+        engine
+            .settings()
+            .set("net.file.enabled", Setting::Bool(false))
+            .expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let url = url::Url::from_file_path(&path).unwrap();
+        let refused = fetch_source(&tab, &mut events, url.as_str(), 7).await;
+        assert!(refused.is_err(), "read with file: off: {refused:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// `SameSite` end to end, judged by who asked: `localhost` and `127.0.0.1`
     /// are different sites. The user's own navigation to the cookie site sends
     /// both cookies; a link on the other site sends `Lax` only; an image the
