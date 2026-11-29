@@ -139,7 +139,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
     }
 
-    pub(crate) fn insert_text_helper(&mut self, position: InsertionPositionMode<NodeId>, token: &Token) {
+    pub(crate) fn insert_text_helper(&mut self, position: InsertionPositionMode<NodeId>, token: &mut Token) {
         // Text content to append when merging into an adjacent text node. For text tokens
         // this borrows the token's text directly instead of going through Display.
         fn token_text(token: &Token) -> std::borrow::Cow<'_, str> {
@@ -155,7 +155,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 let pos = children.iter().position(|&x| x == before_id);
                 match pos {
                     None | Some(0) => {
-                        let node_id = self.create_node(token, HTML_NAMESPACE);
+                        let node_id = self.create_text_node(token);
                         self.attach_node(node_id, parent_id, pos);
                     }
                     Some(index) => {
@@ -164,7 +164,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                         if self.document.append_text_value(last_node_id, &token_text(token)) {
                             return;
                         }
-                        let node_id = self.create_node(token, HTML_NAMESPACE);
+                        let node_id = self.create_text_node(token);
                         self.attach_node(node_id, parent_id, Some(index));
                     }
                 }
@@ -177,7 +177,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                         return;
                     }
                 }
-                let node_id = self.create_node(token, HTML_NAMESPACE);
+                let node_id = self.create_text_node(token);
                 self.attach_node(node_id, parent_id, None);
             }
         }
@@ -256,8 +256,10 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
     }
 
-    pub(crate) fn insert_text_element(&mut self, token: &Token) {
-        if let Token::Text { text, .. } = token {
+    /// Insert a text token. Its text is moved into a new text node, so the token's text may
+    /// be empty afterwards.
+    pub(crate) fn insert_text_element(&mut self, token: &mut Token) {
+        if let Token::Text { text, .. } = &*token {
             if text.is_empty() {
                 return;
             }

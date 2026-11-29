@@ -69,7 +69,15 @@ impl NodeArena {
     /// Place `node` in the slot for `id`, growing the slot vector when needed.
     fn put(&mut self, id: NodeId, node: NodeImpl) {
         let idx = id.as_usize();
-        if idx >= self.nodes.len() {
+        // A fresh id is one past the last slot: push it. Growing with `None` and then
+        // replacing writes the slot twice and reads it back for the old value, and on a big
+        // document that slot is cold memory.
+        if idx == self.nodes.len() {
+            self.nodes.push(Some(node));
+            self.count += 1;
+            return;
+        }
+        if idx > self.nodes.len() {
             self.nodes.resize_with(idx + 1, || None);
         }
         if self.nodes[idx].replace(node).is_none() {
@@ -158,6 +166,36 @@ mod tests {
         let node = arena.node(id);
         assert!(node.is_some());
         assert_eq!(node.unwrap().get_element_data().unwrap().name, "test");
+    }
+
+    #[test]
+    fn register_with_node_id_appends_skips_and_refills() {
+        let element = |name| NodeImpl::new_element(Location::default(), name, Some(HTML_NAMESPACE), Attributes::new());
+        let mut arena = NodeArena::new();
+
+        // One past the last slot.
+        arena.register_node_with_node_id(element("a"), NodeId::from(0_usize));
+        // Past the end, leaving holes.
+        arena.register_node_with_node_id(element("b"), NodeId::from(3_usize));
+        assert_eq!(arena.node_count(), 2);
+        assert_eq!(arena.slot_count(), 4);
+        assert!(arena.node_ref(NodeId::from(1_usize)).is_none());
+
+        // Into a hole, then over a filled slot: only the hole adds to the count.
+        arena.register_node_with_node_id(element("c"), NodeId::from(1_usize));
+        arena.register_node_with_node_id(element("d"), NodeId::from(0_usize));
+        assert_eq!(arena.node_count(), 3);
+        assert_eq!(arena.slot_count(), 4);
+
+        let name = |id: usize| {
+            arena
+                .node_ref(NodeId::from(id))
+                .map(|n| n.get_element_data().unwrap().name.clone())
+        };
+        assert_eq!(name(0).as_deref(), Some("d"));
+        assert_eq!(name(1).as_deref(), Some("c"));
+        assert_eq!(name(2), None);
+        assert_eq!(name(3).as_deref(), Some("b"));
     }
 
     #[test]

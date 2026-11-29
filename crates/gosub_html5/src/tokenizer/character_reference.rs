@@ -298,15 +298,10 @@ impl Tokenizer<'_> {
         (0xD800..=0xDFFF).contains(&num)
     }
 
+    /// U+FDD0..=U+FDEF, and the last two code points of every plane (U+xxFFFE and U+xxFFFF).
+    /// Only valid up to U+10FFFF: callers pass a `char` or a reference already capped there.
     pub(crate) fn is_noncharacter(&self, num: u32) -> bool {
-        (0xFDD0..=0xFDEF).contains(&num)
-            || [
-                0xFFFE, 0xFFFF, 0x1FFFE, 0x1FFFF, 0x2FFFE, 0x2FFFF, 0x3FFFE, 0x3FFFF, 0x4FFFE, 0x4FFFF, 0x5FFFE,
-                0x5FFFF, 0x6FFFE, 0x6FFFF, 0x7FFFE, 0x7FFFF, 0x8FFFE, 0x8FFFF, 0x9FFFE, 0x9FFFF, 0xAFFFE, 0xAFFFF,
-                0xBFFFE, 0xBFFFF, 0xCFFFE, 0xCFFFF, 0xDFFFE, 0xDFFFF, 0xEFFFE, 0xEFFFF, 0xFFFFE, 0xFFFFF, 0x10FFFE,
-                0x10FFFF,
-            ]
-            .contains(&num)
+        (0xFDD0..=0xFDEF).contains(&num) || (num & 0xFFFE) == 0xFFFE
     }
 
     pub(crate) fn is_control_char(&self, num: u32) -> bool {
@@ -368,6 +363,25 @@ mod tests {
                     assert_eq!(expected, token.to_string());
                 }
             )*
+        }
+    }
+
+    #[test]
+    fn is_noncharacter_matches_the_spec_list() {
+        // The list from the spec.
+        const NONCHARACTERS: [u32; 34] = [
+            0xFFFE, 0xFFFF, 0x1FFFE, 0x1FFFF, 0x2FFFE, 0x2FFFF, 0x3FFFE, 0x3FFFF, 0x4FFFE, 0x4FFFF, 0x5FFFE, 0x5FFFF,
+            0x6FFFE, 0x6FFFF, 0x7FFFE, 0x7FFFF, 0x8FFFE, 0x8FFFF, 0x9FFFE, 0x9FFFF, 0xAFFFE, 0xAFFFF, 0xBFFFE, 0xBFFFF,
+            0xCFFFE, 0xCFFFF, 0xDFFFE, 0xDFFFF, 0xEFFFE, 0xEFFFF, 0xFFFFE, 0xFFFFF, 0x10FFFE, 0x10FFFF,
+        ];
+
+        let mut stream = ByteStream::from_str("", Encoding::UTF8);
+        let error_logger = Rc::new(RefCell::new(ErrorLogger::new()));
+        let tokenizer = Tokenizer::new(&mut stream, None, error_logger);
+
+        for num in 0..=0x10FFFF_u32 {
+            let expected = (0xFDD0..=0xFDEF).contains(&num) || NONCHARACTERS.contains(&num);
+            assert_eq!(tokenizer.is_noncharacter(num), expected, "U+{num:04X}");
         }
     }
 

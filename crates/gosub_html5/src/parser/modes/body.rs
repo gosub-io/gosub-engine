@@ -28,12 +28,13 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             Token::Text { .. } => {
                 self.reconstruct_formatting();
 
-                self.insert_text_element(token);
-
-                // If this mixed token does not have whitespace chars, set frameset_ok to false
+                // If this mixed token does not have whitespace chars, set frameset_ok to false.
+                // Checked first: inserting moves the text out of the token.
                 if !token.is_empty_or_white() {
                     self.frameset_ok = false;
                 }
+
+                self.insert_text_element(token);
             }
             Token::Comment { .. } => {
                 self.insert_comment_element(token, None);

@@ -107,7 +107,7 @@ impl NodeImpl {
     }
 
     #[must_use]
-    pub fn new_text(location: Location, value: &str) -> Self {
+    pub fn new_text(location: Location, value: impl Into<String>) -> Self {
         Self::new(location, NodeDataTypeInternal::Text(TextData::with_value(value)))
     }
 

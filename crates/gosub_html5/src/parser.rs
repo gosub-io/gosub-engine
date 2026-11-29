@@ -669,6 +669,16 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
         self.create_node(token, namespace)
     }
 
+    /// Like `create_node`, but a text token's text is moved into the node instead of copied.
+    /// The token's text is empty afterwards.
+    fn create_text_node(&mut self, token: &mut Token) -> NodeId {
+        if let Token::Text { text, location } = token {
+            let text = std::mem::take(text);
+            return self.document.create_text(text, *location);
+        }
+        self.create_node(token, HTML_NAMESPACE)
+    }
+
     /// This function will pop elements off the stack until it reaches the first element that matches
     /// our condition (which can be changed with the except and thoroughly parameters)
     fn generate_implied_end_tags(&mut self, except: Option<&str>, thoroughly: bool) {

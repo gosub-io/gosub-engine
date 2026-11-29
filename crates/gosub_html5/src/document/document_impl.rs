@@ -105,7 +105,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.register_node(node)
     }
 
-    fn create_text(&mut self, value: &str, location: Location) -> NodeId {
+    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_text(location, value))
     }
 
@@ -1202,21 +1202,6 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             return Some(parent.children()[next_idx]);
         }
         None
-    }
-
-    pub fn has_node_id_recursive(&self, parent_id: NodeId, target_node_id: NodeId) -> bool {
-        let Some(parent) = self.arena.node_ref(parent_id) else {
-            return false;
-        };
-        for &child_node_id in parent.children() {
-            if child_node_id == target_node_id {
-                return true;
-            }
-            if self.has_node_id_recursive(child_node_id, target_node_id) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Iterate over all registered nodes with their ids.
