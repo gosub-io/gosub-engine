@@ -122,7 +122,9 @@ struct Shared {
     next_id: std::sync::atomic::AtomicU64,
     /// Makes the host, on the thread, for the first script. Taken then.
     make: Mutex<Option<HostFactory>>,
-    /// Work sent to the thread and not yet taken up by it. Changed with the queue held.
+    /// Work sent to the thread and not yet taken up by it. Counted up, and the work sent,
+    /// with the queue held, as is the check that lets the thread go; the thread counts it
+    /// down without the lock as it takes work up.
     pending: std::sync::atomic::AtomicUsize,
 }
 
