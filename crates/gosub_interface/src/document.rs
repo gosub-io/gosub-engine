@@ -59,7 +59,7 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         location: Location,
     ) -> NodeId;
 
-    fn create_text(&mut self, value: &str, location: Location) -> NodeId;
+    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId;
     fn create_comment(&mut self, value: &str, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,

@@ -105,7 +105,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.register_node(node)
     }
 
-    fn create_text(&mut self, value: &str, location: Location) -> NodeId {
+    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_text(location, value))
     }
 

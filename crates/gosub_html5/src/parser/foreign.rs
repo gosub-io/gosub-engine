@@ -49,16 +49,16 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             Token::Text { text: value, .. } if current_token.is_null() => {
                 self.null_parse_errors(value, loc, "null character not allowed in foreign content");
                 // A run of NULs arrives as one token; each NUL gets its own replacement
-                self.insert_text_element(&Token::Text {
+                self.insert_text_element(&mut Token::Text {
                     text: CHAR_REPLACEMENT.to_string().repeat(value.chars().count()),
                     location: loc,
                 });
             }
             Token::Text { .. } if current_token.is_empty_or_white() => {
-                self.insert_text_element(&current_token);
+                self.insert_text_element(&mut current_token);
             }
             Token::Text { .. } => {
-                self.insert_text_element(&current_token);
+                self.insert_text_element(&mut current_token);
 
                 self.frameset_ok = false;
             }

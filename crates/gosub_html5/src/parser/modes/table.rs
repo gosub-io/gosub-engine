@@ -216,7 +216,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     self.foster_parenting = false;
                     self.current_token = tmp;
                 } else {
-                    self.insert_text_element(&Token::Text {
+                    self.insert_text_element(&mut Token::Text {
                         text: pending_chars,
                         location: self.pending_table_character_location,
                     });
