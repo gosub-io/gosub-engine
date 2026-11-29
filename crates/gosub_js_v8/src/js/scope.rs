@@ -365,8 +365,8 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
                 message,
                 position,
             }),
-            // a native returned `Err` with nothing pending, which a binding cannot do
-            // without dropping a `Thrown` it got from a call that failed
+            // a native returned `Err` with nothing pending (`Thrown::pending` is public):
+            // caught as an exception whose value is `undefined`
             (None, None) => Err(Caught::Exception {
                 value: v8::undefined(&self.0).into(),
                 message: "Uncaught exception (none was pending)".to_owned(),
