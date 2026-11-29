@@ -1104,6 +1104,38 @@ fn an_outside_marker_image_sits_on_a_tables_first_baseline() {
     }
 }
 
+/// The marker's own line (its white-space and font) does not move the image off the table's first
+/// baseline: the strut that line gets stays out of the image's box.
+#[test]
+fn an_outside_marker_image_on_a_table_ignores_the_markers_own_line() {
+    let dot = png(12, 10);
+    for marker in [
+        "",
+        "white-space: normal",
+        "white-space: nowrap",
+        "white-space: normal; font-size: 30px",
+        "font-size: 6px",
+        "white-space: nowrap; font-size: 6px",
+    ] {
+        let html = format!(
+            r#"<head><style>li::marker {{ {marker} }}</style></head><body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="padding: 7px">first</td><td id="cell2">x</td></tr></table></li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "cell", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{marker}: image"));
+        let bottom = image.y + image.height;
+        let lowest = laid
+            .cells
+            .iter()
+            .map(|cell| cell.y + cell.height)
+            .fold(f64::MIN, f64::max);
+        assert!(
+            close(bottom, lowest),
+            "li::marker {{ {marker} }}: image bottom {bottom}, expected {lowest}; cells {:?}",
+            laid.cells
+        );
+    }
+}
+
 /// The same inside an outer table's cell, where the inner table is laid out after the outer one,
 /// and after a relayout of the same tree.
 #[test]
