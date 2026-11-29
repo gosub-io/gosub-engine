@@ -47,7 +47,7 @@ impl NaturalSize {
         Self {
             width: Some(width),
             height: Some(height),
-            ratio: (width > 0.0 && height > 0.0).then(|| width / height),
+            ratio: (width > 0.0 && height > 0.0).then_some(width / height),
         }
     }
 

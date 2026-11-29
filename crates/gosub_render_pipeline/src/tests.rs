@@ -5855,6 +5855,7 @@ mod rendertree_from_engine {
     /// makes a line.
     #[test]
     fn a_line_of_nothing_has_no_height() {
+        const LINE: f64 = -1.0;
         let cases = [
             ("empty anchor", r#"<div id="p"><a name="x"></a></div>"#, 0.0),
             ("empty span", r#"<div id="p"><span></span></div>"#, 0.0),
@@ -5879,39 +5880,45 @@ mod rendertree_from_engine {
             (
                 "before a block",
                 r#"<div id="p"><span></span><p style="margin: 0">x</p></div>"#,
-                22.0,
+                LINE,
             ),
             (
                 "after a block",
                 r#"<div id="p"><p style="margin: 0">x</p><span></span></div>"#,
-                22.0,
+                LINE,
             ),
-            ("after a break", r#"<div id="p">x<br><span></span></div>"#, 22.0),
+            ("after a break", r#"<div id="p">x<br><span></span></div>"#, LINE),
             (
                 "span with padding",
                 r#"<div id="p"><span style="padding-left: 1px"></span></div>"#,
-                22.0,
+                LINE,
             ),
             (
                 "span with a border",
                 r#"<div id="p"><span style="border-left: 1px solid"></span></div>"#,
-                22.0,
+                LINE,
             ),
             (
                 "empty inline-block",
                 r#"<div id="p"><span style="display: inline-block"></span></div>"#,
-                22.0,
+                LINE,
             ),
             (
                 "preserved space",
                 r#"<div id="p" style="white-space: pre"><span> </span></div>"#,
-                22.0,
+                LINE,
             ),
-            ("a letter", r#"<div id="p"><span>x</span></div>"#, 22.0),
+            ("a letter", r#"<div id="p"><span>x</span></div>"#, LINE),
         ];
+        // One line of the block's font, whatever font `sans-serif` is here.
+        let html = |p: &str| format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#);
+        let [line] = border_boxes(&html(r#"<div id="p">x</div>"#), &["p"])[..] else {
+            unreachable!()
+        };
+        assert!(line.height > 0.0);
         for (what, p, expected) in cases {
-            let html = format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#);
-            let [p] = border_boxes(&html, &["p"])[..] else {
+            let expected = if expected == LINE { line.height } else { expected };
+            let [p] = border_boxes(&html(p), &["p"])[..] else {
                 unreachable!()
             };
             assert!(
@@ -5953,6 +5960,66 @@ mod rendertree_from_engine {
         ] {
             let got = height(inner);
             assert!((got - 40.0).abs() < 0.5, "{what}: 40 tall, got {got}");
+        }
+    }
+
+    /// The strut's descent reaches below a box on the baseline, but it is the line's: the box's
+    /// margin box (what a hit region covers) ends at its own CSS margin.
+    #[test]
+    fn the_strut_leaves_a_box_its_own_margin() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        for (what, inline, margins) in [
+            (
+                "inline-block",
+                r#"<span id="b" style="display: inline-block; width: 10px; height: 10px; margin: 3px"></span>"#,
+                6.0,
+            ),
+            (
+                "checkbox",
+                r#"<input id="b" type="checkbox" style="margin: 2px 0 5px">"#,
+                7.0,
+            ),
+        ] {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 40px">{inline}</div></body></html>"#
+            );
+            let rt = parse_to_rendertree(&html);
+            let doc = rt.doc.clone();
+            let tree = TaffyLayouter::new().layout(
+                rt,
+                Some(crate::common::geo::Dimension {
+                    width: 800.0,
+                    height: 600.0,
+                }),
+                1.0,
+            );
+            let boxes = |id: &str| {
+                let el = tree
+                    .arena
+                    .values()
+                    .find(|el| {
+                        doc.get_node_by_id(el.dom_node_id).is_some_and(|n| match n.node_type {
+                            crate::common::document::node::NodeType::Element(ref d) => {
+                                d.attributes.get("id").is_some_and(|v| v == id)
+                            }
+                            _ => false,
+                        })
+                    })
+                    .expect("laid out");
+                (el.box_model.border_box, el.box_model.margin_box)
+            };
+            let ((line, _), (border, margin)) = (boxes("p"), boxes("b"));
+            assert!(
+                line.height > border.height + margins + 5.0,
+                "{what}: the strut reaches below it, line {} tall",
+                line.height
+            );
+            assert!(
+                (margin.height - (border.height + margins)).abs() < 0.5,
+                "{what}: margin box {} tall, got {margin:?} around {border:?}",
+                border.height + margins
+            );
         }
     }
 

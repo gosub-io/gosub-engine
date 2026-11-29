@@ -1951,7 +1951,16 @@ impl TaffyLayouter {
             log::warn!("Failed to get taffy layout for node {:?}", taffy_node_id);
             return;
         };
-        let layout = *layout;
+        let mut layout = *layout;
+        // Baseline alignment moves a box down through its top margin, and the strut reaches
+        // below it through its bottom one. Both are the line's, not the box's: its margin box (a
+        // hit region, say) is its CSS margin around its border box.
+        if let Some((css_margin_top, _)) = self.baseline_shifts.get(taffy_node_id) {
+            layout.margin.top = *css_margin_top;
+        }
+        if let Some((css_margin_bottom, _)) = self.strut_extents.get(taffy_node_id) {
+            layout.margin.bottom = *css_margin_bottom;
+        }
 
         // The anonymous flex container wrapping this node *is* its line box.
         let line_box_width = self
