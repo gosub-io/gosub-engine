@@ -1,0 +1,339 @@
+//! The hierarchy of `main.rs` and `gosub_js_api`'s `console` on V8, driven from scripts.
+//! As in `gosub_js_v8`'s trait tests, each check is generic over the runtime and called
+//! here with V8.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js_api::console::ConsoleObject;
+use gosub_js_v8::V8;
+
+use crate::console::Lines;
+use crate::{Element, Node, NodeData};
+
+fn realm<R: Runtime>() -> R::Realm {
+    R::init(&ProcessOptions {
+        jitless: true,
+        single_threaded: true,
+        flags: vec!["--expose-gc".to_owned()],
+    });
+    match R::Realm::new(&RealmOptions::default()) {
+        Ok(realm) => realm,
+        Err(err) => panic!("no realm: {err}"),
+    }
+}
+
+fn origin() -> ScriptOrigin {
+    ScriptOrigin {
+        url: "test.js".to_owned(),
+        ..Default::default()
+    }
+}
+
+fn yes<R: Runtime>(s: &mut R::Scope<'_>, code: &str) -> bool {
+    match s.try_catch(|s| s.evaluate(code, &origin())) {
+        Ok(value) => s.to_boolean(value),
+        Err(Caught::Exception { message, .. }) => panic!("{code}: {message}"),
+        Err(Caught::Terminated(ended)) => panic!("{code}: {ended}"),
+    }
+}
+
+/// The message of the exception `code` throws, as `TypeError: ...`.
+fn thrown<R: Runtime>(s: &mut R::Scope<'_>, code: &str) -> String {
+    match s.try_catch(|s| s.evaluate(code, &origin())) {
+        Ok(_) => panic!("{code}: did not throw"),
+        Err(Caught::Exception { message, .. }) => message.trim_start_matches("Uncaught ").to_owned(),
+        Err(Caught::Terminated(ended)) => panic!("{code}: {ended}"),
+    }
+}
+
+macro_rules! check {
+    ($s:expr, $($code:expr),+ $(,)?) => {{
+        $(assert!(yes::<R>($s, $code), "{}", $code);)+
+    }};
+}
+
+macro_rules! throws {
+    ($s:expr, $($code:expr => $message:expr),+ $(,)?) => {{
+        $(assert_eq!(thrown::<R>($s, $code), $message, "{}", $code);)+
+    }};
+}
+
+fn put<'s, R: Runtime>(s: &mut R::Scope<'s>, name: &str, value: R::Value<'s>) {
+    let global = s.global();
+    if s.set(global, name, value).is_err() {
+        panic!("could not set {name}");
+    }
+}
+
+/// Puts `Node`, `Element`, an element `e` named `div` and a node `n` on the global.
+fn dom<R: Runtime>(s: &mut R::Scope<'_>) {
+    let (Ok(node), Ok(element)) = (s.constructor::<Node>(), s.constructor::<Element>()) else {
+        panic!("no interface objects");
+    };
+    put::<R>(s, "Node", node.into());
+    put::<R>(s, "Element", element.into());
+    let (Ok(e), Ok(n)) = (
+        s.new_instance::<Element>(NodeData::new("div")),
+        s.new_instance::<Node>(NodeData::new("text")),
+    ) else {
+        panic!("no instances");
+    };
+    put::<R>(s, "e", e.into());
+    put::<R>(s, "n", n.into());
+}
+
+fn check_inheritance<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        check!(
+            s,
+            "Object.getPrototypeOf(Element.prototype) === Node.prototype",
+            "Object.getPrototypeOf(Element) === Node",
+            "e instanceof Element && e instanceof Node",
+            "n instanceof Node && !(n instanceof Element)",
+            // an inherited member is on the parent's prototype only, and works on the child
+            "!Element.prototype.hasOwnProperty('nodeName') && e.nodeName === 'div'",
+            "e.hasAttributes() === false && n.hasAttributes() === false",
+            "Object.prototype.toString.call(e) === '[object Element]'",
+            // constants, on the interface object and the prototype, and inherited
+            "Node.ELEMENT_NODE === 1 && Node.prototype.ELEMENT_NODE === 1 && Node.LEGACY === true",
+            "Element.ELEMENT_NODE === 1 && e.ELEMENT_NODE === 1 && !Element.hasOwnProperty('ELEMENT_NODE')",
+            "!Object.getOwnPropertyDescriptor(Node, 'ELEMENT_NODE').writable",
+            "(Node.ELEMENT_NODE = 5, Node.ELEMENT_NODE === 1)",
+        );
+        // Node has no constructor
+        throws!(
+            s,
+            "new Node()" => "TypeError: Illegal constructor",
+        );
+    });
+}
+
+fn check_attributes<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        check!(
+            s,
+            "e.id === '' && (e.id = 'main', e.id === 'main')",
+            "e.id = 7, e.id === '7'",
+            // readonly: no setter, sloppy writes are ignored
+            "Object.getOwnPropertyDescriptor(Node.prototype, 'nodeName').set === undefined",
+            "(e.nodeName = 'x', e.nodeName === 'div')",
+            "(e.tagName = 'x', e.tagName === 'div')",
+            // [LegacyUnforgeable] is on the instance
+            "e.hasOwnProperty('tagName') && !Element.prototype.hasOwnProperty('tagName')",
+            // nullable
+            "e.type === null && (e.type = 'button', e.type === 'button')",
+            "(e.type = null, e.type === 'button')",
+            // and strict ones throw
+            "(() => { 'use strict'; try { e.nodeName = 'x' } catch (x) { return x instanceof TypeError } })()",
+        );
+        throws!(
+            s,
+            "e.type = ''" => "TypeError: empty type",
+            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').set.call(e)" =>
+                "TypeError: Element.id setter: at least 1 argument required",
+        );
+    });
+}
+
+fn check_receivers<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        check!(
+            s,
+            "Object.getOwnPropertyDescriptor(Node.prototype, 'nodeName').get.call(e) === 'div'",
+        );
+        throws!(
+            s,
+            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').get.call(n)" => "TypeError: Illegal invocation",
+            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').get.call({})" => "TypeError: Illegal invocation",
+            "Element.prototype.setAttribute.call(undefined, 'a', 'b')" => "TypeError: Illegal invocation",
+            "Object.create(Element.prototype).id" => "TypeError: Illegal invocation",
+            "Node.prototype.hasAttributes.call(1)" => "TypeError: Illegal invocation",
+        );
+    });
+}
+
+fn check_arguments<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        check!(
+            s,
+            // length counts the required arguments
+            "Element.prototype.setAttribute.length === 2 && Element.prototype.toggleAttribute.length === 1",
+            "Element.prototype.cloneNode.length === 0 && Element.prototype.append.length === 0",
+            "Element.prototype.before.length === 1 && Element.prototype.insertBefore.length === 2",
+            // DOMString from a number and from an object; a nullable result
+            "(e.setAttribute('x', 4), e.getAttribute('x') === '4')",
+            "(e.setAttribute('o', { toString() { return 'made' } }), e.getAttribute('o') === 'made')",
+            "e.getAttribute('y') === null",
+            // optional: missing and undefined are None
+            "e.toggleAttribute('hidden') === true && e.toggleAttribute('hidden', undefined) === false",
+            "e.toggleAttribute('hidden', 1) === true && e.toggleAttribute('hidden', null) === false",
+            // optional with a default
+            "e.cloneNode() === 'div deep=false' && e.cloneNode(undefined) === 'div deep=false'",
+            "e.cloneNode(1) === 'div deep=true'",
+            "e.describe() === 'none 3' && e.describe('x', 7) === 'x 7'",
+            // variadic
+            "e.append() === 0 && e.append(null, 'x', e) === 3",
+            "e.before('x') === 'x' && e.before('x', 2, true) === 'x,2,true'",
+            // object and callback handles, and a nullable object
+            "e.adopt(e) === e",
+            "(() => { const f = () => {}; return e.addListener(f) === f })()",
+            "e.insertBefore(e, null) === null && e.insertBefore(e, undefined) === null",
+            "e.insertBefore(e, e) === e",
+        );
+        throws!(
+            s,
+            "e.setAttribute('x')" => "TypeError: Element.setAttribute: at least 2 arguments required",
+            "e.adopt('x')" => "TypeError: Element.adopt: argument 1 is not an object",
+            "e.addListener({})" => "TypeError: Element.addListener: argument 1 is not a function",
+            "e.insertBefore(e, 1)" => "TypeError: Element.insertBefore: argument 2 is not an object",
+            // ToString throws: the exception is the script's
+            "e.before('x', { toString() { throw new RangeError('no') } })" => "RangeError: no",
+        );
+        check!(
+            s,
+            "(() => { try { e.setAttribute('x', Symbol()) } catch (x) { return x instanceof TypeError } })()",
+        );
+    });
+}
+
+fn check_errors_statics_and_same_object<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        // an `Err` is the exception
+        check!(
+            s,
+            "(() => { try { e.closest('>') } catch (x) { return x instanceof SyntaxError } })()",
+        );
+        throws!(s, "e.closest('>')" => "SyntaxError: not a selector");
+
+        // statics are on the interface object, and need no receiver
+        check!(
+            s,
+            "Element.isValidName('a') === true && Element.isValidName('') === false",
+            "(() => { const f = Element.isValidName; return f('a') })()",
+            "!('isValidName' in Element.prototype) && !('isValidName' in e)",
+            "(Element.defaultName = 'span', Element.defaultName === 'span')",
+            "(() => { const c = Element.created; Element.created = 99; return Element.created === c })()",
+            "Object.getOwnPropertyDescriptor(Element, 'created').set === undefined",
+        );
+        throws!(
+            s,
+            "Element.isValidName()" => "TypeError: Element.isValidName: at least 1 argument required",
+        );
+
+        // [SameObject]: one object per instance, kept by the instance across a collection
+        check!(
+            s,
+            "typeof e.style === 'object' && e.style === e.style",
+            "e.style !== new Element('a').style",
+            "(e.style.mark = 1, gc(), e.style.mark === 1)",
+        );
+    });
+}
+
+fn check_constructor<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        dom::<R>(s);
+        check!(
+            s,
+            "Element.length === 1 && Element.name === 'Element'",
+            "(() => { const c = Element.created; const x = new Element('section'); \
+               return x.tagName === 'section' && Element.created === c + 1 })()",
+            "Object.getPrototypeOf(new Element('a')) === Element.prototype",
+            // new.target: a JS subclass gets its own prototype
+            "(() => { class Custom extends Element { hi() { return 'hi ' + this.tagName } } \
+               const c = new Custom('p'); \
+               return Object.getPrototypeOf(c) === Custom.prototype && c instanceof Element && c.hi() === 'hi p' })()",
+            "Object.getPrototypeOf(Reflect.construct(Element, ['a'], Object)) === Object.prototype",
+            "(() => { try { Element('x') } catch (x) { return x instanceof TypeError } })()",
+        );
+        throws!(
+            s,
+            "new Element()" => "TypeError: Element constructor: at least 1 argument required",
+        );
+    });
+}
+
+fn check_console<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let Ok(console) = s.new_instance::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
+        else {
+            panic!("no console");
+        };
+        put::<R>(s, "console", console.into());
+
+        check!(
+            s,
+            "['log', 'warn', 'error', 'info', 'debug'].forEach(level => console[level]('hello', 2, true)), true",
+            "console.log(), console.log({ toString() { return 'obj' } }), true",
+            "console.count(), console.count(undefined), console.count('x'), true",
+            // assert() is assert(false); one that holds does not look at its data
+            "console.assert(), console.assert(true, 'x'), console.assert(0, 'x'), true",
+            "console.assert(true, Symbol()), true",
+            "console.log.length === 0 && console.assert.length === 0",
+            "(() => { try { console.assert(false, Symbol()) } catch (x) { return x instanceof TypeError } })()",
+        );
+        throws!(
+            s,
+            "const log = console.log; log('x')" => "TypeError: Illegal invocation",
+        );
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "[log] hello 2 true",
+                "[warn] hello 2 true",
+                "[error] hello 2 true",
+                "[info] hello 2 true",
+                "[debug] hello 2 true",
+                "[log] obj",
+                "[count] default: 1",
+                "[count] default: 2",
+                "[count] x: 1",
+                "[assert] Assertion failed",
+                "[assert] Assertion failed: x",
+            ]
+        );
+    });
+}
+
+#[test]
+fn v8_inheritance_and_constants() {
+    check_inheritance::<V8>();
+}
+
+#[test]
+fn v8_attributes() {
+    check_attributes::<V8>();
+}
+
+#[test]
+fn v8_wrong_receiver_throws() {
+    check_receivers::<V8>();
+}
+
+#[test]
+fn v8_arguments_convert_as_webidl_says() {
+    check_arguments::<V8>();
+}
+
+#[test]
+fn v8_errors_statics_and_same_object() {
+    check_errors_statics_and_same_object::<V8>();
+}
+
+#[test]
+fn v8_constructor() {
+    check_constructor::<V8>();
+}
+
+#[test]
+fn v8_console() {
+    check_console::<V8>();
+}

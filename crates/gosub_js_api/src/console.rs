@@ -1,8 +1,10 @@
 //! Console api as described by <https://console.spec.whatwg.org/>
+mod binding;
 mod buffer;
 mod formatter;
 mod writable_printer;
 
+pub use crate::console::binding::ConsoleObject;
 use crate::console::formatter::Formatter;
 use cow_utils::CowUtils;
 use std::collections::HashMap;

@@ -1,0 +1,37 @@
+[package]
+name = "gosub_js_macros"
+version = "0.1.0"
+edition = "2021"
+authors = ["Gosub Community <info@gosub.io>"]
+license = "MIT"
+description = "Macros that turn annotated Rust into gosub_js classes"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.6", features = ["full"] }
+
+[dev-dependencies]
+gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
+# path only: gosub_js_api depends on this crate, and cargo drops a dev-dependency without a
+# version when publishing, so the two can be published in order
+gosub_js_api = { path = "../gosub_js_api" }
+gosub_js_v8 = { version = "0.1.2", registry = "gosub", path = "../gosub_js_v8" }
+
+# Mirrors the workspace lints, except unsafe_code: deny, not forbid, so that the unsafe
+# `Trace` impls and `Traced` constructors can allow it where they are (see `gosub_js::gc`).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+mod_module_files = "deny"

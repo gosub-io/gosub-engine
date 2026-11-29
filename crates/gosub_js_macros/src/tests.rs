@@ -1,0 +1,441 @@
+use proc_macro2::TokenStream;
+
+use crate::expand;
+use crate::parse::camel_case;
+
+fn tokens(source: &str) -> TokenStream {
+    match source.parse() {
+        Ok(tokens) => tokens,
+        Err(e) => panic!("bad test input: {e}"),
+    }
+}
+
+/// The expansion, as text.
+fn expansion(attr: &str, item: &str) -> String {
+    expand(tokens(attr), tokens(item)).to_string()
+}
+
+/// Asserts that the expansion fails with `message`, and still holds the block.
+fn fails(attr: &str, item: &str, message: &str) {
+    let out = expansion(attr, item);
+    assert!(out.contains("compile_error"), "expanded without error: {out}");
+    assert!(out.contains(message), "no {message:?} in {out}");
+    assert!(out.contains("impl Element"), "the block is gone: {out}");
+}
+
+#[test]
+fn camel_case_of_rust_names() {
+    assert_eq!(camel_case("tag_name"), "tagName");
+    assert_eq!(camel_case("get_element_by_id"), "getElementById");
+    assert_eq!(camel_case("log"), "log");
+    assert_eq!(camel_case("count_reset"), "countReset");
+    assert_eq!(camel_case("_private"), "private");
+}
+
+#[test]
+fn a_block_expands_and_loses_the_macro_attributes() {
+    let out = expansion(
+        "extends = Node",
+        r#"impl Element {
+            #[attribute]
+            #[legacy_unforgeable]
+            fn id(this: &NodeData) -> String { this.id() }
+            fn set_id(this: &NodeData, value: String) {}
+            #[operation(name = "getAttributeNames")]
+            #[inline]
+            fn attribute_names(this: &NodeData, #[optional] filter: Option<String>, #[variadic] rest: Vec<u32>) {}
+            #[static_operation]
+            fn r#type() -> u32 { 1 }
+            #[constant]
+            const ELEMENT_NODE: u16 = 1;
+        }"#,
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    for attr in [
+        "attribute",
+        "legacy_unforgeable",
+        "operation",
+        "optional",
+        "variadic",
+        "static_operation",
+        "constant",
+    ] {
+        assert!(!out.contains(&format!("# [{attr}")), "#[{attr}] left in {out}");
+    }
+    // other attributes stay
+    assert!(out.contains("# [inline]"), "{out}");
+    assert!(out.contains(r#"("getAttributeNames""#), "{out}");
+    assert!(out.contains(r#"("type""#), "{out}");
+    assert!(out.contains("PARENT"), "{out}");
+    assert!(out.contains("flags : UNFORGEABLE"), "{out}");
+}
+
+#[test]
+fn reserved_extended_attributes_are_errors() {
+    for (attr, idl) in [
+        ("#[ce_reactions]", "CEReactions"),
+        ("#[replaceable]", "Replaceable"),
+        ("#[put_forwards = \"cssText\"]", "PutForwards"),
+        ("#[new_object]", "NewObject"),
+    ] {
+        fails(
+            "",
+            &format!("impl Element {{ #[attribute(readonly)] {attr} fn style(&self) -> u32 {{ 0 }} }}"),
+            &format!("[{idl}] is not supported yet"),
+        );
+    }
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[clamp] x: u8) {} }",
+        "[Clamp] is not supported yet",
+    );
+    fails(
+        "",
+        "impl Element { #[constant] #[replaceable] const X: u8 = 1; }",
+        "[Replaceable] is not supported yet",
+    );
+}
+
+#[test]
+fn overloads_and_duplicates_are_errors() {
+    fails(
+        "",
+        r#"impl Element {
+            #[operation(name = "f")] fn a(&self) {}
+            #[operation(name = "f")] fn b(&self, x: u32) {}
+        }"#,
+        "`f`: overloads are not supported yet",
+    );
+    fails(
+        "",
+        r#"impl Element {
+            #[attribute(readonly)] fn f(&self) -> u32 { 0 }
+            #[operation(name = "f")] fn g(&self) {}
+        }"#,
+        "`f` is defined twice",
+    );
+    fails(
+        "",
+        r#"impl Element {
+            #[constructor] fn a() -> Self { Element }
+            #[constructor] fn b(x: u32) -> Self { Element }
+        }"#,
+        "constructor overloads are not supported yet",
+    );
+}
+
+#[test]
+fn attributes_need_a_setter_or_readonly() {
+    fails(
+        "",
+        "impl Element { #[attribute] fn id(&self) -> String { String::new() } }",
+        "attribute `id` needs a setter `fn set_id`",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute] fn id(&self) -> String { String::new() } \
+         #[operation] fn set_id(&self, v: String) {} }",
+        "an attribute's setter is a plain method",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute] fn id(&self) -> String { String::new() } fn set_id(&self) {} }",
+        "a setter takes the receiver, the scope if it needs it, and one required argument",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute(readonly)] fn id(&self, x: u32) -> u32 { x } }",
+        "an attribute getter takes no arguments",
+    );
+}
+
+#[test]
+fn receivers_are_checked() {
+    fails(
+        "data = NodeData",
+        "impl Element { #[operation] fn f(&self) {} }",
+        "`&self` is the receiver of an interface that is its own data",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&mut self) {} }",
+        "the receiver is `&self`",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f() {} }",
+        "a regular member takes the receiver",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(x: u32) {} }",
+        "the first argument of a regular member is the receiver",
+    );
+    fails(
+        "",
+        "impl Element { #[static_operation] fn f(&self) {} }",
+        "has no receiver",
+    );
+    fails(
+        "",
+        "impl Element { #[constructor] fn f(&self) -> Self { Element } }",
+        "has no receiver",
+    );
+}
+
+#[test]
+fn arguments_are_checked() {
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[optional] a: Option<u32>, b: u32) {} }",
+        "a required argument cannot follow an optional one",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[variadic] a: Vec<u32>, b: u32) {} }",
+        "the variadic argument is the last one",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[variadic] a: u32) {} }",
+        "a #[variadic] argument is a Vec<T>",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[optional] a: u32) {} }",
+        "an #[optional] argument without a default is an Option<T>",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime, T>(&self, s: &mut R::Scope<'s>) {} }",
+        "a member is generic over the runtime only",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s>(&self, s: &mut V8::Scope<'s>) {} }",
+        "a member that takes the scope is generic over the runtime",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self) -> Result<u32, String> { Ok(1) } }",
+        "a member throws with Result<T, Thrown> or JsResult<T>",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] async fn f(&self) {} }",
+        "a member is not async",
+    );
+}
+
+#[test]
+fn extended_attributes_are_checked() {
+    fails(
+        "",
+        "impl Element { #[attribute] #[same_object(cache = c)] fn f(&self) -> u32 { 0 } \
+         fn set_f(&self, v: u32) {} }",
+        "[SameObject] is for readonly regular attributes",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute(readonly)] #[same_object] fn f(&self) -> u32 { 0 } }",
+        "#[same_object(cache = field)]",
+    );
+    fails(
+        "",
+        "impl Element { #[static_operation] #[legacy_unforgeable] fn f() {} }",
+        "[LegacyUnforgeable] is for regular attributes and operations",
+    );
+    fails(
+        "",
+        "impl Element { #[legacy_unforgeable] fn f(&self) {} }",
+        "an extended attribute needs a member",
+    );
+    fails(
+        "",
+        "impl Element { #[constant] const X: &str = \"x\"; }",
+        "a WebIDL constant is a boolean or a number",
+    );
+    fails(
+        "",
+        "impl Element { #[constant] #[legacy_unforgeable] const X: u8 = 1; }",
+        "a constant takes no extended attributes",
+    );
+}
+
+#[test]
+fn interface_arguments_are_checked() {
+    fails("parent = Node", "impl Element {}", "unknown interface argument");
+    let out = expansion("", "impl Display for Element {}");
+    assert!(out.contains("#[interface] goes on an inherent impl block"), "{out}");
+    let out = expansion("", "impl Element<u8> {}");
+    assert!(out.contains("an interface is a named type without parameters"), "{out}");
+}
+
+#[test]
+fn all_errors_are_reported_at_once() {
+    let out = expansion(
+        "",
+        r#"impl Element {
+            #[attribute] fn id(&self) -> String { String::new() }
+            #[operation] #[ce_reactions] fn f(&self) {}
+        }"#,
+    );
+    assert!(out.contains("needs a setter"), "{out}");
+    assert!(out.contains("[CEReactions] is not supported yet"), "{out}");
+}
+
+#[test]
+fn argument_attributes_are_only_for_js_arguments() {
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[clamp] s: &mut R::Scope<'s>) {} }",
+        "the scope is not a JS argument",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[optional] s: &mut R::Scope<'s>) {} }",
+        "the scope is not a JS argument",
+    );
+    fails(
+        "extends = Node",
+        "impl Element { #[operation] fn f(#[variadic] this: &NodeData) {} }",
+        "the receiver is not a JS argument",
+    );
+}
+
+#[test]
+fn a_static_and_a_regular_operation_may_share_a_name_and_nothing_else() {
+    let out = expansion(
+        "",
+        "impl Element { #[operation] fn f(&self) {} #[static_operation(name = \"f\")] fn g() {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    fails(
+        "",
+        "impl Element { #[static_operation] fn f() {} #[static_operation(name = \"f\")] fn g() {} }",
+        "`f`: overloads are not supported yet",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute(readonly)] fn f(&self) -> u32 { 0 } \
+         #[static_attribute(readonly, name = \"f\")] fn g() -> u32 { 0 } }",
+        "`f` is defined twice",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute(readonly)] fn f(&self) -> u32 { 0 } \
+         #[static_operation(name = \"f\")] fn g() {} }",
+        "`f` is defined twice",
+    );
+}
+
+#[test]
+fn a_setter_returns_nothing_and_is_configured_as_its_getter() {
+    fails(
+        "",
+        "impl Element { #[attribute] fn f(&self) -> u32 { 0 } fn set_f(&self, v: u32) -> bool { false } }",
+        "a setter returns nothing",
+    );
+    let out = expansion(
+        "",
+        "impl Element { #[attribute] fn f(&self) -> u32 { 0 } \
+         fn set_f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, v: u32) -> JsResult<()> { Ok(()) } }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    fails(
+        "",
+        "impl Element { #[cfg(test)] #[attribute] fn f(&self) -> u32 { 0 } fn set_f(&self, v: u32) {} }",
+        "a setter is configured as its getter",
+    );
+    let out = expansion(
+        "",
+        "impl Element { #[cfg(test)] #[attribute] fn f(&self) -> u32 { 0 } \
+         #[cfg(test)] fn set_f(&self, v: u32) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+#[test]
+fn a_raw_setter_name_is_the_setter() {
+    let out = expansion(
+        "",
+        "impl Element { #[attribute] fn r#loop(&self) -> u32 { 0 } fn r#set_loop(&self, v: u32) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    fails(
+        "",
+        "impl Element { #[attribute] fn f(&self) -> u32 { 0 } #[operation] fn r#set_f(&self, v: u32) {} }",
+        "an attribute's setter is a plain method, not a member",
+    );
+}
+
+#[test]
+fn the_setter_is_the_one_configured_as_its_getter() {
+    let out = expansion(
+        "",
+        "impl Element { #[cfg(unix)] #[attribute] fn f(&self) -> u32 { 0 } \
+         #[cfg(unix)] fn set_f(&self, v: u32) {} \
+         #[cfg(not(unix))] fn set_f(&self, v: u32) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    fails(
+        "",
+        "impl Element { #[cfg(unix)] #[attribute] fn f(&self) -> u32 { 0 } \
+         #[cfg(windows)] fn set_f(&self, v: u32) {} \
+         #[cfg(not(unix))] fn set_f(&self, v: u32) {} }",
+        "a setter is configured as its getter",
+    );
+}
+
+#[test]
+fn members_of_one_name_clash_only_where_both_are_configured_in() {
+    let out = expansion(
+        "",
+        "impl Element { #[cfg(test)] #[operation(name = \"f\")] fn a(&self) {} \
+         #[cfg(not(test))] #[operation(name = \"f\")] fn b(&self) {} }",
+    );
+    let gated =
+        "# [cfg (all (not (test) , test))] :: std :: compile_error ! (\"`f`: overloads are not supported yet\")";
+    assert!(out.contains(gated), "{out}");
+    assert_eq!(out.matches("compile_error").count(), 1, "{out}");
+    fails(
+        "",
+        "impl Element { #[cfg(test)] #[operation(name = \"f\")] fn a(&self) {} \
+         #[cfg(test)] #[operation(name = \"f\")] fn b(&self) {} }",
+        "`f`: overloads are not supported yet",
+    );
+}
+
+#[test]
+fn same_object_is_for_object_attributes() {
+    for ret in [
+        "bool",
+        "u32",
+        "String",
+        "JsResult<f64>",
+        "Option<String>",
+        "&'static str",
+        "()",
+    ] {
+        fails(
+            "",
+            &format!("impl Element {{ #[attribute(readonly)] #[same_object(cache = c)] fn f(&self) -> {ret} {{ todo!() }} }}"),
+            "[SameObject] is for attributes of an object type, not a primitive",
+        );
+    }
+    let out = expansion(
+        "",
+        "impl Element { #[attribute(readonly)] #[same_object(cache = c)] \
+         fn f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> { todo!() } }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+#[test]
+fn an_interface_type_is_not_named_like_the_runtime_parameter() {
+    let out = expansion("", "impl R { #[operation] fn f(&self) {} }");
+    assert!(out.contains("compile_error"), "{out}");
+    assert!(out.contains("an interface type is not named `R`"), "{out}");
+    let out = expansion("", "impl self::R { #[operation] fn f(&self) {} }");
+    assert!(!out.contains("compile_error"), "{out}");
+}
