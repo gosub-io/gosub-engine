@@ -352,6 +352,11 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
                     &f.sig.output,
                     "[SameObject] is for attributes of an object type, not a primitive",
                 ));
+            } else if returns_option(&f.sig.output) {
+                errors.push(Error::new_spanned(
+                    &f.sig.output,
+                    "[SameObject] is for attributes of an object type, not a nullable one",
+                ));
             }
         }
 
@@ -714,6 +719,21 @@ fn returns_primitive(output: &ReturnType) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Whether a getter returns an `Option`, also through `Result`: a nullable type.
+fn returns_option(output: &ReturnType) -> bool {
+    let ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let mut ty = &**ty;
+    while let Some(inner) = ["Result", "JsResult"]
+        .iter()
+        .find_map(|wrapper| generic_arg(ty, wrapper))
+    {
+        ty = inner;
+    }
+    generic_arg(ty, "Option").is_some()
 }
 
 /// `Some(true)` for `bool`, `Some(false)` for a number type.

@@ -63,11 +63,12 @@
 //!
 //! - `#[legacy_unforgeable]`: `[LegacyUnforgeable]`, through
 //!   [`MemberFlags::unforgeable`](gosub_js::MemberFlags).
-//! - `#[same_object(cache = field)]`: `[SameObject]`. The first object the getter returns
-//!   is kept in `field` of the data, a `Pin<Box<Traced<R>>>` that the data's `Trace`
-//!   reports, and every read returns that object from then on. A getter that reads its own
-//!   attribute before it returns runs again for that read; both reads still get the object
-//!   that was kept first.
+//! - `#[same_object(cache = field)]`: `[SameObject]`, on a readonly attribute of an object
+//!   type, not a primitive or nullable one. The first object the getter returns is kept in
+//!   `field` of the data, a `Pin<Box<Traced<R>>>` that the data's `Trace` reports, and
+//!   every read returns that object from then on. A getter that reads its own attribute
+//!   before it returns runs again for that read; both reads still get the object that was
+//!   kept first.
 //! - Not supported yet, and an error rather than ignored: `#[ce_reactions]`,
 //!   `#[replaceable]`, `#[put_forwards = "..."]`, `#[legacy_lenient_this]`,
 //!   `#[legacy_lenient_setter]`, `#[lenient_setter]`, `#[new_object]`, `#[stringifier]`,

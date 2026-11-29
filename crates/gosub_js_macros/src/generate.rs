@@ -355,15 +355,9 @@ fn native(
             #call;
             ::core::result::Result::Ok(s.undefined())
         },
+        // never nullable: parse rejects an `Option` for [SameObject]
         Role::Getter(Some(_)) => {
-            let value = if method.ret.nullable {
-                quote! {
-                    match ret {
-                        ::core::option::Option::Some(handle) => handle.into(),
-                        ::core::option::Option::None => s.null(),
-                    }
-                }
-            } else if method.ret.handle {
+            let value = if method.ret.handle {
                 quote! { ret.into() }
             } else {
                 quote! { <_ as ::gosub_js::IntoJs<'s, R>>::into_js(ret, s)? }

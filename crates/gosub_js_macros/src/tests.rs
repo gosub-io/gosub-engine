@@ -432,6 +432,30 @@ fn same_object_is_for_object_attributes() {
 }
 
 #[test]
+fn same_object_is_not_for_a_nullable_attribute() {
+    for ret in [
+        "Option<R::Object<'s>>",
+        "JsResult<Option<R::Object<'s>>>",
+        "Result<Option<R::Value<'s>>, Thrown>",
+        "Option<Style>",
+    ] {
+        fails(
+            "",
+            &format!(
+                "impl Element {{ #[attribute(readonly)] #[same_object(cache = c)] \
+                 fn f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>) -> {ret} {{ todo!() }} }}"
+            ),
+            "[SameObject] is for attributes of an object type, not a nullable one",
+        );
+    }
+    let out = expansion(
+        "",
+        "impl Element { #[attribute(readonly)] #[same_object(cache = c)] fn f(&self) -> Style { todo!() } }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+#[test]
 fn an_interface_type_is_not_named_like_the_runtime_parameter() {
     let out = expansion("", "impl R { #[operation] fn f(&self) {} }");
     assert!(out.contains("compile_error"), "{out}");
