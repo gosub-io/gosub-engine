@@ -198,15 +198,24 @@ fn parse_svg_within(
 /// `width`, `height` and `font-size` in the root's `style` win over its attributes.
 fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
     // `em` is the root's own font size, against the initial 16px.
-    let em = root_property(root, "font-size")
-        .and_then(|value| match value.strip_suffix('%') {
-            Some(percent) => percent.trim().parse::<f32>().ok().map(|p| p * 16.0 / 100.0),
-            None => absolute_length(value, 16.0),
+    let em = root_property(root, "font-size", |value| {
+        percentage(value).is_some()
+            || is_length(value)
+            || FONT_SIZE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value))
+    })
+    .and_then(|value| match percentage(value) {
+        Some(percent) => Some(percent * 16.0 / 100.0),
+        None => absolute_length(value, 16.0),
+    })
+    .filter(|em| em.is_finite() && *em > 0.0)
+    .unwrap_or(16.0);
+    let size = |name| {
+        root_property(root, name, |value| {
+            is_length(value) || percentage(value).is_some() || value.eq_ignore_ascii_case("auto")
         })
-        .filter(|em| em.is_finite() && *em > 0.0)
-        .unwrap_or(16.0);
-    let width = root_property(root, "width").and_then(|value| absolute_length(value, em));
-    let height = root_property(root, "height").and_then(|value| absolute_length(value, em));
+        .and_then(|value| absolute_length(value, em))
+    };
+    let (width, height) = (size("width"), size("height"));
     let view_box = root.attribute("viewBox").and_then(|value| {
         let numbers: Vec<f32> = value
             .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -226,16 +235,77 @@ fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
     NaturalSize { width, height, ratio }
 }
 
-/// The root's `name` property: the last declaration of it in its `style`, else the attribute.
-fn root_property<'a>(root: usvg::roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
-    let declared = root.attribute("style").and_then(|style| {
-        style
-            .rsplit(';')
-            .filter_map(|declaration| declaration.split_once(':'))
-            .find(|(property, _)| property.trim().eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim().trim_end_matches("!important").trim_end())
-    });
-    declared.or_else(|| root.attribute(name))
+/// `font-size` keywords: valid, so they win over an earlier declaration, but not lengths.
+const FONT_SIZE_KEYWORDS: [&str; 10] = [
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "larger",
+    "smaller",
+];
+
+/// The CSS-wide keywords, valid for every property. The root of an image has no parent, so each
+/// gives the initial value: `auto` for `width` and `height`, `medium` (16px) for `font-size`.
+const CSS_WIDE_KEYWORDS: [&str; 5] = ["initial", "inherit", "unset", "revert", "revert-layer"];
+
+/// The root's `name` property, as the cascade picks it out of its `style` (css-cascade-4 §6.4):
+/// an `!important` declaration over a normal one, then the last one. A declaration whose value is
+/// neither `valid` nor a CSS-wide keyword is dropped, as a parser drops it. Without one, the
+/// presentation attribute.
+fn root_property<'a>(root: usvg::roxmltree::Node<'a, '_>, name: &str, valid: impl Fn(&str) -> bool) -> Option<&'a str> {
+    let (mut normal, mut important) = (None, None);
+    for (property, value) in root
+        .attribute("style")
+        .unwrap_or("")
+        .split(';')
+        .filter_map(|declaration| declaration.split_once(':'))
+    {
+        if !property.trim().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let value = value.trim();
+        let (value, is_important) = match value.rfind('!') {
+            Some(bang) if value[bang + 1..].trim().eq_ignore_ascii_case("important") => {
+                (value[..bang].trim_end(), true)
+            }
+            _ => (value, false),
+        };
+        if !valid(value) && !CSS_WIDE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value)) {
+            continue;
+        }
+        if is_important {
+            important = Some(value);
+        } else {
+            normal = Some(value);
+        }
+    }
+    important.or(normal).or_else(|| root.attribute(name))
+}
+
+/// The number of a non-negative `<percentage>`, such as `150%`.
+fn percentage(value: &str) -> Option<f32> {
+    value
+        .strip_suffix('%')?
+        .trim_end()
+        .parse::<f32>()
+        .ok()
+        .filter(|p| p.is_finite() && *p >= 0.0)
+}
+
+/// Whether `value` is a valid non-negative length for the cascade, zero included, though only a
+/// positive one gives a natural size ([`absolute_length`]).
+fn is_length(value: &str) -> bool {
+    absolute_length(value, 16.0).is_some()
+        || value
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .trim()
+            .parse::<f32>()
+            .is_ok_and(|n| n == 0.0)
 }
 
 /// A positive length in px, as the root's `width`, `height` or `font-size` gives it, with `em`
@@ -554,10 +624,65 @@ mod tests {
                 format!(r#"<svg {ns} width="10" height="10" style="width: auto" viewBox="0 0 3 1"/>"#),
                 size(None, Some(10.0), Some(3.0)),
             ),
+            // the cascade inside `style`: an invalid declaration is dropped, `!important` wins
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: bogus"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px !important; width: 20px"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px ! IMPORTANT; width: 20px"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 50%"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: huge"/>"#),
+                size(Some(60.0), Some(30.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: large"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: -5px; height: -1%"/>"#),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" viewBox="0 0 3 1" style="width: initial"/>"#),
+                size(None, Some(10.0), Some(3.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: Inherit"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
         ];
         for (svg, expected) in cases {
             assert_eq!(natural(&svg), expected, "{svg}");
         }
+    }
+
+    /// An invalid value is dropped before the cascade picks one, so it cannot win by being
+    /// `!important`. usvg refuses such a document as a whole, so this reads the root directly.
+    #[test]
+    fn an_invalid_important_declaration_does_not_win() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2em" height="1em" style="font-size: -50% !important; font-size: 30px"/>"#;
+        let doc = usvg::roxmltree::Document::parse(svg).unwrap();
+        let expected = NaturalSize {
+            width: Some(60.0),
+            height: Some(30.0),
+            ratio: Some(2.0),
+        };
+        assert_eq!(natural_size(doc.root_element()), expected);
     }
 
     fn has_image_node(tree: &usvg::Tree) -> bool {
