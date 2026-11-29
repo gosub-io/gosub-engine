@@ -38,14 +38,15 @@ pub(crate) struct Interface {
     pub name: String,
     pub extends: Option<Path>,
     pub data: Option<Type>,
-    pub constructor: Option<Method>,
+    /// One, or more under different `#[cfg]`s, which clash where both are configured in.
+    pub constructors: Vec<Method>,
     pub members: Vec<Member>,
-    /// Members of one name under different `#[cfg]`s, which clash only where all of those
-    /// hold: the expansion fails there, not here.
+    /// Members of one name, or constructors, under different `#[cfg]`s, which clash only
+    /// where all of those hold: the expansion fails there, not here.
     pub clashes: Vec<Clash>,
 }
 
-/// Two members of one name, a compile error where both are configured in.
+/// Two members of one name, or two constructors, a compile error where both are configured in.
 pub(crate) struct Clash {
     /// The `#[cfg]`s of both.
     pub cfgs: Vec<Attribute>,
@@ -318,7 +319,8 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
         }
     }
 
-    let mut constructor = None;
+    let mut constructors: Vec<Method> = Vec::new();
+    let mut clashes = Vec::new();
     let mut members = Vec::new();
     let mut setters_used = Vec::new();
 
@@ -365,10 +367,15 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
 
         match marks.kind {
             Kind::Constructor => {
-                if constructor.is_some() {
-                    errors.push(Error::new(marks.span, "constructor overloads are not supported yet"));
+                let message = "constructor overloads are not supported yet";
+                if constructors.iter().any(|other| same_cfgs(&method.cfgs, &other.cfgs)) {
+                    errors.push(Error::new(marks.span, message));
                 } else {
-                    constructor = Some(method);
+                    clashes.extend(constructors.iter().map(|other| Clash {
+                        cfgs: method.cfgs.iter().chain(&other.cfgs).cloned().collect(),
+                        message: message.to_owned(),
+                    }));
+                    constructors.push(method);
                 }
             }
             Kind::Operation => members.push(Member::Operation {
@@ -463,7 +470,7 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
     }
 
     members.extend(constants);
-    let clashes = check_names(&members, &mut errors);
+    clashes.extend(check_names(&members, &mut errors));
     errors.finish()?;
 
     Ok(Interface {
@@ -471,7 +478,7 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
         name,
         extends: args.extends,
         data: args.data,
-        constructor,
+        constructors,
         members,
         clashes,
     })

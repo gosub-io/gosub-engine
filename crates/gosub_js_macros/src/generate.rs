@@ -48,25 +48,31 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
     let mut members = Vec::new();
     let mut statics = Vec::new();
 
-    let constructor = interface.constructor.as_ref().map(|method| {
-        let label = format!("{name} constructor");
-        natives.push(native(
-            &format_ident!("construct"),
-            interface,
-            method,
-            Role::Constructor,
-            &label,
-            &method.cfgs,
-            &mut defaults,
-        ));
-        let length = Literal::u32_unsuffixed(method.length());
-        let cfgs = &method.cfgs;
-        quote! {
-            #(#cfgs)*
-            const CONSTRUCTOR: ::gosub_js::Constructor<R> =
-                ::gosub_js::Constructor::Native { length: #length, call: construct::<R> };
-        }
-    });
+    // more than one only under different #[cfg]s; where two are configured in, a clash
+    // fails the build
+    let constructors: Vec<TokenStream> = interface
+        .constructors
+        .iter()
+        .map(|method| {
+            let label = format!("{name} constructor");
+            natives.push(native(
+                &format_ident!("construct"),
+                interface,
+                method,
+                Role::Constructor,
+                &label,
+                &method.cfgs,
+                &mut defaults,
+            ));
+            let length = Literal::u32_unsuffixed(method.length());
+            let cfgs = &method.cfgs;
+            quote! {
+                #(#cfgs)*
+                const CONSTRUCTOR: ::gosub_js::Constructor<R> =
+                    ::gosub_js::Constructor::Native { length: #length, call: construct::<R> };
+            }
+        })
+        .collect();
 
     for member in &interface.members {
         let (entry, is_static) = match member {
@@ -249,7 +255,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                 type Data = #data;
                 const NAME: &'static str = #name;
                 #parent
-                #constructor
+                #(#constructors)*
                 #members
                 #statics
             }

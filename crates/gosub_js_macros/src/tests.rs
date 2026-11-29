@@ -433,6 +433,40 @@ fn members_of_one_name_clash_only_where_both_are_configured_in() {
 }
 
 #[test]
+fn constructors_clash_only_where_both_are_configured_in() {
+    let out = expansion(
+        "",
+        "impl Element { #[cfg(test)] #[constructor] fn a() -> Self { Element } \
+         #[cfg(not(test))] #[constructor] fn b(x: u32) -> Self { Element } }",
+    );
+    let gated =
+        "# [cfg (all (not (test) , test))] :: std :: compile_error ! (\"constructor overloads are not supported yet\")";
+    assert!(out.contains(gated), "{out}");
+    assert_eq!(out.matches("compile_error").count(), 1, "{out}");
+    // each is bound where it is configured in
+    assert!(out.contains("# [cfg (test)] const CONSTRUCTOR"), "{out}");
+    assert!(out.contains("# [cfg (not (test))] const CONSTRUCTOR"), "{out}");
+    fails(
+        "",
+        "impl Element { #[cfg(test)] #[constructor] fn a() -> Self { Element } \
+         #[cfg(test)] #[constructor] fn b(x: u32) -> Self { Element } }",
+        "constructor overloads are not supported yet",
+    );
+    // one without a #[cfg] clashes wherever the other is configured in
+    let out = expansion(
+        "",
+        "impl Element { #[constructor] fn a() -> Self { Element } \
+         #[cfg(test)] #[constructor] fn b(x: u32) -> Self { Element } }",
+    );
+    assert!(
+        out.contains(
+            "# [cfg (all (test))] :: std :: compile_error ! (\"constructor overloads are not supported yet\")"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
 fn same_object_is_for_object_attributes() {
     for ret in [
         "bool",

@@ -749,6 +749,19 @@ mod probe {
             2
         }
 
+        // and a different constructor in each
+        #[cfg(test)]
+        #[constructor]
+        fn constructor_in_test<R: Runtime>(_n: u32, _m: u32) -> ProbeData<R> {
+            ProbeData::new()
+        }
+
+        #[cfg(not(test))]
+        #[constructor]
+        fn constructor_outside_test<R: Runtime>() -> ProbeData<R> {
+            ProbeData::new()
+        }
+
         #[cfg(test)]
         #[operation]
         fn configured_in<R: Runtime>(this: &ProbeData<R>) -> u32 {
@@ -802,6 +815,7 @@ fn a_member_is_configured_as_its_rust_method_is() {
         ]
     );
     assert_eq!(names(probe.statics), ["same"]);
+    assert!(matches!(probe.constructor, Constructor::Native { length: 2, .. }));
 }
 
 #[test]
