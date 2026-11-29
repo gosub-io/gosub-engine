@@ -1204,21 +1204,6 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         None
     }
 
-    pub fn has_node_id_recursive(&self, parent_id: NodeId, target_node_id: NodeId) -> bool {
-        let Some(parent) = self.arena.node_ref(parent_id) else {
-            return false;
-        };
-        for &child_node_id in parent.children() {
-            if child_node_id == target_node_id {
-                return true;
-            }
-            if self.has_node_id_recursive(child_node_id, target_node_id) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Iterate over all registered nodes with their ids.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &NodeImpl)> {
         self.arena.nodes()
