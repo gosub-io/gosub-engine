@@ -836,6 +836,12 @@ async fn perform_inner(
     if fetch.no_total_body_timeout {
         builder = builder.without_total_body_timeout();
     }
+    if let Some(mode) = fetch.cache_mode {
+        builder = builder.with_cache_mode(mode.mode());
+    }
+    if let Some(max_bytes) = fetch.max_bytes {
+        builder = builder.with_max_bytes(max_bytes);
+    }
     if let Some(body) = fetch.body {
         // Plain bytes: the Content-Type already travelled in the headers.
         builder = builder.with_body(RequestBody::bytes(body));

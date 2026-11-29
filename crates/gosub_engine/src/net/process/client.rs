@@ -50,6 +50,10 @@ pub struct Outbound {
     pub zone: Option<String>,
     /// The page that started the navigation; see `NetFetch::from`.
     pub from: Option<String>,
+    /// The request's cache mode; see `NetFetch::cache_mode`.
+    pub cache_mode: Option<crate::net::process::protocol::CacheModeWire>,
+    /// The most body the requester takes; see `NetFetch::max_bytes`.
+    pub max_bytes: Option<usize>,
 }
 
 impl Outbound {
@@ -71,6 +75,8 @@ impl Outbound {
             identity: None,
             zone: None,
             from: None,
+            cache_mode: None,
+            max_bytes: None,
         }
     }
 }
@@ -1157,6 +1163,8 @@ impl NetProcess {
             identity,
             zone,
             from,
+            cache_mode,
+            max_bytes,
         } = out;
         let permit = tokio::select! {
             _ = cancel.cancelled() => return NetReply::error("cancelled"),
@@ -1208,6 +1216,8 @@ impl NetProcess {
             identity,
             zone,
             from,
+            cache_mode,
+            max_bytes,
         }));
         // The link write can block on a full pipe (bodies can be large), so it
         // runs on a blocking thread rather than a runtime worker.

@@ -175,6 +175,14 @@ pub struct NetFetch {
     /// record of it (`ProtocolRequest::from`).
     #[serde(default)]
     pub from: Option<String>,
+    /// How the request uses the cache (a reload asks past it); `None` is normal caching.
+    /// Without it the network process's fetcher would answer a reload from its cache.
+    #[serde(default)]
+    pub cache_mode: Option<CacheModeWire>,
+    /// The most body the requester takes (`FetchRequest::max_bytes`); `None` leaves the
+    /// fetcher's own limit.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 /// A client identity as it travels: its scope, name, certificate and PKCS#8 key, in DER.
@@ -254,6 +262,42 @@ pub struct RequestContext {
     pub mode: Option<Mode>,
     /// `FetchRequest::destination` as its `Sec-Fetch-Dest` token (`document`, ...).
     pub destination: Option<String>,
+}
+
+/// `gosub_sonar::CacheMode` as it travels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheModeWire {
+    NoStore,
+    Reload,
+    NoCache,
+    ForceCache,
+    OnlyIfCached,
+}
+
+impl CacheModeWire {
+    /// `None` for the default mode, which needs no field.
+    pub fn of(mode: gosub_sonar::CacheMode) -> Option<Self> {
+        use gosub_sonar::CacheMode;
+        match mode {
+            CacheMode::Default => None,
+            CacheMode::NoStore => Some(Self::NoStore),
+            CacheMode::Reload => Some(Self::Reload),
+            CacheMode::NoCache => Some(Self::NoCache),
+            CacheMode::ForceCache => Some(Self::ForceCache),
+            CacheMode::OnlyIfCached => Some(Self::OnlyIfCached),
+        }
+    }
+
+    pub fn mode(self) -> gosub_sonar::CacheMode {
+        use gosub_sonar::CacheMode;
+        match self {
+            Self::NoStore => CacheMode::NoStore,
+            Self::Reload => CacheMode::Reload,
+            Self::NoCache => CacheMode::NoCache,
+            Self::ForceCache => CacheMode::ForceCache,
+            Self::OnlyIfCached => CacheMode::OnlyIfCached,
+        }
+    }
 }
 
 /// `RequestMode` as it travels.

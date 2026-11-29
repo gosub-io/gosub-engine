@@ -83,6 +83,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `MouseScroll { delta_x, delta_y, precise }` | A delta; the engine decides where it lands. A `precise` delta (trackpad, pixel-exact) lands at once; a wheel notch animates. |
 | `KeyDown` / `KeyUp { key, code, modifiers }` | `key` is a `String`; see [Rough edges](#rough-edges). |
 | `QueryHitTest { x, y, token }` | `token` is minted by you and echoed back in `HitTestResult`. The input for a native context menu. |
+| `FetchSource { url, token, reload }` | Fetch `url` for a source view, as the user's own navigation to it would be (cookies, cache), without touching the tab's page or history. `token` is minted by you, unique per tab, and echoed back in `SourceFetched`; subscribe to events before sending. `reload` is `None` for a first look, `Some(ignore_cache)` as for `Reload`. http(s), `file:` and `data:` only. |
 | `TextInput { text }` | Committed text for the focused control: IME output, or the clipboard contents in answer to `PasteRequested`. The only text-input path; there is no per-character command. |
 | `PickerChanged { value }` / `PickerClosed` | Answer `PickerRequested`: the platform picker's value as it moves (sanitised to the control's own form on arrival), and its close. |
 | **Not yet implemented** | |
@@ -115,6 +116,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `ClipboardWrite { text }` / `PasteRequested` | A text control copied or cut `text`: put it on the clipboard. A paste wants the clipboard back as `TextInput`. |
 | `PickerRequested { kind, x, y, width, height, value, min, max, step }` | A colour, date, time, `datetime-local`, month or week input was activated. The engine draws no picker: open the platform's over the control's box (the page's CSS px, like pointer input; see [mobile viewport](#mobile-viewport) for scaling it to the screen) and answer with `PickerChanged` / `PickerClosed`. |
 | `HitTestResult { token, hit }` | Answers `QueryHitTest` with the same token. |
+| `SourceFetched { token, result }` | Answers `FetchSource` with the same token: the status and decoded body of the final response (an error status too), or `Err` for an address that cannot be fetched, an http(s) body over `net.document.max_bytes`, another scheme, a refused `file:` or a failed request. |
 | `FavIconChanged { favicon }` | Raw bytes as served (ICO/PNG/SVG); decode them yourself. Emitted once per committed navigation, and not at all when there is no reachable icon, so keep your placeholder. |
 | `PageScaleChanged { layout_width, layout_height, scale, min_scale, max_scale, user_scalable }` | The page is laid out at another size than the screen you set, and shown at `scale`. Only with [mobile viewport](#mobile-viewport) handling on. |
 | `VisualViewportChanged { scale, offset_x, offset_y, width, height }` | A pinch zoom or a pan while zoomed in moved the part of the page on screen. See [mobile viewport](#mobile-viewport). |

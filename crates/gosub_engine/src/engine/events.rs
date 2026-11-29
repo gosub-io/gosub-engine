@@ -55,6 +55,19 @@ pub enum CursorShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HitTestToken(pub u64);
 
+/// Correlates a [`TabCommand::FetchSource`] with its [`EngineEvent::SourceFetched`]. Chosen by
+/// the embedder; the engine echoes it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceToken(pub u64);
+
+/// What a [`TabCommand::FetchSource`] got back: the status and the decoded body of the final
+/// response, whatever the status.
+#[derive(Debug, Clone)]
+pub struct SourceBody {
+    pub status: u16,
+    pub body: bytes::Bytes,
+}
+
 /// Identifies one download across its progress/finished/failed events. Minted by the
 /// embedder when it starts the download (like [`HitTestToken`]); the engine echoes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -301,6 +314,20 @@ pub enum TabCommand {
         x: f32,
         y: f32,
         token: HitTestToken,
+    },
+    /// Fetch `url` for the embedder to show as source (`view-source:`), with the zone's cookies
+    /// and cache. An http(s), `file:` or `data:` URL is fetched as the user's own navigation to
+    /// it would be, but nothing is committed: the tab keeps its page, history and title. Any
+    /// other scheme is refused.
+    /// Answered with [`EngineEvent::SourceFetched`] carrying the same `token`, which needs to be
+    /// unique per tab only.
+    FetchSource {
+        url: String,
+        token: SourceToken,
+        /// `None` for a first look, which a fresh cached copy may answer. `Some(ignore_cache)`
+        /// for a reload, as [`TabCommand::Reload`]: revalidated with the server, or with
+        /// `ignore_cache` fetched again without validators.
+        reload: Option<bool>,
     },
     /// Test-only: panic the tab worker, to exercise crash containment. Not compiled into
     /// release builds.
@@ -878,6 +905,13 @@ pub enum EngineEvent {
         tab_id: TabId,
         token: HitTestToken,
         hit: HitTestResponse,
+    },
+    /// Answer to [`TabCommand::FetchSource`]. `Err` when nothing came back: an invalid URL, a
+    /// refused or failed request, or an http(s) body over `net.document.max_bytes`.
+    SourceFetched {
+        tab_id: TabId,
+        token: SourceToken,
+        result: Result<SourceBody, String>,
     },
     /// A navigation turned out to be a download (binary content or an attachment). The
     /// navigation itself was cancelled (the page stays); the shell decides what to do and

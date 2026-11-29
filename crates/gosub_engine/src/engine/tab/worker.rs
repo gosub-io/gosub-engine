@@ -2,7 +2,7 @@ use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
 use crate::engine::events::{CursorShape, EngineEvent, NavigationEvent};
-use crate::engine::events::{DownloadOfferId, PendingDownload};
+use crate::engine::events::{DownloadOfferId, PendingDownload, SourceBody};
 use crate::engine::internal_pages::{InternalPages, TabView};
 use crate::engine::resource_pipeline::ResourcePipelines;
 use crate::engine::types::{NavigationId, RequestId};
@@ -1298,6 +1298,93 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.begin_local_load(HtmlSource::Spooled(body), info.url);
     }
 
+    /// Fetch `url` for the embedder's source view and answer with [`EngineEvent::SourceFetched`].
+    ///
+    /// Only http(s), `file:` and `data:` URLs. The request is the one the user's own
+    /// navigation to it would make (same headers, cookies, cache and reach, see
+    /// [`RequestReference::Source`]), buffered, and over http(s) held to
+    /// `net.document.max_bytes`: a larger body is an error rather than a cut-off source.
+    /// `reload` picks the cache mode as [`TabCommand::Reload`] does. Nothing about the tab
+    /// changes: no navigation is announced or committed.
+    fn fetch_source(&mut self, url: String, token: crate::engine::events::SourceToken, reload: Option<bool>) {
+        let tab_id = self.tab_id;
+        let event_tx = self.zone_context.event_tx.clone();
+        let answer = move |result| {
+            let _ = event_tx.send(EngineEvent::SourceFetched { tab_id, token, result });
+        };
+        let Ok(url) = Url::parse(&url) else {
+            return answer(Err(format!("invalid URL: {url}")));
+        };
+        // What a source view can show. The engine's own protocols answer with pages they
+        // build, which have no source of their own to show.
+        if !matches!(url.scheme(), "http" | "https" | "file" | "data") {
+            return answer(Err(format!("no source to show for a {}: address", url.scheme())));
+        }
+
+        let mut headers = HeaderMap::new();
+        if let Some(langs) = &self.services.accept_language {
+            if let Ok(val) = langs.parse() {
+                headers.insert(http::header::ACCEPT_LANGUAGE, val);
+            }
+        }
+        if let Ok(val) = ResourceKind::Document.accept_header().parse() {
+            headers.insert(http::header::ACCEPT, val);
+        }
+
+        let req_id = RequestId::new();
+        REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
+        // Its own key, not the embedder's token: two fetches in flight under one token
+        // would share a routing entry, and the first to finish would take it from the other.
+        static NEXT_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let reference = RequestReference::Source(NEXT_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        self.zone_context
+            .request_reference_map
+            .write()
+            .insert(reference, self.tab_id);
+        let max_bytes = self.zone_context.config_store.get_uint("net.document.max_bytes");
+        let req = FetchRequest::builder(Method::GET, url)
+            .with_reference(REF_REGISTRY.to_net(reference))
+            .with_req_id(req_id)
+            .with_headers(headers)
+            .with_priority(Priority::High)
+            .with_kind(ResourceKind::Document.to_net())
+            .with_initiator(Initiator::Navigation.to_net())
+            .with_streaming(false)
+            .with_auto_decode(true)
+            .with_max_bytes(max_bytes)
+            .with_cache_mode(match reload {
+                None => CacheMode::Default,
+                Some(false) => CacheMode::NoCache,
+                Some(true) => CacheMode::Reload,
+            });
+        let req = navigation(req, None, self.referrer_policy).build();
+
+        let zone_id = self.zone_id;
+        let io_tx = self.zone_context.io_tx.clone();
+        let reference_map = self.zone_context.request_reference_map.clone();
+        let tab_identities = self.zone_context.tab_identities.clone();
+        spawn_named("tab-fetch-source", async move {
+            // Each fetch has its own reference, so what is kept under it would only pile up.
+            let _cleanup = scopeguard(move || {
+                reference_map.write().remove(&reference);
+                tab_identities.forget_document(tab_id, reference);
+            });
+            let result = match submit_to_io(zone_id, Some(tab_id), req, io_tx, None).await {
+                Ok((_handle, rx)) => match rx.await {
+                    Ok(FetchResult::Buffered { meta, body }) => Ok(SourceBody {
+                        status: meta.status,
+                        body,
+                    }),
+                    Ok(FetchResult::Stream { .. }) => Err("the response was streamed, not buffered".into()),
+                    Ok(FetchResult::Error(e)) => Err(e.to_string()),
+                    Err(_) => Err("fetch channel closed".into()),
+                },
+                Err(e) => Err(format!("submit failed: {e}")),
+            };
+            answer(result);
+        });
+    }
+
     /// Save a download to `target_path`: an accepted offer's spooled body (moved into place
     /// once it is all written), or `url` fetched through the zone fetcher and streamed to the
     /// file (save-link-as), with progress/finished/failed events carrying `id`. Either runs on
@@ -1692,6 +1779,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 offer,
             } => {
                 self.start_download(id, url, target_path, offer);
+                ControlFlow::Continue
+            }
+            TabCommand::FetchSource { url, token, reload } => {
+                self.fetch_source(url, token, reload);
                 ControlFlow::Continue
             }
             #[cfg(test)]
