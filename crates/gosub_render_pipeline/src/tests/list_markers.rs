@@ -391,3 +391,835 @@ fn the_type_attribute_sets_the_style() {
     // A hint loses to any author rule.
     assert_eq!(marker_text(&a, "css").as_deref(), Some("\u{25E6} "));
 }
+
+/// The parts of the marker of the element with this `id`: "image", "space" and "text".
+fn marker_parts(a: &GosubDocumentAdapter<Config>, id: &str) -> Vec<&'static str> {
+    use crate::common::document::pipeline_doc::{is_marker_image, is_marker_space, is_marker_text};
+    let marker = marker_of(a, id).expect("marker");
+    a.children(marker)
+        .into_iter()
+        .map(|part| {
+            if is_marker_image(part) {
+                "image"
+            } else if is_marker_space(part) {
+                "space"
+            } else if is_marker_text(part) {
+                "text"
+            } else {
+                "other"
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_marker_image_comes_with_a_space_and_keeps_its_text() {
+    use crate::common::document::pipeline_doc::is_marker_image;
+    let a = adapter(
+        r#"<style>
+            ul { list-style-image: url(dot.png) }
+            #none { list-style-type: none }
+            #content::marker { content: "x " }
+            #off { list-style-image: none }
+        </style>
+        <ul><li id="image">a</li><li id="none">b</li><li id="content">c</li><li id="off">d</li></ul>"#,
+    );
+    assert_eq!(marker_parts(&a, "image"), ["image", "space", "text"]);
+    let image = a.children(marker_of(&a, "image").expect("marker"))[0];
+    assert!(is_marker_image(image));
+    assert_eq!(a.marker_image(image).as_deref(), Some("dot.png"));
+    assert_eq!(marker_text(&a, "image").as_deref(), Some(" "), "the space comes first");
+
+    // With no type to fall back on, the marker is there for the image alone.
+    assert_eq!(marker_parts(&a, "none"), ["image", "space"]);
+    // `content` on the marker wins over the image (css-lists-3 §3.3).
+    assert_eq!(marker_parts(&a, "content"), ["text"]);
+    assert_eq!(marker_text(&a, "content").as_deref(), Some("x "));
+    assert_eq!(marker_parts(&a, "off"), ["text"]);
+    // The text and the image's nodes are anonymous boxes of the marker.
+    let marker = marker_of(&a, "image").expect("marker");
+    for part in a.children(marker) {
+        assert_eq!(a.parent(part), Some(marker));
+    }
+}
+
+/// A `width` x `height` opaque PNG as a data URL.
+fn png(width: u32, height: u32) -> String {
+    use base64::Engine;
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            &vec![255; (width * height * 4) as usize],
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("encode");
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// What a laid-out list item shows: its marker's image and its marker's text (`None` when that
+/// part has no box), and the first piece of its own text.
+struct Laid {
+    image: Option<crate::common::geo::Rect>,
+    marker_text: Option<crate::common::geo::Rect>,
+    text: crate::common::geo::Rect,
+    /// The content boxes of the elements with id `cell` and `cell2`, those there are.
+    cells: Vec<crate::common::geo::Rect>,
+}
+
+/// Lay `html` out in an 800x600 viewport, with images fetched in place when `loaded` and in the
+/// background (so not yet there) otherwise.
+fn lay_out(html: &str, id: &str, text_in: &str, loaded: bool) -> Laid {
+    use crate::common::document::pipeline_doc::{is_marker_image, pseudo_owner};
+    use crate::common::geo::Dimension;
+    use crate::common::media::MediaStore;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::{CanLayout as _, ElementContext};
+    use crate::rendertree_builder::tree::RenderTree;
+
+    let a = adapter(html);
+    let item = element(&a, id);
+    let text_parent = element(&a, text_in);
+    let cells: Vec<_> = ["cell", "cell2"]
+        .into_iter()
+        .filter(|id| html.contains(&format!(r#"id="{id}""#)))
+        .map(|id| element(&a, id))
+        .collect();
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(loaded);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+    let first = |pred: &dyn Fn(&crate::layouter::LayoutElementNode) -> bool| {
+        tree.arena
+            .values()
+            .filter(|el| pred(el))
+            .map(|el| el.box_model.border_box)
+            .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+    };
+    let of_marker = |el: &crate::layouter::LayoutElementNode| pseudo_owner(el.dom_node_id) == Some(item);
+    let is_text = |el: &crate::layouter::LayoutElementNode| matches!(el.context, ElementContext::Text(_));
+    let image = first(&|el| {
+        is_marker_image(el.dom_node_id)
+            && of_marker(el)
+            && matches!(el.context, ElementContext::Image(_) | ElementContext::Svg(_))
+    });
+    let marker_text = first(&|el| {
+        crate::common::document::pipeline_doc::is_marker_text(el.dom_node_id) && of_marker(el) && is_text(el)
+    });
+    let text = first(&|el| {
+        is_text(el)
+            && pseudo_owner(el.dom_node_id).is_none()
+            && tree.render_tree.doc.parent(el.dom_node_id) == Some(text_parent)
+    })
+    .expect("the item's text is laid out");
+    let cells = cells
+        .iter()
+        .filter_map(|cell| tree.arena.values().find(|el| el.dom_node_id == *cell))
+        .map(|el| el.box_model.content_box)
+        .collect();
+    Laid {
+        image,
+        marker_text,
+        text,
+        cells,
+    }
+}
+
+/// How far below the top of a line's text the bottom of a `width` x `height` inline image on
+/// that line sits, in a `font_size` px font: where an image on the text's baseline ends.
+fn baseline_below_text_top(font_size: f64, width: u32, height: u32) -> f64 {
+    let html = format!(
+        r#"<body style="margin: 0"><p id="p" style="margin: 0; font-size: {font_size}px"><img id="img" src="{}">first item</p></body>"#,
+        png(width, height)
+    );
+    let laid = lay_out_image(&html, "img", "p");
+    laid.0.y + laid.0.height - laid.1.y
+}
+
+/// The border box of the `<img>` with id `img` and of the first text in `text_in`.
+fn lay_out_image(html: &str, img: &str, text_in: &str) -> (crate::common::geo::Rect, crate::common::geo::Rect) {
+    use crate::common::geo::Dimension;
+    use crate::common::media::MediaStore;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::{CanLayout as _, ElementContext};
+    use crate::rendertree_builder::tree::RenderTree;
+    let a = adapter(html);
+    let img = element(&a, img);
+    let text_parent = element(&a, text_in);
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(true);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+    let image = tree
+        .arena
+        .values()
+        .find(|el| el.dom_node_id == img)
+        .expect("the img is laid out")
+        .box_model
+        .border_box;
+    let text = tree
+        .arena
+        .values()
+        .filter(|el| {
+            matches!(el.context, ElementContext::Text(_))
+                && tree.render_tree.doc.parent(el.dom_node_id) == Some(text_parent)
+        })
+        .map(|el| el.box_model.border_box)
+        .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+        .expect("the text is laid out");
+    (image, text)
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.5
+}
+
+fn list(list_style: &str, item_style: &str, item: &str) -> String {
+    format!(
+        r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; {list_style}"><li id="item" style="{item_style}">{item}</li></ul></body>"#
+    )
+}
+
+/// The marker's image ends one space before the item's border edge, at its natural size, with
+/// its bottom on the item's first baseline. Each case: the item's style, its font size, where its
+/// border box starts, and where its text starts. The list's content edge is at 40px.
+#[test]
+fn an_outside_marker_image_hangs_on_the_first_baseline() {
+    let cases = [
+        ("", 16.0, 40.0, 40.0),
+        ("padding-top: 7px", 16.0, 40.0, 40.0),
+        ("border-top: 3px solid; border-left: 4px solid", 16.0, 40.0, 44.0),
+        ("padding-left: 10px; font-size: 30px", 30.0, 40.0, 50.0),
+        ("margin-left: 20px; padding-left: 10%", 16.0, 60.0, 136.0),
+        (
+            "box-sizing: border-box; width: 300px; padding: 5px 6px",
+            16.0,
+            40.0,
+            46.0,
+        ),
+    ];
+    for (style, font_size, edge, text_x) in cases {
+        let laid = lay_out(
+            &list(&format!("list-style-image: url({})", png(12, 10)), style, "first item"),
+            "item",
+            "item",
+            true,
+        );
+        let image = laid.image.unwrap_or_else(|| panic!("{style}: the image is laid out"));
+        assert!(laid.marker_text.is_none(), "{style}: no bullet next to the image");
+        assert_eq!(
+            (image.width, image.height),
+            (12.0, 10.0),
+            "{style}: at its natural size"
+        );
+        assert!(close(laid.text.x, text_x), "{style}: text at {:?}", laid.text);
+        // One space in the marker's font between image and edge: a few px at 16px.
+        let gap = edge - (image.x + image.width);
+        assert!(
+            gap > font_size / 8.0 && gap < font_size / 2.0,
+            "{style}: one space, not {gap}"
+        );
+        assert!(
+            close(
+                image.y + image.height - laid.text.y,
+                baseline_below_text_top(font_size, 12, 10)
+            ),
+            "{style}: the image's bottom on the baseline: {image:?} {:?}",
+            laid.text
+        );
+    }
+}
+
+/// The first baseline is the item's first line wherever that is: in a block inside it, in a
+/// bigger font than the marker's, or under an image taller than the line.
+#[test]
+fn an_outside_marker_image_follows_the_items_first_line() {
+    let small = png(12, 10);
+    let laid = lay_out(
+        &list(
+            &format!("list-style-image: url({small})"),
+            "",
+            r#"<p id="para" style="margin: 0; font-size: 30px">first<br>second</p>"#,
+        ),
+        "item",
+        "para",
+        true,
+    );
+    let image = laid.image.expect("image");
+    assert!(
+        close(
+            image.y + image.height - laid.text.y,
+            baseline_below_text_top(30.0, 12, 10)
+        ),
+        "on the 30px line's baseline: {image:?} {:?}",
+        laid.text
+    );
+
+    let laid = lay_out(
+        &list(&format!("list-style-image: url({})", png(12, 40)), "", "first item"),
+        "item",
+        "item",
+        true,
+    );
+    let image = laid.image.expect("image");
+    assert_eq!(image.height, 40.0);
+    assert!(
+        close(
+            image.y + image.height - laid.text.y,
+            baseline_below_text_top(16.0, 12, 10)
+        ),
+        "a tall image ends on the baseline too: {image:?} {:?}",
+        laid.text
+    );
+    assert!(image.y < laid.text.y, "and reaches above the line: {image:?}");
+}
+
+/// An inside marker's image starts the first line, on its baseline, and the text follows it and
+/// its space. One taller than the line makes the line taller.
+#[test]
+fn an_inside_marker_image_starts_the_first_line() {
+    for height in [10, 40] {
+        let laid = lay_out(
+            &list(
+                &format!("list-style: url({}) inside", png(12, height)),
+                "",
+                "first item",
+            ),
+            "item",
+            "item",
+            true,
+        );
+        let image = laid.image.expect("image");
+        assert!(laid.marker_text.is_none(), "no bullet next to the image");
+        assert!(close(image.x, 40.0), "{height}: at the line's start: {image:?}");
+        let gap = laid.text.x - (image.x + image.width);
+        assert!(
+            gap > 2.0 && gap < 8.0,
+            "{height}: one space between image and text, not {gap}"
+        );
+        assert!(
+            close(
+                image.y + image.height - laid.text.y,
+                baseline_below_text_top(16.0, 12, height)
+            ),
+            "{height}: on the baseline: {image:?} {:?}",
+            laid.text
+        );
+        // The line starts at 60px and holds all of the image.
+        assert!(image.y > 59.5, "{height}: in the line: {image:?}");
+        if height == 40 {
+            assert!(close(image.y, 60.0), "the tall image sets the line's top: {image:?}");
+        }
+    }
+}
+
+/// Until the image is there, and when it cannot be decoded, the item shows its type's marker.
+#[test]
+fn a_marker_image_that_is_not_there_leaves_the_type_marker() {
+    let bullet = lay_out(&list("", "", "first item"), "item", "item", true)
+        .marker_text
+        .expect("the bullet");
+    let broken = "data:image/png;base64,AAAA";
+    let cases = [
+        (format!("list-style-image: url({})", png(12, 10)), false),
+        (format!("list-style-image: url({broken})"), true),
+        (format!("list-style: url({broken}) inside"), true),
+    ];
+    for (list_style, loaded) in cases {
+        let laid = lay_out(&list(&list_style, "", "first item"), "item", "item", loaded);
+        assert!(laid.image.is_none(), "{list_style}: no image");
+        let text = laid.marker_text.unwrap_or_else(|| panic!("{list_style}: the bullet"));
+        if list_style.contains("inside") {
+            assert!(close(text.x, 40.0), "{list_style}: {text:?}");
+        } else {
+            assert_eq!(text, bullet, "{list_style}: where the bullet always is");
+        }
+    }
+
+    // With no type either, there is nothing to show.
+    let laid = lay_out(
+        &list(&format!("list-style: none url({broken})"), "", "first item"),
+        "item",
+        "item",
+        true,
+    );
+    assert!(laid.image.is_none() && laid.marker_text.is_none());
+    assert!(close(laid.text.x, 40.0));
+}
+
+/// `list-style-type: none` drops the text, not the image.
+#[test]
+fn a_marker_image_shows_without_a_marker_type() {
+    let laid = lay_out(
+        &list(&format!("list-style: none url({})", png(12, 10)), "", "first item"),
+        "item",
+        "item",
+        true,
+    );
+    let image = laid.image.expect("image");
+    assert!(laid.marker_text.is_none());
+    let gap = 40.0 - (image.x + image.width);
+    assert!(gap > 2.0 && gap < 8.0, "the image keeps its space, not {gap}");
+}
+
+/// An SVG is drawn at the size it gives. What it leaves out comes from the default sizing
+/// algorithm against a 1em square (css-lists-3 §3.3, css-images-3 §5.3): a viewBox-only SVG is
+/// fitted into it, one without size or viewBox fills it.
+#[test]
+fn an_svg_marker_image_has_its_own_size_or_one_em() {
+    use base64::Engine;
+    let cases = [
+        (r#"width="14" height="8""#, "", (14.0, 8.0)),
+        (r#"width="48" viewBox="0 0 24 12""#, "", (48.0, 24.0)),
+        (r#"height="10" viewBox="0 0 24 12""#, "", (20.0, 10.0)),
+        (r#"viewBox="0 0 24 24""#, "", (16.0, 16.0)),
+        (r#"viewBox="0 0 24 12""#, "", (16.0, 8.0)),
+        (r#"viewBox="0 0 12 24""#, "", (8.0, 16.0)),
+        (r#"width="100%" height="100%" viewBox="0 0 24 24""#, "", (16.0, 16.0)),
+        ("", "", (16.0, 16.0)),
+        (r#"width="20""#, "", (20.0, 16.0)),
+        (r#"viewBox="0 0 24 24""#, "font-size: 30px", (30.0, 30.0)),
+        (r#"viewBox="0 0 24 24""#, "font-size: 10px", (10.0, 10.0)),
+    ];
+    for (attributes, item_style, expected) in cases {
+        let svg = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" {attributes}><rect width="24" height="24"/></svg>"#
+            ))
+        );
+        let laid = lay_out(
+            &list(&format!("list-style-image: url({svg})"), item_style, "first item"),
+            "item",
+            "item",
+            true,
+        );
+        let image = laid.image.unwrap_or_else(|| panic!("{attributes} {item_style}: image"));
+        assert_eq!((image.width, image.height), expected, "{attributes} {item_style}");
+    }
+}
+
+/// A nested list inherits the image; one that says `none` shows its own bullet again.
+#[test]
+fn a_nested_list_inherits_the_marker_image() {
+    let dot = png(12, 10);
+    let html = |inner: &str| {
+        format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding-left: 40px; list-style-image: url({dot})">
+                <li>outer<ul style="{inner}"><li id="inner">inner</li></ul></li>
+            </ul></body>"#
+        )
+    };
+    let laid = lay_out(&html(""), "inner", "inner", true);
+    assert!(laid.image.is_some() && laid.marker_text.is_none(), "inherited");
+    let laid = lay_out(&html("list-style-image: none"), "inner", "inner", true);
+    assert!(laid.image.is_none() && laid.marker_text.is_some(), "taken away again");
+}
+
+/// The marker's image is painted where it was laid out.
+#[test]
+fn a_marker_image_is_painted() {
+    use crate::common::browser_state::{BrowserState, WireframeState};
+    use crate::common::document::pipeline_doc::is_marker_image;
+    use crate::common::geo::{Dimension, Rect};
+    use crate::common::media::MediaStore;
+    use crate::layering::layer::LayerList;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::CanLayout as _;
+    use crate::painter::commands::brush::Brush;
+    use crate::painter::commands::PaintCommand;
+    use crate::painter::Painter;
+    use crate::rendertree_builder::tree::RenderTree;
+
+    let a = adapter(&list(
+        &format!("list-style-image: url({})", png(12, 10)),
+        "",
+        "first item",
+    ));
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(true);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+    let (id, image) = tree
+        .arena
+        .iter()
+        .find(|(_, el)| is_marker_image(el.dom_node_id))
+        .map(|(id, el)| (*id, el.box_model.border_box))
+        .expect("the marker image is laid out");
+
+    let layer_list = Arc::new(LayerList::new(Arc::new(tree)));
+    let state = BrowserState {
+        visible_layer_list: vec![true; layer_list.layer_ids.read().len()],
+        wireframed: WireframeState::None,
+        debug_hover: false,
+        current_hovered_element: None,
+        show_tilegrid: false,
+        debug_table_cells: false,
+        viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
+        tile_list: None,
+        dpi_scale_factor: 1.0,
+    };
+    let painted: Vec<Rect> = Painter::new(layer_list, None)
+        .paint_element(id, &state)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            PaintCommand::Rectangle(r) if matches!(r.background(), Some(Brush::Image(..))) => Some(r.rect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(painted.len(), 1, "one image: {painted:?}");
+    let r = painted[0];
+    // Snapped to whole pixels.
+    assert!(
+        (r.x - image.x).abs() < 1.0 && (r.y - image.y).abs() < 1.0,
+        "{r:?} for {image:?}"
+    );
+    assert_eq!((r.width.round(), r.height.round()), (12.0, 10.0));
+}
+
+/// `white-space` applies to `::marker` (css-pseudo-4 §3.1.1). Where it collapses the space after
+/// the image, the image still sits on the baseline, outside and inside.
+#[test]
+fn a_marker_image_sits_on_the_baseline_whatever_its_white_space() {
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    for position in ["outside", "inside"] {
+        for white_space in ["pre", "normal", "nowrap", "pre-wrap"] {
+            let laid = lay_out(
+                &format!(
+                    "<style>li::marker {{ white-space: {white_space} }}</style>{}",
+                    list(
+                        &format!("list-style: url({}) {position}", png(12, 10)),
+                        "",
+                        "first item"
+                    )
+                ),
+                "item",
+                "item",
+                true,
+            );
+            let image = laid.image.unwrap_or_else(|| panic!("{position} {white_space}: image"));
+            assert!(
+                close(image.y + image.height - laid.text.y, baseline),
+                "{position} {white_space}: on the baseline: {image:?} {:?}",
+                laid.text
+            );
+        }
+    }
+}
+
+/// A list in a table cell is laid out again with the cell (`relayout_cell`); the marker's image
+/// stays on the item's baseline there. So does the marker of an inline list item, which sits at
+/// the start of its line as an inside one does.
+#[test]
+fn a_marker_image_sits_on_the_baseline_in_a_cell_and_in_an_inline_item() {
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    let dot = png(12, 10);
+    let in_cell = format!(
+        r#"<body style="margin: 0"><table><tr><td><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">first item</li></ul></td></tr></table></body>"#
+    );
+    let inline = list(
+        &format!("list-style-image: url({dot})"),
+        "display: inline list-item",
+        "first item",
+    );
+    for (name, html) in [("cell", in_cell), ("inline item", inline)] {
+        let laid = lay_out(&html, "item", "item", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{name}: image"));
+        assert!(
+            close(image.y + image.height - laid.text.y, baseline),
+            "{name}: on the baseline: {image:?} {:?}",
+            laid.text
+        );
+        if name == "inline item" {
+            assert!(close(image.x, 40.0), "at the line's start: {image:?}");
+        }
+    }
+}
+
+/// Laying the same tree out again, at another width, puts the marker's image where a fresh
+/// layout does: the margin that moves it onto the baseline is not added a second time.
+#[test]
+fn a_relayout_keeps_the_marker_image_on_the_baseline() {
+    use crate::common::document::pipeline_doc::is_marker_image;
+    use crate::common::geo::Dimension;
+    use crate::common::media::MediaStore;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::CanLayout as _;
+    use crate::rendertree_builder::tree::RenderTree;
+
+    let html = list(
+        &format!("list-style-image: url({})", png(12, 10)),
+        "font-size: 30px",
+        "first item that wraps when the list is narrow",
+    );
+    let fresh = |width: f64| {
+        let laid = lay_out_at(&html, width);
+        laid.0.y + laid.0.height
+    };
+    let a = adapter(&html);
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(true);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let mut tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+    let bottom = |tree: &crate::layouter::LayoutTree| {
+        let image = tree
+            .arena
+            .values()
+            .find(|el| is_marker_image(el.dom_node_id))
+            .expect("the marker image is laid out")
+            .box_model
+            .border_box;
+        image.y + image.height
+    };
+    for width in [500.0, 501.0, 300.0, 800.0] {
+        layouter.relayout(&mut tree, Some(Dimension::new(width, 600.0)));
+        assert!(
+            close(bottom(&tree), fresh(width)),
+            "at {width}px: {} after a relayout, {} fresh",
+            bottom(&tree),
+            fresh(width)
+        );
+    }
+}
+
+/// The marker image's border box after a fresh layout of `html` at `width`, and the item's text.
+fn lay_out_at(html: &str, width: f64) -> (crate::common::geo::Rect, crate::common::geo::Rect) {
+    use crate::common::document::pipeline_doc::is_marker_image;
+    use crate::common::geo::Dimension;
+    use crate::common::media::MediaStore;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::{CanLayout as _, ElementContext};
+    use crate::rendertree_builder::tree::RenderTree;
+    let a = adapter(html);
+    let item = element(&a, "item");
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(true);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let tree = layouter.layout(rt, Some(Dimension::new(width, 600.0)), 1.0);
+    let image = tree
+        .arena
+        .values()
+        .find(|el| is_marker_image(el.dom_node_id))
+        .expect("the marker image is laid out")
+        .box_model
+        .border_box;
+    let text = tree
+        .arena
+        .values()
+        .filter(|el| {
+            matches!(el.context, ElementContext::Text(_)) && tree.render_tree.doc.parent(el.dom_node_id) == Some(item)
+        })
+        .map(|el| el.box_model.border_box)
+        .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+        .expect("text");
+    (image, text)
+}
+
+/// An item that starts with a table has the table's first baseline (css-tables-3 §3.10.2): its
+/// first row's, where lattice put it, whatever spacing and borders taffy's guess left out. A
+/// row with a cell on the baseline has that cell's; one without (the user-agent sheet makes
+/// cells `middle`) has the bottom content edge of its lowest cell. A caption takes no part.
+#[test]
+fn an_outside_marker_image_sits_on_a_tables_first_baseline() {
+    let dot = png(12, 10);
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    // (table style, first cell style, second cell style, on the first cell's text baseline)
+    let cases = [
+        ("", "", "", false),
+        ("border-spacing: 10px", "padding: 7px", "", false),
+        ("border-collapse: collapse", "border: 6px solid", "", false),
+        ("border: 5px solid; padding: 3px", "", "", false),
+        ("", "vertical-align: top; height: 60px", "", false),
+        ("", "vertical-align: baseline", "", true),
+        (
+            "border-spacing: 10px",
+            "vertical-align: baseline; padding: 7px",
+            "",
+            true,
+        ),
+        (
+            "border-collapse: collapse",
+            "vertical-align: baseline; border: 6px solid",
+            "",
+            true,
+        ),
+        // Both on the baseline, the second deeper: the first cell's text moves down to it.
+        (
+            "",
+            "vertical-align: baseline",
+            "vertical-align: baseline; padding-top: 20px",
+            true,
+        ),
+    ];
+    for (table, first, second, on_text) in cases {
+        for caption in ["", "<caption>cap</caption>"] {
+            let html = format!(
+                r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item"><table style="{table}">{caption}<tr><td id="cell" style="{first}">first</td><td id="cell2" style="{second}">x</td></tr><tr><td>second</td></tr></table></li></ul></body>"#
+            );
+            let laid = lay_out(&html, "item", "cell", true);
+            let image = laid.image.unwrap_or_else(|| panic!("{table} {first}: image"));
+            let bottom = image.y + image.height;
+            let lowest = laid
+                .cells
+                .iter()
+                .map(|cell| cell.y + cell.height)
+                .fold(f64::MIN, f64::max);
+            let expected = if on_text { laid.text.y + baseline } else { lowest };
+            assert!(
+                close(bottom, expected),
+                "{table} | {first} | {second} | {caption}: image bottom {bottom}, expected {expected}; cells {:?} text {:?}",
+                laid.cells, laid.text
+            );
+        }
+    }
+}
+
+/// The same inside an outer table's cell, where the inner table is laid out after the outer one,
+/// and after a relayout of the same tree.
+#[test]
+fn a_marker_image_on_a_table_holds_in_a_cell_and_after_a_relayout() {
+    let dot = png(12, 10);
+    let list = format!(
+        r#"<ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="padding: 7px">first</td></tr></table></li></ul>"#
+    );
+    let in_cell = format!(r#"<body style="margin: 0"><table><tr><td>{list}</td></tr></table></body>"#);
+    let laid = lay_out(&in_cell, "item", "cell", true);
+    let image = laid.image.expect("image");
+    let cell = laid.cells[0];
+    assert!(
+        close(image.y + image.height, cell.y + cell.height),
+        "in a cell: {image:?} on {cell:?}"
+    );
+
+    use crate::common::document::pipeline_doc::is_marker_image;
+    use crate::common::geo::Dimension;
+    use crate::common::media::MediaStore;
+    use crate::layouter::taffy::TaffyLayouter;
+    use crate::layouter::CanLayout as _;
+    use crate::rendertree_builder::tree::RenderTree;
+    let html = format!(r#"<body style="margin: 0">{list}</body>"#);
+    let a = adapter(&html);
+    let cell = element(&a, "cell");
+    let mut rt = RenderTree::new(Arc::new(a));
+    rt.parse().expect("render tree");
+    let store = Arc::new(MediaStore::new());
+    store.set_synchronous_fetch(true);
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(
+        Arc::new(parking_lot::Mutex::new(gosub_fontmanager::ParleyFontSystem::new())),
+        store,
+    );
+    let mut tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+    for width in [500.0, 800.0, 800.0] {
+        layouter.relayout(&mut tree, Some(Dimension::new(width, 600.0)));
+        let image = tree
+            .arena
+            .values()
+            .find(|el| is_marker_image(el.dom_node_id))
+            .expect("image")
+            .box_model
+            .border_box;
+        let content = tree
+            .arena
+            .values()
+            .find(|el| el.dom_node_id == cell)
+            .expect("cell")
+            .box_model
+            .content_box;
+        assert!(
+            close(image.y + image.height, content.y + content.height),
+            "at {width}px: {image:?} on {content:?}"
+        );
+    }
+}
+
+/// An item whose first line holds only a `<br>` still has that line, and its strut's baseline:
+/// the image goes there, not onto the next line.
+#[test]
+fn a_marker_image_sits_on_a_first_line_that_holds_only_a_break() {
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    for position in ["outside", "inside"] {
+        let laid = lay_out(
+            &list(
+                &format!("list-style: url({}) {position}", png(12, 10)),
+                "",
+                "<br>first item",
+            ),
+            "item",
+            "item",
+            true,
+        );
+        let image = laid.image.unwrap_or_else(|| panic!("{position}: image"));
+        assert!(
+            close(image.y + image.height, 60.0 + baseline),
+            "{position}: on the first line's baseline: {image:?}, the text at {:?}",
+            laid.text
+        );
+    }
+}
+
+/// The marker's own font sets the strut of the marker's line, not the item's: in a font larger
+/// or smaller than the item's, or a line height of its own, the image still ends on the item's
+/// baseline.
+#[test]
+fn a_marker_image_sits_on_the_baseline_in_a_font_of_its_own() {
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    for position in ["outside", "inside"] {
+        for marker in [
+            "font-size: 30px",
+            "font-size: 8px",
+            "line-height: 40px",
+            "line-height: 0",
+            "font: bold 24px monospace",
+        ] {
+            let laid = lay_out(
+                &format!(
+                    "<style>li::marker {{ {marker} }}</style>{}",
+                    list(
+                        &format!("list-style: url({}) {position}", png(12, 10)),
+                        "",
+                        "first item"
+                    )
+                ),
+                "item",
+                "item",
+                true,
+            );
+            let image = laid.image.unwrap_or_else(|| panic!("{position} {marker}: image"));
+            assert!(
+                close(image.y + image.height - laid.text.y, baseline),
+                "{position} {marker}: on the baseline: {image:?} {:?}",
+                laid.text
+            );
+        }
+    }
+}

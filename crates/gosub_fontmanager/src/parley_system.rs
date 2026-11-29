@@ -299,12 +299,17 @@ impl ParleyFontSystem {
 
         for line in layout.lines() {
             let lm = line.metrics();
+            // Under a CSS line-height the line's ascent and descent are centred in it: half the
+            // leading goes above, and a negative leading pulls the baseline up (CSS 2 §10.8.1).
+            let baseline = match style.line_height {
+                Some(_) => lm.ascent + (lm.line_height - lm.ascent - lm.descent) / 2.0,
+                None => lm.ascent,
+            };
             if first_line {
-                first_ascent = lm.ascent;
+                first_ascent = baseline;
                 first_line = false;
             }
             last_line_height = lm.line_height;
-            let baseline = lm.ascent;
 
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(run) = item {
@@ -527,6 +532,35 @@ mod tests {
 
     /// `families()` must list every resolvable family: the bundled Roboto (registered in
     /// `new()`) proves registered fonts are included, sortedness proves the ordering contract.
+    /// A CSS line-height centres the font's ascent and descent in the line, so the baseline
+    /// moves by half the difference, up when the line is shorter than the font.
+    #[test]
+    fn a_line_height_puts_half_the_leading_above_the_baseline() {
+        let mut fs = ParleyFontSystem::new();
+        let style = |line_height| TextStyle {
+            line_height,
+            ..TextStyle::new("Roboto", 16.0)
+        };
+        let natural = fs.shape("x", &style(None));
+        let content = natural.line_height;
+        for line_height in [0.0, 8.0, 16.0, content, 40.0] {
+            let shaped = fs.shape("x\nx", &style(Some(line_height)));
+            let expected = natural.ascent + (line_height - content) / 2.0;
+            assert!(
+                (shaped.ascent - expected).abs() < 0.01,
+                "line-height {line_height}: ascent {} where {expected}",
+                shaped.ascent
+            );
+            let baselines: Vec<f32> = shaped.runs.iter().map(|run| run.baseline).collect();
+            assert!(
+                baselines.iter().any(|b| (b - expected).abs() < 0.01)
+                    && baselines.iter().any(|b| (b - expected - line_height).abs() < 0.01),
+                "line-height {line_height}: runs on {baselines:?}, lines on {expected} and {}",
+                expected + line_height
+            );
+        }
+    }
+
     #[test]
     fn families_lists_registered_fonts_sorted() {
         let mut fs = ParleyFontSystem::new();

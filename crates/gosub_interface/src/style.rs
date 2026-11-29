@@ -689,6 +689,7 @@ declare_props! {
     EmptyCells,
     ListStyleType,
     ListStylePosition,
+    ListStyleImage,
     BorderSpacingX,
     BorderSpacingY,
     BorderCollapse,
@@ -867,6 +868,9 @@ pub struct InheritedGroup {
     pub empty_cells: EmptyCells,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    /// `list-style-image` as its `url()` target, unresolved against the document's base URL.
+    /// `None` for `none`, and for the gradients, which no marker draws yet.
+    pub list_style_image: Option<Arc<str>>,
     /// Horizontal component of `border-spacing`, in px.
     pub border_spacing_x: f32,
     /// Vertical component of `border-spacing`, in px.
@@ -1435,6 +1439,7 @@ impl ComputedStyle {
                 empty_cells: EmptyCells::Show,
                 list_style_type: ListStyleType::Disc,
                 list_style_position: ListStylePosition::Outside,
+                list_style_image: None,
                 border_spacing_x: 0.0,
                 border_spacing_y: 0.0,
                 border_collapse: BorderCollapse::Separate,
@@ -1594,6 +1599,9 @@ impl HeapSize for InheritedGroup {
         self.font_family.heap_size(walk);
         if let ListStyleType::String(text) = &self.list_style_type {
             text.heap_size(walk);
+        }
+        if let Some(url) = &self.list_style_image {
+            url.heap_size(walk);
         }
         for paint in [&self.fill, &self.stroke] {
             if let Paint::Url(target) = paint {

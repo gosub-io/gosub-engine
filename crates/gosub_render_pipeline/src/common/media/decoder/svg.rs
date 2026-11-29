@@ -1,4 +1,5 @@
 use super::{DecodedMedia, ImageDecodeError, MediaDecoder};
+use gosub_interface::media_decoder::NaturalSize;
 use gosub_shared::svg_limits::{
     xml_exceeds_limits, XmlLimit, MAX_NESTED_SVG_DOCUMENTS, MAX_NESTED_SVG_LEVELS, MAX_SVG_INFLATED_BYTES,
     MAX_SVG_NESTING_DEPTH, SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE,
@@ -140,17 +141,24 @@ impl MediaDecoder for SvgDecoder {
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<DecodedMedia, ImageDecodeError> {
-        Ok(DecodedMedia::Vector(Box::new(parse_svg(bytes, self)?)))
+        let (tree, natural) = parse_svg_within(bytes, self, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES)))?;
+        Ok(DecodedMedia::Vector(Box::new(tree), natural))
     }
 }
 
 /// Parse SVG bytes into a `usvg::Tree`, bounding nesting depth, stack and amplification.
+#[cfg(test)]
 fn parse_svg(bytes: &[u8], decoder: &SvgDecoder) -> Result<usvg::Tree, ImageDecodeError> {
-    parse_svg_within(bytes, decoder, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES)))
+    parse_svg_within(bytes, decoder, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES))).map(|(tree, _)| tree)
 }
 
-/// [`parse_svg`] against a given budget, so tests can lower the byte limit.
-fn parse_svg_within(bytes: &[u8], decoder: &SvgDecoder, budget: Arc<Budget>) -> Result<usvg::Tree, ImageDecodeError> {
+/// Parse SVG bytes against `budget` (tests lower its byte limit), with what the document gave
+/// of its own size.
+fn parse_svg_within(
+    bytes: &[u8],
+    decoder: &SvgDecoder,
+    budget: Arc<Budget>,
+) -> Result<(usvg::Tree, NaturalSize), ImageDecodeError> {
     let options = decoder.options(&budget);
     // The outer document's own bytes arrived over the wire and are bounded there; only what
     // inflating them adds is charged.
@@ -163,16 +171,98 @@ fn parse_svg_within(bytes: &[u8], decoder: &SvgDecoder, budget: Arc<Budget>) -> 
     // recursive layout walk on a tokio worker, where the headroom left is anyone's guess. Only
     // allocates when the remaining stack is under `SVG_PARSE_STACK_NEEDED`, so the common case
     // - a shallow document with plenty of stack - is a pointer comparison.
-    let tree = stacker::maybe_grow(SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE, || {
-        usvg::Tree::from_str(text, &options).map_err(|e| ImageDecodeError::Decode(e.to_string()))
+    // What `usvg::Tree::from_str` does, in two steps so the root's own attributes can be read.
+    let (tree, natural) = stacker::maybe_grow(SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE, || {
+        let xml = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = usvg::roxmltree::Document::parse_with_options(text, xml)
+            .map_err(|e| ImageDecodeError::Decode(usvg::Error::ParsingFailed(e).to_string()))?;
+        let tree = usvg::Tree::from_xmltree(&doc, &options).map_err(|e| ImageDecodeError::Decode(e.to_string()))?;
+        let natural = natural_size(doc.root_element());
+        Ok::<_, ImageDecodeError>((tree, natural))
     })?;
 
     // usvg drops an image its resolver returns nothing for and carries on, so a nested document
     // that broke a limit only shows up here.
     match budget.refused.get() {
         Some(reason) => Err(ImageDecodeError::Decode(reason.clone())),
-        None => Ok(tree),
+        None => Ok((tree, natural)),
     }
+}
+
+/// What the root `<svg>` gives of its own size (css-images-3 §4.1, SVG 2 §8.2): a `width` or
+/// `height` that is a length, and the ratio of the two lengths, else of its `viewBox`. A
+/// percentage, `auto` or no attribute gives no natural dimension, though usvg makes one up.
+/// `width`, `height` and `font-size` in the root's `style` win over its attributes.
+fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
+    // `em` is the root's own font size, against the initial 16px.
+    let em = root_property(root, "font-size")
+        .and_then(|value| match value.strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f32>().ok().map(|p| p * 16.0 / 100.0),
+            None => absolute_length(value, 16.0),
+        })
+        .filter(|em| em.is_finite() && *em > 0.0)
+        .unwrap_or(16.0);
+    let width = root_property(root, "width").and_then(|value| absolute_length(value, em));
+    let height = root_property(root, "height").and_then(|value| absolute_length(value, em));
+    let view_box = root.attribute("viewBox").and_then(|value| {
+        let numbers: Vec<f32> = value
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|part| !part.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        // Rust reads `inf` and `nan`, and rounds 1e39 to infinity; an SVG number is none of them.
+        match numbers[..] {
+            [x, y, w, h] if [x, y, w, h].iter().all(|n| n.is_finite()) && w > 0.0 && h > 0.0 => {
+                Some(w / h).filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            }
+            _ => None,
+        }
+    });
+    let ratio = width.zip(height).map(|(w, h)| w / h).or(view_box);
+    NaturalSize { width, height, ratio }
+}
+
+/// The root's `name` property: the last declaration of it in its `style`, else the attribute.
+fn root_property<'a>(root: usvg::roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    let declared = root.attribute("style").and_then(|style| {
+        style
+            .rsplit(';')
+            .filter_map(|declaration| declaration.split_once(':'))
+            .find(|(property, _)| property.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().trim_end_matches("!important").trim_end())
+    });
+    declared.or_else(|| root.attribute(name))
+}
+
+/// A positive length in px, as the root's `width`, `height` or `font-size` gives it, with `em`
+/// px to the em (an ex is taken as half of it). Percentages and `auto` are not lengths.
+fn absolute_length(value: &str, em: f32) -> Option<f32> {
+    let units: [(&str, f32); 9] = [
+        ("px", 1.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("em", em),
+        ("ex", em / 2.0),
+    ];
+    let value = value.trim();
+    let (number, px_per_unit) = units
+        .iter()
+        .find_map(|(unit, px)| {
+            let split = value.len().checked_sub(unit.len())?;
+            let (number, suffix) = (value.get(..split)?, value.get(split..)?);
+            suffix.eq_ignore_ascii_case(unit).then_some((number, *px))
+        })
+        .unwrap_or((value, 1.0));
+    let length = number.trim_end().parse::<f32>().ok()? * px_per_unit;
+    (length.is_finite() && length > 0.0).then_some(length)
 }
 
 /// Why a document's bytes were not handed to the parser.
@@ -370,6 +460,105 @@ fn nested_svg(data: &[u8], options: &usvg::Options, budget: &Budget) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the root gave of its size, decoded the way the store decodes.
+    fn natural(svg: &str) -> NaturalSize {
+        match SvgDecoder::without_system_fonts().decode(svg.as_bytes()) {
+            Ok(DecodedMedia::Vector(_, natural)) => natural,
+            other => panic!("{svg}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_natural_size_is_what_the_root_gives() {
+        let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
+        let size = |width, height, ratio| NaturalSize { width, height, ratio };
+        let cases = [
+            (
+                format!(r#"<svg {ns} width="14" height="8"/>"#),
+                size(Some(14.0), Some(8.0), Some(1.75)),
+            ),
+            (
+                format!(r#"<svg {ns} width="14px" height="8px" viewBox="0 0 2 1"/>"#),
+                size(Some(14.0), Some(8.0), Some(1.75)),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 24 12"/>"#),
+                size(None, None, Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0,0,24,24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="100%" height="100%" viewBox="0 0 24 24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="auto" viewBox="0 0 24 24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="48" viewBox="0 0 24 12"/>"#),
+                size(Some(48.0), None, Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="20"><rect width="5" height="5"/></svg>"#),
+                size(Some(20.0), None, None),
+            ),
+            (
+                format!(r#"<svg {ns}><rect width="24" height="24"/></svg>"#),
+                size(None, None, None),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 0 10" width="5" height="5"/>"#),
+                size(Some(5.0), Some(5.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="1in" height="2em"/>"#),
+                size(Some(96.0), Some(32.0), Some(3.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="1e1" height="10PX"/>"#),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10vw" viewBox="0 0 2 1"/>"#),
+                size(None, None, Some(2.0)),
+            ),
+            (format!(r#"<svg {ns} viewBox="0 0 inf inf"/>"#), size(None, None, None)),
+            (format!(r#"<svg {ns} viewBox="0 0 nan 1"/>"#), size(None, None, None)),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 1e39 1e39"/>"#),
+                size(None, None, None),
+            ),
+            (format!(r#"<svg {ns} viewBox="0 0 1e39 1"/>"#), size(None, None, None)),
+            (format!(r#"<svg {ns} viewBox="inf 0 2 1"/>"#), size(None, None, None)),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 1e-30 1e30"/>"#),
+                size(None, None, None),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" font-size="30"/>"#),
+                size(Some(60.0), Some(30.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="2ex" style="font-size: 150%"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; height:20px !important"/>"#),
+                size(Some(40.0), Some(20.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: auto" viewBox="0 0 3 1"/>"#),
+                size(None, Some(10.0), Some(3.0)),
+            ),
+        ];
+        for (svg, expected) in cases {
+            assert_eq!(natural(&svg), expected, "{svg}");
+        }
+    }
 
     fn has_image_node(tree: &usvg::Tree) -> bool {
         fn walk(group: &usvg::Group) -> bool {

@@ -1,7 +1,9 @@
 use cow_utils::CowUtils;
 
 use crate::common::document::node::{Node, NodeId as DomNodeId, NodeType};
-use crate::common::document::pipeline_doc::{is_marker_box, pseudo_owner, PipelineDocument};
+use crate::common::document::pipeline_doc::{
+    is_marker_box, is_marker_image, is_marker_space, is_marker_text, marker_image_of, pseudo_owner, PipelineDocument,
+};
 use crate::common::font::{FontAlignment, FontInfo};
 use crate::common::geo;
 use crate::common::geo::Coordinate;
@@ -14,7 +16,7 @@ use crate::layouter::css_taffy_converter::CssTaffyConverter;
 use crate::layouter::float::{
     float_side, position_is_out_of_flow, post_process_floats, resolve_bands_in_document_order, FloatBand,
 };
-use crate::layouter::table::post_process_tables;
+use crate::layouter::table::{post_process_tables, table_first_baseline};
 use crate::layouter::text::get_text_layout;
 use crate::layouter::{
     box_model, fraction_between, BackgroundMedia, CanLayout, ElementContext, ElementContextFormControl,
@@ -34,7 +36,7 @@ use gosub_interface::style::{
 use gosub_interface::used;
 use gosub_shared::microsyntax::parse_floating_point_number;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use taffy::prelude::*;
 use taffy::NodeId as TaffyNodeId;
@@ -362,6 +364,9 @@ pub struct TaffyLayouter {
     /// populate_boxmodel uses this to add the container's taffy-computed offset to the offset
     /// it passes down to the child, which would otherwise be missing from the calculation.
     anon_container_map: HashMap<LayoutElementId, TaffyNodeId>,
+    /// The line boxes a `<br>` makes with nothing on them, which `anon_container_map` cannot
+    /// hold: it is keyed by item. Line boxes all the same, with a strut.
+    empty_lines: HashSet<TaffyNodeId>,
     /// Media store for loading images/SVGs during layout. Shared (Arc) so the media loaded
     /// here is visible to the rasterization stage, which looks resources up by the same id.
     media_store: Arc<MediaStore>,
@@ -388,6 +393,12 @@ pub struct TaffyLayouter {
     /// the shift added to it. Kept with the taffy tree, so a relayout of the same tree starts
     /// from the CSS margin rather than stacking a second shift on the first.
     baseline_shifts: HashMap<TaffyNodeId, (f32, f32)>,
+    /// Items given extra bottom margin so their row reaches the strut's descent: the item's own
+    /// CSS `margin-bottom`, and what was added to it. Kept like `baseline_shifts`.
+    strut_extents: HashMap<TaffyNodeId, (f32, f32)>,
+    /// Outside markers that show an image, with their list item: put on the item's first
+    /// baseline once the item is laid out (see [`TaffyLayouter::align_image_markers`]).
+    image_markers: HashMap<TaffyNodeId, TaffyNodeId>,
     /// Space items that start a wrapped row, set to no width: the CSS width each had, to put
     /// back should a relayout of the same tree move it off the row's start.
     collapsed_spaces: HashMap<TaffyNodeId, f32>,
@@ -565,6 +576,7 @@ impl TaffyLayouter {
             root_id: TaffyNodeId::new(0),
             layout_taffy_mapping: HashMap::new(),
             anon_container_map: HashMap::new(),
+            empty_lines: HashSet::new(),
             media_store,
             font_system,
             measure_cache: HashMap::new(),
@@ -572,6 +584,8 @@ impl TaffyLayouter {
             float_insets: HashMap::new(),
             abspos_insets: HashMap::new(),
             baseline_shifts: HashMap::new(),
+            strut_extents: HashMap::new(),
+            image_markers: HashMap::new(),
             collapsed_spaces: HashMap::new(),
             font_metrics: HashMap::new(),
             baseline_index: None,
@@ -817,6 +831,7 @@ impl TaffyLayouter {
         let root_width = layout_tree.root_dimension.width;
         self.populate_boxmodel(layout_tree, root_id, Coordinate::ZERO, root_width);
         post_process_tables(self, layout_tree, viewport.map(|v| v.width));
+        self.align_image_markers_on_tables(layout_tree);
         // After tables: a float inside a table cell must be placed against the cell's final
         // position, which lattice only fixes during the table pass.
         let placed = post_process_floats(layout_tree);
@@ -898,6 +913,7 @@ impl TaffyLayouter {
                 .anon_container_map
                 .values()
                 .chain(self.glue_map.values())
+                .chain(&self.empty_lines)
                 .copied()
                 .collect(),
             dom_of: self
@@ -907,17 +923,144 @@ impl TaffyLayouter {
                 .collect(),
         });
         let mut lines = Vec::new();
+        let mut markers = Vec::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if index.line_boxes.contains(&node) {
                 lines.push(node);
+            }
+            if let Some(item) = self.image_markers.get(&node) {
+                markers.push((node, *item));
             }
             stack.extend(self.tree.children(node).unwrap_or_default());
         }
         if !lines.is_empty() {
             self.align_lines(layout_tree, &index, &lines, root, size);
         }
+        if !markers.is_empty() {
+            self.align_image_markers(layout_tree, &index, &markers, root, size);
+        }
         self.baseline_index = Some(index);
+    }
+
+    /// Move each outside marker in `markers` so its baseline, the bottom of its image, is on its
+    /// list item's first baseline. css-lists-3 §3.5 leaves the place of an outside marker open.
+    /// A text marker stays at the top of the item's content box, which puts it level with the
+    /// first line when both use one font; an image shorter than the line would end above the
+    /// baseline there. A marker whose item has no line stays where it is.
+    fn align_image_markers(
+        &mut self,
+        layout_tree: &LayoutTree,
+        index: &BaselineIndex,
+        markers: &[(TaffyNodeId, TaffyNodeId)],
+        root: TaffyNodeId,
+        size: Size<AvailableSpace>,
+    ) {
+        let ctx = BaselineCtx {
+            line_boxes: &index.line_boxes,
+            dom_of: &index.dom_of,
+            doc: &*layout_tree.render_tree.doc,
+        };
+        let mut changed = false;
+        for &(marker, item) in markers {
+            // The marker is out of flow, so the item's first baseline leaves it out.
+            let (Some(item_baseline), Some(marker_baseline)) = (
+                self.node_baseline(&ctx, item, false),
+                self.node_baseline(&ctx, marker, false),
+            ) else {
+                continue;
+            };
+            let Ok(location) = self.tree.layout(marker).map(|layout| layout.location) else {
+                continue;
+            };
+            let shift = item_baseline - (location.y + marker_baseline);
+            if shift.abs() < 0.25 {
+                continue;
+            }
+            let Ok(style) = self.tree.style(marker) else {
+                continue;
+            };
+            let mut style = style.clone();
+            let top = lpa_length(style.margin.top).unwrap_or(0.0);
+            style.margin.top = LengthPercentageAuto::length(top + shift);
+            changed |= self.tree.set_style(marker, style).is_ok();
+        }
+        if changed {
+            if let Err(e) = self.compute_taffy(root, size) {
+                log::warn!("Failed to lay out again after aligning the marker images: {:?}", e);
+            }
+        }
+    }
+
+    /// Move each outside marker image whose item's first baseline is a table's onto that table's
+    /// first row as lattice placed it. The taffy pass put it on a guess: taffy lays a table out as
+    /// flex boxes, without the border spacing and with every border whole, and the rows get
+    /// their real places only in the table pass. The marker is out of flow, so moving its boxes
+    /// moves nothing else.
+    fn align_image_markers_on_tables(&mut self, layout_tree: &mut LayoutTree) {
+        let Some(index) = self.baseline_index.take() else {
+            return;
+        };
+        let doc = Arc::clone(&layout_tree.render_tree.doc);
+        let ctx = BaselineCtx {
+            line_boxes: &index.line_boxes,
+            dom_of: &index.dom_of,
+            doc: &*doc,
+        };
+        let mut moves = Vec::new();
+        for (marker, item) in self.image_markers.clone() {
+            let Some(table) = self.baseline_table(&ctx, item) else {
+                continue;
+            };
+            let layout_id = |taffy: TaffyNodeId| {
+                let dom = index.dom_of.get(&taffy)?;
+                self.dom_to_layout_mapping.get(dom).copied()
+            };
+            let (Some(table), Some(marker_id)) = (layout_id(table), layout_id(marker)) else {
+                continue;
+            };
+            let image = index
+                .dom_of
+                .get(&marker)
+                .and_then(|dom| self.dom_to_layout_mapping.get(&marker_image_of(*dom)))
+                .and_then(|id| layout_tree.arena.get(id));
+            let (Some(image), Some(baseline)) = (image, table_first_baseline(self, layout_tree, table)) else {
+                continue;
+            };
+            // An image's baseline is its bottom margin edge.
+            let bottom = image.box_model.margin_box.y + image.box_model.margin_box.height;
+            moves.push((marker_id, baseline - bottom));
+        }
+        for (marker, shift) in moves {
+            if shift.abs() > 0.01 {
+                layout_tree.shift_subtree(marker, 0.0, shift);
+            }
+        }
+        self.baseline_index = Some(index);
+    }
+
+    /// The table `node`'s first baseline comes from, if it comes from one: where
+    /// [`Self::node_baseline`] walks down to, stopped at the table.
+    fn baseline_table(&mut self, ctx: &BaselineCtx<'_>, node: TaffyNodeId) -> Option<TaffyNodeId> {
+        if ctx.dom_of.get(&node).is_some_and(|dom| {
+            let style = ctx.doc.computed_style(*dom);
+            style.has(gosub_interface::style::Prop::Display)
+                && matches!(style.box_group.display, CssDisplay::Table | CssDisplay::InlineTable)
+        }) {
+            return Some(node);
+        }
+        if ctx.line_boxes.contains(&node) || self.tree.get_node_context(node).is_some() {
+            return None;
+        }
+        for child in self.tree.children(node).unwrap_or_default() {
+            if self.tree.style(child).is_ok_and(|s| s.position == Position::Absolute) {
+                continue;
+            }
+            if self.node_baseline(ctx, child, false).is_some() {
+                return self.baseline_table(ctx, child);
+            }
+        }
+        None
     }
 
     /// The rounds of [`Self::align_baselines`] over `lines`, the line boxes under `root`.
@@ -941,8 +1084,9 @@ impl TaffyLayouter {
             let mut changed = false;
             for line in lines {
                 let mut spaces = Vec::new();
-                for (item, shift) in self.line_shifts(&ctx, *line, &mut spaces) {
+                for (item, shift, extent) in self.line_shifts(&ctx, *line, &mut spaces) {
                     changed |= self.shift_item(item, shift);
+                    changed |= self.extend_item(item, extent);
                 }
                 for (item, starts_row) in spaces {
                     changed |= self.collapse_space(item, starts_row);
@@ -959,7 +1103,9 @@ impl TaffyLayouter {
     }
 
     /// How far down each item of `line` has to move for its row to share one baseline: zero for
-    /// the item whose baseline is lowest, and for items that take no part.
+    /// the item whose baseline is lowest, and for items that take no part. And how much bottom
+    /// margin each needs on top of its own for the row to reach the strut's descent: the first
+    /// item of a row that falls short gets it, the others none.
     ///
     /// Also hands back, in `spaces`, each space item of the line and whether it starts a row.
     fn line_shifts(
@@ -967,7 +1113,7 @@ impl TaffyLayouter {
         ctx: &BaselineCtx<'_>,
         line: TaffyNodeId,
         spaces: &mut Vec<(TaffyNodeId, bool)>,
-    ) -> Vec<(TaffyNodeId, f32)> {
+    ) -> Vec<(TaffyNodeId, f32, f32)> {
         // Every item is aligned flex-start, so its margin box starts at its row's top; that is
         // how the wrapped rows - which taffy does not expose - are told apart.
         // Each row: its top, then its items with their baselines from that top.
@@ -991,8 +1137,15 @@ impl TaffyLayouter {
             }
         }
 
+        // Each line box starts with a strut in its block's font (CSS 2 §10.8.1): a row's baseline
+        // is at least its ascent down, and the row reaches at least its descent below that.
+        let strut = self.line_strut(ctx, line);
+
         let mut shifts = Vec::new();
         for (row, (_, mut items)) in rows.into_iter().enumerate() {
+            // A row of only empty inline boxes and collapsed spaces is zero-height, strut and all
+            // (CSS 2 §9.4.2).
+            let strut = strut.filter(|_| !items.iter().all(|(item, _)| self.holds_nothing(ctx, *item)));
             // Spaces at either end of a row are removed in CSS (css-text-3 §4.1.2), so they take
             // no part: a space in a smaller font, moved down to the baseline, made the line taller.
             // That is the space before " (site)" when the site wraps after a long title.
@@ -1027,14 +1180,147 @@ impl TaffyLayouter {
                     spaces.push((*item, false));
                 }
             }
-            let line_baseline = items.iter().filter_map(|(_, b)| *b).fold(f32::MIN, f32::max);
-            shifts.extend(
-                items
-                    .into_iter()
-                    .map(|(item, b)| (item, b.map_or(0.0, |b| line_baseline - b))),
-            );
+            let ascent = strut.map_or(f32::MIN, |(ascent, _)| ascent);
+            let line_baseline = items.iter().filter_map(|(_, b)| *b).fold(ascent, f32::max);
+            let row: Vec<(TaffyNodeId, f32)> = items
+                .into_iter()
+                .map(|(item, b)| (item, b.map_or(0.0, |b| line_baseline - b)))
+                .collect();
+            // The row's bottom once shifted, each item at its CSS bottom margin.
+            let bottom = |this: &Self, (item, shift): (TaffyNodeId, f32)| -> Option<f32> {
+                let layout = this.tree.layout(item).ok()?;
+                let top = this
+                    .baseline_shifts
+                    .get(&item)
+                    .map_or(layout.margin.top, |(css, _)| *css);
+                let below = this
+                    .strut_extents
+                    .get(&item)
+                    .map_or(layout.margin.bottom, |(css, _)| *css);
+                Some(top + shift + layout.size.height + below)
+            };
+            let reach = row.iter().filter_map(|&item| bottom(self, item)).fold(0.0, f32::max);
+            // Where the strut's descent ends; the item that gets the extent reaches down to it,
+            // whichever item of the row was the lowest.
+            let floor = strut
+                .map(|(ascent, line_height)| line_baseline + line_height - ascent)
+                .filter(|floor| *floor > reach);
+            let mut extended = false;
+            for (item, shift) in row {
+                let extent = match floor {
+                    Some(floor) if !extended && self.extendable(item) => {
+                        extended = true;
+                        bottom(self, (item, shift)).map_or(0.0, |bottom| (floor - bottom).max(0.0))
+                    }
+                    _ => 0.0,
+                };
+                shifts.push((item, shift, extent));
+            }
         }
         shifts
+    }
+
+    /// The ascent and line height of the strut `line` starts with: its block's font at the line
+    /// height its text gets, rounded up as a text item's height is. A glue box is part of the
+    /// line it sits in, so it has that line's. `None` for a line in an anonymous box.
+    fn line_strut(&mut self, ctx: &BaselineCtx<'_>, line: TaffyNodeId) -> Option<(f32, f32)> {
+        let mut owner = self.tree.parent(line);
+        while let Some(node) = owner.filter(|node| ctx.line_boxes.contains(node)) {
+            owner = self.tree.parent(node);
+        }
+        let block = ctx.dom_of.get(&owner?).copied()?;
+        let (ascent, line_height) = self.font_metrics(&strut_font_info(ctx.doc, block));
+        Some((ascent, line_height.ceil()))
+    }
+
+    /// Whether `item` holds nothing a line box counts (CSS 2 §9.4.2): no text but collapsed
+    /// spaces, no inline box with a margin, padding or border, nothing replaced and no other
+    /// in-flow box. A line of only such items is zero-height and has no baseline.
+    fn holds_nothing(&self, ctx: &BaselineCtx<'_>, item: TaffyNodeId) -> bool {
+        if self.tree.style(item).is_ok_and(|s| s.position == Position::Absolute) {
+            return true;
+        }
+        let dom = ctx.dom_of.get(&item).copied();
+        match self.tree.get_node_context(item) {
+            Some(TaffyContext::Text(text)) => {
+                let Some(dom) = dom else {
+                    return false;
+                };
+                text.text.chars().all(char::is_whitespace)
+                    && !ctx.doc.computed_style(dom).inherited.white_space.preserves_spaces()
+                    && ctx.doc.get_node_by_id(dom).is_some_and(
+                        |n| matches!(&n.node_type, NodeType::Text(t) if t.chars().all(|c| c.is_ascii_whitespace())),
+                    )
+            }
+            Some(_) => false,
+            None => {
+                let Ok(style) = self.tree.style(item) else {
+                    return false;
+                };
+                if style.item_is_replaced {
+                    return false;
+                }
+                // A glue box has no element of its own; an element has to be an inline box.
+                if !ctx.line_boxes.contains(&item) {
+                    let Some(dom) = dom else {
+                        return false;
+                    };
+                    if ctx.doc.computed_style(dom).box_group.display != CssDisplay::Inline {
+                        return false;
+                    }
+                }
+                let margin_top = self.baseline_shifts.get(&item).map(|(css, _)| *css);
+                let margin_bottom = self.strut_extents.get(&item).map(|(css, _)| *css);
+                let margins = [
+                    margin_top.or(lpa_length(style.margin.top)),
+                    margin_bottom.or(lpa_length(style.margin.bottom)),
+                    lpa_length(style.margin.left),
+                    lpa_length(style.margin.right),
+                ];
+                let edges = [style.padding, style.border]
+                    .into_iter()
+                    .flat_map(|rect| [rect.top, rect.bottom, rect.left, rect.right])
+                    .map(|value| lpa_length(value.into()));
+                if !margins.into_iter().chain(edges).all(|px| px == Some(0.0)) {
+                    return false;
+                }
+                self.tree
+                    .children(item)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .all(|child| self.holds_nothing(ctx, child))
+            }
+        }
+    }
+
+    /// Whether `item`'s bottom margin is a length that extra can be added to.
+    fn extendable(&self, item: TaffyNodeId) -> bool {
+        self.strut_extents.contains_key(&item)
+            || self
+                .tree
+                .style(item)
+                .is_ok_and(|style| lpa_length(style.margin.bottom).is_some())
+    }
+
+    /// Give `item` `extent` px of extra bottom margin. Returns whether that changed anything.
+    fn extend_item(&mut self, item: TaffyNodeId, extent: f32) -> bool {
+        let current = self.strut_extents.get(&item).copied();
+        if (extent - current.map_or(0.0, |(_, e)| e)).abs() < 0.25 {
+            return false;
+        }
+        let Ok(style) = self.tree.style(item) else {
+            return false;
+        };
+        let mut style = style.clone();
+        let Some(css_margin_bottom) = current.map(|(css, _)| css).or(lpa_length(style.margin.bottom)) else {
+            return false;
+        };
+        style.margin.bottom = LengthPercentageAuto::length(css_margin_bottom + extent);
+        if self.tree.set_style(item, style).is_err() {
+            return false;
+        }
+        self.strut_extents.insert(item, (css_margin_bottom, extent));
+        true
     }
 
     /// Take the width off a space that starts a row, or give it back to one that no longer does.
@@ -1110,7 +1396,12 @@ impl TaffyLayouter {
         }
         let layout = *self.tree.layout(item).ok()?;
         // The bottom margin edge: the baseline of a replaced box, or of a box with no line in it.
-        let bottom = layout.size.height + layout.margin.bottom;
+        // Its own margin, not what the strut added to reach the line's descent below it.
+        let margin_bottom = self
+            .strut_extents
+            .get(&item)
+            .map_or(layout.margin.bottom, |(css, _)| *css);
+        let bottom = layout.size.height + margin_bottom;
         let style = ctx.dom_of.get(&item).map(|dom| ctx.doc.computed_style(*dom));
         if let Some(style) = &style {
             if style.has(gosub_interface::style::Prop::VerticalAlign)
@@ -1140,6 +1431,9 @@ impl TaffyLayouter {
                 }
                 _ => Some(bottom),
             },
+            // An `<img>` still loading has no context yet, and is replaced all the same: its
+            // baseline does not wait for its pixels.
+            None if self.tree.style(item).is_ok_and(|style| style.item_is_replaced) => Some(bottom),
             None => {
                 let style = style?;
                 match style.box_group.display {
@@ -1168,8 +1462,10 @@ impl TaffyLayouter {
     /// The first (or `last`) baseline inside `node`, down from its border-box top.
     fn node_baseline(&mut self, ctx: &BaselineCtx<'_>, node: TaffyNodeId, last: bool) -> Option<f32> {
         if ctx.line_boxes.contains(&node) {
-            // The line's first or last row: the one with the smallest or largest top.
-            let mut rows: Vec<(f32, f32)> = Vec::new();
+            // The line's first or last row: the one with the smallest or largest top. A row
+            // with nothing on the baseline, a `<br>` alone, has the strut's.
+            let ascent = self.line_strut(ctx, node).map(|(ascent, _)| ascent);
+            let mut rows: Vec<(f32, Option<f32>)> = Vec::new();
             for item in self.tree.children(node).unwrap_or_default() {
                 if self.tree.style(item).is_ok_and(|s| s.position == Position::Absolute) {
                     continue;
@@ -1177,16 +1473,28 @@ impl TaffyLayouter {
                 let Ok(layout) = self.tree.layout(item).copied() else {
                     continue;
                 };
-                let Some(baseline) = self.item_baseline(ctx, item) else {
-                    continue;
-                };
                 let top = layout.location.y - layout.margin.top;
-                let baseline = layout.location.y + baseline;
+                let baseline = self
+                    .item_baseline(ctx, item)
+                    .map(|baseline| layout.location.y + baseline)
+                    .or(ascent
+                        .filter(|_| !self.holds_nothing(ctx, item))
+                        .map(|ascent| top + ascent));
                 match rows.iter_mut().find(|(row_top, _)| (row_top - top).abs() < 0.5) {
-                    Some((_, row_baseline)) => *row_baseline = row_baseline.max(baseline),
+                    Some((_, row_baseline)) => {
+                        *row_baseline = match (*row_baseline, baseline) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        }
+                    }
                     None => rows.push((top, baseline)),
                 }
             }
+            // A line a `<br>` makes on its own has no items, and still its strut.
+            if self.tree.children(node).is_ok_and(|items| items.is_empty()) {
+                return ascent;
+            }
+            let rows: Vec<(f32, f32)> = rows.into_iter().filter_map(|(top, b)| Some((top, b?))).collect();
             let pick = |a: &&(f32, f32), b: &&(f32, f32)| a.0.total_cmp(&b.0);
             let row = if last {
                 rows.iter().max_by(pick)
@@ -1728,12 +2036,15 @@ impl TaffyLayouter {
         self.root_id = TaffyNodeId::new(0); // Will be filled in later
         self.layout_taffy_mapping.clear();
         self.anon_container_map.clear();
+        self.empty_lines.clear();
         self.dom_to_layout_mapping.clear();
         self.flattened_inlines.clear();
         self.text_words.clear();
         self.glue_map.clear();
         self.tab_stops.clear();
         self.baseline_shifts.clear();
+        self.strut_extents.clear();
+        self.image_markers.clear();
         self.collapsed_spaces.clear();
         self.baseline_index = None;
         self.percent_line_items.clear();
@@ -2226,6 +2537,9 @@ impl TaffyLayouter {
         };
         if let Err(e) = self.tree.add_child(leaf_id, taffy_container_id) {
             log::warn!("Failed to add anonymous container to taffy tree: {:?}", e);
+        }
+        if items.is_empty() {
+            self.empty_lines.insert(taffy_container_id);
         }
 
         self.inline_level.insert(taffy_container_id);
@@ -3076,6 +3390,19 @@ impl TaffyLayouter {
         } else {
             render_node.children.clone()
         };
+        // A marker with an image holds both the image with its space and the text it shows
+        // without it; keep the one that applies.
+        if is_marker_box(dom_node.node_id) {
+            let shows_image = self.marker_image_context(layout_tree, dom_node.node_id).is_some();
+            render_node_children.retain(|child| {
+                let child = DomNodeId::from(*child);
+                if is_marker_image(child) || is_marker_space(child) {
+                    shows_image
+                } else {
+                    !(shows_image && is_marker_text(child))
+                }
+            });
+        }
         // Flex and grid items are laid out and painted in order-modified document order
         // (css-flexbox-1 §5.4, css-grid-2 §9.1). Taffy has no `order`, so the children go to it
         // already sorted; the sort is stable, so equal values keep document order. Out-of-flow
@@ -3141,6 +3468,14 @@ impl TaffyLayouter {
                     self.generate_taffy_element(layout_tree, *child_id, depth + 1)
                 {
                     self.hang_outside_marker(leaf_id, marker_taffy_id);
+                    // Asked of what was laid out, not of the media store again: a fetch that lands
+                    // after the marker kept its text must not make it an image marker.
+                    if self
+                        .dom_to_layout_mapping
+                        .contains_key(&marker_image_of(child_node.node_id))
+                    {
+                        self.image_markers.insert(marker_taffy_id, leaf_id);
+                    }
                     if let Err(e) = self.tree.add_child(leaf_id, marker_taffy_id) {
                         log::warn!("Failed to add child to taffy tree: {:?}", e);
                     }
@@ -3411,6 +3746,32 @@ impl TaffyLayouter {
         }
     }
 
+    /// The image the `::marker` that `marker` belongs to (the marker box or one of its parts)
+    /// shows: its `list-style-image`, once loaded. `None` while it is still loading and when it
+    /// failed, and the marker then shows its text instead.
+    fn marker_image_context(&self, layout_tree: &LayoutTree, marker: DomNodeId) -> Option<TaffyContext> {
+        let doc = &layout_tree.render_tree.doc;
+        let image = marker_image_of(marker);
+        let src = to_absolute_url(&doc.marker_image(image)?, &doc.base_url());
+        let MediaRequest::Ready(media_id) = self.media_store.request_media(&src, MediaInitiator::Plain) else {
+            return None;
+        };
+        if self.media_store.is_placeholder(media_id) {
+            return None;
+        }
+        // Nothing specifies its size: `width` and `height` do not apply to a marker's contents.
+        // So it is the default sizing algorithm against a 1em square (css-lists-3 §3.3), which
+        // only shows for an SVG that does not give both dimensions.
+        let em = doc.computed_style(image).inherited.font_size;
+        let (width, height) = self.media_store.natural_size(media_id)?.concrete((em, em));
+        let dimension = geo::Dimension::new(f64::from(width), f64::from(height));
+        let max_height = max_height_of(LengthPercentageAuto::auto());
+        Some(match self.media_store.image_intrinsic_size(media_id) {
+            Some(_) => TaffyContext::image(&src, media_id, dimension, image, false, None, max_height),
+            None => TaffyContext::svg(&src, media_id, dimension, image, max_height),
+        })
+    }
+
     /// Whether an inline box holds nothing but replaced elements that are already bound by their
     /// containing block, so giving the box that container's width cannot move its content.
     ///
@@ -3536,6 +3897,11 @@ impl TaffyLayouter {
                     if let Some(h) = rebased.height {
                         taffy_style.size.height = Dimension::length(h);
                     }
+                }
+
+                // A marker's image, which only has a box once it has loaded.
+                if is_marker_image(dom_node.node_id) {
+                    taffy_context = Some(self.marker_image_context(layout_tree, dom_node.node_id)?);
                 }
 
                 // Images get a taffy context so their intrinsic size participates in layout.
@@ -3763,6 +4129,7 @@ impl TaffyLayouter {
                 // `<svg>` is left out for now: its CSS width does not always reach this style (a
                 // `width: 100%` reads as auto), and the stretch is what gives it that width.
                 taffy_style.item_is_replaced = data.tag_name.eq_ignore_ascii_case("img")
+                    || is_marker_image(dom_node.node_id)
                     || matches!(taffy_context, Some(TaffyContext::FormControl(_)));
             }
             NodeType::Text(text) => {
@@ -4278,6 +4645,16 @@ fn line_height_of(style: &ComputedStyle, font_size: f64) -> Option<f64> {
 /// stand-in the inline-run collector uses.
 fn line_height_px(style: &ComputedStyle, font_size: f64) -> f64 {
     line_height_of(style, font_size).unwrap_or(font_size * 1.4)
+}
+
+/// The font of the strut a line in `node_id` starts with: its own computed font, with the line
+/// height its text would get.
+fn strut_font_info(doc: &dyn PipelineDocument, node_id: DomNodeId) -> FontInfo {
+    let style = doc.computed_style(node_id);
+    FontInfo {
+        line_height: line_height_of(&style, f64::from(style.inherited.font_size)),
+        ..control_font_info(doc, node_id)
+    }
 }
 
 /// The control's own computed font (it has no text children to derive one from).

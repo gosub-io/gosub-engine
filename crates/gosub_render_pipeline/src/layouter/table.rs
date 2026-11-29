@@ -465,22 +465,7 @@ impl TableTree for PipelineTableTree<'_> {
     }
 
     fn table_role(&self, id: DomNodeId) -> TableRole {
-        let style = self.doc.computed_style(id);
-        if !style.has(Prop::Display) {
-            return TableRole::Other;
-        }
-        match style.box_group.display {
-            Display::Table | Display::InlineTable => TableRole::Table,
-            Display::TableCaption => TableRole::Caption,
-            Display::TableColumnGroup => TableRole::ColumnGroup,
-            Display::TableColumn => TableRole::Column,
-            Display::TableRowGroup => TableRole::RowGroup,
-            Display::TableHeaderGroup => TableRole::HeaderGroup,
-            Display::TableFooterGroup => TableRole::FooterGroup,
-            Display::TableRow => TableRole::Row,
-            Display::TableCell => TableRole::Cell,
-            _ => TableRole::Other,
-        }
+        table_role(self.doc, id)
     }
 
     fn css_length(&self, id: DomNodeId, prop: CssProp) -> CssLength {
@@ -705,62 +690,13 @@ impl TableTree for PipelineTableTree<'_> {
     /// `middle` on rows/sections, so the browser default falls out of the walk.
     /// `baseline` (and the inline-only keywords) approximate as Top.
     fn vertical_align(&self, id: DomNodeId) -> VerticalAlign {
-        use gosub_interface::style::VerticalAlign as CssVerticalAlign;
-        let mut cur = Some(id);
-        while let Some(node) = cur {
-            let style = self.doc.computed_style(node);
-            if style.has(Prop::VerticalAlign) {
-                match style.box_group.vertical_align {
-                    CssVerticalAlign::Top => return VerticalAlign::Top,
-                    CssVerticalAlign::Middle => return VerticalAlign::Middle,
-                    CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
-                    // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
-                    // as baseline.
-                    CssVerticalAlign::Baseline
-                    | CssVerticalAlign::TextTop
-                    | CssVerticalAlign::TextBottom
-                    | CssVerticalAlign::Sub
-                    | CssVerticalAlign::Super => return VerticalAlign::Baseline,
-                    // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
-                    CssVerticalAlign::Other => {}
-                }
-            }
-            if self.table_role(node) == TableRole::Table {
-                break;
-            }
-            cur = self.doc.parent(node);
-        }
-        VerticalAlign::Top
+        vertical_align(self.doc, id)
     }
 
     fn cell_baseline(&mut self, id: DomNodeId) -> Option<f64> {
         let &layout_id = self.dom_to_layout.get(&id)?;
         let cell_top = self.layout_tree.arena.get(&layout_id)?.box_model.border_box.y;
-
-        // First text element in the cell's subtree, in tree order = the first in-flow
-        // line box (nested tables excluded - their baselines don't propagate here).
-        fn first_text(tree: &LayoutTree, id: LayoutElementId, doc: &dyn PipelineDocument) -> Option<LayoutElementId> {
-            let el = tree.arena.get(&id)?;
-            if matches!(el.context, ElementContext::Text(_)) {
-                return Some(id);
-            }
-            if is_table_box(doc, el.dom_node_id) {
-                return None;
-            }
-            for &c in &el.children {
-                if let Some(hit) = first_text(tree, c, doc) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        let text_id = first_text(self.layout_tree, layout_id, self.doc)?;
-        let text_el = self.layout_tree.arena.get(&text_id)?;
-        let ElementContext::Text(ref ctx) = text_el.context else {
-            return None;
-        };
-        let ascent = self.layouter.first_line_ascent(&ctx.text, &ctx.font_info)?;
-        Some((text_el.box_model.content_box.y - cell_top) + f64::from(ascent))
+        Some(first_line_baseline(self.layouter, self.layout_tree, self.doc, layout_id)? - cell_top)
     }
 
     fn cell_intrinsic_widths(&mut self, id: DomNodeId) -> (f64, f64) {
@@ -1371,4 +1307,127 @@ fn is_caption_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
 /// wherever it is asked.
 fn borders_collapse(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
     doc.computed_style(id).inherited.border_collapse == gosub_interface::style::BorderCollapse::Collapse
+}
+
+/// What `id` is in a table (css-tables-3 §2.1), by its computed `display`.
+fn table_role(doc: &dyn PipelineDocument, id: DomNodeId) -> TableRole {
+    let style = doc.computed_style(id);
+    if !style.has(Prop::Display) {
+        return TableRole::Other;
+    }
+    match style.box_group.display {
+        Display::Table | Display::InlineTable => TableRole::Table,
+        Display::TableCaption => TableRole::Caption,
+        Display::TableColumnGroup => TableRole::ColumnGroup,
+        Display::TableColumn => TableRole::Column,
+        Display::TableRowGroup => TableRole::RowGroup,
+        Display::TableHeaderGroup => TableRole::HeaderGroup,
+        Display::TableFooterGroup => TableRole::FooterGroup,
+        Display::TableRow => TableRole::Row,
+        Display::TableCell => TableRole::Cell,
+        _ => TableRole::Other,
+    }
+}
+
+/// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
+fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
+    use gosub_interface::style::VerticalAlign as CssVerticalAlign;
+    let mut cur = Some(id);
+    while let Some(node) = cur {
+        let style = doc.computed_style(node);
+        if style.has(Prop::VerticalAlign) {
+            match style.box_group.vertical_align {
+                CssVerticalAlign::Top => return VerticalAlign::Top,
+                CssVerticalAlign::Middle => return VerticalAlign::Middle,
+                CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
+                // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
+                // as baseline.
+                CssVerticalAlign::Baseline
+                | CssVerticalAlign::TextTop
+                | CssVerticalAlign::TextBottom
+                | CssVerticalAlign::Sub
+                | CssVerticalAlign::Super => return VerticalAlign::Baseline,
+                // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
+                CssVerticalAlign::Other => {}
+            }
+        }
+        if table_role(doc, node) == TableRole::Table {
+            break;
+        }
+        cur = doc.parent(node);
+    }
+    VerticalAlign::Top
+}
+
+/// The baseline of the first line in cell `id`'s subtree, in page coordinates: its first text,
+/// in tree order. Nested tables are left out; their baselines do not propagate.
+fn first_line_baseline(
+    layouter: &TaffyLayouter,
+    layout_tree: &LayoutTree,
+    doc: &dyn PipelineDocument,
+    id: LayoutElementId,
+) -> Option<f64> {
+    fn first_text(tree: &LayoutTree, id: LayoutElementId, doc: &dyn PipelineDocument) -> Option<LayoutElementId> {
+        let el = tree.arena.get(&id)?;
+        if matches!(el.context, ElementContext::Text(_)) {
+            return Some(id);
+        }
+        if is_table_box(doc, el.dom_node_id) {
+            return None;
+        }
+        el.children.iter().find_map(|&c| first_text(tree, c, doc))
+    }
+    let text_el = layout_tree.arena.get(&first_text(layout_tree, id, doc)?)?;
+    let ElementContext::Text(ref ctx) = text_el.context else {
+        return None;
+    };
+    let ascent = layouter.first_line_ascent(&ctx.text, &ctx.font_info)?;
+    Some(text_el.box_model.content_box.y + f64::from(ascent))
+}
+
+/// The first baseline of `table` as lattice placed it, in page coordinates: that of its first
+/// row (css-tables-3 §3.10.2; the caption takes no part). A row's baseline is that of its cells
+/// aligned on the baseline, or with none of those, the bottom content edge of its lowest cell.
+/// `None` for a table without a row.
+pub(super) fn table_first_baseline(
+    layouter: &TaffyLayouter,
+    layout_tree: &LayoutTree,
+    table: LayoutElementId,
+) -> Option<f64> {
+    fn rows(tree: &LayoutTree, doc: &dyn PipelineDocument, id: LayoutElementId, out: &mut Vec<LayoutElementId>) {
+        let Some(el) = tree.arena.get(&id) else { return };
+        for &child in &el.children {
+            let Some(dom) = tree.arena.get(&child).map(|c| c.dom_node_id) else {
+                continue;
+            };
+            match table_role(doc, dom) {
+                TableRole::Row => out.push(child),
+                TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup => rows(tree, doc, child, out),
+                _ => {}
+            }
+        }
+    }
+    let doc = &*layout_tree.render_tree.doc;
+    let mut found = Vec::new();
+    rows(layout_tree, doc, table, &mut found);
+    // The first row on screen: a header group is moved up to the top.
+    let row = found
+        .iter()
+        .filter_map(|id| layout_tree.arena.get(id))
+        .min_by(|a, b| a.box_model.border_box.y.total_cmp(&b.box_model.border_box.y))?;
+    let mut baseline: Option<f64> = None;
+    let mut lowest: Option<f64> = None;
+    for cell in row.children.iter().filter_map(|id| layout_tree.arena.get(id)) {
+        if table_role(doc, cell.dom_node_id) != TableRole::Cell {
+            continue;
+        }
+        let content = cell.box_model.content_box;
+        let bottom = content.y + content.height;
+        lowest = Some(lowest.map_or(bottom, |b| b.max(bottom)));
+        if vertical_align(doc, cell.dom_node_id) == VerticalAlign::Baseline {
+            let cell_baseline = first_line_baseline(layouter, layout_tree, doc, cell.id).unwrap_or(bottom);
+            baseline = Some(baseline.map_or(cell_baseline, |b| b.max(cell_baseline)));
+        }
+    }
+    baseline.or(lowest)
 }

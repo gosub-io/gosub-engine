@@ -427,9 +427,34 @@ fn decode() -> i32 {
     // the child. A logo-sized SVG (with text) must produce pixels, not a
     // dead decoder.
     match ProcessImageDecoder.decode(Some("image/svg+xml"), SAMPLE_SVG) {
-        Ok(BrokeredDecode::Raster(image)) if image.width > 1 && image.height > 1 => 0,
+        Ok(BrokeredDecode::Raster(image)) if image.natural.is_some() => {
+            eprintln!("an SVG with a width and a height claimed {:?}", image.natural);
+            return 1;
+        }
+        Ok(BrokeredDecode::Raster(image)) if image.width > 1 && image.height > 1 => {}
         Ok(BrokeredDecode::Raster(image)) => {
             eprintln!("an SVG rasterized to {}x{}", image.width, image.height);
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("SVG decode in a separate process failed: {e}");
+            return 1;
+        }
+    }
+
+    // One without a size is still rasterized at some size, and says it gave none.
+    let sizeless =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="24" height="12"/></svg>"#;
+    match ProcessImageDecoder.decode(Some("image/svg+xml"), sizeless) {
+        Ok(BrokeredDecode::Raster(image))
+            if image
+                .natural
+                .is_some_and(|n| n.width.is_none() && n.height.is_none() && n.ratio == Some(2.0)) =>
+        {
+            0
+        }
+        Ok(BrokeredDecode::Raster(image)) => {
+            eprintln!("a size-less SVG claimed {:?}", image.natural);
             1
         }
         Err(e) => {

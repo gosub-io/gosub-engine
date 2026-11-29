@@ -1167,7 +1167,30 @@ mod rendertree_from_engine {
             .expect("laid out")
             .box_model
             .border_box;
-        assert_eq!((root.width, root.height), (300.0, 320.0), "both blocks on one line");
+        // One line: 300px of blocks on the baseline, the strut's descent below them (CSS 2
+        // §10.8.1), and the border. The descent is what an empty inline-block on its baseline
+        // leaves of a line.
+        let (layers, [line, mark]) = crate::tests::overflow_clip::lay_out(
+            r#"<html><body style="margin: 0"><div id="line"><span id="mark" style="display: inline-block"></span></div></body></html>"#,
+            ["line", "mark"],
+        );
+        let border_box = |id| {
+            layers
+                .layout_tree
+                .get_node_by_id(id)
+                .expect("laid out")
+                .box_model
+                .border_box
+        };
+        let descent = border_box(line).height - border_box(mark).y;
+        assert!(descent > 0.0, "the strut has a descent, got {descent}");
+        assert_eq!(root.width, 300.0);
+        assert!(
+            (root.height - (320.0 + descent)).abs() < 0.5,
+            "both blocks on one line, {} tall, got {}",
+            320.0 + descent,
+            root.height
+        );
     }
 
     /// `position: relative` moves a caption, a row (with its cells) and a cell (with its content)
@@ -5734,10 +5757,242 @@ mod rendertree_from_engine {
             site.y > title.y + 1.0,
             "the site wraps onto a line of its own, got {site:?} after {title:?}"
         );
+        // Its line starts where the title's ends: the site sits as far into it as it does on a
+        // line that starts after a `<br>`, below the top by what the strut's ascent has over its own.
+        let broken = r#"<html><body style="margin: 0; font-family: Verdana, sans-serif">
+          <table><tr><td style="width: 360px; font-size: 11pt; line-height: 14pt"><a id="title" href="/x">The tilde</a><br><span style="font-size: 8pt"><span id="site">disconnect3d.pl</span></span></td></tr></table>
+        </body></html>"#;
+        let [line_top, own] = border_boxes(broken, &["title", "site"])[..] else {
+            unreachable!()
+        };
+        let into_line = own.y - (line_top.y + line_top.height);
         assert!(
-            (site.y - (title.y + title.height)).abs() < 0.5,
-            "the site's line starts where the title's ends, got {site:?} after {title:?}"
+            (site.y - (title.y + title.height) - into_line).abs() < 0.5,
+            "the site's line starts where the title's ends, got {site:?} after {title:?}, {into_line} into it"
         );
+    }
+
+    /// Every line box starts with a strut in its block's font (CSS 2 §10.8.1). So text in that
+    /// font adds nothing to a line's height or baseline: a line of boxes alone is as tall as the
+    /// same line with a letter in it, and its boxes sit where they do there.
+    #[test]
+    fn a_line_without_text_is_as_tall_as_its_strut() {
+        let boxes = [
+            (
+                "small",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span>"#,
+            ),
+            (
+                "tall",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 40px"></span>"#,
+            ),
+            (
+                "with margin",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; margin: 3px 0 5px"></span>"#,
+            ),
+            (
+                "top",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: top"></span>"#,
+            ),
+            (
+                "bottom",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: bottom"></span>"#,
+            ),
+            (
+                "middle",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: middle"></span>"#,
+            ),
+            ("small text", r#"<span id="b" style="font-size: 10px">small</span>"#),
+            (
+                "two",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span><span style="display: inline-block; width: 12px; height: 30px"></span>"#,
+            ),
+        ];
+        let blocks = [
+            ("16px", "font-size: 16px"),
+            ("40px", "font-size: 40px"),
+            ("line-height 1.5", "font-size: 16px; line-height: 1.5"),
+            ("line-height 30px", "font-size: 16px; line-height: 30px"),
+            ("line-height 8px", "font-size: 16px; line-height: 8px"),
+            ("padding, border", "font-size: 16px; padding: 4px; border: 3px solid"),
+        ];
+        for (what, inline) in boxes {
+            for (block_name, block) in blocks {
+                for cell in [false, true] {
+                    let html = |extra: &str| {
+                        let p = format!(r#"<div id="p" style="{block}">{inline}{extra}</div>"#);
+                        let p = if cell {
+                            format!("<table><tr><td>{p}</td></tr></table>")
+                        } else {
+                            p
+                        };
+                        format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#)
+                    };
+                    let [alone_p, alone_b] = border_boxes(&html(""), &["p", "b"])[..] else {
+                        unreachable!()
+                    };
+                    let [text_p, text_b] = border_boxes(&html("x"), &["p", "b"])[..] else {
+                        unreachable!()
+                    };
+                    let case = format!("{what} in {block_name}{}", if cell { " in a cell" } else { "" });
+                    assert!(
+                        (alone_p.height - text_p.height).abs() < 0.5,
+                        "{case}: as tall as with text, got {} and {}",
+                        alone_p.height,
+                        text_p.height
+                    );
+                    assert!(
+                        (alone_b.y - text_b.y).abs() < 0.5,
+                        "{case}: where it is with text, got {alone_b:?} and {text_b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A line of only empty inline boxes and collapsed spaces is zero-height, strut and all
+    /// (CSS 2 §9.4.2). An inline box with padding, a replaced box or an inline-block still
+    /// makes a line.
+    #[test]
+    fn a_line_of_nothing_has_no_height() {
+        let cases = [
+            ("empty anchor", r#"<div id="p"><a name="x"></a></div>"#, 0.0),
+            ("empty span", r#"<div id="p"><span></span></div>"#, 0.0),
+            ("spaces around", r#"<div id="p"> <span> </span> </div>"#, 0.0),
+            ("nested", r#"<div id="p"><b><i></i></b></div>"#, 0.0),
+            ("comment", r#"<div id="p"><span><!-- c --></span></div>"#, 0.0),
+            (
+                "in an item",
+                r#"<ul style="margin: 0; padding: 0"><li id="p"><span></span></li></ul>"#,
+                0.0,
+            ),
+            (
+                "next to a float",
+                r#"<div id="p"><span style="float: left; width: 5px; height: 5px"></span><span></span></div>"#,
+                0.0,
+            ),
+            (
+                "next to an abspos box",
+                r#"<div id="p"><span style="position: absolute"></span><span></span></div>"#,
+                0.0,
+            ),
+            (
+                "before a block",
+                r#"<div id="p"><span></span><p style="margin: 0">x</p></div>"#,
+                22.0,
+            ),
+            (
+                "after a block",
+                r#"<div id="p"><p style="margin: 0">x</p><span></span></div>"#,
+                22.0,
+            ),
+            ("after a break", r#"<div id="p">x<br><span></span></div>"#, 22.0),
+            (
+                "span with padding",
+                r#"<div id="p"><span style="padding-left: 1px"></span></div>"#,
+                22.0,
+            ),
+            (
+                "span with a border",
+                r#"<div id="p"><span style="border-left: 1px solid"></span></div>"#,
+                22.0,
+            ),
+            (
+                "empty inline-block",
+                r#"<div id="p"><span style="display: inline-block"></span></div>"#,
+                22.0,
+            ),
+            (
+                "preserved space",
+                r#"<div id="p" style="white-space: pre"><span> </span></div>"#,
+                22.0,
+            ),
+            ("a letter", r#"<div id="p"><span>x</span></div>"#, 22.0),
+        ];
+        for (what, p, expected) in cases {
+            let html = format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#);
+            let [p] = border_boxes(&html, &["p"])[..] else {
+                unreachable!()
+            };
+            assert!(
+                (p.height - expected).abs() < 0.5,
+                "{what}: {expected} tall, got {}",
+                p.height
+            );
+        }
+        // In a cell: the cell's own 1px padding on each side, and nothing in between.
+        let html = r#"<html><body style="margin: 0; font-family: sans-serif"><table><tr><td id="p"><span></span></td></tr></table></body></html>"#;
+        let [cell] = border_boxes(html, &["p"])[..] else {
+            unreachable!()
+        };
+        assert!(
+            (cell.height - 2.0).abs() < 0.5,
+            "an empty span in a cell: 2 tall, got {}",
+            cell.height
+        );
+    }
+
+    /// A row reaches the strut's descent whatever order its items come in: the short one first
+    /// must not leave the line as tall as the tall one.
+    #[test]
+    fn a_line_reaches_the_strut_whatever_its_order() {
+        let short =
+            r#"<span id="s" style="display: inline-block; width: 4px; height: 1px; vertical-align: top"></span>"#;
+        let tall =
+            r#"<span id="t" style="display: inline-block; width: 4px; height: 25px; vertical-align: top"></span>"#;
+        let height = |inner: String| {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 16px; line-height: 40px">{inner}</div></body></html>"#
+            );
+            border_boxes(&html, &["p"])[0].height
+        };
+        for (what, inner) in [
+            ("short first", format!("{short}{tall}")),
+            ("tall first", format!("{tall}{short}")),
+            ("short alone", short.to_string()),
+        ] {
+            let got = height(inner);
+            assert!((got - 40.0).abs() < 0.5, "{what}: 40 tall, got {got}");
+        }
+    }
+
+    /// The strut's ascent and descent are centred in the line height (CSS 2 §10.8.1), so a line
+    /// height below the font's own pulls the strut in: under `line-height: 0` a box alone on a
+    /// line is all there is, the usual way to lose the gap under an image.
+    #[test]
+    fn a_small_line_height_shrinks_the_strut() {
+        let ib = r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span>"#;
+        let cases = [
+            ("line-height 0", "line-height: 0", 10.0, 0.0),
+            ("line-height 8px", "line-height: 8px", 10.0, 0.0),
+        ];
+        for (what, block, height, y) in cases {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="{block}">{ib}</div></body></html>"#
+            );
+            let [p, b] = border_boxes(&html, &["p", "b"])[..] else {
+                unreachable!()
+            };
+            assert!(
+                (p.height - height).abs() < 0.5,
+                "{what}: {height} tall, got {}",
+                p.height
+            );
+            assert!((b.y - y).abs() < 0.5, "{what}: the box at {y}, got {}", b.y);
+        }
+        // A line height of 1: the line is 16px whether it holds a letter or only the box.
+        let line = |inner: &str| {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 16px; line-height: 1">{inner}</div></body></html>"#
+            );
+            border_boxes(&html, &["p"])[0].height
+        };
+        assert!(
+            (line("x") - 16.0).abs() < 0.5,
+            "text under line-height 1: {}",
+            line("x")
+        );
+        assert!((line(ib) - 16.0).abs() < 0.5, "a box under line-height 1: {}", line(ib));
     }
 
     /// A space right after another collapses into it, across the edges of inline elements and
