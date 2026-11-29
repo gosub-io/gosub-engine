@@ -6831,34 +6831,37 @@ mod tests {
     }
 
     /// A page whose parse is held up by a script is replaced: nothing of the first page is
-    /// left in the one that replaced it, or runs after it. (The replacement waits for that
-    /// script to end, as it did before parses ran on the script thread.)
+    /// left in the one that replaced it, or runs after it. The script is held at a test gate
+    /// until the replacement has started, so no time limit decides the order.
     #[cfg(feature = "js")]
     #[tokio::test]
     async fn a_page_replaced_while_its_script_runs_leaves_nothing_behind() {
+        use crate::engine::script::test_gate;
         use crate::events::{NavigationEvent, TabCommand};
 
+        const GATE: &str = "a-page-replaced-while-its-script-runs";
         let (mut engine, mut events, tab) = script_tab(true).await;
+        // far longer than the test: the gate ends the script, not the limit
         engine
             .settings()
-            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(3000))
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(600_000))
             .expect("setting");
         tab.send(TabCommand::LoadHtml {
-            html: "<script>console.log('entered'); var first = 1; for (;;) {}</script>\
-                   <script>console.log('first page')</script>"
-                .to_owned(),
+            html: format!(
+                "<script>var first = 1; console.log('gate:{GATE}')</script>\
+                 <script>console.log('first page')</script>"
+            ),
             base_url: "https://example.test/first.html".into(),
         })
         .await
         .expect("load");
         let entered = wait_for(
             &mut events,
-            |ev| matches!(ev, EngineEvent::ConsoleMessage { text, .. } if text == "entered"),
+            |ev| matches!(ev, EngineEvent::ConsoleMessage { text, .. } if *text == format!("gate:{GATE}")),
         )
         .await;
         assert!(entered, "the first page's script did not start");
 
-        let replaced = std::time::Instant::now();
         tab.send(TabCommand::LoadHtml {
             html: "<script>var second = 2</script>".to_owned(),
             base_url: "https://example.test/second.html".into(),
@@ -6872,6 +6875,23 @@ mod tests {
                 logged.push(text.clone());
             }
         };
+        // the tab sends Started after it cancelled the first navigation
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(ev) => record(&ev),
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not start");
+        test_gate::open(GATE);
+
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events.recv().await {
@@ -6904,8 +6924,9 @@ mod tests {
         .expect("no answer to the script");
         assert_eq!(answer, serde_json::json!("undefined 2"));
 
-        // the first page's script is ended, and its parse runs nothing after it
-        tokio::time::sleep(Duration::from_millis(3500).saturating_sub(replaced.elapsed())).await;
+        // the first page's parse runs nothing after its script. A late line would show up
+        // here; a slow machine only makes the test wait longer, it cannot fail it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         while let Ok(ev) = events.try_recv() {
             record(&ev);
         }

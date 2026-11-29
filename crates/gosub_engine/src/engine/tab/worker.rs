@@ -2110,12 +2110,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let running = Arc::clone(&origin);
         let console: script::ConsoleSink = Arc::new(move |level, text| {
             script::log_console(level, &text);
+            #[cfg(all(test, feature = "js"))]
+            let gate = text.clone();
             let _ = event_tx.send(EngineEvent::ConsoleMessage {
                 tab_id,
                 level,
                 text,
                 origin: running.lock().clone(),
             });
+            #[cfg(all(test, feature = "js"))]
+            script::test_gate::pass(&gate);
         });
 
         Arc::new(script::ScriptThread::new(

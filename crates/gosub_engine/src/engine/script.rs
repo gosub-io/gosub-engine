@@ -25,6 +25,8 @@ use crate::html::DocumentParse;
 
 #[cfg(feature = "js")]
 mod console;
+#[cfg(all(test, feature = "js"))]
+pub(crate) mod test_gate;
 #[cfg(feature = "js")]
 mod v8;
 
