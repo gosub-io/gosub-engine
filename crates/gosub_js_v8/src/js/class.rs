@@ -144,11 +144,23 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
         named: info.named.or_else(|| parent.and_then(|parent| parent.props.named)),
     });
     let data: Local<v8::Value> = v8::External::new(s.pin(), &*props as *const Props as *mut c_void).into();
-    if props.indexed.is_some() {
+    // an indexed handler for named properties too: V8 gives array indices only to that
+    if props.indexed.is_some() || props.named.is_some() {
         instance.set_indexed_property_handler(props::indexed(data));
     }
-    if let Some(named) = &props.named {
-        instance.set_named_property_handler(props::named(data, named.override_builtins));
+    if props.named.is_some() {
+        instance.set_named_property_handler(props::named(data));
+    }
+
+    if let Some(parent) = parent {
+        // WebIDL: the interface object's [[Prototype]] is its parent's interface object, so
+        // statics are inherited. `inherit` links only the prototypes.
+        let function = template.get_function(s.pin());
+        let function = s.check(function)?;
+        let parent = Local::new(s.pin(), &parent.template).get_function(s.pin());
+        let parent = s.check(parent)?;
+        let set = function.set_prototype(s.pin(), parent.into());
+        s.check(set)?;
     }
 
     let mut chain = parent.map(|parent| parent.chain.to_vec()).unwrap_or_default();
@@ -284,6 +296,13 @@ fn length_of(length: u32) -> i32 {
 }
 
 pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data) -> JsResult<Local<'s, v8::Object>> {
+    // the head is where `unwrap` looks for it only while `Gc<C::Data>` stays aligned to 16
+    const {
+        assert!(
+            std::mem::align_of::<C::Data>() <= 16,
+            "native data aligned to more than 16"
+        )
+    };
     let entry = entry(s, &class_info::<V8, C>(), 0)?;
     let template = Local::new(s.pin(), &entry.template);
     // made from the instance template: the constructor (which may be illegal) does not run

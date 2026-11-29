@@ -26,14 +26,10 @@ pub(crate) fn indexed(data: Local<'_, v8::Value>) -> v8::IndexedPropertyHandlerC
         .data(data)
 }
 
-pub(crate) fn named(data: Local<'_, v8::Value>, override_builtins: bool) -> v8::NamedPropertyHandlerConfiguration<'_> {
-    // Not masking: an own property or one on the prototype chain wins over a named one, as
-    // WebIDL's named property visibility algorithm says, unless [LegacyOverrideBuiltIns].
-    let flags = if override_builtins {
-        v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS
-    } else {
-        v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS | v8::PropertyHandlerFlags::NON_MASKING
-    };
+pub(crate) fn named(data: Local<'_, v8::Value>) -> v8::NamedPropertyHandlerConfiguration<'_> {
+    // Masking: V8 asks these before the holder's own properties and its prototype chain.
+    // WebIDL's named property visibility is done here (`visible`), as [[Set]] calls the
+    // named setter whatever the prototype chain has, which a non-masking one cannot do.
     v8::NamedPropertyHandlerConfiguration::new()
         .getter(named_getter)
         .setter(named_setter)
@@ -43,7 +39,7 @@ pub(crate) fn named(data: Local<'_, v8::Value>, override_builtins: bool) -> v8::
         .definer(named_definer)
         .descriptor(named_descriptor)
         .data(data)
-        .flags(flags)
+        .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS)
 }
 
 fn props_of<'a>(info: &PropertyCallbackArguments<'_>) -> Option<&'a Props> {
@@ -135,22 +131,35 @@ fn indexed_value<'s>(
     (props.get)(s, args, index)
 }
 
+/// An array index as the string key named properties see. V8 hands array indices to the
+/// indexed interceptor only; WebIDL hands them to the named properties when the indexed
+/// ones do not claim them.
+fn index_key<'s>(scope: &v8::PinScope<'s, '_>, index: u32) -> Option<Local<'s, v8::Name>> {
+    v8::String::new(scope, &index.to_string()).map(Into::into)
+}
+
 fn indexed_getter<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     index: u32,
     info: v8::PropertyCallbackArguments<'s>,
     mut rv: ReturnValue<v8::Value>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
     };
-    match run(scope, &info, None, |s, args| indexed_value(s, args, props, index)) {
-        Ok(Some(value)) => {
-            rv.set(value);
-            Intercepted::kYes
+    if let Some(props) = &all.indexed {
+        match run(scope, &info, None, |s, args| indexed_value(s, args, props, index)) {
+            Ok(Some(value)) => {
+                rv.set(value);
+                return Intercepted::kYes;
+            }
+            Ok(None) => {}
+            Err(_) => return Intercepted::kYes,
         }
-        Ok(None) => Intercepted::kNo,
-        Err(_) => Intercepted::kYes,
+    }
+    match (all.named.is_some(), index_key(scope, index)) {
+        (true, Some(key)) => named_getter(scope, key, info, rv),
+        _ => Intercepted::kNo,
     }
 }
 
@@ -160,18 +169,24 @@ fn indexed_descriptor<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     mut rv: ReturnValue<v8::Value>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
     };
-    match run(scope, &info, None, |s, args| indexed_value(s, args, props, index)) {
-        Ok(Some(value)) => {
-            if let Some(desc) = descriptor(scope, value, props.set.is_some(), true) {
-                rv.set(desc.into());
+    if let Some(props) = &all.indexed {
+        match run(scope, &info, None, |s, args| indexed_value(s, args, props, index)) {
+            Ok(Some(value)) => {
+                if let Some(desc) = descriptor(scope, value, props.set.is_some(), true) {
+                    rv.set(desc.into());
+                }
+                return Intercepted::kYes;
             }
-            Intercepted::kYes
+            Ok(None) => {}
+            Err(_) => return Intercepted::kYes,
         }
-        Ok(None) => Intercepted::kNo,
-        Err(_) => Intercepted::kYes,
+    }
+    match (all.named.is_some(), index_key(scope, index)) {
+        (true, Some(key)) => named_descriptor(scope, key, info, rv),
+        _ => Intercepted::kNo,
     }
 }
 
@@ -181,21 +196,27 @@ fn indexed_query<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     mut rv: ReturnValue<v8::Integer>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
     };
-    match run(scope, &info, None, |s, args| Ok(index < (props.len)(s, args)?)) {
-        Ok(true) => {
-            let attributes = if props.set.is_some() {
-                PropertyAttribute::NONE
-            } else {
-                PropertyAttribute::READ_ONLY
-            };
-            rv.set_int32(attributes.as_u32() as i32);
-            Intercepted::kYes
+    if let Some(props) = &all.indexed {
+        match run(scope, &info, None, |s, args| Ok(index < (props.len)(s, args)?)) {
+            Ok(true) => {
+                let attributes = if props.set.is_some() {
+                    PropertyAttribute::NONE
+                } else {
+                    PropertyAttribute::READ_ONLY
+                };
+                rv.set_int32(attributes.as_u32() as i32);
+                return Intercepted::kYes;
+            }
+            Ok(false) => {}
+            Err(_) => return Intercepted::kYes,
         }
-        Ok(false) => Intercepted::kNo,
-        Err(_) => Intercepted::kYes,
+    }
+    match (all.named.is_some(), index_key(scope, index)) {
+        (true, Some(key)) => named_query(scope, key, info, rv),
+        _ => Intercepted::kNo,
     }
 }
 
@@ -206,17 +227,23 @@ fn indexed_setter<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     rv: ReturnValue<v8::Boolean>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
     };
-    match props.set {
-        Some(set) => {
-            let _ = run(scope, &info, Some(value), |s, args| set(s, args, index));
-            Intercepted::kYes
-        }
-        // read-only at a supported index; elsewhere [[DefineOwnProperty]] refuses
-        None => refuse(scope, &info, rv, "Indexed property setter is not supported"),
+    if let Some(set) = all.indexed.as_ref().and_then(|props| props.set) {
+        let _ = run(scope, &info, Some(value), |s, args| set(s, args, index));
+        return Intercepted::kYes;
     }
+    // [[Set]]: without an indexed setter a named one takes any string
+    let named_setter_given = all.named.as_ref().is_some_and(|named| named.set.is_some());
+    if all.indexed.is_none() || named_setter_given {
+        return match (all.named.is_some(), index_key(scope, index)) {
+            (true, Some(key)) => named_setter(scope, key, value, info, rv),
+            _ => Intercepted::kNo,
+        };
+    }
+    // read-only at a supported index; elsewhere [[DefineOwnProperty]] refuses
+    refuse(scope, &info, rv, "Indexed property setter is not supported")
 }
 
 fn indexed_definer<'s>(
@@ -226,8 +253,14 @@ fn indexed_definer<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     rv: ReturnValue<v8::Boolean>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
+    };
+    let Some(props) = &all.indexed else {
+        return match (all.named.is_some(), index_key(scope, index)) {
+            (true, Some(key)) => named_definer(scope, key, desc, info, rv),
+            _ => Intercepted::kNo,
+        };
     };
     match (props.set, data_value(scope, desc)) {
         (Some(set), Some(value)) => {
@@ -244,8 +277,14 @@ fn indexed_deleter<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     rv: ReturnValue<v8::Boolean>,
 ) -> Intercepted {
-    let Some(props) = indexed_props(&info) else {
+    let Some(all) = props_of(&info) else {
         return Intercepted::kNo;
+    };
+    let Some(props) = &all.indexed else {
+        return match (all.named.is_some(), index_key(scope, index)) {
+            (true, Some(key)) => named_deleter(scope, key, info, rv),
+            _ => Intercepted::kNo,
+        };
     };
     match run(scope, &info, None, |s, args| Ok(index < (props.len)(s, args)?)) {
         Ok(true) => refuse(scope, &info, rv, "Cannot delete an indexed property"),
@@ -281,8 +320,46 @@ fn name_of(scope: &v8::PinScope<'_, '_>, key: Local<'_, v8::Name>) -> String {
     key.to_rust_string_lossy(scope)
 }
 
-fn supported<'s>(s: &mut V8Scope<'s>, args: &Args<'s, V8>, props: &NamedProps<V8>, name: &str) -> JsResult<bool> {
-    Ok((props.names)(s, args)?.iter().any(|supported| supported == name))
+/// Whether the holder, or (`masked`) its prototype chain, has a property `key` that is not
+/// a named one: WebIDL's named property visibility, less "is supported".
+fn shadowed<'s>(
+    s: &mut V8Scope<'s>,
+    holder: Local<'s, v8::Object>,
+    key: Local<'s, v8::Name>,
+    masked: bool,
+) -> JsResult<bool> {
+    let own = holder.has_real_named_property(s.pin(), key);
+    if s.check(own)? {
+        return Ok(true);
+    }
+    if !masked {
+        return Ok(false);
+    }
+    let prototype = holder.get_prototype(s.pin());
+    match prototype.and_then(|prototype| Local::<v8::Object>::try_from(prototype).ok()) {
+        Some(prototype) => {
+            let has = prototype.has(s.pin(), key.into());
+            s.check(has)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The value of a visible named property, `None` for a name that is not supported or is
+/// shadowed. "Supported" is `get` giving a value: asking `names` for every key would make
+/// `Object.keys` quadratic.
+fn visible<'s>(
+    s: &mut V8Scope<'s>,
+    args: &Args<'s, V8>,
+    props: &NamedProps<V8>,
+    holder: Local<'s, v8::Object>,
+    key: Local<'s, v8::Name>,
+) -> JsResult<Option<Local<'s, v8::Value>>> {
+    if shadowed(s, holder, key, !props.override_builtins)? {
+        return Ok(None);
+    }
+    let name = name_of(s.pin(), key);
+    (props.get)(s, args, &name)
 }
 
 fn named_getter<'s>(
@@ -294,8 +371,8 @@ fn named_getter<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
-    let name = name_of(scope, key);
-    match run(scope, &info, None, |s, args| (props.get)(s, args, &name)) {
+    let holder = info.holder();
+    match run(scope, &info, None, |s, args| visible(s, args, props, holder, key)) {
         Ok(Some(value)) => {
             rv.set(value);
             Intercepted::kYes
@@ -314,8 +391,8 @@ fn named_descriptor<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
-    let name = name_of(scope, key);
-    match run(scope, &info, None, |s, args| (props.get)(s, args, &name)) {
+    let holder = info.holder();
+    match run(scope, &info, None, |s, args| visible(s, args, props, holder, key)) {
         Ok(Some(value)) => {
             if let Some(desc) = descriptor(scope, value, props.set.is_some(), !props.unenumerable) {
                 rv.set(desc.into());
@@ -336,9 +413,9 @@ fn named_query<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
-    let name = name_of(scope, key);
-    match run(scope, &info, None, |s, args| supported(s, args, props, &name)) {
-        Ok(true) => {
+    let holder = info.holder();
+    match run(scope, &info, None, |s, args| visible(s, args, props, holder, key)) {
+        Ok(Some(_)) => {
             let mut attributes = PropertyAttribute::NONE;
             if props.set.is_none() {
                 attributes = attributes | PropertyAttribute::READ_ONLY;
@@ -349,7 +426,7 @@ fn named_query<'s>(
             rv.set_int32(attributes.as_u32() as i32);
             Intercepted::kYes
         }
-        Ok(false) => Intercepted::kNo,
+        Ok(None) => Intercepted::kNo,
         Err(_) => Intercepted::kYes,
     }
 }
@@ -364,15 +441,17 @@ fn named_setter<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
-    let name = name_of(scope, key);
+    // [[Set]] with the holder as receiver (V8 asks only then): the setter takes any name
     if let Some(set) = props.set {
+        let name = name_of(scope, key);
         let _ = run(scope, &info, Some(value), |s, args| set(s, args, &name));
         return Intercepted::kYes;
     }
-    // without a setter a supported name is read-only, and any other an expando
-    match run(scope, &info, None, |s, args| supported(s, args, props, &name)) {
-        Ok(true) => refuse(scope, &info, rv, "Named property setter is not supported"),
-        Ok(false) => Intercepted::kNo,
+    // without a setter a visible name is read-only, and any other is ordinary
+    let holder = info.holder();
+    match run(scope, &info, None, |s, args| visible(s, args, props, holder, key)) {
+        Ok(Some(_)) => refuse(scope, &info, rv, "Named property setter is not supported"),
+        Ok(None) => Intercepted::kNo,
         Err(_) => Intercepted::kYes,
     }
 }
@@ -387,19 +466,27 @@ fn named_definer<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
+    let holder = info.holder();
     let name = name_of(scope, key);
-    if let Some(set) = props.set {
-        let Some(value) = data_value(scope, desc) else {
-            return refuse(scope, &info, rv, "Cannot define a named property");
-        };
-        let _ = run(scope, &info, Some(value), |s, args| set(s, args, &name));
-        return Intercepted::kYes;
+    // [[DefineOwnProperty]]: an own property is defined as usual, unless
+    // [LegacyOverrideBuiltIns]; a name that is not supported, without a setter, too
+    let ordinary = run(scope, &info, None, |s, args| {
+        if !props.override_builtins && shadowed(s, holder, key, false)? {
+            return Ok(true);
+        }
+        Ok(props.set.is_none() && (props.get)(s, args, &name)?.is_none())
+    });
+    match ordinary {
+        Ok(true) => return Intercepted::kNo,
+        Ok(false) => {}
+        Err(_) => return Intercepted::kYes,
     }
-    // without a setter only a name that is not supported can be defined: an expando
-    match run(scope, &info, None, |s, args| supported(s, args, props, &name)) {
-        Ok(true) => refuse(scope, &info, rv, "Cannot define a named property"),
-        Ok(false) => Intercepted::kNo,
-        Err(_) => Intercepted::kYes,
+    match (props.set, data_value(scope, desc)) {
+        (Some(set), Some(value)) => {
+            let _ = run(scope, &info, Some(value), |s, args| set(s, args, &name));
+            Intercepted::kYes
+        }
+        _ => refuse(scope, &info, rv, "Cannot define a named property"),
     }
 }
 
@@ -412,9 +499,10 @@ fn named_deleter<'s>(
     let Some(props) = named_props(&info) else {
         return Intercepted::kNo;
     };
+    let holder = info.holder();
     let name = name_of(scope, key);
     let deleted = run(scope, &info, None, |s, args| {
-        if !supported(s, args, props, &name)? {
+        if visible(s, args, props, holder, key)?.is_none() {
             return Ok(None);
         }
         match props.delete {
@@ -441,12 +529,19 @@ fn named_enumerator<'s>(
     let Some(props) = named_props(&info) else {
         return;
     };
-    if let Ok(names) = run(scope, &info, None, |s, args| (props.names)(s, args)) {
-        let names: Vec<Local<v8::Value>> = names
-            .iter()
-            .filter_map(|name| v8::String::new(scope, name))
-            .map(Into::into)
-            .collect();
+    let holder = info.holder();
+    // [[OwnPropertyKeys]]: the visible names
+    let names = run(scope, &info, None, |s, args| {
+        let mut keys = Vec::new();
+        for name in (props.names)(s, args)? {
+            let key = s.key(&name)?;
+            if !shadowed(s, holder, key.into(), !props.override_builtins)? {
+                keys.push(key.into());
+            }
+        }
+        Ok(keys)
+    });
+    if let Ok(names) = names {
         rv.set(v8::Array::new_with_elements(scope, &names));
     }
 }

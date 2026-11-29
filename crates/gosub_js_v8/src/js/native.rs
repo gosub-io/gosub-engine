@@ -105,15 +105,45 @@ pub(crate) fn native<'s>(
 pub(crate) fn constructor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: v8::FunctionCallbackArguments<'s>,
-    rv: v8::ReturnValue<'s, v8::Value>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
+    // SAFETY: as in `native`.
+    let s = unsafe { V8Scope::from_pin(scope) };
     if !args.is_construct_call() {
-        // SAFETY: as in `native`.
-        let s = unsafe { V8Scope::from_pin(scope) };
         let _ = s.throw_error(ErrorKind::TypeError, "Illegal constructor: use 'new'");
         return;
     }
-    native(scope, args, rv);
+    let Some(call) = native_of(args.data()) else {
+        return;
+    };
+    let new_target = args.new_target();
+    let args = Args::new(V8NativeArgs::call(args));
+    let Ok(value) = s.in_native(|s| call(s, &args)) else {
+        return;
+    };
+    // The instance was made with the class's prototype. Made for a JS subclass
+    // (`class B extends A`, `Reflect.construct`), it gets new.target's, as WebIDL's
+    // "internally create a new object implementing the interface" does.
+    if let (Ok(object), Ok(new_target)) = (
+        v8::Local::<v8::Object>::try_from(value),
+        v8::Local::<v8::Object>::try_from(new_target),
+    ) {
+        let Some(key) = v8::String::new(s.pin(), "prototype") else {
+            return;
+        };
+        let Some(prototype) = new_target.get(s.pin(), key.into()) else {
+            return;
+        };
+        if prototype.is_object()
+            && !object
+                .get_prototype(s.pin())
+                .is_some_and(|current| current.strict_equals(prototype))
+            && object.set_prototype(s.pin(), prototype).is_none()
+        {
+            return;
+        }
+    }
+    rv.set(value);
 }
 
 /// The callback of a class without a constructor (WebIDL: no constructor operation).

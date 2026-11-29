@@ -169,13 +169,14 @@ impl Realm<V8> for V8Realm {
     fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut V8Scope<'s>) -> T) -> T {
         let _open = Open::claim(self.id);
         let _entered = Entered::new(&mut self.isolate);
+        // dropped after the scopes below, also when `f` panics
+        let _restore = Restore(&mut *self.isolate);
 
         v8::scope!(let scope, &mut self.isolate);
         let context = v8::Local::new(scope, &self.context);
         let scope = &mut v8::ContextScope::new(scope, context);
         let scope: &mut v8::PinScope<'_, '_> = scope;
         // SAFETY: the realm's context is entered, and its isolate has the realm's state.
-        // A termination nothing caught is cleared by V8 when the outermost call returns.
         f(unsafe { V8Scope::from_pin(scope) })
     }
 
@@ -184,7 +185,24 @@ impl Realm<V8> for V8Realm {
     }
 
     fn forget_termination(&mut self) {
+        // a heap limit that was hit is put back when `enter` ends, so only the request is left
         self.isolate.cancel_terminate_execution();
+    }
+}
+
+/// Puts the heap limit back, when `enter` ends, if a script ran into it. A termination
+/// nothing caught is cleared by V8 when the outermost call returns; the limit it raised to
+/// let the script unwind is not.
+struct Restore(*mut v8::Isolate);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        // SAFETY: made in `enter` from the realm's isolate, which outlives this; the scopes
+        // that borrowed it are gone, and no JS is on the stack
+        let isolate = unsafe { &mut *self.0 };
+        if let Some(heap) = &RealmState::of(isolate).heap {
+            heap.restore(isolate);
+        }
     }
 }
 

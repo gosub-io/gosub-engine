@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use v8::IsolateHandle;
 
@@ -70,7 +70,9 @@ impl V8Terminator {
 }
 
 pub(crate) struct HeapLimit {
-    limit: usize,
+    /// The limit V8 applied. Starts as the configured one; V8 rounds that up to its smallest
+    /// heap, which is known once the callback ran.
+    applied: AtomicUsize,
     hit: AtomicBool,
     isolate: IsolateHandle,
 }
@@ -94,7 +96,7 @@ impl HeapLimit {
 
     fn new(isolate: &v8::Isolate, limit: usize) -> Self {
         Self {
-            limit,
+            applied: AtomicUsize::new(limit),
             hit: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
         }
@@ -117,7 +119,9 @@ impl HeapLimit {
 
         // collect what the ended script left behind first, or the old limit is exceeded at once
         isolate.low_memory_notification();
-        isolate.remove_near_heap_limit_callback(near_heap_limit, self.limit);
+        // back to the limit V8 applied: a smaller one is less than the isolate needs after a
+        // full collection, and the next allocation is a fatal OOM
+        isolate.remove_near_heap_limit_callback(near_heap_limit, self.applied.load(Ordering::SeqCst));
         isolate.add_near_heap_limit_callback(near_heap_limit, self.data());
 
         true
@@ -134,18 +138,20 @@ impl HeapLimit {
 /// most twice the configured limit. A script that is still allocating by then takes the
 /// process down. Seen with the JIT on, where an optimized allocation loop can run past the
 /// termination request; not seen jitless.
-unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, _initial_limit: usize) -> usize {
+unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, initial_limit: usize) -> usize {
     // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
     // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
     heap.hit.store(true, Ordering::SeqCst);
     heap.isolate.terminate_execution();
 
-    let ceiling = heap.limit.saturating_mul(2);
-    current_limit
-        .saturating_add(heap.limit / 2)
-        .min(ceiling)
-        .max(current_limit)
+    // V8 rounds a small limit up to its minimum heap: count from what it applied
+    let limit = heap
+        .applied
+        .fetch_max(initial_limit, Ordering::SeqCst)
+        .max(initial_limit);
+    let ceiling = limit.saturating_mul(2);
+    current_limit.saturating_add(limit / 2).min(ceiling).max(current_limit)
 }
 
 impl V8Ctx {
@@ -411,6 +417,22 @@ mod tests {
         // the limit is back in place, not left where the first script pushed it
         assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
         assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+    }
+
+    #[test]
+    fn a_limit_below_the_smallest_heap_is_put_back_where_v8_had_it() {
+        // V8 rounds this up. Put back at the requested limit instead, the heap is smaller than
+        // the isolate needs after a full collection, and a later script is a fatal OOM.
+        let mut ctx = context(V8ContextOptions {
+            heap_limit: Some(64 * 1024),
+            ..Default::default()
+        });
+        let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
+        let applied = limit(&ctx);
+
+        assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
+        assert_eq!(limit(&ctx), applied);
         assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
     }
 

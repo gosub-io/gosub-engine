@@ -394,11 +394,13 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn store(&mut self, slot: Pin<&Traced<V8>>, value: Option<Local<'s, v8::Value>>) {
-        slot.slot().set(&self.0, value);
+        let realm = self.state().id;
+        slot.slot().set(&self.0, realm, value);
     }
 
     fn load(&mut self, slot: Pin<&Traced<V8>>) -> Option<Local<'s, v8::Value>> {
-        slot.slot().get(&self.0)
+        let realm = self.state().id;
+        slot.slot().get(&self.0, realm)
     }
 
     fn root(&mut self, value: Local<'s, v8::Value>) -> Root<V8> {
