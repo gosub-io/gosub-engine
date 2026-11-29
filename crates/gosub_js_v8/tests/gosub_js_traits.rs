@@ -1575,6 +1575,22 @@ fn clear<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R
     Ok(s.undefined())
 }
 
+/// Drops a target's first slot, with what it holds.
+fn remove_first<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let target = target_of::<R>(s, args.get(0))?;
+    let removed = target.list.borrow_mut().remove(0);
+    drop(removed);
+    Ok(s.undefined())
+}
+
+/// Stores over a target's first slot.
+fn replace_first<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let target = target_of::<R>(s, args.get(0))?;
+    let list = target.list.borrow();
+    s.store(list[0].as_ref(), Some(args.get(1)));
+    Ok(s.undefined())
+}
+
 fn check_traced<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
         install::<R>(s, "makeTarget", 0, make_target::<R>);
@@ -1683,6 +1699,56 @@ fn check_traced_maps<R: Runtime + Collect>() {
     });
 }
 
+fn check_traced_changes<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        install::<R>(s, "addListener", 2, add_listener::<R>);
+        install::<R>(s, "fire", 1, fire::<R>);
+        install::<R>(s, "removeFirst", 1, remove_first::<R>);
+        install::<R>(s, "replaceFirst", 2, replace_first::<R>);
+
+        // a slot dropped while it holds a value lets the value go, and the slots after it
+        // are still reported
+        s.nested(|s| {
+            eval::<R>(
+                s,
+                "globalThis.t = makeTarget(); \
+                 { const l = () => 1; addListener(t, l); globalThis.weak = new WeakRef(l) } \
+                 addListener(t, () => 2)",
+            );
+        });
+        eval::<R>(s, "removeFirst(t)");
+        s.run_jobs().unwrap();
+        R::collect(s);
+        R::collect(s);
+        check!(s, "weak.deref() === undefined && fire(t) === 2");
+
+        // a store over a full slot: the old value is collectable, the new one kept
+        s.nested(|s| {
+            eval::<R>(
+                s,
+                "{ const old = () => 3; replaceFirst(t, old); globalThis.weak = new WeakRef(old) }",
+            );
+        });
+        s.run_jobs().unwrap();
+        R::collect(s);
+        check!(s, "weak.deref() !== undefined && fire(t) === 3");
+        s.nested(|s| {
+            eval::<R>(
+                s,
+                "{ const kept = () => 4; replaceFirst(t, kept); globalThis.weakKept = new WeakRef(kept) }",
+            );
+        });
+        s.run_jobs().unwrap();
+        R::collect(s);
+        R::collect(s);
+        check!(
+            s,
+            "weak.deref() === undefined && weakKept.deref() !== undefined && fire(t) === 4"
+        );
+    });
+}
+
 // ---------------------------------------------------------------- roots
 
 fn check_roots<R: Runtime + Collect>() {
@@ -1735,6 +1801,18 @@ fn check_roots<R: Runtime + Collect>() {
     });
     second.enter(|s| assert!(s.load(slot).is_none()));
     drop(kept);
+
+    // a root outlives its realm, and is dropped after it
+    let mut third = realm::<R>();
+    let orphan = third.enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        let target = eval::<R>(s, "makeTarget()");
+        s.root(target)
+    });
+    let before = targets_dropped();
+    drop(third);
+    assert_eq!(targets_dropped(), before + 1, "the realm kept a rooted target");
+    drop(orphan);
 }
 
 // ---------------------------------------------------------------- jobs and promises
@@ -1949,12 +2027,18 @@ fn check_realms<R: Runtime>() {
     drop(first);
     second.enter(|s| check!(s, "theirs === 2"));
 
-    // the data of objects still alive is dropped with the realm
+    // the data of objects still alive is dropped with the realm, also with values in its
+    // slots: one held by nothing else, and one that leads back to its own target
     let before = targets_dropped();
     let mut third = realm::<R>();
     third.enter(|s| {
         install::<R>(s, "makeTarget", 0, make_target::<R>);
-        eval::<R>(s, "globalThis.a = makeTarget(); globalThis.b = makeTarget()");
+        install::<R>(s, "addListener", 2, add_listener::<R>);
+        eval::<R>(
+            s,
+            "globalThis.a = makeTarget(); globalThis.b = makeTarget(); \
+             addListener(a, () => 1); addListener(b, () => b); addListener(b, () => a)",
+        );
     });
     drop(third);
     assert_eq!(targets_dropped(), before + 2);
@@ -1973,6 +2057,57 @@ fn check_enter_inside_another<R: Runtime>() {
 
 /// What the child prints right before the nested `enter`.
 const ENTERING: &str = "entering the second realm";
+
+/// A slot its data's `trace` leaves out.
+struct Unreported<R: Runtime> {
+    slot: Pin<Box<Traced<R>>>,
+}
+
+// SAFETY: none, on purpose: `slot` is not reported, which is what this impl is for
+unsafe impl<R: Runtime> Trace<R> for Unreported<R> {
+    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
+}
+
+struct Forgetful;
+
+impl<R: Runtime> Class<R> for Forgetful {
+    type Data = Unreported<R>;
+    const NAME: &'static str = "Forgetful";
+}
+
+/// Loading a slot that `trace` left out, after collections, kills the process: why `Trace`
+/// and `Traced::new` are unsafe. Run in a child process (see
+/// `an_unreported_slot_crashes_on_load`).
+fn check_unreported_slot<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        let object = s
+            .new_instance::<Forgetful>(Unreported {
+                // SAFETY: none; see `Unreported`
+                slot: unsafe { Traced::boxed() },
+            })
+            .unwrap();
+        put::<R>(s, "forgetful", object.into());
+        let data = s.unwrap::<Forgetful>(object).unwrap();
+        s.nested(|s| {
+            let value = eval::<R>(s, "({ lost: 1 })");
+            s.store(data.slot.as_ref(), Some(value));
+        });
+        R::collect(s);
+        R::collect(s);
+        // right after the collections the freed memory still holds the value, and a load
+        // seems to work: allocate over it first
+        eval::<R>(s, "{ const a = []; for (let i = 0; i < 100000; i++) a.push({ i }) }");
+        R::collect(s);
+        eprintln!("{LOADING}");
+        if let Some(value) = s.load(data.slot.as_ref()) {
+            put::<R>(s, "lost", value);
+            eprintln!("loaded: {}", text::<R>(s, "JSON.stringify(lost)"));
+        }
+    });
+}
+
+/// What the child prints right before the load.
+const LOADING: &str = "loading the unreported slot";
 
 // ---------------------------------------------------------------- V8
 
@@ -2032,6 +2167,11 @@ fn traced_slots() {
 }
 
 #[test]
+fn traced_slots_removed_and_stored_over() {
+    check_traced_changes::<V8>();
+}
+
+#[test]
 fn traced_slots_in_maps() {
     check_traced_maps::<V8>();
 }
@@ -2067,6 +2207,36 @@ fn realms() {
 }
 
 const ABORT_PROBE: &str = "GOSUB_JS_ENTER_PROBE";
+const UNREPORTED_PROBE: &str = "GOSUB_JS_UNREPORTED_PROBE";
+
+#[test]
+fn an_unreported_slot_crashes_on_load() {
+    if std::env::var_os(UNREPORTED_PROBE).is_some() {
+        check_unreported_slot::<V8>();
+        // reached only when the load did not crash
+        std::process::exit(0);
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_unreported_slot_crashes_on_load",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(UNREPORTED_PROBE, "1")
+        .output()
+        .unwrap();
+    let status = output.status;
+    // it got as far as the load, and no further
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(LOADING), "{stderr}");
+    assert!(!status.success(), "{stderr}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(status.signal().is_some(), "{status:?}: {stderr}");
+    }
+}
 
 #[test]
 fn entering_a_realm_inside_another_aborts() {
