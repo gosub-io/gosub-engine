@@ -1295,8 +1295,10 @@ fn check_mixed<R: Runtime>() {
         check!(
             s,
             "mixed[0] === 1 && mixed.a === 1",
-            // [[Set]]: no indexed setter, so the named one takes the index
-            "Reflect.set(mixed, 5, 9) && mixed[5] === 9",
+            // [[Set]]: no indexed setter, so the named one takes the index, but an array
+            // index is never a named property to read back
+            "Reflect.set(mixed, 5, 9) && mixed[5] === undefined",
+            "!(5 in mixed) && Object.getOwnPropertyDescriptor(mixed, 5) === undefined",
             // a supported index still is not definable
             "!Reflect.defineProperty(mixed, 0, { value: 2 }) && mixed[0] === 1",
         );
@@ -1309,6 +1311,16 @@ fn check_mixed<R: Runtime>() {
             .map(|(name, _)| name.clone())
             .collect();
         assert_eq!(names, ["a", "5"]);
+
+        // a name that is an array index past the length
+        let mixed = bag::<R, Mixed>(s, &[("a", 1.0), ("7", 2.0)]);
+        put::<R>(s, "mixed", mixed.into());
+        check!(
+            s,
+            "mixed[1] === 2",
+            "mixed[7] === undefined && !(7 in mixed)",
+            "Object.getOwnPropertyDescriptor(mixed, 7) === undefined",
+        );
     });
 }
 

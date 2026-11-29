@@ -132,8 +132,8 @@ fn indexed_value<'s>(
 }
 
 /// An array index as the string key named properties see. V8 hands array indices to the
-/// indexed interceptor only; WebIDL hands them to the named properties when the indexed
-/// ones do not claim them.
+/// indexed interceptor only; WebIDL hands them to the named properties when the object has
+/// no indexed properties, and to the named setter in [[Set]] when it has no indexed setter.
 fn index_key<'s>(scope: &v8::PinScope<'s, '_>, index: u32) -> Option<Local<'s, v8::Name>> {
     v8::String::new(scope, &index.to_string()).map(Into::into)
 }
@@ -153,7 +153,9 @@ fn indexed_getter<'s>(
                 rv.set(value);
                 return Intercepted::kYes;
             }
-            Ok(None) => {}
+            // with indexed properties no array index is a named one
+            // (LegacyPlatformObjectGetOwnProperty, step 1.3)
+            Ok(None) => return Intercepted::kNo,
             Err(_) => return Intercepted::kYes,
         }
     }
@@ -180,7 +182,7 @@ fn indexed_descriptor<'s>(
                 }
                 return Intercepted::kYes;
             }
-            Ok(None) => {}
+            Ok(None) => return Intercepted::kNo,
             Err(_) => return Intercepted::kYes,
         }
     }
@@ -210,7 +212,7 @@ fn indexed_query<'s>(
                 rv.set_int32(attributes.as_u32() as i32);
                 return Intercepted::kYes;
             }
-            Ok(false) => {}
+            Ok(false) => return Intercepted::kNo,
             Err(_) => return Intercepted::kYes,
         }
     }
