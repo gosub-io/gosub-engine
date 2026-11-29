@@ -456,6 +456,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
         timing::record(gosub_shared::timing::Timing::DecodeHtml, parse_us, Some(context));
 
         parser.run_deferred_scripts();
+        parser.document.shrink_to_fit();
 
         ret
     }
