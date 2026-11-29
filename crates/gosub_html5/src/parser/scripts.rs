@@ -778,6 +778,14 @@ mod script_tests {
     }
 
     #[test]
+    fn an_svg_script_runs_after_the_stylesheets_before_it() {
+        assert_eq!(
+            with_late_sheet("<link rel=\"stylesheet\" href=\"/a.css\"><svg><script>go()</script></svg>"),
+            ["sheets", "go()"]
+        );
+    }
+
+    #[test]
     fn defer_on_an_inline_script_changes_nothing() {
         assert_eq!(
             ran("<script defer>first()</script><script async>second()</script><script src=\"/a.js\"></script>"),
