@@ -2209,7 +2209,12 @@ fn realms() {
 const ABORT_PROBE: &str = "GOSUB_JS_ENTER_PROBE";
 const UNREPORTED_PROBE: &str = "GOSUB_JS_UNREPORTED_PROBE";
 
+/// Why `Trace` and `Traced::new` are unsafe: a slot no `trace` reports is gone after a
+/// collection. Ignored by default, since what a load of freed memory does is up to the
+/// allocator: it crashes here, but nothing guarantees it does. Run it by hand with
+/// `--ignored`.
 #[test]
+#[ignore = "undefined behaviour on purpose: the crash is likely, not certain"]
 fn an_unreported_slot_crashes_on_load() {
     if std::env::var_os(UNREPORTED_PROBE).is_some() {
         check_unreported_slot::<V8>();
@@ -2220,6 +2225,7 @@ fn an_unreported_slot_crashes_on_load() {
         .args([
             "--exact",
             "an_unreported_slot_crashes_on_load",
+            "--include-ignored",
             "--nocapture",
             "--test-threads=1",
         ])
