@@ -273,6 +273,8 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
 
     // first pass: strip and read the marks, so the setters can be found by name
     let mut marks: Vec<Option<Marks>> = Vec::with_capacity(block.items.len());
+    // methods whose marks did not read, which are not checked as plain methods
+    let mut unread = Vec::new();
     let mut constants = Vec::new();
     for item in &mut block.items {
         match item {
@@ -281,6 +283,7 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
                 Err(e) => {
                     errors.push(e);
                     marks.push(None);
+                    unread.push(f.sig.ident.clone());
                 }
             },
             ImplItem::Const(c) => {
@@ -430,14 +433,31 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
         }
     }
 
-    // a setter is a plain method; one that is also a member is a mistake
     for (item, marks) in block.items.iter().zip(&marks) {
-        if let (ImplItem::Fn(f), Some(marks)) = (item, marks) {
-            if setters_used.contains(&f.sig.ident.unraw().to_string()) {
-                errors.push(Error::new(
-                    marks.span,
-                    "an attribute's setter is a plain method, not a member",
-                ));
+        let ImplItem::Fn(f) = item else {
+            continue;
+        };
+        let is_setter = setters_used.contains(&f.sig.ident.unraw().to_string());
+        match marks {
+            // a setter is a plain method; one that is also a member is a mistake
+            Some(marks) if is_setter => errors.push(Error::new(
+                marks.span,
+                "an attribute's setter is a plain method, not a member",
+            )),
+            Some(_) => {}
+            // the argument attributes are stripped from every method, so on one that is not
+            // bound they would vanish without a word
+            None if is_setter || unread.contains(&f.sig.ident) => {}
+            None => {
+                for input in &f.sig.inputs {
+                    if let FnArg::Typed(pat) = input {
+                        if let Some(e) =
+                            not_an_argument(&pat.attrs, "an argument of a method that is no member or setter")
+                        {
+                            errors.push(e);
+                        }
+                    }
+                }
             }
         }
     }

@@ -304,6 +304,32 @@ fn argument_attributes_are_only_for_js_arguments() {
 }
 
 #[test]
+fn argument_attributes_on_a_plain_method_are_errors() {
+    for attr in [
+        "#[optional]",
+        "#[optional(default = 1)]",
+        "#[variadic]",
+        "#[clamp]",
+        "#[enforce_range]",
+    ] {
+        fails(
+            "",
+            &format!("impl Element {{ fn helper(&self, {attr} x: u32) {{}} }}"),
+            "an argument of a method that is no member or setter is not a JS argument",
+        );
+    }
+    fails(
+        "",
+        "impl Element { fn helper(x: u32, #[variadic] rest: Vec<u32>) {} }",
+        "an argument of a method that is no member or setter is not a JS argument",
+    );
+    // other attributes on a plain method's arguments stay, without an error
+    let out = expansion("", "impl Element { fn helper(&self, #[allow(unused)] x: u32) {} }");
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(out.contains("# [allow (unused)]"), "{out}");
+}
+
+#[test]
 fn a_static_and_a_regular_operation_may_share_a_name_and_nothing_else() {
     let out = expansion(
         "",
