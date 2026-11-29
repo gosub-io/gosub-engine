@@ -2,30 +2,44 @@
 //! racing a time limit. A console call whose text is `gate:<name>` waits there until the
 //! test opens `<name>`. Names are process-wide: give each test its own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use parking_lot::{Condvar, Mutex};
 
-static OPEN: LazyLock<(Mutex<HashSet<String>>, Condvar)> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Gates {
+    open: HashSet<String>,
+    /// Scripts waiting at each gate, so a test can tell one is there before it opens it.
+    waiting: HashMap<String, usize>,
+}
+
+static GATES: LazyLock<(Mutex<Gates>, Condvar)> = LazyLock::new(Default::default);
 
 /// Called on the script thread with the text of every console call.
 pub(crate) fn pass(text: &str) {
     let Some(name) = text.strip_prefix("gate:") else {
         return;
     };
-    let (open, changed) = &*OPEN;
-    let mut open = open.lock();
-    while !open.contains(name) {
-        changed.wait(&mut open);
+    let (gates, changed) = &*GATES;
+    let mut gates = gates.lock();
+    *gates.waiting.entry(name.to_owned()).or_default() += 1;
+    while !gates.open.contains(name) {
+        changed.wait(&mut gates);
     }
+    *gates.waiting.entry(name.to_owned()).or_default() -= 1;
 }
 
 /// Lets every script waiting at `name` go on, and any that reach it later.
 pub(crate) fn open(name: &str) {
-    let (open, changed) = &*OPEN;
-    open.lock().insert(name.to_owned());
+    let (gates, changed) = &*GATES;
+    gates.lock().open.insert(name.to_owned());
     changed.notify_all();
+}
+
+/// How many scripts wait at `name`.
+pub(crate) fn waiting(name: &str) -> usize {
+    GATES.0.lock().waiting.get(name).copied().unwrap_or_default()
 }
 
 /// Opens `name` when dropped, so a test that fails before it opens the gate does not leave
@@ -47,15 +61,25 @@ mod tests {
     #[test]
     fn a_dropped_guard_lets_a_waiting_script_go() {
         const GATE: &str = "a-dropped-guard-lets-a-waiting-script-go";
-        let waiting = std::thread::spawn(|| pass(&format!("gate:{GATE}")));
+        let script = std::thread::spawn(|| pass(&format!("gate:{GATE}")));
+        // dropped only once the script waits, or this shows no more than an open gate
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while waiting(GATE) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the script never reached the gate"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(OpenOnDrop(GATE));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !waiting.is_finished() {
+        while !script.is_finished() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the script still waits at the gate"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(waiting(GATE), 0);
     }
 }
