@@ -37,6 +37,8 @@ pub(crate) struct RealmState {
     /// How many natives are running, one inside the other.
     pub(crate) in_callback: Cell<usize>,
     pub(crate) heap: Option<Rc<HeapLimit>>,
+    /// How many instances `new_instance` has made.
+    pub(crate) instances: Cell<u64>,
     /// The classes set up so far, by class id.
     pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
     /// `Reflect.set`, as the realm started with it.
@@ -141,6 +143,7 @@ impl V8Realm {
             id,
             in_callback: Cell::new(0),
             heap,
+            instances: Cell::new(0),
             classes: RefCell::new(HashMap::new()),
             reflect_set,
         }));

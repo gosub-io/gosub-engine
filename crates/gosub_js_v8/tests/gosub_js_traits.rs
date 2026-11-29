@@ -772,6 +772,25 @@ impl<R: Runtime> Class<R> for Point {
     const MEMBERS: &'static [Member<R>] = &[Member::readonly_attribute("sum", point_sum::<R>)];
 }
 
+/// Returns its argument when given one, and a new instance otherwise.
+fn echo_new<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    if !args.is_empty() {
+        return Ok(args.get(0));
+    }
+    Ok(s.new_instance::<Echo>(Pt { x: 0.0, y: 0.0 })?.into())
+}
+
+struct Echo;
+
+impl<R: Runtime> Class<R> for Echo {
+    type Data = Pt;
+    const NAME: &'static str = "Echo";
+    const CONSTRUCTOR: Constructor<R> = Constructor::Native {
+        length: 1,
+        call: echo_new::<R>,
+    };
+}
+
 fn check_classes<R: Runtime>() {
     realm::<R>().enter(|s| {
         for (name, constructor) in [
@@ -781,6 +800,7 @@ fn check_classes<R: Runtime>() {
             ("Leaf", s.constructor::<Leaf>().unwrap()),
             ("Unrelated", s.constructor::<Unrelated>().unwrap()),
             ("Point", s.constructor::<Point>().unwrap()),
+            ("Echo", s.constructor::<Echo>().unwrap()),
         ] {
             put::<R>(s, name, constructor.into());
         }
@@ -881,6 +901,20 @@ fn check_classes<R: Runtime>() {
             "Object.getPrototypeOf(Reflect.construct(Point, [1, 1], Object)) === Object.prototype",
         );
         assert!(thrown::<R>(s, "Point(1, 2)").contains("TypeError"));
+        // what a constructor returns that it did not make keeps its prototype
+        check!(
+            s,
+            "(() => { const o = {}; return new Echo(o) === o && Object.getPrototypeOf(o) === Object.prototype })()",
+            "(() => { class Sub extends Echo {} \
+               const e = new Echo(), o = {}; \
+               return Object.getPrototypeOf(e) === Echo.prototype && new Sub(e) === e \
+                 && Object.getPrototypeOf(e) === Echo.prototype && new Sub(o) === o \
+                 && Object.getPrototypeOf(o) === Object.prototype \
+                 && Object.getPrototypeOf(new Sub()) === Sub.prototype })()",
+            "(() => { const e = new Echo(); \
+               return Reflect.construct(Echo, [e], Object) === e && Object.getPrototypeOf(e) === Echo.prototype \
+                 && Object.getPrototypeOf(Reflect.construct(Echo, [], Object)) === Object.prototype })()",
+        );
 
         // inheritance: the prototype chain, and unwrap through it
         let base = s.new_instance::<Base>(Count::default()).unwrap();

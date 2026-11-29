@@ -30,6 +30,9 @@ pub(crate) struct ClassEntry {
     chain: Box<[TypeId]>,
     /// The data of its interceptors. Read by them for as long as the realm lives.
     props: Box<Props>,
+    /// The data of its native constructor, if it has one: read through the function's data,
+    /// so it is only kept here.
+    _constructor: Option<Box<native::NativeConstructor>>,
 }
 
 /// The indexed and named properties of a class, its own or inherited.
@@ -46,6 +49,8 @@ struct Head {
     /// the realm, and so as long as any object made in it can be reached.
     chain: *const [TypeId],
     data: TypeId,
+    /// How many instances the realm had made before this one.
+    serial: u64,
 }
 
 /// The cppgc object behind an instance. Aligned to 16, cppgc's largest alignment, so the
@@ -99,10 +104,12 @@ fn entry(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, depth: usize) -> JsResult<Rc
 
 fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>) -> JsResult<ClassEntry> {
     let name = s.key(info.name)?;
+    let mut constructor = None;
     let template = match info.constructor {
         Constructor::Illegal => v8::FunctionTemplate::builder(native::illegal_constructor).build(s.pin()),
         Constructor::Native { length, call } => {
-            let data = native::data(s.pin(), call);
+            let native = constructor.insert(Box::new(native::NativeConstructor { call, class: info.id }));
+            let data = native::constructor_data(s.pin(), native);
             v8::FunctionTemplate::builder(native::constructor)
                 .data(data)
                 .length(length_of(length))
@@ -170,6 +177,7 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
         template: v8::Global::new(s.pin(), template),
         chain: chain.into_boxed_slice(),
         props,
+        _constructor: constructor,
     })
 }
 
@@ -309,10 +317,14 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     let object = template.instance_template(s.pin()).new_instance(s.pin());
     let object = s.check(object)?;
 
+    let state = s.state();
+    let serial = state.instances.get();
+    state.instances.set(serial + 1);
     let gc = Gc {
         head: Head {
             chain: &*entry.chain,
             data: TypeId::of::<C::Data>(),
+            serial,
         },
         data,
     };
@@ -328,21 +340,39 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     Ok(object)
 }
 
-pub(crate) fn unwrap<'s, C: Class<V8>>(s: &mut V8Scope<'s>, object: Local<'s, v8::Object>) -> Option<&'s C::Data> {
+/// The cppgc object of a wrapper of this crate, read only as far as its head.
+fn gc_of(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>) -> Option<*const Gc<()>> {
     // `Object::unwrap` reads any object as a wrapper
     if !object.is_api_wrapper() {
         return None;
     }
-    // no instance of a class that was never set up in this realm
-    let depth = s.state().classes.borrow().get(&TypeId::of::<C>())?.chain.len() - 1;
-
     // SAFETY: an API wrapper; one that holds no cppgc object under `TAG` gives `None`. The
-    // pointer is used right here, while `object` keeps it alive.
+    // pointer is used by the caller while `object` keeps it alive.
     let gc = unsafe { v8::Object::unwrap::<TAG, Gc<()>>(s.pin(), object) }?;
     // SAFETY: every object wrapped under `TAG` holds a `Gc<_>` (`new_instance`), whose head
     // is at the same offset whatever its data
-    let gc: *const Gc<()> = unsafe { gc.as_ref() };
-    // SAFETY: as above; only the head is read
+    Some(unsafe { gc.as_ref() })
+}
+
+/// Whether `object` is an instance of `class` itself that `new_instance` made after the
+/// realm's first `first` instances.
+pub(crate) fn made_since(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, class: TypeId, first: u64) -> bool {
+    let Some(gc) = gc_of(s, object) else {
+        return false;
+    };
+    // SAFETY: as in `unwrap`; only the head is read
+    let head = unsafe { &(*gc).head };
+    // SAFETY: the chain is in the realm's class entry, which outlives the object
+    let chain = unsafe { &*head.chain };
+    head.serial >= first && chain.last() == Some(&class)
+}
+
+pub(crate) fn unwrap<'s, C: Class<V8>>(s: &mut V8Scope<'s>, object: Local<'s, v8::Object>) -> Option<&'s C::Data> {
+    // no instance of a class that was never set up in this realm
+    let depth = s.state().classes.borrow().get(&TypeId::of::<C>())?.chain.len() - 1;
+
+    let gc = gc_of(s, object)?;
+    // SAFETY: a `Gc<_>` alive while `object` is; only the head is read
     let head = unsafe { &(*gc).head };
     if head.data != TypeId::of::<C::Data>() {
         return None;

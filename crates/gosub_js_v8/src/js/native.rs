@@ -1,9 +1,11 @@
 //! Native functions: the one callback V8 calls for all of them.
 
+use std::any::TypeId;
 use std::ffi::c_void;
 
 use gosub_js::{Args, ErrorKind, NativeFn, RawArgs, Scope};
 
+use crate::js::class;
 use crate::js::scope::V8Scope;
 use crate::js::V8;
 
@@ -101,6 +103,28 @@ pub(crate) fn native<'s>(
     // on `Err` an exception or a termination is pending, and V8 passes it on
 }
 
+/// The data of a native constructor's function: what it calls, and the class it makes.
+pub(crate) struct NativeConstructor {
+    pub(crate) call: NativeFn<V8>,
+    pub(crate) class: TypeId,
+}
+
+/// As [`data`], for a native constructor. `constructor` lives in its class entry, which
+/// outlives the function.
+pub(crate) fn constructor_data<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    constructor: &NativeConstructor,
+) -> v8::Local<'s, v8::Value> {
+    v8::External::new(scope, constructor as *const NativeConstructor as *mut c_void).into()
+}
+
+fn constructor_of<'a>(data: v8::Local<'_, v8::Value>) -> Option<&'a NativeConstructor> {
+    let external = v8::Local::<v8::External>::try_from(data).ok()?;
+    // SAFETY: every function with the `constructor` callback was made with
+    // `constructor_data`, from a `NativeConstructor` in a class entry of the realm
+    Some(unsafe { &*(external.value() as *const NativeConstructor) })
+}
+
 /// The callback of a class whose constructor is native: as [`native`], for `new` only.
 pub(crate) fn constructor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -113,21 +137,27 @@ pub(crate) fn constructor<'s>(
         let _ = s.throw_error(ErrorKind::TypeError, "Illegal constructor: use 'new'");
         return;
     }
-    let Some(call) = native_of(args.data()) else {
+    let Some(constructor) = constructor_of(args.data()) else {
         return;
     };
     let new_target = args.new_target();
     let args = Args::new(V8NativeArgs::call(args));
-    let Ok(value) = s.in_native(|s| call(s, &args)) else {
+    let first = s.state().instances.get();
+    let Ok(value) = s.in_native(|s| (constructor.call)(s, &args)) else {
         return;
     };
     // The instance was made with the class's prototype. Made for a JS subclass
     // (`class B extends A`, `Reflect.construct`), it gets new.target's, as WebIDL's
-    // "internally create a new object implementing the interface" does.
+    // "internally create a new object implementing the interface" does. Anything else the
+    // constructor returns (an argument, an older instance) is left as it is.
     if let (Ok(object), Ok(new_target)) = (
         v8::Local::<v8::Object>::try_from(value),
         v8::Local::<v8::Object>::try_from(new_target),
     ) {
+        if !class::made_since(s, object, constructor.class, first) {
+            rv.set(value);
+            return;
+        }
         let Some(key) = v8::String::new(s.pin(), "prototype") else {
             return;
         };
