@@ -2,8 +2,8 @@ use core::fmt::Debug;
 use gosub_interface::css3::CssSystem;
 use gosub_interface::document::{AttachError, Document, DocumentType, PendingStylesheet};
 use gosub_shared::attributes::Attributes;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use indexmap::map::Entry;
+use indexmap::IndexMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
@@ -34,7 +34,8 @@ pub struct DocumentImpl<C: HasDocument> {
     pub(crate) arena: NodeArena,
     /// Elements by `id`, per tree: keyed by the tree's root, the document or a shadow root.
     /// Every holder of a duplicate id is included; lookups find the first by walking the tree.
-    named_id_elements: NodeIdMap<HashMap<Arc<str>, NodeIdSet>>,
+    /// An `IndexMap` keeps each id's hash, so growing the map does not hash every id again.
+    named_id_elements: NodeIdMap<IndexMap<Arc<str>, NodeIdSet>>,
     /// Reverse index of `named_id_elements`: the tree and id each node is registered under.
     /// Kept in sync so unregistering a node does not require scanning the whole map. Shares
     /// the id with the key in `named_id_elements`.
@@ -858,7 +859,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if let Entry::Occupied(mut e) = ids.entry(id_value) {
             e.get_mut().remove(&node_id);
             if e.get().is_empty() {
-                e.remove();
+                e.swap_remove();
             }
         }
         if ids.is_empty() {
