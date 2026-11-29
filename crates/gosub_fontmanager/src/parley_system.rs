@@ -530,8 +530,6 @@ mod tests {
         );
     }
 
-    /// `families()` must list every resolvable family: the bundled Roboto (registered in
-    /// `new()`) proves registered fonts are included, sortedness proves the ordering contract.
     /// A CSS line-height centres the font's ascent and descent in the line, so the baseline
     /// moves by half the difference, up when the line is shorter than the font.
     #[test]
@@ -561,6 +559,8 @@ mod tests {
         }
     }
 
+    /// `families()` must list every resolvable family: the bundled Roboto (registered in
+    /// `new()`) proves registered fonts are included, sortedness proves the ordering contract.
     #[test]
     fn families_lists_registered_fonts_sorted() {
         let mut fs = ParleyFontSystem::new();
