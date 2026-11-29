@@ -100,7 +100,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     ) -> NodeId {
         let node = NodeImpl::new(
             location,
-            NodeDataTypeInternal::Element(ElementData::new(name, namespace, attributes)),
+            NodeDataTypeInternal::Element(Box::new(ElementData::new(name, namespace, attributes))),
         );
         self.register_node(node)
     }
@@ -485,6 +485,10 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn peek_next_id(&self) -> NodeId {
         self.arena.peek_next_id()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.arena.shrink_to_fit();
     }
 
     // stylesheets
@@ -1238,11 +1242,12 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             NodeDataTypeInternal::Document(_) => {
                 let _ = writeln!(f, "{buffer}Document");
             }
-            NodeDataTypeInternal::DocType(DocTypeData {
-                name,
-                pub_identifier,
-                sys_identifier,
-            }) => {
+            NodeDataTypeInternal::DocType(doctype) => {
+                let DocTypeData {
+                    name,
+                    pub_identifier,
+                    sys_identifier,
+                } = &**doctype;
                 let _ = writeln!(f, r#"{buffer}<!DOCTYPE {name} "{pub_identifier}" "{sys_identifier}">"#);
             }
             NodeDataTypeInternal::Text(data) => {
@@ -2663,5 +2668,26 @@ mod tests {
         doc.attach_node(earlier, shadow, Some(0)).unwrap();
         assert_eq!(doc.node_by_named_id_in(shadow, "dup"), Some(earlier));
         assert_ne!(later, earlier);
+    }
+
+    /// Text nodes are about half of a document, and every arena slot is as large as the
+    /// largest node payload, so element and doctype data must not sit in the slot itself.
+    #[test]
+    fn a_node_slot_is_not_sized_for_an_element() {
+        assert!(
+            size_of::<NodeDataTypeInternal>() <= size_of::<crate::node::data::text::TextData>() + size_of::<usize>(),
+            "node payload is {} bytes, a text node needs {}",
+            size_of::<NodeDataTypeInternal>(),
+            size_of::<crate::node::data::text::TextData>()
+        );
+    }
+
+    /// The slot vector doubles as the parser adds nodes; the finished document gives the rest
+    /// back. 600 paragraphs is ~1,200 nodes, well past 1,024 and short of 2,048.
+    #[test]
+    fn a_parsed_document_keeps_no_spare_arena_slots() {
+        let doc = crate::html_compile::<Config>(&"<p>x</p>".repeat(600));
+        assert!(doc.arena.slot_count() > 1024);
+        assert_eq!(doc.arena.slot_capacity(), doc.arena.slot_count());
     }
 }

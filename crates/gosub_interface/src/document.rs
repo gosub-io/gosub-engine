@@ -216,6 +216,10 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn node_count(&self) -> usize;
     fn peek_next_id(&self) -> NodeId;
 
+    /// Give back the room the document grew into while it was being built. The parser calls
+    /// this once it is done; a document that keeps no spare capacity leaves it as is.
+    fn shrink_to_fit(&mut self) {}
+
     // CSS stylesheets
 
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet];

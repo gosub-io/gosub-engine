@@ -1457,10 +1457,7 @@ impl gosub_shared::memory::HeapSize for CssSelectorPart {
             }
         }
         match self {
-            CssSelectorPart::Attribute(selector) => {
-                walk.bytes(size_of::<AttributeSelector>());
-                selector.heap_size(walk);
-            }
+            CssSelectorPart::Attribute(selector) => selector.heap_size(walk),
             CssSelectorPart::Class(name)
             | CssSelectorPart::Id(name)
             | CssSelectorPart::PseudoClass(name)
@@ -2964,5 +2961,19 @@ mod test {
         let print = MediaQueryList::parse("print").expect("parses");
         sheet.splice_import(imported, Some(&Arc::new(print)), 0);
         assert!(loaded_families(&sheet, MediaEnvironment::default()).is_empty());
+    }
+
+    #[test]
+    fn an_attribute_selector_counts_its_box_once() {
+        use gosub_shared::memory::{HeapSize, Walk};
+        let part = CssSelectorPart::Attribute(Box::new(AttributeSelector {
+            name: "href".into(),
+            matcher: MatcherType::Equals,
+            value: "x".into(),
+            case_insensitive: false,
+        }));
+        let mut walk = Walk::new();
+        part.heap_size(&mut walk);
+        assert_eq!(walk.owned(), size_of::<AttributeSelector>());
     }
 }

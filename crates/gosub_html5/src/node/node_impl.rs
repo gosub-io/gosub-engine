@@ -10,13 +10,16 @@ use gosub_shared::byte_stream::Location;
 use gosub_shared::node::NodeId;
 
 /// Node data variants
+///
+/// Element and doctype data are boxed: every arena slot is as large as the largest variant,
+/// and text nodes, which are about half of a document, need only a `String`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeDataTypeInternal {
     Document(DocumentData),
-    DocType(DocTypeData),
+    DocType(Box<DocTypeData>),
     Text(TextData),
     Comment(CommentData),
-    Element(ElementData),
+    Element(Box<ElementData>),
     ShadowRoot(ShadowRootData),
 }
 
@@ -81,7 +84,7 @@ impl NodeImpl {
     pub fn new_doctype(location: Location, name: &str, pub_identifier: &str, sys_identifier: &str) -> Self {
         Self::new(
             location,
-            NodeDataTypeInternal::DocType(DocTypeData::new(name, pub_identifier, sys_identifier)),
+            NodeDataTypeInternal::DocType(Box::new(DocTypeData::new(name, pub_identifier, sys_identifier))),
         )
     }
 
@@ -89,7 +92,7 @@ impl NodeImpl {
     pub fn new_element(location: Location, name: &str, namespace: Option<&str>, attributes: Attributes) -> Self {
         Self::new(
             location,
-            NodeDataTypeInternal::Element(ElementData::new(name, namespace, attributes)),
+            NodeDataTypeInternal::Element(Box::new(ElementData::new(name, namespace, attributes))),
         )
     }
 

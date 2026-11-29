@@ -103,10 +103,17 @@ impl NodeArena {
     }
 
     /// How many slots the arena has allocated. The vector grows by doubling as ids are issued,
-    /// so this is above [`NodeArena::slot_count`] for all but the luckiest document, and it is
-    /// what the arena actually occupies.
+    /// so this is above [`NodeArena::slot_count`] until `shrink_to_fit` runs at
+    /// the end of a parse, and again once nodes are added after it. It is what the arena
+    /// actually occupies.
     pub fn slot_capacity(&self) -> usize {
         self.nodes.capacity()
+    }
+
+    /// Drop the slots past the last id. The vector doubles as it grows, so a finished parse
+    /// can leave up to half of it unused.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
     }
 
     /// Iterate over all registered nodes with their ids.
