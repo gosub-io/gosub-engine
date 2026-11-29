@@ -133,8 +133,14 @@ fn check_attributes<R: Runtime>() {
         throws!(
             s,
             "e.type = ''" => "TypeError: empty type",
-            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').set.call(e)" =>
-                "TypeError: Element.id setter: at least 1 argument required",
+            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').set.call({})" => "TypeError: Illegal invocation",
+            "Object.getOwnPropertyDescriptor(Element.prototype, 'id').set.call({}, 'x')" =>
+                "TypeError: Illegal invocation",
+        );
+        // a setter without its value sets undefined
+        check!(
+            s,
+            "(Object.getOwnPropertyDescriptor(Element.prototype, 'id').set.call(e), e.id === 'undefined')",
         );
     });
 }

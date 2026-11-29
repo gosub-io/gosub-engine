@@ -295,7 +295,12 @@ fn native(
         });
     }
     let this = (method.receiver != Receiver::None).then(|| quote! { let this = receiver::<R>(s, args)?; });
-    let required = method.length();
+    // a setter has no count check: WebIDL's attribute setter steps take undefined for a
+    // missing value, after the receiver check
+    let required = match role {
+        Role::Setter => 0,
+        _ => method.length(),
+    };
     let count = (required > 0).then(|| {
         let plural = if required == 1 { "" } else { "s" };
         let message = format!("{label}: at least {required} argument{plural} required");
@@ -306,11 +311,7 @@ fn native(
             }
         }
     });
-    // WebIDL checks a setter's argument before its receiver, an operation's the other way
-    match role {
-        Role::Setter => body.extend(count.into_iter().chain(this)),
-        _ => body.extend(this.into_iter().chain(count)),
-    }
+    body.extend(this.into_iter().chain(count));
     if let Role::Getter(Some(field)) = role {
         body.push(quote! {
             let cache = ::core::pin::Pin::as_ref(&this.#field);

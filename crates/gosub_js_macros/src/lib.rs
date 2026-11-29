@@ -104,7 +104,8 @@
 //!   `Result<T, Thrown>` (`JsResult<T>`) throws on `Err`: return what the scope's `throw_*`
 //!   gave.
 //! - **Attribute setter**: `fn set_foo(this, value: T)`, returning `()` or `JsResult<()>`.
-//!   A call without the value throws a `TypeError`, before the receiver is checked.
+//!   A call without the value sets it from `undefined`, as WebIDL says: there is no
+//!   argument count to check, only the receiver.
 //! - **Constructor** returns the new instance's data (or `JsResult` of it); the instance
 //!   is made with [`Scope::new_instance`](gosub_js::Scope::new_instance). A call without
 //!   `new` throws a `TypeError`.

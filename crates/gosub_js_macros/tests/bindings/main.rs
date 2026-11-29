@@ -372,17 +372,18 @@ fn attributes_get_and_set() {
     ));
     assert_eq!(s.call_text(get, el, &[], false), "main");
 
-    // a setter needs its value, checked before the receiver
-    assert!(s.call_native(set.unwrap_or(get), Val::Undefined, &[], false).is_err());
-    assert_eq!(
-        s.error_message(),
-        Some("Element.id setter: at least 1 argument required")
-    );
-    assert!(s.call_native(set.unwrap_or(get), el, &[], false).is_err());
-    assert_eq!(
-        s.error_message(),
-        Some("Element.id setter: at least 1 argument required")
-    );
+    // a setter without its value sets undefined; the receiver is checked either way
+    assert!(matches!(
+        s.call_native(set.unwrap_or(get), el, &[], false),
+        Ok(Val::Undefined)
+    ));
+    assert_eq!(s.call_text(get, el, &[], false), "undefined");
+    let plain = s.new_object().unwrap_or(Val::Undefined);
+    assert!(s.call_native(set.unwrap_or(get), plain, &[], false).is_err());
+    assert_eq!(s.error_message(), Some("Illegal invocation"));
+    let value = s.str("x");
+    assert!(s.call_native(set.unwrap_or(get), plain, &[value], false).is_err());
+    assert_eq!(s.error_message(), Some("Illegal invocation"));
 
     // an inherited member works on the child's instance
     let (node_name, _, _) = attribute(<Node as Class<Stub>>::MEMBERS, "nodeName");
