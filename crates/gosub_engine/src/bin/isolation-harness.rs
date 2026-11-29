@@ -215,6 +215,7 @@ fn main() {
         "engine-cookie-vault" => engine_cookie_vault(),
         "stream" => stream(),
         "engine" => engine(),
+        "engine-cache-mode" => engine_cache_mode(),
         "guard" => guard(),
         other => {
             eprintln!("unknown scenario {other:?}; see the match above for the scenario names");
@@ -8925,6 +8926,199 @@ fn oversized() -> i32 {
             1
         }
     }
+}
+
+/// A server that answers every request with a page fresh for ten minutes and counts the
+/// requests by path; `/big` is 4 KiB.
+fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let Some(path) = request.split_whitespace().nth(1).map(str::to_string) else {
+                continue;
+            };
+            let body = if path == "/big" {
+                "x".repeat(4096)
+            } else {
+                "<html><body>page</body></html>".to_string()
+            };
+            log.lock().push(path);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    Ok((port, seen))
+}
+
+/// A request's cache mode and body limit hold in the network process too: a reload of a
+/// source view or of a page asks the server again although the page is fresh in the cache,
+/// and a source fetch over `net.document.max_bytes` is refused.
+fn engine_cache_mode() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let Ok((port, seen)) = serve_cacheable() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        for (key, value) in [
+            ("security.network_process", Setting::Bool(true)),
+            ("net.document.max_bytes", Setting::UInt(1024)),
+        ] {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+
+        let page = format!("http://127.0.0.1:{port}/page");
+        let mut next_token = 0;
+        let mut source = async |url: &str, reload: Option<bool>| -> Result<usize, String> {
+            next_token += 1;
+            let token = SourceToken(next_token);
+            tab.send(TabCommand::FetchSource {
+                url: url.to_string(),
+                token,
+                reload,
+            })
+            .await
+            .map_err(|e| format!("send: {e:?}"))?;
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = events.recv().await {
+                        if t == token {
+                            return result.map(|body| body.body.len());
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .map_err(|_| "no answer".to_string())?
+        };
+
+        let steps: [(&str, Option<bool>, usize); 4] = [
+            ("first look", None, 1),
+            ("second look, from the cache", None, 1),
+            ("reload", Some(false), 2),
+            ("reload ignoring the cache", Some(true), 3),
+        ];
+        for (what, reload, want) in steps {
+            if let Err(e) = source(&page, reload).await {
+                eprintln!("{what}: {e}");
+                return 1;
+            }
+            if asked("/page") != want {
+                eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
+                return 1;
+            }
+        }
+        match source(&format!("http://127.0.0.1:{port}/big"), None).await {
+            Err(_) => {}
+            Ok(len) => {
+                eprintln!("a {len}-byte source over the 1024-byte document limit was read whole");
+                return 1;
+            }
+        }
+        drop(source);
+
+        // The engine's own reload, the same way.
+        let before = asked("/page");
+        let finished = async |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) = events.recv().await
+                    {
+                        return;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .is_ok()
+        };
+        let mut events = engine.subscribe_events();
+        if tab.navigate(page.clone()).await.is_err() || !finished(&mut events).await {
+            eprintln!("the page did not load");
+            return 1;
+        }
+        // The source fetches left a fresh copy, which the navigation is answered from.
+        let cached = asked("/page");
+        if cached != before {
+            eprintln!("the navigation asked the server ({before} times before it, {cached} after)");
+            return 1;
+        }
+        if tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err() || !finished(&mut events).await {
+            eprintln!("the reload did not finish");
+            return 1;
+        }
+        if asked("/page") != cached + 1 {
+            eprintln!("a reload was answered from the cache (the server was asked {cached} times, as before it)");
+            return 1;
+        }
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        0
+    })
 }
 
 /// The wiring: with isolation on, does an ordinary navigation still resolve -

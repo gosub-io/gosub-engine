@@ -372,6 +372,19 @@ fn spawned_children_get_a_restricted_token() {
     );
 }
 
+/// A reload asks past the cache and a body limit holds in the network process too: the
+/// request's cache mode and `max_bytes` cross the link.
+#[test]
+fn a_cache_mode_and_a_body_limit_cross_the_network_process() {
+    let out = run("engine-cache-mode");
+    assert!(
+        out.status.success(),
+        "cache mode / body limit scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The wiring: an ordinary navigation with `security.network_process` on resolves
 /// through the child rather than an in-process fetcher.
 #[test]

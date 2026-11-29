@@ -413,6 +413,8 @@ fn dispatch_to_net_process(
     let req_id = req.req_id;
     let context = crate::net::process::protocol::RequestContext::of(&req);
     let no_total_body_timeout = req.total_body_timeout == Some(None);
+    let cache_mode = crate::net::process::protocol::CacheModeWire::of(req.cache_mode);
+    let max_bytes = req.max_bytes;
     let mut headers = crate::net::process::protocol::flatten_headers(&req.headers);
 
     // The body crosses the link as plain bytes. Its Content-Type is folded into
@@ -470,6 +472,8 @@ fn dispatch_to_net_process(
             identity: client_identity.as_ref().map(Into::into),
             zone: linked.as_ref().map(|(zone, _)| zone.clone()),
             from: linked.and_then(|(_, from)| from).map(String::from),
+            cache_mode,
+            max_bytes,
         };
         // A process that died is respawned before the request goes out;
         // blocking, so off the runtime's workers.
