@@ -35,6 +35,9 @@ pub(crate) type ConsoleSink = Arc<dyn Fn(ConsoleLevel, String) + Send + Sync>;
 
 /// How often a script that is over its time limit is told to stop, until it has.
 const TERMINATE_RETRY: Duration = Duration::from_millis(50);
+/// The shortest wait between two looks at the running script. A limit of 0 ends a script at
+/// the first look; it does not make the watch look without ever sleeping.
+const MIN_WAIT: Duration = Duration::from_millis(10);
 
 type ScriptResult = Result<ScriptValue, ScriptError>;
 type HostFactory = Box<dyn FnOnce() -> Result<Box<dyn ScriptHost>, ScriptError> + Send>;
@@ -138,27 +141,30 @@ impl Shared {
     }
 
     /// Terminates the running script if `ours` says it is the one watched and it has run
-    /// for `limit`, and returns how long to wait before looking again.
+    /// for `limit`, and returns how long to wait before looking again, at least `MIN_WAIT`.
     fn check(&self, ours: impl Fn(&Running) -> bool, limit: Duration) -> Duration {
         let running = self.running.lock();
-        match *running {
+        let wait = match *running {
             Some(running) if ours(&running) => {
                 let ran = running.since.elapsed();
                 if ran < limit {
-                    return limit - ran;
+                    limit - ran
+                } else {
+                    if let Some(terminator) = self.terminator.get() {
+                        terminator.terminate();
+                    }
+                    // Asked again until the script has ended: a request can arrive just before
+                    // the script starts, where the host drops it. No later than `limit`, as
+                    // the next script of a parse may start right after this one.
+                    TERMINATE_RETRY.min(limit)
                 }
-                if let Some(terminator) = self.terminator.get() {
-                    terminator.terminate();
-                }
-                // Asked again until the script has ended: a request can arrive just before
-                // the script starts, where the host drops it. No later than `limit`, as
-                // the next script of a parse may start right after this one.
-                TERMINATE_RETRY.min(limit)
             }
             // still queued behind other work, or between the scripts of a parse: its time
             // has not started
             _ => limit,
-        }
+        };
+
+        wait.max(MIN_WAIT)
     }
 }
 
@@ -871,6 +877,67 @@ mod tests {
         *shared.running.lock() = None;
         assert_eq!(shared.check(parse, Duration::from_secs(1)), Duration::from_secs(1));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+        // a limit of 0: stopped at once, and still looked at no more often than `MIN_WAIT`
+        assert_eq!(shared.check(parse, Duration::ZERO), MIN_WAIT);
+        started(Duration::ZERO);
+        assert_eq!(shared.check(parse, Duration::ZERO), MIN_WAIT);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    /// CPU time, user and system, that the thread whose `/proc` directory is `task` has used
+    /// so far. None once the thread has ended.
+    #[cfg(target_os = "linux")]
+    fn cpu_of(task: &std::path::Path) -> Option<Duration> {
+        let stat = std::fs::read_to_string(task.join("stat")).ok()?;
+        // utime and stime are fields 14 and 15; the name before them may hold spaces
+        let fields: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+        let ticks: u64 = fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?;
+        // in USER_HZ, which is 100 on Linux whatever the kernel's own tick rate
+        Some(Duration::from_millis(ticks * 10))
+    }
+
+    /// The same for the threads of this process named `name`, by thread id.
+    #[cfg(target_os = "linux")]
+    fn cpu_by_thread(name: &str) -> std::collections::HashMap<std::ffi::OsString, Duration> {
+        let mut cpu = std::collections::HashMap::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let path = task.path();
+            // the kernel keeps 15 bytes of a thread's name
+            let named = std::fs::read_to_string(path.join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == &name[..name.len().min(15)]);
+            if let Some(used) = cpu_of(&path).filter(|_| named) {
+                cpu.insert(task.file_name(), used);
+            }
+        }
+
+        cpu
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_watch_of_a_parse_with_a_limit_of_0_sleeps_between_looks() {
+        let (thread, _) = stub_thread();
+        let (source, _) = document_scripts(thread, Duration::ZERO);
+
+        // A parse that runs no script for a while, as one waiting for a stylesheet. Measured
+        // from inside it, when the watch has started. Other tests' watches may count too,
+        // which only makes this stricter.
+        let (used, took) = parse_with(&source, |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let before = cpu_by_thread("gosub-script-watch");
+            let since = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(1500));
+            let after = cpu_by_thread("gosub-script-watch");
+            let used: Duration = after
+                .iter()
+                .map(|(id, cpu)| cpu.saturating_sub(before.get(id).copied().unwrap_or_default()))
+                .sum();
+            (used, since.elapsed())
+        })
+        .await;
+
+        assert!(used < took / 4, "the watch used {used:?} of CPU in {took:?}");
     }
 
     #[test]
