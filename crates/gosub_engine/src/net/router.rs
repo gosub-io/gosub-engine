@@ -406,12 +406,22 @@ fn xml_declared_encoding(body: &[u8]) -> Option<&'static encoding_rs::Encoding> 
 /// parsed under `net.document.max_bytes` like any document, and a renderer process refuses a
 /// document larger than its link carries, so a page that grew past the limit would be cut
 /// mid-entity or not shown at all.
+///
+/// A limit too small for the full page gets a bare `<pre>`, and one too small for that an
+/// empty page. The bare page keeps its `<meta charset>`: the parser does not read the
+/// charset of the content type (GOS-332).
 fn text_document_html(text: &str, max_bytes: usize) -> String {
     const HEAD: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head>\
          <body><pre style=\"white-space: pre-wrap; word-wrap: break-word;\">";
     const TAIL: &str = "</pre></body></html>";
-    let escaped = html_escape_within(text, max_bytes.saturating_sub(HEAD.len() + TAIL.len()));
-    format!("{HEAD}{escaped}{TAIL}")
+    const BARE_HEAD: &str = "<meta charset=\"utf-8\"><pre>";
+    if let Some(budget) = max_bytes.checked_sub(HEAD.len() + TAIL.len()) {
+        return format!("{HEAD}{}{TAIL}", html_escape_within(text, budget));
+    }
+    match max_bytes.checked_sub(BARE_HEAD.len()) {
+        Some(budget) => format!("{BARE_HEAD}{}", html_escape_within(text, budget)),
+        None => String::new(),
+    }
 }
 
 /// Beyond these the viewer shows escaped text instead: it is a convenience,
@@ -830,6 +840,23 @@ mod tests {
         }
         let page = text_document_html("a<b", usize::MAX);
         assert!(page.contains("a&lt;b</pre>"), "{page}");
+    }
+
+    /// A limit smaller than the page around the text still holds: the text goes in a bare
+    /// `<pre>`, or, below that, the page is empty.
+    #[test]
+    fn a_text_page_below_its_wrapper_size_stays_within_the_limit() {
+        let wrapper = text_document_html("", usize::MAX).len();
+        for limit in [0, 1, 26, 27, 30, 64, wrapper - 1] {
+            let page = text_document_html("a<b\u{e9}", limit);
+            assert!(page.len() <= limit, "limit {limit}: {} bytes: {page}", page.len());
+        }
+        assert_eq!(text_document_html("a<b", 26), "");
+        assert_eq!(text_document_html("a<b", 27), "<meta charset=\"utf-8\"><pre>");
+        assert_eq!(text_document_html("a<b", 33), "<meta charset=\"utf-8\"><pre>a&lt;b");
+        assert_eq!(text_document_html("a<b", 31), "<meta charset=\"utf-8\"><pre>a");
+        let page = viewer_page_html(b"<r>x</r>", ResponseClass::Xml, None, 64);
+        assert!(page.len() <= 64 && page.contains("&lt;r&gt;x"), "{page}");
     }
 
     /// JSON whose highlighted page would not fit is shown as text, within the limit.
