@@ -2,21 +2,32 @@
 //!
 //! WebIDL makes `console` a namespace: functions on a plain object, callable detached.
 //! `gosub_js` has neither namespaces nor per-realm data yet, so the state comes in through
-//! the receiver: the host puts one instance of the interface `console` on the global, and
-//! `const log = console.log; log("x")` throws where a browser logs.
+//! the receiver: the host puts one instance of the interface `console` on the global.
+//! Open: a detached call, `const log = console.log; log("x")`, throws `Illegal invocation`
+//! where a browser logs.
 //!
-//! The spec's `any... data` arrives as text (ECMAScript ToString), which is what the
-//! formatter works on. Where ToString throws, the call throws instead of logging:
-//! `console.log(Symbol())`, an object whose `toString` throws. Not for an assertion that
-//! holds: it returns before it looks at its data, as the spec says.
+//! The spec's `any... data` is printed as text, as `String(value)` gives it, and a console
+//! call does not throw for its data: a symbol prints as `Symbol(description)`, and a value
+//! whose `toString` throws prints as empty text. The labels (`count`, `time`, ...) are
+//! DOMStrings, converted as WebIDL says, so those do throw. An assertion that holds returns
+//! before it looks at its data, as the spec says.
 
 use std::cell::RefCell;
 use std::fmt;
 
-use gosub_js::{FromJs, JsResult, Runtime, Trace};
+use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, Trace, ValueKind};
 use gosub_js_macros::interface;
 
 use super::{Console, Printer};
+
+/// The most text one console call passes on, in bytes, each argument counting for one
+/// more (the space after it, and an empty argument is not free either). The argument that
+/// goes over it is cut and marked, and the ones after it are not looked at: a call cannot
+/// take memory by the number of its arguments.
+pub const MAX_CALL_TEXT: usize = 64 * 1024;
+
+/// Ends the text of a call that was cut.
+pub const CUT: &str = "... (cut)";
 
 /// The data of `console`: a [`Console`] printing to the host.
 pub struct ConsoleObject {
@@ -46,6 +57,63 @@ unsafe impl<R: Runtime> Trace<R> for ConsoleObject {
     fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
+/// `value` as `String(value)` gives it; empty where that throws. Only a termination is
+/// passed on.
+fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<String> {
+    let text = s.try_catch(|s| {
+        if s.kind(value) != ValueKind::Symbol {
+            return s.to_string(value);
+        }
+        // ToString throws on a symbol, `String(symbol)` gives its description. `gosub_js`
+        // has no other way to read that, so it is the realm's `String`, as script left it.
+        let global = s.global();
+        let string = s.get(global, "String")?;
+        let Some(string) = s.as_function(string) else {
+            return Ok(String::new());
+        };
+        let undefined = s.undefined();
+        let description = s.call(string, undefined, &[value])?;
+        s.to_string(description)
+    });
+    match text {
+        Ok(text) => Ok(text),
+        Err(Caught::Exception { .. }) => Ok(String::new()),
+        Err(Caught::Terminated(_)) => Err(Thrown::pending()),
+    }
+}
+
+/// The text of `values`, up to [`MAX_CALL_TEXT`] in all.
+fn texts<'s, R: Runtime>(s: &mut R::Scope<'s>, values: &[R::Value<'s>]) -> JsResult<Vec<String>> {
+    let mut texts: Vec<String> = Vec::new();
+    let mut left = MAX_CALL_TEXT;
+
+    for &value in values {
+        if left == 0 {
+            if let Some(last) = texts.last_mut().filter(|last| !last.ends_with(CUT)) {
+                last.push_str(CUT);
+            }
+            break;
+        }
+
+        let mut text = text::<R>(s, value)?;
+        if text.len() > left {
+            let mut end = left;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.shrink_to_fit();
+            text.push_str(CUT);
+            left = 0;
+        } else {
+            left = (left - text.len()).saturating_sub(1);
+        }
+        texts.push(text);
+    }
+
+    Ok(texts)
+}
+
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {
     data.iter().map(|text| text as &dyn fmt::Display).collect()
 }
@@ -62,10 +130,7 @@ impl ConsoleObject {
         if condition {
             return Ok(());
         }
-        let data = data
-            .into_iter()
-            .map(|value| <String as FromJs<'s, R>>::from_js(s, value))
-            .collect::<JsResult<Vec<_>>>()?;
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.assert(condition, &displays(&data)));
         Ok(())
     }
@@ -76,54 +141,73 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn debug(&self, #[variadic] data: Vec<String>) {
+    fn debug<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.debug(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
-    fn error(&self, #[variadic] data: Vec<String>) {
+    fn error<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.error(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
-    fn info(&self, #[variadic] data: Vec<String>) {
+    fn info<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.info(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
-    fn log(&self, #[variadic] data: Vec<String>) {
+    fn log<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.log(&displays(&data)));
+        Ok(())
     }
 
-    // `properties` (a sequence<DOMString>) is not taken: the console ignores it
+    // `optional any tabularData`, taken as a variadic: `#[optional]` would make an
+    // undefined that was passed `None`, and that prints. `properties` is not taken: the
+    // console ignores it.
     #[operation]
-    fn table(&self, #[optional] tabular_data: Option<String>) {
-        if let Some(data) = tabular_data {
+    fn table<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        if let Some(data) = texts::<R>(s, data.get(..1).unwrap_or_default())?.pop() {
             self.with(|c| c.table(data, &[]));
         }
+        Ok(())
     }
 
     #[operation]
-    fn trace(&self, #[variadic] data: Vec<String>) {
+    fn trace<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.trace(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
-    fn warn(&self, #[variadic] data: Vec<String>) {
+    fn warn<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.warn(&displays(&data)));
+        Ok(())
     }
 
-    // `options` is not taken: the console ignores it
+    // `optional any item`, a variadic as in `table`; `options` is not taken: the console
+    // ignores it
     #[operation]
-    fn dir(&self, #[optional] item: Option<String>) {
-        if let Some(item) = item {
+    fn dir<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        if let Some(item) = texts::<R>(s, data.get(..1).unwrap_or_default())?.pop() {
             self.with(|c| c.dir(&item, &[]));
         }
+        Ok(())
     }
 
     #[operation]
-    fn dirxml(&self, #[variadic] data: Vec<String>) {
+    fn dirxml<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.dirxml(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
@@ -137,13 +221,21 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn group(&self, #[variadic] data: Vec<String>) {
+    fn group<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.group(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
-    fn group_collapsed(&self, #[variadic] data: Vec<String>) {
+    fn group_collapsed<'s, R: Runtime>(
+        &self,
+        s: &mut R::Scope<'s>,
+        #[variadic] data: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.group_collapsed(&displays(&data)));
+        Ok(())
     }
 
     #[operation]
@@ -159,8 +251,15 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn time_log(&self, #[optional(default = String::from("default"))] label: String, #[variadic] data: Vec<String>) {
+    fn time_log<'s, R: Runtime>(
+        &self,
+        s: &mut R::Scope<'s>,
+        #[optional(default = String::from("default"))] label: String,
+        #[variadic] data: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        let data = texts::<R>(s, &data)?;
         self.with(|c| c.time_log(&label, &displays(&data)));
+        Ok(())
     }
 
     #[operation]

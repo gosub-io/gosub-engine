@@ -7,9 +7,9 @@ use std::cell::Cell;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, NativeFn, ProcessOptions,
-    PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced,
-    Tracer, ValueKind,
+    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, NativeFn, Position,
+    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator,
+    Thrown, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -384,7 +384,14 @@ impl<'s> Scope<'s, Stub> for StubScope {
     }
 
     fn try_catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> Result<T, Caught<'s, Stub>> {
-        f(self).map_err(|_| Caught::Terminated(Ended::Requested))
+        f(self).map_err(|_| {
+            let message = self.error.take().map(|(_, message)| message).unwrap_or_default();
+            Caught::Exception {
+                value: Val::Undefined,
+                message,
+                position: Position::default(),
+            }
+        })
     }
 
     fn nested<T>(&mut self, f: impl for<'t> FnOnce(&mut <Stub as Runtime>::Scope<'t>) -> T) -> T {

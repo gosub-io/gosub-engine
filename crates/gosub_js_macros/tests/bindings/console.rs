@@ -5,7 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use gosub_js::{class_info, Class, Member};
-use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
+use gosub_js_api::console::{ConsoleObject, LogLevel, Printer, CUT, MAX_CALL_TEXT};
 
 use crate::stub::{Stub, StubScope, Val};
 
@@ -127,13 +127,56 @@ fn an_assertion_that_holds_does_not_look_at_its_data() {
     let bad = s.unstringable();
     assert!(call(&mut s, console, "assert", &[Val::Bool(true), bad]));
     assert!(lines.borrow().is_empty());
-    // one that fails converts it, as log does
-    assert!(!call(&mut s, console, "assert", &[Val::Bool(false), bad]));
-    assert_eq!(s.error_message(), Some("toString threw"));
-    assert!(!call(&mut s, console, "log", &[bad]));
     let x = s.str("x");
     assert!(call(&mut s, console, "assert", &[Val::Bool(false), x]));
     assert_eq!(*lines.borrow(), ["[assert] Assertion failed: x"]);
+}
+
+#[test]
+fn data_whose_to_string_throws_prints_as_empty_text() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let bad = s.unstringable();
+    let x = s.str("x");
+    assert!(call(&mut s, console, "log", &[x, bad, x]));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), bad]));
+    assert!(call(&mut s, console, "table", &[bad]));
+    assert_eq!(s.error_message(), None);
+    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed: ", "[log] "]);
+}
+
+#[test]
+fn an_undefined_that_was_passed_is_printed_by_table_and_dir() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    assert!(call(&mut s, console, "table", &[]));
+    assert!(call(&mut s, console, "dir", &[]));
+    assert!(call(&mut s, console, "table", &[Val::Undefined]));
+    assert!(call(&mut s, console, "dir", &[Val::Undefined]));
+    // a table that is no table is logged
+    assert_eq!(*lines.borrow(), ["[log] undefined", "[dir] undefined"]);
+}
+
+#[test]
+fn a_call_passes_on_a_bounded_amount_of_text() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let long = s.str(&"a".repeat(MAX_CALL_TEXT + 10));
+    let tail = s.str("tail");
+    assert!(call(&mut s, console, "log", &[long, tail]));
+    let exact = s.str(&"c".repeat(MAX_CALL_TEXT));
+    assert!(call(&mut s, console, "log", &[exact]));
+    let empty = s.str("");
+    let empties = vec![empty; MAX_CALL_TEXT + 10];
+    assert!(call(&mut s, console, "log", &empties));
+    assert_eq!(
+        *lines.borrow(),
+        [
+            format!("[log] {}{CUT}", "a".repeat(MAX_CALL_TEXT)),
+            format!("[log] {}", "c".repeat(MAX_CALL_TEXT)),
+            format!("[log] {}{CUT}", " ".repeat(MAX_CALL_TEXT - 1)),
+        ]
+    );
 }
 
 #[test]

@@ -4,7 +4,7 @@ mod buffer;
 mod formatter;
 mod writable_printer;
 
-pub use crate::console::binding::ConsoleObject;
+pub use crate::console::binding::{ConsoleObject, CUT, MAX_CALL_TEXT};
 use crate::console::formatter::Formatter;
 use cow_utils::CowUtils;
 use std::collections::HashMap;

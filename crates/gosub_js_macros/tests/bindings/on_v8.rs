@@ -284,8 +284,18 @@ fn check_console<R: Runtime>() {
             "console.assert(), console.assert(true, 'x'), console.assert(0, 'x'), true",
             "console.assert(true, Symbol()), true",
             "console.log.length === 0 && console.assert.length === 0",
-            "(() => { try { console.assert(false, Symbol()) } catch (x) { return x instanceof TypeError } })()",
+            // data never makes the call throw: a symbol is its description, a toString that
+            // throws is empty text
+            "console.assert(false, Symbol('y')), true",
+            "console.log(Symbol('x'), Symbol(), Symbol.iterator), true",
+            "console.log('a', { toString() { throw new RangeError('no') } }, 'b'), true",
+            // an undefined that was passed prints, a missing one does not
+            "console.table(), console.dir(), console.table(undefined), console.dir(undefined), true",
+            // a label is a DOMString, which ToString gives
+            "(() => { try { console.count(Symbol()) } catch (x) { return x instanceof TypeError } })()",
         );
+        // open bug, kept so a fix shows up here: console is an interface instance, not a
+        // namespace, so a detached call has no receiver
         throws!(
             s,
             "const log = console.log; log('x')" => "TypeError: Illegal invocation",
@@ -304,6 +314,11 @@ fn check_console<R: Runtime>() {
                 "[count] x: 1",
                 "[assert] Assertion failed",
                 "[assert] Assertion failed: x",
+                "[assert] Assertion failed: Symbol(y)",
+                "[log] Symbol(x) Symbol() Symbol(Symbol.iterator)",
+                "[log] a  b",
+                "[log] undefined",
+                "[dir] undefined",
             ]
         );
     });
