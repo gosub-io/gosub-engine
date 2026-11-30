@@ -578,12 +578,16 @@ impl PageInput {
             let invalid = form::validity::invalid_controls(&doc, &host.interaction_snapshot(), form);
             if !invalid.is_empty() {
                 // The first one the user can see and focus is the one to fix; one that is not
-                // rendered can take no focus (HTML 6.6.3, focusable area), so with none
-                // rendered the submit stops with nothing focused.
+                // rendered, or is `visibility: hidden`, can take no focus (HTML 6.6.3,
+                // focusable area), so with none shown the submit stops with nothing focused.
                 let layer_list = host.layer_list();
-                let shown = invalid
-                    .iter()
-                    .find_map(|(node, message)| Some((*node, message, control_anchor(layer_list.as_deref(), *node)?)));
+                let shown = invalid.iter().find_map(|(node, message)| {
+                    let anchor = control_anchor(layer_list.as_deref(), *node)?;
+                    let visible = layer_list
+                        .as_deref()
+                        .is_some_and(|ll| ll.layout_tree.render_tree.doc.computed_style(*node).is_visible());
+                    visible.then_some((*node, message, anchor))
+                });
                 let report = match shown {
                     Some((node, message, anchor)) => {
                         self.set_focus(host, Some(node), true);

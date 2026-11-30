@@ -2087,3 +2087,14 @@ fn a_disabled_default_button_stops_enter() {
         assert!(ctx.take_invalid_report().is_none(), "{html}");
     }
 }
+
+/// A `visibility: hidden` control has a box but takes no focus: the report goes to the next
+/// invalid control the user can see.
+#[test]
+fn the_report_skips_an_invalid_control_that_is_hidden() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="h" required style="visibility:hidden"><input id="f" required><button id="go">go</button></form>"#,
+    );
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+}
