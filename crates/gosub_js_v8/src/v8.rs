@@ -36,6 +36,37 @@ static PLATFORM: OnceLock<SharedRef<v8::Platform>> = OnceLock::new();
 /// V8 was started with `--expose-gc`, which `V8Scope::collect_garbage_for_testing` needs.
 static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
+/// Whether V8, given `flags` joined with spaces, exposes `gc()`: one element may hold several
+/// flags, and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. Read as
+/// V8 reads flags: `-` and `_` are the same, and `no` may be followed by either.
+fn exposes_gc(flags: &[String]) -> bool {
+    flags
+        .iter()
+        .flat_map(|flags| flags.split_whitespace())
+        .fold(false, |exposed, flag| {
+            let name = flag.trim_start_matches('-');
+            let (name, _) = name.split_once('=').unwrap_or((name, ""));
+            let (negated, name) = match name.strip_prefix("no") {
+                Some(rest) => (true, rest.strip_prefix(['-', '_']).unwrap_or(rest)),
+                None => (false, name),
+            };
+            if flag_is(name, "expose-gc") || (!negated && flag_is(name, "expose-gc-as")) {
+                !negated
+            } else {
+                exposed
+            }
+        })
+}
+
+/// Whether `name` is the V8 flag `flag` (written with `-`).
+fn flag_is(name: &str, flag: &str) -> bool {
+    name.len() == flag.len()
+        && name
+            .bytes()
+            .zip(flag.bytes())
+            .all(|(a, b)| a == b || (a == b'_' && b == b'-'))
+}
+
 //V8 keeps track of the state internally, so this is just a dummy struct for the wrapper
 pub struct V8Engine;
 
@@ -99,10 +130,7 @@ impl V8Engine {
             // A realm makes its own cppgc heap on this platform (`V8Realm::new`). No
             // `cppgc::initialize_process`: `V8::initialize` did that, and a second call aborts.
             let _ = PLATFORM.set(platform);
-            EXPOSE_GC.store(
-                flags.iter().any(|f| f == "--expose-gc" || f == "--expose_gc"),
-                Ordering::SeqCst,
-            );
+            EXPOSE_GC.store(exposes_gc(&flags), Ordering::SeqCst);
             V8_INITIALIZING.store(false, Ordering::SeqCst);
             applied = true;
         });
@@ -324,5 +352,23 @@ mod tests {
 
         let context = engine.new_context();
         assert!(context.is_ok());
+    }
+
+    #[test]
+    fn expose_gc_is_found_in_any_flag_string() {
+        let flags = |flags: &[&str]| flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>();
+        assert!(!crate::v8::exposes_gc(&flags(&[])));
+        assert!(crate::v8::exposes_gc(&flags(&["--expose-gc"])));
+        assert!(crate::v8::exposes_gc(&flags(&["--expose_gc"])));
+        assert!(crate::v8::exposes_gc(&flags(&["--expose-gc --allow-natives-syntax"])));
+        assert!(crate::v8::exposes_gc(&flags(&["--allow-natives-syntax  --expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc", "--no-expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc --noexpose_gc"])));
+        assert!(crate::v8::exposes_gc(&flags(&["--no-expose-gc", "--expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc --no_expose_gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc", "--no_expose-gc"])));
+        // V8: `--expose-gc-as` implies `--expose-gc`
+        assert!(crate::v8::exposes_gc(&flags(&["--expose-gc-as=collect"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc-ass"])));
     }
 }
