@@ -258,8 +258,15 @@ fn extended_attributes_are_checked() {
     fails(
         "",
         "impl Element { #[constant] #[legacy_unforgeable] const X: u8 = 1; }",
-        "a constant takes no extended attributes",
+        "a constant takes no other member or extended attribute",
     );
+    for attr in ["#[static_attribute]", "#[static_operation]", "#[constructor]"] {
+        fails(
+            "",
+            &format!("impl Element {{ #[constant] {attr} const X: u8 = 1; }}"),
+            "a constant takes no other member or extended attribute",
+        );
+    }
 }
 
 #[test]

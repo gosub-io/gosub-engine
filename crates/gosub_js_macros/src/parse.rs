@@ -723,11 +723,22 @@ fn take_constant(attrs: &mut Vec<Attribute>) -> syn::Result<Option<Option<LitStr
                 }
             }
             found = Some(name);
-        } else if ["legacy_unforgeable", "same_object", "attribute", "operation"]
-            .iter()
-            .any(|n| attr.path().is_ident(n))
+        } else if [
+            "legacy_unforgeable",
+            "same_object",
+            "attribute",
+            "static_attribute",
+            "operation",
+            "static_operation",
+            "constructor",
+        ]
+        .iter()
+        .any(|n| attr.path().is_ident(n))
         {
-            errors.push(Error::new_spanned(&attr, "a constant takes no extended attributes"));
+            errors.push(Error::new_spanned(
+                &attr,
+                "a constant takes no other member or extended attribute",
+            ));
         } else if let Some(e) = reserved(&attr, RESERVED_MEMBER) {
             errors.push(e);
         } else {
