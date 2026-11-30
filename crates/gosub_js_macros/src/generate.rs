@@ -33,6 +33,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
     // PhantomData, which no coercion applies to: a `&T` to `&U` would pass a Deref.
     let same_data = match (&interface.data, &interface.extends) {
         (Some(data), Some(parent)) => Some(quote_spanned! {data.span()=>
+            // never called: it only has to type-check
             #[allow(dead_code)]
             fn same_data_as_parent<R: ::gosub_js::Runtime>(
                 data: ::core::marker::PhantomData<<#parent as ::gosub_js::Class<R>>::Data>,
@@ -203,6 +204,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
         })
         .then(|| {
             quote! {
+                // dead where the members that use it are configured out
                 #[allow(dead_code)]
                 const UNFORGEABLE: ::gosub_js::MemberFlags =
                     ::gosub_js::MemberFlags { unforgeable: true, ..::gosub_js::MemberFlags::NONE };
@@ -210,6 +212,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
         });
     let receiver = interface.has_receiver().then(|| {
         quote! {
+            // dead where the regular members are configured out
             #[allow(dead_code)]
             fn receiver<'s, R: ::gosub_js::Runtime>(
                 s: &mut R::Scope<'s>,
@@ -248,6 +251,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
         #(#clashes)*
 
         const _: () = {
+            // unused by a class with no natives, constants only
             #[allow(unused_imports)]
             use ::gosub_js::Scope as _;
 
@@ -452,6 +456,8 @@ fn default_fn(
         }) => quote! { ::core::convert::Into::into(#expr) },
         other => other.to_token_stream(),
     };
+    // the name holds the method's, which need not be snake case; the generics are the
+    // method's, which the expression need not use
     defaults.push(quote_spanned! {expr.span()=>
         #(#cfgs)*
         #[doc(hidden)]
