@@ -184,9 +184,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Whether an SVG script blocks the parser, and so waits for the stylesheets before it
     /// (HTML 4.2.7, "a style sheet that is blocking scripts").
     ///
-    /// "Prepare the script element" (HTML 4.12.1.1) gives up on an empty or non-classic
-    /// script, an empty `href`, and a parse that runs nothing, before it can block. One with
-    /// an `href` blocks only without `async` and `defer`, as an HTML script with a `src` does.
+    /// "Prepare the script element" (HTML 4.12.1.1) gives up on an empty script, an empty
+    /// `href`, and a parse that runs nothing, before it can block. Of the types it prepares,
+    /// only a classic script blocks: a module runs after parsing and an import map is
+    /// registered at once. One with
+    /// an `href` blocks only without `async` and `defer`. That part is Gecko's: SVG 2 gives
+    /// the element neither attribute, and Blink ignores `defer` on it.
     pub(crate) fn svg_script_blocks(&self, script: NodeId) -> bool {
         if !self.scripts_run_here() {
             return false;
