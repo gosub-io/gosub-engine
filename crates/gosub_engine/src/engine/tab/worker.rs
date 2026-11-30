@@ -2632,7 +2632,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let same_document = match history {
             HistoryIntent::Reload => false,
             HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
-            HistoryIntent::Traverse(_) => self.is_same_document(&url),
+            // Only within the document an entry holds: none of a restored history's entries
+            // holds the page from before it, though it may be at the same address.
+            HistoryIntent::Traverse(_) => self.document_entry.is_some() && self.is_same_document(&url),
             HistoryIntent::StandIn => false,
         };
         if same_document {

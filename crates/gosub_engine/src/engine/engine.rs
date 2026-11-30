@@ -6700,6 +6700,31 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A restored entry at the address of the page still up is loaded, not taken for that
+    /// page: none of the restored entries holds it.
+    #[tokio::test]
+    async fn a_restored_entry_at_the_shown_address_is_loaded() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(&page("b")).expect("url"), None);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let requests = seen.lock().clone();
+        assert_eq!(requests.iter().filter(|r| *r == "GET /b").count(), 2, "{requests:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A POST answered with a download the shell renders is a POST answer like any other.
     #[tokio::test]
     async fn a_rendered_post_download_is_marked() {
