@@ -5359,7 +5359,6 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             saved.push(url, Some("Dead".into()));
-            let _ = tab.send(TabCommand::RestoreHistory { history: saved }).await;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let wait = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>, want: &'static str| {
                 let mut events = events.resubscribe();
@@ -5378,7 +5377,10 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                     }
                 }
             };
-            if !wait(&mut events, "failed").await {
+            // Listening before the restore: the load can fail before it is waited for.
+            let failed = wait(&mut events, "failed");
+            let _ = tab.send(TabCommand::RestoreHistory { history: saved }).await;
+            if !failed.await {
                 eprintln!("the restored load did not fail");
                 return 1;
             }
