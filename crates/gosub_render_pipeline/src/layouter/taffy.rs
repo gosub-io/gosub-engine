@@ -1271,16 +1271,21 @@ impl TaffyLayouter {
                 }
                 let margin_top = self.baseline_shifts.get(&item).map(|(css, _)| *css);
                 let margin_bottom = self.strut_extents.get(&item).map(|(css, _)| *css);
+                // A zero percentage is a zero edge, whatever it resolves against.
+                let edge = |value: LengthPercentageAuto| match value.expand() {
+                    taffy::ExpandedLengthPercentageAuto::Percent(0.0) => Some(0.0),
+                    _ => lpa_length(value),
+                };
                 let margins = [
-                    margin_top.or(lpa_length(style.margin.top)),
-                    margin_bottom.or(lpa_length(style.margin.bottom)),
-                    lpa_length(style.margin.left),
-                    lpa_length(style.margin.right),
+                    margin_top.or(edge(style.margin.top)),
+                    margin_bottom.or(edge(style.margin.bottom)),
+                    edge(style.margin.left),
+                    edge(style.margin.right),
                 ];
                 let edges = [style.padding, style.border]
                     .into_iter()
                     .flat_map(|rect| [rect.top, rect.bottom, rect.left, rect.right])
-                    .map(|value| lpa_length(value.into()));
+                    .map(|value| edge(value.into()));
                 if !margins.into_iter().chain(edges).all(|px| px == Some(0.0)) {
                     return false;
                 }

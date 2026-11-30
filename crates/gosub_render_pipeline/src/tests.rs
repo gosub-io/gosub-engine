@@ -5899,6 +5899,21 @@ mod rendertree_from_engine {
                 LINE,
             ),
             (
+                "span with 0% padding",
+                r#"<div id="p"><span style="padding-left: 0%"></span></div>"#,
+                0.0,
+            ),
+            (
+                "span with 0% margin",
+                r#"<div id="p"><span style="margin-right: 0%"></span></div>"#,
+                0.0,
+            ),
+            (
+                "span with 10% padding",
+                r#"<div id="p"><span style="padding-left: 10%"></span></div>"#,
+                LINE,
+            ),
+            (
                 "empty inline-block",
                 r#"<div id="p"><span style="display: inline-block"></span></div>"#,
                 LINE,
