@@ -331,7 +331,8 @@ impl simplecss::Element for XmlElement<'_, '_> {
 }
 
 /// The root's `name` property, as the cascade picks it out of `declarations` (css-cascade-4
-/// §6.4): an `!important` declaration over a normal one, then the last one. A declaration whose
+/// §6.4): an `!important` declaration over a normal one, then the last normal one, but the
+/// first important one, as usvg does. A declaration whose
 /// value is neither `valid` nor a CSS-wide keyword is dropped, as a parser drops it. Without one,
 /// the presentation attribute. Names match in lowercase only, as usvg reads them, so the size
 /// agrees with what usvg draws.
@@ -350,7 +351,9 @@ fn root_property<'a>(
             continue;
         }
         if declaration.important {
-            important = Some(value);
+            // usvg keeps the first, where the cascade would take the last; what it draws is
+            // what this sizes.
+            important.get_or_insert(value);
         } else {
             normal = Some(value);
         }
@@ -749,6 +752,19 @@ mod tests {
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
                 size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // of two important declarations usvg keeps the first, the reverse of the cascade
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font-size: 12px !important; font-size: 24px !important"/>"#
+                ),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font-size: 12px !important; font: 24px serif !important"/>"#
+                ),
+                size(Some(24.0), Some(12.0), Some(2.0)),
             ),
             // a property name in another case is not one to usvg, so it does not size what usvg draws
             (
