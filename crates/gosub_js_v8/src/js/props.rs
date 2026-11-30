@@ -116,8 +116,6 @@ fn data_value<'s>(scope: &v8::PinScope<'s, '_>, desc: &v8::PropertyDescriptor) -
     }
 }
 
-// ---------------------------------------------------------------- indexed
-
 fn indexed_props<'a>(info: &PropertyCallbackArguments<'_>) -> Option<&'a IndexedProps<V8>> {
     props_of(info)?.indexed.as_ref()
 }
@@ -315,8 +313,6 @@ fn indexed_enumerator<'s>(
         rv.set(v8::Array::new_with_elements(scope, &indices));
     }
 }
-
-// ---------------------------------------------------------------- named
 
 fn named_props<'a>(info: &PropertyCallbackArguments<'_>) -> Option<&'a NamedProps<V8>> {
     props_of(info)?.named.as_ref()

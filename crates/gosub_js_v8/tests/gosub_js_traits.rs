@@ -106,8 +106,6 @@ fn put<'s, R: Runtime>(s: &mut R::Scope<'s>, name: &str, value: R::Value<'s>) {
     s.set(global, name, value).unwrap();
 }
 
-// ---------------------------------------------------------------- values
-
 fn check_values<R: Runtime>() {
     realm::<R>().enter(|s| {
         let kinds = [
@@ -206,8 +204,6 @@ fn check_values<R: Runtime>() {
     });
 }
 
-// ---------------------------------------------------------------- conversions
-
 fn check_conversions<R: Runtime>() {
     realm::<R>().enter(|s| {
         fn from<'s, R: Runtime, T: FromJs<'s, R>>(s: &mut R::Scope<'s>, code: &str) -> T {
@@ -262,8 +258,6 @@ fn check_conversions<R: Runtime>() {
         );
     });
 }
-
-// ---------------------------------------------------------------- objects
 
 fn check_objects<R: Runtime>() {
     realm::<R>().enter(|s| {
@@ -357,8 +351,6 @@ fn check_objects<R: Runtime>() {
     });
 }
 
-// ---------------------------------------------------------------- functions
-
 fn add<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let a = <f64 as FromJs<'_, R>>::from_js(s, args.get(0))?;
     let b = <f64 as FromJs<'_, R>>::from_js(s, args.get(1))?;
@@ -451,8 +443,6 @@ fn check_functions<R: Runtime>() {
     });
 }
 
-// ---------------------------------------------------------------- exceptions
-
 fn rethrow<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let f = s.as_function(args.get(0)).unwrap();
     let this = s.undefined();
@@ -532,8 +522,6 @@ fn check_exceptions<R: Runtime>() {
     });
 }
 
-// ---------------------------------------------------------------- nested scopes
-
 /// Sums its arguments in a nested scope per argument.
 fn sum_nested<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let mut sum = 0.0;
@@ -575,8 +563,6 @@ fn check_nested<R: Runtime>() {
         check!(s, "sumNested(1, '2', 3.5) === 6.5");
     });
 }
-
-// ---------------------------------------------------------------- classes
 
 /// The data of the test classes that hold no JS value.
 #[derive(Default)]
@@ -1075,8 +1061,6 @@ fn check_classes<R: Runtime>() {
         assert!(s.try_catch(|s| s.constructor::<Mismatched>()).is_err());
     });
 }
-
-// ---------------------------------------------------------------- indexed and named
 
 struct Items {
     items: RefCell<Vec<f64>>,
@@ -1596,8 +1580,6 @@ fn check_named<R: Runtime>() {
     });
 }
 
-// ---------------------------------------------------------------- traced slots
-
 thread_local! {
     static TARGETS_DROPPED: Cell<usize> = const { Cell::new(0) };
 }
@@ -1866,8 +1848,6 @@ fn check_traced_changes<R: Runtime + Collect>() {
     });
 }
 
-// ---------------------------------------------------------------- roots
-
 fn check_roots<R: Runtime + Collect>() {
     let mut first = realm::<R>();
     let root: Root<R> = first.enter(|s| {
@@ -1932,8 +1912,6 @@ fn check_roots<R: Runtime + Collect>() {
     drop(orphan);
 }
 
-// ---------------------------------------------------------------- jobs and promises
-
 fn check_jobs<R: Runtime>() {
     realm::<R>().enter(|s| {
         // jobs wait for the checkpoint
@@ -1979,8 +1957,6 @@ fn check_jobs<R: Runtime>() {
         s.run_jobs().unwrap();
     });
 }
-
-// ---------------------------------------------------------------- termination
 
 /// Ends whatever the realm runs, shortly after it started.
 fn terminate_soon<R: Runtime>(realm: &R::Realm) -> std::thread::JoinHandle<bool> {
@@ -2122,8 +2098,6 @@ fn check_heap_limit<R: Runtime>() {
     }
 }
 
-// ---------------------------------------------------------------- start-up and realms
-
 fn check_init<R: Runtime>() {
     start::<R>();
     // the first start won; this one changes nothing
@@ -2225,8 +2199,6 @@ fn check_unreported_slot<R: Runtime + Collect>() {
 
 /// What the child prints right before the load.
 const LOADING: &str = "loading the unreported slot";
-
-// ---------------------------------------------------------------- V8
 
 #[test]
 fn values() {
