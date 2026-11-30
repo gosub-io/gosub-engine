@@ -6648,6 +6648,58 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The same with a page still up from before the restore: none of the restored entries
+    /// holds it, so a reload asks for the entry, and the entry keeps its address and title.
+    #[tokio::test]
+    async fn reloading_a_restored_tab_over_an_old_page_asks_for_its_entry() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let dead = "http://127.0.0.1:1/dead";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(dead).expect("url"), Some("Dead".into()));
+        let ended_at = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut events = events.resubscribe();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match events.recv().await {
+                            Ok(EngineEvent::Navigation {
+                                event: NavigationEvent::Failed { url, .. } | NavigationEvent::Finished { url, .. },
+                                ..
+                            }) => return url,
+                            _ => continue,
+                        }
+                    }
+                })
+                .await
+                .expect("an end")
+            }
+        };
+        let first = ended_at(&mut events);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(first.await.as_str(), dead);
+        let second = ended_at(&mut events);
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        assert_eq!(second.await.as_str(), dead);
+        let history = tab.history();
+        let entry = history.current_entry();
+        assert_eq!(entry.map(|e| e.url.as_str()), Some(dead), "{history:?}");
+        assert_eq!(entry.and_then(|e| e.title.as_deref()), Some("Dead"), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A POST answered with a download the shell renders is a POST answer like any other.
     #[tokio::test]
     async fn a_rendered_post_download_is_marked() {

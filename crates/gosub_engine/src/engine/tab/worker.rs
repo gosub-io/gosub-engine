@@ -1699,13 +1699,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
-                // No document yet (a restored history whose load failed): the entry's address.
-                let url = self
-                    .current_url
-                    .clone()
-                    .or_else(|| self.history.current_entry().map(|e| e.url.clone()))
-                    .map(String::from)
-                    .unwrap_or_else(|| "about:blank".to_string());
+                // The shown page when an entry holds it. Else the entry's address: a restored
+                // history whose load failed left no page, or the page from before it, which
+                // none of its entries holds.
+                let entry_url = || self.history.current_entry().map(|e| e.url.clone());
+                let url = match self.document_entry {
+                    Some(_) => self.current_url.clone().or_else(entry_url),
+                    None => entry_url().or_else(|| self.current_url.clone()),
+                }
+                .map(String::from)
+                .unwrap_or_else(|| "about:blank".to_string());
                 // Fetch's "reload" goes to the server without validators; a plain reload
                 // revalidates ("no-cache"), as other browsers do.
                 let cache_mode = if ignore_cache {
