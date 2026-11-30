@@ -377,7 +377,7 @@ fn step<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId, default: f6
 
 /// Whether `value` is a whole number of steps from `base`. A double carries ~16 digits, so the
 /// count comes out off by the rounding of its operands: a few units in the last place of
-/// `value`, `base` and the count itself, in steps; never by as much as a quarter step. A count
+/// `value`, `base` and the count itself, in steps; never by a quarter step or more. A count
 /// too large for a double is no mismatch: it cannot be told from a whole one.
 fn on_step(value: f64, base: f64, step: f64) -> bool {
     let steps = step_count(value, base, step);
@@ -385,7 +385,8 @@ fn on_step(value: f64, base: f64, step: f64) -> bool {
         return true;
     }
     let error = (value.abs() / step + base.abs() / step + steps.abs()) * f64::EPSILON * 2.0;
-    (steps - steps.round()).abs() <= error.min(0.25)
+    let off = (steps - steps.round()).abs();
+    off <= error && off < 0.25
 }
 
 /// How many steps `value` is from `base`. The difference of two large doubles can overflow

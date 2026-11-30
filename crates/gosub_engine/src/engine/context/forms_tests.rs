@@ -1720,6 +1720,12 @@ fn a_number_is_held_to_its_bounds_and_step() {
             r#"<input id="f" type="number" min="0" value="1000000000000000.5">"#,
             Some("Please enter a valid value. The two nearest valid values are 1000000000000000 and 1000000000000001."),
         ),
+        // A quarter step too, while a whole step at that size is on it.
+        (
+            r#"<input id="f" type="number" min="0" value="1000000000000000.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1000000000000000 and 1000000000000001."),
+        ),
+        (r#"<input id="f" type="number" min="0" value="1000000000000001">"#, None),
         // A bound with a `.` straight before its exponent (HTML 2.3.4.3).
         (r#"<input id="f" type="number" max="1.e1" value="5">"#, None),
         (
