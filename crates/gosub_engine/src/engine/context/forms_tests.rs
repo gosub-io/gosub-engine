@@ -1762,12 +1762,6 @@ fn a_number_is_held_to_its_bounds_and_step() {
             r#"<input id="f" type="number" min="-1e308" step="1e308" value="1e308">"#,
             None,
         ),
-        // The difference overflows, the count does not: 1.9 steps. The step above is past the
-        // largest double.
-        (
-            r#"<input id="f" type="number" min="-1e308" step="1e308" value="9e307">"#,
-            Some("Please enter a valid value. The nearest valid value is 0."),
-        ),
         (r#"<input id="f" type="number" min="0" step="1e-320" value="5">"#, None),
     ];
     for (html, want) in cases {
@@ -1778,6 +1772,18 @@ fn a_number_is_held_to_its_bounds_and_step() {
             "{html}"
         );
     }
+}
+
+/// The difference overflows, the count does not: 1.9 steps, between 0 and 1e308.
+#[test]
+fn a_step_mismatch_near_the_largest_double_names_both_neighbours() {
+    assert_eq!(
+        validate(r#"<input id="f" type="number" min="-1e308" step="1e308" value="9e307">"#),
+        invalid(&format!(
+            "Please enter a valid value. The two nearest valid values are 0 and {}.",
+            1e308_f64
+        ))
+    );
 }
 
 #[test]

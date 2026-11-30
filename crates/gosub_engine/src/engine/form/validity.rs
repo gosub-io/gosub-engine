@@ -423,8 +423,10 @@ fn step_mismatch<C: RenderConfiguration>(
     if on_step(value, base, step) {
         return None;
     }
+    // Fused, so that a neighbour inside the range of a double is not lost to an overflowing
+    // product on the way.
     let steps = step_count(value, base, step).floor();
-    Some((base + steps * step, base + (steps + 1.0) * step, step))
+    Some((steps.mul_add(step, base), (steps + 1.0).mul_add(step, base), step))
 }
 
 /// The step mismatch message, naming the valid values on either side that there are.
