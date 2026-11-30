@@ -1,0 +1,288 @@
+//! The runtime: its handle types, a realm per document, and the scope everything runs in.
+//!
+//! # Handles
+//!
+//! Every JS value in Rust is a `Copy` handle (`R::Value<'s>`, `R::Object<'s>`, ...) that is
+//! valid while the [`Scope`] that made it is. Code generic over the runtime reads:
+//!
+//! ```
+//! use gosub_js::{JsResult, Runtime, Scope};
+//!
+//! fn greet<'s, R: Runtime>(s: &mut R::Scope<'s>, name: &str) -> JsResult<R::Value<'s>> {
+//!     let text = s.string(&format!("hello, {name}"))?;
+//!     Ok(text.into())
+//! }
+//! ```
+//!
+//! Every method takes the scope `&mut`: any call may run the collector, and on an engine
+//! with a moving collector (SpiderMonkey) objects move. A handle survives that; nothing
+//! here hands out a raw pointer.
+//!
+//! A value needed after its scope ends goes into a [`Traced`] slot (held
+//! by native data) or a [`Root`] (held by the host). Anything else is a bug the
+//! borrow checker catches: a handle cannot outlive `'s`.
+
+use std::pin::Pin;
+
+use crate::class::Class;
+use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
+use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
+use crate::gc::{Root, Traced, Tracer};
+use crate::native::{NativeFn, RawArgs};
+
+/// A JavaScript engine, as a family of types. Implemented by a marker type per engine
+/// (`gosub_js_v8::V8`); bindings are generic over it.
+///
+/// Engines: every handle type is a cheap `Copy` value tied to its scope's lifetime. On V8
+/// that is `v8::Local<'s, T>`; on SpiderMonkey a handle into a rooted vector the scope owns,
+/// released in LIFO order when the scope ends.
+pub trait Runtime: Sized + 'static {
+    /// Any value.
+    type Value<'s>: Copy;
+    /// An object, functions included.
+    type Object<'s>: Copy + Into<Self::Value<'s>>;
+    /// A callable object.
+    type Function<'s>: Copy + Into<Self::Value<'s>> + Into<Self::Object<'s>>;
+    type String<'s>: Copy + Into<Self::Value<'s>>;
+    type Promise<'s>: Copy + Into<Self::Value<'s>> + Into<Self::Object<'s>>;
+    /// Settles the promise it was made with ([`Scope::new_promise`]).
+    type Resolver<'s>: Copy;
+    /// The arguments of a native call, wrapped in [`Args`](crate::Args).
+    type Args<'s>: RawArgs<'s, Self>;
+
+    /// Where code runs. See [`Scope`].
+    type Scope<'s>: Scope<'s, Self>;
+    /// One global object with its own built-ins: a document's.
+    type Realm: Realm<Self>;
+    type Terminator: Terminator;
+
+    /// What a [`Traced`] holds. Engines: V8 `TracedReference`, SpiderMonkey `Heap<Value>`.
+    type Slot: Default + 'static;
+    /// What a [`Root`] holds. Engines: V8 `Global`, SpiderMonkey `PersistentRooted`.
+    type RootSlot: 'static;
+    /// Handed to [`Trace::trace`](crate::Trace::trace) while the collector marks.
+    type Tracer<'t>: Tracer<Self>;
+
+    /// Starts the engine, once per process; the first call wins. Returns false when the
+    /// engine was already started, in which case `options` had no effect.
+    ///
+    /// Engines: called from any thread, before the first realm. Apply what the engine
+    /// supports of `options` and ignore flags it does not know.
+    fn init(options: &ProcessOptions) -> bool;
+}
+
+/// A realm: one global object and its built-ins. The host makes one per document and runs
+/// all of the document's scripts in it.
+///
+/// Engines: V8 gives each realm its own isolate (so heap limits and termination are per
+/// realm); SpiderMonkey has one context per thread and a global per realm. A realm is
+/// `!Send`: it is used on the thread that made it.
+pub trait Realm<R: Runtime>: Sized {
+    fn new(options: &RealmOptions) -> Result<Self, InitError>;
+
+    /// Runs `f` in a scope of this realm. Plain data comes out, no handle.
+    ///
+    /// Not while a scope of another realm is open on this thread: the handles of both would
+    /// be alive, and nothing in their types tells them apart.
+    ///
+    /// Engines: refuse that (abort the process, as an engine does on a broken invariant).
+    /// On V8 a handle of one isolate used in another is undefined behaviour.
+    ///
+    /// Engines: enter the realm (V8: the isolate and its context; SpiderMonkey: the global's
+    /// realm) for the duration, and leave it again however `f` returns.
+    fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut R::Scope<'s>) -> T) -> T;
+
+    /// Ends the realm's running script from any thread.
+    fn terminator(&self) -> R::Terminator;
+
+    /// Drops a termination request that has not ended a script yet. Called before each
+    /// script, so a request that came too late for one is not taken by the next.
+    fn forget_termination(&mut self);
+}
+
+/// What kind of value a handle holds, without converting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueKind {
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    BigInt,
+    String,
+    Symbol,
+    /// Callable.
+    Function,
+    /// Any other object.
+    Object,
+}
+
+/// A scope of a realm. Everything that touches JS goes through one.
+///
+/// A scope is never made directly: [`Realm::enter`] gives one, a native receives one, and
+/// [`Scope::nested`] opens one inside another. Handles made in a scope live as long as it.
+///
+/// Calls that run JS or can throw return [`JsResult`]. `Err(Thrown)` means an exception is
+/// pending (or the script is being ended); pass it on with `?`.
+///
+/// Engines: on V8 this wraps the pinned handle scope (`PinScope`) the call runs in. V8's
+/// second scope lifetime is collapsed into `'s`, which is sound because `HandleScope<'i>` is
+/// covariant in `'i` and pinned. On SpiderMonkey it wraps the `JSContext` with a rooted
+/// vector for the handles.
+pub trait Scope<'s, R: Runtime> {
+    fn undefined(&mut self) -> R::Value<'s>;
+    fn null(&mut self) -> R::Value<'s>;
+    fn boolean(&mut self, value: bool) -> R::Value<'s>;
+    fn number(&mut self, value: f64) -> R::Value<'s>;
+    /// Fails (with a pending `RangeError`) only for a string longer than the engine allows.
+    fn string(&mut self, value: &str) -> JsResult<R::String<'s>>;
+
+    fn kind(&mut self, value: R::Value<'s>) -> ValueKind;
+    /// The number in `value`, if it is one. No conversion.
+    fn number_value(&mut self, value: R::Value<'s>) -> Option<f64>;
+    /// The boolean in `value`, if it is one. No conversion.
+    fn boolean_value(&mut self, value: R::Value<'s>) -> Option<bool>;
+    fn as_object(&mut self, value: R::Value<'s>) -> Option<R::Object<'s>>;
+    fn as_function(&mut self, value: R::Value<'s>) -> Option<R::Function<'s>>;
+    fn as_string(&mut self, value: R::Value<'s>) -> Option<R::String<'s>>;
+
+    /// ECMAScript ToBoolean. Never runs JS.
+    fn to_boolean(&mut self, value: R::Value<'s>) -> bool;
+    /// ECMAScript ToNumber. Can run JS (`valueOf`), so it can throw.
+    fn to_number(&mut self, value: R::Value<'s>) -> JsResult<f64>;
+    /// ECMAScript ToString, as Rust text. Can run JS (`toString`), so it can throw. A lone
+    /// surrogate comes out as U+FFFD.
+    fn to_string(&mut self, value: R::Value<'s>) -> JsResult<String>;
+    /// The text of a string. Never runs JS.
+    fn string_text(&mut self, value: R::String<'s>) -> String;
+    /// `a === b`.
+    fn strict_equals(&mut self, a: R::Value<'s>, b: R::Value<'s>) -> bool;
+
+    /// The realm's global object.
+    fn global(&mut self) -> R::Object<'s>;
+    /// `{}`.
+    fn new_object(&mut self) -> JsResult<R::Object<'s>>;
+    /// An array of `values`.
+    fn new_array(&mut self, values: &[R::Value<'s>]) -> JsResult<R::Object<'s>>;
+    /// `object[key]`, getters and proxies included.
+    fn get(&mut self, object: R::Object<'s>, key: &str) -> JsResult<R::Value<'s>>;
+    /// `object[key] = value`, setters included. Fails where strict-mode code would throw.
+    fn set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<()>;
+    fn get_index(&mut self, object: R::Object<'s>, index: u32) -> JsResult<R::Value<'s>>;
+    fn set_index(&mut self, object: R::Object<'s>, index: u32, value: R::Value<'s>) -> JsResult<()>;
+    /// `key in object`.
+    fn has(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
+    /// `delete object[key]`; false when the property could not be deleted.
+    fn delete(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
+    /// Defines a data property, as `Object.defineProperty` with a value would.
+    fn define(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>, flags: PropertyFlags) -> JsResult<()>;
+
+    /// A function object that calls `call`. `length` is its `length` property.
+    ///
+    /// Engines: one trampoline for all natives, which finds `call` in the function's own
+    /// data (V8: `FunctionBuilder::data`; SpiderMonkey: a reserved slot or `JSJitInfo`).
+    fn new_function(&mut self, name: &str, length: u32, call: NativeFn<R>) -> JsResult<R::Function<'s>>;
+    /// `f.call(this, ...args)`.
+    fn call(&mut self, f: R::Function<'s>, this: R::Value<'s>, args: &[R::Value<'s>]) -> JsResult<R::Value<'s>>;
+    /// `new f(...args)`.
+    fn construct(&mut self, f: R::Function<'s>, args: &[R::Value<'s>]) -> JsResult<R::Object<'s>>;
+
+    /// Compiles and runs a classic script. A syntax error is thrown like any exception.
+    fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<R::Value<'s>>;
+
+    /// Throws `value`. Returns the [`Thrown`] to pass on:
+    /// `return Err(s.throw(value))`.
+    fn throw(&mut self, value: R::Value<'s>) -> Thrown;
+    /// Throws a new built-in error with `message`: `return Err(s.throw_error(...))`.
+    fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown;
+
+    /// Runs `f` and catches what it threw. For the host, and for bindings the spec tells to
+    /// "report the exception" and go on (each event listener, each timer callback).
+    ///
+    /// A [`Caught::Terminated`] must be passed on, not handled: map it back to
+    /// `Err(Thrown)`. Engines: the termination stays requested (V8 keeps it until the
+    /// outermost call returns; SpiderMonkey's interrupt callback keeps answering false).
+    fn try_catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> Result<T, Caught<'s, R>>;
+
+    /// Runs `f` in a child scope; its handles are released when it returns. For loops that
+    /// make many short-lived values. Plain data comes out.
+    fn nested<T>(&mut self, f: impl for<'t> FnOnce(&mut R::Scope<'t>) -> T) -> T;
+
+    /// A new instance of class `C` carrying `data`. The class's prototype is made on first
+    /// use in this realm and kept.
+    ///
+    /// Engines: put `data` in the engine's heap, tied to the object, so the collector traces
+    /// it ([`Trace`](crate::Trace)) and drops it with the object (V8: a cppgc object through
+    /// `Object::wrap`; SpiderMonkey: a reserved slot, with trace and finalize hooks).
+    ///
+    /// Engines: called from a class's constructor native, the instance a `new` expression
+    /// gets has the prototype of `new.target`, not of `C`, so `class Sub extends C {}` gives
+    /// `Sub.prototype` (WebIDL "internally create a new object implementing the interface").
+    /// The engine does that when the native returns (V8: the constructor callback sets the
+    /// prototype from `new.target`).
+    fn new_instance<C: Class<R>>(&mut self, data: C::Data) -> JsResult<R::Object<'s>>;
+    /// The data of `object`, if it is an instance of `C` or of a class that extends `C`.
+    /// `None` for anything else, ordinary objects included.
+    ///
+    /// The reference is good for `'s`: the object is alive while its handle is, and the
+    /// engine must keep the data at one address for as long as the object lives, through
+    /// any collection.
+    ///
+    /// Engines: check that the object is native at all before reading it (V8's
+    /// `Object::unwrap` reads any object as a wrapper), then the class chain, in constant
+    /// time (each class knows its depth and ancestors).
+    fn unwrap<C: Class<R>>(&mut self, object: R::Object<'s>) -> Option<&'s C::Data>;
+    /// The constructor of class `C` in this realm (the interface object), for the host to
+    /// put on the global: `Node`, `Element`, ...
+    fn constructor<C: Class<R>>(&mut self) -> JsResult<R::Function<'s>>;
+
+    /// Puts `value` (or nothing) in a traced slot. The slot belongs to native data that
+    /// reports it from [`Trace::trace`](crate::Trace::trace), as
+    /// [`Traced::new`](crate::Traced::new) requires.
+    ///
+    /// Engines: this is where the write barrier goes.
+    fn store(&mut self, slot: Pin<&Traced<R>>, value: Option<R::Value<'s>>);
+    fn load(&mut self, slot: Pin<&Traced<R>>) -> Option<R::Value<'s>>;
+    /// Keeps `value` alive until the root is dropped. For the host only: a root in native
+    /// data keeps that data's object alive through itself, and leaks every cycle through it.
+    fn root(&mut self, value: R::Value<'s>) -> Root<R>;
+    /// The rooted value; `None` for a root another realm made.
+    ///
+    /// Engines: check the root's realm. On V8 a handle of one isolate used in another is
+    /// undefined behaviour.
+    fn rooted(&mut self, root: &Root<R>) -> Option<R::Value<'s>>;
+
+    /// Queues `f` as a microtask (`queueMicrotask`).
+    fn enqueue_job(&mut self, f: R::Function<'s>);
+    /// Runs the queued jobs, the ones they queue included. Called by the host only, at a
+    /// microtask checkpoint. An exception in a job does not stop the others; termination
+    /// does, and is returned.
+    fn run_jobs(&mut self) -> Result<(), Ended>;
+    /// A new pending promise and what settles it.
+    fn new_promise(&mut self) -> JsResult<R::Resolver<'s>>;
+    fn promise(&mut self, resolver: R::Resolver<'s>) -> R::Promise<'s>;
+    fn resolve(&mut self, resolver: R::Resolver<'s>, value: R::Value<'s>) -> JsResult<()>;
+    fn reject(&mut self, resolver: R::Resolver<'s>, reason: R::Value<'s>) -> JsResult<()>;
+}
+
+/// The attributes of a property made with [`Scope::define`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropertyFlags {
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl PropertyFlags {
+    /// What an assignment would make: writable, enumerable, configurable.
+    pub const DEFAULT: Self = Self {
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    };
+    /// A WebIDL constant: enumerable, neither writable nor configurable.
+    pub const CONSTANT: Self = Self {
+        writable: false,
+        enumerable: true,
+        configurable: false,
+    };
+}
