@@ -445,7 +445,26 @@ fn a_marker_image_comes_with_a_space_and_keeps_its_text() {
 
 /// A `width` x `height` opaque PNG as a data URL.
 fn png(width: u32, height: u32) -> String {
+    data_url(&png_bytes(width, height))
+}
+
+/// A PNG whose header reads, so its size is known, but whose pixels do not decode.
+fn png_without_pixels(width: u32, height: u32) -> String {
+    let mut bytes = png_bytes(width, height);
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").expect("IDAT") + 4;
+    bytes[idat..idat + 8].fill(0xff);
+    data_url(&bytes)
+}
+
+fn data_url(bytes: &[u8]) -> String {
     use base64::Engine;
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     use image::ImageEncoder;
     let mut bytes = Vec::new();
     image::codecs::png::PngEncoder::new(&mut bytes)
@@ -456,10 +475,7 @@ fn png(width: u32, height: u32) -> String {
             image::ExtendedColorType::Rgba8,
         )
         .expect("encode");
-    format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
+    bytes
 }
 
 /// What a laid-out list item shows: its marker's image and its marker's text (`None` when that
@@ -739,6 +755,9 @@ fn a_marker_image_that_is_not_there_leaves_the_type_marker() {
         (format!("list-style-image: url({})", png(12, 10)), false),
         (format!("list-style-image: url({broken})"), true),
         (format!("list-style: url({broken}) inside"), true),
+        // Loaded from its header alone, as a synchronous load is: it fails when it is decoded.
+        (format!("list-style-image: url({})", png_without_pixels(12, 10)), true),
+        (format!("list-style: url({}) inside", png_without_pixels(12, 10)), true),
     ];
     for (list_style, loaded) in cases {
         let laid = lay_out(&list(&list_style, "", "first item"), "item", "item", loaded);
@@ -1139,7 +1158,10 @@ fn an_outside_marker_image_sits_on_a_table_of_empty_cells() {
     let dot = png(12, 10);
     for (wrap, cells) in [
         ("", r#"<td id="cell" style="height: 40px"></td>"#),
-        ("", r#"<td id="cell" style="height: 40px"></td><td id="cell2" style="height: 25px"></td>"#),
+        (
+            "",
+            r#"<td id="cell" style="height: 40px"></td><td id="cell2" style="height: 25px"></td>"#,
+        ),
         ("<div>", r#"<td id="cell" style="height: 40px; padding: 5px"></td>"#),
     ] {
         let close_wrap = if wrap.is_empty() { "" } else { "</div>" };

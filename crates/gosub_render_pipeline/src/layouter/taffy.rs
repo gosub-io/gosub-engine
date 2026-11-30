@@ -3776,7 +3776,9 @@ impl TaffyLayouter {
         let MediaRequest::Ready(media_id) = self.media_store.request_media(&src, MediaInitiator::Plain) else {
             return None;
         };
-        if self.media_store.is_placeholder(media_id) {
+        // An image that does not decode is no image, and the marker keeps its text (css-lists-3
+        // §3.1); a synchronous load has only read the header so far.
+        if self.media_store.is_placeholder(media_id) || !self.media_store.decodes(media_id) {
             return None;
         }
         // Nothing specifies its size: `width` and `height` do not apply to a marker's contents.

@@ -673,6 +673,12 @@ impl MediaStore {
         }
     }
 
+    /// Whether `media_id`'s pixels are there or decode now. A synchronous load reads only a
+    /// raster's header (see `load_media_from_source`), so its pixels can still be broken.
+    pub fn decodes(&self, media_id: MediaId) -> bool {
+        self.entries.read().contains_key(&media_id) || self.revive(media_id).is_some()
+    }
+
     /// True for the built-in fallback placeholders, so callers can avoid propagating a
     /// placeholder's intrinsic pixel dimensions into layout.
     pub fn is_placeholder(&self, media_id: MediaId) -> bool {
