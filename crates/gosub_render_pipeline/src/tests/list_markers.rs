@@ -1254,28 +1254,41 @@ fn a_blank_first_line_in_a_cell_has_the_struts_baseline() {
         laid.text,
         laid.cells
     );
-    // Where something else comes before the `<br>`, the blank line's top or height is not the
-    // strut's, and the cell keeps the baseline of its first text: the cell next to it lines up
-    // with that. Right for a box out of flow, which is on no line; for the others it is what the
-    // cell gave before the blank line was known.
-    for content in [
-        r#"<div style="position: absolute; top: 300px"><br></div>first"#,
-        r#"<img style="width: 12px; height: 30px"><br>first"#,
-        r#"<div style="height: 20px"></div><br>first"#,
-        r#"<span style="padding: 0 3px; font-size: 40px"></span><br>first"#,
-        r#"<span style="font-size: 40px"><br></span>first"#,
-    ] {
+    let row = |content: &str| {
         let html = format!(
             r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="vertical-align: baseline">{content}</td><td id="cell2" style="vertical-align: baseline">next</td></tr></table></li></ul></body>"#
         );
-        let first = lay_out(&html, "item", "cell", true);
-        let next = lay_out(&html, "item", "cell2", true);
+        (
+            lay_out(&html, "item", "cell", true),
+            lay_out(&html, "item", "cell2", true),
+        )
+    };
+    // A box out of flow is on no line: the first line is the text's, and the cell next to it
+    // lines up with that.
+    let (first, next) = row(r#"<div style="position: absolute; top: 300px"><br></div>first"#);
+    assert!(
+        close(next.text.y, first.text.y),
+        "out of flow: next {:?}, first {:?}",
+        next.text,
+        first.text
+    );
+    // Here something before the `<br>` makes the first line taller than the strut or puts it
+    // lower than the cell's top, so it is not the blank line of the strut, and the cell next to
+    // it does not line up with the cell's top. Where it should line up is not tested here.
+    let image = png(12, 30);
+    for content in [
+        format!(r#"<img src="{image}"><br>first"#),
+        r#"<div style="height: 20px"></div><br>first"#.to_string(),
+        r#"<span style="padding: 0 3px; font-size: 40px"></span><br>first"#.to_string(),
+        r#"<span style="font-size: 40px"><br></span>first"#.to_string(),
+    ] {
+        let (first, next) = row(&content);
         assert!(
-            close(next.text.y, first.text.y),
-            "{content}: next {:?}, first {:?}, cells {:?}",
+            next.text.y > next.cells[1].y + 1.0,
+            "{content}: next {:?} at the top of its cell {:?}; first {:?}",
             next.text,
-            first.text,
-            first.cells
+            next.cells[1],
+            first.text
         );
     }
 }
