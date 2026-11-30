@@ -272,6 +272,25 @@ fn interface_arguments_are_checked() {
 }
 
 #[test]
+fn a_block_that_is_no_interface_loses_the_macro_attributes() {
+    let block = "{ #[operation] #[legacy_unforgeable] fn f(&self, #[optional] x: Option<u32>) {} \
+                 #[constant] const X: u8 = 1; }";
+    for (head, error) in [
+        (
+            "impl Display for Element",
+            "#[interface] goes on an inherent impl block",
+        ),
+        ("impl Element<u8>", "an interface is a named type without parameters"),
+    ] {
+        let out = expansion("", &format!("{head} {block}"));
+        assert!(out.contains(error), "{out}");
+        for attr in ["operation", "legacy_unforgeable", "optional", "constant"] {
+            assert!(!out.contains(&format!("# [{attr}")), "#[{attr}] left in {out}");
+        }
+    }
+}
+
+#[test]
 fn all_errors_are_reported_at_once() {
     let out = expansion(
         "",

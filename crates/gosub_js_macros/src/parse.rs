@@ -240,7 +240,9 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
     let mut errors = Errors::default();
 
     if let Some((path, _)) = &block.trait_ {
-        return Err(Error::new_spanned(path, "#[interface] goes on an inherent impl block"));
+        let error = Error::new_spanned(path, "#[interface] goes on an inherent impl block");
+        strip_marks(block);
+        return Err(error);
     }
     if !block.generics.params.is_empty() {
         errors.push(Error::new_spanned(&block.generics, "an interface type is not generic"));
@@ -250,10 +252,9 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
             path.clone()
         }
         other => {
-            return Err(Error::new_spanned(
-                other,
-                "an interface is a named type without parameters",
-            ))
+            let error = Error::new_spanned(other, "an interface is a named type without parameters");
+            strip_marks(block);
+            return Err(error);
         }
     };
     // the expansion is generic over the runtime as `R`, which a type of that name would shadow
@@ -482,6 +483,22 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
         members,
         clashes,
     })
+}
+
+/// Takes the macro's attributes off a block that is no interface, without reading them: the
+/// error that says why is the one reported, not one per attribute rustc does not know.
+fn strip_marks(block: &mut ItemImpl) {
+    for item in &mut block.items {
+        match item {
+            ImplItem::Fn(f) => {
+                let _ = take_marks(&mut f.attrs);
+            }
+            ImplItem::Const(c) => {
+                let _ = take_constant(&mut c.attrs);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Interface members have distinct names, except overloaded operations, which are not
