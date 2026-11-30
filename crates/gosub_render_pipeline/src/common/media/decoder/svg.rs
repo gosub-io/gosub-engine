@@ -198,14 +198,18 @@ fn parse_svg_within(
 /// `width`, `height` and `font-size` in the root's `style` win over its attributes.
 fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
     // `em` is the root's own font size, against the initial 16px.
+    let keyword = |value: &str| {
+        FONT_SIZE_KEYWORDS
+            .iter()
+            .find(|(keyword, _)| keyword.eq_ignore_ascii_case(value))
+            .map(|(_, px)| *px)
+    };
     let em = root_property(root, "font-size", |value| {
-        percentage(value).is_some()
-            || is_length(value)
-            || FONT_SIZE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value))
+        percentage(value).is_some() || is_length(value) || keyword(value).is_some()
     })
     .and_then(|value| match percentage(value) {
         Some(percent) => Some(percent * 16.0 / 100.0),
-        None => absolute_length(value, 16.0),
+        None => keyword(value).or_else(|| absolute_length(value, 16.0)),
     })
     .filter(|em| em.is_finite() && *em > 0.0)
     .unwrap_or(16.0);
@@ -235,18 +239,20 @@ fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
     NaturalSize { width, height, ratio }
 }
 
-/// `font-size` keywords: valid, so they win over an earlier declaration, but not lengths.
-const FONT_SIZE_KEYWORDS: [&str; 10] = [
-    "xx-small",
-    "x-small",
-    "small",
-    "medium",
-    "large",
-    "x-large",
-    "xx-large",
-    "xxx-large",
-    "larger",
-    "smaller",
+/// The `font-size` keywords and what each computes to against the initial 16px: the cascade's
+/// sizes (`absolute_font_size` in gosub_css3), the relative ones a step of 1.2 from 16px.
+const FONT_SIZE_KEYWORDS: [(&str, f32); 11] = [
+    ("xx-small", 9.0),
+    ("x-small", 10.0),
+    ("small", 13.0),
+    ("medium", 16.0),
+    ("large", 18.0),
+    ("x-large", 24.0),
+    ("xx-large", 32.0),
+    ("xxx-large", 48.0),
+    ("larger", 16.0 * 1.2),
+    ("smaller", 16.0 / 1.2),
+    ("math", 16.0),
 ];
 
 /// The CSS-wide keywords, valid for every property. The root of an image has no parent, so each
@@ -661,7 +667,19 @@ mod tests {
             ),
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: large"/>"#),
-                size(Some(32.0), Some(16.0), Some(2.0)),
+                size(Some(36.0), Some(18.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: x-large"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: XX-Small"/>"#),
+                size(Some(18.0), Some(9.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: larger"/>"#),
+                size(Some(38.4), Some(19.2), Some(2.0)),
             ),
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
