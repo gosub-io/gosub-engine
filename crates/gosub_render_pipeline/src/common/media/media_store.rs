@@ -5,7 +5,7 @@ use crate::common::media::{
     MediaType, Svg,
 };
 use bytes::Bytes;
-use gosub_interface::media_decoder::{BrokeredDecode, ImageDecoder, NaturalSize};
+use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, ImageDecoder, NaturalSize};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,11 +131,17 @@ pub struct MediaStore {
     /// go of under [`decoded_budget`](Self::set_decoded_budget) and decoded
     /// again when next drawn - what bounds a page of photographs.
     encoded: RwLock<HashMap<MediaId, EncodedSource>>,
+    /// Failed decodes per media id. Checked before decoding again, so a broken image is not
+    /// decoded each time it is drawn or laid out; see [`DECODE_TRIES`].
+    failed_decodes: RwLock<HashMap<MediaId, u8>>,
     /// Most recent use per media id, for choosing what to let go of.
     recent: parking_lot::Mutex<Recency>,
     /// Decoded raster bytes to keep resident; 0 (the default) keeps everything.
     decoded_budget: AtomicU64,
 }
+
+/// Decodes of one image, its bytes kept, that may fail before it is not decoded again.
+const DECODE_TRIES: u8 = 3;
 
 /// What a raster image can be decoded from again.
 struct EncodedSource {
@@ -224,6 +230,7 @@ impl MediaStore {
             decoders,
             decoder,
             encoded: RwLock::new(HashMap::new()),
+            failed_decodes: RwLock::new(HashMap::new()),
             recent: parking_lot::Mutex::new(Recency::default()),
             decoded_budget: AtomicU64::new(0),
         }
@@ -396,6 +403,9 @@ impl MediaStore {
 
     /// Decode an image whose pixels were let go of, from the bytes kept for it.
     fn revive(&self, media_id: MediaId) -> Option<Arc<Media>> {
+        if self.failed_decodes.read().get(&media_id) >= Some(&DECODE_TRIES) {
+            return None;
+        }
         let (src, mime, bytes) = {
             let encoded = self.encoded.read();
             let source = encoded.get(&media_id)?;
@@ -405,6 +415,15 @@ impl MediaStore {
             Ok(media) => Arc::new(media),
             Err(e) => {
                 log::warn!("could not decode '{src}' again: {e}");
+                // The same bytes in the same decoder fail the same way. A decoder process that
+                // failed may also have been one that could not be started or reached, so that
+                // gets a few tries.
+                let mut failed = self.failed_decodes.write();
+                let tries = failed.entry(media_id).or_default();
+                *tries = match e.downcast_ref::<DecodeError>() {
+                    Some(DecodeError::Failed(_)) => *tries + 1,
+                    _ => DECODE_TRIES,
+                };
                 return None;
             }
         };
@@ -439,6 +458,7 @@ impl MediaStore {
         entries.retain(|id, _| *id == DEFAULT_SVG_ID || *id == DEFAULT_IMAGE_ID);
         cache.clear();
         self.encoded.write().clear();
+        self.failed_decodes.write().clear();
         *self.recent.lock() = Recency::default();
     }
 
@@ -469,7 +489,7 @@ impl MediaStore {
                         .with_intrinsic(raster.intrinsic_width, raster.intrinsic_height);
                     Ok(Media::image_with_natural(src, image, raster.natural))
                 }
-                Err(e) => Err(anyhow::anyhow!("brokered decode of '{}' failed: {}", src, e)),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("brokered decode of '{src}' failed"))),
             };
         }
 
@@ -937,6 +957,54 @@ mod brokered_decoder_tests {
 
         fn dimensions(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
             Err(DecodeError::Unsupported("no header".into()))
+        }
+    }
+
+    /// Reads every header and fails every decode with `error`, counting the decodes.
+    #[derive(Debug)]
+    struct Broken {
+        error: DecodeError,
+        decodes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ImageDecoder for Broken {
+        fn decode(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<BrokeredDecode, DecodeError> {
+            self.decodes.fetch_add(1, Ordering::Relaxed);
+            Err(self.error.clone())
+        }
+
+        fn dimensions(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
+            Ok((12, 10))
+        }
+    }
+
+    /// Pixels that did not decode are not decoded again each time they are asked for. A decoder
+    /// process that failed, which may not have been the bytes' fault, gets a few tries.
+    #[test]
+    fn a_failed_decode_is_tried_once_unless_it_may_work_next_time() {
+        for (error, tries) in [
+            (DecodeError::Unsupported("corrupt".into()), 1),
+            (DecodeError::TimedOut, 1),
+            (
+                DecodeError::Failed("the decoder stopped responding".into()),
+                DECODE_TRIES as usize,
+            ),
+        ] {
+            let decoder = Arc::new(Broken {
+                error: error.clone(),
+                decodes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let store = Arc::new(MediaStore::with_decoder(Some(decoder.clone())));
+            store.set_synchronous_fetch(true);
+            let MediaRequest::Ready(id) = store.request_media("data:image/png;base64,AAAA", MediaInitiator::Plain)
+            else {
+                panic!("synchronous load should be ready");
+            };
+            for _ in 0..5 {
+                assert!(!store.decodes(id), "{error}");
+            }
+            assert!(store.get(id, MediaType::Image).is_some(), "{error}: the placeholder");
+            assert_eq!(decoder.decodes.load(Ordering::Relaxed), tries, "{error}");
         }
     }
 
