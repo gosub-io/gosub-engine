@@ -1373,8 +1373,12 @@ enum FirstLine {
 /// its height the strut's: the `<br>` is reached through nothing but white space, `display:
 /// contents`, and inlines and blocks that hold it, each inline in the block's own font. Anything
 /// else before it (an image, an empty box, a float, a nested table, an inline in another font)
-/// answers `Content`, which leaves the baseline to the first text as before.
-fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeId) -> Option<FirstLine> {
+/// answers `Content`, which leaves the baseline to the first text as before. So does nesting
+/// deeper than layout goes (`MAX_LAYOUT_DEPTH`).
+fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeId, depth: usize) -> Option<FirstLine> {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Some(FirstLine::Content);
+    }
     for child in doc.children(node) {
         let Some(dom) = doc.get_node_by_id(child) else { continue };
         match &dom.node_type {
@@ -1394,9 +1398,9 @@ fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeI
                     return Some(FirstLine::Content);
                 }
                 let inner = match display {
-                    Display::Contents => first_line_start(doc, child, block),
-                    Display::Inline if same_font(doc, child, block) => first_line_start(doc, child, block),
-                    Display::Block | Display::FlowRoot => first_line_start(doc, child, child),
+                    Display::Contents => first_line_start(doc, child, block, depth + 1),
+                    Display::Inline if same_font(doc, child, block) => first_line_start(doc, child, block, depth + 1),
+                    Display::Block | Display::FlowRoot => first_line_start(doc, child, child, depth + 1),
                     _ => return Some(FirstLine::Content),
                 };
                 match inner {
@@ -1429,7 +1433,7 @@ fn first_line_baseline(
     id: LayoutElementId,
 ) -> Option<f64> {
     let cell = layout_tree.arena.get(&id)?;
-    if let Some(FirstLine::Break(block)) = first_line_start(doc, cell.dom_node_id, cell.dom_node_id) {
+    if let Some(FirstLine::Break(block)) = first_line_start(doc, cell.dom_node_id, cell.dom_node_id, 0) {
         // The blank line starts at the top of its block's content.
         let top = if block == cell.dom_node_id {
             cell.box_model.content_box.y
@@ -1520,4 +1524,45 @@ pub(super) fn table_first_baseline(
         }
     }
     baseline.or(lowest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::document::pipeline_doc::GosubDocumentAdapter;
+    use gosub_css3::system::Css3System;
+    use gosub_html5::document::document_impl::DocumentImpl;
+    use gosub_html5::parser::Html5Parser;
+    use gosub_interface::config::ModuleConfiguration;
+    use gosub_interface::css3::CssSystem as _;
+    use gosub_interface::document::Document as _;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Config;
+
+    impl ModuleConfiguration for Config {
+        type CssSystem = Css3System;
+        type Document = DocumentImpl<Self>;
+        type HtmlParser = Html5Parser<'static, Self>;
+    }
+
+    /// The walk for a blank first line goes no deeper than layout does: a `<br>` nested past
+    /// `MAX_LAYOUT_DEPTH` blocks is not taken for the cell's first line.
+    #[test]
+    fn the_blank_line_walk_stops_where_layout_does() {
+        let nested = |depth: usize| {
+            let html = format!(
+                r#"<table><tr><td id="cell">{}<br>first{}</td></tr></table>"#,
+                "<div>".repeat(depth),
+                "</div>".repeat(depth)
+            );
+            let mut doc = gosub_html5::html_compile::<Config>(&html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            let cell = doc.node_by_named_id("cell").expect("the cell");
+            let a = GosubDocumentAdapter::<Config>::new(std::sync::Arc::new(doc));
+            first_line_start(&a, cell, cell, 0)
+        };
+        assert!(matches!(nested(3), Some(FirstLine::Break(_))));
+        assert!(matches!(nested(MAX_LAYOUT_DEPTH + 10), Some(FirstLine::Content)));
+    }
 }
