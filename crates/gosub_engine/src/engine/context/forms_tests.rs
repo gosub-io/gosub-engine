@@ -1740,6 +1740,37 @@ fn a_number_is_held_to_its_bounds_and_step() {
             r#"<input id="f" type="number" min="0" step="0.1" value="200000000000000.2">"#,
             None,
         ),
+        // The difference to 1 is 2^53 + 1, which a double rounds to 2^53: still a whole step.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="0">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="0.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0 and 1."),
+        ),
+        // Ten million steps of a 0.1 that is no double: its rounding adds up to more than the
+        // value's own.
+        (
+            r#"<input id="f" type="number" min="-1000000" step="0.1" value="0.1">"#,
+            None,
+        ),
+        // A quarter past a step value, there too: both operands are their decimals exactly, so
+        // no rounding covers it.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        // Here it rounds up past the value, to 2^53 + 2: the neighbours are still the ones
+        // around it.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
         // A base so large that its own rounding is half a step: 0.25 is still off the step
         // values 0 and 0.5.
         (

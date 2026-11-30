@@ -382,12 +382,14 @@ fn step<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId, default: f6
 }
 
 /// Whether `value` is a whole number of steps from `base`: whether it is the step value nearest
-/// to it, as far as doubles can tell. Each of `value`, `base` and `step` was rounded when it was
-/// read, and so is the step value made from them, so the two may differ by up to a unit in the
-/// last place of `value` and of `base`, but never by half a step: so far from the step values,
-/// it is off them. A count too large for a double is no mismatch: it cannot be told from a
-/// whole one. A step too large for a double (a huge `step` scaled to milliseconds) leaves the
-/// base as the only step value a double reaches.
+/// to it, as far as doubles can tell. Each of `value`, `base` and `step` may have been rounded
+/// when it was read (0.1 is no double), by up to half a unit in its last place, and the step
+/// one as often as there are steps; one that is its decimal exactly (2, 1.25) was not. The step
+/// value made from them is rounded once more. Within that the two are the same, but never at
+/// half a step or more: so far from the step values, the value is off them. A count too large
+/// for a double is no mismatch: it cannot be told from a whole one. A step too large for a
+/// double (a huge `step` scaled to milliseconds) leaves the base as the only step value a
+/// double reaches.
 fn on_step(value: f64, base: f64, step: f64) -> bool {
     if step.is_infinite() {
         return value == base;
@@ -396,9 +398,53 @@ fn on_step(value: f64, base: f64, step: f64) -> bool {
     if !steps.is_finite() {
         return true;
     }
-    let nearest = steps.round().mul_add(step, base);
-    let off = (value - nearest).abs();
-    off <= ulp(value) + ulp(base) && off < step / 2.0
+    // The difference can lose low bits to rounding, and the count with them: what is left of
+    // the value past the step value it names is stepped over once more.
+    let count = steps.round();
+    let nearest = count.mul_add(step, base);
+    let rest = value - nearest;
+    let more = (rest / step).round();
+    let off = (-more).mul_add(step, rest).abs();
+    let rounding = read_error(value) + read_error(base) + (count + more).abs() * read_error(step) + ulp(nearest) / 2.0;
+    off <= rounding && off < step / 2.0
+}
+
+/// How far `x` can be from the number it was read from: nothing when it is the decimal it
+/// prints as, else half a unit in its last place.
+fn read_error(x: f64) -> f64 {
+    if exact_decimal(x) {
+        0.0
+    } else {
+        ulp(x) / 2.0
+    }
+}
+
+/// Whether `x` is exactly its shortest decimal, `d` x 10^`q`: when that number is a double at
+/// all, its odd part below 2^53, it is `x`.
+fn exact_decimal(x: f64) -> bool {
+    let printed = format!("{:e}", x.abs());
+    let Some((mantissa, exponent)) = printed.split_once('e') else {
+        return false;
+    };
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let (Ok(d), Ok(exponent)) = (digits.parse::<u128>(), exponent.parse::<i32>()) else {
+        return false;
+    };
+    if d == 0 {
+        return true;
+    }
+    let odd = |n: u128| n >> n.trailing_zeros();
+    let q = exponent - (digits.len() as i32 - 1);
+    let scaled = if q >= 0 {
+        // Past 5^22 the odd part is past 2^53 whatever `d` is.
+        (q <= 22).then(|| odd(d) * 5u128.pow(q as u32))
+    } else {
+        5u128
+            .checked_pow(q.unsigned_abs())
+            .filter(|p| d % p == 0)
+            .map(|p| odd(d / p))
+    };
+    scaled.is_some_and(|n| n < 1 << 53)
 }
 
 /// The distance from `x` to the next double away from zero.
@@ -440,9 +486,11 @@ fn step_mismatch<C: RenderConfiguration>(
         return Some((base.min(past), base.max(past), step));
     }
     // Fused, so that a neighbour inside the range of a double is not lost to an overflowing
-    // product on the way.
-    let steps = step_count(value, base, step).floor();
-    Some((steps.mul_add(step, base), (steps + 1.0).mul_add(step, base), step))
+    // product on the way; then past the low bits the difference lost, as in [`on_step`].
+    let low = step_count(value, base, step).floor().mul_add(step, base);
+    let more = ((value - low) / step).floor();
+    let low = if more.is_finite() { more.mul_add(step, low) } else { low };
+    Some((low, low + step, step))
 }
 
 /// The step mismatch message, naming the valid values on either side that there are.
@@ -663,6 +711,16 @@ mod tests {
         ] {
             assert_eq!(date_number(kind, value), Some(number), "{value}");
             assert_eq!(date_string(kind, number).as_deref(), Some(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_double_is_its_decimal_only_when_nothing_was_rounded() {
+        for x in [0.0, 2.0, 1.25, -9007199254740992.0, 86_400_000.0, 1e22, 0.5] {
+            assert!(exact_decimal(x), "{x}");
+        }
+        for x in [0.1, 1e23, 1e308, 200000000000000.2, 1000000000000000.2, 5e-324] {
+            assert!(!exact_decimal(x), "{x}");
         }
     }
 }
