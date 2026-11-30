@@ -5326,9 +5326,14 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // Rendering fell back in-process: the titles would pass without a renderer.
+                eprintln!("the renderer pool did not start");
+                return 1;
             }
             let mut events = engine.subscribe_events();
             let Ok(mut zone) = engine.zone_builder().create() else {
