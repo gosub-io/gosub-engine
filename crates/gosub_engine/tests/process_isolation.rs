@@ -861,6 +861,24 @@ fn a_remote_page_titles_its_history_entry() {
     );
 }
 
+/// The shell's error page standing in for a restored entry, rendered remotely, leaves the
+/// entry's title alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_stand_in_keeps_its_entrys_title() {
+    let out = run("engine-remote-stand-in-title");
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "remote stand-in title failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// An image past the 16 MiB frame cap reaches the confined renderer through a
 /// sealed memfd, read under the renderer's own sandbox, and the renderer lives.
 #[cfg(target_os = "linux")]

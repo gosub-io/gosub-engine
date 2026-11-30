@@ -15,7 +15,7 @@ use crate::net::req_ref_tracker::RequestReference;
 use crate::net::types::Priority;
 use crate::net::types::{FetchHandle, FetchRequest, FetchResult, Initiator, ResourceKind};
 use crate::storage::event::StorageScope;
-use crate::tab::history::{HistoryEntryId, HistorySnapshot};
+use crate::tab::history::{History, HistoryEntryId, HistorySnapshot};
 use crate::tab::TabId;
 use crate::zone::ZoneId;
 use crate::EngineError;
@@ -272,6 +272,15 @@ pub enum TabCommand {
     /// Session history: jump to any entry in the tab's history tree.
     GoToHistoryEntry {
         entry: HistoryEntryId,
+    },
+    /// Replace the tab's session history with `history` (one a shell saved from
+    /// [`TabHandle::history`](crate::tab::TabHandle::history)) and load its current entry at
+    /// the scroll offset it was left at. The answer to a POST cannot be loaded again, its body
+    /// being gone: such entries stay in the tree but back and forward pass them by, and a
+    /// history whose current entry is one opens on the nearest page before it, or on nothing
+    /// when there is none.
+    RestoreHistory {
+        history: History,
     },
     /// Save a download to `target_path`. Progress arrives as `Download*` events carrying
     /// the same `id`.

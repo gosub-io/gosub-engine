@@ -204,6 +204,7 @@ fn main() {
         "engine-renderer-slow-image" => with_font_backend!(engine_renderer_slow_image),
         "engine-renderer-large-image" => with_font_backend!(engine_renderer_large_image),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
+        "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
         "renderer-soak" => with_font_backend!(renderer_soak),
         "engine-soak" => with_font_backend!(engine_soak),
@@ -5274,6 +5275,137 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             println!("a GPU-texture tab parsed its document in-process");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
+/// A restored entry whose load fails, then the shell's error page at its URL, rendered
+/// remotely: the page stands in for the entry, so the entry keeps its own title while the
+/// tab shows the error page's.
+fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-stand-in-title needs a Full-tier font system");
+            return 2;
+        }
+        // Port 1 refuses: the restored load fails at once.
+        let dead = "http://127.0.0.1:1/dead";
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // Rendering fell back in-process: the titles would pass without a renderer.
+                eprintln!("the renderer pool did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(mut zone) = engine.zone_builder().create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                })
+                .await;
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+
+            let mut saved = gosub_engine::tab::History::default();
+            let Ok(url) = url::Url::parse(dead) else {
+                return 1;
+            };
+            saved.push(url, Some("Dead".into()));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let wait = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>, want: &'static str| {
+                let mut events = events.resubscribe();
+                async move {
+                    loop {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(remaining, events.recv()).await {
+                            Ok(Ok(EngineEvent::Navigation {
+                                event: NavigationEvent::Failed { .. },
+                                ..
+                            })) if want == "failed" => return true,
+                            Ok(Ok(EngineEvent::TitleChanged { title, .. })) if title == want => return true,
+                            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            _ => return false,
+                        }
+                    }
+                }
+            };
+            // Listening before the restore: the load can fail before it is waited for.
+            let failed = wait(&mut events, "failed");
+            let _ = tab.send(TabCommand::RestoreHistory { history: saved }).await;
+            if !failed.await {
+                eprintln!("the restored load did not fail");
+                return 1;
+            }
+            let titled = wait(&mut events, "Problem loading page");
+            let _ = tab
+                .send(TabCommand::LoadHtml {
+                    html: "<html><head><title>Problem loading page</title></head><body><p>offline</p></body></html>"
+                        .into(),
+                    base_url: dead.into(),
+                })
+                .await;
+            if !titled.await {
+                eprintln!("the error page's title never reached the tab");
+                return 1;
+            }
+            // Let a late metadata pass land, if one would.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let history = tab.history();
+            let entry = history.current_entry();
+            if history.len() != 1 || entry.map(|e| e.title.as_deref()) != Some(Some("Dead")) {
+                eprintln!("the stand-in changed its entry: {history:?}");
+                return 1;
+            }
+            println!("the entry under a remotely rendered stand-in keeps its title");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0
