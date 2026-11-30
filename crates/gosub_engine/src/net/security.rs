@@ -155,6 +155,9 @@ struct Hop {
     source: ResponseSource,
     subresources: SubresourceSummary,
     hosts: HashSet<String>,
+    /// A redirect on the way turned the request into a GET: a 301, 302 or 303 does that to
+    /// a POST (Fetch 4.4), a 307 or 308 keeps the method.
+    as_get: bool,
 }
 
 impl SecuritySlot {
@@ -169,6 +172,16 @@ impl SecuritySlot {
     /// Navigation `nav` started: from now on only its document events are recorded.
     pub(crate) fn begin(&self, nav: NavigationId) {
         self.state.lock().pending = Some((nav, Hop::default()));
+    }
+
+    /// Whether a redirect of navigation `nav`'s document request made it a GET. Asked before
+    /// [`Self::commit`], which ends the hop.
+    pub(crate) fn redirected_to_get(&self, nav: NavigationId) -> bool {
+        self.state
+            .lock()
+            .pending
+            .as_ref()
+            .is_some_and(|(id, hop)| *id == nav && hop.as_get)
     }
 
     /// Navigation `nav` committed a document at `url`: from now on the tab shows it.
@@ -238,7 +251,8 @@ impl SecuritySlot {
         };
         match ev {
             NetEvent::Accepted { url, .. } => hop.url = Some(url.clone()),
-            NetEvent::Redirected { to, .. } => {
+            NetEvent::Redirected { to, status, .. } => {
+                hop.as_get |= matches!(status, 301..=303);
                 hop.url = Some(to.clone());
                 hop.upgrade = None;
                 hop.source = ResponseSource::Network;
@@ -472,6 +486,30 @@ mod tests {
             host: host.into(),
             fingerprint: Some([7; 32]),
             message: "self-signed".into(),
+        }
+    }
+
+    /// A 301, 302 or 303 on the way makes the document's request a GET; a 307 or 308 keeps
+    /// its method. Only the navigation's own hops count.
+    #[test]
+    fn a_redirect_says_whether_the_request_became_a_get() {
+        let redirected = |status| {
+            let nav = NavigationId::new();
+            let (_tab_id, slot, rec) = tab(Role::Document(nav));
+            rec.on_event(accepted("https://site.test/a"));
+            rec.on_event(NetEvent::Redirected {
+                from: url("https://site.test/a"),
+                to: url("https://site.test/b"),
+                status,
+            });
+            let other = slot.redirected_to_get(NavigationId::new());
+            (slot.redirected_to_get(nav), other)
+        };
+        for status in [301, 302, 303] {
+            assert_eq!(redirected(status), (true, false), "{status}");
+        }
+        for status in [307, 308] {
+            assert_eq!(redirected(status), (false, false), "{status}");
         }
     }
 

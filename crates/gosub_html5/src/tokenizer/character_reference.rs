@@ -86,6 +86,12 @@ impl Tokenizer<'_> {
                         }
                         self.temporary_buffer.clear();
 
+                        // A decoded reference can take as many bytes as its source (`&nlE;`), so
+                        // its end is marked here and not left to `mark_source_jump`
+                        if !as_attribute {
+                            self.mark_source();
+                        }
+
                         if !entity.ends_with(';') {
                             self.parse_error(
                                 ParserError::MissingSemicolonAfterCharacterReference,
@@ -278,6 +284,11 @@ impl Tokenizer<'_> {
                     let c = char::from_u32(char_ref_code).unwrap_or(CHAR_REPLACEMENT);
                     self.temporary_buffer.push(c);
                     self.consume_temp_buffer(as_attribute);
+
+                    // As for a named reference: `&#0` is three bytes, and so is its U+FFFD
+                    if !as_attribute {
+                        self.mark_source();
+                    }
 
                     return;
                 }

@@ -372,6 +372,19 @@ fn spawned_children_get_a_restricted_token() {
     );
 }
 
+/// A reload asks past the cache and a body limit holds in the network process too: the
+/// request's cache mode and `max_bytes` cross the link.
+#[test]
+fn a_cache_mode_and_a_body_limit_cross_the_network_process() {
+    let out = run("engine-cache-mode");
+    assert!(
+        out.status.success(),
+        "cache mode / body limit scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The wiring: an ordinary navigation with `security.network_process` on resolves
 /// through the child rather than an in-process fetcher.
 #[test]
@@ -843,6 +856,24 @@ fn a_remote_page_titles_its_history_entry() {
     assert!(
         out.status.success(),
         "remote history title failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The shell's error page standing in for a restored entry, rendered remotely, leaves the
+/// entry's title alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_stand_in_keeps_its_entrys_title() {
+    let out = run("engine-remote-stand-in-title");
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "remote stand-in title failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

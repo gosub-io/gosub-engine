@@ -704,7 +704,7 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
                 // A body past the bound is not cut: the whole navigation goes,
                 // like a URL past its bound, by emptying what the retain below
                 // checks.
-                if body.as_ref().is_some_and(|b| b.len() > MAX_FORM_BODY) {
+                if body.as_ref().is_some_and(|b| b.size() > MAX_FORM_BODY) {
                     candidate = None;
                 }
                 *url = candidate.unwrap_or_default();
@@ -1977,11 +1977,12 @@ mod tests {
             width: 3.0,
             height: 4.0,
         };
+        let parts = crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())]).size();
         let mut effects = vec![
             Effect::Navigate {
                 url: "https://a.test/ok".into(),
                 post: true,
-                body: Some("a=1".into()),
+                body: Some(crate::engine::form::FormBody::UrlEncoded("a=1".into())),
                 referrer_policy: None,
             },
             Effect::Navigate {
@@ -1993,7 +1994,36 @@ mod tests {
             Effect::Navigate {
                 url: "https://a.test/big".into(),
                 post: true,
-                body: Some("b".repeat(MAX_FORM_BODY + 1)),
+                body: Some(crate::engine::form::FormBody::UrlEncoded("b".repeat(MAX_FORM_BODY + 1))),
+                referrer_policy: None,
+            },
+            // Multipart counts as the broker will encode it: each part's delimiter and header,
+            // and line breaks made CRLF, which is what makes these two too big.
+            Effect::Navigate {
+                url: "https://a.test/many".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![
+                    (
+                        String::new(),
+                        String::new()
+                    );
+                    MAX_FORM_BODY / 64
+                ])),
+                referrer_policy: None,
+            },
+            Effect::Navigate {
+                url: "https://a.test/breaks".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![(
+                    String::new(),
+                    "\n".repeat(MAX_FORM_BODY / 2 + 1),
+                )])),
+                referrer_policy: None,
+            },
+            Effect::Navigate {
+                url: "https://a.test/parts".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())])),
                 referrer_policy: None,
             },
             Effect::Focus {
@@ -2018,7 +2048,10 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Effect::Navigate { url, body, .. } => {
-                    format!("nav {url} body={}", body.as_ref().map_or(0, String::len))
+                    format!(
+                        "nav {url} body={}",
+                        body.as_ref().map_or(0, crate::engine::form::FormBody::size)
+                    )
                 }
                 Effect::Focus { .. } => "focus".into(),
                 Effect::Picker { min, .. } => format!("picker {}", min.as_ref().map_or(0, String::len)),
@@ -2030,6 +2063,7 @@ mod tests {
             kept,
             vec![
                 "nav https://a.test/ok body=3".to_string(),
+                format!("nav https://a.test/parts body={parts}"),
                 format!("picker {MAX_HIT_TEXT}"),
                 "cursor".to_string(),
             ],
