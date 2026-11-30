@@ -112,7 +112,7 @@ fn required<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> bool
 
 /// Disabled itself, or inside a disabled `<fieldset>` other than in its first `<legend>`
 /// (HTML 4.10.19.2): barred from constraint validation.
-fn disabled<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> bool {
+pub(super) fn disabled<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> bool {
     if doc.attribute(id, "disabled").is_some() {
         return true;
     }

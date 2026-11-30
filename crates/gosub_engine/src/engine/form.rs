@@ -62,6 +62,11 @@ pub fn button_kind<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) 
     if doc.attribute(id, "disabled").is_some() {
         return None;
     }
+    button_type(doc, id)
+}
+
+/// `Some(is_reset)` when `id` is a submit or reset button, enabled or not.
+fn button_type<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> Option<bool> {
     let ty = match doc.tag_name(id) {
         Some("button") => doc
             .attribute(id, "type")
@@ -221,7 +226,9 @@ pub fn controls<C: RenderConfiguration>(doc: &EngineDocument<C>, form: NodeId) -
 
 /// The button an Enter key in a text field submits through: the form's first submit button in
 /// tree order, of the controls whose form owner it is (a button elsewhere with `form=` too).
-/// Without one, implicit submission still happens when the form has a single text field.
+/// When that one is disabled, by its own attribute or a fieldset, Enter does nothing (HTML
+/// 4.10.21.2). Without one, implicit submission still happens when the form has a single text
+/// field.
 pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: NodeId) -> Option<Option<NodeId>> {
     let mut text_fields = 0;
     let mut stack = vec![doc.tree_root(form)];
@@ -233,8 +240,8 @@ pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: 
         if form_owner(doc, id) != Some(form) {
             continue;
         }
-        if button_kind(doc, id) == Some(false) {
-            return Some(Some(id));
+        if button_type(doc, id) == Some(false) {
+            return (!validity::disabled(doc, id)).then_some(Some(id));
         }
         if edit::text_entry_kind(doc, id) == Some(false) {
             text_fields += 1;

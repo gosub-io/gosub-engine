@@ -2045,3 +2045,19 @@ fn a_picked_date_steps_from_the_default_base() {
         assert_eq!(submit_via(&mut ctx, "go"), want, "{ty} {picked}");
     }
 }
+
+/// The default button is the form's first submit button even when it is disabled, and then
+/// Enter does nothing: neither a later button nor a disabled outside one submits.
+#[test]
+fn a_disabled_default_button_stops_enter() {
+    for html in [
+        r#"<form id="fm" action="/go"><input id="f" name="f"><input type="text" name="g"><button disabled formaction="/a">a</button><button formaction="/b">b</button></form>"#,
+        r#"<fieldset disabled><button form="fm" formnovalidate formaction="/draft">save</button></fieldset><form id="fm" action="/go"><input id="f" name="f" required></form>"#,
+    ] {
+        let mut ctx = page(html);
+        click(&mut ctx, "f");
+        key(&mut ctx, "Enter");
+        assert!(ctx.take_submission().is_none(), "{html}");
+        assert!(ctx.take_invalid_report().is_none(), "{html}");
+    }
+}
