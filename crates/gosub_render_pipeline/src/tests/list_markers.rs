@@ -1151,6 +1151,72 @@ fn an_outside_marker_image_follows_the_first_row_in_table_order() {
     }
 }
 
+/// A cell whose first line a `<br>` leaves blank has that line's baseline, the strut's, not the
+/// baseline of its first text on the line after (CSS 2 §10.8.1). For the marker and for a cell
+/// next to it on the baseline alike.
+#[test]
+fn a_blank_first_line_in_a_cell_has_the_struts_baseline() {
+    let dot = png(12, 10);
+    let ascent = baseline_below_text_top(16.0, 12, 10);
+    // (cell content, the element holding the text, extra above the blank line)
+    for (content, text_in, above) in [
+        (r#"<br>first"#, "cell", 0.0),
+        (r#"<span><br></span>first"#, "cell", 0.0),
+        (
+            r#"<div id="inner" style="padding-top: 5px"><br>first</div>"#,
+            "inner",
+            5.0,
+        ),
+    ] {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="vertical-align: baseline; padding: 7px">{content}</td></tr></table></li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", text_in, true);
+        let image = laid.image.unwrap_or_else(|| panic!("{content}: image"));
+        let expected = laid.cells[0].y + above + ascent;
+        assert!(
+            close(image.y + image.height, expected),
+            "{content}: image bottom {}, expected {expected}; cell {:?} text {:?}",
+            image.y + image.height,
+            laid.cells[0],
+            laid.text
+        );
+    }
+    // The cell next to it lines its first line up with the blank one.
+    let html = r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="vertical-align: baseline"><br>first</td><td id="cell2" style="vertical-align: baseline">next</td></tr></table></li></ul></body>"#;
+    let laid = lay_out(html, "item", "cell2", true);
+    assert!(
+        close(laid.text.y, laid.cells[0].y),
+        "next to it: text {:?}, cells {:?}",
+        laid.text,
+        laid.cells
+    );
+    // Where something else comes before the `<br>`, the blank line's top or height is not the
+    // strut's, and the cell keeps the baseline of its first text: the cell next to it lines up
+    // with that. Right for a box out of flow, which is on no line; for the others it is what the
+    // cell gave before the blank line was known.
+    for content in [
+        r#"<div style="position: absolute; top: 300px"><br></div>first"#,
+        r#"<img style="width: 12px; height: 30px"><br>first"#,
+        r#"<div style="height: 20px"></div><br>first"#,
+        r#"<span style="padding: 0 3px; font-size: 40px"></span><br>first"#,
+        r#"<span style="font-size: 40px"><br></span>first"#,
+    ] {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px"><li id="item"><table style="border-spacing: 10px"><tr><td id="cell" style="vertical-align: baseline">{content}</td><td id="cell2" style="vertical-align: baseline">next</td></tr></table></li></ul></body>"#
+        );
+        let first = lay_out(&html, "item", "cell", true);
+        let next = lay_out(&html, "item", "cell2", true);
+        assert!(
+            close(next.text.y, first.text.y),
+            "{content}: next {:?}, first {:?}, cells {:?}",
+            next.text,
+            first.text,
+            first.cells
+        );
+    }
+}
+
 /// A table with no text in it still gives the item its first baseline: the bottom of its first
 /// row's lowest cell, not the line after the table.
 #[test]

@@ -4,7 +4,7 @@ use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Coordinate, Rect};
 use crate::layouter::box_model::{BoxModel, Edges};
-use crate::layouter::float::float_side;
+use crate::layouter::float::{float_side, position_is_out_of_flow};
 use crate::layouter::taffy::{CellHeight, TaffyLayouter, MAX_LAYOUT_DEPTH};
 use crate::layouter::{
     CollapsedCellBorders, CollapsedSlot, ElementContext, LayoutElementId, LayoutElementNode, LayoutTree, TableLayer,
@@ -1359,14 +1359,91 @@ fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
     VerticalAlign::Top
 }
 
+/// What the first line under a cell starts with, in tree order.
+enum FirstLine {
+    /// A `<br>` before any text: the line is blank, and its block is the one given.
+    Break(DomNodeId),
+    /// Text, or something else on the line; the first text gives the baseline.
+    Content,
+}
+
+/// What the first line in `block`'s subtree starts with, if anything.
+///
+/// A blank line is only reported where its top is known to be the top of `block`'s content and
+/// its height the strut's: the `<br>` is reached through nothing but white space, `display:
+/// contents`, and inlines and blocks that hold it, each inline in the block's own font. Anything
+/// else before it (an image, an empty box, a float, a nested table, an inline in another font)
+/// answers `Content`, which leaves the baseline to the first text as before.
+fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeId) -> Option<FirstLine> {
+    for child in doc.children(node) {
+        let Some(dom) = doc.get_node_by_id(child) else { continue };
+        match &dom.node_type {
+            NodeType::Text(text) if text.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() => {}
+            NodeType::Text(_) => return Some(FirstLine::Content),
+            NodeType::Element(data) if data.tag_name.eq_ignore_ascii_case("br") => {
+                return Some(FirstLine::Break(block));
+            }
+            NodeType::Element(_) => {
+                let style = doc.computed_style(child);
+                let display = style.box_group.display;
+                // Out of flow, it is not on any line.
+                if display == Display::None || position_is_out_of_flow(doc, child) {
+                    continue;
+                }
+                if float_side(doc, child).is_some() || is_table_box(doc, child) {
+                    return Some(FirstLine::Content);
+                }
+                let inner = match display {
+                    Display::Contents => first_line_start(doc, child, block),
+                    Display::Inline if same_font(doc, child, block) => first_line_start(doc, child, block),
+                    Display::Block | Display::FlowRoot => first_line_start(doc, child, child),
+                    _ => return Some(FirstLine::Content),
+                };
+                match inner {
+                    Some(start) => return Some(start),
+                    // An empty inline or block can still take room on the line or above it.
+                    None if display != Display::Contents => return Some(FirstLine::Content),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether inline `id` sets its line in `block`'s font size and line height, so a line it
+/// holds alone is as tall as the block's strut.
+fn same_font(doc: &dyn PipelineDocument, id: DomNodeId, block: DomNodeId) -> bool {
+    let (own, outer) = (doc.computed_style(id), doc.computed_style(block));
+    own.inherited.font_size == outer.inherited.font_size && own.inherited.line_height == outer.inherited.line_height
+}
+
 /// The baseline of the first line in cell `id`'s subtree, in page coordinates: its first text,
-/// in tree order. Nested tables are left out; their baselines do not propagate.
+/// in tree order, or the strut's of a line a `<br>` leaves blank (CSS 2 §10.8.1). Nested tables
+/// are left out; their baselines do not propagate.
 fn first_line_baseline(
     layouter: &TaffyLayouter,
     layout_tree: &LayoutTree,
     doc: &dyn PipelineDocument,
     id: LayoutElementId,
 ) -> Option<f64> {
+    let cell = layout_tree.arena.get(&id)?;
+    if let Some(FirstLine::Break(block)) = first_line_start(doc, cell.dom_node_id, cell.dom_node_id) {
+        // The blank line starts at the top of its block's content.
+        let top = if block == cell.dom_node_id {
+            cell.box_model.content_box.y
+        } else {
+            layout_tree
+                .arena
+                .values()
+                .find(|el| el.dom_node_id == block)?
+                .box_model
+                .content_box
+                .y
+        };
+        return Some(top + f64::from(layouter.strut_ascent(doc, block)?));
+    }
     fn first_text(tree: &LayoutTree, id: LayoutElementId, doc: &dyn PipelineDocument) -> Option<LayoutElementId> {
         let el = tree.arena.get(&id)?;
         if matches!(el.context, ElementContext::Text(_)) {

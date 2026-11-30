@@ -1595,6 +1595,12 @@ impl TaffyLayouter {
     /// Ascent of `text`'s first line under `font_info` - the distance from the line-box
     /// top to the first baseline, as the font system will paint it (half-leading included
     /// for an explicit line-height). Used for table-cell baseline alignment.
+    /// The ascent of the strut that a line in `block` starts with, half-leading included: where
+    /// the baseline of a line with nothing on it sits below the line's top.
+    pub(super) fn strut_ascent(&self, doc: &dyn PipelineDocument, block: DomNodeId) -> Option<f32> {
+        self.first_line_ascent("x", &strut_font_info(doc, block))
+    }
+
     pub(super) fn first_line_ascent(&self, text: &str, font_info: &crate::common::font::FontInfo) -> Option<f32> {
         if text.is_empty() {
             return None;
