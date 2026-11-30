@@ -359,10 +359,8 @@ fn number<C: RenderConfiguration>(doc: &EngineDocument<C>, ix: &InteractionSnaps
         .or_else(|| doc.attribute(id, "value").and_then(parse_floating_point_number))
         .unwrap_or(0.0);
     let (low, high, step) = step_mismatch(doc, id, value, base, 1.0, 1.0)?;
-    let shown = |v: f64| {
-        let valid = v.is_finite() && min.is_none_or(|min| v >= min) && max.is_none_or(|max| v <= max);
-        valid.then(|| shown_on_step(v, base, step))
-    };
+    let in_range = |v: f64| v.is_finite() && min.is_none_or(|min| v >= min) && max.is_none_or(|max| v <= max);
+    let shown = |v: f64| in_range(v).then(|| shown_on_step(v, base, step, in_range));
     Some(step_message(shown(low), shown(high)))
 }
 
@@ -422,11 +420,11 @@ fn step_message(low: Option<String>, high: Option<String>) -> String {
 }
 
 /// A computed step value for a message, without the noise of binary fractions (0.1 + 0.2 shows
-/// as 0.3), unless rounding takes it off its step or onto another.
-fn shown_on_step(v: f64, base: f64, step: f64) -> String {
+/// as 0.3), unless rounding takes it off its step, onto another, or out of range.
+fn shown_on_step(v: f64, base: f64, step: f64, in_range: impl Fn(f64) -> bool) -> String {
     let rounded: f64 = format!("{v:.12e}").parse().unwrap_or(v);
     let index = |v: f64| ((v - base) / step).round();
-    if on_step(rounded, base, step) && index(rounded) == index(v) {
+    if on_step(rounded, base, step) && index(rounded) == index(v) && in_range(rounded) {
         format!("{rounded}")
     } else {
         format!("{v}")

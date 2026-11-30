@@ -1741,6 +1741,11 @@ fn a_number_is_held_to_its_bounds_and_step() {
             r#"<input id="f" type="number" min="0" value="1.0000000001">"#,
             Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
         ),
+        // Rounded, the bound itself would be below the bound.
+        (
+            r#"<input id="f" type="number" min="1.0000000000000002" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1.0000000000000002 and 2."),
+        ),
         // A step count too large for a double is no mismatch.
         (
             r#"<input id="f" type="number" min="-1e308" step="1e308" value="1e308">"#,
