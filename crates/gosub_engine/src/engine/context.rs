@@ -815,6 +815,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // Node ids belong to the document that is gone; an answer for the old picker must not
         // land on whatever node the new document gave the same id to.
         self.input.forget_picker();
+        // So would a stopped submit's report, read after the switch.
+        let _ = self.input.take_invalid_report();
     }
 
     /// Drop cached raster output when the device-pixel ratio has moved since it was produced.

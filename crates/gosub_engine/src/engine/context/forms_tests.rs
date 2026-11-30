@@ -2098,3 +2098,15 @@ fn the_report_skips_an_invalid_control_that_is_hidden() {
     assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
     assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
 }
+
+/// A report not read before the document is replaced is dropped with it: its node belongs to
+/// the page that is gone.
+#[test]
+fn a_new_document_drops_an_unread_report() {
+    let mut ctx = page(r#"<form action="/go"><input id="f" required><button id="go">go</button></form>"#);
+    click(&mut ctx, "go");
+    let mut next = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
+    next.url = Some(url::Url::parse("http://test.local/next.html").unwrap_or_else(|_| unreachable!()));
+    ctx.set_document(Arc::new(next), None);
+    assert!(ctx.take_invalid_report().is_none());
+}
