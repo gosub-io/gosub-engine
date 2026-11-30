@@ -1104,6 +1104,37 @@ fn an_outside_marker_image_sits_on_a_tables_first_baseline() {
     }
 }
 
+/// A table with no text in it still gives the item its first baseline: the bottom of its first
+/// row's lowest cell, not the line after the table.
+#[test]
+fn an_outside_marker_image_sits_on_a_table_of_empty_cells() {
+    let dot = png(12, 10);
+    for (wrap, cells) in [
+        ("", r#"<td id="cell" style="height: 40px"></td>"#),
+        ("", r#"<td id="cell" style="height: 40px"></td><td id="cell2" style="height: 25px"></td>"#),
+        ("<div>", r#"<td id="cell" style="height: 40px; padding: 5px"></td>"#),
+    ] {
+        let close_wrap = if wrap.is_empty() { "" } else { "</div>" };
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">{wrap}<table style="border-spacing: 10px"><tr>{cells}</tr></table>{close_wrap}<p id="after">after</p></li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "after", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{cells}: image"));
+        let lowest = laid
+            .cells
+            .iter()
+            .map(|cell| cell.y + cell.height)
+            .fold(f64::MIN, f64::max);
+        assert!(
+            close(image.y + image.height, lowest),
+            "{wrap}{cells}: image bottom {}, expected {lowest}; cells {:?} text {:?}",
+            image.y + image.height,
+            laid.cells,
+            laid.text
+        );
+    }
+}
+
 /// The marker's own line (its white-space and font) does not move the image off the table's first
 /// baseline: the strut that line gets stays out of the image's box.
 #[test]

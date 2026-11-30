@@ -1056,8 +1056,14 @@ impl TaffyLayouter {
             if self.tree.style(child).is_ok_and(|s| s.position == Position::Absolute) {
                 continue;
             }
+            // A table always has a first baseline, also when its first row holds no line (the
+            // bottom of its lowest cell), so it is looked for whether or not the walk before
+            // lattice found one in the child. A child with a baseline and no table ends the walk.
+            if let Some(table) = self.baseline_table(ctx, child) {
+                return Some(table);
+            }
             if self.node_baseline(ctx, child, false).is_some() {
-                return self.baseline_table(ctx, child);
+                return None;
             }
         }
         None
