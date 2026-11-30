@@ -2110,12 +2110,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let running = Arc::clone(&origin);
         let console: script::ConsoleSink = Arc::new(move |level, text| {
             script::log_console(level, &text);
+            #[cfg(all(test, feature = "js"))]
+            let gate = text.clone();
             let _ = event_tx.send(EngineEvent::ConsoleMessage {
                 tab_id,
                 level,
                 text,
                 origin: running.lock().clone(),
             });
+            #[cfg(all(test, feature = "js"))]
+            script::test_gate::pass(&gate);
         });
 
         Arc::new(script::ScriptThread::new(
@@ -2124,9 +2128,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
         ))
     }
 
-    /// What the parser of the document `nav_id` loads runs its inline scripts through, and
-    /// `None` when they do not run. The script thread behind it becomes the tab's when the
-    /// navigation commits.
+    /// Where the document `nav_id` loads is parsed and its scripts run, and `None` when they
+    /// do not run. The script thread behind it becomes the tab's when the navigation commits.
     fn document_scripts(&mut self, nav_id: NavigationId) -> Option<Arc<dyn crate::html::ScriptHostSource>> {
         use crate::engine::script;
 
@@ -2140,7 +2143,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let tab_id = self.tab_id;
         let event_tx = self.zone_context.event_tx.clone();
-        Some(Arc::new(script::ParserScripts {
+        Some(Arc::new(script::DocumentScripts {
             thread,
             limit: self.script_time_limit(),
             on_error: Arc::new(move |error| {
