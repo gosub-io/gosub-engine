@@ -1870,13 +1870,20 @@ fn the_first_invalid_control_in_tree_order_is_reported() {
     );
 }
 
-/// An `<input type="textarea">` is a text field of an unknown type, held to its `pattern`.
+/// An `<input type="textarea">` is a text field of an unknown type, held to its `pattern`, and
+/// the user can type into it to put that right.
 #[test]
 fn an_input_of_type_textarea_is_a_text_field() {
     assert_eq!(
         validate(r#"<input id="f" type="textarea" pattern="[0-9]+" value="x">"#),
         invalid("Please match the requested format.")
     );
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" name="f" type="textarea" pattern="[0-9]+"><button id="go">go</button></form>"#,
+    );
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "12");
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go?f=12".to_string()));
 }
 
 #[test]

@@ -20,9 +20,26 @@ pub fn text_entry_kind<C: RenderConfiguration>(doc: &EngineDocument<C>, id: Node
             let ty = doc
                 .attribute(id, "type")
                 .map(|t| t.cow_to_ascii_lowercase().into_owned());
-            let typed = matches!(
+            // An unknown type is a text field (HTML 4.10.5); the others take no typing.
+            let typed = !matches!(
                 ty.as_deref(),
-                None | Some("text" | "password" | "search" | "email" | "url" | "tel" | "number")
+                Some(
+                    "hidden"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "submit"
+                        | "image"
+                        | "reset"
+                        | "button"
+                        | "range"
+                        | "color"
+                        | "date"
+                        | "time"
+                        | "datetime-local"
+                        | "month"
+                        | "week"
+                )
             );
             typed.then_some(false)
         }
