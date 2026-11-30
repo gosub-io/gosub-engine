@@ -68,6 +68,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `Reload { ignore_cache }` | Always refetches, fragment or not. |
 | `CancelNavigation` | |
 | `GoBack` / `GoForward { entry }` / `GoToHistoryEntry { entry }` | History is a tree rather than a stack. `GoForward { None }` takes the most recently visited child. Entry ids come from `NavigationEvent::HistoryChanged`. |
+| `RestoreHistory { history }` | Replace the tab's history with one saved from `tab.history()` and load its current entry at its saved scroll offset. Entries that answer a POST stay in the tree but are not loaded again; back and forward pass them by. |
 | `RenderDownload { offer }` | Load a pending `DownloadRequested` offer as the page instead of saving it - the override for a misclassified response. Wrapped by `tab.render_download(offer)`. |
 | `StartDownload { id, url, target_path, offer }` | `id` is minted by you. With `offer` set, the already-captured body is moved into place and the URL is never re-requested; an offer no longer pending fails rather than fetching. With `offer: None` (save-link-as), `url` is fetched. |
 | `CloseTab` | |
@@ -278,6 +279,7 @@ tab.url()             // Option<Url>, None before the first commit
 tab.title()           // String, empty until the document supplies one
 tab.can_go_back()     // bool
 tab.can_go_forward()  // bool
+tab.history()         // History, with the shown page's scroll offset as it is now
 ```
 
 Every tab-scoped event - `Navigation`, `Redraw`, the input feedback and download events, `TabCreated`/`TabClosed`/`TabCrashed` - carries a `TabId`; `zone.tab(id)` turns one back into a `TabHandle`, so a shell does not need its own id-to-handle map. `EngineStarted` and the zone events do not.

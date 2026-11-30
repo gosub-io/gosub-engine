@@ -104,6 +104,8 @@ async fn report_spool_progress(spool: &crate::net::Spool, report: impl Fn(u64)) 
 struct PendingOffer {
     info: PendingDownload,
     body: crate::net::Spool,
+    /// The body answers a POST: rendered, it is a page only a POST gets again.
+    post: bool,
 }
 
 /// Where a locally loaded document's HTML comes from.
@@ -239,12 +241,15 @@ struct ActiveNav {
     /// How this navigation relates to session history, decided when it starts and applied
     /// when it commits (see `on_nav_result`).
     pub history: HistoryIntent,
+    /// A POST: the entry it commits is marked, so a restored session can tell.
+    pub post: bool,
 }
 
 /// What a navigation does to the tab's session history once it commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryIntent {
-    /// A fresh navigation (URL bar, link click, LoadHtml): push a new entry.
+    /// A fresh navigation (URL bar, link click, LoadHtml other than a stand-in): push a new
+    /// entry.
     Push,
     /// Reload: keep the current entry, refresh its URL, restore its scroll offset.
     Reload,
@@ -254,6 +259,10 @@ enum HistoryIntent {
     /// Back/forward/jump: the cursor already moved to `entry` when the navigation started;
     /// on commit only the entry's saved scroll offset is restored.
     Traverse(HistoryEntryId),
+    /// The shell's page for a load that failed on the current entry (a traversal, a restore, a
+    /// reload): shown in the entry's place. The entry keeps what it holds of the real page,
+    /// its title, mark and offset.
+    StandIn,
 }
 
 struct NavJoin<C: RenderConfiguration> {
@@ -323,6 +332,10 @@ pub struct TabWorker<C: RenderConfiguration> {
     pub is_loading: bool,
     /// Is there an error in the current tab?
     pub is_error: bool,
+    /// The offset was reset for a load that has not committed, and nothing has scrolled since:
+    /// it is not the shown page's. Stays set when the load fails or is stopped and the old
+    /// page stays up.
+    scroll_reset: bool,
 
     // ** Backend rendering
 
@@ -410,6 +423,9 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// cursor before its load commits, and a title the renderer reports
     /// meanwhile is still this document's, not the cursor's.
     document_entry: Option<HistoryEntryId>,
+    /// The document shown is a [`HistoryIntent::StandIn`]: its scroll offset is not the
+    /// entry's.
+    stand_in: bool,
 }
 
 /// Deferred scroll for a freshly committed document.
@@ -513,6 +529,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             referrer_policy: gosub_sonar::ReferrerPolicy::default(),
             is_loading: false,
             is_error: false,
+            scroll_reset: false,
             surface: None,
             present_mode: PresentMode::Fifo,
             desired_viewport: Default::default(),
@@ -544,6 +561,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             next_offer: 0,
             remote_favicon: None,
             document_entry: None,
+            stand_in: false,
         }
     }
 
@@ -651,6 +669,20 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let mut pending_nav_rx: Option<oneshot::Receiver<NavigationResult<C>>> = None;
 
         loop {
+            // A scroll since the reset makes the offset the shown page's again.
+            if self.scroll_reset && !self.is_loading && (self.scroll_x, self.scroll_y) != (0, 0) {
+                self.scroll_reset = false;
+            }
+            // Whatever the last event did to the scroll offset, for `TabHandle::history`. Not
+            // while a navigation runs or a saved offset waits for layout: the offset reads 0
+            // then, and the entry already holds the right one.
+            let settled = self.scroll_settled();
+            self.sink.set_scroll(
+                self.document_entry
+                    .filter(|_| settled)
+                    .map(|entry| (entry, (self.scroll_x, self.scroll_y))),
+            );
+
             // Sync pending_nav_rx with self.load so a freshly-set load is picked up.
             // Only take the receiver; leave self.load so the cancel token remains
             // reachable for CancelNavigation commands.
@@ -899,6 +931,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 referrer_policy,
                 deferred_fonts,
             } => {
+                // A load that was cancelled or replaced can have sent its document before it
+                // saw that; it is no longer this tab's to show.
+                if !self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id) {
+                    log::debug!("Tab {:?}: dropping the document of an ended navigation", self.tab_id);
+                    return;
+                }
+                let as_get = self.sink.security.redirected_to_get(nav_id);
                 // Before the document is handed on: its subresources count into this.
                 self.sink.security.commit(nav_id, &final_url);
                 // The I/O side judges this document's loads by where this
@@ -986,12 +1025,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
                 // Commit to session history. The final URL is used so server redirects
                 // collapse into one entry.
-                let intent = self
+                // A POST's document is one only a POST gets again, unless a redirect on the
+                // way made the request a GET.
+                let (intent, post) = self
                     .active_nav
                     .as_ref()
-                    .filter(|a| a.nav_id == nav_id)
-                    .map(|a| a.history)
-                    .unwrap_or(HistoryIntent::Push);
+                    .map(|a| (a.history, a.post && !as_get))
+                    .unwrap_or((HistoryIntent::Push, false));
                 let restore_scroll = match intent {
                     HistoryIntent::Push => {
                         self.history.push(final_url.clone(), title);
@@ -1012,8 +1052,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         self.history.set_current_title(title);
                         self.history.entry(entry).map(|e| e.scroll)
                     }
+                    HistoryIntent::StandIn => None,
                 };
+                self.stand_in = matches!(intent, HistoryIntent::StandIn);
+                // Whatever the entry was before, it now holds the document this fetch got.
+                if let Some(entry) = self.history.current().filter(|_| !self.stand_in) {
+                    self.history.set_post(entry, post);
+                }
                 self.document_entry = self.history.current();
+                self.scroll_reset = false;
                 self.document_visual = None;
                 // Where to land once layout exists: a saved offset wins (returning to an entry
                 // the user scrolled), otherwise the URL's fragment, otherwise the top.
@@ -1064,6 +1111,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // The navigation ends here, without cancelling it: its token is the fetch's
                 // parent, so the next navigation or a CancelNavigation would stop the body
                 // under an accepted download. The spool owns the fetch from now on.
+                let post = !self.sink.security.redirected_to_get(nav_id)
+                    && self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id && a.post);
                 self.end_navigation_in_place(nav_id, meta.final_url.clone(), "download");
                 let info = crate::net::types::ResponseInfo::from(&meta);
                 self.next_offer += 1;
@@ -1074,7 +1123,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     total_bytes: info.content_length,
                     url: info.final_url,
                 };
-                self.remember_offer(pending.clone(), spool);
+                self.remember_offer(pending.clone(), spool, post);
                 self.send_event(EngineEvent::DownloadRequested {
                     tab_id: self.tab_id,
                     offer: pending.offer,
@@ -1227,9 +1276,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Hold an offer's body until the embedder answers or the tab goes away. Bounded, so an
     /// embedder that ignores offers cannot accumulate temp files without limit; the oldest
     /// offer is evicted first. Dropping a `Spool` stops its writing and deletes its file.
-    fn remember_offer(&mut self, info: PendingDownload, body: crate::net::Spool) {
+    fn remember_offer(&mut self, info: PendingDownload, body: crate::net::Spool, post: bool) {
         const MAX_PENDING: usize = 8;
-        self.pending_offers.push_back(PendingOffer { info, body });
+        self.pending_offers.push_back(PendingOffer { info, body, post });
         while self.pending_offers.len() > MAX_PENDING {
             self.pending_offers.pop_front();
         }
@@ -1282,7 +1331,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Load a spooled download offer as the page. The override for a misclassified
     /// response; see [`TabCommand::RenderDownload`].
     fn render_download(&mut self, offer: DownloadOfferId) {
-        let Some(PendingOffer { info, body }) = self.take_offer(offer) else {
+        let Some(PendingOffer { info, body, post }) = self.take_offer(offer) else {
             self.send_event(EngineEvent::Navigation {
                 tab_id: self.tab_id,
                 event: NavigationEvent::Failed {
@@ -1296,6 +1345,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
             return;
         };
         self.begin_local_load(HtmlSource::Spooled(body), info.url);
+        // The load just started is the response's own: it keeps the request's method.
+        if let Some(active) = self.active_nav.as_mut() {
+            active.post = post;
+        }
     }
 
     /// Save a download to `target_path`: an accepted offer's spooled body (moved into place
@@ -1320,7 +1373,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         };
 
         if let Some(offer) = offer {
-            let Some(PendingOffer { info, body }) = self.take_offer(offer) else {
+            let Some(PendingOffer { info, body, .. }) = self.take_offer(offer) else {
                 // Never fall back to a fetch: the body the shell accepted is gone.
                 self.send_event(EngineEvent::DownloadFailed {
                     tab_id: self.tab_id,
@@ -1646,12 +1699,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
+                // No document yet (a restored history whose load failed): the entry's address.
                 let url = self
                     .current_url
-                    .as_ref()
-                    .map(|u| u.as_str())
-                    .unwrap_or("about:blank")
-                    .to_string();
+                    .clone()
+                    .or_else(|| self.history.current_entry().map(|e| e.url.clone()))
+                    .map(String::from)
+                    .unwrap_or_else(|| "about:blank".to_string());
                 // Fetch's "reload" goes to the server without validators; a plain reload
                 // revalidates ("no-cache"), as other browsers do.
                 let cache_mode = if ignore_cache {
@@ -1663,22 +1717,26 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::GoBack => {
-                self.history.set_current_scroll(self.scroll_x, self.scroll_y);
+                self.save_scroll();
                 if let Some(entry) = self.history.go_back() {
                     self.traverse_history(entry);
                 }
                 ControlFlow::Continue
             }
             TabCommand::GoForward { entry } => {
-                self.history.set_current_scroll(self.scroll_x, self.scroll_y);
+                self.save_scroll();
                 if let Some(entry) = self.history.go_forward(entry) {
                     self.traverse_history(entry);
                 }
                 ControlFlow::Continue
             }
+            TabCommand::RestoreHistory { history } => {
+                self.restore_history(history);
+                ControlFlow::Continue
+            }
             TabCommand::GoToHistoryEntry { entry } => {
                 if Some(entry) != self.history.current() {
-                    self.history.set_current_scroll(self.scroll_x, self.scroll_y);
+                    self.save_scroll();
                     if let Some(entry) = self.history.go_to(entry) {
                         self.traverse_history(entry);
                     }
@@ -2175,6 +2233,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     fn publish_tab_state(&self) {
         self.sink.set_url(self.current_url.clone());
         self.sink.set_title(self.title.clone());
+        self.sink.set_history(&self.history);
         self.sink
             .set_history_flags(self.history.can_go_back(), self.history.can_go_forward());
     }
@@ -2186,6 +2245,41 @@ impl<C: RenderConfiguration> TabWorker<C> {
             Err(e) => {
                 log::error!("Error sending event: {}: {:?}", e, evt);
             }
+        }
+    }
+
+    /// Take a saved session history and load the entry it shows. A navigation still running
+    /// ends as cancelled; the page shown so far is in none of the new entries.
+    fn restore_history(&mut self, history: History) {
+        let (history, target) = history.restored();
+        if let Some((nav_id, url)) = self.active_nav.as_ref().filter(|_| self.is_loading).map(|a| {
+            a.cancel.cancel();
+            (a.nav_id, a.url.clone())
+        }) {
+            gosub_shared::subresource::clear_scope(nav_id.as_scope());
+            self.end_navigation_in_place(nav_id, url, "a restored history replaced it");
+        }
+        self.history = history;
+        // The page still shown is in none of the new entries; its visual viewport stays
+        // saved for it.
+        self.document_entry = None;
+        // The offset published last is the old history's, under an id the new one reuses.
+        self.sink.set_scroll(None);
+        self.emit_history_changed();
+        match target {
+            Some(entry) => self.traverse_history(entry),
+            // Nothing in it can be shown: the restore ends here, so a shell that showed the tab
+            // loading stops.
+            None => self.send_event(EngineEvent::Navigation {
+                tab_id: self.tab_id,
+                event: NavigationEvent::Cancelled {
+                    nav_id: NavigationId::new(),
+                    url: about_blank(),
+                    reason: crate::engine::events::CancelReason::Custom(
+                        "nothing in the restored history can be shown".into(),
+                    ),
+                },
+            }),
         }
     }
 
@@ -2387,7 +2481,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Whether `url` differs from the loaded document's URL only in its fragment - a
     /// "navigate to a fragment" per HTML, which must not refetch the document.
     fn is_same_document(&self, url: &Url) -> bool {
-        match (&self.current_url, self.is_loading) {
+        // A stand-in is the shell's page, not the document at its URL.
+        match (&self.current_url, self.is_loading || self.stand_in) {
             (Some(cur), false) => {
                 let mut a = cur.clone();
                 let mut b = url.clone();
@@ -2415,12 +2510,19 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         match history {
             HistoryIntent::Push => {
-                self.history.set_current_scroll(self.scroll_x, self.scroll_y);
-                self.history.push(url.clone(), Some(self.title.clone()));
+                self.save_scroll();
+                // The new entry holds the same document, so the answer to a POST still.
+                let post = self
+                    .document_entry
+                    .and_then(|e| self.history.entry(e))
+                    .is_some_and(|e| e.post);
+                let entry = self.history.push(url.clone(), Some(self.title.clone()));
+                self.history.set_post(entry, post);
             }
-            HistoryIntent::Reload | HistoryIntent::Replace | HistoryIntent::Traverse(_) => {}
+            HistoryIntent::Reload | HistoryIntent::Replace | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
         }
         self.document_entry = self.history.current();
+        self.scroll_reset = false;
         self.current_url = Some(url.clone());
 
         // Layout already exists, so the target can be scrolled to right away. A traversal to
@@ -2524,6 +2626,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             HistoryIntent::Reload => false,
             HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
             HistoryIntent::Traverse(_) => self.is_same_document(&url),
+            HistoryIntent::StandIn => false,
         };
         if same_document {
             self.navigate_same_document(url, history);
@@ -2533,7 +2636,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // Leaving the current entry: remember where the user was so back/forward can restore
         // it. (Traversals already saved it before moving the cursor - see `traverse_history`.)
         if !matches!(history, HistoryIntent::Traverse(_)) {
-            self.history.set_current_scroll(self.scroll_x, self.scroll_y);
+            self.save_scroll();
+            // A shell saving the session mid-load reads it from there.
+            self.publish_tab_state();
         }
         self.pending_scroll = None;
         self.reset_scroll_for_navigation();
@@ -2596,6 +2701,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             cancel: parent_cancel.clone(),
             url: url.clone(),
             history,
+            post: method == Method::POST,
         });
         self.sink.security.begin(nav_id);
 
@@ -2870,18 +2976,44 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
+    /// Right after a load of the current entry failed, HTML at that entry's address is the
+    /// shell's page for the failure: it stands in for the entry instead of adding one.
     fn begin_local_load(&mut self, source: HtmlSource, url: Url) {
-        self.history.set_current_scroll(self.scroll_x, self.scroll_y);
+        let intent = if self.is_error && self.history.current_entry().is_some_and(|e| e.url == url) {
+            HistoryIntent::StandIn
+        } else {
+            HistoryIntent::Push
+        };
+        self.save_scroll();
+        self.publish_tab_state();
         self.pending_scroll = None;
         self.reset_scroll_for_navigation();
         self.cancel_current_nav();
-        self.load_document_source(source, url, HistoryIntent::Push);
+        self.load_document_source(source, url, intent);
+    }
+
+    /// Whether the scroll offset is the shown page's own: not while a navigation runs, a
+    /// saved offset waits for layout (it reads 0 then, and the entry already holds the right
+    /// one), or a stand-in is shown. Nor after a failed or stopped load until the user
+    /// scrolls: the load reset the offset for the page it was bringing, so the old page left
+    /// up keeps its offset as it was when the load started.
+    fn scroll_settled(&self) -> bool {
+        !self.is_loading && !self.scroll_reset && !self.stand_in && self.pending_scroll.is_none()
+    }
+
+    /// Remember where the user was on the page shown, on that page's entry. The cursor is not
+    /// always there: a traversal or restore that failed left it on another entry.
+    fn save_scroll(&mut self) {
+        if let Some(entry) = self.document_entry.filter(|_| self.scroll_settled()) {
+            self.history.set_entry_scroll(entry, self.scroll_x, self.scroll_y);
+        }
     }
 
     /// Reset scroll state at the start of a navigation.
     fn reset_scroll_for_navigation(&mut self) {
         self.scroll_x = 0;
         self.scroll_y = 0;
+        self.scroll_reset = true;
         self.scroll.reset(0.0, 0.0);
         self.scroll_anim_last = None;
         self.context.reset_scroll();
@@ -2892,10 +3024,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.report_visual_viewport();
     }
 
-    /// Parse `html` as the document for `url` without touching the network, with `history`
-    /// deciding what the commit does to session history. Shared by `LoadHtml` (always a push)
-    /// and `gosub://` internal pages (push, reload or traversal like any navigation). The
-    /// caller has already reset scroll and cancelled the previous navigation.
     /// Tell the I/O side which document this tab's requests now belong to. Queued
     /// behind the fetches already submitted, so those keep the document they were
     /// made for; set directly only when the I/O side is gone and nothing is queued.
@@ -2941,6 +3069,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.load_document_source(HtmlSource::Text(html), url, history);
     }
 
+    /// Parse `html` as the document for `url` without touching the network, with `history`
+    /// deciding what the commit does to session history. Shared by `LoadHtml` (a push, or a
+    /// stand-in for an entry whose load failed) and `gosub://` internal pages (push, reload or
+    /// traversal like any navigation). The caller has already reset scroll and cancelled the
+    /// previous navigation.
     fn load_document_source(&mut self, source: HtmlSource, url: Url, history: HistoryIntent) {
         if let Err(e) = self.bind_storage_for(url.clone()) {
             self.send_event(EngineEvent::Navigation {
@@ -2976,6 +3109,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             cancel: parent_cancel.clone(),
             url: url.clone(),
             history,
+            post: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -3167,8 +3301,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // learns its title here - also when the tab's title does not change
             // (the last page may have had the same one) - and the embedder gets
             // the snapshot that has it. The document's entry, not the cursor's:
-            // a traversal moves the cursor before its own load commits.
-            let untitled = self.document_entry.filter(|id| {
+            // a traversal moves the cursor before its own load commits. A stand-in's title is
+            // the tab's alone: its entry keeps its own.
+            let untitled = self.document_entry.filter(|_| !self.stand_in).filter(|id| {
                 self.history
                     .entry(*id)
                     .is_some_and(|e| e.title.as_deref() != Some(title.as_str()))

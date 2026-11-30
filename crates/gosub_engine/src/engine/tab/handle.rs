@@ -1,6 +1,7 @@
 use crate::engine::types::TabChannel;
 use crate::events::{DownloadOfferId, PendingDownload, TabCommand};
 use crate::net::security::SecurityInfo;
+use crate::tab::history::History;
 use crate::tab::sink::TabSink;
 use crate::tab::TabId;
 use crate::EngineError;
@@ -110,6 +111,17 @@ impl TabHandle {
     /// it changed.
     pub fn security(&self) -> Option<Arc<SecurityInfo>> {
         self.sink.security.get()
+    }
+
+    /// The tab's session history, with the shown page's scroll offset as it is now: what a
+    /// shell saves to give the tab back later through
+    /// [`TabCommand::RestoreHistory`](crate::events::TabCommand::RestoreHistory).
+    pub fn history(&self) -> History {
+        let mut history = self.sink.history.read().clone();
+        if let Some((entry, (x, y))) = *self.sink.scroll.read() {
+            history.set_entry_scroll(entry, x, y);
+        }
+        history
     }
 
     /// Whether [`go_back`](Self::go_back) would move anywhere.
