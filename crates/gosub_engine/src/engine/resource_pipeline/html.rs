@@ -1096,7 +1096,7 @@ mod tests {
             if html.contains("@import") {
                 let asked = asked.lock().clone();
                 assert!(
-                    asked.contains(&"https://cdn.example.com/assets/deep.css".to_string()),
+                    asked.iter().any(|url| url == "https://cdn.example.com/assets/deep.css"),
                     "{html}: asked for {asked:?}"
                 );
             } else {
