@@ -64,8 +64,9 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
         if s.kind(value) != ValueKind::Symbol {
             return s.to_string(value);
         }
-        // ToString throws on a symbol, `String(symbol)` gives its description. `gosub_js`
-        // has no other way to read that, so it is the realm's `String`, as script left it.
+        // ToString throws on a symbol, `String(symbol)` gives its description. The spec's
+        // formatter calls %String%; `gosub_js` reaches neither that nor the description, so
+        // this is the global `String`, which a page can replace. Open.
         let global = s.global();
         let string = s.get(global, "String")?;
         let Some(string) = s.as_function(string) else {
