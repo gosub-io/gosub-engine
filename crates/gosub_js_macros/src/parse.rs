@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use proc_macro2::{Span, TokenStream};
 use syn::ext::IdentExt;
 use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Error, Expr, FnArg, GenericArgument, GenericParam, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Path,
-    PathArguments, ReceiverKind, ReturnType, Type, TypePath,
+    PathArguments, ReceiverKind, ReturnType, Token, Type, TypePath,
 };
 
 /// WebIDL extended attributes the macro knows but does not implement yet. Using one is an
@@ -824,6 +825,21 @@ fn method(f: &ImplItemFn, has_receiver: bool, own_data: bool) -> syn::Result<Met
         }
     }
 
+    // the native passes every argument it read: one that is compiled out would leave the call
+    // with one too many
+    for input in &sig.inputs {
+        let attrs = match input {
+            FnArg::Receiver(r) => &r.attrs,
+            FnArg::Typed(t) => &t.attrs,
+        };
+        if let Some(attr) = attrs.iter().find(|attr| configures_out(attr)) {
+            return Err(Error::new_spanned(
+                attr,
+                "an argument of a member is not under #[cfg]; put the #[cfg] on the method",
+            ));
+        }
+    }
+
     let mut inputs = sig.inputs.iter().peekable();
     let receiver = match inputs.peek() {
         Some(FnArg::Receiver(r)) => {
@@ -966,6 +982,24 @@ fn method(f: &ImplItemFn, has_receiver: bool, own_data: bool) -> syn::Result<Met
         receiver,
         params,
     })
+}
+
+/// Whether `attr` is a `#[cfg]`, or a `#[cfg_attr]` that may give one.
+fn configures_out(attr: &Attribute) -> bool {
+    if attr.path().is_ident("cfg") {
+        return true;
+    }
+    if !attr.path().is_ident("cfg_attr") {
+        return false;
+    }
+    // `cfg_attr(predicate, attr, ...)`; one that does not read is left to rustc
+    let Ok(metas) = attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated) else {
+        return false;
+    };
+    metas
+        .iter()
+        .skip(1)
+        .any(|meta| meta.path().is_ident("cfg") || meta.path().is_ident("cfg_attr"))
 }
 
 fn setter_method(f: &ImplItemFn, has_receiver: bool, own_data: bool) -> syn::Result<Method> {

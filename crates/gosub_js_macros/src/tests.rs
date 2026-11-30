@@ -298,6 +298,34 @@ fn a_block_that_is_no_interface_loses_the_macro_attributes() {
 }
 
 #[test]
+fn an_argument_of_a_member_is_not_under_cfg() {
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[cfg(test)] x: u32) {} }",
+        "an argument of a member is not under #[cfg]",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute] fn f(&self) -> u32 { 0 } fn set_f(&self, #[cfg(test)] v: u32) {} }",
+        "an argument of a member is not under #[cfg]",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f(&self, #[cfg_attr(test, cfg(test))] x: u32) {} }",
+        "an argument of a member is not under #[cfg]",
+    );
+    // a cfg_attr that gives no cfg is not one
+    let out = expansion(
+        "",
+        "impl Element { #[operation] fn f(&self, #[cfg_attr(test, allow(unused))] x: u32) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    // a plain method is not bound, and may
+    let out = expansion("", "impl Element { fn helper(&self, #[cfg(test)] x: u32) {} }");
+    assert!(!out.contains("compile_error"), "{out}");
+}
+
+#[test]
 fn all_errors_are_reported_at_once() {
     let out = expansion(
         "",
