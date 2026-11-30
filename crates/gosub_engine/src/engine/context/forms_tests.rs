@@ -1499,6 +1499,11 @@ fn each_kind_of_missing_value_has_its_message() {
         validate(r#"<select id="f" required size=" 1px"><option value="">-</option><option>a</option></select>"#),
         invalid("Please select an item in the list.")
     );
+    // A size past any integer type is still a size, and a large one: a list, so no placeholder.
+    assert!(validate(
+        r#"<select id="f" required size="99999999999999999999"><option value="" selected>-</option><option>a</option></select>"#
+    )
+    .is_ok());
 }
 
 #[test]

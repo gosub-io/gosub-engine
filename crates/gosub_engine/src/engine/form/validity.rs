@@ -324,12 +324,18 @@ fn select<C: RenderConfiguration>(doc: &EngineDocument<C>, ix: &InteractionSnaps
 }
 
 /// The rules for parsing non-negative integers (HTML 2.3.4.2): leading whitespace and a `+`
-/// skipped, then the digits up to the first that is not one.
+/// skipped, then the digits up to the first that is not one. The rules have no upper bound, so
+/// a number too big for a `u64` saturates, as the document's own `size` does, instead of being
+/// no number at all.
 fn non_negative_integer(s: &str) -> Option<u64> {
     let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let s = s.strip_prefix('+').unwrap_or(s);
-    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    s[..end].parse().ok()
+    s.bytes()
+        .take_while(u8::is_ascii_digit)
+        .map(|digit| u64::from(digit - b'0'))
+        .fold(None, |value, digit| {
+            Some(value.unwrap_or(0u64).saturating_mul(10).saturating_add(digit))
+        })
 }
 
 /// `type=number`: what was typed must be a number, then required, `min`/`max` and `step`.
