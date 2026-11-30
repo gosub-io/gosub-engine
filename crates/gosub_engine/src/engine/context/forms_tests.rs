@@ -3,6 +3,7 @@
 //! pipeline in-process; coordinates come from the layout tree, never from pixels.
 
 use super::*;
+use crate::engine::form::FormBody;
 use crate::engine::settings_store;
 use crate::html::DefaultRenderConfig;
 use gosub_css3::system::Css3System;
@@ -543,7 +544,7 @@ fn select_default_is_the_last_selected_else_the_first_enabled_option() {
 
     click(&mut ctx, "go");
     let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
-    assert_eq!(sub.body.as_deref(), Some("last=Two&enabled=Three"));
+    assert_eq!(sub.body, Some(FormBody::UrlEncoded("last=Two&enabled=Three".into())));
 }
 
 #[test]
@@ -739,7 +740,10 @@ fn submit_encodes_live_state_and_reset_restores_it() {
     let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
     assert!(sub.post);
     assert_eq!(sub.url.as_str(), "http://test.local/echo");
-    assert_eq!(sub.body.as_deref(), Some("t=a+bc&r=2&s=y&h=h%26v&btn=go"));
+    assert_eq!(
+        sub.body,
+        Some(FormBody::UrlEncoded("t=a+bc&r=2&s=y&h=h%26v&btn=go".into()))
+    );
 
     click(&mut ctx, "reset");
     assert_eq!(value(&ctx, "t"), "a b");
@@ -1315,4 +1319,98 @@ fn detaching_the_open_select_closes_its_dropdown() {
     assert!(ix(&ctx).open_select().is_none());
     render(&mut ctx);
     assert!(ctx.interaction.open_select.is_none());
+}
+
+/// Submit the form in `html` through the button with id `go` and return the request body.
+fn posted_body(html: &str) -> Option<FormBody> {
+    let mut ctx = page(html);
+    click(&mut ctx, "go");
+    ctx.take_submission().unwrap_or_else(|| panic!("no submission")).body
+}
+
+fn entries(pairs: &[(&str, &str)]) -> Option<FormBody> {
+    Some(FormBody::Multipart(
+        pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
+    ))
+}
+
+/// `enctype="multipart/form-data"` keeps the data set as entries, in tree order, for the sender
+/// to encode; a file input is still left out.
+#[test]
+fn a_multipart_form_posts_its_entries() {
+    let body = posted_body(
+        r#"<form action="/up" method="post" enctype="multipart/form-data">
+             <input name="t" value="a b">
+             <input name="c" type="checkbox" checked>
+             <select name="s"><option>x</option><option selected>y</option></select>
+             <textarea name="ta">line</textarea>
+             <input name="f" type="file">
+             <button id="go" name="btn" value="go">Go</button>
+           </form>"#,
+    );
+    assert_eq!(
+        body,
+        entries(&[("t", "a b"), ("c", "on"), ("s", "y"), ("ta", "line"), ("btn", "go")])
+    );
+}
+
+/// The enctype keyword is matched ASCII case-insensitively; a value that is no keyword is
+/// urlencoded, and so is a form without one.
+#[test]
+fn the_enctype_picks_the_encoding() {
+    let form = |enctype: &str| {
+        posted_body(&format!(
+            r#"<form action="/up" method="post" {enctype}><input name="a" value="1"><button id="go">go</button></form>"#
+        ))
+    };
+    assert_eq!(form(r#"enctype="MULTIPART/Form-Data""#), entries(&[("a", "1")]));
+    for urlencoded in [
+        "",
+        r#"enctype="multipart/mixed""#,
+        r#"enctype="application/x-www-form-urlencoded""#,
+    ] {
+        assert_eq!(
+            form(urlencoded),
+            Some(FormBody::UrlEncoded("a=1".into())),
+            "{urlencoded}"
+        );
+    }
+}
+
+/// The submitter's `formenctype` wins over the form's `enctype`, either way.
+#[test]
+fn formenctype_overrides_the_forms_enctype() {
+    assert_eq!(
+        posted_body(
+            r#"<form action="/up" method="post"><input name="a" value="1"><button id="go" formenctype="multipart/form-data">go</button></form>"#
+        ),
+        entries(&[("a", "1")])
+    );
+    assert_eq!(
+        posted_body(
+            r#"<form action="/up" method="post" enctype="multipart/form-data"><input name="a" value="1"><button id="go" formenctype="application/x-www-form-urlencoded">go</button></form>"#
+        ),
+        Some(FormBody::UrlEncoded("a=1".into()))
+    );
+    // A formenctype that is there but names no encoding is urlencoded, not the form's.
+    for value in ["bogus", ""] {
+        assert_eq!(
+            posted_body(&format!(
+                r#"<form action="/up" method="post" enctype="multipart/form-data"><input name="a" value="1"><button id="go" formenctype="{value}">go</button></form>"#
+            )),
+            Some(FormBody::UrlEncoded("a=1".into())),
+            "formenctype={value:?}"
+        );
+    }
+}
+
+/// A GET puts the data in the URL whatever the enctype.
+#[test]
+fn a_get_ignores_the_enctype() {
+    let mut ctx = page(
+        r#"<form action="/s" enctype="multipart/form-data"><input name="q" value="x y"><button id="go">go</button></form>"#,
+    );
+    click(&mut ctx, "go");
+    let sub = ctx.take_submission().unwrap_or_else(|| panic!("no submission"));
+    assert_eq!((sub.url.as_str(), sub.body), ("http://test.local/s?q=x+y", None));
 }

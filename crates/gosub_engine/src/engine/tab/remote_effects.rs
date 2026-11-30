@@ -20,8 +20,8 @@ pub(crate) enum Action {
     Navigate {
         url: Url,
         method: Method,
-        /// The form-encoded body of a POST.
-        body: Option<String>,
+        /// The body of a POST.
+        body: Option<crate::engine::form::FormBody>,
         /// The referrer policy the link or form asked for; `None` leaves the document's.
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
     },
@@ -156,7 +156,7 @@ mod tests {
         let nav = |url: &str, post: bool| Effect::Navigate {
             url: url.into(),
             post,
-            body: Some("a=1".into()),
+            body: Some(crate::engine::form::FormBody::UrlEncoded("a=1".into())),
             referrer_policy: Some(crate::fork_server::protocol::WireReferrerPolicy::NoReferrer),
         };
         assert!(matches!(
@@ -170,7 +170,19 @@ mod tests {
         ));
         assert!(matches!(
             action_for(nav("/submit", true), key("Enter", 0), Some(&page()), (800.0, 600.0)),
-            Ok(Action::Navigate { method: Method::POST, body: Some(b), .. }) if b == "a=1"
+            Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::UrlEncoded(b)), .. }) if b == "a=1"
+        ));
+        // A multipart body goes on as entries: the broker encodes it and picks the boundary.
+        let parts = Effect::Navigate {
+            url: "/up".into(),
+            post: true,
+            body: Some(crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())])),
+            referrer_policy: None,
+        };
+        assert!(matches!(
+            action_for(parts, key("Enter", 0), Some(&page()), (800.0, 600.0)),
+            Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::Multipart(e)), .. })
+                if e == [("a".to_string(), "1".to_string())]
         ));
         assert!(action_for(
             nav("javascript:alert(1)", false),

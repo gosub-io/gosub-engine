@@ -1,5 +1,6 @@
 //! Form submission and reset: the form data set (with what the user typed/toggled/picked), its
-//! `application/x-www-form-urlencoded` encoding, and the request a submit turns into.
+//! `application/x-www-form-urlencoded` and `multipart/form-data` encodings, and the request a
+//! submit turns into.
 
 use crate::engine::edit;
 use crate::html::{EngineDocument, RenderConfiguration};
@@ -14,11 +15,38 @@ use url::Url;
 pub struct Submission {
     pub url: Url,
     pub post: bool,
-    /// urlencoded body for POST; GET carries the data in `url`'s query.
-    pub body: Option<String>,
+    /// The body of a POST; GET carries the data in `url`'s query.
+    pub body: Option<FormBody>,
     /// The referrer policy the form asks for: `no-referrer` for `rel="noreferrer"`, else
     /// `None`, the document's.
     pub referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
+}
+
+/// A POST's body as the form's encoding asks for it. Multipart stays a list of entries: whoever
+/// sends it picks the boundary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FormBody {
+    /// `application/x-www-form-urlencoded`, encoded.
+    UrlEncoded(String),
+    /// `multipart/form-data`: the entries, names and values as the data set has them.
+    Multipart(Vec<(String, String)>),
+}
+
+impl FormBody {
+    /// The size of the body as it is sent, for bounding it: a multipart body is counted as
+    /// [`multipart_body`] encodes it with a [`boundary`], without encoding it.
+    pub fn size(&self) -> usize {
+        match self {
+            FormBody::UrlEncoded(body) => body.len(),
+            FormBody::Multipart(entries) => {
+                let delimiter = 2 + BOUNDARY_LEN + 2;
+                let part = |(name, value): &(String, String)| {
+                    delimiter + DISPOSITION.len() + crlf_len(name, true) + 5 + crlf_len(value, false) + 2
+                };
+                entries.iter().map(part).sum::<usize>() + 2 + BOUNDARY_LEN + 4
+            }
+        }
+    }
 }
 
 /// The `<form>` a control belongs to: its `form` attribute's target, else the nearest ancestor.
@@ -149,8 +177,8 @@ fn option_value<C: RenderConfiguration>(doc: &EngineDocument<C>, opt: NodeId) ->
         .to_string()
 }
 
-/// The request for submitting `form` via `submitter`, resolved against `base`. Only
-/// urlencoded GET/POST; other methods/enctypes fall back to that.
+/// The request for submitting `form` via `submitter`, resolved against `base`. GET, and POST
+/// urlencoded or multipart; other methods fall back to GET, and text/plain to urlencoded.
 pub fn submission<C: RenderConfiguration>(
     doc: &EngineDocument<C>,
     ix: &InteractionSnapshot,
@@ -171,6 +199,8 @@ pub fn submission<C: RenderConfiguration>(
         base.join(action.trim()).ok()?
     };
     let post = attr("formmethod", "method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
+    // HTML 4.10.18.6: an enctype that is none of the keywords is urlencoded.
+    let multipart = attr("formenctype", "enctype").is_some_and(|e| e.eq_ignore_ascii_case("multipart/form-data"));
 
     let data = data_set(doc, ix, form, submitter);
     let mut encoded = url::form_urlencoded::Serializer::new(String::new());
@@ -184,7 +214,11 @@ pub fn submission<C: RenderConfiguration>(
         return Some(Submission {
             url,
             post: true,
-            body: Some(encoded),
+            body: Some(if multipart {
+                FormBody::Multipart(data)
+            } else {
+                FormBody::UrlEncoded(encoded)
+            }),
             referrer_policy,
         });
     }
@@ -202,6 +236,80 @@ pub fn submission<C: RenderConfiguration>(
         body: None,
         referrer_policy,
     })
+}
+
+/// `entries` encoded as `multipart/form-data` with `boundary` (HTML 4.10.21.8, RFC 7578), in
+/// UTF-8. Line breaks in names and values become CRLF; in a name, CR, LF and `"` are then
+/// escaped as `%0D`, `%0A` and `%22`.
+pub fn multipart_body(entries: &[(String, String)], boundary: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for (name, value) in entries {
+        out.push_str(&format!(
+            "--{boundary}\r\n{DISPOSITION}{}\"\r\n\r\n{}\r\n",
+            crlf(name, true),
+            crlf(value, false)
+        ));
+    }
+    out.push_str(&format!("--{boundary}--\r\n"));
+    out.into_bytes()
+}
+
+const DISPOSITION: &str = "Content-Disposition: form-data; name=\"";
+
+const BOUNDARY_PREFIX: &str = "----gosub";
+const BOUNDARY_RANDOM: usize = 24;
+const BOUNDARY_LEN: usize = BOUNDARY_PREFIX.len() + BOUNDARY_RANDOM;
+
+/// A fresh multipart boundary: random, so a value cannot hold it by chance or by design.
+pub fn boundary() -> String {
+    use rand::distr::{Alphanumeric, SampleString};
+    format!(
+        "{BOUNDARY_PREFIX}{}",
+        Alphanumeric.sample_string(&mut rand::rng(), BOUNDARY_RANDOM)
+    )
+}
+
+/// The length of [`crlf`]'s answer, without building it.
+fn crlf_len(s: &str, name: bool) -> usize {
+    let mut len = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        len += match c {
+            '\r' | '\n' => {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                if name {
+                    6
+                } else {
+                    2
+                }
+            }
+            '"' if name => 3,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+/// `s` with every CR not followed by LF and every LF not preceded by CR made CRLF. For a
+/// field name the CRLF and any `"` come out escaped.
+fn crlf(s: &str, name: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' | '\n' => {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                out.push_str(if name { "%0D%0A" } else { "\r\n" });
+            }
+            '"' if name => out.push_str("%22"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// The controls of `form` whose live state a reset should forget.
@@ -237,6 +345,60 @@ pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multipart(entries: &[(&str, &str)]) -> String {
+        let entries: Vec<(String, String)> = entries.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        String::from_utf8(multipart_body(&entries, "B")).expect("UTF-8")
+    }
+
+    /// One part per entry, each with its name, then the closing delimiter (RFC 7578).
+    #[test]
+    fn a_multipart_body_has_a_part_per_entry() {
+        assert_eq!(
+            multipart(&[("a", "1"), ("b", "")]),
+            "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n\
+             --B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n\r\n\
+             --B--\r\n"
+        );
+        // An empty data set is the closing delimiter alone.
+        assert_eq!(multipart(&[]), "--B--\r\n");
+    }
+
+    /// Line breaks become CRLF in names and values (HTML 4.10.21.8); in a name, CR, LF and `"`
+    /// are then escaped so the header stays one line and the name one quoted string.
+    #[test]
+    fn multipart_line_breaks_become_crlf_and_names_are_escaped() {
+        assert_eq!(
+            multipart(&[("a\"b\nc\rd\r\ne", "1\n2\r3\r\n4\n\r5")]),
+            "--B\r\nContent-Disposition: form-data; name=\"a%22b%0D%0Ac%0D%0Ad%0D%0Ae\"\r\n\r\n\
+             1\r\n2\r\n3\r\n4\r\n\r\n5\r\n--B--\r\n"
+        );
+    }
+
+    /// The bound counts the body as it is sent: every escape and line break as encoded.
+    #[test]
+    fn a_multipart_size_is_its_encoded_length() {
+        let cases: Vec<Vec<(String, String)>> = vec![
+            vec![],
+            vec![(String::new(), String::new())],
+            vec![("a".into(), "1".into()), ("b c".into(), "x y".into())],
+            vec![("\n\r\r\n\"".into(), "\n\r\r\n\"".into())],
+            vec![("na\u{e9}me".into(), "\u{1f600}\r".into())],
+        ];
+        for entries in cases {
+            let encoded = multipart_body(&entries, &boundary()).len();
+            assert_eq!(FormBody::Multipart(entries.clone()).size(), encoded, "{entries:?}");
+        }
+    }
+
+    /// Names and values go as UTF-8, unescaped.
+    #[test]
+    fn multipart_text_is_utf8() {
+        assert_eq!(
+            multipart(&[("na\u{ef}ve", "\u{20ac}5 \u{1f600}")]),
+            "--B\r\nContent-Disposition: form-data; name=\"na\u{ef}ve\"\r\n\r\n\u{20ac}5 \u{1f600}\r\n--B--\r\n"
+        );
+    }
 
     /// A form's `rel="noreferrer"` rides on its submission.
     #[test]
