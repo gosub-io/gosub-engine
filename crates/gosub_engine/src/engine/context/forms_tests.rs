@@ -1735,6 +1735,12 @@ fn a_number_is_held_to_its_bounds_and_step() {
             r#"<input id="f" type="number" min="0" step="0.1" value="200000000000000.2">"#,
             None,
         ),
+        // A base so large that its own rounding is half a step: 0.25 is still off the step
+        // values 0 and 0.5.
+        (
+            r#"<input id="f" type="number" min="-1125899906842624" step="0.5" value="0.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0 and 0.5."),
+        ),
         // A bound with a `.` straight before its exponent (HTML 2.3.4.3).
         (r#"<input id="f" type="number" max="1.e1" value="5">"#, None),
         (
