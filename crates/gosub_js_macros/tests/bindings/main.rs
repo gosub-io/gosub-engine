@@ -223,6 +223,8 @@ impl Element {
 mod own_data {
     use std::cell::Cell;
 
+    use gosub_js::Scope as _;
+
     pub struct Counter {
         pub count: Cell<u32>,
     }
@@ -234,6 +236,17 @@ mod own_data {
 
     #[gosub_js_macros::interface]
     impl Counter {
+        // one that takes the scope and throws
+        #[constructor]
+        fn constructor<'s, R: gosub_js::Runtime>(s: &mut R::Scope<'s>, start: u32) -> gosub_js::JsResult<Self> {
+            if start > 100 {
+                return Err(s.throw_error(gosub_js::ErrorKind::RangeError, "start is at most 100"));
+            }
+            Ok(Self {
+                count: Cell::new(start),
+            })
+        }
+
         #[operation]
         fn increment(&self, #[optional(default = 1)] by: u32) -> u32 {
             self.count.set(self.count.get() + by);
@@ -603,6 +616,25 @@ fn an_interface_can_be_its_own_data() {
     assert!(matches!(
         s.call_native(increment, counter, &[Val::Num(5.0)], false),
         Ok(Val::Num(6.0))
+    ));
+}
+
+#[test]
+fn a_constructor_can_take_the_scope_and_throw() {
+    let mut s = StubScope::new();
+    let Constructor::Native { length, call } = <Counter as Class<Stub>>::CONSTRUCTOR else {
+        panic!("Counter has a constructor");
+    };
+    assert_eq!(length, 1);
+    assert!(s.call_native(call, Val::Undefined, &[Val::Num(101.0)], true).is_err());
+    assert_eq!(s.error_message(), Some("start is at most 100"));
+
+    let counter = s.call_native(call, Val::Undefined, &[Val::Num(7.0)], true);
+    let counter = counter.unwrap_or(Val::Undefined);
+    let (_, increment, _) = operation(<Counter as Class<Stub>>::MEMBERS, "increment");
+    assert!(matches!(
+        s.call_native(increment, counter, &[], false),
+        Ok(Val::Num(8.0))
     ));
 }
 
