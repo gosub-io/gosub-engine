@@ -199,8 +199,8 @@ pub trait Scope<'s, R: Runtime> {
     /// "report the exception" and go on (each event listener, each timer callback).
     ///
     /// A [`Caught::Terminated`] must be passed on, not handled: map it back to
-    /// `Err(Thrown)`. Engines: the termination stays requested (V8 keeps it until the
-    /// outermost call returns; SpiderMonkey's interrupt callback keeps answering false).
+    /// `Err(Thrown)`. The termination stays requested until the outermost call returns
+    /// (see [`Terminator`]).
     fn try_catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> Result<T, Caught<'s, R>>;
 
     /// Runs `f` in a child scope; its handles are released when it returns. For loops that
@@ -217,8 +217,8 @@ pub trait Scope<'s, R: Runtime> {
     /// Engines: called from a class's constructor native, the instance a `new` expression
     /// gets has the prototype of `new.target`, not of `C`, so `class Sub extends C {}` gives
     /// `Sub.prototype` (WebIDL "internally create a new object implementing the interface").
-    /// The engine does that when the native returns (V8: the constructor callback sets the
-    /// prototype from `new.target`).
+    /// The engine gives the first such instance that prototype as it makes it, without
+    /// running JS (V8: the prototype V8 gave the call's receiver).
     fn new_instance<C: Class<R>>(&mut self, data: C::Data) -> JsResult<R::Object<'s>>;
     /// The data of `object`, if it is an instance of `C` or of a class that extends `C`.
     /// `None` for anything else, ordinary objects included.

@@ -86,7 +86,11 @@ impl<'s, R: Runtime, T: FromJs<'s, R>> FromJs<'s, R> for Option<T> {
 /// WebIDL's ConvertToInt for a plain (not `[Clamp]`, not `[EnforceRange]`) integer type of
 /// `bits` bits: NaN, infinities and zero are 0, the rest is truncated and taken modulo
 /// 2^bits, into the signed range when `signed`.
+///
+/// `bits` is at most 32. An `f64` does not hold every 64-bit integer, so `long long` needs
+/// its own conversion.
 pub fn wrap_integer(n: f64, bits: u32, signed: bool) -> f64 {
+    debug_assert!(bits <= 32, "wrap_integer is for at most 32 bits");
     if !n.is_finite() || n == 0.0 {
         return 0.0;
     }

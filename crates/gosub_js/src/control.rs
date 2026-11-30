@@ -8,7 +8,8 @@ pub struct ProcessOptions {
     /// Start no worker threads, where the process may not create any.
     pub single_threaded: bool,
     /// Further engine flags, each as it would be given on a command line. Engine-specific;
-    /// an engine ignores what it does not know.
+    /// an engine ignores what it does not know. When set, `jitless` and `single_threaded` win
+    /// over them: an engine applies those after these.
     pub flags: Vec<String>,
 }
 
@@ -48,13 +49,16 @@ pub enum ScriptKind {
 
 /// Ends a realm's script from any thread.
 ///
-/// A request ends the script running now, or the next one if none is running; it stays
-/// until it has ended one or the realm forgets it
+/// A request ends the script running now, or the next one if none is running. It stays
+/// until the script it ended has returned to the host, so a binding that catches it cannot
+/// go on running JS, or until the realm forgets it
 /// ([`Realm::forget_termination`](crate::Realm::forget_termination)).
 ///
-/// Engines: V8 `IsolateHandle::terminate_execution`. SpiderMonkey has no lasting request:
-/// set a flag and `JS_RequestInterruptCallback`; the interrupt callback answers false while
-/// the flag is set, and `forget_termination` clears it.
+/// Engines: V8 `IsolateHandle::terminate_execution`, which V8 drops when the outermost call
+/// returns. SpiderMonkey has no lasting request: set a flag and
+/// `JS_RequestInterruptCallback`; the interrupt callback answers false while the flag is
+/// set, and the realm clears the flag when the outermost call returns ended, and in
+/// `forget_termination`.
 pub trait Terminator: Clone + Send + Sync + 'static {
     /// Returns false when the realm is gone.
     fn terminate(&self) -> bool;

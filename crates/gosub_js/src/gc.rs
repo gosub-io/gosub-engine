@@ -93,6 +93,9 @@ impl<R: Runtime> Traced<R> {
 
 /// A JS value kept alive by the host until the root is dropped. Made with
 /// [`Scope::root`](crate::Scope::root). Not for native data: see the module docs.
+///
+/// Engines: a root may be dropped after its realm is gone, and that must be safe (V8's
+/// `Global` checks its isolate handle on drop).
 pub struct Root<R: Runtime> {
     slot: R::RootSlot,
 }

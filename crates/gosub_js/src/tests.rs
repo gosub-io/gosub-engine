@@ -5,6 +5,7 @@ use crate::{
     Caught, Class, Ended, ErrorKind, InitError, JsResult, NativeFn, ProcessOptions, PropertyFlags, RawArgs, Realm,
     RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
 };
+use crate::{FromJs, IntoJs};
 
 #[test]
 fn wrap_integer_follows_convert_to_int() {
@@ -39,8 +40,8 @@ fn clamp_rounds_ties_to_even() {
     assert_eq!(clamp(f64::NEG_INFINITY, 0.0, 255.0), 0.0);
 }
 
-// A runtime with no engine behind it, for the conversions that only throw. It records what
-// was thrown; any other call is a bug in the test.
+// A runtime with no engine behind it, for the conversions. Its values are primitives and
+// it records what was thrown; any other call is a bug in the test.
 struct Mock;
 
 macro_rules! unused {
@@ -49,8 +50,13 @@ macro_rules! unused {
     };
 }
 
-#[derive(Clone, Copy)]
-struct Handle;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handle {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+}
 
 #[derive(Clone)]
 struct Unused;
@@ -124,22 +130,27 @@ impl Tracer<Mock> for Unused {
 
 impl<'s> Scope<'s, Mock> for MockScope {
     fn undefined(&mut self) -> Handle {
-        unused!()
+        Handle::Undefined
     }
     fn null(&mut self) -> Handle {
-        unused!()
+        Handle::Null
     }
-    fn boolean(&mut self, _: bool) -> Handle {
-        unused!()
+    fn boolean(&mut self, value: bool) -> Handle {
+        Handle::Boolean(value)
     }
-    fn number(&mut self, _: f64) -> Handle {
-        unused!()
+    fn number(&mut self, value: f64) -> Handle {
+        Handle::Number(value)
     }
     fn string(&mut self, _: &str) -> JsResult<Handle> {
         unused!()
     }
-    fn kind(&mut self, _: Handle) -> ValueKind {
-        unused!()
+    fn kind(&mut self, value: Handle) -> ValueKind {
+        match value {
+            Handle::Undefined => ValueKind::Undefined,
+            Handle::Null => ValueKind::Null,
+            Handle::Boolean(_) => ValueKind::Boolean,
+            Handle::Number(_) => ValueKind::Number,
+        }
     }
     fn number_value(&mut self, _: Handle) -> Option<f64> {
         unused!()
@@ -156,11 +167,20 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn as_string(&mut self, _: Handle) -> Option<Handle> {
         unused!()
     }
-    fn to_boolean(&mut self, _: Handle) -> bool {
-        unused!()
+    fn to_boolean(&mut self, value: Handle) -> bool {
+        match value {
+            Handle::Undefined | Handle::Null => false,
+            Handle::Boolean(b) => b,
+            Handle::Number(n) => !(n == 0.0 || n.is_nan()),
+        }
     }
-    fn to_number(&mut self, _: Handle) -> JsResult<f64> {
-        unused!()
+    fn to_number(&mut self, value: Handle) -> JsResult<f64> {
+        Ok(match value {
+            Handle::Undefined => f64::NAN,
+            Handle::Null => 0.0,
+            Handle::Boolean(b) => f64::from(u8::from(b)),
+            Handle::Number(n) => n,
+        })
     }
     fn to_string(&mut self, _: Handle) -> JsResult<String> {
         unused!()
@@ -319,4 +339,62 @@ fn finite_rejects_nan_and_infinities() {
     assert_eq!(double(f64::MIN), Ok(f64::MIN));
     assert_eq!(double(f64::MIN_POSITIVE / 2.0), Ok(f64::MIN_POSITIVE / 2.0));
     assert!(double(-0.0).unwrap().is_sign_negative());
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "at most 32 bits")]
+fn wrap_integer_is_for_at_most_32_bits() {
+    wrap_integer(-1.0, 64, false);
+}
+
+fn from_js<T: for<'s> FromJs<'s, Mock>>(value: Handle) -> T {
+    let mut s = MockScope::default();
+    let x = T::from_js(&mut s, value).expect("conversion threw");
+    assert!(s.thrown.is_empty());
+    x
+}
+
+fn into_js<T: for<'s> IntoJs<'s, Mock>>(value: T) -> Handle {
+    value.into_js(&mut MockScope::default()).expect("conversion threw")
+}
+
+#[test]
+fn integers_from_js_wrap_to_their_type() {
+    use Handle::*;
+    assert_eq!(from_js::<i32>(Number(2_147_483_648.0)), i32::MIN);
+    assert_eq!(from_js::<i32>(Number(-3.9)), -3);
+    assert_eq!(from_js::<u32>(Number(-1.0)), u32::MAX);
+    assert_eq!(from_js::<i16>(Number(65_535.0)), -1);
+    assert_eq!(from_js::<u16>(Number(70_000.0)), 4_464);
+    assert_eq!(from_js::<u16>(Number(-1.0)), u16::MAX);
+    // through ToNumber: undefined is NaN, so 0; null is 0; true is 1
+    assert_eq!(from_js::<u32>(Undefined), 0);
+    assert_eq!(from_js::<i16>(Null), 0);
+    assert_eq!(from_js::<u16>(Boolean(true)), 1);
+}
+
+#[test]
+fn nullable_from_js_is_none_for_null_and_undefined() {
+    use Handle::*;
+    assert_eq!(from_js::<Option<i32>>(Null), None);
+    assert_eq!(from_js::<Option<i32>>(Undefined), None);
+    // any other value converts as `T`, falsy ones too
+    assert_eq!(from_js::<Option<i32>>(Number(0.0)), Some(0));
+    assert_eq!(from_js::<Option<bool>>(Boolean(false)), Some(false));
+    assert_eq!(from_js::<Option<bool>>(Number(f64::NAN)), Some(false));
+    assert_eq!(from_js::<Option<f64>>(Boolean(true)), Some(1.0));
+}
+
+#[test]
+fn values_into_js() {
+    use Handle::*;
+    assert_eq!(into_js(()), Undefined);
+    assert_eq!(into_js(true), Boolean(true));
+    assert_eq!(into_js(-1i32), Number(-1.0));
+    assert_eq!(into_js(u32::MAX), Number(4_294_967_295.0));
+    assert_eq!(into_js(255u8), Number(255.0));
+    assert_eq!(into_js(0.5f32), Number(0.5));
+    assert_eq!(into_js(None::<i32>), Null);
+    assert_eq!(into_js(Some(3u16)), Number(3.0));
 }

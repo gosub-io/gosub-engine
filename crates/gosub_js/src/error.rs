@@ -80,8 +80,10 @@ pub struct Position {
     pub column: Option<u32>,
 }
 
-/// The built-in error types a binding throws by name.
+/// The built-in error types a binding throws by name. More may come (`EvalError`,
+/// `URIError`): an engine throws a plain `Error` for a kind it does not know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     Error,
     TypeError,
