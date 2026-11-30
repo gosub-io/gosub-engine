@@ -333,7 +333,8 @@ impl simplecss::Element for XmlElement<'_, '_> {
 /// The root's `name` property, as the cascade picks it out of `declarations` (css-cascade-4
 /// §6.4): an `!important` declaration over a normal one, then the last one. A declaration whose
 /// value is neither `valid` nor a CSS-wide keyword is dropped, as a parser drops it. Without one,
-/// the presentation attribute.
+/// the presentation attribute. Names match in lowercase only, as usvg reads them, so the size
+/// agrees with what usvg draws.
 fn root_property<'a>(
     root: usvg::roxmltree::Node<'a, '_>,
     declarations: &[simplecss::Declaration<'a>],
@@ -343,7 +344,7 @@ fn root_property<'a>(
     let (mut normal, mut important) = (None, None);
     for declaration in declarations {
         let value = declaration.value;
-        if !declaration.name.eq_ignore_ascii_case(name)
+        if declaration.name != name
             || (!valid(value) && !CSS_WIDE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value)))
         {
             continue;
@@ -747,6 +748,11 @@ mod tests {
             ),
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // a property name in another case is not one to usvg, so it does not size what usvg draws
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="WIDTH: 40px; Font-Size: 30px"/>"#),
                 size(Some(32.0), Some(16.0), Some(2.0)),
             ),
             // the `font` shorthand sets the size as usvg reads it, in its place among the longhands
