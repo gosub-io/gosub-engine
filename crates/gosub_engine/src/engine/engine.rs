@@ -7156,6 +7156,120 @@ mod tests {
         }
     }
 
+    /// A multipart form reaches the server as `multipart/form-data` with the boundary its
+    /// Content-Type names, one part per entry.
+    #[tokio::test]
+    async fn a_multipart_form_reaches_the_server_as_multipart() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let posted = std::sync::Arc::new(parking_lot::Mutex::new(None::<(String, Vec<u8>)>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = posted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let header = |name: &str| {
+                        head.lines()
+                            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)))
+                            .map(|(_, v)| v.trim().to_string())
+                    };
+                    let page = if head.starts_with("POST /up ") {
+                        let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        while buf.len() < head_end + len {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        *seen.lock() = Some((header("content-type").unwrap_or_default(), buf[head_end..].to_vec()));
+                        "<html><body>sent</body></html>".to_string()
+                    } else {
+                        r#"<html><body><form action="/up" method="post" enctype="multipart/form-data"><input name="q" value="x" autofocus><input type="hidden" name="h" value="a&#10;b"></form></body></html>"#.to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/form"))
+            .await
+            .expect("navigate");
+        let loaded = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(loaded, "the form did not load");
+        // Enter in the autofocused field, until autofocus has landed and the form goes.
+        for _ in 0..40 {
+            if posted.lock().is_some() {
+                break;
+            }
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let (content_type, body) = posted.lock().take().expect("nothing was posted");
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap_or_else(|| panic!("content type {content_type}"));
+        assert!(boundary.len() >= 24, "{boundary}");
+        let entries = [
+            ("q".to_string(), "x".to_string()),
+            ("h".to_string(), "a\nb".to_string()),
+        ];
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            String::from_utf8_lossy(&crate::engine::form::multipart_body(&entries, boundary))
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
     async fn load_html(tab: &crate::tab::TabHandle, events: &mut broadcast::Receiver<EngineEvent>, html: &str) {
         use crate::events::{NavigationEvent, TabCommand};
 

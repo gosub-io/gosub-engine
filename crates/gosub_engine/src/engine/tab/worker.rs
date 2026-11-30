@@ -2382,7 +2382,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.navigate_request(
                         url.to_string(),
                         method,
-                        body.map(RequestBody::form),
+                        body.map(form_request_body),
                         HistoryIntent::Push,
                         initiator.as_ref(),
                         referrer_policy,
@@ -2437,7 +2437,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             return;
         }
         let (method, body) = if sub.post {
-            (Method::POST, sub.body.map(RequestBody::form))
+            (Method::POST, sub.body.map(form_request_body))
         } else {
             (Method::GET, None)
         };
@@ -4085,8 +4085,53 @@ fn script_error_event(tab_id: TabId, error: ScriptError) -> EngineEvent {
     }
 }
 
+/// A form's POST body as a request body. A multipart one gets its boundary here: random, so a
+/// page cannot make a value that ends its part early.
+fn form_request_body(body: crate::engine::form::FormBody) -> RequestBody {
+    use crate::engine::form::FormBody;
+    match body {
+        FormBody::UrlEncoded(body) => RequestBody::form(body),
+        FormBody::Multipart(entries) => {
+            let boundary = crate::engine::form::boundary();
+            let mut request = RequestBody::bytes(crate::engine::form::multipart_body(&entries, &boundary));
+            request.content_type = Some(format!("multipart/form-data; boundary={boundary}"));
+            request
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A multipart body gets a fresh boundary each time, named in its Content-Type, and is
+    /// encoded with it; urlencoded stays as it was.
+    #[test]
+    fn a_multipart_body_is_sent_with_its_boundary() {
+        use super::{form_request_body, RequestBody};
+        use crate::engine::form::{multipart_body, FormBody};
+        let entries = vec![("a".to_string(), "1".to_string())];
+        let boundary = |body: &RequestBody| {
+            body.content_type
+                .as_deref()
+                .and_then(|t| t.strip_prefix("multipart/form-data; boundary="))
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("content type {:?}", body.content_type))
+        };
+        let first = form_request_body(FormBody::Multipart(entries.clone()));
+        let second = form_request_body(FormBody::Multipart(entries.clone()));
+        let (b1, b2) = (boundary(&first), boundary(&second));
+        assert_ne!(b1, b2);
+        assert!(
+            b1.len() >= 30 && b1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "{b1}"
+        );
+        assert_eq!(
+            first.as_bytes().map(|b| b.to_vec()),
+            Some(multipart_body(&entries, &b1))
+        );
+        let plain = form_request_body(FormBody::UrlEncoded("a=1".into()));
+        assert_eq!(plain.content_type.as_deref(), Some("application/x-www-form-urlencoded"));
+    }
+
     #[test]
     fn an_overtaken_navigation_leaves_the_pending_script_thread() {
         let (older, newer) = (super::NavigationId::new(), super::NavigationId::new());

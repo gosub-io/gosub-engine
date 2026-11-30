@@ -368,11 +368,11 @@ pub enum Effect {
     Cursor { cursor: HitCursor },
     /// A form submission, or a link activated from the keyboard or by a
     /// click the renderer saw first: a navigation for the broker to decide
-    /// on. `body` is the form-encoded body of a POST.
+    /// on. `body` is the body of a POST, a multipart one still as entries.
     Navigate {
         url: String,
         post: bool,
-        body: Option<String>,
+        body: Option<crate::engine::form::FormBody>,
         /// The referrer policy the link or form asks for; `None` leaves the
         /// document's.
         referrer_policy: Option<WireReferrerPolicy>,
