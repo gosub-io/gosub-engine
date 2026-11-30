@@ -1726,6 +1726,11 @@ fn a_number_is_held_to_its_bounds_and_step() {
             Some("Please enter a valid value. The two nearest valid values are 1000000000000000 and 1000000000000001."),
         ),
         (r#"<input id="f" type="number" min="0" value="1000000000000001">"#, None),
+        // A decimal step at that size: the count comes out a quarter off, by rounding alone.
+        (
+            r#"<input id="f" type="number" min="0" step="0.1" value="200000000000000.2">"#,
+            None,
+        ),
         // A bound with a `.` straight before its exponent (HTML 2.3.4.3).
         (r#"<input id="f" type="number" max="1.e1" value="5">"#, None),
         (

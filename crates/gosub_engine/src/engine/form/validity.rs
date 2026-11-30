@@ -375,18 +375,27 @@ fn step<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId, default: f6
     }
 }
 
-/// Whether `value` is a whole number of steps from `base`. A double carries ~16 digits, so the
-/// count comes out off by the rounding of its operands: a few units in the last place of
-/// `value`, `base` and the count itself, in steps; never by a quarter step or more. A count
-/// too large for a double is no mismatch: it cannot be told from a whole one.
+/// Whether `value` is a whole number of steps from `base`: whether it is the step value nearest
+/// to it, as far as doubles can tell. Each of `value`, `base` and `step` was rounded when it was
+/// read, and so is the step value made from them, so the two may differ by up to a unit in the
+/// last place of `value` and of `base`. A count too large for a double is no mismatch: it
+/// cannot be told from a whole one.
 fn on_step(value: f64, base: f64, step: f64) -> bool {
     let steps = step_count(value, base, step);
     if !steps.is_finite() {
         return true;
     }
-    let error = (value.abs() / step + base.abs() / step + steps.abs()) * f64::EPSILON * 2.0;
-    let off = (steps - steps.round()).abs();
-    off <= error && off < 0.25
+    let nearest = steps.round().mul_add(step, base);
+    (value - nearest).abs() <= ulp(value) + ulp(base)
+}
+
+/// The distance from `x` to the next double away from zero.
+fn ulp(x: f64) -> f64 {
+    let x = x.abs();
+    if !x.is_finite() {
+        return f64::INFINITY;
+    }
+    f64::from_bits(x.to_bits() + 1) - x
 }
 
 /// How many steps `value` is from `base`. The difference of two large doubles can overflow
