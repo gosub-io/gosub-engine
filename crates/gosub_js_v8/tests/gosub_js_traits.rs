@@ -1569,6 +1569,19 @@ fn check_named<R: Runtime>() {
             "ibag[0] === 5 && Object.getOwnPropertyDescriptor(ibag, 0).value === 5 && delete ibag[0] && !(0 in ibag)"
         );
 
+        // Known deviation: V8 lists own keys before the supported names, where
+        // WebIDL wants the names first. A fix changes these.
+        let ordered = bag::<R, Bag>(s, &[("n1", 1.0), ("n2", 2.0)]);
+        put::<R>(s, "ordered", ordered.into());
+        let numbered = bag::<R, Bag>(s, &[("a", 1.0)]);
+        put::<R>(s, "numbered", numbered.into());
+        check!(
+            s,
+            "(ordered.own1 = 1, JSON.stringify(Reflect.ownKeys(ordered)) === '[\"own1\",\"n1\",\"n2\"]')",
+            "(numbered.x = 1, numbered[7] = 1, \
+             JSON.stringify(Reflect.ownKeys(numbered)) === '[\"7\",\"x\",\"a\"]')",
+        );
+
         // `names` once for `Object.keys`, not once per name
         let entries: Vec<(String, f64)> = (0..1000).map(|i| (format!("k{i}"), 1.0)).collect();
         let counted = s

@@ -3,6 +3,10 @@
 //! [[DefineOwnProperty]] (`definer`), [[Delete]] (`deleter`) and [[OwnPropertyKeys]]
 //! (`enumerator`).
 //!
+//! Except for the order of [[OwnPropertyKeys]]: V8 collects the own keys before it asks the
+//! named enumerator, so own string keys come before the supported names, where WebIDL wants
+//! the names first.
+//!
 //! An interceptor that refuses an operation returns `Intercepted::kYes` with `false`, and
 //! throws where the operation would (strict-mode code, `Object.defineProperty`).
 
