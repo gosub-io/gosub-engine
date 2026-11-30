@@ -297,16 +297,30 @@ fn percentage(value: &str) -> Option<f32> {
         .filter(|p| p.is_finite() && *p >= 0.0)
 }
 
-/// Whether `value` is a valid non-negative length for the cascade, zero included, though only a
-/// positive one gives a natural size ([`absolute_length`]).
+/// Whether `value` is a valid non-negative length for the cascade: a number with a length unit,
+/// or a bare zero. Only an absolute one above zero gives a natural size ([`absolute_length`]);
+/// a `vw` or a `0px` is valid all the same, and wins over an earlier declaration.
 fn is_length(value: &str) -> bool {
-    absolute_length(value, 16.0).is_some()
-        || value
-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .trim()
-            .parse::<f32>()
-            .is_ok_and(|n| n == 0.0)
+    let value = value.trim();
+    let (number, unit) = value.split_at(value.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len());
+    let Ok(number) = number.parse::<f32>() else {
+        return false;
+    };
+    number.is_finite()
+        && number >= 0.0
+        && match unit {
+            "" => number == 0.0,
+            unit => LENGTH_UNITS.iter().any(|known| known.eq_ignore_ascii_case(unit)),
+        }
 }
+
+/// The units of `<length>` (css-values-4 §6).
+const LENGTH_UNITS: [&str; 49] = [
+    "px", "cm", "mm", "q", "in", "pt", "pc", "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric",
+    "lh", "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw",
+    "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi",
+    "cqb", "cqmin", "cqmax",
+];
 
 /// A positive length in px, as the root's `width`, `height` or `font-size` gives it, with `em`
 /// px to the em (an ex is taken as half of it). Percentages and `auto` are not lengths.
@@ -652,6 +666,27 @@ mod tests {
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
                 size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // a zero needs a length unit or none; a valid length without a natural size still wins
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0bogus"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0PX"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 10vw"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 10"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
             ),
             (
                 format!(r#"<svg {ns} width="10" height="10" style="width: -5px; height: -1%"/>"#),
