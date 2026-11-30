@@ -206,7 +206,22 @@ fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
             .find(|(keyword, _)| keyword.eq_ignore_ascii_case(value))
             .map(|(_, px)| *px)
     };
-    let em = root_property(root, &declarations, "font-size", |value| {
+    // A `font` shorthand sets the size where it stands among the longhands, as usvg expands it;
+    // one usvg cannot read, it skips. Its name is matched as usvg matches it: in lowercase only.
+    let sized: Vec<_> = declarations
+        .iter()
+        .map(|declaration| match declaration.name {
+            "font" => svgtypes::FontShorthand::from_str(declaration.value)
+                .map(|font| simplecss::Declaration {
+                    name: "font-size",
+                    value: font.font_size,
+                    important: declaration.important,
+                })
+                .unwrap_or(*declaration),
+            _ => *declaration,
+        })
+        .collect();
+    let em = root_property(root, &sized, "font-size", |value| {
         percentage(value).is_some() || is_length(value) || keyword(value).is_some()
     })
     .and_then(|value| match percentage(value) {
@@ -733,6 +748,29 @@ mod tests {
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
                 size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // the `font` shorthand sets the size as usvg reads it, in its place among the longhands
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 12px; font: 24px serif"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font: 24px serif; font-size: 12px"/>"#),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font: bold 24px serif !important; font-size: 12px"/>"#
+                ),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em"><style>svg {{ font: italic 20px serif }}</style></svg>"#),
+                size(Some(40.0), Some(20.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 12px; font: serif"/>"#),
+                size(Some(24.0), Some(12.0), Some(2.0)),
             ),
             // comments are not part of a declaration
             (
