@@ -380,12 +380,23 @@ fn step<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId, default: f6
 /// `value`, `base` and the count itself, in steps; never by as much as a quarter step. A count
 /// too large for a double is no mismatch: it cannot be told from a whole one.
 fn on_step(value: f64, base: f64, step: f64) -> bool {
-    let steps = (value - base) / step;
+    let steps = step_count(value, base, step);
     if !steps.is_finite() {
         return true;
     }
-    let error = ((value.abs() + base.abs()) / step + steps.abs()) * f64::EPSILON * 2.0;
+    let error = (value.abs() / step + base.abs() / step + steps.abs()) * f64::EPSILON * 2.0;
     (steps - steps.round()).abs() <= error.min(0.25)
+}
+
+/// How many steps `value` is from `base`. The difference of two large doubles can overflow
+/// where the count does not: then each is divided first.
+fn step_count(value: f64, base: f64, step: f64) -> f64 {
+    let difference = value - base;
+    if difference.is_finite() {
+        difference / step
+    } else {
+        value / step - base / step
+    }
 }
 
 /// `None` when `value` is on its step (see [`step`] for `default` and `scale`); else the step
@@ -402,7 +413,7 @@ fn step_mismatch<C: RenderConfiguration>(
     if on_step(value, base, step) {
         return None;
     }
-    let steps = ((value - base) / step).floor();
+    let steps = step_count(value, base, step).floor();
     Some((base + steps * step, base + (steps + 1.0) * step, step))
 }
 
