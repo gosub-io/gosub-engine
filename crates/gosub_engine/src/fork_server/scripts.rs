@@ -274,7 +274,7 @@ pub(super) struct LoaderScripts(pub Arc<dyn ResourceLoader>);
 
 impl ScriptSource for LoaderScripts {
     fn fetch_blocking(&self, url: &str) -> Option<String> {
-        let (_, bytes) = self.0.fetch(url, ResourceKind::Script { blocking: true })?;
+        let bytes = self.0.fetch(url, ResourceKind::Script { blocking: true })?.bytes;
 
         Some(crate::engine::resource_pipeline::html::script_text(&bytes))
     }

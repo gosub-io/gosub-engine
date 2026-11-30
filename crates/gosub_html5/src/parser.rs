@@ -1397,9 +1397,11 @@ mod test {
     }
 
     impl StylesheetSource for RecordingSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             self.asked.lock().extend(urls.iter().cloned());
-            urls.iter().map(|_| Some(b"p { color: red; }".to_vec())).collect()
+            urls.iter()
+                .map(|url| Some((url.clone(), b"p { color: red; }".to_vec())))
+                .collect()
         }
     }
 

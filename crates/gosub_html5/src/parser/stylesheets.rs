@@ -34,9 +34,12 @@ fn import_scheme_allowed(base: Option<&Url>, resolved: &Url) -> bool {
 pub trait StylesheetSource: Send + Sync + std::fmt::Debug {
     /// Block until each URL has been fetched, and answer in the same order.
     ///
+    /// Each answer is the URL the sheet came from in the end, after any redirect, and its
+    /// bytes: the sheet's relative URLs resolve against the former.
+    ///
     /// `None` for a sheet that could not be had. A failure must come back as `None` rather
     /// than never returning: a page whose stylesheet 404s still has to finish parsing.
-    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>>;
+    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>>;
 }
 
 impl<C: HasDocument> Html5Parser<'_, C> {
@@ -114,7 +117,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
 
         let mut inserted = 0usize;
         for (PendingStylesheet { position, url, media }, body) in pending.into_iter().zip(bodies) {
-            let Some(bytes) = body else {
+            let Some((url, bytes)) = body else {
                 warn!("Could not load external stylesheet from {url}");
                 continue;
             };
@@ -177,7 +180,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
     }
 
-    /// The text of a stylesheet an `@import` asked for.
+    /// Where a stylesheet an `@import` asked for came from in the end, and its text.
     ///
     /// Asks the [`StylesheetSource`], the same one a `<link>` goes through, so an import is
     /// fetched under the same policy as any other subresource. Without a source the import
@@ -185,7 +188,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     ///
     /// Blocks, like [`Self::settle_stylesheets`]. The wait is added to `blocked_on_css_us` so
     /// `parse_document` can take it out of `decode.html`.
-    pub(crate) fn fetch_css_text(&self, url: &Url) -> Option<String> {
+    pub(crate) fn fetch_css_text(&self, url: &Url) -> Option<(String, String)> {
         let source = self.stylesheet_source.clone()?;
 
         let mut waited = Timer::new(Some(url.to_string()));
@@ -195,8 +198,8 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             .set(self.blocked_on_css_us.get() + waited.duration());
 
         match body {
-            Some(bytes) => match String::from_utf8(bytes) {
-                Ok(css) => Some(css),
+            Some((fetched_from, bytes)) => match String::from_utf8(bytes) {
+                Ok(css) => Some((fetched_from, css)),
                 Err(err) => {
                     warn!("Imported stylesheet from {url} is not valid UTF-8: {err}");
                     None
@@ -233,8 +236,8 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 return None;
             }
 
-            let text = self.fetch_css_text(&resolved)?;
-            Some((resolved.to_string(), text))
+            // The imported sheet's own imports resolve against where it came from in the end.
+            self.fetch_css_text(&resolved)
         };
         C::CssSystem::resolve_imports(sheet, &mut fetch);
     }

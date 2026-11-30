@@ -2357,13 +2357,14 @@ mod rendertree_from_engine {
     struct DiskSheets;
 
     impl gosub_html5::parser::StylesheetSource for DiskSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             urls.iter()
                 .map(|url| {
                     url::Url::parse(url)
                         .ok()
                         .and_then(|url| url.to_file_path().ok())
                         .and_then(|path| std::fs::read(path).ok())
+                        .map(|bytes| (url.clone(), bytes))
                 })
                 .collect()
         }

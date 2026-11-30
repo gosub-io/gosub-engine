@@ -1875,6 +1875,7 @@ style=\"width:100px;height:40px\"></body>",
                 status: 200,
                 content_type: Some("image/png".into()),
                 body: self.png.clone().into(),
+                final_url: None,
             })
         }
     }
