@@ -1007,8 +1007,13 @@ pub enum EngineEvent {
     },
     /// A form submit was stopped because a control fails its constraints (`required`,
     /// `pattern`, `min`, ...). The control has the focus; the shell shows `message` in a
-    /// bubble at its border box (`x`, `y`, `width`, `height`, viewport CSS px, as for
-    /// [`EngineEvent::PickerRequested`]). Nothing is navigated.
+    /// bubble at the part of its border box that is on screen (`x`, `y`, `width`, `height`,
+    /// layout-viewport CSS px, as for [`EngineEvent::PickerRequested`]), not the whole box.
+    /// Nothing is navigated.
+    ///
+    /// Not sent for every stopped submit: when no invalid control is rendered and visible
+    /// (`display: none`, `visibility: hidden`), the submit stops all the same, with no event
+    /// and no focus change (Chrome logs it to the console).
     FormInvalid {
         tab_id: TabId,
         x: f32,
