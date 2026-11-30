@@ -1042,14 +1042,8 @@ impl TaffyLayouter {
     /// The table `node`'s first baseline comes from, if it comes from one: where
     /// [`Self::node_baseline`] walks down to, stopped at the table.
     fn baseline_table(&mut self, ctx: &BaselineCtx<'_>, node: TaffyNodeId) -> Option<TaffyNodeId> {
-        if let Some(&dom) = ctx.dom_of.get(&node) {
-            let style = ctx.doc.computed_style(dom);
-            if style.has(gosub_interface::style::Prop::Display)
-                && matches!(style.box_group.display, CssDisplay::Table | CssDisplay::InlineTable)
-            {
-                // A table without rows has no baseline; the walk goes on past it.
-                return super::table::has_rows(ctx.doc, dom).then_some(node);
-            }
+        if let Some(has_baseline) = Self::table_has_first_baseline(ctx, node) {
+            return has_baseline.then_some(node);
         }
         if ctx.line_boxes.contains(&node) || self.tree.get_node_context(node).is_some() {
             return None;
@@ -1058,9 +1052,10 @@ impl TaffyLayouter {
             if self.tree.style(child).is_ok_and(|s| s.position == Position::Absolute) {
                 continue;
             }
-            // A table always has a first baseline, also when its first row holds no line (the
-            // bottom of its lowest cell), so it is looked for whether or not the walk before
-            // lattice found one in the child. A child with a baseline and no table ends the walk.
+            // A table whose first row has a cell has a first baseline, also when that row holds no
+            // line (the bottom of its lowest cell), so it is looked for whether or not the walk
+            // before lattice found one in the child. A child with a baseline and no table ends
+            // the walk.
             if let Some(table) = self.baseline_table(ctx, child) {
                 return Some(table);
             }
@@ -1069,6 +1064,16 @@ impl TaffyLayouter {
             }
         }
         None
+    }
+
+    /// For a table, whether it has a first baseline (see [`super::table::has_first_baseline`]);
+    /// `None` for anything else.
+    fn table_has_first_baseline(ctx: &BaselineCtx<'_>, node: TaffyNodeId) -> Option<bool> {
+        let &dom = ctx.dom_of.get(&node)?;
+        let style = ctx.doc.computed_style(dom);
+        (style.has(gosub_interface::style::Prop::Display)
+            && matches!(style.box_group.display, CssDisplay::Table | CssDisplay::InlineTable))
+        .then(|| super::table::has_first_baseline(ctx.doc, dom))
     }
 
     /// The rounds of [`Self::align_baselines`] over `lines`, the line boxes under `root`.
@@ -1474,6 +1479,11 @@ impl TaffyLayouter {
 
     /// The first (or `last`) baseline inside `node`, down from its border-box top.
     fn node_baseline(&mut self, ctx: &BaselineCtx<'_>, node: TaffyNodeId, last: bool) -> Option<f32> {
+        // A table's first baseline is its first row's, and a row without a cell has none
+        // (css-tables-3 §3.10.2), whatever lines its later rows hold.
+        if !last && Self::table_has_first_baseline(ctx, node) == Some(false) {
+            return None;
+        }
         if ctx.line_boxes.contains(&node) {
             // The line's first or last row: the one with the smallest or largest top. A row
             // with nothing on the baseline, a `<br>` alone, has the strut's.

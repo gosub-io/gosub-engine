@@ -1329,24 +1329,44 @@ fn table_role(doc: &dyn PipelineDocument, id: DomNodeId) -> TableRole {
     }
 }
 
-/// Whether table `id` has a row: a row in it or in a row group, or anything else that is not a
-/// caption or a column, which gets an anonymous row around it (css-tables-3 §3.4.3).
-pub(super) fn has_rows(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
-    let generates_a_box = |child: DomNodeId| match doc.get_node_by_id(child).map(|node| node.node_type) {
-        Some(NodeType::Text(text)) => !text.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty(),
-        Some(NodeType::Element(_)) => doc.computed_style(child).box_group.display != Display::None,
-        _ => false,
+/// The first row of table `id` in the order lattice lays the rows out: the first header group
+/// goes to the top and the first footer group to the bottom, the other groups and bare rows stay
+/// in source order (css-tables-3 §3.2). Not the topmost box: `position: relative` moves a row on
+/// screen and leaves it where it was in the table. `None` for a table without a row.
+///
+/// The document already wraps what is not a table part in anonymous rows and cells, so those
+/// are found like any other.
+fn first_row(doc: &dyn PipelineDocument, id: DomNodeId) -> Option<DomNodeId> {
+    // What lattice gets as the children (see `PipelineTableTree::children`).
+    let children = |id: DomNodeId| {
+        doc.children(id)
+            .into_iter()
+            .filter(|&child| !doc.generates_no_table_box(child))
     };
-    doc.children(id)
-        .into_iter()
-        .filter(|&child| generates_a_box(child))
-        .any(|child| match table_role(doc, child) {
-            TableRole::Caption | TableRole::Column | TableRole::ColumnGroup => false,
-            TableRole::HeaderGroup | TableRole::FooterGroup | TableRole::RowGroup => {
-                doc.children(child).into_iter().any(generates_a_box)
+    let first_row_of = |group: DomNodeId| children(group).find(|&child| table_role(doc, child) == TableRole::Row);
+    let (mut header, mut body, mut footer) = (None, None, None);
+    for child in children(id) {
+        match table_role(doc, child) {
+            TableRole::HeaderGroup if header.is_none() => header = Some(first_row_of(child)),
+            TableRole::FooterGroup if footer.is_none() => footer = Some(first_row_of(child)),
+            TableRole::Row if body.is_none() => body = Some(Some(child)),
+            TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup if body.is_none() => {
+                body = first_row_of(child).map(Some);
             }
-            _ => true,
-        })
+            _ => {}
+        }
+    }
+    [header, body, footer].into_iter().flatten().flatten().next()
+}
+
+/// Whether table `id` has a first baseline: that of its first row, which a row only has from its
+/// cells (css-tables-3 §3.10.2). A table without a row, or whose first row has no cell, has none.
+pub(super) fn has_first_baseline(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    first_row(doc, id).is_some_and(|row| {
+        doc.children(row)
+            .into_iter()
+            .any(|child| !doc.generates_no_table_box(child) && table_role(doc, child) == TableRole::Cell)
+    })
 }
 
 /// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
@@ -1489,46 +1509,16 @@ fn first_line_baseline(
 /// The first baseline of `table` as lattice placed it, in page coordinates: that of its first
 /// row (css-tables-3 §3.10.2; the caption takes no part). A row's baseline is that of its cells
 /// aligned on the baseline, or with none of those, the bottom content edge of its lowest cell.
-/// `None` for a table without a row.
+/// `None` for a table without a first baseline (see [`has_first_baseline`]).
 pub(super) fn table_first_baseline(
     layouter: &TaffyLayouter,
     layout_tree: &LayoutTree,
     table: LayoutElementId,
 ) -> Option<f64> {
     let doc = &*layout_tree.render_tree.doc;
-    let first_row = |group: LayoutElementId| {
-        layout_tree.arena.get(&group)?.children.iter().copied().find(|&child| {
-            layout_tree
-                .arena
-                .get(&child)
-                .is_some_and(|row| table_role(doc, row.dom_node_id) == TableRole::Row)
-        })
-    };
-    // The first row in the order lattice lays them out: the first header group goes to the top
-    // and the first footer group to the bottom, the other groups and bare rows stay in source
-    // order (css-tables-3 §3.2). Not the topmost box: `position: relative` moves a row on screen
-    // and leaves it where it was in the table.
-    let (mut header, mut body, mut footer) = (None, None, None);
-    for &child in &layout_tree.arena.get(&table)?.children {
-        let Some(dom) = layout_tree.arena.get(&child).map(|c| c.dom_node_id) else {
-            continue;
-        };
-        match table_role(doc, dom) {
-            TableRole::HeaderGroup if header.is_none() => header = Some(first_row(child)),
-            TableRole::FooterGroup if footer.is_none() => footer = Some(first_row(child)),
-            TableRole::Row if body.is_none() => body = Some(Some(child)),
-            TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup if body.is_none() => {
-                body = first_row(child).map(Some);
-            }
-            _ => {}
-        }
-    }
-    let row = [header, body, footer]
-        .into_iter()
-        .flatten()
-        .flatten()
-        .next()
-        .and_then(|id| layout_tree.arena.get(&id))?;
+    let table = layout_tree.arena.get(&table)?.dom_node_id;
+    let row = layouter.dom_to_layout_mapping().get(&first_row(doc, table)?)?;
+    let row = layout_tree.arena.get(row)?;
     let mut baseline: Option<f64> = None;
     let mut lowest: Option<f64> = None;
     for cell in row.children.iter().filter_map(|id| layout_tree.arena.get(id)) {

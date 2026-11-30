@@ -1397,6 +1397,58 @@ fn an_outside_marker_image_sits_on_the_first_line_of_a_cell_with_no_vertical_ali
     }
 }
 
+/// A table's first baseline is its first row's, and a row's comes from its cells
+/// (css-tables-3 §3.10.2): a table whose first row has no cell has none, and the marker goes on
+/// to the next one.
+#[test]
+fn an_outside_marker_image_passes_a_table_whose_first_row_has_no_cell() {
+    let dot = png(12, 10);
+    let empty_first_row =
+        r#"<table style="border-spacing: 10px"><tbody><tr></tr><tr><td>second</td></tr></tbody></table>"#;
+    // (what comes first in the item, then the table or text with the first baseline)
+    let table = r#"<table style="border-spacing: 10px"><tr><td id="cell">first</td></tr></table>"#;
+    let text = r#"<span id="cell">first</span>"#;
+    let cases = [
+        (
+            r#"<table style="border-spacing: 10px"><tr></tr></table>"#.to_string(),
+            table,
+        ),
+        (empty_first_row.to_string(), table),
+        (
+            r#"<table style="border-spacing: 10px"><thead><tr> </tr></thead><tr><td>body</td></tr></table>"#
+                .to_string(),
+            table,
+        ),
+        (
+            r#"<div style="display: table"><div style="display: table-row"></div></div>"#.to_string(),
+            table,
+        ),
+        (format!("<div>{empty_first_row}</div>"), table),
+        (empty_first_row.to_string(), text),
+        (format!("<div>{empty_first_row}</div>"), text),
+    ];
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    for (empty, then) in cases {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">{empty}{then}</li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "cell", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{empty}: image"));
+        let expected = if then == text {
+            laid.text.y + baseline
+        } else {
+            laid.cells[0].y + laid.cells[0].height
+        };
+        assert!(
+            close(image.y + image.height, expected),
+            "{empty} {then}: image bottom {}, expected {expected}; cell {:?} text {:?}",
+            image.y + image.height,
+            laid.cells[0],
+            laid.text
+        );
+    }
+}
+
 /// The marker's own line (its white-space and font) does not move the image off the table's first
 /// baseline: the strut that line gets stays out of the image's box.
 #[test]
