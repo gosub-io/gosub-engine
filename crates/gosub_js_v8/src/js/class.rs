@@ -139,6 +139,16 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
             Some(template),
         )?;
     }
+    // WebIDL: an instance has the unforgeable members of every interface it inherits from.
+    // V8's `inherit` links the prototypes but does not copy instance templates.
+    let mut ancestor = info.parent;
+    while let Some(next) = ancestor {
+        let next = next();
+        for member in next.members.iter().filter(|member| unforgeable(member)) {
+            define(s, member, Target::Object(instance), Target::Object(instance), None)?;
+        }
+        ancestor = next.parent;
+    }
     for member in info.statics {
         define(s, member, Target::Function(template), Target::Function(template), None)?;
     }
@@ -268,6 +278,13 @@ fn define<'s>(
     }
 
     Ok(())
+}
+
+fn unforgeable(member: &Member<V8>) -> bool {
+    match member {
+        Member::Operation { flags, .. } | Member::Attribute { flags, .. } => flags.unforgeable,
+        Member::Constant { .. } => false,
+    }
 }
 
 fn hidden(hidden: bool) -> PropertyAttribute {

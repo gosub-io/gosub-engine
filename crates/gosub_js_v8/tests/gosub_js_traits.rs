@@ -666,12 +666,50 @@ impl<R: Runtime> Class<R> for Counter {
             },
             fast: None,
         },
+        Member::Operation {
+            name: "idOf",
+            length: 0,
+            call: count::<R>,
+            flags: MemberFlags {
+                hidden: false,
+                unforgeable: true,
+            },
+            fast: None,
+        },
     ];
     const STATICS: &'static [Member<R>] = &[
         Member::operation("create", 0, create_counter::<R>),
         Member::readonly_attribute("kind", kind::<R>),
         Member::constant("LIMIT", Constant::Number(10.0)),
     ];
+}
+
+/// A subclass of `Counter` with an unforgeable member of its own.
+struct SubCounter;
+
+impl<R: Runtime> Class<R> for SubCounter {
+    type Data = Count;
+    const NAME: &'static str = "SubCounter";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Counter>);
+    const MEMBERS: &'static [Member<R>] = &[Member::Attribute {
+        name: "subId",
+        get: count::<R>,
+        set: None,
+        flags: MemberFlags {
+            hidden: false,
+            unforgeable: true,
+        },
+        fast: None,
+    }];
+}
+
+/// Two levels below `Counter`, with no members.
+struct LeafCounter;
+
+impl<R: Runtime> Class<R> for LeafCounter {
+    type Data = Count;
+    const NAME: &'static str = "LeafCounter";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, SubCounter>);
 }
 
 /// Whether argument 0 unwraps as `C`.
@@ -895,6 +933,21 @@ fn check_classes<R: Runtime>() {
             "Object.getOwnPropertyNames(a).includes('id') && a.id === 7",
             "Object.getOwnPropertyDescriptor(a, 'id').configurable === false",
             "!Object.getOwnPropertyNames(a).includes('count')",
+        );
+        // a subclass's instances have the unforgeable members of every class above it
+        let sub = s.new_instance::<SubCounter>(Count::default()).unwrap();
+        let leaf = s.new_instance::<LeafCounter>(Count::default()).unwrap();
+        put::<R>(s, "subCounter", sub.into());
+        put::<R>(s, "leafCounter", leaf.into());
+        check!(
+            s,
+            "Object.getOwnPropertyDescriptor(subCounter, 'id').configurable === false",
+            "Object.hasOwn(subCounter, 'subId') && !Object.hasOwn(subCounter, 'increment')",
+            "Object.getOwnPropertyDescriptor(leafCounter, 'id').configurable === false",
+            "Object.getOwnPropertyDescriptor(leafCounter, 'subId').configurable === false",
+            "(d => !d.configurable && !d.writable)(Object.getOwnPropertyDescriptor(leafCounter, 'idOf'))",
+            // each once
+            "Object.getOwnPropertyNames(leafCounter).length === 3",
         );
 
         // Illegal constructor: the interface object is there, `new` throws
