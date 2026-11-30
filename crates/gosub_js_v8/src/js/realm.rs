@@ -85,13 +85,17 @@ impl Drop for Open {
 }
 
 /// The isolate is the thread's current one while this lives.
-struct Entered(*mut v8::Isolate);
+///
+/// Holds V8's pointer to the isolate, not a pointer to the realm's `OwnedIsolate`: the
+/// scopes in `enter` borrow that mutably while this lives.
+struct Entered(v8::UnsafeRawIsolatePtr);
 
 impl Entered {
     fn new(isolate: &mut v8::Isolate) -> Self {
         // SAFETY: left again in `drop`, in the reverse order of entering
         unsafe { isolate.enter() };
-        Self(isolate)
+        // SAFETY: only turned back into an `Isolate` in `drop`, while the isolate lives
+        Self(unsafe { isolate.as_raw_isolate_ptr() })
     }
 }
 
@@ -99,7 +103,7 @@ impl Drop for Entered {
     fn drop(&mut self) {
         // SAFETY: entered in `new`; the isolate outlives this guard, which lives in a
         // function that borrows the realm
-        unsafe { (*self.0).exit() }
+        unsafe { v8::Isolate::from_raw_isolate_ptr(self.0).exit() }
     }
 }
 
@@ -173,7 +177,8 @@ impl Realm<V8> for V8Realm {
         let _open = Open::claim(self.id);
         let _entered = Entered::new(&mut self.isolate);
         // dropped after the scopes below, also when `f` panics
-        let _restore = Restore(&mut *self.isolate);
+        // SAFETY: only turned back into an `Isolate` in `Restore::drop`, while the realm lives
+        let _restore = Restore(unsafe { self.isolate.as_raw_isolate_ptr() });
 
         v8::scope!(let scope, &mut self.isolate);
         let context = v8::Local::new(scope, &self.context);
@@ -195,14 +200,14 @@ impl Realm<V8> for V8Realm {
 
 /// Puts the heap limit back, when `enter` ends, if a script ran into it. A termination
 /// nothing caught is cleared by V8 when the outermost call returns; the limit it raised to
-/// let the script unwind is not.
-struct Restore(*mut v8::Isolate);
+/// let the script unwind is not. Holds V8's pointer to the isolate, as [`Entered`] does.
+struct Restore(v8::UnsafeRawIsolatePtr);
 
 impl Drop for Restore {
     fn drop(&mut self) {
         // SAFETY: made in `enter` from the realm's isolate, which outlives this; the scopes
         // that borrowed it are gone, and no JS is on the stack
-        let isolate = unsafe { &mut *self.0 };
+        let isolate = &mut unsafe { v8::Isolate::from_raw_isolate_ptr(self.0) };
         if let Some(heap) = &RealmState::of(isolate).heap {
             heap.restore(isolate);
         }
