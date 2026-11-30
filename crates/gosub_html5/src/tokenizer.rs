@@ -2166,10 +2166,10 @@ impl<'stream> Tokenizer<'stream> {
                 self.current_attrs.clear();
             }
             Token::StartTag { attributes, .. } if attributes.is_empty() => {
-                *attributes = std::mem::take(&mut self.current_attrs);
+                *attributes = self.current_attrs.take_exact();
             }
             Token::StartTag { attributes, .. } => {
-                attributes.extend(std::mem::take(&mut self.current_attrs));
+                attributes.extend(self.current_attrs.take_exact());
             }
             _ => {}
         }

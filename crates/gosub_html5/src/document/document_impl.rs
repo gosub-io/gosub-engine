@@ -2677,4 +2677,30 @@ mod tests {
         assert!(doc.arena.slot_count() > 1024);
         assert_eq!(doc.arena.slot_capacity(), doc.arena.slot_count());
     }
+
+    /// The tokenizer collects attributes in one buffer and hands each element a list sized to
+    /// fit, also after a tag with more attributes, a duplicate, or an end tag that had some. So
+    /// does the foreign content step that renames SVG and MathML attributes.
+    #[test]
+    fn a_parsed_element_keeps_no_spare_attribute_room() {
+        use gosub_shared::memory::{HeapSize, Walk};
+        let many: String = (0..20).map(|i| format!(" m{i}=v")).collect();
+        let html =
+            format!("<p id=a1>x</p><p{many}>x</p><p id=a2 class=c>x</p></p x=y><p id=a3 id=dup title=t data-x>x</p><svg viewbox=v></svg>");
+        let doc = crate::html_compile::<Config>(&html);
+        let mut lists = Vec::new();
+        for (_, node) in doc.arena.nodes() {
+            let Some(data) = node.get_element_data() else { continue };
+            let attrs = data.attributes();
+            if attrs.is_empty() || attrs.len() > 3 {
+                continue;
+            }
+            let strings: usize = attrs.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
+            let mut walk = Walk::new();
+            attrs.heap_size(&mut walk);
+            lists.push((attrs.len(), walk.owned() - strings));
+        }
+        let entry = size_of::<(String, String)>();
+        assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
+    }
 }
