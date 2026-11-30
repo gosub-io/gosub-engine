@@ -6612,9 +6612,6 @@ mod tests {
         let tab = drawing_tab(&mut zone).await;
         let mut saved = crate::tab::History::default();
         saved.push(url::Url::parse(dead).expect("url"), None);
-        tab.send(TabCommand::RestoreHistory { history: saved })
-            .await
-            .expect("restore");
         let failed_at = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
             let mut events = events.resubscribe();
             async move {
@@ -6633,7 +6630,11 @@ mod tests {
                 .expect("a failure")
             }
         };
+        // Listening before the restore: the load can fail before it is waited for.
         let first = failed_at(&mut events);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
         assert_eq!(first.await.as_str(), dead);
         let second = failed_at(&mut events);
         tab.send(TabCommand::Reload { ignore_cache: false })
