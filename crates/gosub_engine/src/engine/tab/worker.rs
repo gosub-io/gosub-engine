@@ -1932,6 +1932,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::SetScroll { x, y } => {
+                // The shell put the page here, so the offset is the shown page's again, also at
+                // the top where a failed load's reset left it, and also while a load runs: if it
+                // fails, the page left up is where the shell put it.
+                self.scroll_reset = false;
                 self.apply_scroll(x, y);
                 ControlFlow::Continue
             }

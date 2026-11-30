@@ -6265,7 +6265,8 @@ mod tests {
     }
 
     /// A load that fails shows an error page, whose offset is no entry's: the page left keeps
-    /// the offset it had, after a failed link and after a failed step back.
+    /// the offset it had, after a failed link and after a failed step back, until the shell
+    /// scrolls it, to the top as well.
     #[tokio::test]
     async fn a_failed_load_leaves_the_saved_offset() {
         use crate::events::{NavigationEvent, TabCommand};
@@ -6302,6 +6303,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let history = tab.history();
         assert_eq!(offset_of(&history, "/b"), Some((0, 700)), "{history:?}");
+        tab.set_scroll(0, 0).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 0)).await, (0, 0));
 
         let mut saved = crate::tab::History::default();
         saved.push(url::Url::parse(dead).expect("url"), None);
