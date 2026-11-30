@@ -17,12 +17,25 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_body`"
     pub(crate) fn handle_in_body(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed_null() => {
-                let tokens = self.split_mixed_token_null(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed_null() => {
+                let tokens = self.split_mixed_token_null(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
-            Token::Text { text: value, location } if token.is_null() => {
-                self.null_parse_errors(value, *location, "null character not allowed in in body insertion mode");
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_null() => {
+                self.null_parse_errors(
+                    value,
+                    *location,
+                    marks,
+                    "null character not allowed in in body insertion mode",
+                );
                 // ignore token
             }
             Token::Text { .. } => {

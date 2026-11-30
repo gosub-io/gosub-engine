@@ -172,19 +172,30 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_table_text`"
     pub(crate) fn handle_in_table_text(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
-            Token::Text { text: value, location } if token.is_null() => {
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_null() => {
                 self.null_parse_errors(
                     value,
                     *location,
+                    marks,
                     "null character not allowed in in table text insertion mode",
                 );
                 // ignore token
             }
-            Token::Text { text: value, location } => {
+            Token::Text {
+                text: value, location, ..
+            } => {
                 if self.pending_table_character_tokens.is_empty() {
                     self.pending_table_character_location = *location;
                 }
@@ -207,7 +218,9 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     let tmp = token.clone();
                     self.foster_parenting = true;
 
-                    let tokens = self.split_mixed_token(&pending_chars, self.pending_table_character_location);
+                    // No NULs get here, and the pieces end up in one text node at the first
+                    // piece's location, so the pending text keeps no marks
+                    let tokens = self.split_mixed_token(&pending_chars, self.pending_table_character_location, &[]);
                     for mut token in tokens {
                         self.current_token = token.clone();
                         self.handle_in_body(&mut token);
@@ -219,6 +232,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     self.insert_text_element(&mut Token::Text {
                         text: pending_chars,
                         location: self.pending_table_character_location,
+                        marks: Vec::new(),
                     });
                 }
 
@@ -294,8 +308,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_column_group`"
     pub(crate) fn handle_in_column_group(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
             Token::Text { .. } if token.is_empty_or_white() => {
