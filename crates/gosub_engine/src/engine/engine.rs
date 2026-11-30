@@ -5500,18 +5500,36 @@ mod tests {
     /// inside the part on screen.
     #[tokio::test]
     async fn an_invalid_control_off_screen_when_zoomed_in_is_brought_on_screen() {
+        zoomed_invalid_report_is_on_screen("margin:1870px 0 0 700px", false).await;
+    }
+
+    /// The same for a fixed control: it belongs to the layout viewport, so the visual viewport
+    /// pans to it, and the layout viewport stays where it is, though the control is too near its
+    /// bottom to be brought to the middle.
+    #[tokio::test]
+    async fn a_fixed_invalid_control_off_screen_when_zoomed_in_is_panned_to() {
+        zoomed_invalid_report_is_on_screen("position:fixed;left:700px;top:2080px", true).await;
+    }
+
+    /// Pinch a phone-sized tab to twice its fitting scale about the middle, press Enter in a
+    /// form whose required field is placed by `place`, and check the report is on screen. With
+    /// `unscrolled`, also check the layout viewport did not scroll: a link at page y 1100 to 1200
+    /// is still at layout-viewport y 1150.
+    async fn zoomed_invalid_report_is_on_screen(place: &str, unscrolled: bool) {
         use crate::events::{Modifiers, TabCommand};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let place = place.to_string();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let place = place.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let _ = stream.read(&mut buf).await;
                     let field = "display:block;box-sizing:border-box;margin:0;width:200px;height:30px";
                     let body = format!(
-                        "<html><body style='margin:0'><form action='/go'><input name='q' autofocus style='{field}'><input name='r' required style='{field};margin:1870px 0 0 700px'><button>go</button></form><div style='height:5000px'></div></body></html>"
+                        "<html><body style='margin:0'><form action='/go'><input name='q' autofocus style='{field}'><input name='r' required style='{field};{place}'><button>go</button></form><a href='/still' style='position:absolute;left:0;top:1100px;width:980px;height:100px'>still</a><div style='height:5000px'></div></body></html>"
                     );
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -5561,9 +5579,8 @@ mod tests {
             .await,
             "no PageScaleChanged for a 980px layout"
         );
-        // Twice the fitting scale about the middle: the top-left quarter of the screen's worth
-        // shows; the control at (700, 1870) is in the layout viewport (980 x 2123) but not on
-        // screen (offset 245, 531, size 490 x 1062).
+        // Twice the fitting scale about the middle: a control at (700, 1870) or (700, 2080) is in
+        // the layout viewport (980 x 2123) but not on screen (offset 245, 531, size 490 x 1062).
         tab.send(TabCommand::PinchZoom {
             focus_x: 180.0,
             focus_y: 390.0,
@@ -5620,6 +5637,31 @@ mod tests {
             x >= ox && y >= oy && x + width <= ox + vw && y + height <= oy + vh,
             "({x}, {y}) is not inside the visual viewport at ({ox}, {oy}), {vw} x {vh}"
         );
+        if unscrolled {
+            use crate::events::HitTestToken;
+            let scale = 360.0 / vw;
+            tab.send(TabCommand::QueryHitTest {
+                x: ((600.0 - ox) * scale) as f32,
+                y: ((1150.0 - oy) * scale) as f32,
+                token: HitTestToken(7),
+            })
+            .await
+            .expect("hit test");
+            let link = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(EngineEvent::HitTestResult { hit, .. }) = event_rx.recv().await {
+                        return hit.link_url;
+                    }
+                }
+            })
+            .await
+            .expect("no HitTestResult");
+            assert_eq!(
+                link.as_deref(),
+                Some(format!("http://127.0.0.1:{port}/still").as_str()),
+                "the layout viewport scrolled"
+            );
+        }
         engine.shutdown().await.expect("shutdown");
     }
 

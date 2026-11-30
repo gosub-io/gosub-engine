@@ -2338,10 +2338,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// Tell the embedder why a submit stopped: `bounds` is the control's border box in its
-    /// layer's px, `layer` how that layer moves with the scroll. A control in the flow that is
-    /// not wholly on screen is brought to the middle of it first, as other browsers do: zoomed
-    /// in, the visual viewport moves first and the layout viewport with what is left, as a pan
-    /// does. The box sent is in layout-viewport px, inside the part on screen.
+    /// layer's px, `layer` how that layer moves with the scroll. A control that is not wholly on
+    /// screen is brought to the middle of it first, as other browsers do: zoomed in, the visual
+    /// viewport moves first and the layout viewport with what is left, as a pan does. A fixed
+    /// control belongs to the layout viewport, so only the visual one moves for it. The box sent
+    /// is in layout-viewport px, inside the part on screen.
     fn report_invalid(
         &mut self,
         bounds: gosub_render_pipeline::common::geo::Rect,
@@ -2350,7 +2351,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     ) {
         use gosub_interface::render::backend::{anchored_tile_pos, TileAnchor};
         // Where it is drawn now decides whether it is on screen: a sticky control can be in
-        // view far from its spot in the flow. A fixed one is never scrolled to.
+        // view far from its spot in the flow. A fixed one is never scrolled to, only panned to when zoomed in.
         let (x, y) = anchored_tile_pos(bounds.x, bounds.y, self.scroll_x as f64, self.scroll_y as f64, layer);
         let (ox, oy) = self.visual.offset();
         let (vw, vh) = self.visual.size();
@@ -2363,7 +2364,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
         };
         let on_screen = shown(x, bounds.width, ox, vw) && shown(y, bounds.height, oy, vh);
-        if !on_screen && layer != TileAnchor::Fixed {
+        if !on_screen {
             let (dx, dy) = (to_middle(x, bounds.width, ox, vw), to_middle(y, bounds.height, oy, vh));
             let (dx, dy) = self.visual.pan(dx, dy);
             if self.visual.offset() != (ox, oy) {
@@ -2375,7 +2376,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 (self.scroll_x as f64 + dx).round() as i32,
                 (self.scroll_y as f64 + dy).round() as i32,
             );
-            if target != (self.scroll_x, self.scroll_y) {
+            if layer != TileAnchor::Fixed && target != (self.scroll_x, self.scroll_y) {
                 self.apply_scroll(target.0, target.1);
             }
         }
