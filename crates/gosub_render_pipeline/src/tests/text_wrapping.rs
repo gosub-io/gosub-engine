@@ -333,6 +333,52 @@ fn a_nowrap_line_beside_a_float_stays_whole() {
     assert!(text[0].y >= 60.0, "below the float: {:?}", text[0]);
 }
 
+/// A line beside a float is charged against the float's band at the height it renders at: at
+/// least the block's strut, when the text on it is smaller. Lines that would reach below the
+/// float go below it, at the full width.
+#[test]
+fn a_line_beside_a_float_is_charged_its_strut() {
+    for (block, text) in [
+        (
+            "font-size: 40px; line-height: 40px",
+            "font-size: 16px; line-height: 16px",
+        ),
+        ("font-size: 40px; line-height: 40px", "font-size: 16px"),
+        ("font-size: 16px; line-height: 40px", "line-height: 16px"),
+    ] {
+        let (tree, _, [node]) = lay_out(
+            &format!(
+                r#"<body style="margin: 0"><div id="block" style="width: 300px; {block}"><div style="float: left; width: 150px; height: 48px"></div><span style="{text}">one two three four five six seven eight nine ten eleven twelve thirteen fourteen</span></div></body>"#
+            ),
+            ["block"],
+        );
+        // The words; a collapsed space at a break is a piece of its own, a few px wide.
+        let pieces: Vec<_> = text_boxes(&tree, node)
+            .into_iter()
+            .filter(|piece| piece.width > 8.0)
+            .collect();
+        assert!(pieces.len() > 1, "{block} | {text}: {pieces:?}");
+        // Each line: its top and where its first word starts (after a space at the break, if any).
+        let mut lines: Vec<(f64, f64)> = Vec::new();
+        for piece in &pieces {
+            match lines.iter_mut().find(|(y, _)| (y - piece.y).abs() < 0.5) {
+                Some(line) => line.1 = line.1.min(piece.x),
+                None => lines.push((piece.y, piece.x)),
+            }
+        }
+        for (y, x) in &lines {
+            assert!(
+                *x < 10.0 || *y < 48.0,
+                "{block} | {text}: a line beside the float starts below it, at {y}: {lines:?}"
+            );
+        }
+        assert!(
+            lines.iter().any(|(y, x)| *x < 10.0 && *y >= 47.5),
+            "{block} | {text}: lines below the float: {lines:?}"
+        );
+    }
+}
+
 /// Text items that touch are kept on one line together, but one of them that may break inside
 /// its words still breaks: the parentheses around a long link stay whole beside it.
 #[test]

@@ -2170,7 +2170,7 @@ impl TaffyLayouter {
                         // The break ends the line the segment leaves open rather than adding one,
                         // so it only makes that line taller - and that has to be charged *with*
                         // the line, before the cursor decides the band is full.
-                        let charged = self.inline_line_height(layout_tree, &segment);
+                        let charged = self.inline_line_height(layout_tree, element_node.dom_node_id, &segment);
                         if let Some(c) = cursor.as_mut() {
                             c.set_closing_extra(*lh as f32 - charged);
                         }
@@ -2220,7 +2220,7 @@ impl TaffyLayouter {
             return;
         };
 
-        let line_height = self.inline_line_height(layout_tree, items);
+        let line_height = self.inline_line_height(layout_tree, element_node.dom_node_id, items);
         // Taken up front so an early return cannot leak it into the next run.
         let closing_extra = std::mem::take(&mut cursor.closing_extra);
         // `nowrap` and `pre` leave a run no soft wrap opportunity, so it is one line and is not
@@ -2317,21 +2317,27 @@ impl TaffyLayouter {
         }
     }
 
-    /// The line height to charge each line of `items` against a band's height. Taken from the
-    /// first text item, which is what decides the line box's height in practice.
-    fn inline_line_height(&self, layout_tree: &LayoutTree, items: &[(LayoutElementId, TaffyNodeId)]) -> f32 {
-        for (id, _) in items {
-            if let Some(el) = layout_tree.arena.get(id) {
-                if let ElementContext::Text(text) = &el.context {
-                    // `normal` carries no exact height; the font's natural line is close to 1.2em.
-                    let line_height = text.font_info.line_height.unwrap_or(text.font_info.size * 1.2);
-                    if line_height > 0.0 {
-                        return line_height as f32;
-                    }
-                }
-            }
-        }
-        DEFAULT_FONT_SIZE as f32
+    /// The line height to charge each line of `items` in `block` against a band's height: that of
+    /// the first text item, which is what decides the line box's height in practice, and at
+    /// least the block's strut, which every line box starts with (CSS 2 §10.8.1).
+    fn inline_line_height(
+        &self,
+        layout_tree: &LayoutTree,
+        block: DomNodeId,
+        items: &[(LayoutElementId, TaffyNodeId)],
+    ) -> f32 {
+        // `normal` carries no exact height; the font's natural line is close to 1.2em.
+        let height = |font: &FontInfo| font.line_height.unwrap_or(font.size * 1.2);
+        let text = items
+            .iter()
+            .filter_map(|(id, _)| match &layout_tree.arena.get(id)?.context {
+                ElementContext::Text(text) => Some(height(&text.font_info)),
+                _ => None,
+            })
+            .find(|line_height| *line_height > 0.0)
+            .unwrap_or(DEFAULT_FONT_SIZE);
+        let strut = height(&strut_font_info(&*layout_tree.render_tree.doc, block));
+        text.max(strut) as f32
     }
 
     /// How many leading items of `rest` fit in `band` within `max_lines` line boxes, and how many
