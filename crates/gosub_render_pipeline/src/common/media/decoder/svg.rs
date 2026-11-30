@@ -265,26 +265,15 @@ const CSS_WIDE_KEYWORDS: [&str; 5] = ["initial", "inherit", "unset", "revert", "
 /// presentation attribute.
 fn root_property<'a>(root: usvg::roxmltree::Node<'a, '_>, name: &str, valid: impl Fn(&str) -> bool) -> Option<&'a str> {
     let (mut normal, mut important) = (None, None);
-    for (property, value) in root
-        .attribute("style")
-        .unwrap_or("")
-        .split(';')
-        .filter_map(|declaration| declaration.split_once(':'))
-    {
-        if !property.trim().eq_ignore_ascii_case(name) {
+    // Tokenized as usvg does, so comments and `!important` read the same as when it renders.
+    for declaration in simplecss::DeclarationTokenizer::from(root.attribute("style").unwrap_or("")) {
+        let value = declaration.value;
+        if !declaration.name.eq_ignore_ascii_case(name)
+            || (!valid(value) && !CSS_WIDE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value)))
+        {
             continue;
         }
-        let value = value.trim();
-        let (value, is_important) = match value.rfind('!') {
-            Some(bang) if value[bang + 1..].trim().eq_ignore_ascii_case("important") => {
-                (value[..bang].trim_end(), true)
-            }
-            _ => (value, false),
-        };
-        if !valid(value) && !CSS_WIDE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value)) {
-            continue;
-        }
-        if is_important {
+        if declaration.important {
             important = Some(value);
         } else {
             normal = Some(value);
@@ -684,6 +673,15 @@ mod tests {
             (
                 format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
                 size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // comments are not part of a declaration
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width:40px; /*note*/ width:20px"/>"#),
+                size(Some(20.0), Some(10.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width:/* a */20px /* b */ !important; width:30px"/>"#),
+                size(Some(20.0), Some(10.0), Some(2.0)),
             ),
             // a zero needs a length unit or none; a valid length without a natural size still wins
             (

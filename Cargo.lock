@@ -3587,6 +3587,7 @@ dependencies = [
  "rstar",
  "serde_json",
  "sha2 0.11.1",
+ "simplecss",
  "stacker",
  "taffy",
  "tempfile",
