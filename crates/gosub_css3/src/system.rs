@@ -209,6 +209,10 @@ impl CssSystem for Css3System {
         sheet.set_owner_media(media);
     }
 
+    fn set_stylesheet_fetched(sheet: &mut Self::Stylesheet) {
+        sheet.fetched = true;
+    }
+
     fn style_environment_fingerprint(sheets: &[Self::Stylesheet]) -> Option<u64> {
         Some(style_environment_fingerprint_impl(sheets))
     }
@@ -678,6 +682,7 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                             *id,
                             value,
                             sheet,
+                            rule.source,
                             *important,
                             specificity,
                             depth,
@@ -708,10 +713,12 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                     // Tag the expanded longhands with this declaration's cascade origin
                     // and specificity, so e.g. an author `margin: 0` outranks the UA
                     // `body { margin: 8px }` instead of losing to it on processing order.
+                    let (location, url_base) = sheet.source_url(rule.source);
                     fix_list.set_info(FixListInfo::new(
                         sheet.origin,
                         declaration.important,
-                        Arc::clone(&sheet.url),
+                        Arc::clone(location),
+                        url_base,
                         specificity,
                         depth,
                         order,
@@ -760,6 +767,7 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                         // here and gets its own allocation; it is then shared with the map.
                         &Arc::new(single_value(value)),
                         sheet,
+                        rule.source,
                         declaration.important,
                         specificity,
                         depth,
@@ -1091,6 +1099,7 @@ pub fn add_property_to_map(
         id,
         &declaration.value,
         sheet,
+        0,
         declaration.important,
         specificity,
         shadow_depth,
@@ -1110,6 +1119,7 @@ fn push_declaration(
     id: PropertyId,
     value: &Arc<CssValue>,
     sheet: &crate::stylesheet::CssStylesheet,
+    source: u32,
     important: bool,
     specificity: Specificity,
     shadow_depth: u16,
@@ -1117,13 +1127,15 @@ fn push_declaration(
     layer: Option<u32>,
     attached: bool,
 ) {
+    let (location, url_base) = sheet.source_url(source);
     let declaration = DeclarationProperty {
         // Shared with the rule this came from: a refcount bump per element rather than a
         // deep copy of the value into every map the rule reaches.
         value: Arc::clone(value),
         origin: sheet.origin,
         important,
-        location: Arc::clone(&sheet.url),
+        location: Arc::clone(location),
+        url_base,
         specificity,
         shadow_depth,
         order,

@@ -797,6 +797,7 @@ fn insert_fetched_sheet<C: RenderConfiguration>(
     };
     match <C::CssSystem as CssSystem>::parse_str(&css, config, CssOrigin::Author, url) {
         Ok(mut sheet) => {
+            <C::CssSystem as CssSystem>::set_stylesheet_fetched(&mut sheet);
             if let Some(media) = media {
                 <C::CssSystem as CssSystem>::set_stylesheet_media(&mut sheet, media);
             }
@@ -917,6 +918,23 @@ mod tests {
         ));
         let rule = &doc.stylesheets()[0].rules[0];
         assert!(!rule.media_matches(&MediaEnvironment::default()));
+    }
+
+    /// A fetched sheet is marked so, so a relative `url()` in it resolves against its own URL.
+    #[test]
+    fn a_fetched_sheet_is_its_own_url_base() {
+        use gosub_interface::document::Document as _;
+
+        let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>x</p>");
+        let body = Some((Some("text/css".to_string()), b"p { color: red; }".to_vec()));
+        assert!(insert_fetched_sheet::<DefaultRenderConfig>(
+            &mut doc,
+            0,
+            "https://example.org/p.css",
+            None,
+            body
+        ));
+        assert!(doc.stylesheets()[0].fetched);
     }
 
     fn test_meta(base: &str) -> FetchResultMeta {

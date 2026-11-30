@@ -47,6 +47,69 @@ fn marker_of(a: &GosubDocumentAdapter<Config>, id: &str) -> Option<NodeId> {
         .find(|&child| is_marker_box(child))
 }
 
+/// A relative `url()` in a sheet fetched from a URL resolves against that sheet, not the page
+/// (css-values-4 §4.5.1), for a list image and a background alike; in an `@import`ed sheet,
+/// against the imported one. One written in the page keeps it as written, for layout to resolve
+/// against the document's base URL.
+#[test]
+fn a_url_resolves_against_the_sheet_it_is_in() {
+    let parse = |css: &str, url: &str| {
+        let config = gosub_shared::config::ParserConfig {
+            ignore_errors: true,
+            ..Default::default()
+        };
+        Css3System::parse_str(css, config, gosub_interface::css3::CssOrigin::Author, url).expect("parses")
+    };
+    let rules = r#"#a { list-style-image: url(dot.png) } #b { background-image: url("../img/bg.png") } #c { list-style-image: url(data:image/png;base64,AAAA) } #g { list-style-image: url() } #h { list-style-image: url(#frag) }"#;
+    let mut fetched = parse(rules, "https://cdn.test/css/site.css");
+    Css3System::set_stylesheet_fetched(&mut fetched);
+    let inline = parse(rules, "https://page.test/doc.html#inline");
+    let mut importing = parse(r#"@import "deep/more.css";"#, "https://page.test/doc.html#inline");
+    Css3System::resolve_imports(&mut importing, &mut |_, requested: &str| {
+        (requested == "deep/more.css").then(|| {
+            (
+                "https://cdn.test/css/deep/more.css".to_string(),
+                "#d { list-style-image: url(sub.png) } #e { background: url(../bg.png) }".to_string(),
+            )
+        })
+    });
+
+    let html = r#"<ul><li id="a">a</li><li id="b">b</li><li id="c">c</li><li id="d">d</li><li id="e">e</li><li id="f" style="list-style-image: url(own.png)">f</li><li id="g">g</li><li id="h">h</li></ul>"#;
+    let style_of = |sheet| {
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        doc.add_stylesheet(sheet);
+        let a = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        move |id: &str| {
+            let style = a.computed_style(element(&a, id));
+            let image = style.inherited.list_style_image.as_deref().map(str::to_string);
+            let background = style.background.first_url().map(|(url, _)| url.to_string());
+            (image, background)
+        }
+    };
+    let owned = |url: &str| Some(url.to_string());
+
+    let fetched = style_of(fetched);
+    assert_eq!(fetched("a").0, owned("https://cdn.test/css/dot.png"));
+    assert_eq!(fetched("b").1, owned("https://cdn.test/img/bg.png"));
+    assert_eq!(fetched("c").0, owned("data:image/png;base64,AAAA"));
+    assert_eq!(fetched("f").0, owned("own.png"), "the style attribute");
+    assert_eq!(fetched("g").0, None, "an empty url() is no image");
+    assert_eq!(fetched("h").0, owned("#frag"), "a fragment stays in the document");
+
+    let inline = style_of(inline);
+    assert_eq!(inline("a").0, owned("dot.png"));
+    assert_eq!(inline("b").1, owned("../img/bg.png"));
+
+    let imported = style_of(importing);
+    assert_eq!(imported("d").0, owned("https://cdn.test/css/deep/sub.png"));
+    assert_eq!(
+        imported("e").1,
+        owned("https://cdn.test/css/bg.png"),
+        "through the shorthand"
+    );
+}
+
 /// The text of the marker of the element with this `id`; `None` when it has no marker.
 fn marker_text(a: &GosubDocumentAdapter<Config>, id: &str) -> Option<String> {
     let marker = marker_of(a, id)?;

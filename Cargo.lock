@@ -3393,6 +3393,7 @@ dependencies = [
  "serde_json",
  "simple_logger",
  "smallvec",
+ "url",
 ]
 
 [[package]]

@@ -131,6 +131,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 // Each sheet already placed shifts this one along by one; see
                 // `Document::add_pending_stylesheet` for what the position means.
                 Ok(mut sheet) => {
+                    C::CssSystem::set_stylesheet_fetched(&mut sheet);
                     if let Some(media) = &media {
                         C::CssSystem::set_stylesheet_media(&mut sheet, media);
                     }
