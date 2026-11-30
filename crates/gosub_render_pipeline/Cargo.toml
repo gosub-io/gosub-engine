@@ -23,6 +23,10 @@ rstar = "0.13.0"
 url = { workspace = true }
 resvg = { workspace = true }
 stacker = { workspace = true }
+# The CSS parser usvg reads an SVG's own `style` and `<style>` with. Already in the tree through usvg.
+simplecss = "0.2.2"
+# How usvg reads the `font` shorthand in an SVG's own CSS. Already in the tree through usvg.
+svgtypes = "0.16.1"
 # Bounded SVGZ inflate. Already in the tree through usvg's `svgz` feature.
 flate2 = "1"
 # Grapheme boundaries for cutting text at an ellipsis. Already in the tree through convert_case.

@@ -306,8 +306,9 @@ fn paint(value: &CssValue) -> Option<Paint> {
 fn first_url(value: &CssValue) -> Option<&str> {
     if let Some((name, args)) = as_function(value) {
         if name.eq_ignore_ascii_case("url") {
+            // The parser has taken the quotes off already; a quote left is part of the URL.
             if let Some(target) = args.iter().find_map(as_string) {
-                return Some(target.trim_matches(['"', '\'']));
+                return Some(target);
             }
         }
     }
@@ -1062,6 +1063,7 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::EmptyCells, Prop::EmptyCells, G_INHERITED),
     (LonghandId::ListStyleType, Prop::ListStyleType, G_INHERITED),
     (LonghandId::ListStylePosition, Prop::ListStylePosition, G_INHERITED),
+    (LonghandId::ListStyleImage, Prop::ListStyleImage, G_INHERITED),
     (LonghandId::BorderCollapse, Prop::BorderCollapse, G_INHERITED),
     (LonghandId::Visibility, Prop::Visibility, G_INHERITED),
     (LonghandId::Fill, Prop::Fill, G_INHERITED),
@@ -1566,6 +1568,11 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
             })
         }
     );
+
+    // `none`, a gradient and an empty `url()` all leave the item without a marker image.
+    read!(map, style, ListStyleImage, inherited_mut, list_style_image, |value| {
+        Some(first_url(value).filter(|url| !url.is_empty()).map(Arc::from))
+    });
 
     read!(map, style, BorderCollapse, inherited_mut, border_collapse, |value| {
         keyword(value).map(|keyword| match keyword {
@@ -2284,6 +2291,7 @@ mod tests {
                 origin: CssOrigin::Author,
                 important: false,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(0, 0, 1),
                 shadow_depth: 0,
                 order: 0,
@@ -2333,6 +2341,7 @@ mod tests {
                     origin: CssOrigin::Author,
                     important: *important,
                     location: no_location(),
+                    url_base: false,
                     specificity: Specificity::new(0, 0, 1),
                     shadow_depth: 0,
                     order,
@@ -2455,6 +2464,38 @@ mod tests {
         let child = computed_style(&map_of("color: red"), Some(&parent));
         assert_eq!(child.inherited.list_style_type, ListStyleType::LowerAlpha);
         assert_eq!(child.inherited.list_style_position, ListStylePosition::Inside);
+    }
+
+    #[test]
+    fn list_style_image_reads_the_url() {
+        let image = |css| style_of(css).inherited.list_style_image.clone();
+        assert_eq!(image(""), None);
+        assert_eq!(image("list-style-image: url(dot.png)"), Some(Arc::from("dot.png")));
+        assert_eq!(image("list-style-image: url(\"dot.png\")"), Some(Arc::from("dot.png")));
+        assert_eq!(image("list-style-image: none"), None);
+        assert_eq!(
+            image("list-style: square url(dot.png) inside"),
+            Some(Arc::from("dot.png"))
+        );
+        assert_eq!(image("list-style-image: url(dot.png); list-style: none"), None);
+        assert_eq!(image("list-style-image: url(\"\")"), None);
+        assert_eq!(
+            image("list-style-image: url(\"'dot.png'\")"),
+            Some(Arc::from("'dot.png'"))
+        );
+        assert_eq!(
+            image("list-style-image: url('\"dot.png\"')"),
+            Some(Arc::from("\"dot.png\""))
+        );
+        // No marker draws a gradient yet: the item keeps its `list-style-type` marker.
+        assert_eq!(image("list-style-image: linear-gradient(red, blue)"), None);
+
+        // It inherits, and `none` on a nested list takes it away again.
+        let parent = style_of("list-style-image: url(dot.png)");
+        let child = computed_style(&map_of("color: red"), Some(&parent));
+        assert_eq!(child.inherited.list_style_image, Some(Arc::from("dot.png")));
+        let child = computed_style(&map_of("list-style-image: none"), Some(&parent));
+        assert_eq!(child.inherited.list_style_image, None);
     }
 
     /// The typed style reads the longhands a shorthand expands to, so the later declaration wins

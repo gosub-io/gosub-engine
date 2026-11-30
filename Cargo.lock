@@ -3393,6 +3393,7 @@ dependencies = [
  "serde_json",
  "simple_logger",
  "smallvec",
+ "url",
 ]
 
 [[package]]
@@ -3587,7 +3588,9 @@ dependencies = [
  "rstar",
  "serde_json",
  "sha2 0.11.1",
+ "simplecss",
  "stacker",
+ "svgtypes",
  "taffy",
  "tempfile",
  "unicode-segmentation",

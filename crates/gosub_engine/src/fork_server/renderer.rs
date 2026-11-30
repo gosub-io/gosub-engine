@@ -1875,6 +1875,7 @@ style=\"width:100px;height:40px\"></body>",
                 status: 200,
                 content_type: Some("image/png".into()),
                 body: self.png.clone().into(),
+                final_url: None,
             })
         }
     }
@@ -1962,10 +1963,18 @@ style=\"width:100px;height:40px\"></body>",
             b,
             "the focus went back to the autofocus field"
         );
+        // It takes the room it would have had from the start: the same page with the image's
+        // size fixed in its attributes.
+        let (mut fixed, _) = page_waiting_for_an_image(
+            "<!DOCTYPE html><body style=\"margin:0\"><input id=\"a\" autofocus><input id=\"b\"><br>\
+<img src=\"https://example.test/tall.png\" width=\"10\" height=\"400\"></body>",
+        );
+        fixed.render(Some((0.0, 0.0)), &known);
         assert!(
-            page.page_height >= before + 400.0,
-            "the image took no room: {before} -> {}",
-            page.page_height
+            page.page_height > before && (page.page_height - fixed.page_height).abs() < 0.5,
+            "the image took no room: {before} -> {}, where {}",
+            page.page_height,
+            fixed.page_height
         );
     }
 

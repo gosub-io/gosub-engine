@@ -299,6 +299,7 @@ fn style_of(name: &str, value: &str) -> Option<ComputedStyle> {
                 origin: CssOrigin::Author,
                 important: *important,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(0, 0, 1),
                 shadow_depth: 0,
                 order: u32::try_from(order + 1).expect("a handful of entries"),

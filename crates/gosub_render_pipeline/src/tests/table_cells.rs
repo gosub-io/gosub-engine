@@ -316,6 +316,39 @@ fn a_baseline_shift_outlives_the_cell_passes() {
     assert_eq!(layouter.stale_baseline_shifts(), []);
 }
 
+/// A cell that declares no `vertical-align` is on the baseline, its initial value: the first
+/// lines of the row's cells line up. An HTML `<td>` inherits `middle` from its row, as the
+/// user-agent sheet says, and a declared `top` keeps the cells' tops together.
+#[test]
+fn a_cell_without_vertical_align_is_on_the_baseline() {
+    let row = |cell: &str| {
+        format!(
+            r#"<div style="display: table; border-spacing: 0; line-height: 1"><div style="display: table-row">
+              <div id="small" style="display: table-cell; font-size: 10px; {cell}">x</div>
+              <div id="big" style="display: table-cell; font-size: 30px; {cell}">x</div>
+            </div></div>"#
+        )
+    };
+    let text_top = |layers: &LayerList, id: LayoutElementId| {
+        let el = layers.layout_tree.get_node_by_id(id).expect("laid out");
+        border_box(layers, el.children[0]).y
+    };
+    for (cell, baseline) in [
+        ("", true),
+        ("vertical-align: baseline", true),
+        ("vertical-align: top", false),
+    ] {
+        let (layers, [small, big]) = lay_out(&format!("<html><body>{}</body></html>", row(cell)), ["small", "big"]);
+        let (small, big) = (text_top(&layers, small), text_top(&layers, big));
+        if baseline {
+            // 1em lines: the 10px text sits about 20px * its ascent ratio lower
+            assert!(small > big + 10.0, "{cell:?}: small text at {small}, big at {big}");
+        } else {
+            assert_eq!(small, big, "{cell:?}");
+        }
+    }
+}
+
 /// A float takes up room in the cell when it is aligned: the cell is its block formatting context.
 #[test]
 fn a_float_counts_when_a_cell_is_aligned() {

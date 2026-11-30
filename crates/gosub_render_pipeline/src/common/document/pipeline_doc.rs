@@ -82,6 +82,13 @@ pub trait PipelineDocument: Send + Sync {
         None
     }
 
+    /// The `url()` target, unresolved, of the marker image the node `id` stands for: the
+    /// anonymous image a `::marker` holds when `list-style-image` gives it one (css-lists-3 §3.2).
+    /// `None` for every other node.
+    fn marker_image(&self, _id: NodeId) -> Option<Arc<str>> {
+        None
+    }
+
     /// The chosen `<option>` of a `<select>`.
     fn selected_option(&self, _select: NodeId) -> Option<NodeId> {
         None
@@ -103,6 +110,7 @@ pub trait PipelineDocument: Send + Sync {
 // Encoding: top bit flags a synthetic id, next three bits are the role, the rest hold the owner
 // element id. Real DOM ids are small, so the high bits are free.
 const PSEUDO_FLAG: u64 = 1 << 62;
+// All eight roles are taken; another one needs a fourth bit.
 const ROLE_BITS: u32 = 3;
 const ROLE_MASK: u64 = (1 << ROLE_BITS) - 1;
 pub(crate) const ROLE_BEFORE_ELEM: u64 = 0; // the ::before pseudo-element box
@@ -111,13 +119,17 @@ const ROLE_BEFORE_TEXT: u64 = 2; // generated text child of ::before
 const ROLE_AFTER_TEXT: u64 = 3; // generated text child of ::after
 const ROLE_MARKER_ELEM: u64 = 4; // the ::marker box of a list item
 const ROLE_MARKER_TEXT: u64 = 5; // the marker's text
-const ALL_ROLES: [u64; 6] = [
+const ROLE_MARKER_IMAGE: u64 = 6; // the marker's image
+const ROLE_MARKER_SPACE: u64 = 7; // the space after the marker's image
+const ALL_ROLES: [u64; 8] = [
     ROLE_BEFORE_ELEM,
     ROLE_AFTER_ELEM,
     ROLE_BEFORE_TEXT,
     ROLE_AFTER_TEXT,
     ROLE_MARKER_ELEM,
     ROLE_MARKER_TEXT,
+    ROLE_MARKER_IMAGE,
+    ROLE_MARKER_SPACE,
 ];
 
 /// Which generated box of its owner a pseudo node belongs to.
@@ -134,7 +146,7 @@ impl PseudoKind {
     const fn of_role(role: u64) -> Self {
         match role {
             ROLE_AFTER_ELEM | ROLE_AFTER_TEXT => PseudoKind::After,
-            ROLE_MARKER_ELEM | ROLE_MARKER_TEXT => PseudoKind::Marker,
+            ROLE_MARKER_ELEM | ROLE_MARKER_TEXT | ROLE_MARKER_IMAGE | ROLE_MARKER_SPACE => PseudoKind::Marker,
             _ => PseudoKind::Before,
         }
     }
@@ -173,6 +185,26 @@ pub fn pseudo_owner(id: NodeId) -> Option<NodeId> {
 /// Whether `id` is the `::marker` box of a list item (not its text).
 pub fn is_marker_box(id: NodeId) -> bool {
     is_pseudo_id(u64::from(id)) && decode_pseudo(id).1 == ROLE_MARKER_ELEM
+}
+
+/// Whether `id` is the image inside a list item's `::marker`.
+pub fn is_marker_image(id: NodeId) -> bool {
+    is_pseudo_id(u64::from(id)) && decode_pseudo(id).1 == ROLE_MARKER_IMAGE
+}
+
+/// Whether `id` is the text inside a list item's `::marker`.
+pub fn is_marker_text(id: NodeId) -> bool {
+    is_pseudo_id(u64::from(id)) && decode_pseudo(id).1 == ROLE_MARKER_TEXT
+}
+
+/// Whether `id` is the space after the image inside a list item's `::marker`.
+pub fn is_marker_space(id: NodeId) -> bool {
+    is_pseudo_id(u64::from(id)) && decode_pseudo(id).1 == ROLE_MARKER_SPACE
+}
+
+/// The image node of the `::marker` that `id` (the marker or one of its parts) belongs to.
+pub fn marker_image_of(id: NodeId) -> NodeId {
+    encode_pseudo(decode_pseudo(id).0, ROLE_MARKER_IMAGE)
 }
 
 const fn is_pseudo_id(id_val: u64) -> bool {
@@ -292,7 +324,16 @@ fn needs_table_parent(child: &Display, parent: Option<&Display>) -> bool {
 }
 
 const fn role_is_text(role: u64) -> bool {
-    matches!(role, ROLE_BEFORE_TEXT | ROLE_AFTER_TEXT | ROLE_MARKER_TEXT)
+    matches!(
+        role,
+        ROLE_BEFORE_TEXT | ROLE_AFTER_TEXT | ROLE_MARKER_TEXT | ROLE_MARKER_SPACE
+    )
+}
+
+/// Whether `role` is an anonymous box inside a pseudo-element (its text, a marker's image) rather
+/// than the pseudo-element itself.
+const fn role_is_content(role: u64) -> bool {
+    role_is_text(role) || role == ROLE_MARKER_IMAGE
 }
 
 /// A materialized pseudo-element: its computed style map plus the generated text (if the
@@ -300,6 +341,9 @@ const fn role_is_text(role: u64) -> bool {
 struct PseudoBox<P> {
     styles: Arc<P>,
     text: Option<String>,
+    /// A marker's image, from `list-style-image`. The text is what shows instead until the image
+    /// has loaded, or when it fails to; the layouter picks one (see `children`).
+    image: Option<Arc<str>>,
 }
 
 /// A paint as an SVG attribute value.
@@ -842,10 +886,10 @@ where
             let (owner, role) = decode_pseudo(id);
             // Text child's parent is its pseudo-element; the pseudo-element's parent is the owner,
             // or the owner's box parent when the owner is `display: contents`.
-            if !role_is_text(role) && self.is_spliced_away(owner) {
+            if !role_is_content(role) && self.is_spliced_away(owner) {
                 return self.parent(owner);
             }
-            return Some(if role_is_text(role) {
+            return Some(if role_is_content(role) {
                 encode_pseudo(owner, PseudoKind::of_role(role).element_role())
             } else {
                 owner
@@ -1134,12 +1178,19 @@ where
         if read.get() {
             self.counter_readers.lock().insert((owner, kind));
         }
-        let text = text?;
+        let image = if kind == PseudoKind::Marker {
+            self.marker_image_url::<C::CssSystem>(owner, content_prop)
+        } else {
+            None
+        };
+        if text.is_none() && image.is_none() {
+            return None;
+        }
 
         // `content: ""` (and any all-empty result) generates a box but no text child.
-        let text = if text.is_empty() { None } else { Some(text) };
+        let text = text.filter(|text| !text.is_empty());
 
-        Some(Arc::new(PseudoBox { styles, text }))
+        Some(Arc::new(PseudoBox { styles, text, image }))
     }
 
     /// The cascaded properties of a pseudo-element, computed; `None` when it has none, which
@@ -1206,6 +1257,15 @@ where
             0
         };
         list_marker::marker_text(list_style_type, value)
+    }
+
+    /// The marker image of a list item's marker: its `list-style-image`, which only a marker
+    /// whose `content` is `normal` shows (css-lists-3 §3.3).
+    fn marker_image_url<S: CssSystem>(&self, owner: NodeId, content: Option<&S::Property>) -> Option<Arc<str>> {
+        if content.is_some_and(|content| content.as_string() != Some("normal")) {
+            return None;
+        }
+        self.cached_computed_style(owner).inherited.list_style_image.clone()
     }
 
     /// Whether the document's counters have been resolved since the last restyle.
@@ -1366,9 +1426,10 @@ where
         if is_pseudo_id(raw) {
             let (owner, role) = decode_pseudo(id);
             let kind = PseudoKind::of_role(role);
-            if role_is_text(role) {
+            if role_is_content(role) {
                 // Generated text has no style of its own; it inherits from the pseudo-element
-                // that generated it, exactly as a real text node does from its element.
+                // that generated it, exactly as a real text node does from its element. So does
+                // a marker's image, which is an anonymous box.
                 let parent = self.cached_computed_style(encode_pseudo(owner, kind.element_role()));
                 return ComputedStyle::inherit_from(Some(&parent));
             }
@@ -1879,6 +1940,7 @@ where
                     kind == PseudoKind::Marker && content.is_none_or(|content| content.as_string() == Some("normal"));
                 let generates_box = if marker_default {
                     owner_style.inherited.list_style_type != ListStyleType::None
+                        || owner_style.inherited.list_style_image.is_some()
                 } else {
                     content.is_some_and(content_generates_box::<C::CssSystem>)
                 };
@@ -1939,14 +2001,25 @@ where
         if is_pseudo_id(u64::from(id)) {
             let (owner, role) = decode_pseudo(id);
             // A pseudo-element's only child is its generated text (if any); text nodes are leaves.
-            if role_is_text(role) {
+            // A marker with an image holds both what it shows with the image - the image and a
+            // space (css-lists-3 §3.2) - and the text it shows without; only the layouter knows
+            // whether the image has loaded, so it keeps one of the two.
+            if role_is_content(role) {
                 return Vec::new();
             }
             let kind = PseudoKind::of_role(role);
-            return match self.pseudo_box(owner, kind) {
-                Some(pb) if pb.text.is_some() => vec![encode_pseudo(owner, kind.text_role())],
-                _ => Vec::new(),
+            let Some(pb) = self.pseudo_box(owner, kind) else {
+                return Vec::new();
             };
+            let mut out = Vec::new();
+            if pb.image.is_some() {
+                out.push(encode_pseudo(owner, ROLE_MARKER_IMAGE));
+                out.push(encode_pseudo(owner, ROLE_MARKER_SPACE));
+            }
+            if pb.text.is_some() {
+                out.push(encode_pseudo(owner, kind.text_role()));
+            }
+            return out;
         }
 
         let out = self.box_children(id);
@@ -2001,6 +2074,13 @@ where
 
     fn image_source(&self, id: NodeId) -> Option<crate::common::media::image_source::SelectedImage> {
         crate::common::media::image_source::select_in_document::<C>(&self.doc, id)
+    }
+
+    fn marker_image(&self, id: NodeId) -> Option<Arc<str>> {
+        if !is_marker_image(id) {
+            return None;
+        }
+        self.pseudo_box(decode_pseudo(id).0, PseudoKind::Marker)?.image.clone()
     }
 
     fn selected_option(&self, select: NodeId) -> Option<NodeId> {
@@ -2165,7 +2245,9 @@ where
         // Synthetic pseudo nodes: build a transient Element (the box) or Text (its content).
         if is_pseudo_id(u64::from(id)) {
             let (owner, role) = decode_pseudo(id);
-            let node_type = if role_is_text(role) {
+            let node_type = if role == ROLE_MARKER_SPACE {
+                NodeType::Text(" ".to_string())
+            } else if role_is_text(role) {
                 let text = self
                     .pseudo_box(owner, PseudoKind::of_role(role))
                     .and_then(|pb| pb.text.clone());

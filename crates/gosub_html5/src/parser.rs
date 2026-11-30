@@ -1472,9 +1472,11 @@ mod test {
     }
 
     impl StylesheetSource for RecordingSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             self.asked.lock().extend(urls.iter().cloned());
-            urls.iter().map(|_| Some(b"p { color: red; }".to_vec())).collect()
+            urls.iter()
+                .map(|url| Some((url.clone(), b"p { color: red; }".to_vec())))
+                .collect()
         }
     }
 
@@ -1503,6 +1505,35 @@ mod test {
             r#"<html><head><link rel="stylesheet" href="/a.css"><script>1</script></head><body></body></html>"#,
         );
         assert_eq!(asked, vec!["http://example.test/a.css".to_string()]);
+    }
+
+    /// A sheet a blocking script waited for was fetched from its URL, so a relative `url()` in
+    /// it resolves against that; a `<style>` sheet is not.
+    #[test]
+    fn a_linked_sheet_is_its_own_url_base() {
+        let options = Html5ParserOptions {
+            stylesheets: Some(Arc::new(RecordingSheets::default())),
+            ..Default::default()
+        };
+        let html = r#"<html><head><style>p { color: blue }</style><link rel="stylesheet" href="/a.css"><script>1</script></head><body></body></html>"#;
+        let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(
+            url::Url::parse("http://example.test/page.html").unwrap(),
+        ));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let fetched: Vec<_> = doc
+            .stylesheets()
+            .iter()
+            .map(|sheet| (sheet.url.to_string(), sheet.fetched))
+            .collect();
+        assert_eq!(
+            fetched,
+            [
+                ("http://example.test/page.html#inline".to_string(), false),
+                ("http://example.test/a.css".to_string(), true),
+            ]
+        );
     }
 
     /// `async` and `defer` say the script is not in the way, so nothing waits for it.

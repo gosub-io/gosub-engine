@@ -4,7 +4,7 @@ use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Coordinate, Rect};
 use crate::layouter::box_model::{BoxModel, Edges};
-use crate::layouter::float::float_side;
+use crate::layouter::float::{float_side, position_is_out_of_flow};
 use crate::layouter::taffy::{CellHeight, TaffyLayouter, MAX_LAYOUT_DEPTH};
 use crate::layouter::{
     CollapsedCellBorders, CollapsedSlot, ElementContext, LayoutElementId, LayoutElementNode, LayoutTree, TableLayer,
@@ -465,22 +465,7 @@ impl TableTree for PipelineTableTree<'_> {
     }
 
     fn table_role(&self, id: DomNodeId) -> TableRole {
-        let style = self.doc.computed_style(id);
-        if !style.has(Prop::Display) {
-            return TableRole::Other;
-        }
-        match style.box_group.display {
-            Display::Table | Display::InlineTable => TableRole::Table,
-            Display::TableCaption => TableRole::Caption,
-            Display::TableColumnGroup => TableRole::ColumnGroup,
-            Display::TableColumn => TableRole::Column,
-            Display::TableRowGroup => TableRole::RowGroup,
-            Display::TableHeaderGroup => TableRole::HeaderGroup,
-            Display::TableFooterGroup => TableRole::FooterGroup,
-            Display::TableRow => TableRole::Row,
-            Display::TableCell => TableRole::Cell,
-            _ => TableRole::Other,
-        }
+        table_role(self.doc, id)
     }
 
     fn css_length(&self, id: DomNodeId, prop: CssProp) -> CssLength {
@@ -705,62 +690,13 @@ impl TableTree for PipelineTableTree<'_> {
     /// `middle` on rows/sections, so the browser default falls out of the walk.
     /// `baseline` (and the inline-only keywords) approximate as Top.
     fn vertical_align(&self, id: DomNodeId) -> VerticalAlign {
-        use gosub_interface::style::VerticalAlign as CssVerticalAlign;
-        let mut cur = Some(id);
-        while let Some(node) = cur {
-            let style = self.doc.computed_style(node);
-            if style.has(Prop::VerticalAlign) {
-                match style.box_group.vertical_align {
-                    CssVerticalAlign::Top => return VerticalAlign::Top,
-                    CssVerticalAlign::Middle => return VerticalAlign::Middle,
-                    CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
-                    // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
-                    // as baseline.
-                    CssVerticalAlign::Baseline
-                    | CssVerticalAlign::TextTop
-                    | CssVerticalAlign::TextBottom
-                    | CssVerticalAlign::Sub
-                    | CssVerticalAlign::Super => return VerticalAlign::Baseline,
-                    // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
-                    CssVerticalAlign::Other => {}
-                }
-            }
-            if self.table_role(node) == TableRole::Table {
-                break;
-            }
-            cur = self.doc.parent(node);
-        }
-        VerticalAlign::Top
+        vertical_align(self.doc, id)
     }
 
     fn cell_baseline(&mut self, id: DomNodeId) -> Option<f64> {
         let &layout_id = self.dom_to_layout.get(&id)?;
         let cell_top = self.layout_tree.arena.get(&layout_id)?.box_model.border_box.y;
-
-        // First text element in the cell's subtree, in tree order = the first in-flow
-        // line box (nested tables excluded - their baselines don't propagate here).
-        fn first_text(tree: &LayoutTree, id: LayoutElementId, doc: &dyn PipelineDocument) -> Option<LayoutElementId> {
-            let el = tree.arena.get(&id)?;
-            if matches!(el.context, ElementContext::Text(_)) {
-                return Some(id);
-            }
-            if is_table_box(doc, el.dom_node_id) {
-                return None;
-            }
-            for &c in &el.children {
-                if let Some(hit) = first_text(tree, c, doc) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        let text_id = first_text(self.layout_tree, layout_id, self.doc)?;
-        let text_el = self.layout_tree.arena.get(&text_id)?;
-        let ElementContext::Text(ref ctx) = text_el.context else {
-            return None;
-        };
-        let ascent = self.layouter.first_line_ascent(&ctx.text, &ctx.font_info)?;
-        Some((text_el.box_model.content_box.y - cell_top) + f64::from(ascent))
+        Some(first_line_baseline(self.layouter, self.layout_tree, self.doc, layout_id)? - cell_top)
     }
 
     fn cell_intrinsic_widths(&mut self, id: DomNodeId) -> (f64, f64) {
@@ -1371,4 +1307,272 @@ fn is_caption_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
 /// wherever it is asked.
 fn borders_collapse(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
     doc.computed_style(id).inherited.border_collapse == gosub_interface::style::BorderCollapse::Collapse
+}
+
+/// What `id` is in a table (css-tables-3 §2.1), by its computed `display`.
+fn table_role(doc: &dyn PipelineDocument, id: DomNodeId) -> TableRole {
+    let style = doc.computed_style(id);
+    if !style.has(Prop::Display) {
+        return TableRole::Other;
+    }
+    match style.box_group.display {
+        Display::Table | Display::InlineTable => TableRole::Table,
+        Display::TableCaption => TableRole::Caption,
+        Display::TableColumnGroup => TableRole::ColumnGroup,
+        Display::TableColumn => TableRole::Column,
+        Display::TableRowGroup => TableRole::RowGroup,
+        Display::TableHeaderGroup => TableRole::HeaderGroup,
+        Display::TableFooterGroup => TableRole::FooterGroup,
+        Display::TableRow => TableRole::Row,
+        Display::TableCell => TableRole::Cell,
+        _ => TableRole::Other,
+    }
+}
+
+/// The first row of table `id` in the order lattice lays the rows out: the first header group
+/// goes to the top and the first footer group to the bottom, the other groups and bare rows stay
+/// in source order (css-tables-3 §3.2). Not the topmost box: `position: relative` moves a row on
+/// screen and leaves it where it was in the table. `None` for a table without a row.
+///
+/// The document already wraps what is not a table part in anonymous rows and cells, so those
+/// are found like any other.
+fn first_row(doc: &dyn PipelineDocument, id: DomNodeId) -> Option<DomNodeId> {
+    // What lattice gets as the children (see `PipelineTableTree::children`).
+    let children = |id: DomNodeId| {
+        doc.children(id)
+            .into_iter()
+            .filter(|&child| !doc.generates_no_table_box(child))
+    };
+    let first_row_of = |group: DomNodeId| children(group).find(|&child| table_role(doc, child) == TableRole::Row);
+    let (mut header, mut body, mut footer) = (None, None, None);
+    for child in children(id) {
+        match table_role(doc, child) {
+            TableRole::HeaderGroup if header.is_none() => header = Some(first_row_of(child)),
+            TableRole::FooterGroup if footer.is_none() => footer = Some(first_row_of(child)),
+            TableRole::Row if body.is_none() => body = Some(Some(child)),
+            TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup if body.is_none() => {
+                body = first_row_of(child).map(Some);
+            }
+            _ => {}
+        }
+    }
+    [header, body, footer].into_iter().flatten().flatten().next()
+}
+
+/// Whether table `id` has a first baseline: that of its first row, which a row only has from its
+/// cells (css-tables-3 §3.10.2). A table without a row, or whose first row has no cell, has none.
+pub(super) fn has_first_baseline(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    first_row(doc, id).is_some_and(|row| {
+        doc.children(row)
+            .into_iter()
+            .any(|child| !doc.generates_no_table_box(child) && table_role(doc, child) == TableRole::Cell)
+    })
+}
+
+/// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
+fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
+    use gosub_interface::style::VerticalAlign as CssVerticalAlign;
+    let mut cur = Some(id);
+    while let Some(node) = cur {
+        let style = doc.computed_style(node);
+        if style.has(Prop::VerticalAlign) {
+            match style.box_group.vertical_align {
+                CssVerticalAlign::Top => return VerticalAlign::Top,
+                CssVerticalAlign::Middle => return VerticalAlign::Middle,
+                CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
+                // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
+                // as baseline.
+                CssVerticalAlign::Baseline
+                | CssVerticalAlign::TextTop
+                | CssVerticalAlign::TextBottom
+                | CssVerticalAlign::Sub
+                | CssVerticalAlign::Super => return VerticalAlign::Baseline,
+                // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
+                CssVerticalAlign::Other => {}
+            }
+        }
+        if table_role(doc, node) == TableRole::Table {
+            break;
+        }
+        cur = doc.parent(node);
+    }
+    // None found: the initial value. An HTML `<td>` inherits `middle` from its row, as the
+    // user-agent sheet says; an anonymous cell, or a `display: table-cell` box, declares nothing.
+    VerticalAlign::Baseline
+}
+
+/// What the first line under a cell starts with, in tree order.
+enum FirstLine {
+    /// A `<br>` before any text: the line is blank, and its block is the one given.
+    Break(DomNodeId),
+    /// Text, or something else on the line; the first text gives the baseline.
+    Content,
+}
+
+/// What the first line in `block`'s subtree starts with, if anything.
+///
+/// A blank line is only reported where its top is known to be the top of `block`'s content and
+/// its height the strut's: the `<br>` is reached through nothing but white space, `display:
+/// contents`, and inlines and blocks that hold it, each inline in the block's own font. Anything
+/// else before it (an image, an empty box, a float, a nested table, an inline in another font)
+/// answers `Content`, which leaves the baseline to the first text as before. So does nesting
+/// deeper than layout goes (`MAX_LAYOUT_DEPTH`).
+fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeId, depth: usize) -> Option<FirstLine> {
+    if depth >= MAX_LAYOUT_DEPTH {
+        return Some(FirstLine::Content);
+    }
+    for child in doc.children(node) {
+        let Some(dom) = doc.get_node_by_id(child) else { continue };
+        match &dom.node_type {
+            NodeType::Text(text) if text.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() => {}
+            NodeType::Text(_) => return Some(FirstLine::Content),
+            NodeType::Element(data) if data.tag_name.eq_ignore_ascii_case("br") => {
+                // One that is not displayed breaks nothing.
+                if doc.computed_style(child).box_group.display != Display::None {
+                    return Some(FirstLine::Break(block));
+                }
+            }
+            NodeType::Element(_) => {
+                let style = doc.computed_style(child);
+                let display = style.box_group.display;
+                // Out of flow, it is not on any line.
+                if display == Display::None || position_is_out_of_flow(doc, child) {
+                    continue;
+                }
+                if float_side(doc, child).is_some() || is_table_box(doc, child) {
+                    return Some(FirstLine::Content);
+                }
+                let inner = match display {
+                    Display::Contents => first_line_start(doc, child, block, depth + 1),
+                    Display::Inline if same_font(doc, child, block) => first_line_start(doc, child, block, depth + 1),
+                    Display::Block | Display::FlowRoot => first_line_start(doc, child, child, depth + 1),
+                    _ => return Some(FirstLine::Content),
+                };
+                match inner {
+                    Some(start) => return Some(start),
+                    // An empty inline or block can still take room on the line or above it.
+                    None if display != Display::Contents => return Some(FirstLine::Content),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether inline `id` sets its line in `block`'s font size and line height, so a line it
+/// holds alone is as tall as the block's strut.
+fn same_font(doc: &dyn PipelineDocument, id: DomNodeId, block: DomNodeId) -> bool {
+    let (own, outer) = (doc.computed_style(id), doc.computed_style(block));
+    own.inherited.font_size == outer.inherited.font_size && own.inherited.line_height == outer.inherited.line_height
+}
+
+/// The baseline of the first line in cell `id`'s subtree, in page coordinates: its first text,
+/// in tree order, or the strut's of a line a `<br>` leaves blank (CSS 2 §10.8.1). Nested tables
+/// are left out; their baselines do not propagate.
+fn first_line_baseline(
+    layouter: &TaffyLayouter,
+    layout_tree: &LayoutTree,
+    doc: &dyn PipelineDocument,
+    id: LayoutElementId,
+) -> Option<f64> {
+    let cell = layout_tree.arena.get(&id)?;
+    if let Some(FirstLine::Break(block)) = first_line_start(doc, cell.dom_node_id, cell.dom_node_id, 0) {
+        // The blank line starts at the top of its block's content.
+        let top = if block == cell.dom_node_id {
+            cell.box_model.content_box.y
+        } else {
+            let block = layouter.dom_to_layout_mapping().get(&block)?;
+            layout_tree.arena.get(block)?.box_model.content_box.y
+        };
+        return Some(top + f64::from(layouter.strut_ascent(doc, block)?));
+    }
+    fn first_text(tree: &LayoutTree, id: LayoutElementId, doc: &dyn PipelineDocument) -> Option<LayoutElementId> {
+        let el = tree.arena.get(&id)?;
+        if matches!(el.context, ElementContext::Text(_)) {
+            return Some(id);
+        }
+        if is_table_box(doc, el.dom_node_id) {
+            return None;
+        }
+        el.children.iter().find_map(|&c| first_text(tree, c, doc))
+    }
+    let text_el = layout_tree.arena.get(&first_text(layout_tree, id, doc)?)?;
+    let ElementContext::Text(ref ctx) = text_el.context else {
+        return None;
+    };
+    let ascent = layouter.first_line_ascent(&ctx.text, &ctx.font_info)?;
+    Some(text_el.box_model.content_box.y + f64::from(ascent))
+}
+
+/// The first baseline of `table` as lattice placed it, in page coordinates: that of its first
+/// row (css-tables-3 §3.10.2; the caption takes no part). A row's baseline is that of its cells
+/// aligned on the baseline, or with none of those, the bottom content edge of its lowest cell.
+/// `None` for a table without a first baseline (see [`has_first_baseline`]).
+pub(super) fn table_first_baseline(
+    layouter: &TaffyLayouter,
+    layout_tree: &LayoutTree,
+    table: LayoutElementId,
+) -> Option<f64> {
+    let doc = &*layout_tree.render_tree.doc;
+    let table = layout_tree.arena.get(&table)?.dom_node_id;
+    let row = layouter.dom_to_layout_mapping().get(&first_row(doc, table)?)?;
+    let row = layout_tree.arena.get(row)?;
+    let mut baseline: Option<f64> = None;
+    let mut lowest: Option<f64> = None;
+    for cell in row.children.iter().filter_map(|id| layout_tree.arena.get(id)) {
+        if table_role(doc, cell.dom_node_id) != TableRole::Cell {
+            continue;
+        }
+        let content = cell.box_model.content_box;
+        let bottom = content.y + content.height;
+        lowest = Some(lowest.map_or(bottom, |b| b.max(bottom)));
+        if vertical_align(doc, cell.dom_node_id) == VerticalAlign::Baseline {
+            let cell_baseline = first_line_baseline(layouter, layout_tree, doc, cell.id).unwrap_or(bottom);
+            baseline = Some(baseline.map_or(cell_baseline, |b| b.max(cell_baseline)));
+        }
+    }
+    baseline.or(lowest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::document::pipeline_doc::GosubDocumentAdapter;
+    use gosub_css3::system::Css3System;
+    use gosub_html5::document::document_impl::DocumentImpl;
+    use gosub_html5::parser::Html5Parser;
+    use gosub_interface::config::ModuleConfiguration;
+    use gosub_interface::css3::CssSystem as _;
+    use gosub_interface::document::Document as _;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Config;
+
+    impl ModuleConfiguration for Config {
+        type CssSystem = Css3System;
+        type Document = DocumentImpl<Self>;
+        type HtmlParser = Html5Parser<'static, Self>;
+    }
+
+    /// The walk for a blank first line goes no deeper than layout does: a `<br>` nested past
+    /// `MAX_LAYOUT_DEPTH` blocks is not taken for the cell's first line.
+    #[test]
+    fn the_blank_line_walk_stops_where_layout_does() {
+        let nested = |depth: usize| {
+            let html = format!(
+                r#"<table><tr><td id="cell">{}<br>first{}</td></tr></table>"#,
+                "<div>".repeat(depth),
+                "</div>".repeat(depth)
+            );
+            let mut doc = gosub_html5::html_compile::<Config>(&html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            let cell = doc.node_by_named_id("cell").expect("the cell");
+            let a = GosubDocumentAdapter::<Config>::new(std::sync::Arc::new(doc));
+            first_line_start(&a, cell, cell, 0)
+        };
+        assert!(matches!(nested(3), Some(FirstLine::Break(_))));
+        assert!(matches!(nested(MAX_LAYOUT_DEPTH + 10), Some(FirstLine::Content)));
+    }
 }

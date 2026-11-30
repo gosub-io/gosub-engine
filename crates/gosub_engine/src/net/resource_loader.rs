@@ -31,6 +31,18 @@ pub struct LoadedResource {
     /// callers are expected to sniff rather than trust it.
     pub content_type: Option<String>,
     pub body: bytes::Bytes,
+    /// Where the response came from after any redirect; `None` when that is the URL asked for.
+    pub final_url: Option<Url>,
+}
+
+/// A subresource as the stylesheet, script and web-font paths take it.
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    /// Where the bytes came from in the end, after any redirect. A stylesheet's relative URLs
+    /// resolve against this, not against the URL that was asked for.
+    pub url: String,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
 }
 
 impl LoadedResource {
@@ -95,13 +107,15 @@ pub trait ResourceLoader: Send + Sync + fmt::Debug {
     }
 
     /// [`load`](Self::load), reduced to what the stylesheet and web-font paths
-    /// consume: the bytes and their content type, or nothing.
-    fn fetch(&self, url: &str, kind: ResourceKind) -> Option<(Option<String>, Vec<u8>)> {
+    /// consume, or nothing.
+    fn fetch(&self, url: &str, kind: ResourceKind) -> Option<Fetched> {
         let url = Url::parse(url).ok()?;
         match self.load(&url, kind) {
-            Ok(resource) if resource.is_ok() && !resource.body.is_empty() => {
-                Some((resource.content_type, resource.body.to_vec()))
-            }
+            Ok(resource) if resource.is_ok() && !resource.body.is_empty() => Some(Fetched {
+                url: resource.final_url.unwrap_or(url).into(),
+                content_type: resource.content_type,
+                bytes: resource.body.to_vec(),
+            }),
             Ok(resource) => {
                 log::warn!("{url} returned status {}", resource.status);
                 None

@@ -301,6 +301,12 @@ pub struct CssStylesheet {
     /// came from, and on a page of a few thousand elements that was a few hundred thousand
     /// copies of the same string.
     pub url: std::sync::Arc<str>,
+    /// Whether the sheet was fetched from [`Self::url`] (a `<link>`), so a relative `url()` in
+    /// its own rules resolves against that URL (css-values-4 §4.5.1). A sheet written in the page,
+    /// in a `<style>` or a `style` attribute, resolves against the document's base URL instead,
+    /// `<base href>` included, which only the document knows. `@import`ed rules are always
+    /// fetched; see [`Self::source_url`].
+    pub fetched: bool,
     /// Any issues during parsing of the stylesheet
     pub parse_log: Vec<CssLog>,
     /// What the parser and the converter dropped from this sheet, and why, up to
@@ -369,6 +375,7 @@ impl CssStylesheet {
             origin,
             scope: None,
             url: url.into(),
+            fetched: false,
             parse_log: Vec::new(),
             dropped: Vec::new(),
             imported_from: Vec::new(),
@@ -388,11 +395,22 @@ impl CssStylesheet {
             origin,
             scope: None,
             url: url.into(),
+            fetched: false,
             parse_log: vec![],
             dropped: vec![],
             imported_from: vec![],
             layers: vec![],
             index: parking_lot::RwLock::new(None),
+        }
+    }
+
+    /// The URL of the sheet a rule with [`CssRule::source`] `source` was written in, and whether a
+    /// relative `url()` in it resolves against that URL (see [`Self::fetched`]).
+    #[must_use]
+    pub fn source_url(&self, source: u32) -> (&std::sync::Arc<str>, bool) {
+        match source.checked_sub(1).and_then(|i| self.imported_from.get(i as usize)) {
+            Some(url) => (url, true),
+            None => (&self.url, self.fetched),
         }
     }
 

@@ -1,6 +1,7 @@
 //! The image decoder process: one image, then gone.
 
-use crate::decoder_process::protocol::{FromDecoder, ToDecoder, CHUNK_BYTES, MAX_INTRINSIC_EDGE};
+use crate::decoder_process::protocol::{FromDecoder, NaturalClaim, ToDecoder, CHUNK_BYTES, MAX_INTRINSIC_EDGE};
+use gosub_interface::media_decoder::NaturalSize;
 use gosub_ipc::Endpoint;
 use gosub_render_pipeline::common::media::{
     render_svg_tree_to_image, DecodedMedia, MediaDecoderRegistry, RasterDecoder, SvgDecoder,
@@ -57,10 +58,17 @@ pub fn serve(mut link: Endpoint) -> i32 {
         // broker expects and no conversion is needed here.
         Ok(DecodedMedia::Raster(image)) => {
             let intrinsic = (image.intrinsic_width(), image.intrinsic_height());
-            return send_raster(&mut link, image.width(), image.height(), intrinsic, image.as_raw());
+            return send_raster(
+                &mut link,
+                image.width(),
+                image.height(),
+                intrinsic,
+                None,
+                image.as_raw(),
+            );
         }
         // A tree cannot cross the boundary: pixels at the intrinsic size do.
-        Ok(DecodedMedia::Vector(tree)) => {
+        Ok(DecodedMedia::Vector(tree, natural)) => {
             let size = tree.size();
             let (w, h) = (size.width().max(1.0), size.height().max(1.0));
             let edge = |v: f32| (v.round() as u32).clamp(1, MAX_INTRINSIC_EDGE);
@@ -68,7 +76,18 @@ pub fn serve(mut link: Endpoint) -> i32 {
             let scale = (MAX_SVG_SIDE / w).min(MAX_SVG_SIDE / h).min(1.0);
             let (w, h) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
             match render_svg_tree_to_image(&tree, w, h) {
-                Some(image) => return send_raster(&mut link, image.width(), image.height(), intrinsic, image.as_raw()),
+                Some(image) => {
+                    // Only an SVG that left a dimension out has less than its intrinsic size to tell.
+                    let natural = (natural.width.is_none() || natural.height.is_none()).then(|| natural_claim(natural));
+                    return send_raster(
+                        &mut link,
+                        image.width(),
+                        image.height(),
+                        intrinsic,
+                        natural,
+                        image.as_raw(),
+                    );
+                }
                 None => FromDecoder::Failed("could not rasterize the SVG".into()),
             }
         }
@@ -82,12 +101,20 @@ pub fn serve(mut link: Endpoint) -> i32 {
 }
 
 /// Send dimensions, then the pixels in bounded pieces, then the terminator.
-fn send_raster(link: &mut Endpoint, width: u32, height: u32, intrinsic: (u32, u32), rgba: &[u8]) -> i32 {
+fn send_raster(
+    link: &mut Endpoint,
+    width: u32,
+    height: u32,
+    intrinsic: (u32, u32),
+    natural: Option<NaturalClaim>,
+    rgba: &[u8],
+) -> i32 {
     let header = FromDecoder::RasterHeader {
         width,
         height,
         intrinsic_width: intrinsic.0.min(MAX_INTRINSIC_EDGE),
         intrinsic_height: intrinsic.1.min(MAX_INTRINSIC_EDGE),
+        natural,
         len: rgba.len() as u64,
     };
     if link.send(&header).is_err() {
@@ -102,4 +129,15 @@ fn send_raster(link: &mut Endpoint, width: u32, height: u32, intrinsic: (u32, u3
         return 1;
     }
     0
+}
+
+/// `natural` held to what the broker accepts: an SVG may declare any size, and is clamped as
+/// its intrinsic size is.
+fn natural_claim(natural: NaturalSize) -> NaturalClaim {
+    let edge = MAX_INTRINSIC_EDGE as f32;
+    NaturalClaim {
+        width: natural.width.map(|v| v.min(edge)),
+        height: natural.height.map(|v| v.min(edge)),
+        ratio: natural.ratio.map(|r| r.clamp(1.0 / edge, edge)),
+    }
 }

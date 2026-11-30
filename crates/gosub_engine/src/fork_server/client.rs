@@ -407,6 +407,7 @@ fn send_shared_resource<M: RenderStream>(link: &mut Endpoint, resource: LoadedRe
                     status: resource.status,
                     content_type: resource.content_type,
                     len: len as u64,
+                    final_url: resource.final_url.map(String::from),
                 },
             )?;
             link.tx.send_fd(std::os::fd::AsRawFd::as_raw_fd(&fd))
@@ -489,7 +490,12 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
                             );
                         }
                         match loaded {
-                            Ok(resource) if resource.body.len() > MAX_IN_BAND_RESOURCE => {
+                            // The URL rides along in the same frame.
+                            Ok(resource)
+                                if resource.body.len()
+                                    + resource.final_url.as_ref().map_or(0, |url| url.as_str().len())
+                                    > MAX_IN_BAND_RESOURCE =>
+                            {
                                 send_shared_resource::<M>(link, resource)?;
                                 continue;
                             }
@@ -497,6 +503,7 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
                                 status: resource.status,
                                 content_type: resource.content_type,
                                 body: resource.body.to_vec(),
+                                final_url: resource.final_url.map(String::from),
                             },
                             Err(LoadError::Pending) => ResourceReply::Pending,
                             Err(e) => ResourceReply::Failed(e.to_string()),
@@ -1889,15 +1896,29 @@ mod tests {
         struct Bodies;
         impl RenderResources for Bodies {
             fn load(&self, url: &url::Url, _: ResourceKind) -> Result<LoadedResource, LoadError> {
+                // As the broker answers a `data:` URL: the bytes, and the URL they came from.
+                if url.scheme() == "data" {
+                    let result = crate::net::types::FetchResult::Buffered {
+                        meta: crate::net::types::FetchResultMeta::synthetic(url.clone()),
+                        body: bytes::Bytes::from(vec![0u8; url.as_str().len() / 4 * 3]),
+                    };
+                    return crate::net::brokered_loader::into_loaded(result, url);
+                }
                 let len = match url.path() {
                     "/in-band" => MAX_IN_BAND_RESOURCE,
-                    "/shared" => MAX_IN_BAND_RESOURCE + 1,
+                    "/shared" | "/redirected-shared" => MAX_IN_BAND_RESOURCE + 1,
+                    "/as-asked" | "/redirected" => 10,
                     _ => gosub_ipc::shm::MAX_BLOB_LEN + 1,
                 };
+                let final_url = url
+                    .path()
+                    .starts_with("/redirected")
+                    .then(|| url::Url::parse(&format!("https://cdn.test{}", url.path())).unwrap());
                 Ok(LoadedResource {
                     status: 200,
                     content_type: Some("image/png".into()),
                     body: bytes::Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>()),
+                    final_url,
                 })
             }
         }
@@ -1930,6 +1951,26 @@ mod tests {
         }
         // Still talking after all three: the exchange survived.
         assert!(ResourceLoader::load(&*loader, &url("/in-band"), ResourceKind::Image { imageset: false }).is_ok());
+
+        // Where each came from in the end crosses the link too, in band or not.
+        let fetched_from = |path: &str| {
+            let fetched = loader.fetch(url(path).as_str(), ResourceKind::Stylesheet);
+            fetched.expect("fetched").url
+        };
+        assert_eq!(fetched_from("/redirected"), "https://cdn.test/redirected");
+        assert_eq!(fetched_from("/redirected-shared"), "https://cdn.test/redirected-shared");
+        assert_eq!(fetched_from("/as-asked"), "https://site.test/as-asked");
+
+        // A `data:` stylesheet whose bytes go in band, though with its URL they would not fit a frame.
+        let data = format!(
+            "data:text/css;base64,{}",
+            "A".repeat(gosub_ipc::MAX_FRAME_LEN as usize * 5 / 8)
+        );
+        let fetched = loader
+            .fetch(&data, ResourceKind::Stylesheet)
+            .expect("a large data: sheet");
+        assert!(fetched.bytes.len() <= MAX_IN_BAND_RESOURCE && fetched.url == data);
+        assert!(ResourceLoader::load(&*loader, &url("/as-asked"), ResourceKind::Stylesheet).is_ok());
 
         drop(loader);
         broker.join().expect("broker thread");
@@ -2221,6 +2262,7 @@ mod tests {
             status: 200,
             content_type: None,
             body: bytes::Bytes::from(vec![0u8; len]),
+            final_url: None,
         })
     }
 

@@ -1,6 +1,7 @@
 use crate::engine::types::{IoChannel, PeekBuf, RequestId};
 use crate::html::{parse_main_document_stream, EngineDocument, RenderConfiguration, ResourceHint};
 use crate::net::req_ref_tracker::REF_REGISTRY;
+use crate::net::resource_loader::Fetched;
 use crate::net::types::{FetchHandle, FetchRequest, FetchResult, FetchResultMeta, Initiator, SubresourceOf};
 use crate::net::{submit_to_io, SharedBody};
 use crate::tab::TabId;
@@ -26,8 +27,8 @@ type SheetBodies = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Receiver<Shee
 /// document order.
 type ScriptBodies = Arc<Mutex<HashMap<String, std::collections::VecDeque<tokio::sync::oneshot::Receiver<SheetBody>>>>>;
 
-/// A fetched stylesheet: its `Content-Type` and its bytes. `None` when it could not be had.
-pub(crate) type SheetBody = Option<(Option<String>, Vec<u8>)>;
+/// A fetched stylesheet, or script or web font. `None` when it could not be had.
+pub(crate) type SheetBody = Option<Fetched>;
 
 /// Hand a fetched stylesheet to the parse waiting for it, or tell the global hand-off what
 /// became of a resource somebody else may be waiting on. Exactly one of the two applies,
@@ -52,8 +53,8 @@ fn deliver(
                 return;
             };
             match body {
-                Some((content_type, bytes)) => {
-                    gosub_shared::subresource::complete(scope, url.as_str(), content_type, bytes)
+                Some(fetched) => {
+                    gosub_shared::subresource::complete(scope, url.as_str(), fetched.content_type, fetched.bytes)
                 }
                 None => gosub_shared::subresource::abandon(scope, url.as_str()),
             }
@@ -391,7 +392,11 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
 
                         let delivered = match rx.await {
                             Ok(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => {
-                                Some((meta.content_type.clone(), body.to_vec()))
+                                Some(Fetched {
+                                    url: meta.final_url.to_string(),
+                                    content_type: meta.content_type.clone(),
+                                    bytes: body.to_vec(),
+                                })
                             }
                             // Anything else -- a non-200, an empty body, a stream we did not
                             // ask for, a cancellation -- leaves nothing to hand on. Say so
@@ -599,7 +604,7 @@ impl ParseSheetGate {
 }
 
 impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
-    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
         // `block_on` from inside a `spawn_blocking` thread, which is allowed precisely
         // because it is not a runtime worker: this thread is meant to sit still. The same
         // call from a worker would deadlock the runtime it is waiting on.
@@ -610,7 +615,7 @@ impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
                 let body = self
                     .body(waiting, url, crate::net::types::ResourceKind::Stylesheet)
                     .await;
-                out.push(body.map(|(_, bytes)| bytes));
+                out.push(body.map(|fetched| (fetched.url, fetched.bytes)));
             }
             out
         })
@@ -621,13 +626,13 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
     fn fetch_blocking(&self, url: &str) -> Option<String> {
         // on the parse's blocking thread, like the stylesheets above
         let waiting = self.scripts.lock().get_mut(url).and_then(|fetches| fetches.pop_front());
-        let (_, bytes) = self.runtime.block_on(self.body(
+        let fetched = self.runtime.block_on(self.body(
             waiting,
             url,
             crate::net::types::ResourceKind::Script { blocking: true },
         ))?;
 
-        Some(script_text(&bytes))
+        Some(script_text(&fetched.bytes))
     }
 }
 
@@ -762,6 +767,8 @@ pub(crate) fn resolve_pending_stylesheets_blocking<C: RenderConfiguration>(
 /// Parse a fetched stylesheet and put it at `position` in the cascade, under the `media`
 /// attribute of the link that asked for it. `false` when there was nothing usable to put there.
 ///
+/// `url` is the one the link asked for; the sheet is parsed as the one it came from in the end.
+///
 /// A sheet that fails to load leaves no gap and no error: the document renders without it,
 /// which is what a browser does and what this code did when the parser fetched them itself.
 fn insert_fetched_sheet<C: RenderConfiguration>(
@@ -774,10 +781,16 @@ fn insert_fetched_sheet<C: RenderConfiguration>(
     use gosub_interface::css3::{CssOrigin, CssSystem};
     use gosub_interface::document::Document as _;
 
-    let Some((content_type, bytes)) = body else {
+    let Some(Fetched {
+        url,
+        content_type,
+        bytes,
+    }) = body
+    else {
         log::warn!("Could not load external stylesheet from {url}");
         return false;
     };
+    let url = url.as_str();
     match content_type {
         Some(ref ct) if !ct.starts_with("text/css") => {
             log::warn!("External stylesheet has unexpected content type: {ct}");
@@ -797,6 +810,7 @@ fn insert_fetched_sheet<C: RenderConfiguration>(
     };
     match <C::CssSystem as CssSystem>::parse_str(&css, config, CssOrigin::Author, url) {
         Ok(mut sheet) => {
+            <C::CssSystem as CssSystem>::set_stylesheet_fetched(&mut sheet);
             if let Some(media) = media {
                 <C::CssSystem as CssSystem>::set_stylesheet_media(&mut sheet, media);
             }
@@ -866,9 +880,11 @@ pub(crate) async fn fetch_subresource_at(
     };
     crate::telemetry::net_load(url, Some(fetch.tab_id), started, result.as_ref());
     match result {
-        Some(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => {
-            Some((meta.content_type.clone(), body.to_vec()))
-        }
+        Some(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => Some(Fetched {
+            url: meta.final_url.to_string(),
+            content_type: meta.content_type.clone(),
+            bytes: body.to_vec(),
+        }),
         _ => None,
     }
 }
@@ -907,7 +923,11 @@ mod tests {
         use gosub_interface::document::Document as _;
 
         let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>x</p>");
-        let body = Some((Some("text/css".to_string()), b"p { color: red; }".to_vec()));
+        let body = Some(Fetched {
+            url: "https://example.org/p.css".into(),
+            content_type: Some("text/css".to_string()),
+            bytes: b"p { color: red; }".to_vec(),
+        });
         assert!(insert_fetched_sheet::<DefaultRenderConfig>(
             &mut doc,
             0,
@@ -917,6 +937,27 @@ mod tests {
         ));
         let rule = &doc.stylesheets()[0].rules[0];
         assert!(!rule.media_matches(&MediaEnvironment::default()));
+    }
+
+    /// A fetched sheet is marked so, so a relative `url()` in it resolves against its own URL.
+    #[test]
+    fn a_fetched_sheet_is_its_own_url_base() {
+        use gosub_interface::document::Document as _;
+
+        let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>x</p>");
+        let body = Some(Fetched {
+            url: "https://example.org/p.css".into(),
+            content_type: Some("text/css".to_string()),
+            bytes: b"p { color: red; }".to_vec(),
+        });
+        assert!(insert_fetched_sheet::<DefaultRenderConfig>(
+            &mut doc,
+            0,
+            "https://example.org/p.css",
+            None,
+            body
+        ));
+        assert!(doc.stylesheets()[0].fetched);
     }
 
     fn test_meta(base: &str) -> FetchResultMeta {
@@ -984,6 +1025,91 @@ mod tests {
         });
 
         (tx, seen_children)
+    }
+
+    /// An IO receiver that answers `/style.css`, `/imp.css` and `deep.css` (wherever it is asked
+    /// for) with a stylesheet, the first two from `https://cdn.example.com/assets/` as if
+    /// redirected there, and records every URL asked for.
+    fn start_redirecting_io() -> (IoChannel, Arc<Mutex<Vec<String>>>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<IoCommand>();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let recorded = asked.clone();
+
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    IoCommand::Fetch { req, reply_tx, .. } => {
+                        recorded.lock().push(req.url.to_string());
+                        let (final_url, css) = match req.url.path() {
+                            "/style.css" => ("https://cdn.example.com/assets/style.css", "p { color: red }"),
+                            "/imp.css" => ("https://cdn.example.com/assets/imp.css", r#"@import "deep.css";"#),
+                            path if path.ends_with("/deep.css") => (req.url.as_str(), "p { color: blue }"),
+                            _ => continue,
+                        };
+                        let mut meta = test_meta(final_url);
+                        meta.content_type = Some("text/css".into());
+                        let _ = reply_tx.send(FetchResult::Buffered {
+                            meta,
+                            body: bytes::Bytes::from(css),
+                        });
+                    }
+                    IoCommand::ShutdownZone { reply_tx, .. } => {
+                        let _ = reply_tx.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (tx, asked)
+    }
+
+    /// A redirected stylesheet is the stylesheet at the URL it was redirected to: its relative
+    /// URLs, and the `@import`s in it, resolve against that one. Through the document scan, a
+    /// script that waits for the sheets before it, and an `@import`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirected_stylesheet_resolves_against_where_it_came_from() {
+        for html in [
+            r#"<link rel="stylesheet" href="/style.css"><p>x</p>"#,
+            r#"<link rel="stylesheet" href="/style.css"><script>1</script><p>x</p>"#,
+            r#"<style>@import "/imp.css";</style><p>x</p>"#,
+        ] {
+            let (io_tx, asked) = start_redirecting_io();
+            let mut pipeline = HtmlPipelineImpl::<DefaultRenderConfig>::new(
+                ZoneId::new(),
+                TabId::new(),
+                io_tx,
+                None,
+                10 * 1024 * 1024,
+                Arc::new(Mutex::new(Default::default())),
+                false,
+            );
+            let (req, handle) = test_request("https://example.com/page.html");
+            let meta = test_meta("https://example.com/page.html");
+            let (doc, _, _) =
+                HtmlPipeline::<DefaultRenderConfig>::parse_bytes(&mut pipeline, req, handle, meta, html.as_bytes())
+                    .await
+                    .expect("parses")
+                    .into_parts();
+            let doc = doc.expect("parsed in-process");
+
+            if html.contains("@import") {
+                let asked = asked.lock().clone();
+                assert!(
+                    asked.iter().any(|url| url == "https://cdn.example.com/assets/deep.css"),
+                    "{html}: asked for {asked:?}"
+                );
+            } else {
+                use gosub_interface::document::Document as _;
+                let urls: Vec<String> = doc
+                    .stylesheets()
+                    .iter()
+                    .filter(|sheet| sheet.fetched)
+                    .map(|sheet| sheet.url.to_string())
+                    .collect();
+                assert_eq!(urls, ["https://cdn.example.com/assets/style.css"], "{html}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
