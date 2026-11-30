@@ -549,10 +549,14 @@ mod tests {
                 "line-height {line_height}: ascent {} where {expected}",
                 shaped.ascent
             );
+            // One run per line: at a zero line-height both lines share a baseline, and one run
+            // must not stand in for both.
             let baselines: Vec<f32> = shaped.runs.iter().map(|run| run.baseline).collect();
+            let first = baselines.iter().position(|b| (b - expected).abs() < 0.01);
+            let second = (0..baselines.len())
+                .find(|&i| Some(i) != first && (baselines[i] - expected - line_height).abs() < 0.01);
             assert!(
-                baselines.iter().any(|b| (b - expected).abs() < 0.01)
-                    && baselines.iter().any(|b| (b - expected - line_height).abs() < 0.01),
+                first.is_some() && second.is_some(),
                 "line-height {line_height}: runs on {baselines:?}, lines on {expected} and {}",
                 expected + line_height
             );
