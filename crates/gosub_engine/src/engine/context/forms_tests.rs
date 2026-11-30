@@ -2005,6 +2005,8 @@ fn dates_are_held_to_their_step() {
 fn a_date_bound_with_whitespace_is_no_bound() {
     assert!(validate(r#"<input id="f" type="date" min=" 2024-02-01" value="2024-01-31">"#).is_ok());
     assert!(validate(r#"<input id="f" type="time" max="09:00 " value="10:00">"#).is_ok());
+    // Nor is a time with a `.` and no fraction a bound.
+    assert!(validate(r#"<input id="f" type="time" min="09:00:30." value="09:00">"#).is_ok());
 }
 
 /// Only the latest submit counts: one that validation stopped leaves no submission behind, and
