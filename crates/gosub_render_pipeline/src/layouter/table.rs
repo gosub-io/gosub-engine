@@ -1441,13 +1441,8 @@ fn first_line_baseline(
         let top = if block == cell.dom_node_id {
             cell.box_model.content_box.y
         } else {
-            layout_tree
-                .arena
-                .values()
-                .find(|el| el.dom_node_id == block)?
-                .box_model
-                .content_box
-                .y
+            let block = layouter.dom_to_layout_mapping().get(&block)?;
+            layout_tree.arena.get(block)?.box_model.content_box.y
         };
         return Some(top + f64::from(layouter.strut_ascent(doc, block)?));
     }
