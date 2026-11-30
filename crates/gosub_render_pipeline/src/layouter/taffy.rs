@@ -1042,12 +1042,14 @@ impl TaffyLayouter {
     /// The table `node`'s first baseline comes from, if it comes from one: where
     /// [`Self::node_baseline`] walks down to, stopped at the table.
     fn baseline_table(&mut self, ctx: &BaselineCtx<'_>, node: TaffyNodeId) -> Option<TaffyNodeId> {
-        if ctx.dom_of.get(&node).is_some_and(|dom| {
-            let style = ctx.doc.computed_style(*dom);
-            style.has(gosub_interface::style::Prop::Display)
+        if let Some(&dom) = ctx.dom_of.get(&node) {
+            let style = ctx.doc.computed_style(dom);
+            if style.has(gosub_interface::style::Prop::Display)
                 && matches!(style.box_group.display, CssDisplay::Table | CssDisplay::InlineTable)
-        }) {
-            return Some(node);
+            {
+                // A table without rows has no baseline; the walk goes on past it.
+                return super::table::has_rows(ctx.doc, dom).then_some(node);
+            }
         }
         if ctx.line_boxes.contains(&node) || self.tree.get_node_context(node).is_some() {
             return None;

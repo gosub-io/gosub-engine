@@ -1340,6 +1340,32 @@ fn an_outside_marker_image_sits_on_a_table_of_empty_cells() {
     }
 }
 
+/// A table with no rows has no baseline, and the item takes its first baseline from what comes
+/// after it: here the next table, whose first row has no baseline-aligned cell, so its baseline
+/// is the bottom of the cell's content (CSS 2 §17.5.3). With no empty table first, the same.
+#[test]
+fn an_outside_marker_image_passes_a_table_without_rows() {
+    let dot = png(12, 10);
+    for empty in [
+        "",
+        r#"<table style="border-spacing: 10px"></table>"#,
+        r#"<table style="border-spacing: 10px"><tbody></tbody></table>"#,
+    ] {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">{empty}<table style="border-spacing: 10px"><tr><td id="cell">first</td></tr></table></li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "cell", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{empty}: image"));
+        let expected = laid.cells[0].y + laid.cells[0].height;
+        assert!(
+            close(image.y + image.height, expected),
+            "{empty}: image bottom {}, expected {expected}; cell {:?}",
+            image.y + image.height,
+            laid.cells[0]
+        );
+    }
+}
+
 /// The marker's own line (its white-space and font) does not move the image off the table's first
 /// baseline: the strut that line gets stays out of the image's box.
 #[test]

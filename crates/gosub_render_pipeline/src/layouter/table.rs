@@ -1329,6 +1329,26 @@ fn table_role(doc: &dyn PipelineDocument, id: DomNodeId) -> TableRole {
     }
 }
 
+/// Whether table `id` has a row: a row in it or in a row group, or anything else that is not a
+/// caption or a column, which gets an anonymous row around it (css-tables-3 §3.4.3).
+pub(super) fn has_rows(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    let generates_a_box = |child: DomNodeId| match doc.get_node_by_id(child).map(|node| node.node_type) {
+        Some(NodeType::Text(text)) => !text.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty(),
+        Some(NodeType::Element(_)) => doc.computed_style(child).box_group.display != Display::None,
+        _ => false,
+    };
+    doc.children(id)
+        .into_iter()
+        .filter(|&child| generates_a_box(child))
+        .any(|child| match table_role(doc, child) {
+            TableRole::Caption | TableRole::Column | TableRole::ColumnGroup => false,
+            TableRole::HeaderGroup | TableRole::FooterGroup | TableRole::RowGroup => {
+                doc.children(child).into_iter().any(generates_a_box)
+            }
+            _ => true,
+        })
+}
+
 /// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
 fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
     use gosub_interface::style::VerticalAlign as CssVerticalAlign;
