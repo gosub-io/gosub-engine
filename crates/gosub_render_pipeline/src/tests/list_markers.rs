@@ -1104,6 +1104,34 @@ fn an_outside_marker_image_sits_on_a_tables_first_baseline() {
     }
 }
 
+/// The first row is the first in table order, where lattice puts it: the first header group at
+/// the top, the first footer group at the bottom. A row that `position: relative` moves above it
+/// on screen does not take its place.
+#[test]
+fn an_outside_marker_image_follows_the_first_row_in_table_order() {
+    let dot = png(12, 10);
+    for rows in [
+        r#"<tr><td id="cell">first</td></tr><tr style="position: relative; top: -60px"><td style="padding-top: 30px">second</td></tr>"#,
+        r#"<tbody><tr><td id="cell">first</td></tr><tr style="position: relative; top: -60px"><td style="padding-top: 30px">second</td></tr></tbody>"#,
+        r#"<tfoot><tr><td>foot</td></tr></tfoot><tbody><tr><td id="cell">first</td></tr></tbody>"#,
+        r#"<tbody><tr><td>body</td></tr></tbody><thead><tr><td id="cell">head</td></tr></thead>"#,
+        r#"<thead></thead><tbody><tr><td id="cell">first</td></tr></tbody>"#,
+    ] {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 90px 0 0 40px; list-style-image: url({dot})"><li id="item"><table style="border-spacing: 10px">{rows}</table></li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "cell", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{rows}: image"));
+        let cell = laid.cells[0];
+        assert!(
+            close(image.y + image.height, cell.y + cell.height),
+            "{rows}: image bottom {}, expected {}",
+            image.y + image.height,
+            cell.y + cell.height
+        );
+    }
+}
+
 /// A table with no text in it still gives the item its first baseline: the bottom of its first
 /// row's lowest cell, not the line after the table.
 #[test]

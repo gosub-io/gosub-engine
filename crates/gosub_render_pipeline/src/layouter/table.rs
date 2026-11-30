@@ -1394,27 +1394,40 @@ pub(super) fn table_first_baseline(
     layout_tree: &LayoutTree,
     table: LayoutElementId,
 ) -> Option<f64> {
-    fn rows(tree: &LayoutTree, doc: &dyn PipelineDocument, id: LayoutElementId, out: &mut Vec<LayoutElementId>) {
-        let Some(el) = tree.arena.get(&id) else { return };
-        for &child in &el.children {
-            let Some(dom) = tree.arena.get(&child).map(|c| c.dom_node_id) else {
-                continue;
-            };
-            match table_role(doc, dom) {
-                TableRole::Row => out.push(child),
-                TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup => rows(tree, doc, child, out),
-                _ => {}
+    let doc = &*layout_tree.render_tree.doc;
+    let first_row = |group: LayoutElementId| {
+        layout_tree.arena.get(&group)?.children.iter().copied().find(|&child| {
+            layout_tree
+                .arena
+                .get(&child)
+                .is_some_and(|row| table_role(doc, row.dom_node_id) == TableRole::Row)
+        })
+    };
+    // The first row in the order lattice lays them out: the first header group goes to the top
+    // and the first footer group to the bottom, the other groups and bare rows stay in source
+    // order (css-tables-3 §3.2). Not the topmost box: `position: relative` moves a row on screen
+    // and leaves it where it was in the table.
+    let (mut header, mut body, mut footer) = (None, None, None);
+    for &child in &layout_tree.arena.get(&table)?.children {
+        let Some(dom) = layout_tree.arena.get(&child).map(|c| c.dom_node_id) else {
+            continue;
+        };
+        match table_role(doc, dom) {
+            TableRole::HeaderGroup if header.is_none() => header = Some(first_row(child)),
+            TableRole::FooterGroup if footer.is_none() => footer = Some(first_row(child)),
+            TableRole::Row if body.is_none() => body = Some(Some(child)),
+            TableRole::RowGroup | TableRole::HeaderGroup | TableRole::FooterGroup if body.is_none() => {
+                body = first_row(child).map(Some);
             }
+            _ => {}
         }
     }
-    let doc = &*layout_tree.render_tree.doc;
-    let mut found = Vec::new();
-    rows(layout_tree, doc, table, &mut found);
-    // The first row on screen: a header group is moved up to the top.
-    let row = found
-        .iter()
-        .filter_map(|id| layout_tree.arena.get(id))
-        .min_by(|a, b| a.box_model.border_box.y.total_cmp(&b.box_model.border_box.y))?;
+    let row = [header, body, footer]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .next()
+        .and_then(|id| layout_tree.arena.get(&id))?;
     let mut baseline: Option<f64> = None;
     let mut lowest: Option<f64> = None;
     for cell in row.children.iter().filter_map(|id| layout_tree.arena.get(id)) {
