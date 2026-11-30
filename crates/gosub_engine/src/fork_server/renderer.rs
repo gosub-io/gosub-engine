@@ -645,16 +645,6 @@ impl<C: RenderConfiguration> RetainedPage<C> {
                 referrer_policy: submission.referrer_policy.map(Into::into),
             });
         }
-        if let Some(report) = self.input.take_invalid_report() {
-            match report.anchor {
-                Some((bounds, anchor)) => effects.push(Effect::Invalid {
-                    bounds: wire_rect(bounds),
-                    anchor: anchor.into(),
-                    message: report.message,
-                }),
-                None => log::warn!("an invalid form control that is not rendered stopped a submit"),
-            }
-        }
         if let Some(request) = self.input.take_picker_request() {
             effects.push(Effect::Picker {
                 kind: request.kind,
@@ -678,6 +668,17 @@ impl<C: RenderConfiguration> RetainedPage<C> {
                 editable: PageInput::focused_editable(self),
                 bounds: focus_after.and_then(|node| self.control_bounds(node)),
             });
+        }
+        // After the focus it moved, as the embedder is told in that order.
+        if let Some(report) = self.input.take_invalid_report() {
+            match report.anchor {
+                Some((bounds, anchor)) => effects.push(Effect::Invalid {
+                    bounds: wire_rect(bounds),
+                    anchor: anchor.into(),
+                    message: report.message,
+                }),
+                None => log::warn!("an invalid form control that is not rendered stopped a submit"),
+            }
         }
         let capture = self.holds_pointer();
         if capture != capture_before {
@@ -1918,6 +1919,12 @@ style=\"width:100px;height:40px\"></body>",
             })
             .collect();
         assert_eq!(invalid, vec![(0.0, 40.0, "Please fill out this field.")]);
+        // The focus the report moved comes first.
+        let focus = effects
+            .iter()
+            .rposition(|e| matches!(e, Effect::Focus { editable: true, .. }));
+        let report = effects.iter().position(|e| matches!(e, Effect::Invalid { .. }));
+        assert!(focus.is_some_and(|focus| Some(focus) < report), "{effects:?}");
         assert_eq!(
             page.interaction_snapshot().focused_node(),
             page.doc.node_by_named_id("f")
