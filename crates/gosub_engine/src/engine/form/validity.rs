@@ -386,8 +386,12 @@ fn step<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId, default: f6
 /// read, and so is the step value made from them, so the two may differ by up to a unit in the
 /// last place of `value` and of `base`, but never by half a step: so far from the step values,
 /// it is off them. A count too large for a double is no mismatch: it cannot be told from a
-/// whole one.
+/// whole one. A step too large for a double (a huge `step` scaled to milliseconds) leaves the
+/// base as the only step value a double reaches.
 fn on_step(value: f64, base: f64, step: f64) -> bool {
+    if step.is_infinite() {
+        return value == base;
+    }
     let steps = step_count(value, base, step);
     if !steps.is_finite() {
         return true;
@@ -430,6 +434,10 @@ fn step_mismatch<C: RenderConfiguration>(
     let step = step(doc, id, default, scale)?;
     if on_step(value, base, step) {
         return None;
+    }
+    if step.is_infinite() {
+        let past = if value > base { f64::INFINITY } else { f64::NEG_INFINITY };
+        return Some((base.min(past), base.max(past), step));
     }
     // Fused, so that a neighbour inside the range of a double is not lost to an overflowing
     // product on the way.

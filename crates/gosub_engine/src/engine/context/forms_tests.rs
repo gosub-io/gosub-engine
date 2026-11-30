@@ -1942,6 +1942,15 @@ fn dates_are_held_to_their_step() {
         ),
         // Without `min`, the step counts from the markup value.
         (r#"<input id="f" type="date" step="2" value="2024-01-02">"#, None),
+        // A step that overflows in milliseconds: the base is still on it, the next day is not.
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="1e308" value="2024-01-01">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="1e308" value="2024-01-02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-01-01."),
+        ),
         // A time steps a minute by default; `step` is in seconds.
         (
             r#"<input id="f" type="time" min="10:00" value="10:35:07">"#,
