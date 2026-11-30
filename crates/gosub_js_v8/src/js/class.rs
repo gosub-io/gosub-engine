@@ -49,8 +49,6 @@ struct Head {
     /// the realm, and so as long as any object made in it can be reached.
     chain: *const [TypeId],
     data: TypeId,
-    /// How many instances the realm had made before this one.
-    serial: u64,
 }
 
 /// The cppgc object behind an instance. Aligned to 16, cppgc's largest alignment, so the
@@ -317,14 +315,10 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     let object = template.instance_template(s.pin()).new_instance(s.pin());
     let object = s.check(object)?;
 
-    let state = s.state();
-    let serial = state.instances.get();
-    state.instances.set(serial + 1);
     let gc = Gc {
         head: Head {
             chain: &*entry.chain,
             data: TypeId::of::<C::Data>(),
-            serial,
         },
         data,
     };
@@ -337,7 +331,61 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     // SAFETY: `TAG` is this crate's, and nothing else in the realm's heap wraps
     unsafe { v8::Object::wrap::<TAG, Gc<C::Data>>(s.pin(), object, &member) };
 
+    take_new_target_prototype(s, object, entry.chain.last().copied())?;
     Ok(object)
+}
+
+/// Made by the class's own constructor native for a JS subclass (`class B extends A`,
+/// `Reflect.construct`), the first instance gets new.target's prototype, as WebIDL's
+/// "internally create a new object implementing the interface" does, or keeps the class's
+/// when new.target's is not an object.
+///
+/// V8 read new.target's prototype before the call, for the receiver, so it is taken from
+/// there and no JS runs. Except when the receiver has `Object.prototype`: V8 also falls back
+/// to that when new.target's prototype is not an object, so it is read again to tell the two
+/// apart. Only then is it read twice.
+fn take_new_target_prototype(
+    s: &mut V8Scope<'_>,
+    object: Local<'_, v8::Object>,
+    class: Option<TypeId>,
+) -> JsResult<()> {
+    let state = s.state();
+    let pending = {
+        let mut constructing = state.constructing.borrow_mut();
+        match constructing.last_mut() {
+            Some(running) if Some(running.class) == class => running.pending.take(),
+            _ => None,
+        }
+    };
+    let Some((receiver, new_target)) = pending else {
+        return Ok(());
+    };
+    let receiver = Local::new(s.pin(), &receiver);
+    let Some(mut prototype) = receiver.get_prototype(s.pin()) else {
+        return Ok(());
+    };
+    let object_prototype = Local::new(s.pin(), &state.object_prototype);
+    if prototype.strict_equals(object_prototype) {
+        let new_target = Local::new(s.pin(), &new_target);
+        let Ok(new_target) = Local::<v8::Object>::try_from(new_target) else {
+            return Ok(());
+        };
+        let key = v8::String::new(s.pin(), "prototype");
+        let key = s.check(key)?;
+        let read = new_target.get(s.pin(), key.into());
+        prototype = s.check(read)?;
+        if !prototype.is_object() {
+            return Ok(());
+        }
+    }
+    if !object
+        .get_prototype(s.pin())
+        .is_some_and(|current| current.strict_equals(prototype))
+    {
+        let set = object.set_prototype(s.pin(), prototype);
+        s.check(set)?;
+    }
+    Ok(())
 }
 
 /// The cppgc object of a wrapper of this crate, read only as far as its head.
@@ -352,19 +400,6 @@ fn gc_of(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>) -> Option<*const Gc
     // SAFETY: every object wrapped under `TAG` holds a `Gc<_>` (`new_instance`), whose head
     // is at the same offset whatever its data
     Some(unsafe { gc.as_ref() })
-}
-
-/// Whether `object` is an instance of `class` itself that `new_instance` made after the
-/// realm's first `first` instances.
-pub(crate) fn made_since(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, class: TypeId, first: u64) -> bool {
-    let Some(gc) = gc_of(s, object) else {
-        return false;
-    };
-    // SAFETY: as in `unwrap`; only the head is read
-    let head = unsafe { &(*gc).head };
-    // SAFETY: the chain is in the realm's class entry, which outlives the object
-    let chain = unsafe { &*head.chain };
-    head.serial >= first && chain.last() == Some(&class)
 }
 
 pub(crate) fn unwrap<'s, C: Class<V8>>(s: &mut V8Scope<'s>, object: Local<'s, v8::Object>) -> Option<&'s C::Data> {

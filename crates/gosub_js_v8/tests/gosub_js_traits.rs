@@ -791,6 +791,27 @@ impl<R: Runtime> Class<R> for Echo {
     };
 }
 
+/// Makes an instance, then calls its argument: constructor steps that run JS.
+fn calling_new<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let instance = s.new_instance::<Calling>(Pt { x: 0.0, y: 0.0 })?;
+    if let Some(f) = s.as_function(args.get(0)) {
+        let this = s.undefined();
+        s.call(f, this, &[])?;
+    }
+    Ok(instance.into())
+}
+
+struct Calling;
+
+impl<R: Runtime> Class<R> for Calling {
+    type Data = Pt;
+    const NAME: &'static str = "Calling";
+    const CONSTRUCTOR: Constructor<R> = Constructor::Native {
+        length: 1,
+        call: calling_new::<R>,
+    };
+}
+
 fn check_classes<R: Runtime>() {
     realm::<R>().enter(|s| {
         for (name, constructor) in [
@@ -801,6 +822,7 @@ fn check_classes<R: Runtime>() {
             ("Unrelated", s.constructor::<Unrelated>().unwrap()),
             ("Point", s.constructor::<Point>().unwrap()),
             ("Echo", s.constructor::<Echo>().unwrap()),
+            ("Calling", s.constructor::<Calling>().unwrap()),
         ] {
             put::<R>(s, name, constructor.into());
         }
@@ -914,6 +936,35 @@ fn check_classes<R: Runtime>() {
             "(() => { const e = new Echo(); \
                return Reflect.construct(Echo, [e], Object) === e && Object.getPrototypeOf(e) === Echo.prototype \
                  && Object.getPrototypeOf(Reflect.construct(Echo, [], Object)) === Object.prototype })()",
+        );
+
+        // new.target's prototype is read once, before the constructor runs: V8 reads it
+        // for the call's receiver
+        check!(
+            s,
+            "(() => { const log = []; \
+               const target = new Proxy(function () {}, { get(t, key) { \
+                 if (key === 'prototype') log.push('prototype'); return Reflect.get(t, key) } }); \
+               const c = Reflect.construct(Calling, [() => log.push('steps')], target); \
+               return log.join() === 'prototype,steps' \
+                 && Object.getPrototypeOf(c) === Reflect.get(target, 'prototype') })()",
+            "(() => { let ran = false; \
+               const target = new Proxy(function () {}, { get() { throw new RangeError('no') } }); \
+               try { Reflect.construct(Calling, [() => { ran = true }], target) } \
+               catch (e) { return e instanceof RangeError && !ran } \
+               return false })()",
+        );
+
+        // new.target's prototype is not an object: the class's
+        check!(
+            s,
+            "(() => { function F() {} F.prototype = 1; \
+               return Object.getPrototypeOf(Reflect.construct(Echo, [], F)) === Echo.prototype })()",
+            "(() => { function F() {} F.prototype = null; \
+               return Object.getPrototypeOf(Reflect.construct(Point, [1, 2], F)) === Point.prototype })()",
+            "Object.getPrototypeOf(Reflect.construct(Echo, [], function () {}.bind(null))) === Echo.prototype",
+            // and Object.prototype when that is what it is
+            "Object.getPrototypeOf(Reflect.construct(Point, [1, 2], Object)) === Object.prototype",
         );
 
         // inheritance: the prototype chain, and unwrap through it

@@ -37,12 +37,22 @@ pub(crate) struct RealmState {
     /// How many natives are running, one inside the other.
     pub(crate) in_callback: Cell<usize>,
     pub(crate) heap: Option<Rc<HeapLimit>>,
-    /// How many instances `new_instance` has made.
-    pub(crate) instances: Cell<u64>,
+    /// For each class constructor running, innermost last: its class, and the call's
+    /// receiver and new.target, until its first instance is made.
+    pub(crate) constructing: RefCell<Vec<Constructing>>,
     /// The classes set up so far, by class id.
     pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
     /// `Reflect.set`, as the realm started with it.
     pub(crate) reflect_set: v8::Global<v8::Function>,
+    /// `Object.prototype`, as the realm started with it.
+    pub(crate) object_prototype: v8::Global<v8::Value>,
+}
+
+/// A class constructor that is running, until its first instance takes new.target's
+/// prototype (`class::new_instance`).
+pub(crate) struct Constructing {
+    pub(crate) class: TypeId,
+    pub(crate) pending: Option<(v8::Global<v8::Object>, v8::Global<v8::Value>)>,
 }
 
 impl RealmState {
@@ -132,9 +142,16 @@ impl V8Realm {
             v8::scope!(let scope, &mut isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
-            reflect_set(scope).map(|f| (v8::Global::new(scope, context), v8::Global::new(scope, f)))
+            let object_prototype = v8::Object::new(scope).get_prototype(scope);
+            reflect_set(scope).zip(object_prototype).map(|(f, object_prototype)| {
+                (
+                    v8::Global::new(scope, context),
+                    v8::Global::new(scope, f),
+                    v8::Global::new(scope, object_prototype),
+                )
+            })
         };
-        let Some((context, reflect_set)) = made else {
+        let Some((context, reflect_set, object_prototype)) = made else {
             return Err(InitError("the realm's context could not be set up".to_owned()));
         };
 
@@ -147,9 +164,10 @@ impl V8Realm {
             id,
             in_callback: Cell::new(0),
             heap,
-            instances: Cell::new(0),
+            constructing: RefCell::new(Vec::new()),
             classes: RefCell::new(HashMap::new()),
             reflect_set,
+            object_prototype,
         }));
         // V8 enters an isolate when it is made. Left here, and entered for each use:
         // another realm on this thread may be used in between.

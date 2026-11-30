@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use gosub_js::{Args, ErrorKind, NativeFn, RawArgs, Scope};
 
-use crate::js::class;
+use crate::js::realm::Constructing;
 use crate::js::scope::V8Scope;
 use crate::js::V8;
 
@@ -140,40 +140,24 @@ pub(crate) fn constructor<'s>(
     let Some(constructor) = constructor_of(args.data()) else {
         return;
     };
-    let new_target = args.new_target();
+    // the first instance of the class made in the native takes new.target's prototype
+    // (`class::new_instance`)
+    let pending = Some((
+        v8::Global::new(s.pin(), args.this()),
+        v8::Global::new(s.pin(), args.new_target()),
+    ));
+    let state = s.state();
+    state.constructing.borrow_mut().push(Constructing {
+        class: constructor.class,
+        pending,
+    });
     let args = Args::new(V8NativeArgs::call(args));
-    let first = s.state().instances.get();
-    let Ok(value) = s.in_native(|s| (constructor.call)(s, &args)) else {
-        return;
-    };
-    // The instance was made with the class's prototype. Made for a JS subclass
-    // (`class B extends A`, `Reflect.construct`), it gets new.target's, as WebIDL's
-    // "internally create a new object implementing the interface" does. Anything else the
-    // constructor returns (an argument, an older instance) is left as it is.
-    if let (Ok(object), Ok(new_target)) = (
-        v8::Local::<v8::Object>::try_from(value),
-        v8::Local::<v8::Object>::try_from(new_target),
-    ) {
-        if !class::made_since(s, object, constructor.class, first) {
-            rv.set(value);
-            return;
-        }
-        let Some(key) = v8::String::new(s.pin(), "prototype") else {
-            return;
-        };
-        let Some(prototype) = new_target.get(s.pin(), key.into()) else {
-            return;
-        };
-        if prototype.is_object()
-            && !object
-                .get_prototype(s.pin())
-                .is_some_and(|current| current.strict_equals(prototype))
-            && object.set_prototype(s.pin(), prototype).is_none()
-        {
-            return;
-        }
+    let result = s.in_native(|s| (constructor.call)(s, &args));
+    // a panic aborts, so this always runs
+    state.constructing.borrow_mut().pop();
+    if let Ok(value) = result {
+        rv.set(value);
     }
-    rv.set(value);
 }
 
 /// The callback of a class without a constructor (WebIDL: no constructor operation).
