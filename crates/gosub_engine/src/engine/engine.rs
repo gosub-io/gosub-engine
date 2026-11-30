@@ -6181,12 +6181,9 @@ mod tests {
         tab.navigate(page("sp")).await.expect("navigate");
         assert_eq!(finished_url(&mut events).await, page("sp"));
         submit_form(&tab, &mut events, &page("sp")).await;
-        assert_eq!(
-            seen.lock().iter().filter(|r| *r == "GET /sp").count(),
-            2,
-            "{:?}",
-            seen.lock()
-        );
+        // A copy: assert_eq! would hold the lock while it formats the message, which locks it again.
+        let requests = seen.lock().clone();
+        assert_eq!(requests.iter().filter(|r| *r == "GET /sp").count(), 2, "{requests:?}");
         let history = tab.history();
         assert!(history.current_entry().is_some_and(|e| !e.post), "{history:?}");
 
