@@ -1488,6 +1488,13 @@ fn check_named<R: Runtime>() {
             s,
             "(Object.defineProperty(shadowed, 'own', { value: 'mine', configurable: true }), shadowed.own === 'mine')"
         );
+        // also once `own` is a supported name
+        s.unwrap::<Bag>(shadowed)
+            .unwrap()
+            .entries
+            .borrow_mut()
+            .push(("own".to_owned(), 2.0));
+        check!(s, "shadowed.own === 'mine'");
 
         let writable = bag::<R, WritableBag>(s, &[("a", 1.0)]);
         put::<R>(s, "wbag", writable.into());
@@ -2078,11 +2085,12 @@ fn check_heap_limit<R: Runtime>() {
     // and when the host's closure panics after it
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         realm.enter(|s| {
-            let _ = s.evaluate(HOARD, &origin("a.js", 0));
+            assert!(s.evaluate(HOARD, &origin("a.js", 0)).is_err());
             panic!("the host gave up");
         })
     }));
-    assert!(unwound.is_err());
+    let payload = unwound.unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"the host gave up"));
     let stopper = terminate_soon::<R>(&realm);
     realm.enter(|s| assert_eq!(ended::<R>(s, "for (;;) {}"), Some(Ended::Requested)));
     assert!(stopper.join().unwrap());
@@ -2355,6 +2363,9 @@ fn entering_a_realm_inside_another_aborts() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(ENTERING), "{stderr}");
     assert!(!status.success());
+    // a panic that unwound out of the nested `enter` is not an abort
+    #[cfg(not(unix))]
+    assert_ne!(status.code(), Some(101), "{stderr}");
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
