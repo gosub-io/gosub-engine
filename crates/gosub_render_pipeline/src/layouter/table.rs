@@ -1385,7 +1385,10 @@ fn first_line_start(doc: &dyn PipelineDocument, node: DomNodeId, block: DomNodeI
             NodeType::Text(text) if text.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() => {}
             NodeType::Text(_) => return Some(FirstLine::Content),
             NodeType::Element(data) if data.tag_name.eq_ignore_ascii_case("br") => {
-                return Some(FirstLine::Break(block));
+                // One that is not displayed breaks nothing.
+                if doc.computed_style(child).box_group.display != Display::None {
+                    return Some(FirstLine::Break(block));
+                }
             }
             NodeType::Element(_) => {
                 let style = doc.computed_style(child);

@@ -1280,6 +1280,19 @@ fn a_blank_first_line_in_a_cell_has_the_struts_baseline() {
     }
 }
 
+/// A `<br>` that is not displayed breaks no line, so it leaves no blank line either: the cell's
+/// baseline is that of the text on its first line, here larger than the cell's own font.
+#[test]
+fn a_hidden_break_leaves_no_blank_first_line() {
+    let span = r#"style="font-size: 40px; line-height: 40px""#;
+    let html = format!(
+        r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px"><li id="item"><table><tr><td style="vertical-align: baseline"><br style="display: none"><span id="one" {span}>first</span></td><td style="vertical-align: baseline"><span id="two" {span}>next</span></td></tr></table></li></ul></body>"#
+    );
+    let one = lay_out(&html, "item", "one", true).text;
+    let two = lay_out(&html, "item", "two", true).text;
+    assert!(close(one.y, two.y), "first {one:?}, next {two:?}");
+}
+
 /// A table with no text in it still gives the item its first baseline: the bottom of its first
 /// row's lowest cell, not the line after the table.
 #[test]
