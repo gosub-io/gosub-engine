@@ -1366,6 +1366,37 @@ fn an_outside_marker_image_passes_a_table_without_rows() {
     }
 }
 
+/// A cell that says nothing about `vertical-align` is on the baseline, its initial value, so the
+/// table's first baseline is its first line's (css-tables-3 §3.10.2). So is the anonymous cell
+/// around what sits in a `display: table` box itself (§2.2.1).
+#[test]
+fn an_outside_marker_image_sits_on_the_first_line_of_a_cell_with_no_vertical_align() {
+    let dot = png(12, 10);
+    let baseline = baseline_below_text_top(16.0, 12, 10);
+    for table in [
+        r#"<div style="display: table"><span id="cell">first</span></div>"#,
+        r#"<div style="display: table; padding: 5px; border: 3px solid"><span id="cell">first</span></div>"#,
+        r#"<div style="display: table"><div style="display: table-cell; padding-top: 9px"><span id="cell">first</span></div></div>"#,
+        // the second cell's deeper baseline moves the first cell's text down to it
+        r#"<div style="display: table"><div style="display: table-row"><div style="display: table-cell"><span id="cell">first</span></div><div style="display: table-cell; font-size: 30px">x</div></div></div>"#,
+        // declared, as inherited from a table that says nothing: the initial value too
+        r#"<div style="display: table"><div style="display: table-cell; vertical-align: inherit"><span id="cell">first</span></div></div>"#,
+    ] {
+        let html = format!(
+            r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">{table}</li></ul></body>"#
+        );
+        let laid = lay_out(&html, "item", "cell", true);
+        let image = laid.image.unwrap_or_else(|| panic!("{table}: image"));
+        let expected = laid.text.y + baseline;
+        assert!(
+            close(image.y + image.height, expected),
+            "{table}: image bottom {}, expected {expected}; text {:?}",
+            image.y + image.height,
+            laid.text
+        );
+    }
+}
+
 /// The marker's own line (its white-space and font) does not move the image off the table's first
 /// baseline: the strut that line gets stays out of the image's box.
 #[test]

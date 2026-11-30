@@ -1376,7 +1376,9 @@ fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
         }
         cur = doc.parent(node);
     }
-    VerticalAlign::Top
+    // None found: the initial value. An HTML `<td>` inherits `middle` from its row, as the
+    // user-agent sheet says; an anonymous cell, or a `display: table-cell` box, declares nothing.
+    VerticalAlign::Baseline
 }
 
 /// What the first line under a cell starts with, in tree order.
