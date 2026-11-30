@@ -9,6 +9,8 @@ use gosub_interface::interaction::InteractionSnapshot;
 use gosub_shared::node::NodeId;
 use url::Url;
 
+pub mod validity;
+
 /// What a form submit navigates to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submission {
@@ -217,13 +219,20 @@ pub fn controls<C: RenderConfiguration>(doc: &EngineDocument<C>, form: NodeId) -
     out
 }
 
-/// The button an Enter key in a text field submits through: the form's first submit button.
+/// The button an Enter key in a text field submits through: the form's first submit button in
+/// tree order, of the controls whose form owner it is (a button elsewhere with `form=` too).
 /// Without one, implicit submission still happens when the form has a single text field.
 pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: NodeId) -> Option<Option<NodeId>> {
     let mut text_fields = 0;
-    let mut stack: Vec<NodeId> = doc.children(form).iter().rev().copied().collect();
+    let mut stack = vec![doc.tree_root(form)];
     while let Some(id) = stack.pop() {
+        if doc.tag_name(id) == Some("template") {
+            continue;
+        }
         stack.extend(doc.children(id).iter().rev());
+        if form_owner(doc, id) != Some(form) {
+            continue;
+        }
         if button_kind(doc, id) == Some(false) {
             return Some(Some(id));
         }

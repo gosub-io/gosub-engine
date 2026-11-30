@@ -301,6 +301,9 @@ pub struct ControlEditState {
     pub anchor: Option<usize>,
     /// First visual row a `<textarea>` shows (the engine keeps the caret inside the view).
     pub scroll: usize,
+    /// The user changed the value (HTML's dirty value flag). Placing the caret does not count;
+    /// only then do the length and bad-input constraints apply to it.
+    pub dirty: bool,
 }
 
 impl ControlEditState {
@@ -310,6 +313,7 @@ impl ControlEditState {
             caret,
             anchor: None,
             scroll: 0,
+            dirty: false,
         }
     }
 

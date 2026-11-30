@@ -674,8 +674,26 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
         );
     }
     let finite = |r: &WireRect| r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+    let finite_anchor = |a: &crate::fork_server::protocol::TileWireAnchor| match a {
+        crate::fork_server::protocol::TileWireAnchor::Sticky(s) => [
+            s.inset_top.unwrap_or(0.0),
+            s.inset_left.unwrap_or(0.0),
+            s.natural_x,
+            s.natural_y,
+            s.natural_w,
+            s.natural_h,
+            s.cage_x,
+            s.cage_y,
+            s.cage_w,
+            s.cage_h,
+        ]
+        .iter()
+        .all(|v| v.is_finite()),
+        _ => true,
+    };
     effects.retain(|effect| match effect {
         Effect::Focus { bounds: Some(b), .. } | Effect::Picker { bounds: b, .. } => finite(b),
+        Effect::Invalid { bounds, anchor, .. } => finite(bounds) && finite_anchor(anchor),
         _ => true,
     });
     for effect in effects.iter_mut() {
@@ -709,6 +727,11 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
                     bound_text(field, MAX_HIT_TEXT);
                     displayable(field);
                 }
+            }
+            // The message carries page text (a `title`, a bound) to the embedder's UI.
+            Effect::Invalid { message, .. } => {
+                bound_text(message, MAX_HIT_TEXT);
+                displayable(message);
             }
             Effect::ClipboardWrite { text } => bound_text(text, MAX_CLIPBOARD_TEXT),
             Effect::Focus { .. } | Effect::Cursor { .. } | Effect::PasteRequested | Effect::Capture { .. } => {}
@@ -2118,6 +2141,54 @@ mod tests {
                 ("#000000", bounds.0, bounds.1, bounds.2),
             ]
         );
+    }
+
+    /// An invalid-form message carries page text (a `title`) to the embedder's UI: bounded,
+    /// no control or bidi characters.
+    #[test]
+    fn invalid_form_messages_are_displayable() {
+        use crate::fork_server::protocol::{Effect, WireRect};
+        let mut effects = vec![Effect::Invalid {
+            bounds: WireRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            anchor: crate::fork_server::protocol::TileWireAnchor::Scroll,
+            message: format!("Please match the requested format: \u{202E}evil{}", "x".repeat(10_000)),
+        }];
+        // A sticky anchor that is not finite would put the box anywhere: the report goes.
+        let sticky = crate::fork_server::protocol::StickyWire {
+            inset_top: Some(f64::NAN),
+            inset_left: None,
+            natural_x: 0.0,
+            natural_y: 0.0,
+            natural_w: 1.0,
+            natural_h: 1.0,
+            cage_x: 0.0,
+            cage_y: 0.0,
+            cage_w: 1.0,
+            cage_h: 1.0,
+        };
+        effects.push(Effect::Invalid {
+            bounds: WireRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            anchor: crate::fork_server::protocol::TileWireAnchor::Sticky(sticky),
+            message: "dropped".into(),
+        });
+        bound_effects(&mut effects).expect("one effect passes");
+        assert_eq!(effects.len(), 1);
+        let Effect::Invalid { message, .. } = &effects[0] else {
+            panic!("unexpected {effects:?}");
+        };
+        assert!(!message.contains('\u{202E}'));
+        assert!(message.len() <= MAX_HIT_TEXT);
+        assert!(message.starts_with("Please match the requested format: evil"));
     }
 
     /// A title reaches the embedder's window: no control or bidi characters.

@@ -2317,6 +2317,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     max,
                     step,
                 }),
+                Ok(Action::Invalid {
+                    bounds,
+                    anchor,
+                    message,
+                }) => {
+                    let bounds =
+                        gosub_render_pipeline::common::geo::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+                    self.report_invalid(bounds, anchor, message);
+                }
                 Ok(Action::ClipboardWrite(text)) => self.send_event(EngineEvent::ClipboardWrite {
                     tab_id: self.tab_id,
                     text,
@@ -2328,7 +2337,79 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
+    /// Tell the embedder why a submit stopped: `bounds` is the control's border box in its
+    /// layer's px, `layer` how that layer moves with the scroll. A control in the flow that is
+    /// not wholly on screen is brought to the middle of it first, as other browsers do: zoomed
+    /// in, the visual viewport moves first and the layout viewport with what is left, as a pan
+    /// does. The box sent is in layout-viewport px, inside the part on screen.
+    fn report_invalid(
+        &mut self,
+        bounds: gosub_render_pipeline::common::geo::Rect,
+        layer: gosub_interface::render::backend::TileAnchor,
+        message: String,
+    ) {
+        use gosub_interface::render::backend::{anchored_tile_pos, TileAnchor};
+        // Where it is drawn now decides whether it is on screen: a sticky control can be in
+        // view far from its spot in the flow. A fixed one is never scrolled to.
+        let (x, y) = anchored_tile_pos(bounds.x, bounds.y, self.scroll_x as f64, self.scroll_y as f64, layer);
+        let (ox, oy) = self.visual.offset();
+        let (vw, vh) = self.visual.size();
+        let shown = |at: f64, size: f64, start: f64, view: f64| at >= start && at + size <= start + view;
+        let to_middle = |at: f64, size: f64, start: f64, view: f64| {
+            if shown(at, size, start, view) {
+                0.0
+            } else {
+                at + size / 2.0 - (start + view / 2.0)
+            }
+        };
+        let on_screen = shown(x, bounds.width, ox, vw) && shown(y, bounds.height, oy, vh);
+        if !on_screen && layer != TileAnchor::Fixed {
+            let (dx, dy) = (to_middle(x, bounds.width, ox, vw), to_middle(y, bounds.height, oy, vh));
+            let (dx, dy) = self.visual.pan(dx, dy);
+            if self.visual.offset() != (ox, oy) {
+                self.report_visual_viewport();
+                self.runtime.dirty = true;
+                self.runtime.render_now = true;
+            }
+            let target = (
+                (self.scroll_x as f64 + dx).round() as i32,
+                (self.scroll_y as f64 + dy).round() as i32,
+            );
+            if target != (self.scroll_x, self.scroll_y) {
+                self.apply_scroll(target.0, target.1);
+            }
+        }
+        let (x, y) = anchored_tile_pos(bounds.x, bounds.y, self.scroll_x as f64, self.scroll_y as f64, layer);
+        let (ox, oy) = self.visual.offset();
+        let left = x.clamp(ox, ox + vw);
+        let top = y.clamp(oy, oy + vh);
+        let right = (x + bounds.width).clamp(left, ox + vw);
+        let bottom = (y + bounds.height).clamp(top, oy + vh);
+        self.send_event(EngineEvent::FormInvalid {
+            tab_id: self.tab_id,
+            x: left as f32,
+            y: top as f32,
+            width: (right - left) as f32,
+            height: (bottom - top) as f32,
+            message,
+        });
+    }
+
     fn run_pending_submission(&mut self) {
+        if let Some(report) = self.context.take_invalid_report() {
+            match report.anchor {
+                Some((bounds, layer)) => {
+                    // The submit gave the control the focus; a renderer process reports that with
+                    // its effects.
+                    self.emit_focus_changed();
+                    self.report_invalid(bounds, layer, report.message);
+                }
+                None => log::warn!(
+                    "Tab[{:?}] an invalid form control that is not rendered stopped a submit",
+                    self.tab_id
+                ),
+            }
+        }
         let Some(sub) = self.context.take_submission() else {
             return;
         };

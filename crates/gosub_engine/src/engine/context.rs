@@ -9,8 +9,8 @@
 use crate::engine::damage::{Damage, DamageLevel};
 use crate::engine::events::{CursorShape, HitTestResponse};
 pub use crate::engine::form::Submission;
-pub use crate::engine::input::PickerRequest;
 use crate::engine::input::{self, InputHost, PageInput};
+pub use crate::engine::input::{InvalidReport, PickerRequest};
 
 /// How long a landed image waits for the next before the page re-renders.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -2795,6 +2795,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// The submission the last click/Enter asked for, if any (consumed).
     pub fn take_submission(&mut self) -> Option<Submission> {
         self.input.take_submission()
+    }
+
+    /// The submit constraint validation stopped since the last call, if any (consumed).
+    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
+        self.input.take_invalid_report()
     }
 
     /// Key press for the focused control: text editing, or Space toggling a checkbox/radio.

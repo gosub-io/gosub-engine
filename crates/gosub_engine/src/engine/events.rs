@@ -962,6 +962,18 @@ pub enum EngineEvent {
         max: Option<String>,
         step: Option<String>,
     },
+    /// A form submit was stopped because a control fails its constraints (`required`,
+    /// `pattern`, `min`, ...). The control has the focus; the shell shows `message` in a
+    /// bubble at its border box (`x`, `y`, `width`, `height`, viewport CSS px, as for
+    /// [`EngineEvent::PickerRequested`]). Nothing is navigated.
+    FormInvalid {
+        tab_id: TabId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        message: String,
+    },
     /// The document's title was learned or changed: `<title>` parsed in-process, or a
     /// renderer process reported one.
     TitleChanged {

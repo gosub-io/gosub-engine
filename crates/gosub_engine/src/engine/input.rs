@@ -19,6 +19,7 @@ use crate::html::{is_text_input, EngineDocument, RenderConfiguration};
 use gosub_interface::document::Document as _;
 use gosub_interface::font_system::FontSystem;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
+use gosub_interface::render::backend::TileAnchor;
 use gosub_render_pipeline::common::document::pipeline_doc::pseudo_owner;
 use gosub_render_pipeline::common::geo::Rect;
 use gosub_render_pipeline::layering::layer::LayerList;
@@ -96,6 +97,17 @@ pub struct PickerRequest {
     pub step: Option<String>,
 }
 
+/// A submit that constraint validation stopped: the control to fix and what is wrong with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidReport {
+    pub node: NodeId,
+    /// The control's border box in its layer's px and how that layer moves with the scroll
+    /// (page px for a control in the flow, viewport px for a fixed one); `None` when no
+    /// invalid control is rendered, which stops the submit with nothing to point at.
+    pub anchor: Option<(Rect, TileAnchor)>,
+    pub message: String,
+}
+
 /// A textarea resize in progress: where the pointer started and the border-box size then.
 #[derive(Debug, Clone, Copy)]
 struct ResizeDrag {
@@ -114,6 +126,8 @@ struct ResizeDrag {
 pub(crate) struct PageInput {
     /// A form submit triggered by the last click/key, for the tab worker to navigate.
     pending_submission: Option<Submission>,
+    /// A submit the form's constraints stopped, for the tab worker to tell the embedder.
+    invalid_report: Option<InvalidReport>,
     /// Range slider being dragged: the input and its layout element (for track geometry).
     drag_range: Option<(NodeId, LayoutElementId)>,
     /// Textarea corner being dragged.
@@ -168,14 +182,22 @@ pub(crate) fn layout_element_of(layer_list: Option<&LayerList>, node: NodeId) ->
         .map(|(id, _)| *id)
 }
 
-/// The border box of `node`'s form control, in document coordinates.
-fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<Rect> {
-    layer_list?
+/// The border box of `node`'s form control in its layer's coordinates, and that layer's anchor:
+/// what turns the box into viewport px for a scroll offset ([`anchored_tile_pos`]).
+fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<(Rect, TileAnchor)> {
+    let layer_list = layer_list?;
+    let (id, el) = layer_list
         .layout_tree
         .arena
+        .iter()
+        .find(|(_, el)| el.dom_node_id == node && matches!(el.context, ElementContext::FormControl(_)))?;
+    let anchor = layer_list
+        .layers
+        .read()
         .values()
-        .find(|el| el.dom_node_id == node && matches!(el.context, ElementContext::FormControl(_)))
-        .map(|el| el.box_model.border_box)
+        .find(|layer| layer.elements.contains(id))
+        .map_or(TileAnchor::Scroll, |layer| layer.anchor);
+    Some((el.box_model.border_box, anchor))
 }
 
 /// A press inside the bottom-right grip of a resizable textarea starts a resize.
@@ -350,7 +372,8 @@ impl PageInput {
         let Some(doc) = host.document() else {
             return false;
         };
-        let anchor = control_anchor(host.layer_list().as_deref(), node).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let anchor =
+            control_anchor(host.layer_list().as_deref(), node).map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |(r, _)| r);
         // Viewport coordinates, like the pointer events the shell sends: it is placing a
         // window over the control, not over the document.
         let (scroll_x, scroll_y) = host.scroll();
@@ -388,8 +411,13 @@ impl PageInput {
         if edit::picker_value(&doc, &ix, node, kind) == next && ix.control_edit_state(node).is_some() {
             return false;
         }
-        host.interaction_mut()
-            .set_edit(node, Some(gosub_interface::document::ControlEditState::new(next, 0)));
+        host.interaction_mut().set_edit(
+            node,
+            Some(gosub_interface::document::ControlEditState {
+                dirty: true,
+                ..gosub_interface::document::ControlEditState::new(next, 0)
+            }),
+        );
         Self::request_repaint(host, node);
         true
     }
@@ -488,10 +516,10 @@ impl PageInput {
         }
         host.interaction_mut().set_edit(
             node,
-            Some(gosub_interface::document::ControlEditState::new(
-                edit::format_number(value),
-                0,
-            )),
+            Some(gosub_interface::document::ControlEditState {
+                dirty: true,
+                ..gosub_interface::document::ControlEditState::new(edit::format_number(value), 0)
+            }),
         );
         Self::request_repaint(host, node);
         true
@@ -525,8 +553,15 @@ impl PageInput {
         self.pending_submission.take()
     }
 
+    /// The submit constraint validation stopped since the last call (consumed).
+    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
+        self.invalid_report.take()
+    }
+
     /// Submit the form owning `control` (a submit button, or a text field on Enter). Nothing
-    /// happens outside a form or without a document URL to resolve against.
+    /// happens outside a form or without a document URL to resolve against. Unless the form
+    /// has `novalidate` or the submitter `formnovalidate`, a control that fails its
+    /// constraints stops the submit: it gets the focus, and the report waits for the worker.
     fn submit<H: InputHost>(&mut self, host: &mut H, control: NodeId, submitter: Option<NodeId>) -> bool {
         let Some(doc) = host.document() else {
             return false;
@@ -537,6 +572,40 @@ impl PageInput {
         let Some(base) = doc.url() else {
             return false;
         };
+        let validate = doc.attribute(form, "novalidate").is_none()
+            && submitter.is_none_or(|s| doc.attribute(s, "formnovalidate").is_none());
+        if validate {
+            let invalid = form::validity::invalid_controls(&doc, &host.interaction_snapshot(), form);
+            if !invalid.is_empty() {
+                // The first one the user can see and focus is the one to fix; one that is not
+                // rendered can take no focus (HTML 6.6.3, focusable area), so with none
+                // rendered the submit stops with nothing focused.
+                let layer_list = host.layer_list();
+                let shown = invalid
+                    .iter()
+                    .find_map(|(node, message)| Some((*node, message, control_anchor(layer_list.as_deref(), *node)?)));
+                let report = match shown {
+                    Some((node, message, anchor)) => {
+                        self.set_focus(host, Some(node), true);
+                        InvalidReport {
+                            node,
+                            anchor: Some(anchor),
+                            message: message.clone(),
+                        }
+                    }
+                    None => InvalidReport {
+                        node: invalid[0].0,
+                        anchor: None,
+                        message: invalid[0].1.clone(),
+                    },
+                };
+                // The latest attempt is the one that counts.
+                self.pending_submission = None;
+                self.invalid_report = Some(report);
+                return true;
+            }
+        }
+        self.invalid_report = None;
         self.pending_submission = form::submission(&doc, &host.interaction_snapshot(), form, submitter, &base);
         self.pending_submission.is_some()
     }

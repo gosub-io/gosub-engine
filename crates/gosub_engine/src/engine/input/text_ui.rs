@@ -78,6 +78,9 @@ impl PageInput {
         if host.document().is_none() {
             return;
         }
+        if state.value != Self::edit_state(host, node).value {
+            state.dirty = true;
+        }
         let ll = host.layer_list();
         if let Some(geo) = layout_element_of(ll.as_deref(), node).and_then(|lei| text_geometry(ll.as_deref(), lei)) {
             if geo.multiline {
