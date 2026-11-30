@@ -245,14 +245,17 @@ impl History {
     }
 
     /// Jump to any navigable entry in the tree (a full history view picking an entry).
-    /// Marks the path from its parent as preferred so a later "forward" retraces it.
+    /// Marks the path to it from the root as preferred so a later "forward" retraces it, also
+    /// past an entry back skips.
     pub fn go_to(&mut self, id: HistoryEntryId) -> Option<HistoryEntryId> {
         let entry = self.entries.get(id.0)?;
         if !entry.navigable {
             return None;
         }
-        if let Some(parent) = entry.parent {
-            self.entries[parent.0].preferred_child = Some(id);
+        let mut node = id;
+        while let Some(parent) = self.entries[node.0].parent {
+            self.entries[parent.0].preferred_child = Some(node);
+            node = parent;
         }
         self.current = Some(id);
         Some(id)
@@ -600,6 +603,26 @@ mod tests {
         assert_eq!(h.go_forward(Some(HistoryEntryId(2))), Some(HistoryEntryId(2)));
         h.go_back();
         assert_eq!(h.go_forward(None), Some(HistoryEntryId(2)));
+    }
+
+    #[test]
+    fn a_jump_past_a_post_answer_keeps_its_branch() {
+        // form -> sent (POST) -> a, and form -> sent2 (POST) -> b, the latter preferred.
+        let mut h = History::default();
+        h.push(u("https://form/"), None);
+        let sent = h.push(u("https://form/sent"), None);
+        h.set_post(sent, true);
+        let a = h.push(u("https://a/"), None);
+        h.go_back();
+        h.go_back();
+        let sent2 = h.push(u("https://form/sent2"), None);
+        h.set_post(sent2, true);
+        h.push(u("https://b/"), None);
+        let (mut h, _) = h.restored();
+        assert_eq!(h.go_to(a), Some(a));
+        // Back skips the POST answer; forward goes the way the jump came.
+        assert_eq!(h.go_back(), Some(HistoryEntryId(0)));
+        assert_eq!(h.go_forward(None), Some(a));
     }
 
     #[test]
