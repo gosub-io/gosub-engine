@@ -669,6 +669,17 @@ impl<C: RenderConfiguration> RetainedPage<C> {
                 bounds: focus_after.and_then(|node| self.control_bounds(node)),
             });
         }
+        // After the focus it moved, as the embedder is told in that order.
+        if let Some(report) = self.input.take_invalid_report() {
+            match report.anchor {
+                Some((bounds, anchor)) => effects.push(Effect::Invalid {
+                    bounds: wire_rect(bounds),
+                    anchor: anchor.into(),
+                    message: report.message,
+                }),
+                None => log::warn!("an invalid form control that is not rendered stopped a submit"),
+            }
+        }
         let capture = self.holds_pointer();
         if capture != capture_before {
             effects.push(Effect::Capture { pointer: capture });
@@ -1853,6 +1864,71 @@ style=\"width:100px;height:40px\"></body>",
         );
         let painted = page.adapter.interaction();
         assert_eq!(painted.control_edit_state(node).map(|s| s.value.as_str()), Some("abc"));
+    }
+
+    /// A submit the form's constraints stop is reported to the broker, not navigated, and the
+    /// control it stopped at has the focus.
+    #[test]
+    fn a_retained_page_reports_an_invalid_form() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<!DOCTYPE html><body style=\"margin:0\"><form action=\"/go\">\
+<input id=\"f\" required style=\"display:block;box-sizing:border-box;width:100px;height:40px\">\
+<button style=\"display:block;width:100px;height:40px\">go</button></form></body>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        page.render(Some((0.0, 0.0)), &known);
+        let mut effects = Vec::new();
+        for event in [
+            InputEvent::PointerDown {
+                x: 50.0,
+                y: 60.0,
+                button: MouseButton::Left,
+            },
+            InputEvent::PointerUp {
+                x: 50.0,
+                y: 60.0,
+                button: MouseButton::Left,
+            },
+        ] {
+            effects.extend(page.input((0.0, 0.0), &known, event).effects);
+        }
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Navigate { .. })),
+            "{effects:?}"
+        );
+        let invalid: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Invalid { bounds, message, .. } => Some((bounds.y, bounds.height, message.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invalid, vec![(0.0, 40.0, "Please fill out this field.")]);
+        // The focus the report moved comes first.
+        let focus = effects
+            .iter()
+            .rposition(|e| matches!(e, Effect::Focus { editable: true, .. }));
+        let report = effects.iter().position(|e| matches!(e, Effect::Invalid { .. }));
+        assert!(focus.is_some_and(|focus| Some(focus) < report), "{effects:?}");
+        assert_eq!(
+            page.interaction_snapshot().focused_node(),
+            page.doc.node_by_named_id("f")
+        );
     }
 
     /// The broker's deferred loader for one image: "not yet" until it has landed.

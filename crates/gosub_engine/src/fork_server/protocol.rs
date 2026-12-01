@@ -387,6 +387,14 @@ pub enum Effect {
         max: Option<String>,
         step: Option<String>,
     },
+    /// A submit stopped by a control that fails its constraints: its border box in its
+    /// layer's CSS px, how that layer moves with the scroll, and the message for
+    /// `EngineEvent::FormInvalid`.
+    Invalid {
+        bounds: WireRect,
+        anchor: TileWireAnchor,
+        message: String,
+    },
     /// The page copied or cut `text` in a text control.
     ClipboardWrite { text: String },
     /// The page wants to paste: the clipboard comes back as

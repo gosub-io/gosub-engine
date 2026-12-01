@@ -33,6 +33,11 @@ pub(crate) enum Action {
         max: Option<String>,
         step: Option<String>,
     },
+    Invalid {
+        bounds: WireRect,
+        anchor: gosub_interface::render::backend::TileAnchor,
+        message: String,
+    },
     ClipboardWrite(String),
     PasteRequested,
     Capture(bool),
@@ -98,6 +103,17 @@ pub(crate) fn action_for(
             min,
             max,
             step,
+        }),
+        // In its layer's px, not the viewport's: the worker scrolls it into view, then bounds
+        // what it reports by the viewport. Non-finite boxes never get here.
+        Effect::Invalid {
+            bounds,
+            anchor,
+            message,
+        } => Ok(Action::Invalid {
+            bounds,
+            anchor: anchor.into(),
+            message,
         }),
         Effect::ClipboardWrite { text } => {
             if !matches!(provenance.chord, ClipboardChord::Copy | ClipboardChord::Cut) {
@@ -225,6 +241,35 @@ mod tests {
         assert!(action_for(write, pointer(), Some(&page()), (800.0, 600.0)).is_err());
         assert!(action_for(Effect::PasteRequested, key("v", CONTROL), Some(&page()), (800.0, 600.0)).is_ok());
         assert!(action_for(Effect::PasteRequested, key("c", CONTROL), Some(&page()), (800.0, 600.0)).is_err());
+    }
+
+    /// The report is in its layer's px: the broker passes a box right of the viewport (a
+    /// wide page) and its anchor on as they are, for the worker to scroll to.
+    #[test]
+    fn an_invalid_form_report_goes_on_as_it_is() {
+        use crate::fork_server::protocol::TileWireAnchor;
+        let bounds = WireRect {
+            x: 1500.0,
+            y: 1580.0,
+            width: 200.0,
+            height: 50.0,
+        };
+        let invalid = Effect::Invalid {
+            bounds,
+            anchor: TileWireAnchor::Fixed,
+            message: "Please fill out this field.".into(),
+        };
+        let Ok(Action::Invalid {
+            bounds: got,
+            anchor,
+            message,
+        }) = action_for(invalid, pointer(), Some(&page()), (800.0, 600.0))
+        else {
+            panic!("a report is always believed");
+        };
+        assert_eq!(got, bounds);
+        assert_eq!(anchor, gosub_interface::render::backend::TileAnchor::Fixed);
+        assert_eq!(message, "Please fill out this field.");
     }
 
     #[test]

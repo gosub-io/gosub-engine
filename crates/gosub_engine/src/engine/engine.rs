@@ -5522,6 +5522,176 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// Zoomed in, an invalid control in the layout viewport but off screen is brought on screen:
+    /// the visual viewport moves (the layout viewport with what is left), and the box sent is
+    /// inside the part on screen.
+    #[tokio::test]
+    async fn an_invalid_control_off_screen_when_zoomed_in_is_brought_on_screen() {
+        zoomed_invalid_report_is_on_screen("margin:1870px 0 0 700px", false).await;
+    }
+
+    /// The same for a fixed control: it belongs to the layout viewport, so the visual viewport
+    /// pans to it, and the layout viewport stays where it is, though the control is too near its
+    /// bottom to be brought to the middle.
+    #[tokio::test]
+    async fn a_fixed_invalid_control_off_screen_when_zoomed_in_is_panned_to() {
+        zoomed_invalid_report_is_on_screen("position:fixed;left:700px;top:2080px", true).await;
+    }
+
+    /// Pinch a phone-sized tab to twice its fitting scale about the middle, press Enter in a
+    /// form whose required field is placed by `place`, and check the report is on screen. With
+    /// `unscrolled`, also check the layout viewport did not scroll: a link at page y 1100 to 1200
+    /// is still at layout-viewport y 1150.
+    async fn zoomed_invalid_report_is_on_screen(place: &str, unscrolled: bool) {
+        use crate::events::{Modifiers, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let place = place.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let place = place.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let field = "display:block;box-sizing:border-box;margin:0;width:200px;height:30px";
+                    let body = format!(
+                        "<html><body style='margin:0'><form action='/go'><input name='q' autofocus style='{field}'><input name='r' required style='{field};{place}'><button>go</button></form><a href='/still' style='position:absolute;left:0;top:1100px;width:980px;height:100px'>still</a><div style='height:5000px'></div></body></html>"
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let backend = TileCompositingBackend {
+            inner: NullBackend::new(),
+            views: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        };
+        let settings = EngineConfig::builder().max_zones(1).build().unwrap();
+        let mut engine: GosubEngine<crate::html::DefaultRenderConfig<TileCompositingBackend>> = GosubEngine::new(
+            Some(settings),
+            Arc::new(backend),
+            Arc::new(DefaultCompositor::default()),
+        );
+        engine
+            .settings()
+            .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
+            .expect("the setting is known");
+        let mut event_rx = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 360,
+            height: 780,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::PageScaleChanged { layout_width: 980, .. }
+            ))
+            .await,
+            "no PageScaleChanged for a 980px layout"
+        );
+        // Twice the fitting scale about the middle: a control at (700, 1870) or (700, 2080) is in
+        // the layout viewport (980 x 2123) but not on screen (offset 245, 531, size 490 x 1062).
+        tab.send(TabCommand::PinchZoom {
+            focus_x: 180.0,
+            focus_y: 390.0,
+            factor: 2.0,
+        })
+        .await
+        .expect("pinch");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::VisualViewportChanged { .. }
+            ))
+            .await,
+            "no VisualViewportChanged for the pinch"
+        );
+        let mut visual = None;
+        let mut report = None;
+        for _ in 0..40 {
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            let seen = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(EngineEvent::VisualViewportChanged {
+                            offset_x,
+                            offset_y,
+                            width,
+                            height,
+                            ..
+                        }) => visual = Some((offset_x, offset_y, width, height)),
+                        Ok(EngineEvent::FormInvalid {
+                            x, y, width, height, ..
+                        }) => return Some((f64::from(x), f64::from(y), f64::from(width), f64::from(height))),
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            if let Ok(Some(seen)) = seen {
+                report = Some(seen);
+                break;
+            }
+        }
+        let (x, y, width, height) = report.expect("no FormInvalid");
+        let (ox, oy, vw, vh) = visual.expect("the visual viewport did not move");
+        assert_eq!((width, height), (200.0, 30.0), "the whole control is on screen");
+        assert!(
+            x >= ox && y >= oy && x + width <= ox + vw && y + height <= oy + vh,
+            "({x}, {y}) is not inside the visual viewport at ({ox}, {oy}), {vw} x {vh}"
+        );
+        if unscrolled {
+            use crate::events::HitTestToken;
+            let scale = 360.0 / vw;
+            tab.send(TabCommand::QueryHitTest {
+                x: ((600.0 - ox) * scale) as f32,
+                y: ((1150.0 - oy) * scale) as f32,
+                token: HitTestToken(7),
+            })
+            .await
+            .expect("hit test");
+            let link = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(EngineEvent::HitTestResult { hit, .. }) = event_rx.recv().await {
+                        return hit.link_url;
+                    }
+                }
+            })
+            .await
+            .expect("no HitTestResult");
+            assert_eq!(
+                link.as_deref(),
+                Some(format!("http://127.0.0.1:{port}/still").as_str()),
+                "the layout viewport scrolled"
+            );
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A 404 still has a source: the status and its body come back, for the embedder to judge.
     #[tokio::test]
     async fn a_source_fetch_answers_an_error_status_with_its_body() {
@@ -8177,6 +8347,179 @@ mod tests {
             EngineEvent::ScriptResult { result, .. } => result,
             other => panic!("expected ScriptResult, got {other:?}"),
         }
+    }
+
+    /// Load `html` in an 800x600 tab, press Enter in its autofocused field, and return the
+    /// `FormInvalid` that comes of it (x, y, width, height, message). A navigation fails the test.
+    async fn invalid_report_for(html: &str) -> (f32, f32, f32, f32, String) {
+        invalid_report_scrolled_to(html, 0).await
+    }
+
+    /// [`invalid_report_for`] with the page scrolled to `scroll_y` before the Enter.
+    async fn invalid_report_scrolled_to(html: &str, scroll_y: i32) -> (f32, f32, f32, f32, String) {
+        invalid_report_and_focus(html, scroll_y).await.0
+    }
+
+    /// The `FormInvalid` an Enter gives and the last `FocusChanged` (focused, editable) before
+    /// it. Nothing may navigate, also for a while after the report.
+    async fn invalid_report_and_focus(
+        html: &str,
+        scroll_y: i32,
+    ) -> ((f32, f32, f32, f32, String), Option<(bool, bool)>) {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        load_html(&tab, &mut events, html).await;
+        if scroll_y != 0 {
+            tab.send(TabCommand::SetScroll { x: 0, y: scroll_y })
+                .await
+                .expect("scroll");
+        }
+        let mut report = None;
+        for _ in 0..40 {
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            let mut focus = None;
+            let seen = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::FormInvalid {
+                            x,
+                            y,
+                            width,
+                            height,
+                            message,
+                            ..
+                        }) => return Some((x, y, width, height, message)),
+                        Ok(EngineEvent::FocusChanged { focused, editable, .. }) => focus = Some((focused, editable)),
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Started { url, .. },
+                            ..
+                        }) => panic!("the form was submitted to {url}"),
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            if let Ok(Some(seen)) = seen {
+                report = Some((seen, focus));
+                break;
+            }
+        }
+        // A submission would come after the report.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) => panic!("the form was submitted to {url}"),
+                    Ok(_) => continue,
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
+        engine.shutdown().await.expect("shutdown");
+        report.expect("no FormInvalid")
+    }
+
+    const FIELD: &str = "display:block;box-sizing:border-box;margin:0;width:200px;height:20px";
+
+    /// Enter in a form whose other field is required and empty: the tab says so with
+    /// `FormInvalid`, at the field, and navigates nowhere.
+    #[tokio::test]
+    async fn an_invalid_form_is_reported_and_not_submitted() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};margin-top:100px;height:30px"><button>go</button></form></body>"#
+        );
+        let report = invalid_report_for(&html).await;
+        assert_eq!(
+            report,
+            (0.0, 120.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// The focus the report moves to the invalid field is told to the shell, before the report:
+    /// it raises the on-screen keyboard for an editable control.
+    #[tokio::test]
+    async fn the_focus_an_invalid_report_moves_is_told() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input type="checkbox" name="c" required><input name="r" required style="{FIELD}"><button>go</button></form></body>"#
+        );
+        let (report, focus) = invalid_report_and_focus(&html, 0).await;
+        assert_eq!(report.4, "Please check this box if you want to proceed.");
+        assert_eq!(focus, Some((true, false)));
+    }
+
+    /// A control below the viewport is scrolled to the middle of it, and the report is where
+    /// it lands: page y 2020, scrolled to 2020 + 15 - 300.
+    #[tokio::test]
+    async fn an_invalid_control_out_of_view_is_scrolled_into_it() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};margin-top:2000px;height:30px"><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let report = invalid_report_for(&html).await;
+        assert_eq!(
+            report,
+            (0.0, 285.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A fixed control is in viewport px whatever the scroll: the page stays where it is and the
+    /// report is where the control is drawn.
+    #[tokio::test]
+    async fn an_invalid_fixed_control_is_reported_where_it_is_drawn() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};position:fixed;top:500px;left:40px;height:30px"><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let report = invalid_report_scrolled_to(&html, 700).await;
+        assert_eq!(
+            report,
+            (40.0, 500.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A sticky control stuck to the top is in view far from its place in the flow: the page
+    /// stays where it is and the report is where the control is drawn.
+    #[tokio::test]
+    async fn an_invalid_sticky_control_is_reported_where_it_is_drawn() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><div style="height:3000px"><input name="r" required style="{FIELD};position:sticky;top:0;height:30px"></div><button>go</button></form></body>"#
+        );
+        let report = invalid_report_scrolled_to(&html, 700).await;
+        assert_eq!(
+            report,
+            (0.0, 0.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A control taller than the viewport: the report is cut to the viewport.
+    #[tokio::test]
+    async fn an_invalid_report_stays_inside_the_viewport() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><textarea name="r" required style="{FIELD};margin-top:1000px;height:1000px"></textarea><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let (x, y, width, height, _) = invalid_report_for(&html).await;
+        assert_eq!((x, y, width, height), (0.0, 0.0, 200.0, 600.0));
     }
 
     /// A multipart form reaches the server as `multipart/form-data` with the boundary its
