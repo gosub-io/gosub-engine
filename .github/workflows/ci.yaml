@@ -317,12 +317,6 @@ jobs:
         with:
           shared-key: native-${{ matrix.os }}-optdeps
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Rerun the V8 build script when its library was not cached
-        # rust-cache keeps target/debug/build/v8 but drops build/gn_out, where that build
-        # script puts librusty_v8.a, so rebuilding the v8 crate would not find the library
-        run: |
-          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
-            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
           tool: nextest
