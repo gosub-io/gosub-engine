@@ -1697,17 +1697,16 @@ fn check_named<R: Runtime>() {
             "Reflect.defineProperty(rwbag, '\\uDC00', { value: 3 }) && rwbag['\\uFFFD'] === 1",
         );
 
-        // Known deviation: V8 lists own keys before the supported names, where
-        // WebIDL wants the names first. A fix changes these.
+        // each key once; the order is the engine's (`named_keys_in_v8_order`)
         let ordered = bag::<R, Bag>(s, &[("n1", 1.0), ("n2", 2.0)]);
         put::<R>(s, "ordered", ordered.into());
         let numbered = bag::<R, Bag>(s, &[("a", 1.0)]);
         put::<R>(s, "numbered", numbered.into());
         check!(
             s,
-            "(ordered.own1 = 1, JSON.stringify(Reflect.ownKeys(ordered)) === '[\"own1\",\"n1\",\"n2\"]')",
+            "(ordered.own1 = 1, JSON.stringify(Reflect.ownKeys(ordered).sort()) === '[\"n1\",\"n2\",\"own1\"]')",
             "(numbered.x = 1, numbered[7] = 1, \
-             JSON.stringify(Reflect.ownKeys(numbered)) === '[\"7\",\"x\",\"a\"]')",
+             JSON.stringify(Reflect.ownKeys(numbered).sort()) === '[\"7\",\"a\",\"x\"]')",
         );
 
         // `names` once for `Object.keys`, not once per name
@@ -2416,6 +2415,25 @@ fn indexed_properties() {
 #[test]
 fn named_properties() {
     check_named::<V8>();
+}
+
+/// Known deviation: V8 lists own keys before the supported names, where WebIDL wants the
+/// names first. A fix changes these.
+#[test]
+fn named_keys_in_v8_order() {
+    type R = V8;
+    realm::<R>().enter(|s| {
+        let ordered = bag::<R, Bag>(s, &[("n1", 1.0), ("n2", 2.0)]);
+        put::<R>(s, "ordered", ordered.into());
+        let numbered = bag::<R, Bag>(s, &[("a", 1.0)]);
+        put::<R>(s, "numbered", numbered.into());
+        check!(
+            s,
+            "(ordered.own1 = 1, JSON.stringify(Reflect.ownKeys(ordered)) === '[\"own1\",\"n1\",\"n2\"]')",
+            "(numbered.x = 1, numbered[7] = 1, \
+             JSON.stringify(Reflect.ownKeys(numbered)) === '[\"7\",\"x\",\"a\"]')",
+        );
+    });
 }
 
 #[test]
