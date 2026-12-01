@@ -548,13 +548,42 @@ fn check_names(members: &[Member], errors: &mut Errors) -> Vec<Clash> {
     clashes
 }
 
-/// The `#[cfg(...)]`s among `attrs`.
+/// The `#[cfg(...)]`s among `attrs`, with a `#[cfg_attr]` that gives one as the `#[cfg]` it
+/// amounts to: `cfg_attr(p, cfg(q))` is `cfg(any(not(p), q))`.
 fn cfgs(attrs: &[Attribute]) -> Vec<Attribute> {
     attrs
         .iter()
-        .filter(|attr| attr.path().is_ident("cfg"))
-        .cloned()
+        .filter_map(|attr| {
+            if attr.path().is_ident("cfg") {
+                return Some(attr.clone());
+            }
+            let condition = cfg_attr_condition(&attr.meta)?;
+            Some(syn::parse_quote!(#[cfg(#condition)]))
+        })
         .collect()
+}
+
+/// Where a `cfg_attr` keeps its item: `None` when it gives no `cfg`, or does not read (that
+/// is left to rustc).
+fn cfg_attr_condition(meta: &syn::Meta) -> Option<TokenStream> {
+    let syn::Meta::List(list) = meta else {
+        return None;
+    };
+    if !list.path.is_ident("cfg_attr") {
+        return None;
+    }
+    let metas = list
+        .parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+        .ok()?;
+    let mut metas = metas.iter();
+    let predicate = metas.next()?;
+    let conditions: Vec<TokenStream> = metas
+        .filter_map(|meta| match meta {
+            syn::Meta::List(cfg) if cfg.path.is_ident("cfg") => Some(cfg.tokens.clone()),
+            _ => cfg_attr_condition(meta),
+        })
+        .collect();
+    (!conditions.is_empty()).then(|| quote::quote! { any(not(#predicate), all(#(#conditions),*)) })
 }
 
 fn same_cfgs(a: &[Attribute], b: &[Attribute]) -> bool {

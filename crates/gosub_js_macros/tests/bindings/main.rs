@@ -768,6 +768,31 @@ mod probe {
         #[constant]
         pub const HIDDEN: u32 = 0;
 
+        #[cfg_attr(test, cfg(not(test)))]
+        #[operation]
+        fn configured_away_by_cfg_attr<R: Runtime>(_this: &ProbeData<R>) -> u32 {
+            0
+        }
+
+        #[cfg_attr(test, cfg(not(test)))]
+        #[attribute]
+        fn hidden_by_cfg_attr<R: Runtime>(_this: &ProbeData<R>) -> u32 {
+            0
+        }
+
+        #[cfg_attr(test, cfg(not(test)))]
+        fn set_hidden_by_cfg_attr<R: Runtime>(_this: &ProbeData<R>, _value: u32) {}
+
+        #[cfg_attr(test, cfg(not(test)))]
+        #[constant]
+        pub const HIDDEN_BY_CFG_ATTR: u32 = 0;
+
+        #[cfg_attr(not(test), cfg(not(test)))]
+        #[operation]
+        fn kept_by_cfg_attr<R: Runtime>(_this: &ProbeData<R>) -> u32 {
+            0
+        }
+
         // one JS name, a different method in each configuration
         #[cfg(test)]
         #[operation(name = "exclusive")]
@@ -842,6 +867,7 @@ fn a_member_is_configured_as_its_rust_method_is() {
             "nullables",
             "with{braces}",
             "same",
+            "keptByCfgAttr",
             "exclusive",
             "configuredIn"
         ]

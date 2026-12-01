@@ -76,9 +76,10 @@
 //!   Overloads (two operations of one name) are an error too; a static and a regular
 //!   operation of one name are not overloads, and are allowed.
 //!
-//! A member under `#[cfg(...)]` is bound only when its method is compiled. A setter
-//! carries the same `#[cfg]`s as its getter. Two members of one name, or two constructors,
-//! under different `#[cfg]`s fail the build only where both are configured in.
+//! A member under `#[cfg(...)]` is bound only when its method is compiled; so is one under
+//! a `#[cfg_attr]` that gives a `#[cfg]`. A setter carries the same `#[cfg]`s as its
+//! getter. Two members of one name, or two constructors, under different `#[cfg]`s fail
+//! the build only where both are configured in.
 //! The arguments of a member take no `#[cfg]`; put it on the method.
 //!
 //! # Methods

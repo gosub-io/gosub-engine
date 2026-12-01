@@ -502,6 +502,38 @@ fn members_of_one_name_clash_only_where_both_are_configured_in() {
 }
 
 #[test]
+fn a_cfg_attr_that_gives_a_cfg_configures_the_binding() {
+    let out = expansion(
+        "",
+        "impl Element { #[cfg_attr(unix, cfg(windows))] #[operation] fn f(&self) {} \
+         #[cfg_attr(unix, cfg(windows))] #[constant] const X: u8 = 1; \
+         #[cfg_attr(unix, cfg_attr(test, cfg(a), cfg(b)))] #[constructor] fn new() -> Self { Element } }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    let gate = "# [cfg (any (not (unix) , all (windows)))]";
+    assert!(out.contains(&format!("{gate} fn op_f")), "{out}");
+    assert!(
+        out.contains(&format!("{gate} :: gosub_js :: Member :: operation (\"f\"")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{gate} :: gosub_js :: Member :: constant (\"X\"")),
+        "{out}"
+    );
+    assert!(
+        out.contains("# [cfg (any (not (unix) , all (any (not (test) , all (a , b)))))] const CONSTRUCTOR"),
+        "{out}"
+    );
+    // one that gives no cfg is not a gate
+    let out = expansion(
+        "",
+        "impl Element { #[cfg_attr(unix, inline)] #[operation] fn f(&self) {} }",
+    );
+    assert!(out.contains("fn op_f"), "{out}");
+    assert!(!out.contains("# [cfg ("), "{out}");
+}
+
+#[test]
 fn constructors_clash_only_where_both_are_configured_in() {
     let out = expansion(
         "",
