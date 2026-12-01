@@ -2253,6 +2253,34 @@ fn check_unreported_slot<R: Runtime + Collect>() {
 /// What the child prints right before the load.
 const LOADING: &str = "loading the unreported slot";
 
+/// A slot stays with the realm that first stored to it, also once emptied: its data is
+/// traced by that realm's collector only. A store from another realm aborts the process.
+/// Run in a child process (see `storing_from_another_realm_aborts`).
+fn check_store_from_another_realm<R: Runtime>() {
+    let mut first = realm::<R>();
+    let (_kept, slot) = first.enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        install::<R>(s, "addListener", 2, add_listener::<R>);
+        let target = eval::<R>(s, "{ const t = makeTarget(); addListener(t, () => 1); t }");
+        let data = target_of::<R>(s, target).unwrap();
+        let slot: *const Traced<R> = &*data.list.borrow()[0];
+        (s.root(target), slot)
+    });
+    // SAFETY: the slot is boxed in the data of the target, which the root keeps alive, and
+    // nothing removes it from the target's list
+    let slot = unsafe { Pin::new_unchecked(&*slot) };
+    first.enter(|s| s.store(slot, None));
+    let mut second = realm::<R>();
+    second.enter(|s| {
+        let value = eval::<R>(s, "() => 2");
+        eprintln!("{STORING}");
+        s.store(slot, Some(value));
+    });
+}
+
+/// What the child prints right before the store.
+const STORING: &str = "storing from the second realm";
+
 #[test]
 fn values() {
     check_values::<V8>();
@@ -2350,6 +2378,7 @@ fn realms() {
 
 const ABORT_PROBE: &str = "GOSUB_JS_ENTER_PROBE";
 const UNREPORTED_PROBE: &str = "GOSUB_JS_UNREPORTED_PROBE";
+const STORE_PROBE: &str = "GOSUB_JS_STORE_PROBE";
 
 /// Why `Trace` and `Traced::new` are unsafe: a slot no `trace` reports is gone after a
 /// collection. Ignored by default, since what a load of freed memory does is up to the
@@ -2415,5 +2444,34 @@ fn entering_a_realm_inside_another_aborts() {
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(6), "{status:?}");
+    }
+}
+
+#[test]
+fn storing_from_another_realm_aborts() {
+    if std::env::var_os(STORE_PROBE).is_some() {
+        check_store_from_another_realm::<V8>();
+        // not reached
+        std::process::exit(0);
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "storing_from_another_realm_aborts",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(STORE_PROBE, "1")
+        .output()
+        .unwrap();
+    let status = output.status;
+    // it got as far as the store, and no further
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(STORING), "{stderr}");
+    assert!(!status.success(), "{stderr}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(6), "{status:?}: {stderr}");
     }
 }

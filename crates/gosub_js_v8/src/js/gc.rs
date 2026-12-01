@@ -15,7 +15,8 @@ use crate::js::V8;
 /// progress, so no two accesses overlap.
 pub struct V8TracedSlot {
     reference: UnsafeCell<v8::TracedReference<v8::Value>>,
-    /// The realm whose isolate the reference is in, 0 while empty.
+    /// The realm that first stored to the slot, 0 before that. Kept once the slot is
+    /// emptied: the data that holds the slot is still traced by that realm only.
     realm: Cell<u64>,
 }
 
@@ -32,15 +33,16 @@ impl V8TracedSlot {
     pub(crate) fn set(&self, scope: &v8::PinScope<'_, '_>, realm: u64, value: Option<v8::Local<'_, v8::Value>>) {
         let current = self.realm.get();
         if current != 0 && current != realm {
-            // the reference belongs to another isolate, which this one cannot reset
+            // the slot is traced by another realm's collector, and what it holds is in
+            // that realm's isolate
             broken("a traced slot was stored to from another realm");
         }
-        self.realm.set(if value.is_some() { realm } else { 0 });
+        self.realm.set(realm);
         // SAFETY: see the type: nothing else reads or writes the reference meanwhile.
         unsafe { (*self.reference.get()).reset(scope, value) }
     }
 
-    /// `None` when empty, or set in another realm.
+    /// `None` when empty, or stored to in another realm.
     pub(crate) fn get<'s>(&self, scope: &v8::PinScope<'s, '_>, realm: u64) -> Option<v8::Local<'s, v8::Value>> {
         if self.realm.get() != realm {
             return None;
