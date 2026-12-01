@@ -83,21 +83,29 @@ impl Console {
         self.printer
     }
 
-    /// Emit an assert message if the condition is true
-    pub fn assert(&mut self, condition: bool, data: &[&dyn fmt::Display]) {
+    /// Emit an assert message and `data` if the condition is false. `first_is_string` says
+    /// whether `data[0]` was a string: a string gets the message as a prefix, anything else
+    /// gets it as an item in front (spec section 1.1.1).
+    pub fn assert(&mut self, condition: bool, data: &[&dyn fmt::Display], first_is_string: bool) {
         if condition {
             return;
         }
 
         let message = "Assertion failed";
 
-        let concat = if data.is_empty() {
-            message.to_string()
-        } else {
-            format!("{}: {}", message, data[0])
-        };
-
-        self.logger(LogLevel::Assert, &[&concat]);
+        match data.split_first() {
+            Some((first, rest)) if first_is_string => {
+                let concat = format!("{message}: {first}");
+                let mut args: Vec<&dyn fmt::Display> = vec![&concat];
+                args.extend_from_slice(rest);
+                self.logger(LogLevel::Assert, &args);
+            }
+            _ => {
+                let mut args: Vec<&dyn fmt::Display> = vec![&message];
+                args.extend_from_slice(data);
+                self.logger(LogLevel::Assert, &args);
+            }
+        }
     }
 
     /// Clears the console output (if possible)
@@ -387,10 +395,10 @@ $",
         let printer = WritablePrinter::new(Rc::clone(&buffer));
         let mut c = Console::new(Box::new(printer));
 
-        c.assert(true, &[&"This assertion asserts"]);
-        c.assert(false, &[&"This assertion does not assert"]);
-        c.assert(true, &[]);
-        c.assert(false, &[]);
+        c.assert(true, &[&"This assertion asserts"], true);
+        c.assert(false, &[&"This assertion does not assert"], true);
+        c.assert(true, &[], false);
+        c.assert(false, &[], false);
 
         let out = buffer.borrow().try_to_string().unwrap();
         assert_eq!(
@@ -398,6 +406,32 @@ $",
             "\
 [assert] Assertion failed: This assertion does not assert\n\
 [assert] Assertion failed\n\
+"
+        );
+    }
+
+    #[test]
+    fn a_failed_assertion_prints_all_its_data() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+
+        c.assert(true, &[&"a", &"b"], true);
+        c.assert(false, &[&"a", &"b"], true);
+        c.assert(false, &[&1, &2], false);
+        c.assert(false, &[&1], false);
+        c.assert(false, &[&"a", &1, &true], true);
+        c.assert(false, &[&"", &"b"], true);
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        assert_eq!(
+            out,
+            "\
+[assert] Assertion failed: a b\n\
+[assert] Assertion failed 1 2\n\
+[assert] Assertion failed 1\n\
+[assert] Assertion failed: a 1 true\n\
+[assert] Assertion failed:  b\n\
 "
         );
     }

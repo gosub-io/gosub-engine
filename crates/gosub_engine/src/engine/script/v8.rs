@@ -323,6 +323,35 @@ mod tests {
     }
 
     #[test]
+    fn console_assert_prints_all_its_data() {
+        assert_eq!(
+            console("console.assert(false, 'a', 'b')"),
+            [line(ConsoleLevel::Error, "Assertion failed: a b")]
+        );
+        assert_eq!(
+            console("console.assert(false, 1, 2)"),
+            [line(ConsoleLevel::Error, "Assertion failed 1 2")]
+        );
+        assert_eq!(
+            console("console.assert(false, 1)"),
+            [line(ConsoleLevel::Error, "Assertion failed 1")]
+        );
+        assert_eq!(
+            console("console.assert(false, Symbol('y'))"),
+            [line(ConsoleLevel::Error, "Assertion failed Symbol(y)")]
+        );
+        assert_eq!(
+            console("console.assert(false, new String('s'))"),
+            [line(ConsoleLevel::Error, "Assertion failed s")]
+        );
+        assert_eq!(
+            console("console.assert(false, { toString() { return 'obj' } }, 'b')"),
+            [line(ConsoleLevel::Error, "Assertion failed obj b")]
+        );
+        assert_eq!(console("console.assert(true, 'a', 'b')"), []);
+    }
+
+    #[test]
     fn console_count_and_count_reset() {
         assert_eq!(
             console("console.count(); console.count('x'); console.count(); console.countReset(); console.count()"),

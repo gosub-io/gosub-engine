@@ -287,6 +287,9 @@ fn check_console<R: Runtime>() {
             // data never makes the call throw: a symbol is its description, a toString that
             // throws is empty text
             "console.assert(false, Symbol('y')), true",
+            // all data is printed; the message is a prefix to a string, an item before anything else
+            "console.assert(false, 'a', 'b'), console.assert(false, 1, 2), true",
+            "console.assert(false, new String('s')), console.assert(false, { toString() { return 'obj' } }, 'b'), true",
             "console.log(Symbol('x'), Symbol(), Symbol.iterator), true",
             "console.log('a', { toString() { throw new RangeError('no') } }, 'b'), true",
             // an undefined that was passed prints, a missing one does not
@@ -314,7 +317,11 @@ fn check_console<R: Runtime>() {
                 "[count] x: 1",
                 "[assert] Assertion failed",
                 "[assert] Assertion failed: x",
-                "[assert] Assertion failed: Symbol(y)",
+                "[assert] Assertion failed Symbol(y)",
+                "[assert] Assertion failed: a b",
+                "[assert] Assertion failed 1 2",
+                "[assert] Assertion failed s",
+                "[assert] Assertion failed obj b",
                 "[log] Symbol(x) Symbol() Symbol(Symbol.iterator)",
                 "[log] a  b",
                 "[log] undefined",

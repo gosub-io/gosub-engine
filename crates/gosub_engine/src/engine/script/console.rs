@@ -22,6 +22,8 @@ struct Arg {
     /// As `String(value)` gives it.
     text: String,
     truthy: bool,
+    /// A string, not a String object: `console.assert` prefixes its message to one.
+    string: bool,
 }
 
 type Method = fn(&mut Console, &[Arg]);
@@ -64,6 +66,7 @@ fn bounded<V: WebValue>(values: &[V]) -> Vec<Arg> {
         args.push(Arg {
             text,
             truthy: value.as_bool().unwrap_or(false),
+            string: value.is_string(),
         });
     }
 
@@ -73,7 +76,9 @@ fn bounded<V: WebValue>(values: &[V]) -> Vec<Arg> {
 const METHODS: &[(&str, Method)] = &[
     ("assert", |console, args| {
         let condition = args.first().is_some_and(|arg| arg.truthy);
-        console.assert(condition, &displays(args.get(1..).unwrap_or_default()));
+        let data = args.get(1..).unwrap_or_default();
+        let first_is_string = data.first().is_some_and(|arg| arg.string);
+        console.assert(condition, &displays(data), first_is_string);
     }),
     ("clear", |console, _| console.clear()),
     ("debug", |console, args| console.debug(&displays(args))),

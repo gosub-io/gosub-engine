@@ -202,8 +202,9 @@ impl ConsoleObject {
         if condition {
             return Ok(());
         }
+        let first_is_string = data.first().is_some_and(|&first| s.kind(first) == ValueKind::String);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.assert(condition, &displays(&data)));
+        self.with(|c| c.assert(condition, &displays(&data), first_is_string));
         Ok(())
     }
 
