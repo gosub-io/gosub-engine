@@ -1718,8 +1718,9 @@ fn check_named<R: Runtime>() {
             .unwrap();
         put::<R>(s, "counted", counted.into());
         NAMES_CALLS.with(|calls| calls.set(0));
-        check!(s, "Object.keys(counted).length === 1000 && counted.k999 === 1");
+        check!(s, "Object.keys(counted).length === 1000");
         assert_eq!(NAMES_CALLS.with(Cell::get), 1);
+        check!(s, "counted.k999 === 1");
     });
 }
 
