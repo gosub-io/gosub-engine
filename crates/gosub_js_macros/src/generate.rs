@@ -352,8 +352,13 @@ fn native(
 
     let ident = &method.ident;
     let turbofish = method.runtime.as_ref().map(|_| quote! { ::<R> });
-    let try_ = method.ret.fallible.then(|| quote! { ? });
-    let call = quote_spanned! {ident.span()=> #ty::#ident #turbofish(#(#call_args),*) #try_ };
+    let call = quote_spanned! {ident.span()=> #ty::#ident #turbofish(#(#call_args),*) };
+    // parse goes by the name `Thrown`; `?` alone would take any error that converts into it
+    let call = if method.ret.fallible {
+        quote_spanned! {ident.span()=> ::core::convert::identity::<::gosub_js::JsResult<_>>(#call)? }
+    } else {
+        call
+    };
 
     let end = match role {
         Role::Constructor => quote! {

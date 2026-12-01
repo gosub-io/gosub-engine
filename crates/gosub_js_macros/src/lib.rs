@@ -131,7 +131,43 @@
 //!   runtime handle (`R::Value<'s>`, `R::Object<'s>`, ...) is returned as it is, an
 //!   `Option` of one as `null` for `None`.
 //!   `Result<T, Thrown>` (`JsResult<T>`) throws on `Err`: return what the scope's `throw_*`
-//!   gave.
+//!   gave. `gosub_js`'s `Thrown`, that is:
+//!
+//!   ```
+//!   # use gosub_js::{Runtime, Trace};
+//!   # use gosub_js_macros::interface;
+//!   pub struct Thrown(gosub_js::Thrown);
+//!   impl From<Thrown> for gosub_js::Thrown {
+//!       fn from(thrown: Thrown) -> Self { thrown.0 }
+//!   }
+//!   pub struct Element;
+//!   # unsafe impl<R: Runtime> Trace<R> for Element { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!
+//!   #[interface]
+//!   impl Element {
+//!       #[operation]
+//!       fn f(&self) -> Result<u32, gosub_js::Thrown> { Ok(1) }
+//!   }
+//!   ```
+//!
+//!   not another one that converts into it:
+//!
+//!   ```compile_fail,E0308
+//!   # use gosub_js::{Runtime, Trace};
+//!   # use gosub_js_macros::interface;
+//!   pub struct Thrown(gosub_js::Thrown);
+//!   impl From<Thrown> for gosub_js::Thrown {
+//!       fn from(thrown: Thrown) -> Self { thrown.0 }
+//!   }
+//!   pub struct Element;
+//!   # unsafe impl<R: Runtime> Trace<R> for Element { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!
+//!   #[interface]
+//!   impl Element {
+//!       #[operation]
+//!       fn f(&self) -> Result<u32, Thrown> { Ok(1) }
+//!   }
+//!   ```
 //! - **Attribute setter**: `fn set_foo(this, value: T)`, returning `()` or `JsResult<()>`.
 //!   A call without the value sets it from `undefined`, as WebIDL says: there is no
 //!   argument count to check, only the receiver.
