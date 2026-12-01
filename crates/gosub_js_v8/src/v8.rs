@@ -37,8 +37,9 @@ static PLATFORM: OnceLock<SharedRef<v8::Platform>> = OnceLock::new();
 static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
 /// Whether `flags`, joined with spaces, ask for `gc()`: one element may hold several flags,
-/// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. `-` and `_`
-/// are the same, and `no` may be followed by either, as in V8.
+/// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. As in V8, a
+/// flag starts with one or two `-`, `-` and `_` are the same, and `no` may be followed by
+/// either.
 ///
 /// V8 may still read the string otherwise: a flag that takes a value takes the next word when
 /// it has no `=`, and `--` or a flag it does not know ends its parse. So when this says yes,
@@ -48,7 +49,11 @@ fn exposes_gc(flags: &[String]) -> bool {
         .iter()
         .flat_map(|flags| flags.split_whitespace())
         .fold(false, |exposed, flag| {
-            let name = flag.trim_start_matches('-');
+            // a word without a `-` is no flag (a value, for V8, or nothing)
+            let Some(name) = flag.strip_prefix('-') else {
+                return exposed;
+            };
+            let name = name.strip_prefix('-').unwrap_or(name);
             let (name, _) = name.split_once('=').unwrap_or((name, ""));
             let (negated, name) = match name.strip_prefix("no") {
                 Some(rest) => (true, rest.strip_prefix(['-', '_']).unwrap_or(rest)),
@@ -379,5 +384,9 @@ mod tests {
         // V8: `--expose-gc-as` implies `--expose-gc`
         assert!(crate::v8::exposes_gc(&flags(&["--expose-gc-as=collect"])));
         assert!(!crate::v8::exposes_gc(&flags(&["--expose-gc-ass"])));
+        assert!(crate::v8::exposes_gc(&flags(&["-expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["---expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["expose-gc"])));
+        assert!(!crate::v8::exposes_gc(&flags(&["--logfile expose-gc"])));
     }
 }
