@@ -409,6 +409,18 @@ mod test {
     }
 
     #[test]
+    fn the_color_scheme_is_light_or_dark() {
+        let cfg = default_config();
+        let key = "renderer.prefers_color_scheme";
+        assert!(cfg.set(key, Setting::String("dark".into())).is_ok());
+        assert!(cfg.set(key, Setting::String("Dark".into())).is_err());
+        assert!(cfg.set(key, Setting::String("sepia".into())).is_err());
+        let info = cfg.get_info(key).unwrap();
+        let labels: Vec<_> = info.choices.iter().map(|c| c.label.as_deref().unwrap()).collect();
+        assert_eq!(labels, ["Light", "Dark"]);
+    }
+
+    #[test]
     fn every_setting_has_a_label() {
         let cfg = default_config();
         for key in cfg.find("*") {

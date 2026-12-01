@@ -373,8 +373,19 @@
       "key": "prefers_color_scheme",
       "type": "s",
       "label": "Preferred color scheme",
+      "values": "light,dark",
       "default": "s:light",
-      "description": "Colour scheme reported to the 'prefers-color-scheme' media feature: 'light' or 'dark'. Any other value is treated as light."
+      "description": "Colour scheme reported to the 'prefers-color-scheme' media feature.",
+      "choices": {
+        "light": {
+          "label": "Light",
+          "description": "Pages get their light colours, and the engine draws its controls light."
+        },
+        "dark": {
+          "label": "Dark",
+          "description": "Pages that support it switch to dark colours, and the engine draws its controls dark."
+        }
+      }
     },
     {
       "key": "prefers_reduced_motion",
