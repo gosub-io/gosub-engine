@@ -1652,11 +1652,13 @@ fn check_named<R: Runtime>() {
             "Reflect.defineProperty(obag, 'own', {}) && obag.own === 'the method'",
             "!Reflect.defineProperty(obag, 'own', { value: 1 }) && obag.own === 'the method'",
         );
-        let sub_overriding = bag::<R, SubOverridingBag>(s, &[("own", 2.0)]);
+        let sub_overriding = bag::<R, SubOverridingBag>(s, &[("item", 1.0), ("own", 2.0)]);
         put::<R>(s, "sobag", sub_overriding.into());
         check!(
             s,
-            "Reflect.defineProperty(sobag, 'own', {}) && sobag.own === 'the method'"
+            // the parent's named properties, which shadow the prototype's
+            "sobag.item === 1 && Object.keys(sobag).includes('item')",
+            "Reflect.defineProperty(sobag, 'own', {}) && sobag.own === 'the method'",
         );
 
         // the named setter runs for a name the prototype has, which still wins on reads
