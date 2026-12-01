@@ -142,7 +142,55 @@ fn data_whose_to_string_throws_prints_as_empty_text() {
     assert!(call(&mut s, console, "assert", &[Val::Bool(false), bad]));
     assert!(call(&mut s, console, "table", &[bad]));
     assert_eq!(s.error_message(), None);
-    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed: ", "[log] "]);
+    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed", "[log] "]);
+}
+
+#[test]
+fn a_failed_assertion_prints_all_its_data() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let a = s.str("a");
+    let b = s.str("b");
+    let empty = s.str("");
+    assert!(call(&mut s, console, "assert", &[Val::Bool(true), a, b]));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), a, b]));
+    assert!(call(
+        &mut s,
+        console,
+        "assert",
+        &[Val::Bool(false), a, Val::Num(1.0), Val::Bool(true)]
+    ));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), empty, b]));
+    assert_eq!(
+        *lines.borrow(),
+        [
+            "[assert] Assertion failed: a b",
+            "[assert] Assertion failed: a 1 true",
+            "[assert] Assertion failed:  b",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_assertion_puts_its_message_before_data_that_is_no_string() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    assert!(call(
+        &mut s,
+        console,
+        "assert",
+        &[Val::Bool(false), Val::Num(1.0), Val::Num(2.0)]
+    ));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), Val::Num(1.0)]));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), Val::Null]));
+    assert_eq!(
+        *lines.borrow(),
+        [
+            "[assert] Assertion failed 1 2",
+            "[assert] Assertion failed 1",
+            "[assert] Assertion failed null",
+        ]
+    );
 }
 
 #[test]
