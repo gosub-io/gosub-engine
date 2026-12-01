@@ -313,17 +313,18 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
     }
 
     // by name, each method of it: setters of one name can sit under different #[cfg]s
-    let mut fns: HashMap<String, Vec<&ImplItemFn>> = HashMap::new();
-    for item in &block.items {
+    let mut fns: HashMap<String, Vec<(usize, &ImplItemFn)>> = HashMap::new();
+    for (index, item) in block.items.iter().enumerate() {
         if let ImplItem::Fn(f) = item {
             // `r#set_x` is `set_x` to Rust, so it is found as one
-            fns.entry(f.sig.ident.unraw().to_string()).or_default().push(f);
+            fns.entry(f.sig.ident.unraw().to_string()).or_default().push((index, f));
         }
     }
 
     let mut constructors: Vec<Method> = Vec::new();
     let mut clashes = Vec::new();
     let mut members = Vec::new();
+    // the items that are a setter: one of that name under other #[cfg]s may be anything
     let mut setters_used = Vec::new();
 
     for (item, marks) in block.items.iter().zip(&marks) {
@@ -399,18 +400,20 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
                     let setter = format!("set_{}", f.sig.ident.unraw());
                     let candidates = fns.get(&setter).map_or(&[][..], Vec::as_slice);
                     let getter_cfgs = cfgs(&f.attrs);
-                    let matching = candidates.iter().find(|set| same_cfgs(&cfgs(&set.attrs), &getter_cfgs));
+                    let matching = candidates
+                        .iter()
+                        .find(|(_, set)| same_cfgs(&cfgs(&set.attrs), &getter_cfgs));
                     match (matching, candidates.first()) {
-                        (None, Some(set)) => {
+                        (None, Some((_, set))) => {
                             errors.push(Error::new_spanned(
                                 &set.sig.ident,
                                 "a setter is configured as its getter: give it the same #[cfg]s",
                             ));
                             None
                         }
-                        (Some(set), _) => match setter_method(set, receiver, own_data) {
+                        (Some((index, set)), _) => match setter_method(set, receiver, own_data) {
                             Ok(m) => {
-                                setters_used.push(setter);
+                                setters_used.push(*index);
                                 Some(m)
                             }
                             Err(e) => {
@@ -442,11 +445,11 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
         }
     }
 
-    for (item, marks) in block.items.iter().zip(&marks) {
+    for (index, (item, marks)) in block.items.iter().zip(&marks).enumerate() {
         let ImplItem::Fn(f) = item else {
             continue;
         };
-        let is_setter = setters_used.contains(&f.sig.ident.unraw().to_string());
+        let is_setter = setters_used.contains(&index);
         match marks {
             // a setter is a plain method; one that is also a member is a mistake
             Some(marks) if is_setter => errors.push(Error::new(

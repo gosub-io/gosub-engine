@@ -465,6 +465,21 @@ fn the_setter_is_the_one_configured_as_its_getter() {
          #[cfg(not(unix))] fn set_f(&self, v: u32) {} }",
         "a setter is configured as its getter",
     );
+    // a member of the setter's name under other #[cfg]s is not the setter
+    let out = expansion(
+        "",
+        "impl Element { #[cfg(unix)] #[attribute] fn f(&self) -> u32 { 0 } \
+         #[cfg(unix)] fn set_f(&self, v: u32) {} \
+         #[cfg(not(unix))] #[operation] fn set_f(&self) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    fails(
+        "",
+        "impl Element { #[cfg(unix)] #[attribute] fn f(&self) -> u32 { 0 } \
+         #[cfg(unix)] fn set_f(&self, v: u32) {} \
+         #[cfg(not(unix))] fn set_f(&self, #[optional] v: Option<u32>) {} }",
+        "an argument of a method that is no member or setter is not a JS argument",
+    );
 }
 
 #[test]
