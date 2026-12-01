@@ -2615,6 +2615,9 @@ fn storing_from_another_realm_aborts() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(STORING), "{stderr}");
     assert!(!status.success(), "{stderr}");
+    // a panic that unwound out of the store is not an abort
+    #[cfg(not(unix))]
+    assert_ne!(status.code(), Some(101), "{stderr}");
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
