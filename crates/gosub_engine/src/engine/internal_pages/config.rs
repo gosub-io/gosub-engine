@@ -325,7 +325,7 @@ fn row(
     }
     value.push_str(" <input type=\"submit\" value=\"Set\">");
     if modified {
-        value.push_str(" <button type=\"submit\" name=\"action\" value=\"reset\">Reset</button>");
+        value.push_str(" <button type=\"submit\" name=\"action\" value=\"reset\" formnovalidate>Reset</button>");
     }
     value.push_str("</form>");
     if let Some((_, _, error)) = failed {

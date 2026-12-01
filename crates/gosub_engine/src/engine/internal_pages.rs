@@ -957,7 +957,7 @@ mod tests {
             assert!(title.contains("value=\"Hi\""), "{title}");
             assert!(title.contains("<div class=\"mod\">modified</div>"), "{title}");
             assert!(
-                title.contains("name=\"action\" value=\"reset\">Reset</button>"),
+                title.contains("name=\"action\" value=\"reset\" formnovalidate>Reset</button>"),
                 "{title}"
             );
             assert!(html.contains("<div class=\"gr st cur\">") || html.contains("<div class=\"gr cur\">"));
