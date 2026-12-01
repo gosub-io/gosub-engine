@@ -221,10 +221,12 @@ pub trait Scope<'s, R: Runtime> {
     /// `Object::wrap`; SpiderMonkey: a reserved slot, with trace and finalize hooks).
     ///
     /// Engines: called from a class's constructor native, the instance a `new` expression
-    /// gets has the prototype of `new.target`, not of `C`, so `class Sub extends C {}` gives
-    /// `Sub.prototype` (WebIDL "internally create a new object implementing the interface").
-    /// The engine gives the first such instance that prototype as it makes it, without
-    /// running JS (V8: the prototype V8 gave the call's receiver).
+    /// gets the prototype WebIDL's "internally create a new object implementing the
+    /// interface" gives it: `new.target.prototype` when that is an object, so
+    /// `class Sub extends C {}` gives `Sub.prototype`; otherwise `C`'s prototype in
+    /// `new.target`'s realm. An exception from reading `new.target.prototype` is passed on.
+    /// The engine does this for the first such instance as it makes it (V8 has read the
+    /// prototype for the call's receiver before the native runs, and that read throws there).
     fn new_instance<C: Class<R>>(&mut self, data: C::Data) -> JsResult<R::Object<'s>>;
     /// The data of `object`, if it is an instance of `C` or of a class that extends `C`.
     /// `None` for anything else, ordinary objects included.
