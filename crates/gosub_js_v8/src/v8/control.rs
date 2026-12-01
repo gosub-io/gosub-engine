@@ -70,16 +70,16 @@ impl V8Terminator {
 }
 
 pub(crate) struct HeapLimit {
-    /// The limit V8 applied. Starts as the configured one; V8 rounds that up to its smallest
-    /// heap, which is known once the callback ran.
+    /// The old-generation limit V8 applied, known once the callback ran. Not the configured
+    /// limit: V8 gives part of that to the young generation, and rounds a small one up.
     applied: AtomicUsize,
     hit: AtomicBool,
     isolate: IsolateHandle,
 }
 
 impl HeapLimit {
-    pub(crate) fn install(isolate: &mut v8::Isolate, limit: usize) -> Box<Self> {
-        let heap = Box::new(Self::new(isolate, limit));
+    pub(crate) fn install(isolate: &mut v8::Isolate) -> Box<Self> {
+        let heap = Box::new(Self::new(isolate));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
 
         heap
@@ -87,16 +87,16 @@ impl HeapLimit {
 
     /// As [`HeapLimit::install`], shared: for a realm, whose scopes reach it through the
     /// isolate.
-    pub(crate) fn install_shared(isolate: &mut v8::Isolate, limit: usize) -> Rc<Self> {
-        let heap = Rc::new(Self::new(isolate, limit));
+    pub(crate) fn install_shared(isolate: &mut v8::Isolate) -> Rc<Self> {
+        let heap = Rc::new(Self::new(isolate));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
 
         heap
     }
 
-    fn new(isolate: &v8::Isolate, limit: usize) -> Self {
+    fn new(isolate: &v8::Isolate) -> Self {
         Self {
-            applied: AtomicUsize::new(limit),
+            applied: AtomicUsize::new(0),
             hit: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
         }
@@ -135,7 +135,7 @@ impl HeapLimit {
 
 /// V8 calls this when the heap is about to exceed its limit, and aborts the process if the
 /// limit is not raised. So end the script and raise the limit to let it unwind - but to at
-/// most twice the configured limit. A script that is still allocating by then takes the
+/// most twice the limit V8 applied. A script that is still allocating by then takes the
 /// process down. Seen with the JIT on, where an optimized allocation loop can run past the
 /// termination request; not seen jitless.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, initial_limit: usize) -> usize {
@@ -145,13 +145,13 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     heap.hit.store(true, Ordering::SeqCst);
     heap.isolate.terminate_execution();
 
-    // V8 rounds a small limit up to its minimum heap: count from what it applied
-    let limit = heap
-        .applied
-        .fetch_max(initial_limit, Ordering::SeqCst)
-        .max(initial_limit);
-    let ceiling = limit.saturating_mul(2);
-    current_limit.saturating_add(limit / 2).min(ceiling).max(current_limit)
+    // count from what V8 applied, which `restore` puts back
+    heap.applied.store(initial_limit, Ordering::SeqCst);
+    let ceiling = initial_limit.saturating_mul(2);
+    current_limit
+        .saturating_add(initial_limit / 2)
+        .min(ceiling)
+        .max(current_limit)
 }
 
 impl V8Ctx {
@@ -438,6 +438,26 @@ mod tests {
             "(function () { const a = []; for (let i = 0; i < 64; i++) a.push(new Array(4000).fill(i)); })()";
         assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
         assert_eq!(limit(&ctx), applied);
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+    }
+
+    #[test]
+    fn a_limit_above_the_smallest_heap_is_put_back_where_v8_had_it() {
+        // V8 gives part of this to the young generation. Put back at all of it, the old
+        // generation grows by that part with each script that runs into the limit.
+        let mut ctx = context(V8ContextOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+            ..Default::default()
+        });
+        let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
+        let applied = limit(&ctx);
+
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+        for _ in 0..3 {
+            assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
+            assert_eq!(limit(&ctx), applied);
+        }
         assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
     }
 

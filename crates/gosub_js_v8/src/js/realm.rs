@@ -158,9 +158,7 @@ impl V8Realm {
         };
 
         // installed once nothing can fail, so the state that owns it outlives the callback
-        let heap = options
-            .heap_limit
-            .map(|limit| HeapLimit::install_shared(&mut isolate, limit));
+        let heap = options.heap_limit.map(|_| HeapLimit::install_shared(&mut isolate));
         let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
         isolate.set_slot(Rc::new(RealmState {
             id,
@@ -245,6 +243,37 @@ impl Drop for V8Realm {
                 heap.uninstall(&mut self.isolate);
             }
             drop(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gosub_js::{Caught, Ended, Realm, RealmOptions, Scope, ScriptOrigin};
+
+    use super::V8Realm;
+    use crate::V8Engine;
+
+    #[test]
+    fn the_heap_limit_is_put_back_where_v8_had_it() {
+        // as for a context (v8/control.rs): the realm's state holds the limit, `enter` puts it back
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let limit = |realm: &mut V8Realm| realm.isolate.get_heap_statistics().heap_size_limit();
+        let applied = limit(&mut realm);
+
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+        for _ in 0..3 {
+            let ended = realm.enter(|s| match s.try_catch(|s| s.evaluate(FILL, &ScriptOrigin::default())) {
+                Err(Caught::Terminated(ended)) => Some(ended),
+                _ => None,
+            });
+            assert_eq!(ended, Some(Ended::OutOfMemory));
+            assert_eq!(limit(&mut realm), applied);
         }
     }
 }
