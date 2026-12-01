@@ -1587,6 +1587,19 @@ fn check_named<R: Runtime>() {
             .borrow_mut()
             .push(("own".to_owned(), 2.0));
         check!(s, "shadowed.own === 'mine'");
+        // the prototype chain hides a name it owns, not one a proxy's `has` claims
+        let proxied = bag::<R, Bag>(s, &[("a", 1.0), ("deep", 2.0)]);
+        put::<R>(s, "pbag", proxied.into());
+        check!(
+            s,
+            "(() => { \
+               const proto = Object.getPrototypeOf(pbag); \
+               const middle = Object.create(new Proxy(proto, { has() { return true } })); \
+               middle.deep = 'middle'; \
+               Object.setPrototypeOf(pbag, middle); \
+               return pbag.a === 1 && 'a' in pbag && Object.keys(pbag).includes('a') \
+                 && pbag.deep === 'middle' && !Object.keys(pbag).includes('deep') })()",
+        );
 
         let writable = bag::<R, WritableBag>(s, &[("a", 1.0)]);
         put::<R>(s, "wbag", writable.into());

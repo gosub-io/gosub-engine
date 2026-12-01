@@ -383,14 +383,16 @@ fn shadowed<'s>(
     if !masked {
         return Ok(false);
     }
-    let prototype = holder.get_prototype(s.pin());
-    match prototype.and_then(|prototype| Local::<v8::Object>::try_from(prototype).ok()) {
-        Some(prototype) => {
-            let has = prototype.has(s.pin(), key.into());
-            s.check(has)
+    // own properties only, as a proxy's `has` is not asked
+    let mut prototype = holder.get_prototype(s.pin());
+    while let Some(object) = prototype.and_then(|prototype| Local::<v8::Object>::try_from(prototype).ok()) {
+        let own = object.has_own_property(s.pin(), key);
+        if s.check(own)? {
+            return Ok(true);
         }
-        None => Ok(false),
+        prototype = object.get_prototype(s.pin());
     }
+    Ok(false)
 }
 
 /// The value of a visible named property, `None` for a name that is not supported or is
