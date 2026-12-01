@@ -431,7 +431,12 @@ mod tests {
         let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
         let applied = limit(&ctx);
 
-        assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
+        // Not HOARD: its loop gets optimized, and at the smallest heap that code allocates
+        // past twice the limit before it sees the request to stop. This one stays in the
+        // interpreter, and all it allocates fits under the raised limit.
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 64; i++) a.push(new Array(4000).fill(i)); })()";
+        assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
         assert_eq!(limit(&ctx), applied);
         assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
     }
