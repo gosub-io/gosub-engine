@@ -156,8 +156,14 @@ pub(crate) fn constructor<'s>(
     let result = s.in_native(|s| (constructor.call)(s, &args));
     // a panic aborts, so this always runs
     state.constructing.borrow_mut().pop();
-    if let Ok(value) = result {
-        rv.set(value);
+    match result {
+        Ok(value) if value.is_object() => rv.set(value),
+        // V8 would hand out the receiver, which wraps no data
+        Ok(_) => {
+            let _ = s.throw_error(ErrorKind::TypeError, "the constructor returned no object");
+        }
+        // an exception or a termination is pending
+        Err(_) => {}
     }
 }
 

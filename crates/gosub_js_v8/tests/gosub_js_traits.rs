@@ -1004,6 +1004,20 @@ fn check_classes<R: Runtime>() {
                  && Object.getPrototypeOf(Reflect.construct(Echo, [], Object)) === Object.prototype })()",
         );
 
+        // a constructor that returns no object throws, instead of handing out the receiver,
+        // which wraps no data
+        for code in [
+            "new Echo(1)",
+            "new Echo(undefined)",
+            "new Echo(null)",
+            "new Echo('s')",
+            "new (class extends Echo {})(1)",
+            "Reflect.construct(Echo, [1], Object)",
+        ] {
+            let message = thrown::<R>(s, code);
+            assert!(message.contains("TypeError"), "{code}: {message}");
+        }
+
         // new.target's prototype is read once, before the constructor runs: V8 reads it
         // for the call's receiver
         check!(
