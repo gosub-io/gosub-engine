@@ -20,10 +20,10 @@ use gosub_js_macros::interface;
 
 use super::{Console, Printer};
 
-/// The most text one console call passes on, in bytes, each argument counting for one
-/// more (the space after it, and an empty argument is not free either). The argument that
-/// goes over it is cut and marked, and the ones after it are not looked at: a call cannot
-/// take memory by the number of its arguments.
+/// The most text one console call passes on, in bytes, [`CUT`] included, each argument
+/// counting for one more (the space after it, and an empty argument is not free either).
+/// The argument that goes over it is cut and marked, and the ones after it are not looked
+/// at: the text of a call does not grow with the number of its arguments.
 pub const MAX_CALL_TEXT: usize = 64 * 1024;
 
 /// Ends the text of a call that was cut.
@@ -90,29 +90,49 @@ fn texts<'s, R: Runtime>(s: &mut R::Scope<'s>, values: &[R::Value<'s>]) -> JsRes
 
     for &value in values {
         if left == 0 {
-            if let Some(last) = texts.last_mut().filter(|last| !last.ends_with(CUT)) {
-                last.push_str(CUT);
-            }
+            mark_cut(&mut texts);
             break;
         }
 
         let mut text = text::<R>(s, value)?;
         if text.len() > left {
-            let mut end = left;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
+            truncate(&mut text, left);
             text.shrink_to_fit();
-            text.push_str(CUT);
-            left = 0;
-        } else {
-            left = (left - text.len()).saturating_sub(1);
+            texts.push(text);
+            mark_cut(&mut texts);
+            break;
         }
+        left = (left - text.len()).saturating_sub(1);
         texts.push(text);
     }
 
     Ok(texts)
+}
+
+/// Cuts `text` to at most `len` bytes, on a character boundary.
+fn truncate(text: &mut String, len: usize) {
+    let mut end = len.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Ends `texts` with [`CUT`], taking text off the end so that, joined with spaces, they
+/// stay within [`MAX_CALL_TEXT`].
+fn mark_cut(texts: &mut Vec<String>) {
+    let mut len = texts.iter().map(|text| text.len() + 1).sum::<usize>().saturating_sub(1);
+    while let Some(last) = texts.last_mut() {
+        let over = (len + CUT.len()).saturating_sub(MAX_CALL_TEXT);
+        if over <= last.len() {
+            truncate(last, last.len() - over);
+            last.push_str(CUT);
+            return;
+        }
+        len = len.saturating_sub(last.len() + 1);
+        texts.pop();
+    }
+    texts.push(CUT.to_owned());
 }
 
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {

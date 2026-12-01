@@ -172,9 +172,37 @@ fn a_call_passes_on_a_bounded_amount_of_text() {
     assert_eq!(
         *lines.borrow(),
         [
-            format!("[log] {}{CUT}", "a".repeat(MAX_CALL_TEXT)),
+            format!("[log] {}{CUT}", "a".repeat(MAX_CALL_TEXT - CUT.len())),
             format!("[log] {}", "c".repeat(MAX_CALL_TEXT)),
-            format!("[log] {}{CUT}", " ".repeat(MAX_CALL_TEXT - 1)),
+            format!("[log] {}{CUT}", " ".repeat(MAX_CALL_TEXT - CUT.len())),
+        ]
+    );
+}
+
+#[test]
+fn the_cut_mark_is_within_the_bound() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let over = s.str(&"a".repeat(MAX_CALL_TEXT + 1));
+    assert!(call(&mut s, console, "log", &[over]));
+    // an exact fit that is followed by more
+    let exact = s.str(&"c".repeat(MAX_CALL_TEXT));
+    let tail = s.str("tail");
+    assert!(call(&mut s, console, "log", &[exact, tail]));
+    // the room left before the mark is not on a character boundary
+    let wide = s.str(&"\u{e9}".repeat(MAX_CALL_TEXT));
+    assert!(call(&mut s, console, "log", &[wide]));
+    // the mark does not fit after the last text that fits, so that one goes
+    let short = s.str("x");
+    let long = s.str(&"b".repeat(MAX_CALL_TEXT - 2));
+    assert!(call(&mut s, console, "log", &[long, short, tail]));
+    assert_eq!(
+        *lines.borrow(),
+        [
+            format!("[log] {}{CUT}", "a".repeat(MAX_CALL_TEXT - CUT.len())),
+            format!("[log] {}{CUT}", "c".repeat(MAX_CALL_TEXT - CUT.len())),
+            format!("[log] {}{CUT}", "\u{e9}".repeat((MAX_CALL_TEXT - CUT.len()) / 2)),
+            format!("[log] {}{CUT}", "b".repeat(MAX_CALL_TEXT - CUT.len())),
         ]
     );
 }
