@@ -462,12 +462,12 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
             None if is_setter || unread.contains(&f.sig.ident) => {}
             None => {
                 for input in &f.sig.inputs {
-                    if let FnArg::Typed(pat) = input {
-                        if let Some(e) =
-                            not_an_argument(&pat.attrs, "an argument of a method that is no member or setter")
-                        {
-                            errors.push(e);
-                        }
+                    let attrs = match input {
+                        FnArg::Receiver(r) => &r.attrs,
+                        FnArg::Typed(t) => &t.attrs,
+                    };
+                    if let Some(e) = not_an_argument(attrs, "an argument of a method that is no member or setter") {
+                        errors.push(e);
                     }
                 }
             }
@@ -876,6 +876,9 @@ fn method(f: &ImplItemFn, has_receiver: bool, own_data: bool) -> syn::Result<Met
     let receiver = match inputs.peek() {
         Some(FnArg::Receiver(r)) => {
             inputs.next();
+            if let Some(e) = not_an_argument(&r.attrs, "the receiver") {
+                return Err(e);
+            }
             if !has_receiver {
                 return Err(Error::new_spanned(r, "a static member or constructor has no receiver"));
             }
@@ -1103,13 +1106,15 @@ pub(crate) fn strip_param_attrs(block: &mut ItemImpl) {
     for item in &mut block.items {
         if let ImplItem::Fn(f) = item {
             for input in &mut f.sig.inputs {
-                if let FnArg::Typed(pat) = input {
-                    pat.attrs.retain(|attr| {
-                        !(attr.path().is_ident("optional")
-                            || attr.path().is_ident("variadic")
-                            || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust)))
-                    });
-                }
+                let attrs = match input {
+                    FnArg::Receiver(r) => &mut r.attrs,
+                    FnArg::Typed(t) => &mut t.attrs,
+                };
+                attrs.retain(|attr| {
+                    !(attr.path().is_ident("optional")
+                        || attr.path().is_ident("variadic")
+                        || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust)))
+                });
             }
         }
     }

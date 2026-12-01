@@ -355,6 +355,11 @@ fn argument_attributes_are_only_for_js_arguments() {
         "impl Element { #[operation] fn f(#[variadic] this: &NodeData) {} }",
         "the receiver is not a JS argument",
     );
+    for member in ["#[operation]", "#[static_operation]"] {
+        let out = expansion("", &format!("impl Element {{ {member} fn f(#[optional] &self) {{}} }}"));
+        assert!(out.contains("the receiver is not a JS argument"), "{out}");
+        assert!(!out.contains("# [optional"), "#[optional] left in {out}");
+    }
 }
 
 #[test]
@@ -377,6 +382,12 @@ fn argument_attributes_on_a_plain_method_are_errors() {
         "impl Element { fn helper(x: u32, #[variadic] rest: Vec<u32>) {} }",
         "an argument of a method that is no member or setter is not a JS argument",
     );
+    let out = expansion("", "impl Element { fn helper(#[clamp] &self) {} }");
+    assert!(
+        out.contains("an argument of a method that is no member or setter is not a JS argument"),
+        "{out}"
+    );
+    assert!(!out.contains("# [clamp"), "#[clamp] left in {out}");
     // other attributes on a plain method's arguments stay, without an error
     let out = expansion("", "impl Element { fn helper(&self, #[allow(unused)] x: u32) {} }");
     assert!(!out.contains("compile_error"), "{out}");
