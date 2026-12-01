@@ -36,9 +36,13 @@ static PLATFORM: OnceLock<SharedRef<v8::Platform>> = OnceLock::new();
 /// V8 was started with `--expose-gc`, which `V8Scope::collect_garbage_for_testing` needs.
 static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
-/// Whether V8, given `flags` joined with spaces, exposes `gc()`: one element may hold several
-/// flags, and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. Read as
-/// V8 reads flags: `-` and `_` are the same, and `no` may be followed by either.
+/// Whether `flags`, joined with spaces, ask for `gc()`: one element may hold several flags,
+/// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. `-` and `_`
+/// are the same, and `no` may be followed by either, as in V8.
+///
+/// V8 may still read the string otherwise: a flag that takes a value takes the next word when
+/// it has no `=`, and `--` or a flag it does not know ends its parse. So when this says yes,
+/// `initialize_with` passes `--expose-gc` to V8 on its own.
 fn exposes_gc(flags: &[String]) -> bool {
     flags
         .iter()
@@ -114,6 +118,11 @@ impl V8Engine {
             if !flags.is_empty() {
                 v8::V8::set_flags_from_string(&flags.join(" "));
             }
+            let expose_gc = exposes_gc(&flags);
+            if expose_gc {
+                // on its own, so that no flag before it can take it as its value
+                v8::V8::set_flags_from_string("--expose-gc");
+            }
 
             // V8 otherwise opens /dev/urandom for every isolate and context
             v8::V8::set_entropy_source(|buf| getrandom::fill(buf).is_ok());
@@ -130,7 +139,7 @@ impl V8Engine {
             // A realm makes its own cppgc heap on this platform (`V8Realm::new`). No
             // `cppgc::initialize_process`: `V8::initialize` did that, and a second call aborts.
             let _ = PLATFORM.set(platform);
-            EXPOSE_GC.store(exposes_gc(&flags), Ordering::SeqCst);
+            EXPOSE_GC.store(expose_gc, Ordering::SeqCst);
             V8_INITIALIZING.store(false, Ordering::SeqCst);
             applied = true;
         });
