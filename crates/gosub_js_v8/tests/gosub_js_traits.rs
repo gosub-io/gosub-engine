@@ -1652,6 +1652,20 @@ fn check_named<R: Runtime>() {
             "ibag[0] === 5 && Object.getOwnPropertyDescriptor(ibag, 0).value === 5 && delete ibag[0] && !(0 in ibag)"
         );
 
+        // a key with a lone surrogate is no supported name, nor U+FFFD's
+        let replaced = bag::<R, Bag>(s, &[("\u{FFFD}", 1.0)]);
+        put::<R>(s, "rbag", replaced.into());
+        let wreplaced = bag::<R, WritableBag>(s, &[("\u{FFFD}", 1.0)]);
+        put::<R>(s, "rwbag", wreplaced.into());
+        check!(
+            s,
+            "rbag['\\uFFFD'] === 1 && rbag['\\uD800'] === undefined && !('\\uD800' in rbag)",
+            "Object.getOwnPropertyDescriptor(rbag, '\\uD800') === undefined",
+            "delete rbag['\\uD800'] && rbag['\\uFFFD'] === 1",
+            "(rwbag['\\uD800'] = 2, rwbag['\\uFFFD'] === 1)",
+            "Reflect.defineProperty(rwbag, '\\uDC00', { value: 3 }) && rwbag['\\uFFFD'] === 1",
+        );
+
         // Known deviation: V8 lists own keys before the supported names, where
         // WebIDL wants the names first. A fix changes these.
         let ordered = bag::<R, Bag>(s, &[("n1", 1.0), ("n2", 2.0)]);

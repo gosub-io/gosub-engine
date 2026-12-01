@@ -359,8 +359,13 @@ fn named_props<'a>(info: &PropertyCallbackArguments<'_>) -> Option<&'a NamedProp
     props_of(info)?.named.as_ref()
 }
 
-fn name_of(scope: &v8::PinScope<'_, '_>, key: Local<'_, v8::Name>) -> String {
-    key.to_rust_string_lossy(scope)
+/// The key as a name, `None` for a key with a lone surrogate: no supported name has one,
+/// and a lossy one would be another name.
+fn name_of(scope: &v8::PinScope<'_, '_>, key: Local<'_, v8::Name>) -> Option<String> {
+    let key = Local::<v8::String>::try_from(key).ok()?;
+    let mut units = vec![0; key.length()];
+    key.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    String::from_utf16(&units).ok()
 }
 
 /// Whether the holder, or (`masked`) its prototype chain, has a property `key` that is not
@@ -401,8 +406,10 @@ fn visible<'s>(
     if shadowed(s, holder, key, !props.override_builtins)? {
         return Ok(None);
     }
-    let name = name_of(s.pin(), key);
-    (props.get)(s, args, &name)
+    match name_of(s.pin(), key) {
+        Some(name) => (props.get)(s, args, &name),
+        None => Ok(None),
+    }
 }
 
 fn named_getter<'s>(
@@ -486,7 +493,9 @@ fn named_setter<'s>(
     };
     // [[Set]] with the holder as receiver (V8 asks only then): the setter takes any name
     if let Some(set) = props.set {
-        let name = name_of(scope, key);
+        let Some(name) = name_of(scope, key) else {
+            return Intercepted::kNo;
+        };
         let _ = run(scope, &info, Some(value), |s, args| set(s, args, &name));
         return Intercepted::kYes;
     }
@@ -510,7 +519,9 @@ fn named_definer<'s>(
         return Intercepted::kNo;
     };
     let holder = info.holder();
-    let name = name_of(scope, key);
+    let Some(name) = name_of(scope, key) else {
+        return Intercepted::kNo;
+    };
     // [[DefineOwnProperty]]: an own property is defined as usual, unless
     // [LegacyOverrideBuiltIns]; a name that is not supported, without a setter, too
     let ordinary = run(scope, &info, None, |s, args| {
@@ -543,7 +554,9 @@ fn named_deleter<'s>(
         return Intercepted::kNo;
     };
     let holder = info.holder();
-    let name = name_of(scope, key);
+    let Some(name) = name_of(scope, key) else {
+        return Intercepted::kNo;
+    };
     let deleted = run(scope, &info, None, |s, args| {
         if visible(s, args, props, holder, key)?.is_none() {
             return Ok(None);
