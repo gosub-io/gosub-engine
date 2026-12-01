@@ -66,8 +66,10 @@ pub trait Runtime: Sized + 'static {
     /// Starts the engine, once per process; the first call wins. Returns false when the
     /// engine was already started, in which case `options` had no effect.
     ///
-    /// Engines: called from any thread, before the first realm. Apply what the engine
-    /// supports of `options` and ignore flags it does not know.
+    /// Engines: called from any thread, before the first realm. Ignore free-form flags the
+    /// engine does not know. A set `jitless` or `single_threaded` is a restriction the host
+    /// relies on (a sandboxed renderer): an engine that cannot honour it does not start, and
+    /// panics instead of returning.
     fn init(options: &ProcessOptions) -> bool;
 }
 

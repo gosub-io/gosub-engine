@@ -3,9 +3,11 @@
 /// How the engine is started, once per process ([`Runtime::init`](crate::Runtime::init)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProcessOptions {
-    /// Interpret only: no executable memory is mapped. What a sandboxed renderer needs.
+    /// Interpret only: no executable memory is mapped. What a sandboxed renderer needs. An
+    /// engine that cannot do this does not start ([`Runtime::init`](crate::Runtime::init)).
     pub jitless: bool,
-    /// Start no worker threads, where the process may not create any.
+    /// Start no worker threads, where the process may not create any. As binding as
+    /// `jitless`.
     pub single_threaded: bool,
     /// Further engine flags, each as it would be given on a command line. Engine-specific;
     /// an engine ignores what it does not know. When set, `jitless` and `single_threaded` win
