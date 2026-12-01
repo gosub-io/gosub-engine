@@ -246,8 +246,49 @@ fn indexed_setter<'s>(
             _ => Intercepted::kNo,
         };
     }
-    // read-only at a supported index; elsewhere [[DefineOwnProperty]] refuses
-    refuse(scope, &info, rv, "Indexed property setter is not supported")
+    // read-only at a supported index; elsewhere ordinary, where only a setter on the
+    // prototype chain gets the value, as [[DefineOwnProperty]] refuses an expando
+    let Some(props) = &all.indexed else {
+        return Intercepted::kNo;
+    };
+    let holder = info.holder();
+    let ordinary = run(scope, &info, None, |s, args| {
+        if index < (props.len)(s, args)? {
+            return Ok(false);
+        }
+        let key = index_key(s.pin(), index);
+        let key = s.check(key)?;
+        inherited_setter(s, holder, key)
+    });
+    match ordinary {
+        Ok(true) => Intercepted::kNo,
+        Ok(false) => refuse(scope, &info, rv, "Indexed property setter is not supported"),
+        Err(_) => Intercepted::kYes,
+    }
+}
+
+/// Whether OrdinarySet on the prototype chain of `holder` would end in something other than
+/// defining `key` on `holder`: an accessor, or a proxy, whose [[Set]] V8 calls.
+fn inherited_setter<'s>(
+    s: &mut V8Scope<'s>,
+    holder: Local<'s, v8::Object>,
+    key: Local<'s, v8::Name>,
+) -> JsResult<bool> {
+    let mut prototype = holder.get_prototype(s.pin());
+    while let Some(object) = prototype.and_then(|prototype| Local::<v8::Object>::try_from(prototype).ok()) {
+        if object.is_proxy() {
+            return Ok(true);
+        }
+        let desc = object.get_own_property_descriptor(s.pin(), key);
+        let desc = s.check(desc)?;
+        if let Ok(desc) = Local::<v8::Object>::try_from(desc) {
+            let get = s.key("get")?;
+            let accessor = desc.has_own_property(s.pin(), get.into());
+            return s.check(accessor);
+        }
+        prototype = object.get_prototype(s.pin());
+    }
+    Ok(false)
 }
 
 fn indexed_definer<'s>(

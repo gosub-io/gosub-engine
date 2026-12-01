@@ -1259,6 +1259,39 @@ fn check_indexed<R: Runtime>() {
         let sub = list::<R, SubList>(s, &[3.0]);
         put::<R>(s, "sub", sub.into());
         check!(s, "sub[0] === 3 && sub.length === 1 && !(1 in sub)");
+
+        // [[Set]] at an index that is not supported is ordinary: a setter on the prototype
+        // runs, and without one [[DefineOwnProperty]] refuses the expando
+        let short = list::<R, List>(s, &[1.0]);
+        put::<R>(s, "short", short.into());
+        check!(
+            s,
+            "(() => { \
+               let seen; \
+               Object.defineProperty(Object.getPrototypeOf(short), 5, { set(v) { seen = v }, configurable: true }); \
+               const set = Reflect.set(short, '5', 'v'); \
+               delete Object.getPrototypeOf(short)[5]; \
+               return set && seen === 'v' && !short.hasOwnProperty(5) })()",
+            "(() => { \
+               const proto = Object.getPrototypeOf(short); \
+               Object.defineProperty(proto, 5, { get() { return 1 }, configurable: true }); \
+               const getter = Reflect.set(short, 5, 2); \
+               Object.defineProperty(proto, 5, { value: 1, writable: true, configurable: true }); \
+               const data = Reflect.set(short, 5, 2); \
+               delete proto[5]; \
+               return !getter && !data && proto[5] === undefined && !short.hasOwnProperty(5) })()",
+            "(() => { \
+               let seen; \
+               const proto = Object.getPrototypeOf(short); \
+               Object.setPrototypeOf(short, new Proxy(proto, { set(t, k, v) { seen = v; return true } })); \
+               const set = Reflect.set(short, 5, 'p'); \
+               Object.setPrototypeOf(short, proto); \
+               return set && seen === 'p' && !short.hasOwnProperty(5) })()",
+            "!Reflect.set(short, 0, 2) && short[0] === 1",
+            "!Reflect.set(short, 5, 2) && !(5 in short)",
+            "(short[6] = 2, !(6 in short))",
+        );
+        assert!(thrown::<R>(s, "'use strict'; short[0] = 2").contains("TypeError"));
     });
 }
 
