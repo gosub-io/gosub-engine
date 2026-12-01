@@ -8,6 +8,7 @@ description = "V8 bindings for Gosub"
 
 [dependencies]
 log = { workspace = true }
+gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
 gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared" }
 gosub_webexecutor = { version = "0.1.1", registry = "gosub", path = "../gosub_webexecutor" }
 v8 = "152.2.0"

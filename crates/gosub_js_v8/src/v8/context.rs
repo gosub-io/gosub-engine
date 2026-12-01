@@ -32,7 +32,7 @@ impl V8Ctx {
         if options.explicit_microtasks {
             isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         }
-        let heap = options.heap_limit.map(|limit| HeapLimit::install(&mut isolate, limit));
+        let heap = options.heap_limit.map(|_| HeapLimit::install(&mut isolate));
 
         let ctx = {
             v8::scope!(handle_scope, &mut isolate);

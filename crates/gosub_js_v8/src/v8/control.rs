@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use v8::IsolateHandle;
 
@@ -58,6 +59,10 @@ impl std::error::Error for V8Error {}
 pub struct V8Terminator(IsolateHandle);
 
 impl V8Terminator {
+    pub(crate) fn new(isolate: &v8::Isolate) -> Self {
+        Self(isolate.thread_safe_handle())
+    }
+
     /// Returns false when the context is gone.
     pub fn terminate(&self) -> bool {
         self.0.terminate_execution()
@@ -65,42 +70,98 @@ impl V8Terminator {
 }
 
 pub(crate) struct HeapLimit {
-    limit: usize,
+    /// The old-generation limit V8 applied, known once the callback ran. Not the configured
+    /// limit: V8 gives part of that to the young generation, and rounds a small one up.
+    applied: AtomicUsize,
     hit: AtomicBool,
+    /// The termination V8 holds was asked for by `near_heap_limit`. Cleared when V8 drops it,
+    /// while the limit can stay raised (`hit`).
+    ending: AtomicBool,
     isolate: IsolateHandle,
 }
 
 impl HeapLimit {
-    pub(crate) fn install(isolate: &mut v8::Isolate, limit: usize) -> Box<Self> {
-        let heap = Box::new(Self {
-            limit,
-            hit: AtomicBool::new(false),
-            isolate: isolate.thread_safe_handle(),
-        });
+    pub(crate) fn install(isolate: &mut v8::Isolate) -> Box<Self> {
+        let heap = Box::new(Self::new(isolate));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
 
         heap
     }
 
+    /// As [`HeapLimit::install`], shared: for a realm, whose scopes reach it through the
+    /// isolate.
+    pub(crate) fn install_shared(isolate: &mut v8::Isolate) -> Rc<Self> {
+        let heap = Rc::new(Self::new(isolate));
+        isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
+
+        heap
+    }
+
+    fn new(isolate: &v8::Isolate) -> Self {
+        Self {
+            applied: AtomicUsize::new(0),
+            hit: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
+            isolate: isolate.thread_safe_handle(),
+        }
+    }
+
     fn data(&self) -> *mut c_void {
         self as *const Self as *mut c_void
+    }
+
+    /// Whether the running script was ended for reaching the limit.
+    pub(crate) fn was_hit(&self) -> bool {
+        self.ending.load(Ordering::SeqCst)
+    }
+
+    /// V8 dropped the termination: a script that ends from now on was not ended by the heap.
+    pub(crate) fn forget_hit(&self) {
+        self.ending.store(false, Ordering::SeqCst);
+    }
+
+    /// Puts the limit back after `near_heap_limit` raised it. Says whether the script that
+    /// ended was ended for reaching it.
+    pub(crate) fn restore(&self, isolate: &mut v8::Isolate) -> bool {
+        let ending = self.ending.swap(false, Ordering::SeqCst);
+        if !self.hit.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+
+        // collect what the ended script left behind first, or the old limit is exceeded at once
+        isolate.low_memory_notification();
+        // back to the limit V8 applied: a smaller one is less than the isolate needs after a
+        // full collection, and the next allocation is a fatal OOM
+        isolate.remove_near_heap_limit_callback(near_heap_limit, self.applied.load(Ordering::SeqCst));
+        isolate.add_near_heap_limit_callback(near_heap_limit, self.data());
+
+        ending
+    }
+
+    /// Stops V8 from calling back into this before it goes.
+    pub(crate) fn uninstall(&self, isolate: &mut v8::Isolate) {
+        isolate.remove_near_heap_limit_callback(near_heap_limit, 0);
     }
 }
 
 /// V8 calls this when the heap is about to exceed its limit, and aborts the process if the
 /// limit is not raised. So end the script and raise the limit to let it unwind - but to at
-/// most twice the configured limit. A script that is still allocating by then takes the
+/// most twice the limit V8 applied. A script that is still allocating by then takes the
 /// process down. Seen with the JIT on, where an optimized allocation loop can run past the
 /// termination request; not seen jitless.
-unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, _initial_limit: usize) -> usize {
-    // SAFETY: `data` is the `HeapLimit` boxed in the `V8Ctx` that owns the isolate.
+unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, initial_limit: usize) -> usize {
+    // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
+    // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
     heap.hit.store(true, Ordering::SeqCst);
+    heap.ending.store(true, Ordering::SeqCst);
     heap.isolate.terminate_execution();
 
-    let ceiling = heap.limit.saturating_mul(2);
+    // count from what V8 applied, which `restore` puts back
+    heap.applied.store(initial_limit, Ordering::SeqCst);
+    let ceiling = initial_limit.saturating_mul(2);
     current_limit
-        .saturating_add(heap.limit / 2)
+        .saturating_add(initial_limit / 2)
         .min(ceiling)
         .max(current_limit)
 }
@@ -108,20 +169,14 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, _i
 impl V8Ctx {
     /// Puts the heap limit back after `near_heap_limit` raised it.
     fn restore_heap_limit(&mut self) -> bool {
-        let Some(heap) = &self.heap else {
+        // taken out for the call, and put back: moving the box does not move the callback's data
+        let Some(heap) = self.heap.take() else {
             return false;
         };
-        if !heap.hit.swap(false, Ordering::SeqCst) {
-            return false;
-        }
+        let restored = heap.restore(self.isolate());
+        self.heap = Some(heap);
 
-        let (limit, data) = (heap.limit, heap.data());
-        // collect what the ended script left behind first, or the old limit is exceeded at once
-        self.isolate().low_memory_notification();
-        self.isolate().remove_near_heap_limit_callback(near_heap_limit, limit);
-        self.isolate().add_near_heap_limit_callback(near_heap_limit, data);
-
-        true
+        restored
     }
 }
 
@@ -374,6 +429,47 @@ mod tests {
         // the limit is back in place, not left where the first script pushed it
         assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
         assert_eq!(error_of(ctx.run(HOARD)), Some(V8Error::OutOfMemory));
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+    }
+
+    #[test]
+    fn a_limit_below_the_smallest_heap_is_put_back_where_v8_had_it() {
+        // V8 rounds this up. Put back at the requested limit instead, the heap is smaller than
+        // the isolate needs after a full collection, and a later script is a fatal OOM.
+        let mut ctx = context(V8ContextOptions {
+            heap_limit: Some(64 * 1024),
+            ..Default::default()
+        });
+        let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
+        let applied = limit(&ctx);
+
+        // Not HOARD: its loop gets optimized, and at the smallest heap that code allocates
+        // past twice the limit before it sees the request to stop. This one stays in the
+        // interpreter, and all it allocates fits under the raised limit.
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 64; i++) a.push(new Array(4000).fill(i)); })()";
+        assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
+        assert_eq!(limit(&ctx), applied);
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+    }
+
+    #[test]
+    fn a_limit_above_the_smallest_heap_is_put_back_where_v8_had_it() {
+        // V8 gives part of this to the young generation. Put back at all of it, the old
+        // generation grows by that part with each script that runs into the limit.
+        let mut ctx = context(V8ContextOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+            ..Default::default()
+        });
+        let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
+        let applied = limit(&ctx);
+
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+        for _ in 0..3 {
+            assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
+            assert_eq!(limit(&ctx), applied);
+        }
         assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
     }
 

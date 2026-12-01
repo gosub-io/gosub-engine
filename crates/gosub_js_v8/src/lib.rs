@@ -9,9 +9,11 @@ macro_rules! ctx_scope {
     };
 }
 
+mod js;
 #[cfg(test)]
 mod tests;
 mod v8;
+pub use js::{V8NativeArgs, V8Realm, V8RootSlot, V8Scope, V8TracedSlot, V8Tracer, V8};
 pub use v8::*;
 
 trait FromContext<T> {
