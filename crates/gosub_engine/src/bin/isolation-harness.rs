@@ -9652,6 +9652,10 @@ fn engine_net_settings() -> i32 {
             return 1;
         };
         tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
 
         let services = ZoneServices {
             storage: Arc::new(StorageService::new(
