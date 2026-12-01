@@ -5,7 +5,7 @@
 //! declines, so this file has no platform branches of its own.
 
 use crate::net::emitter::null_emitter::NullEmitter;
-use crate::net::fetcher::{Fetcher, FetcherConfig};
+use crate::net::fetcher::Fetcher;
 use crate::net::process::protocol::{
     flatten_headers, rebuild_headers, CookieScope, FetchOutcome, FromNet, NetEventWire, NetFetch, PinAnswer,
     RequestTag, SeenCertificate, ToNet,
@@ -94,6 +94,17 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // ticket, by tag; what the fetcher's cookie hooks answer with instead.
     let attached: Attached = Arc::new(Mutex::new(HashMap::new()));
 
+    // The broker's `net.*` settings come first: without them the fetchers
+    // would go out with sonar's own user agent and limits, not the engine's.
+    let config = match link_rx.recv::<ToNet>() {
+        Ok(ToNet::Configure(settings)) => settings.fetcher_config(),
+        Ok(_) => {
+            eprintln!("[net] the broker sent a request before the fetcher settings");
+            return 1;
+        }
+        Err(_) => return 0,
+    };
+
     // In-process, `EngineNetContext` turns the fetcher's events into engine
     // events and resolves request references against engine state. This
     // process holds no tab map, no jar, no event bus, so its observer sends
@@ -102,7 +113,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // keep no jar either: they ask the vault, under the request's ticket.
     let build = |reach: AddressSpace| {
         Fetcher::new(
-            crate::net::fetcher::reach_config(&FetcherConfig::default(), reach),
+            crate::net::fetcher::reach_config(&config, reach),
             Arc::new(NetProcessContext {
                 reach,
                 link_tx: Arc::clone(&link_tx),
@@ -149,6 +160,8 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     let mut drain = false;
     while let Ok(msg) = link_rx.recv::<ToNet>() {
         match msg {
+            // Taken once, before the fetchers were built; they keep it.
+            ToNet::Configure(_) => {}
             ToNet::Ping => {
                 if link_tx.lock().send(&FromNet::Pong).is_err() {
                     break;

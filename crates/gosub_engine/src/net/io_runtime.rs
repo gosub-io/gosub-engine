@@ -342,7 +342,10 @@ fn start_net_process(engine_ctx: &Arc<EngineContext>) -> Option<Arc<crate::net::
         .map(|link| crate::net::process::client::VaultLine(link.0));
     #[cfg(not(target_os = "linux"))]
     let vault_line = None;
-    match crate::net::process::client::NetProcess::spawn(vault_line) {
+    // Read once, here: the process and its fetchers serve every zone, and a respawn reuses
+    // them. In-process, each zone reads the store when it first fetches.
+    let settings = crate::net::FetcherSettings::from_config(&engine_ctx.config_store);
+    match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
             let net = Arc::new(net);

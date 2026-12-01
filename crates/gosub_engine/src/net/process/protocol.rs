@@ -70,6 +70,9 @@ pub fn cut_string(s: String, max: usize) -> String {
 /// Broker → network process.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToNet {
+    /// What the `net.*` settings make of a fetcher. The first message on a new
+    /// link: the child builds its fetchers from it and takes nothing else first.
+    Configure(Box<crate::net::FetcherSettings>),
     /// Prove the child is a network process before anything is entrusted to it.
     Ping,
     /// Boxed: a request is the one large message on this link, and the rest

@@ -71,6 +71,47 @@ fn a_navigation_through_the_network_process_reports_its_requests() {
     );
 }
 
+/// The network process builds its fetchers from the engine's `net.*`
+/// settings, not from sonar's defaults: `variant` picks which one is checked.
+#[cfg(target_os = "linux")]
+fn expect_net_settings(variant: &str) {
+    let out = run_with_backend("engine-net-settings", variant);
+    assert!(
+        out.status.success(),
+        "the net.* settings did not reach the network process ({variant}):\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Nothing set: requests leave with the computed compat UA, not
+/// `gosub-sonar/<version>`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_compat_user_agent() {
+    expect_net_settings("default");
+}
+
+/// `net.user_agent` set to "" is the same as unset.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_compat_user_agent_for_an_empty_setting() {
+    expect_net_settings("empty");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_user_agent_from_the_settings() {
+    expect_net_settings("custom");
+}
+
+/// A setting other than the UA: `net.timeout.request_secs` ends a request
+/// the server never answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_keeps_the_request_timeout_from_the_settings() {
+    expect_net_settings("timeout");
+}
+
 /// A gopher navigation is served from the network process, not the broker, a link falls
 /// back on its menu's mirror there, and `net.gopher.enabled` off refuses it before it
 /// reaches the server.
