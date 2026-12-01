@@ -28,7 +28,7 @@ pub enum FastType {
 pub struct FastPath {
     args: &'static [FastType],
     ret: FastType,
-    function: extern "C" fn(),
+    function: unsafe extern "C" fn(),
 }
 
 impl FastPath {
@@ -42,7 +42,7 @@ impl FastPath {
     /// extern "C" fn nothing() {}
     /// let _ = gosub_js::FastPath::new(&[], gosub_js::FastType::I32, nothing);
     /// ```
-    pub const unsafe fn new(args: &'static [FastType], ret: FastType, function: extern "C" fn()) -> Self {
+    pub const unsafe fn new(args: &'static [FastType], ret: FastType, function: unsafe extern "C" fn()) -> Self {
         Self { args, ret, function }
     }
 
@@ -55,8 +55,16 @@ impl FastPath {
     }
 
     /// For engines: the function, to be cast to the signature [`FastPath::args`] and
-    /// [`FastPath::ret`] describe.
-    pub fn function(&self) -> extern "C" fn() {
+    /// [`FastPath::ret`] describe. Its type erases that signature, so calling it as it is
+    /// is `unsafe`:
+    ///
+    /// ```compile_fail,E0133
+    /// extern "C" fn nothing() {}
+    /// // SAFETY: `nothing` takes and returns nothing, as described
+    /// let fast = unsafe { gosub_js::FastPath::new(&[], gosub_js::FastType::Void, nothing) };
+    /// (fast.function())();
+    /// ```
+    pub fn function(&self) -> unsafe extern "C" fn() {
         self.function
     }
 }
