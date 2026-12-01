@@ -1697,6 +1697,9 @@ fn check_named<R: Runtime>() {
             "delete rbag['\\uD800'] && rbag['\\uFFFD'] === 1",
             "(rwbag['\\uD800'] = 2, rwbag['\\uFFFD'] === 1)",
             "Reflect.defineProperty(rwbag, '\\uDC00', { value: 3 }) && rwbag['\\uFFFD'] === 1",
+            // both written as expandos under their own keys
+            "Object.getOwnPropertyDescriptor(rwbag, '\\uD800').value === 2 && rwbag['\\uD800'] === 2",
+            "Object.getOwnPropertyDescriptor(rwbag, '\\uDC00').value === 3 && rwbag['\\uDC00'] === 3",
         );
 
         // each key once; the order is the engine's (`named_keys_in_v8_order`)
