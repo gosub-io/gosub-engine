@@ -20,7 +20,31 @@
 //!   parent's, or, for an interface without a parent, the type itself (which then
 //!   implements [`Trace`](gosub_js::Trace)). The runtime parameter is `R`:
 //!   `data = NodeData<R>`. With `extends` too, it must be the parent's: checked at compile
-//!   time. The same type, that is, not one the parent's derefs to:
+//!   time:
+//!
+//!   ```
+//!   # use gosub_js::{Runtime, Trace};
+//!   # use gosub_js_macros::interface;
+//!   pub struct Inner;
+//!   pub struct Outer(Inner);
+//!   impl std::ops::Deref for Outer {
+//!       type Target = Inner;
+//!       fn deref(&self) -> &Inner { &self.0 }
+//!   }
+//!   # unsafe impl<R: Runtime> Trace<R> for Inner { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   # unsafe impl<R: Runtime> Trace<R> for Outer { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   pub struct Parent;
+//!   pub struct Child;
+//!
+//!   #[interface(data = Inner)]
+//!   impl Parent {}
+//!
+//!   #[interface(extends = Parent, data = Inner)]
+//!   impl Child {}
+//!   ```
+//!
+//!   The same type, that is, not one the parent's derefs to (stable rustdoc does not check
+//!   the error code; this differs from the one above in the parent's `data` only):
 //!
 //!   ```compile_fail,E0308
 //!   # use gosub_js::{Runtime, Trace};
