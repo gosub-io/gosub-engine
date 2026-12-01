@@ -213,7 +213,7 @@ pub struct ScriptSettings {
     pub max_run_ms: u64,
     /// The heap size at which a script is ended. The renderer caps it at what its own
     /// memory limit leaves room for.
-    pub heap_limit_mb: u64,
+    pub heap_limit_bytes: u64,
 }
 
 /// `gosub_interface::script::ConsoleLevel` as it crosses the link.

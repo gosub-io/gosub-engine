@@ -8725,7 +8725,10 @@ mod tests {
         let (mut engine, mut events, tab) = script_tab(true).await;
         engine
             .settings()
-            .set_transient("scripting.heap_limit_mb", gosub_config::settings::Setting::UInt(32))
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
             .expect("setting");
 
         let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";

@@ -33,18 +33,21 @@
     {
       "key": "default",
       "type": "f",
+      "values": "0.25-5",
       "default": "f:1.0",
       "description": "Default page zoom factor (1.0 = 100%). Range 0.25 to 5.0."
     },
     {
       "key": "min",
       "type": "f",
+      "values": "0.1-1",
       "default": "f:0.25",
       "description": "Minimum allowed page zoom factor."
     },
     {
       "key": "max",
       "type": "f",
+      "values": "1-10",
       "default": "f:5.0",
       "description": "Maximum allowed page zoom factor."
     }
@@ -61,18 +64,21 @@
     {
       "key": "default_size",
       "type": "u",
+      "values": "6-72",
       "default": "u:16",
       "description": "Default font size in CSS pixels."
     },
     {
       "key": "minimum_size",
       "type": "u",
+      "values": "0-72",
       "default": "u:0",
       "description": "Minimum enforced font size in CSS pixels. 0 disables the minimum."
     },
     {
       "key": "scale",
       "type": "f",
+      "values": "0.25-10",
       "default": "f:1.0",
       "description": "Text scale factor applied on top of font sizes. Range 0.25 to 10.0."
     },
@@ -160,6 +166,7 @@
     {
       "key": "wheel.multiplier",
       "type": "f",
+      "values": "0.5-200",
       "default": "f:12.5",
       "description": "CSS pixels scrolled per raw mouse-wheel unit (sensitivity)."
     },
@@ -172,24 +179,28 @@
     {
       "key": "subpixel.threshold",
       "type": "f",
+      "values": "0-10",
       "default": "f:0.5",
       "description": "Minimum scroll delta (CSS px) before a repaint is triggered."
     },
     {
       "key": "kinetic.friction",
       "type": "f",
+      "values": "0.5-0.999",
       "default": "f:0.93",
       "description": "Per-frame velocity decay for momentum scrolling (closer to 1.0 = longer glide)."
     },
     {
       "key": "kinetic.min_velocity",
       "type": "f",
+      "values": "0.1-50",
       "default": "f:2.0",
       "description": "Velocity (px/frame) below which momentum scrolling stops."
     },
     {
       "key": "kinetic.interval_ms",
       "type": "u",
+      "values": "4-100",
       "default": "u:16",
       "description": "Tick interval (milliseconds) of the momentum-scroll loop."
     }
@@ -200,7 +211,21 @@
       "type": "s",
       "values": "full,nocss,packed",
       "default": "s:full",
-      "description": "How much of the colour picker a shell shows for <input type=color>: 'full' is the plane, sliders, fields, swatches and the searchable list of CSS named colours; 'nocss' drops the list; 'packed' is the plane and the hue slider alone, without sidebar or fields."
+      "description": "How much of the colour picker a shell shows for <input type=color>.",
+      "choices": {
+        "full": {
+          "label": "Full",
+          "description": "The colour plane, sliders, fields, swatches and the searchable list of CSS named colours."
+        },
+        "nocss": {
+          "label": "No CSS list",
+          "description": "Everything but the list of CSS named colours."
+        },
+        "packed": {
+          "label": "Packed",
+          "description": "The colour plane and the hue slider alone, without sidebar or fields."
+        }
+      }
     }
   ]
 }

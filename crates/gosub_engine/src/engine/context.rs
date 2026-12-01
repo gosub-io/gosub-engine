@@ -282,7 +282,7 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     config_store: Config,
 
     /// LRU bookkeeping + eviction for the tile caches, bounded by the
-    /// `renderer.tile.cache_budget_mb` setting.
+    /// `renderer.tile.cache_budget_bytes` setting.
     tile_budget: TileBudget,
     /// The loader subresources go through - kept beside the media store (which
     /// also holds it) because an out-of-process render needs it directly: the
@@ -1450,7 +1450,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.tile_budget.note_rastered_window(self.page_view(), page);
     }
 
-    /// Apply the `renderer.tile.cache_budget_mb` budget to the current pipeline cache, evicting
+    /// Apply the `renderer.tile.cache_budget_bytes` budget to the current pipeline cache, evicting
     /// LRU tiles outside the raster window. `full_raster` marks that every tile in the window was
     /// just re-rasterized, so previously evicted regions are live again.
     fn enforce_tile_budget(&mut self, full_raster: bool) {
@@ -1461,13 +1461,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let Some(cache) = self.pipeline_cache.as_mut() else {
             return;
         };
-        let budget_mb = self.config_store.get_uint("renderer.tile.cache_budget_mb");
-        let report = self.tile_budget.enforce(
-            &mut cache.tiles,
-            &mut cache.tile_pixel_cache,
-            view,
-            budget_mb.saturating_mul(1024 * 1024),
-        );
+        let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
+        let report = self
+            .tile_budget
+            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget);
         if report.evicted_tiles > 0 {
             // The compositor tile list must not keep evicted pixels alive; rebuild it.
             cache.cached_tiles = Arc::new(cpu_cached_tiles(&cache.tiles));
@@ -5721,7 +5718,10 @@ mod tests {
         fn page_context(budget_mb: usize, html: &str) -> (BrowsingContext<DefaultRenderConfig>, Arc<AtomicUsize>) {
             let config = settings_store::default_config();
             assert!(config
-                .set("renderer.tile.cache_budget_mb", Setting::UInt(budget_mb))
+                .set(
+                    "renderer.tile.cache_budget_bytes",
+                    Setting::UInt(budget_mb * 1024 * 1024)
+                )
                 .is_ok());
 
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(config);

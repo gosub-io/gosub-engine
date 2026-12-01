@@ -145,7 +145,7 @@ impl PageScripts {
         let reports = Arc::new(Mutex::new(Reports::default()));
         let console = Arc::clone(&reports);
         let limits = ScriptLimits {
-            heap_bytes: settings.heap_limit_mb.saturating_mul(1024 * 1024).min(MAX_HEAP_BYTES) as usize,
+            heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
             single_threaded: true,
         };
         let host = script::page_host(

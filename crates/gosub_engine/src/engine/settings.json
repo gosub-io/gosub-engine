@@ -3,6 +3,7 @@
     {
       "key": "cache.max_entries",
       "type": "u",
+      "values": "0-1000000",
       "default": "u:1000",
       "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted."
     },
@@ -15,6 +16,7 @@
     {
       "key": "cache.ttl.override.seconds",
       "type": "u",
+      "values": "0-86400",
       "default": "u:0",
       "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly"
     },
@@ -51,12 +53,14 @@
     {
       "key": "remote.retries",
       "type": "u",
+      "values": "0-10",
       "default": "u:3",
       "description": "How many times to retry a DNS lookup before giving up."
     },
     {
       "key": "remote.timeout",
       "type": "u",
+      "values": "1-60",
       "default": "u:5",
       "description": "How many seconds to wait for a DNS lookup to complete before giving up."
     },
@@ -71,18 +75,24 @@
     {
       "key": "document.max_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "1024-1073741824",
       "default": "u:10485760",
       "description": "Maximum size in bytes of a main document; larger documents are truncated (with a warning) before parsing."
     },
     {
       "key": "download.max_spool_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "0,1024-4294967295",
       "default": "u:1073741824",
       "description": "Maximum size in bytes of a download body the engine spools to a temp file while the embedder decides on a DownloadRequested offer; larger responses fail the navigation. 0 means no limit."
     },
     {
       "key": "download.max_total_spool_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "0,1024-4294967295",
       "default": "u:4294967295",
       "description": "Maximum bytes the spooled bodies of all pending download offers may hold together, across every tab; a download that would go over fails its navigation. Keep it at least net.download.max_spool_bytes, or the largest downloads can never spool. 0 means no limit."
     },
@@ -119,48 +129,56 @@
     {
       "key": "timeout.connect_secs",
       "type": "u",
+      "values": "1-300",
       "default": "u:5",
       "description": "TCP+TLS handshake timeout (seconds) before request bytes are sent."
     },
     {
       "key": "timeout.request_secs",
       "type": "u",
+      "values": "1-3600",
       "default": "u:60",
       "description": "Timeout (seconds) from sending the first request byte until response headers arrive."
     },
     {
       "key": "timeout.read_idle_secs",
       "type": "u",
+      "values": "1-3600",
       "default": "u:15",
       "description": "Maximum silence (seconds) between consecutive response body chunks before timing out."
     },
     {
       "key": "timeout.body_secs",
       "type": "u",
+      "values": "0-86400",
       "default": "u:180",
       "description": "Wall-clock deadline (seconds) for receiving the entire response body. 0 disables the limit."
     },
     {
       "key": "http.global_slots",
       "type": "u",
+      "values": "1-256",
       "default": "u:32",
       "description": "Maximum number of concurrent HTTP connections across all origins."
     },
     {
       "key": "http.per_origin_h1",
       "type": "u",
+      "values": "1-32",
       "default": "u:6",
       "description": "Maximum concurrent HTTP/1.x connections per origin."
     },
     {
       "key": "http.per_origin_h2",
       "type": "u",
+      "values": "1-256",
       "default": "u:16",
       "description": "Maximum concurrent HTTP/2 streams per origin."
     },
     {
       "key": "http.max_redirects",
       "type": "u",
+      "values": "0-50",
       "default": "u:20",
       "description": "Maximum number of HTTP redirects to follow before giving up."
     },
@@ -179,6 +197,8 @@
     {
       "key": "http.max_body_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "1024-1073741824",
       "default": "u:10485760",
       "description": "Maximum response body size (bytes) for synchronous HTTP operations."
     },
@@ -205,12 +225,16 @@
     {
       "key": "cache.disk_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "0-4294967295",
       "default": "u:536870912",
       "description": "Maximum on-disk HTTP cache size in bytes (default 512 MB)."
     },
     {
       "key": "cache.memory_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "0-4294967295",
       "default": "u:134217728",
       "description": "Maximum in-memory HTTP cache size in bytes (default 128 MB)."
     },
@@ -273,6 +297,7 @@
     {
       "key": "device_pixel_ratio",
       "type": "u",
+      "values": "1-4",
       "default": "u:1",
       "description": "Physical-to-CSS pixel ratio (HiDPI scaling)."
     },
@@ -291,30 +316,40 @@
     {
       "key": "tile.size",
       "type": "u",
+      "values": "64-2048",
       "default": "u:256",
       "description": "Square tile dimension (pixels) used by the rasterization grid."
     },
     {
-      "key": "tile.cache_budget_mb",
+      "key": "tile.cache_budget_bytes",
       "type": "u",
-      "default": "u:128",
-      "description": "Memory budget (MiB) per tab for cached rasterized tiles. Least-recently used tiles outside the viewport are evicted when the budget is exceeded. 0 disables the budget."
+      "kind": "size",
+      "values": "0-4294967295",
+      "default": "u:134217728",
+      "description": "Memory budget per tab for cached rasterized tiles. Least-recently used tiles outside the viewport are evicted when the budget is exceeded. 0 disables the budget.",
+      "replaces": {
+        "key": "renderer.tile.cache_budget_mb",
+        "scale": 1048576
+      }
     },
     {
       "key": "clear_color",
       "type": "s",
+      "kind": "color",
       "default": "s:#ffffffff",
       "description": "Background color (#rrggbbaa) used to clear the surface before compositing."
     },
     {
       "key": "target_fps",
       "type": "u",
+      "values": "0-240",
       "default": "u:0",
       "description": "Frame-rate cap in FPS. 0 means uncapped."
     },
     {
       "key": "tab.default_fps",
       "type": "u",
+      "values": "1-200",
       "default": "u:60",
       "description": "Default per-tab render frame rate."
     },
@@ -366,6 +401,7 @@
     {
       "key": "font.dpi",
       "type": "f",
+      "values": "48-384",
       "default": "f:96.0",
       "description": "DPI resolution used for font rendering (CSS px to point conversion)."
     }
@@ -374,66 +410,79 @@
     {
       "key": "max_zones",
       "type": "u",
+      "values": "1-64",
       "default": "u:8",
       "description": "Maximum number of zones that may be created within the engine."
     },
     {
       "key": "zone.max_tabs",
       "type": "u",
+      "values": "1-1024",
       "default": "u:16",
       "description": "Maximum number of tabs allowed within a single zone."
     },
     {
       "key": "worker_threads",
       "type": "u",
+      "values": "0-256",
       "default": "u:0",
       "description": "Engine worker thread-pool size. 0 means auto-detect from CPU cores."
     },
     {
       "key": "io_concurrency",
       "type": "u",
+      "values": "1-1024",
       "default": "u:64",
       "description": "Maximum number of concurrent network/disk I/O tasks."
     },
     {
       "key": "script_concurrency",
       "type": "u",
+      "values": "1-256",
       "default": "u:8",
       "description": "Maximum number of concurrent script (JS/WASM) tasks."
     },
     {
       "key": "channel_capacity",
       "type": "u",
+      "values": "16-65536",
       "default": "u:512",
       "description": "Default buffer capacity for the engine's async command/event channels."
     },
     {
       "key": "io_shutdown_secs",
       "type": "u",
+      "values": "1-120",
       "default": "u:10",
       "description": "Grace period (seconds) for the I/O thread to shut down cleanly."
     },
     {
       "key": "storage.quota_per_zone_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "0-4294967295",
       "default": "u:268435456",
       "description": "Per-zone storage quota in bytes (localStorage, IndexedDB; default 256 MB)."
     },
     {
       "key": "storage.font_cache_bytes",
       "type": "u",
+      "kind": "size",
+      "values": "1048576-1073741824",
       "default": "u:67108864",
       "description": "Maximum font cache size in bytes (default 64 MB)."
     },
     {
       "key": "storage.sqlite_busy_ms",
       "type": "u",
+      "values": "0-60000",
       "default": "u:500",
       "description": "SQLite busy timeout in milliseconds for concurrent access."
     },
     {
       "key": "storage.sqlite_pool_max",
       "type": "u",
+      "values": "1-64",
       "default": "u:16",
       "description": "Maximum number of pooled SQLite connections."
     }
@@ -460,18 +509,26 @@
     {
       "key": "max_run_ms",
       "type": "u",
+      "values": "100-600000",
       "default": "u:10000",
       "description": "Time in milliseconds a script may run before it is terminated."
     },
     {
-      "key": "heap_limit_mb",
+      "key": "heap_limit_bytes",
       "type": "u",
-      "default": "u:512",
-      "description": "JavaScript heap size in MiB per page at which a script is ended."
+      "kind": "size",
+      "values": "16777216-4294967295",
+      "default": "u:536870912",
+      "description": "JavaScript heap size per page at which a script is ended. A renderer process caps it at a quarter of its own memory limit.",
+      "replaces": {
+        "key": "scripting.heap_limit_mb",
+        "scale": 1048576
+      }
     },
     {
       "key": "max_cpu_ms_per_frame",
       "type": "u",
+      "values": "1-1000",
       "default": "u:8",
       "description": "Maximum CPU time (milliseconds) scripts may use per frame."
     }

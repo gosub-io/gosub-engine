@@ -244,28 +244,55 @@ impl FromStr for Setting {
 /// `settings.json`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Constraint {
-    /// The setting's string form must equal one of these literals (e.g. `left,right`).
+    /// The setting's string form must equal one of these literals (e.g. `left,right`, or
+    /// `1,2,4,8` for a number that takes only those values).
     Enum(Vec<String>),
-    /// The setting's numeric (signed integer) value must fall within one of these inclusive
-    /// ranges (e.g. `-1,0-9999` -> `[(-1, -1), (0, 9999)]`).
-    Range(Vec<(isize, isize)>),
+    /// The setting's integer value must fall within one of these inclusive ranges (e.g.
+    /// `-1,0-9999` -> `[(-1, -1), (0, 9999)]`).
+    Range(Vec<(i64, i64)>),
+    /// The setting's float value must fall within one of these inclusive ranges (e.g.
+    /// `0.25-10` -> `[(0.25, 10.0)]`).
+    FloatRange(Vec<(f64, f64)>),
 }
 
 impl Constraint {
     /// Parses the `values` field from `settings.json` into a `Constraint`. Returns `None` when the
-    /// field is empty. When every comma-separated token parses as an integer or `lo-hi` range, the
-    /// result is a [`Constraint::Range`]; otherwise it is a [`Constraint::Enum`] of the raw tokens.
+    /// field is empty.
+    ///
+    /// Integer tokens with at least one `lo-hi` range among them make a [`Constraint::Range`]
+    /// (`-1,0-9999`). Without a range they are a list of choices, so a [`Constraint::Enum`]
+    /// (`1,2,4,8`): a range there would admit the numbers in between. Anything else is an enum
+    /// of the raw tokens. Use [`Constraint::parse_for`] for a float setting.
     #[must_use]
     pub fn parse(values: &str) -> Option<Constraint> {
-        let tokens: Vec<&str> = values.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let tokens = constraint_tokens(values);
         if tokens.is_empty() {
             return None;
         }
 
-        let ranges: Option<Vec<(isize, isize)>> = tokens.iter().map(|t| parse_range_token(t)).collect();
+        let ranges: Option<Vec<(i64, i64)>> = tokens.iter().map(|t| parse_range_token(t)).collect();
         match ranges {
-            Some(ranges) => Some(Constraint::Range(ranges)),
-            None => Some(Constraint::Enum(tokens.into_iter().map(str::to_string).collect())),
+            Some(ranges) if tokens.iter().any(|t| t.parse::<i64>().is_err()) => Some(Constraint::Range(ranges)),
+            _ => Some(Constraint::Enum(tokens.into_iter().map(str::to_string).collect())),
+        }
+    }
+
+    /// [`Constraint::parse`] for a setting whose default is `default`: the ranges of a float
+    /// setting are float ranges (`0.25-10`), and a list of float values is still an enum.
+    #[must_use]
+    pub fn parse_for(values: &str, default: &Setting) -> Option<Constraint> {
+        if !matches!(default, Setting::Float(_)) {
+            return Self::parse(values);
+        }
+        let tokens = constraint_tokens(values);
+        if tokens.is_empty() {
+            return None;
+        }
+
+        let ranges: Option<Vec<(f64, f64)>> = tokens.iter().map(|t| parse_float_range_token(t)).collect();
+        match ranges {
+            Some(ranges) if tokens.iter().any(|t| t.parse::<f64>().is_err()) => Some(Constraint::FloatRange(ranges)),
+            _ => Some(Constraint::Enum(tokens.into_iter().map(str::to_string).collect())),
         }
     }
 
@@ -276,6 +303,10 @@ impl Constraint {
         match self {
             Constraint::Enum(values) => values.clone(),
             Constraint::Range(ranges) => ranges
+                .iter()
+                .map(|(lo, hi)| if lo == hi { lo.to_string() } else { format!("{lo}-{hi}") })
+                .collect(),
+            Constraint::FloatRange(ranges) => ranges
                 .iter()
                 .map(|(lo, hi)| if lo == hi { lo.to_string() } else { format!("{lo}-{hi}") })
                 .collect(),
@@ -297,7 +328,18 @@ impl Constraint {
                 allowed.iter().any(|a| a == &v)
             }
             Constraint::Range(ranges) => {
-                let n = value.to_sint();
+                // Compared in i128: a `UInt` past `i64::MAX` must not wrap into a range.
+                let n = match value {
+                    Setting::SInt(v) => *v as i128,
+                    Setting::UInt(v) => *v as i128,
+                    other => other.to_sint() as i128,
+                };
+                ranges
+                    .iter()
+                    .any(|(lo, hi)| n >= i128::from(*lo) && n <= i128::from(*hi))
+            }
+            Constraint::FloatRange(ranges) => {
+                let n = value.to_float();
                 ranges.iter().any(|(lo, hi)| n >= *lo && n <= *hi)
             }
         }
@@ -310,19 +352,181 @@ impl Display for Constraint {
     }
 }
 
+/// The comma-separated tokens of a `values` field, trimmed, empty ones dropped.
+fn constraint_tokens(values: &str) -> Vec<&str> {
+    values.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// Splits `lo-hi` at the `-` that is not the leading sign of `lo`.
+fn split_range(token: &str) -> Option<(&str, &str)> {
+    let (pos, _) = token.char_indices().skip(1).find(|(_, c)| *c == '-')?;
+    Some((&token[..pos], &token[pos + 1..]))
+}
+
 /// Parses a single token as either an integer literal (`-1` -> `(-1, -1)`) or an inclusive
 /// `lo-hi` range (`0-9999` -> `(0, 9999)`, negatives allowed on either side). Returns `None`
 /// when the token is not numeric.
-fn parse_range_token(token: &str) -> Option<(isize, isize)> {
-    if let Ok(n) = token.parse::<isize>() {
+fn parse_range_token(token: &str) -> Option<(i64, i64)> {
+    if let Ok(n) = token.parse::<i64>() {
         return Some((n, n));
     }
+    let (lo, hi) = split_range(token)?;
+    Some((lo.parse().ok()?, hi.parse().ok()?))
+}
 
-    // Find a '-' separator that is not the leading sign of `lo`.
-    let pos = token[1..].find('-').map(|p| p + 1)?;
-    let lo = token[..pos].parse::<isize>().ok()?;
-    let hi = token[pos + 1..].parse::<isize>().ok()?;
-    Some((lo, hi))
+/// [`parse_range_token`] for floats: `0.5` or `0.25-10`. Not-a-number bounds are refused.
+fn parse_float_range_token(token: &str) -> Option<(f64, f64)> {
+    let finite = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+    if let Some(n) = finite(token) {
+        return Some((n, n));
+    }
+    let (lo, hi) = split_range(token)?;
+    Some((finite(lo)?, finite(hi)?))
+}
+
+/// What a setting's value means beyond its storage type, so a shell can show a fitting
+/// control. Written as `kind` in `settings.json`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingKind {
+    /// A string `#rrggbb` or `#rrggbbaa`.
+    Color,
+    /// An unsigned number of bytes. See [`parse_size`] and [`format_size`].
+    Size,
+}
+
+impl SettingKind {
+    /// The kind written as `name` in `settings.json`, `None` for an unknown name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<SettingKind> {
+        match name {
+            "color" => Some(SettingKind::Color),
+            "size" => Some(SettingKind::Size),
+            _ => None,
+        }
+    }
+
+    /// The name of this kind in `settings.json`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SettingKind::Color => "color",
+            SettingKind::Size => "size",
+        }
+    }
+
+    /// Whether a setting with this default may have this kind: a color is a string, a size
+    /// is unsigned.
+    #[must_use]
+    pub fn fits(self, default: &Setting) -> bool {
+        match self {
+            SettingKind::Color => matches!(default, Setting::String(_)),
+            SettingKind::Size => matches!(default, Setting::UInt(_)),
+        }
+    }
+
+    /// Whether `value` is a valid value of this kind.
+    #[must_use]
+    pub fn allows(self, value: &Setting) -> bool {
+        match (self, value) {
+            (SettingKind::Color, Setting::String(s)) => parse_color(s).is_some(),
+            (SettingKind::Size, Setting::UInt(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Parses `#rrggbb` or `#rrggbbaa` (hex digits in either case) into `[r, g, b, a]`; alpha is
+/// 255 when left out.
+#[must_use]
+pub fn parse_color(value: &str) -> Option<[u8; 4]> {
+    let hex = value.strip_prefix('#')?;
+    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    let alpha = if hex.len() == 8 { byte(6)? } else { 255 };
+    Some([byte(0)?, byte(2)?, byte(4)?, alpha])
+}
+
+/// Byte units, largest first: for each step the decimal unit and the binary one.
+const SIZE_UNITS: [(&str, u64); 8] = [
+    ("TiB", 1 << 40),
+    ("TB", 1_000_000_000_000),
+    ("GiB", 1 << 30),
+    ("GB", 1_000_000_000),
+    ("MiB", 1 << 20),
+    ("MB", 1_000_000),
+    ("KiB", 1 << 10),
+    ("KB", 1_000),
+];
+
+/// Parses a byte size: a plain number of bytes (`1024`), or a number and a unit (`10MB`,
+/// `1.5 GiB`). Units are case-insensitive; `KB`/`MB`/`GB`/`TB` are powers of 1000,
+/// `KiB`/`MiB`/`GiB`/`TiB` powers of 1024, and `B` (or `b`) is bytes, never bits. A fraction
+/// is rounded to the nearest byte. `None` for anything else, a negative number, or a size
+/// past `u64::MAX`.
+#[must_use]
+pub fn parse_size(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let unit = unit.trim();
+
+    let multiplier = if unit.is_empty() || unit.eq_ignore_ascii_case("b") {
+        1
+    } else {
+        SIZE_UNITS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(unit))
+            .map(|(_, multiplier)| *multiplier)?
+    };
+
+    if let Ok(whole) = number.parse::<u64>() {
+        return whole.checked_mul(multiplier);
+    }
+    let fraction = number.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let bytes = (fraction * multiplier as f64).round();
+    // `u64::MAX as f64` rounds up to 2^64, which does not fit; stay below it.
+    (bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+/// Formats a byte count in the largest unit it is a whole multiple of: `10485760` -> `10 MiB`,
+/// `1000000` -> `1 MB`, `1500` -> `1500 B`. [`parse_size`] reads it back to the same number.
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    SIZE_UNITS
+        .iter()
+        .find(|(_, multiplier)| bytes.is_multiple_of(*multiplier))
+        .map_or_else(
+            || format!("{bytes} B"),
+            |(name, multiplier)| format!("{} {name}", bytes / multiplier),
+        )
+}
+
+/// A key this setting took over from: a stored value under `key` moves to the new key once,
+/// an unsigned value multiplied by `scale` (e.g. MiB to bytes).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Replaces {
+    /// The old key, in the same key space as the setting's own (namespaced alike on merge).
+    pub key: String,
+    /// What an unsigned old value is multiplied by; 1 keeps it.
+    pub scale: usize,
+}
+
+/// What one value of an enum setting means.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Choice {
+    /// The value as stored (`nocss`).
+    pub value: String,
+    /// What a person reads instead (`No CSS list`).
+    pub label: Option<String>,
+    /// What choosing it does.
+    pub description: Option<String>,
 }
 
 /// `SettingInfo` returns information about a given setting
@@ -336,6 +540,35 @@ pub struct SettingInfo {
     pub default: Setting,
     /// Optional constraint restricting the values this setting may take.
     pub constraint: Option<Constraint>,
+    /// What the value means beyond its type (a color, a byte size), if anything.
+    pub kind: Option<SettingKind>,
+    /// Labels and descriptions for the values of an enum setting, in the order of the
+    /// constraint. Values with neither are left out.
+    pub choices: Vec<Choice>,
+    /// The old key this setting replaces, if it was renamed.
+    pub replaces: Option<Replaces>,
+}
+
+impl SettingInfo {
+    /// A setting with no constraint, kind, choices or old key.
+    #[must_use]
+    pub fn new(key: impl Into<String>, description: impl Into<String>, default: Setting) -> Self {
+        SettingInfo {
+            key: key.into(),
+            description: description.into(),
+            default,
+            constraint: None,
+            kind: None,
+            choices: Vec::new(),
+            replaces: None,
+        }
+    }
+
+    /// The label and description of enum value `value`, if it has either.
+    #[must_use]
+    pub fn choice(&self, value: &str) -> Option<&Choice> {
+        self.choices.iter().find(|c| c.value == value)
+    }
 }
 
 #[cfg(test)]
@@ -522,5 +755,178 @@ mod round_trip_tests {
             let deserialized: Setting = serde_json::from_str(&serialized).unwrap();
             assert_eq!(s, deserialized, "serde round-trip failed for {wire}");
         }
+    }
+}
+
+#[cfg(test)]
+mod constraint_kind_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_of_numbers_is_a_choice() {
+        // A range here would make a spin button that offers 3, which the store refuses.
+        let c = Constraint::parse("1,2,4,8").unwrap();
+        assert_eq!(
+            c,
+            Constraint::Enum(vec!["1".into(), "2".into(), "4".into(), "8".into()])
+        );
+        assert!(c.allows(&Setting::UInt(4)));
+        assert!(!c.allows(&Setting::UInt(3)));
+    }
+
+    #[test]
+    fn a_number_list_with_a_range_is_a_range() {
+        let c = Constraint::parse("-1,0-9999").unwrap();
+        assert_eq!(c, Constraint::Range(vec![(-1, -1), (0, 9999)]));
+    }
+
+    #[test]
+    fn a_range_past_isize_on_32_bit_still_parses() {
+        let c = Constraint::parse("0-4294967295").unwrap();
+        assert_eq!(c, Constraint::Range(vec![(0, 4_294_967_295)]));
+        assert!(c.allows(&Setting::UInt(4_294_967_295)));
+    }
+
+    #[test]
+    fn a_huge_unsigned_value_does_not_wrap_into_a_range() {
+        // `usize::MAX` through `to_sint` is -1, which `-1,0-9999` would let through.
+        let c = Constraint::parse("-1,0-9999").unwrap();
+        assert!(!c.allows(&Setting::UInt(usize::MAX)));
+    }
+
+    #[test]
+    fn a_float_setting_gets_float_ranges() {
+        let c = Constraint::parse_for("0.25-10", &Setting::Float(1.0)).unwrap();
+        assert_eq!(c, Constraint::FloatRange(vec![(0.25, 10.0)]));
+        assert!(c.allows(&Setting::Float(0.25)));
+        assert!(c.allows(&Setting::Float(10.0)));
+        assert!(!c.allows(&Setting::Float(10.5)));
+        assert!(!c.allows(&Setting::Float(0.2)));
+        assert_eq!(c.compact(), "0.25-10");
+    }
+
+    #[test]
+    fn a_whole_number_float_range_stays_a_float_range() {
+        // `1-10` on a float must not truncate 10.5 to 10 and let it through.
+        let c = Constraint::parse_for("1-10", &Setting::Float(2.0)).unwrap();
+        assert_eq!(c, Constraint::FloatRange(vec![(1.0, 10.0)]));
+        assert!(!c.allows(&Setting::Float(10.5)));
+    }
+
+    #[test]
+    fn float_range_edge_cases() {
+        let f = Setting::Float(0.0);
+        assert_eq!(
+            Constraint::parse_for("-2.5--0.5", &f),
+            Some(Constraint::FloatRange(vec![(-2.5, -0.5)]))
+        );
+        assert_eq!(
+            Constraint::parse_for("0-NaN", &f),
+            Some(Constraint::Enum(vec!["0-NaN".into()]))
+        );
+        assert_eq!(Constraint::parse_for("", &f), None);
+    }
+
+    #[test]
+    fn a_non_ascii_token_does_not_panic() {
+        assert_eq!(Constraint::parse("é-1"), Some(Constraint::Enum(vec!["é-1".into()])));
+        assert_eq!(
+            Constraint::parse_for("é-1", &Setting::Float(0.0)),
+            Some(Constraint::Enum(vec!["é-1".into()]))
+        );
+    }
+
+    #[test]
+    fn sizes_parse_in_decimal_and_binary_units() {
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("1MB"), Some(1_000_000));
+        assert_eq!(parse_size("1MiB"), Some(1_048_576));
+        assert_eq!(parse_size("1 mib"), Some(1_048_576));
+        assert_eq!(parse_size("1Kb"), Some(1000), "b is bytes, not bits");
+        assert_eq!(parse_size("2kib"), Some(2048));
+        assert_eq!(parse_size("1Gb"), Some(1_000_000_000));
+        assert_eq!(parse_size("1GiB"), Some(1 << 30));
+        assert_eq!(parse_size("1.5 KiB"), Some(1536));
+        assert_eq!(parse_size("0.3 KiB"), Some(307), "rounded to the nearest byte");
+        assert_eq!(parse_size("512 b"), Some(512));
+        assert_eq!(parse_size("  10 MB  "), Some(10_000_000));
+    }
+
+    #[test]
+    fn sizes_refuse_what_is_not_a_size() {
+        for bad in [
+            "",
+            "MB",
+            "-1",
+            "-1MB",
+            "10 XB",
+            "10 M",
+            "1e3",
+            "1.2.3",
+            "ten",
+            "18446744073709551616",
+            "17179869184GiB",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn sizes_format_in_the_largest_exact_unit() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1500), "1500 B");
+        assert_eq!(format_size(1000), "1 KB");
+        assert_eq!(format_size(1024), "1 KiB");
+        assert_eq!(format_size(10_485_760), "10 MiB");
+        assert_eq!(format_size(10_000_000), "10 MB");
+        assert_eq!(format_size(1_024_000), "1000 KiB");
+        assert_eq!(format_size(4_294_967_295), "4294967295 B");
+        assert_eq!(format_size(1 << 40), "1 TiB");
+    }
+
+    #[test]
+    fn a_formatted_size_reads_back_the_same() {
+        for bytes in [
+            0,
+            1,
+            999,
+            1000,
+            1024,
+            1500,
+            1_024_000,
+            10_485_760,
+            4_294_967_295,
+            u64::MAX,
+        ] {
+            assert_eq!(parse_size(&format_size(bytes)), Some(bytes), "{bytes}");
+        }
+    }
+
+    #[test]
+    fn colors_parse_with_and_without_alpha() {
+        assert_eq!(parse_color("#ff8000"), Some([255, 128, 0, 255]));
+        assert_eq!(parse_color("#FF800080"), Some([255, 128, 0, 128]));
+        for bad in [
+            "ff8000",
+            "#ff800",
+            "#ff80000",
+            "#gg8000",
+            "#ff8000ff00",
+            "",
+            "#",
+            "#fé8000",
+        ] {
+            assert_eq!(parse_color(bad), None, "{bad:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn a_kind_fits_only_its_storage_type() {
+        assert!(SettingKind::Color.fits(&Setting::String(String::new())));
+        assert!(!SettingKind::Color.fits(&Setting::UInt(0)));
+        assert!(SettingKind::Size.fits(&Setting::UInt(0)));
+        assert!(!SettingKind::Size.fits(&Setting::SInt(0)));
+        assert_eq!(SettingKind::parse("size"), Some(SettingKind::Size));
+        assert_eq!(SettingKind::parse("Size"), None);
     }
 }

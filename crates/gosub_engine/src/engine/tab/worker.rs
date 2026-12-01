@@ -2213,7 +2213,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     fn remote_script_settings(&self) -> Option<crate::fork_server::protocol::ScriptSettings> {
         (cfg!(feature = "js") && self.javascript_enabled()).then(|| crate::fork_server::protocol::ScriptSettings {
             max_run_ms: self.zone_context.config_store.get_uint("scripting.max_run_ms") as u64,
-            heap_limit_mb: self.zone_context.config_store.get_uint("scripting.heap_limit_mb") as u64,
+            heap_limit_bytes: self.zone_context.config_store.get_uint("scripting.heap_limit_bytes") as u64,
         })
     }
 
@@ -2252,11 +2252,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         use crate::engine::script;
 
         let limits = script::ScriptLimits {
-            heap_bytes: self
-                .zone_context
-                .config_store
-                .get_uint("scripting.heap_limit_mb")
-                .saturating_mul(1024 * 1024),
+            heap_bytes: self.zone_context.config_store.get_uint("scripting.heap_limit_bytes"),
             single_threaded: false,
         };
         let tab_id = self.tab_id;
