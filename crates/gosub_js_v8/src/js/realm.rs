@@ -38,7 +38,7 @@ pub(crate) struct RealmState {
     pub(crate) in_callback: Cell<usize>,
     pub(crate) heap: Option<Rc<HeapLimit>>,
     /// For each class constructor running, innermost last: its class, its depth, and the
-    /// call's receiver and new.target, until its first instance is made.
+    /// prototype its first instance takes, until that instance is made.
     pub(crate) constructing: RefCell<Vec<Constructing>>,
     /// The classes set up so far, by class id.
     pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
@@ -54,7 +54,7 @@ pub(crate) struct Constructing {
     pub(crate) class: TypeId,
     /// `in_callback` inside the constructor's native: a native it calls in turn is deeper.
     pub(crate) depth: usize,
-    pub(crate) pending: Option<(v8::Global<v8::Object>, v8::Global<v8::Value>)>,
+    pub(crate) pending: Option<v8::Global<v8::Value>>,
 }
 
 impl RealmState {

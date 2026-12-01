@@ -5,6 +5,7 @@ use std::ffi::c_void;
 
 use gosub_js::{Args, ErrorKind, NativeFn, RawArgs, Scope};
 
+use crate::js::class;
 use crate::js::realm::Constructing;
 use crate::js::scope::V8Scope;
 use crate::js::V8;
@@ -141,11 +142,13 @@ pub(crate) fn constructor<'s>(
         return;
     };
     // the first instance of the class made in the native itself takes new.target's
-    // prototype (`class::new_instance`)
-    let pending = Some((
-        v8::Global::new(s.pin(), args.this()),
-        v8::Global::new(s.pin(), args.new_target()),
-    ));
+    // prototype (`class::new_instance`), as it is before the native runs any JS
+    let (receiver, new_target) = (args.this(), args.new_target());
+    let pending = match s.in_native(|s| class::new_target_prototype(s, receiver, new_target)) {
+        Ok(prototype) => prototype.map(|prototype| v8::Global::new(s.pin(), prototype)),
+        // an exception or a termination is pending
+        Err(_) => return,
+    };
     let state = s.state();
     state.constructing.borrow_mut().push(Constructing {
         class: constructor.class,

@@ -1065,6 +1065,36 @@ fn check_classes<R: Runtime>() {
             "Object.getPrototypeOf(Reflect.construct(Point, [1, 2], Object)) === Object.prototype",
         );
 
+        // new.target's prototype is the one it had when `new` started, and no JS reads it
+        // twice
+        check!(
+            s,
+            "(() => { let reads = 0; \
+               const target = new Proxy(function () {}, { get(t, key) { \
+                 if (key !== 'prototype') return Reflect.get(t, key); \
+                 if (reads++) throw new Error('second read'); return Object.prototype } }); \
+               return Object.getPrototypeOf(Reflect.construct(Late, [], target)) === Object.prototype \
+                 && reads === 1 })()",
+            "(() => { let reads = 0; \
+               Object.defineProperty(Function.prototype, 'prototype', \
+                 { get() { reads++; return Object.prototype }, configurable: true }); \
+               try { \
+                 const late = Reflect.construct(Late, [], function () {}.bind(null)); \
+                 return Object.getPrototypeOf(late) === Object.prototype && reads === 1 \
+               } finally { delete Function.prototype.prototype } })()",
+            "(() => { function F() {} F.prototype = Object.prototype; \
+               const late = Reflect.construct(Late, [() => { F.prototype = 1 }], F); \
+               return Object.getPrototypeOf(late) === Object.prototype })()",
+            "(() => { function F() {} F.prototype = 1; \
+               const late = Reflect.construct(Late, [() => { F.prototype = Object.prototype }], F); \
+               return Object.getPrototypeOf(late) === Late.prototype })()",
+            "(() => { function F() {} Object.defineProperty(F, 'prototype', { value: Object.prototype }); \
+               const late = Reflect.construct(Late, [() => { F.prototype = 1 }], F); \
+               return Object.getPrototypeOf(late) === Object.prototype })()",
+            // a constructor without a `prototype` of its own
+            "Object.getPrototypeOf(Reflect.construct(Late, [], Proxy)) === Late.prototype",
+        );
+
         // inheritance: the prototype chain, and unwrap through it
         let base = s.new_instance::<Base>(Count::default()).unwrap();
         let derived = s.new_instance::<Derived>(Count::default()).unwrap();

@@ -371,12 +371,8 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
 /// `Reflect.construct`), the first instance gets new.target's prototype, as WebIDL's
 /// "internally create a new object implementing the interface" does, or keeps the class's
 /// when new.target's is not an object. One made by a native the constructor calls through
-/// JS keeps the class's.
-///
-/// V8 read new.target's prototype before the call, for the receiver, so it is taken from
-/// there and no JS runs. Except when the receiver has `Object.prototype`: V8 also falls back
-/// to that when new.target's prototype is not an object, so it is read again to tell the two
-/// apart. Only then is it read twice.
+/// JS keeps the class's. The prototype was taken when the constructor was entered
+/// (`new_target_prototype`), so no JS runs here.
 fn take_new_target_prototype(
     s: &mut V8Scope<'_>,
     object: Local<'_, v8::Object>,
@@ -392,27 +388,10 @@ fn take_new_target_prototype(
             _ => None,
         }
     };
-    let Some((receiver, new_target)) = pending else {
+    let Some(prototype) = pending else {
         return Ok(());
     };
-    let receiver = Local::new(s.pin(), &receiver);
-    let Some(mut prototype) = receiver.get_prototype(s.pin()) else {
-        return Ok(());
-    };
-    let object_prototype = Local::new(s.pin(), &state.object_prototype);
-    if prototype.strict_equals(object_prototype) {
-        let new_target = Local::new(s.pin(), &new_target);
-        let Ok(new_target) = Local::<v8::Object>::try_from(new_target) else {
-            return Ok(());
-        };
-        let key = v8::String::new(s.pin(), "prototype");
-        let key = s.check(key)?;
-        let read = new_target.get(s.pin(), key.into());
-        prototype = s.check(read)?;
-        if !prototype.is_object() {
-            return Ok(());
-        }
-    }
+    let prototype = Local::new(s.pin(), &prototype);
     if !object
         .get_prototype(s.pin())
         .is_some_and(|current| current.strict_equals(prototype))
@@ -421,6 +400,54 @@ fn take_new_target_prototype(
         s.check(set)?;
     }
     Ok(())
+}
+
+/// The prototype the first instance of a constructor call takes: new.target's, or `None`
+/// when that is not an object. Asked when the constructor is entered, before any JS runs.
+///
+/// V8 read new.target's prototype before the call, for the receiver, so it is taken from
+/// there. Except when the receiver has `Object.prototype`: V8 also falls back to that when
+/// new.target's prototype is not an object. The `prototype` is then looked up again to tell
+/// the two apart, through own data properties along new.target's prototype chain, which runs
+/// no JS: a constructor function has its own, a bound function usually finds none. A proxy
+/// or an accessor on the way would run JS a second time, so there `Object.prototype` is
+/// kept: wrong when it gave something that is not an object, where WebIDL wants the class's.
+pub(crate) fn new_target_prototype<'s>(
+    s: &mut V8Scope<'s>,
+    receiver: Local<'s, v8::Object>,
+    new_target: Local<'s, v8::Value>,
+) -> JsResult<Option<Local<'s, v8::Value>>> {
+    let Some(prototype) = receiver.get_prototype(s.pin()) else {
+        return Ok(None);
+    };
+    let state = s.state();
+    let object_prototype = Local::new(s.pin(), &state.object_prototype);
+    if !prototype.strict_equals(object_prototype) {
+        return Ok(Some(prototype));
+    }
+    let key = s.key("prototype")?;
+    let value_key = s.key("value")?;
+    let mut object = Local::<v8::Object>::try_from(new_target).ok();
+    while let Some(current) = object {
+        if current.is_proxy() {
+            return Ok(Some(prototype));
+        }
+        let desc = current.get_own_property_descriptor(s.pin(), key.into());
+        let desc = s.check(desc)?;
+        if let Ok(desc) = Local::<v8::Object>::try_from(desc) {
+            let data = desc.has_own_property(s.pin(), value_key.into());
+            if !s.check(data)? {
+                return Ok(Some(prototype));
+            }
+            let value = desc.get(s.pin(), value_key.into());
+            let value = s.check(value)?;
+            return Ok(value.is_object().then_some(value));
+        }
+        object = current
+            .get_prototype(s.pin())
+            .and_then(|next| Local::<v8::Object>::try_from(next).ok());
+    }
+    Ok(None)
 }
 
 /// The cppgc object of a wrapper of this crate, read only as far as its head.
