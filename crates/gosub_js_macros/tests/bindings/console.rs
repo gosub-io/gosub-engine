@@ -208,6 +208,38 @@ fn the_cut_mark_is_within_the_bound() {
 }
 
 #[test]
+fn a_label_is_printed_within_the_bound() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let a = "a".repeat(MAX_CALL_TEXT);
+    let long = s.str(&a);
+    // cut, it reads as `long`, but it is another counter and another timer
+    let longer = s.str(&format!("{a}b"));
+    assert!(call(&mut s, console, "count", &[long]));
+    assert!(call(&mut s, console, "countReset", &[longer]));
+    assert!(call(&mut s, console, "time", &[long]));
+    assert!(call(&mut s, console, "time", &[longer]));
+    assert!(call(&mut s, console, "time", &[long]));
+    assert!(call(&mut s, console, "timeLog", &[long]));
+    assert!(call(&mut s, console, "timeEnd", &[longer]));
+    let cut = format!("{}{CUT}", "a".repeat(MAX_CALL_TEXT - CUT.len()));
+    let timer = format!(
+        "Timer '{}{CUT}",
+        "a".repeat(MAX_CALL_TEXT - CUT.len() - "Timer '".len())
+    );
+    assert_eq!(
+        *lines.borrow(),
+        [
+            format!("[count] {cut}"),
+            "[countreset] label does not exist".to_owned(),
+            format!("[warn] {timer}"),
+            format!("[timelog] {cut}"),
+            format!("[timeend] {cut}"),
+        ]
+    );
+}
+
+#[test]
 fn console_needs_its_receiver() {
     let mut s = StubScope::new();
     let hello = s.str("hello");

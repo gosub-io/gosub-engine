@@ -13,12 +13,13 @@
 //! before it looks at its data, as the spec says.
 
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fmt;
 
 use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, Trace, ValueKind};
 use gosub_js_macros::interface;
 
-use super::{Console, Printer};
+use super::{Console, LogLevel, Printer};
 
 /// The most text one console call passes on, in bytes, [`CUT`] included, each argument
 /// counting for one more (the space after it, and an empty argument is not free either).
@@ -38,7 +39,7 @@ impl ConsoleObject {
     #[must_use]
     pub fn new(printer: Box<dyn Printer>) -> Self {
         Self {
-            console: RefCell::new(Console::new(printer)),
+            console: RefCell::new(Console::new(Box::new(Bounded(printer)))),
         }
     }
 
@@ -85,16 +86,22 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
 
 /// The text of `values`, up to [`MAX_CALL_TEXT`] in all.
 fn texts<'s, R: Runtime>(s: &mut R::Scope<'s>, values: &[R::Value<'s>]) -> JsResult<Vec<String>> {
+    bounded(values, |&value| text::<R>(s, value))
+}
+
+/// The text `text` gives for `items`, up to [`MAX_CALL_TEXT`] in all. It is not asked for
+/// the items after the one that goes over.
+fn bounded<T, E>(items: &[T], mut text: impl FnMut(&T) -> Result<String, E>) -> Result<Vec<String>, E> {
     let mut texts: Vec<String> = Vec::new();
     let mut left = MAX_CALL_TEXT;
 
-    for &value in values {
+    for item in items {
         if left == 0 {
             mark_cut(&mut texts);
             break;
         }
 
-        let mut text = text::<R>(s, value)?;
+        let mut text = text(item)?;
         if text.len() > left {
             truncate(&mut text, left);
             text.shrink_to_fit();
@@ -137,6 +144,50 @@ fn mark_cut(texts: &mut Vec<String>) {
 
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {
     data.iter().map(|text| text as &dyn fmt::Display).collect()
+}
+
+/// The host's printer, given at most [`MAX_CALL_TEXT`] per print. The data is bounded
+/// before it is converted; this bounds what [`Console`] puts around it, a label above all.
+struct Bounded(Box<dyn Printer>);
+
+impl Printer for Bounded {
+    fn print(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display], options: &[&str]) {
+        let len = args
+            .iter()
+            .map(|arg| text_len(arg) + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
+        if len <= MAX_CALL_TEXT {
+            self.0.print(log_level, args, options);
+            return;
+        }
+        let Ok(texts) = bounded(args, |arg| Ok::<_, Infallible>(arg.to_string()));
+        self.0.print(log_level, &displays(&texts), options);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn end_group(&mut self) {
+        self.0.end_group();
+    }
+}
+
+/// The length of `value` as text, in bytes, without making the text.
+fn text_len(value: &dyn fmt::Display) -> usize {
+    struct Len(usize);
+
+    impl fmt::Write for Len {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    let mut len = Len(0);
+    let _ = fmt::write(&mut len, format_args!("{value}"));
+    len.0
 }
 
 #[interface(name = "console")]
