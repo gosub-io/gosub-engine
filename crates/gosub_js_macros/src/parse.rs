@@ -365,6 +365,11 @@ pub(crate) fn interface(args: InterfaceArgs, block: &mut ItemImpl) -> syn::Resul
                     &f.sig.output,
                     "[SameObject] is for attributes of an object type, not a nullable one",
                 ));
+            } else if returns_other_handle(&f.sig.output, method.runtime.as_ref()) {
+                errors.push(Error::new_spanned(
+                    &f.sig.output,
+                    "[SameObject] is for attributes of an object type; of the runtime's handles, that is R::Object",
+                ));
             }
         }
 
@@ -822,6 +827,24 @@ fn returns_option(output: &ReturnType) -> bool {
         ty = inner;
     }
     generic_arg(ty, "Option").is_some()
+}
+
+/// Whether a getter returns a runtime handle that need not be an object (`any`, a string, a
+/// function, a promise), also through `Result`.
+fn returns_other_handle(output: &ReturnType, runtime: Option<&Ident>) -> bool {
+    let (ReturnType::Type(_, ty), Some(runtime)) = (output, runtime) else {
+        return false;
+    };
+    let mut ty = &**ty;
+    while let Some(inner) = ["Result", "JsResult"]
+        .iter()
+        .find_map(|wrapper| generic_arg(ty, wrapper))
+    {
+        ty = inner;
+    }
+    projection(ty).is_some_and(|(rt, assoc)| {
+        rt == runtime && ["Value", "Function", "String", "Promise"].iter().any(|a| assoc == a)
+    })
 }
 
 /// `Some(true)` for `bool`, `Some(false)` for a number type.

@@ -595,12 +595,33 @@ fn same_object_is_for_object_attributes() {
             "[SameObject] is for attributes of an object type, not a primitive",
         );
     }
-    let out = expansion(
-        "",
-        "impl Element { #[attribute(readonly)] #[same_object(cache = c)] \
-         fn f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> { todo!() } }",
-    );
-    assert!(!out.contains("compile_error"), "{out}");
+    for ret in [
+        "R::Value<'s>",
+        "JsResult<R::Value<'s>>",
+        "Result<<R as Runtime>::Value<'s>, Thrown>",
+        "R::Function<'s>",
+        "R::String<'s>",
+        "R::Promise<'s>",
+    ] {
+        fails(
+            "",
+            &format!(
+                "impl Element {{ #[attribute(readonly)] #[same_object(cache = c)] \
+                 fn f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>) -> {ret} {{ todo!() }} }}"
+            ),
+            "[SameObject] is for attributes of an object type; of the runtime's handles, that is R::Object",
+        );
+    }
+    for ret in ["R::Object<'s>", "JsResult<R::Object<'s>>", "<R as Runtime>::Object<'s>"] {
+        let out = expansion(
+            "",
+            &format!(
+                "impl Element {{ #[attribute(readonly)] #[same_object(cache = c)] \
+                 fn f<'s, R: Runtime>(&self, s: &mut R::Scope<'s>) -> {ret} {{ todo!() }} }}"
+            ),
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+    }
 }
 
 #[test]
