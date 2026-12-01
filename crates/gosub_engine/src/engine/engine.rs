@@ -8636,6 +8636,102 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A setting changes through the real navigation path only from a form on gosub://config:
+    /// a web page's form aimed at it and a typed URL carrying the fields change nothing.
+    #[tokio::test]
+    async fn only_the_config_page_changes_a_setting() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        const KEY: &str = "useragent.tab.default_title";
+
+        let mut engine = engine_with_max_zones(1);
+        let settings = engine.settings().clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let enter = || TabCommand::KeyDown {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            modifiers: Modifiers::empty(),
+        };
+
+        // A web page posting the same fields the config page does.
+        load_html(
+            &tab,
+            &mut events,
+            &format!(
+                r#"<form action="gosub://config" method="post"><input type="hidden" name="token" value="guess"><input type="hidden" name="key" value="{KEY}"><input name="value" value="Owned" autofocus><input type="submit"></form>"#
+            ),
+        )
+        .await;
+        for _ in 0..8 {
+            tab.send(enter()).await.expect("enter");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The address bar, with the fields in the query.
+        tab.navigate(format!("gosub://config?key={KEY}&value=Owned&token=guess"))
+            .await
+            .expect("navigate");
+        assert!(finished_url(&mut events).await.starts_with("gosub://config?"));
+        assert_eq!(settings.get_string(KEY), "New Tab", "changed from outside the page");
+
+        // The page's own form: Tab to the row's text field (the second editable control, after
+        // the search box), type over it and press Enter.
+        tab.navigate(format!("gosub://config?q={KEY}")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, format!("gosub://config?q={KEY}"));
+        let mut editable = 0;
+        for _ in 0..20 {
+            tab.send(TabCommand::KeyDown {
+                key: "Tab".into(),
+                code: "Tab".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("tab");
+            let text_field = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(EngineEvent::FocusChanged {
+                        focused: true,
+                        editable,
+                        ..
+                    }) = events.recv().await
+                    {
+                        return editable;
+                    }
+                }
+            })
+            .await
+            .expect("Tab moved no focus");
+            if text_field {
+                editable += 1;
+                if editable == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(editable, 2, "no text field for {KEY}");
+        tab.send(TabCommand::TextInput { text: "Typed".into() })
+            .await
+            .expect("text");
+        tab.send(enter()).await.expect("enter");
+        let saved = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(saved, "the form was not submitted");
+        assert_eq!(settings.get_string(KEY), "Typed");
+        assert!(settings.is_overridden(KEY));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     async fn load_html(tab: &crate::tab::TabHandle, events: &mut broadcast::Receiver<EngineEvent>, html: &str) {
         use crate::events::{NavigationEvent, TabCommand};
 

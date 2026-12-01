@@ -2841,10 +2841,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     raster_dpr: self.zone_context.render_backend.device_pixel_ratio(),
                 },
             };
-            let page = self
-                .zone_context
-                .internal_pages
-                .resolve(&url, &self.zone_context.config_store, &tab_view);
+            // A page sees the form a document POSTed to it, and which document that was, so
+            // gosub://config can tell its own forms from anyone else's.
+            let form = (method == Method::POST)
+                .then(|| body.as_ref().and_then(internal_page_form))
+                .flatten();
+            let page = self.zone_context.internal_pages.resolve_from(
+                &url,
+                &self.zone_context.config_store,
+                &tab_view,
+                initiator,
+                form.as_deref(),
+            );
             self.load_html_document(page.html, url, history);
             return;
         }
@@ -4309,6 +4317,19 @@ fn script_error_event(tab_id: TabId, error: ScriptError) -> EngineEvent {
 
 /// A form's POST body as a request body. A multipart one gets its boundary here: random, so a
 /// page cannot make a value that ends its part early.
+/// The entries of a urlencoded form body, for an internal page. Other bodies (multipart)
+/// give `None`: no internal page asks for one.
+fn internal_page_form(body: &RequestBody) -> Option<Vec<(String, String)>> {
+    let urlencoded = body
+        .content_type
+        .as_deref()
+        .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
+    if !urlencoded {
+        return None;
+    }
+    Some(url::form_urlencoded::parse(body.as_bytes()?).into_owned().collect())
+}
+
 fn form_request_body(body: crate::engine::form::FormBody) -> RequestBody {
     use crate::engine::form::FormBody;
     match body {
