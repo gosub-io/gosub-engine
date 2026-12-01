@@ -8636,6 +8636,186 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A setting changes through the real navigation path only from a form on gosub://config:
+    /// a web page's form aimed at it and a typed URL carrying the fields change nothing.
+    #[tokio::test]
+    async fn only_the_config_page_changes_a_setting() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        const KEY: &str = "useragent.tab.default_title";
+
+        let mut engine = engine_with_max_zones(1);
+        let settings = engine.settings().clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let enter = || TabCommand::KeyDown {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            modifiers: Modifiers::empty(),
+        };
+
+        // A web page posting the same fields the config page does.
+        load_html(
+            &tab,
+            &mut events,
+            &format!(
+                r#"<form action="gosub://config" method="post"><input type="hidden" name="token" value="guess"><input type="hidden" name="key" value="{KEY}"><input name="value" value="Owned" autofocus><input type="submit"></form>"#
+            ),
+        )
+        .await;
+        for _ in 0..8 {
+            tab.send(enter()).await.expect("enter");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The address bar, with the fields in the query.
+        tab.navigate(format!("gosub://config?key={KEY}&value=Owned&token=guess"))
+            .await
+            .expect("navigate");
+        assert!(finished_url(&mut events).await.starts_with("gosub://config?"));
+        assert_eq!(settings.get_string(KEY), "New Tab", "changed from outside the page");
+
+        // The page's own form: Tab to the row's text field (the second editable control, after
+        // the search box), type over it and press Enter.
+        tab.navigate(format!("gosub://config?q={KEY}")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, format!("gosub://config?q={KEY}"));
+        let mut editable = 0;
+        for _ in 0..20 {
+            tab.send(TabCommand::KeyDown {
+                key: "Tab".into(),
+                code: "Tab".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("tab");
+            let text_field = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(EngineEvent::FocusChanged {
+                        focused: true,
+                        editable,
+                        ..
+                    }) = events.recv().await
+                    {
+                        return editable;
+                    }
+                }
+            })
+            .await
+            .expect("Tab moved no focus");
+            if text_field {
+                editable += 1;
+                if editable == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(editable, 2, "no text field for {KEY}");
+        tab.send(TabCommand::TextInput { text: "Typed".into() })
+            .await
+            .expect("text");
+        tab.send(enter()).await.expect("enter");
+        let saved = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(saved, "the form was not submitted");
+        assert_eq!(settings.get_string(KEY), "Typed");
+        assert!(settings.is_overridden(KEY));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Reset works while the row's number field holds a value out of its range: a stored value
+    /// from before a range was added would otherwise block the reset meant to clear it.
+    #[tokio::test]
+    async fn the_config_page_resets_past_an_invalid_number() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        use crate::Setting;
+        const KEY: &str = "renderer.tab.default_fps";
+
+        let mut engine = engine_with_max_zones(1);
+        let settings = engine.settings().clone();
+        settings.set(KEY, Setting::UInt(100)).expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let key = |name: &str| TabCommand::KeyDown {
+            key: name.into(),
+            code: name.into(),
+            modifiers: Modifiers::empty(),
+        };
+        let next_focus = |events: &mut broadcast::Receiver<EngineEvent>| {
+            let mut events = events.resubscribe();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Ok(EngineEvent::FocusChanged {
+                            focused: true,
+                            editable,
+                            ..
+                        }) = events.recv().await
+                        {
+                            return editable;
+                        }
+                    }
+                })
+                .await
+                .expect("Tab moved no focus")
+            }
+        };
+
+        tab.navigate(format!("gosub://config?q={KEY}")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, format!("gosub://config?q={KEY}"));
+        // The row's number field is the second editable control, after the search box.
+        let mut editable = 0;
+        for _ in 0..20 {
+            let focus = next_focus(&mut events);
+            tab.send(key("Tab")).await.expect("tab");
+            if focus.await {
+                editable += 1;
+                if editable == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(editable, 2, "no number field for {KEY}");
+        // 100 becomes 100999, past the field's max of 200.
+        tab.send(TabCommand::TextInput { text: "999".into() })
+            .await
+            .expect("text");
+        // Set, then Reset.
+        for _ in 0..2 {
+            let focus = next_focus(&mut events);
+            tab.send(key("Tab")).await.expect("tab");
+            assert!(!focus.await, "expected a button");
+        }
+        tab.send(key("Enter")).await.expect("enter");
+        let reset = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(reset, "the reset was not submitted");
+        assert!(!settings.is_overridden(KEY));
+        assert_eq!(settings.get_uint(KEY), 60);
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     async fn load_html(tab: &crate::tab::TabHandle, events: &mut broadcast::Receiver<EngineEvent>, html: &str) {
         use crate::events::{NavigationEvent, TabCommand};
 
@@ -8725,7 +8905,10 @@ mod tests {
         let (mut engine, mut events, tab) = script_tab(true).await;
         engine
             .settings()
-            .set_transient("scripting.heap_limit_mb", gosub_config::settings::Setting::UInt(32))
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
             .expect("setting");
 
         let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
