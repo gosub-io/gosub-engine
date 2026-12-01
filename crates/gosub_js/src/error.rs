@@ -47,8 +47,17 @@ pub enum Caught<'s, R: Runtime> {
         position: Position,
     },
     /// The script was ended. Pass it on: code that catches a termination may not go on
-    /// running JS (`Err(Thrown)` from the next call, at the latest).
+    /// running JS (`Err(Thrown)` from the next call, at the latest). A binding returns
+    /// `Err(ended.into())`; the engine still has the termination pending.
     Terminated(Ended),
+}
+
+/// A caught termination passed on: the engine still has it pending, so the `Thrown` carries
+/// nothing, as for an exception.
+impl From<Ended> for Thrown {
+    fn from(_: Ended) -> Self {
+        Self(())
+    }
 }
 
 /// Why a script was ended without finishing or throwing.

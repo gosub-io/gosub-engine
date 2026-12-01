@@ -398,3 +398,13 @@ fn values_into_js() {
     assert_eq!(into_js(None::<i32>), Null);
     assert_eq!(into_js(Some(3u16)), Number(3.0));
 }
+
+#[test]
+fn a_caught_termination_passes_on_as_thrown() {
+    // what a binding does with `Caught::Terminated` from `try_catch`
+    fn pass_on(ended: Ended) -> JsResult<()> {
+        Err(ended.into())
+    }
+    assert!(pass_on(Ended::Requested).is_err());
+    assert!(pass_on(Ended::OutOfMemory).is_err());
+}

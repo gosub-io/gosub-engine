@@ -205,7 +205,7 @@ pub trait Scope<'s, R: Runtime> {
     /// "report the exception" and go on (each event listener, each timer callback).
     ///
     /// A [`Caught::Terminated`] must be passed on, not handled: map it back to
-    /// `Err(Thrown)`. The termination stays requested until the outermost call returns
+    /// `Err(Thrown)` (`Err(ended.into())`). The termination stays requested until the outermost call returns
     /// (see [`Terminator`]).
     fn try_catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> Result<T, Caught<'s, R>>;
 
