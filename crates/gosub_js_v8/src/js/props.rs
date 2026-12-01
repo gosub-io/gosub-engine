@@ -517,15 +517,22 @@ fn named_definer<'s>(
     info: v8::PropertyCallbackArguments<'s>,
     rv: ReturnValue<v8::Boolean>,
 ) -> Intercepted {
-    let Some(props) = named_props(&info) else {
+    let Some(all) = props_of(&info) else {
+        return Intercepted::kNo;
+    };
+    let Some(props) = &all.named else {
         return Intercepted::kNo;
     };
     let holder = info.holder();
     let Some(name) = name_of(scope, key) else {
         return Intercepted::kNo;
     };
-    // [[DefineOwnProperty]]: an own property is defined as usual, unless
-    // [LegacyOverrideBuiltIns]; a name that is not supported, without a setter, too
+    // [[DefineOwnProperty]]: an unforgeable name is defined as usual, and so is an own
+    // property, unless [LegacyOverrideBuiltIns]; a name that is not supported, without a
+    // setter, too
+    if all.unforgeable.contains(&name.as_str()) {
+        return Intercepted::kNo;
+    }
     let ordinary = run(scope, &info, None, |s, args| {
         if !props.override_builtins && shadowed(s, holder, key, false)? {
             return Ok(true);

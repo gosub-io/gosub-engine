@@ -1433,6 +1433,15 @@ impl<R: Runtime> Class<R> for OverridingBag {
     });
 }
 
+/// Inherits an unforgeable member and [LegacyOverrideBuiltIns].
+struct SubOverridingBag;
+
+impl<R: Runtime> Class<R> for SubOverridingBag {
+    type Data = Entries;
+    const NAME: &'static str = "SubOverridingBag";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, OverridingBag>);
+}
+
 thread_local! {
     static NAMES_CALLS: Cell<usize> = const { Cell::new(0) };
 }
@@ -1639,6 +1648,15 @@ fn check_named<R: Runtime>() {
             // an own property still wins
             "obag.own === 'the method' && Object.keys(obag).filter(key => key === 'own').length === 1",
             "(obag.x = 1, obag.x === 1)",
+            // an unforgeable name is defined as an ordinary property
+            "Reflect.defineProperty(obag, 'own', {}) && obag.own === 'the method'",
+            "!Reflect.defineProperty(obag, 'own', { value: 1 }) && obag.own === 'the method'",
+        );
+        let sub_overriding = bag::<R, SubOverridingBag>(s, &[("own", 2.0)]);
+        put::<R>(s, "sobag", sub_overriding.into());
+        check!(
+            s,
+            "Reflect.defineProperty(sobag, 'own', {}) && sobag.own === 'the method'"
         );
 
         // the named setter runs for a name the prototype has, which still wins on reads

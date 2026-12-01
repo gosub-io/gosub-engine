@@ -39,6 +39,8 @@ pub(crate) struct ClassEntry {
 pub(crate) struct Props {
     pub(crate) indexed: Option<IndexedProps<V8>>,
     pub(crate) named: Option<NamedProps<V8>>,
+    /// The names of the unforgeable members of the class and its ancestors.
+    pub(crate) unforgeable: Box<[&'static str]>,
 }
 
 /// What every wrapped object holds first, whatever its data: `unwrap` reads it before it
@@ -157,6 +159,13 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
     let props = Box::new(Props {
         indexed: info.indexed.or_else(|| parent.and_then(|parent| parent.props.indexed)),
         named: info.named.or_else(|| parent.and_then(|parent| parent.props.named)),
+        unforgeable: parent
+            .map(|parent| &parent.props.unforgeable[..])
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(info.members.iter().filter(|member| unforgeable(member)).map(name_of))
+            .collect(),
     });
     let data: Local<v8::Value> = v8::External::new(s.pin(), &*props as *const Props as *mut c_void).into();
     // an indexed handler for named properties too: V8 gives array indices only to that
@@ -284,6 +293,12 @@ fn unforgeable(member: &Member<V8>) -> bool {
     match member {
         Member::Operation { flags, .. } | Member::Attribute { flags, .. } => flags.unforgeable,
         Member::Constant { .. } => false,
+    }
+}
+
+fn name_of(member: &Member<V8>) -> &'static str {
+    match member {
+        Member::Operation { name, .. } | Member::Attribute { name, .. } | Member::Constant { name, .. } => name,
     }
 }
 
