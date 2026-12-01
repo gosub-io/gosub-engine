@@ -9552,9 +9552,19 @@ fn engine_net_settings() -> i32 {
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
-    use gosub_engine::GosubEngine;
+    use gosub_engine::{GosubEngine, LoadError};
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
+
+    // The network process reports a failure as text, so a timeout there arrives as `Other`
+    // with the timeout's message rather than as `Timeout`.
+    fn is_timeout(error: &LoadError) -> bool {
+        match error {
+            LoadError::Timeout { .. } => true,
+            LoadError::Other { message } => message.contains("timed out"),
+            _ => false,
+        }
+    }
 
     const CUSTOM_UA: &str = "GosubHarness/1.0 (net-settings)";
 
@@ -9693,10 +9703,14 @@ fn engine_net_settings() -> i32 {
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Failed { error, .. },
                         ..
-                    }) => return Err(error.to_string()),
+                    }) => return Err(error),
                     Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(e) => return Err(format!("event channel closed: {e}")),
+                    Err(e) => {
+                        return Err(LoadError::Other {
+                            message: format!("event channel closed: {e}"),
+                        })
+                    }
                 }
             }
         })
@@ -9718,9 +9732,13 @@ fn engine_net_settings() -> i32 {
                 eprintln!("a request the server never answered finished");
                 1
             }
-            (true, Ok(Err(error))) => {
-                println!("the held request failed after {:?}: {error}", started.elapsed());
+            (true, Ok(Err(error))) if is_timeout(&error) => {
+                println!("the held request timed out after {:?}: {error}", started.elapsed());
                 0
+            }
+            (true, Ok(Err(error))) => {
+                eprintln!("the held request failed, but not on its timeout: {error:?}");
+                1
             }
             (false, Ok(Ok(()))) => 0,
         };
