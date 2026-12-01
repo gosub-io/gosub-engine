@@ -55,6 +55,16 @@ jobs:
         with:
           shared-key: test-${{ matrix.rust_version }}-optdeps
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Rerun the V8 build script when its library was not cached
+        # rust-cache keeps V8's build-script output but drops the gn_out dir next to it,
+        # where that script puts librusty_v8.a, so rebuilding the v8 crate would not find
+        # the library. Current cargo lays them out as build/v8/<hash>/run and build/gn_out,
+        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out.
+        run: |
+          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
+            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          [ -d target/debug/gn_out ] || find target/debug/build -mindepth 2 -maxdepth 2 \
+            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
       - name: Refresh the apt index
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \
@@ -94,6 +104,16 @@ jobs:
         with:
           shared-key: wpt
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Rerun the V8 build script when its library was not cached
+        # rust-cache keeps V8's build-script output but drops the gn_out dir next to it,
+        # where that script puts librusty_v8.a, so rebuilding the v8 crate would not find
+        # the library. Current cargo lays them out as build/v8/<hash>/run and build/gn_out,
+        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out.
+        run: |
+          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
+            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          [ -d target/debug/gn_out ] || find target/debug/build -mindepth 2 -maxdepth 2 \
+            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
       - name: Refresh the apt index
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \
@@ -176,6 +196,16 @@ jobs:
         with:
           shared-key: clippy-${{ matrix.rust_version }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Rerun the V8 build script when its library was not cached
+        # rust-cache keeps V8's build-script output but drops the gn_out dir next to it,
+        # where that script puts librusty_v8.a, so rebuilding the v8 crate would not find
+        # the library. Current cargo lays them out as build/v8/<hash>/run and build/gn_out,
+        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out.
+        run: |
+          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
+            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          [ -d target/debug/gn_out ] || find target/debug/build -mindepth 2 -maxdepth 2 \
+            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
       - name: Refresh the apt index
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \
@@ -212,6 +242,16 @@ jobs:
         with:
           shared-key: all-features-optdeps
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Rerun the V8 build script when its library was not cached
+        # rust-cache keeps V8's build-script output but drops the gn_out dir next to it,
+        # where that script puts librusty_v8.a, so rebuilding the v8 crate would not find
+        # the library. Current cargo lays them out as build/v8/<hash>/run and build/gn_out,
+        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out.
+        run: |
+          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
+            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          [ -d target/debug/gn_out ] || find target/debug/build -mindepth 2 -maxdepth 2 \
+            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
       - name: Refresh the apt index
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \

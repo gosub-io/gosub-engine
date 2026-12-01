@@ -3511,10 +3511,24 @@ version = "0.1.1"
 dependencies = [
  "cow-utils",
  "encoding_rs",
+ "gosub_js",
+ "gosub_js_macros",
  "gosub_shared",
  "regex",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "gosub_js_macros"
+version = "0.1.0"
+dependencies = [
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_v8",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
 ]
 
 [[package]]
