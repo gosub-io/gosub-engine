@@ -87,6 +87,16 @@ impl<'s> V8Scope<'s> {
 
     /// `None` from V8 means an exception is pending.
     pub(crate) fn check<T>(&mut self, value: Option<T>) -> JsResult<T> {
+        if value.is_none() && !self.0.is_execution_terminating() {
+            // a call with no try-catch around it, which V8 left with the termination that
+            // ended it dropped: a heap limit hit on the way says nothing about the next one
+            let state = self.state();
+            if state.in_callback.get() == 0 {
+                if let Some(heap) = &state.heap {
+                    heap.forget_hit();
+                }
+            }
+        }
         value.ok_or_else(Thrown::pending)
     }
 

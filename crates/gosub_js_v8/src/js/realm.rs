@@ -249,10 +249,37 @@ impl Drop for V8Realm {
 
 #[cfg(test)]
 mod tests {
-    use gosub_js::{Caught, Ended, Realm, RealmOptions, Scope, ScriptOrigin};
+    use std::cell::{Cell, RefCell};
+
+    use gosub_js::{
+        Args, Caught, Ended, JsResult, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
+    };
 
     use super::V8Realm;
+    use crate::js::V8;
     use crate::V8Engine;
+
+    const FILL: &str =
+        "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+
+    fn ended<R: Runtime>(s: &mut R::Scope<'_>, code: &str) -> Option<Ended> {
+        match s.try_catch(|s| s.evaluate(code, &ScriptOrigin::default())) {
+            Err(Caught::Terminated(ended)) => Some(ended),
+            _ => None,
+        }
+    }
+
+    thread_local! {
+        static STOP: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+        static SEEN: Cell<Option<Ended>> = const { Cell::new(None) };
+    }
+
+    /// Asks for its own end, and passes on what its try-catch saw.
+    fn stop_and_spin<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+        STOP.with(|stop| stop.borrow().as_ref().map(|stop| stop()));
+        SEEN.set(ended::<R>(s, "for (;;) {}"));
+        Err(Thrown::pending())
+    }
 
     #[test]
     fn the_heap_limit_is_put_back_where_v8_had_it() {
@@ -265,8 +292,6 @@ mod tests {
         let limit = |realm: &mut V8Realm| realm.isolate.get_heap_statistics().heap_size_limit();
         let applied = limit(&mut realm);
 
-        const FILL: &str =
-            "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
         for _ in 0..3 {
             let ended = realm.enter(|s| match s.try_catch(|s| s.evaluate(FILL, &ScriptOrigin::default())) {
                 Err(Caught::Terminated(ended)) => Some(ended),
@@ -275,5 +300,44 @@ mod tests {
             assert_eq!(ended, Some(Ended::OutOfMemory));
             assert_eq!(limit(&mut realm), applied);
         }
+    }
+
+    #[test]
+    fn a_stop_after_a_script_ran_out_of_memory_without_a_try_catch_is_requested() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let (outermost, in_native, heap) = stop_after_out_of_memory::<V8>(&mut realm);
+        assert_eq!(outermost, Some(Ended::Requested));
+        assert_eq!(in_native, Some(Ended::Requested));
+        assert_eq!(heap, Some(Ended::OutOfMemory));
+    }
+
+    /// Ends a script by the heap and lets V8 drop the termination, then: a stop asked for by
+    /// the host, outermost and in a native, and another script that runs out of memory.
+    fn stop_after_out_of_memory<R: Runtime>(realm: &mut R::Realm) -> (Option<Ended>, Option<Ended>, Option<Ended>) {
+        let terminator = realm.terminator();
+        let stop = terminator.clone();
+        STOP.with(|slot| *slot.borrow_mut() = Some(Box::new(move || stop.terminate())));
+
+        realm.enter(|s| {
+            let origin = ScriptOrigin::default();
+            assert!(s.evaluate(FILL, &origin).is_err());
+            assert!(s.evaluate("1 + 1", &origin).is_ok());
+            terminator.terminate();
+            let outermost = ended::<R>(s, "for (;;) {}");
+
+            assert!(s.evaluate(FILL, &origin).is_err());
+            let f = s.new_function("stopAndSpin", 0, stop_and_spin::<R>).unwrap();
+            let global = s.global();
+            s.set(global, "stopAndSpin", f.into()).unwrap();
+            let _ = ended::<R>(s, "stopAndSpin()");
+            let in_native = SEEN.take();
+
+            assert!(s.evaluate(FILL, &origin).is_err());
+            (outermost, in_native, ended::<R>(s, FILL))
+        })
     }
 }

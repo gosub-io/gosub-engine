@@ -74,6 +74,9 @@ pub(crate) struct HeapLimit {
     /// limit: V8 gives part of that to the young generation, and rounds a small one up.
     applied: AtomicUsize,
     hit: AtomicBool,
+    /// The termination V8 holds was asked for by `near_heap_limit`. Cleared when V8 drops it,
+    /// while the limit can stay raised (`hit`).
+    ending: AtomicBool,
     isolate: IsolateHandle,
 }
 
@@ -98,6 +101,7 @@ impl HeapLimit {
         Self {
             applied: AtomicUsize::new(0),
             hit: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
         }
     }
@@ -108,11 +112,18 @@ impl HeapLimit {
 
     /// Whether the running script was ended for reaching the limit.
     pub(crate) fn was_hit(&self) -> bool {
-        self.hit.load(Ordering::SeqCst)
+        self.ending.load(Ordering::SeqCst)
     }
 
-    /// Puts the limit back after `near_heap_limit` raised it. False when it was not hit.
+    /// V8 dropped the termination: a script that ends from now on was not ended by the heap.
+    pub(crate) fn forget_hit(&self) {
+        self.ending.store(false, Ordering::SeqCst);
+    }
+
+    /// Puts the limit back after `near_heap_limit` raised it. Says whether the script that
+    /// ended was ended for reaching it.
     pub(crate) fn restore(&self, isolate: &mut v8::Isolate) -> bool {
+        let ending = self.ending.swap(false, Ordering::SeqCst);
         if !self.hit.swap(false, Ordering::SeqCst) {
             return false;
         }
@@ -124,7 +135,7 @@ impl HeapLimit {
         isolate.remove_near_heap_limit_callback(near_heap_limit, self.applied.load(Ordering::SeqCst));
         isolate.add_near_heap_limit_callback(near_heap_limit, self.data());
 
-        true
+        ending
     }
 
     /// Stops V8 from calling back into this before it goes.
@@ -143,6 +154,7 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
     heap.hit.store(true, Ordering::SeqCst);
+    heap.ending.store(true, Ordering::SeqCst);
     heap.isolate.terminate_execution();
 
     // count from what V8 applied, which `restore` puts back
