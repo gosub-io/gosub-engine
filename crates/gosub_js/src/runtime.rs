@@ -245,8 +245,17 @@ pub trait Scope<'s, R: Runtime> {
     /// reports it from [`Trace::trace`](crate::Trace::trace), as
     /// [`Traced::new`](crate::Traced::new) requires.
     ///
-    /// Engines: this is where the write barrier goes.
+    /// A slot holding a value belongs to the realm that stored it, until it is emptied
+    /// again. Only that realm stores into it; data shared between objects (through an `Rc`)
+    /// keeps its slots in one realm.
+    ///
+    /// Engines: this is where the write barrier goes. Check the slot's realm: a store from
+    /// another realm is a broken invariant (V8 aborts: a handle of one isolate cannot be
+    /// reset from another).
     fn store(&mut self, slot: Pin<&Traced<R>>, value: Option<R::Value<'s>>);
+    /// The slot's value; `None` when it is empty or holds a value of another realm.
+    ///
+    /// Engines: check the slot's realm, as for [`Scope::rooted`].
     fn load(&mut self, slot: Pin<&Traced<R>>) -> Option<R::Value<'s>>;
     /// Keeps `value` alive until the root is dropped. For the host only: a root in native
     /// data keeps that data's object alive through itself, and leaks every cycle through it.

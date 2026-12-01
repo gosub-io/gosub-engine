@@ -34,7 +34,8 @@ use crate::Runtime;
 ///
 /// A `Traced` does not move once something is stored in it (SpiderMonkey's write barrier
 /// remembers its address), so it is used pinned: native data holds it as
-/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]), alone or in a list.
+/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]), alone or in a list. A slot holding a value
+/// belongs to the realm that stored it ([`Scope::store`](crate::Scope::store)).
 ///
 /// Making one is `unsafe`: a slot the collector is not told about is not kept up to date
 /// by it, and reading, writing or dropping it after a collection is undefined behaviour
