@@ -383,14 +383,14 @@ fn a_collapsed_tables_border_halves_do_not_narrow_an_auto_width_absolute_table()
         r#"<html><body style="margin: 0">
           <div style="position: relative; width: 400px; height: 300px">
             <table id="table" style="position: absolute; left: 0; top: 0; border-collapse: collapse; border: 20px solid black">
-              <tr><td>hello world foo bar baz</td></tr>
+              <tr><td style="padding: 0"><div style="width: 160px; height: 10px"></div></td></tr>
             </table>
           </div>
         </body></html>"#,
         ["table"],
     );
     let bm = layers.layout_tree.get_node_by_id(table).expect("laid out").box_model;
-    assert_eq!(bm.border_box.width, 180.0);
+    assert_eq!(bm.border_box.width, 200.0);
     assert_eq!((bm.border.left, bm.border.right), (10.0, 10.0));
 }
 
@@ -465,6 +465,26 @@ fn a_clipped_gradient_fills_its_clip_box() {
     assert_eq!(
         painted(&layers, padding),
         vec![
+            Painted::Gradient((10.0, 10.0, 100.0, 60.0), None, false),
+            Painted::Border((0.0, 0.0, 120.0, 80.0)),
+        ]
+    );
+}
+
+/// A lone gradient that exactly fills its clip box is painted over the background colour, not in
+/// its place: a translucent gradient must still show the colour under it.
+#[test]
+fn a_gradient_filling_its_clip_box_keeps_the_colour_under_it() {
+    let (layers, [over]) = lay_out(
+        r#"<html><body style="margin: 0">
+          <div id="over" style="width: 100px; height: 60px; border: 10px solid black; background: green linear-gradient(transparent, transparent) padding-box"></div>
+        </body></html>"#,
+        ["over"],
+    );
+    assert_eq!(
+        painted(&layers, over),
+        vec![
+            Painted::Color((10.0, 10.0, 100.0, 60.0), false),
             Painted::Gradient((10.0, 10.0, 100.0, 60.0), None, false),
             Painted::Border((0.0, 0.0, 120.0, 80.0)),
         ]
@@ -720,6 +740,10 @@ fn a_collapsed_table_with_layers_paints_no_border_rect() {
         ["table"],
     );
     let commands = Painter::new(Arc::clone(&layers), None).paint_element(table, &state());
+    let bordered = commands
+        .iter()
+        .any(|c| matches!(c, PaintCommand::Rectangle(r) if r.border().widths().iter().any(|w| *w != 0.0)));
+    assert!(!bordered, "{commands:?}");
     let empty = commands.iter().any(|c| {
         matches!(c, PaintCommand::Rectangle(r) if r.background().is_none() && r.border().widths().iter().all(|w| *w == 0.0))
     });

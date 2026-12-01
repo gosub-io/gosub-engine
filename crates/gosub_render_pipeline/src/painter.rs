@@ -335,7 +335,7 @@ impl Painter {
                 area,
                 gradient: Gradient::Linear(g),
                 above_image: false,
-            }] if g.tiling.is_none() && *area == color_area => {
+            }] if g.tiling.is_none() && *area == color_area && style.background.color.a == 0 => {
                 (Brush::gradient(Gradient::Linear(g.clone())), Vec::new())
             }
             _ => (color, layers),
