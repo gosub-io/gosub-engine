@@ -1070,6 +1070,28 @@ mod tests {
         }
 
         #[test]
+        fn a_color_that_was_not_stored_keeps_what_was_typed() {
+            let pages = InternalPages::with_builtins();
+            let settings = schema();
+            settings.set("ui.color", Setting::String("#ff800080".into())).unwrap();
+            let token = token_of(&pages, &settings);
+
+            for alpha in ["", "256"] {
+                let form = [
+                    ("token", token.as_str()),
+                    ("key", "ui.color"),
+                    ("value", "#00ff00"),
+                    ("alpha", alpha),
+                ];
+                let html = post(&pages, &settings, Some("gosub://config"), &form);
+                let row = row_of(&html, "ui.color");
+                assert!(row.contains("type=\"color\" name=\"value\" value=\"#00ff00\""), "{row}");
+                assert!(row.contains(&format!("name=\"alpha\" value=\"{alpha}\"")), "{row}");
+            }
+            assert_eq!(settings.get_string("ui.color"), "#ff800080");
+        }
+
+        #[test]
         fn an_invalid_value_is_shown_and_not_stored() {
             let pages = InternalPages::with_builtins();
             let settings = schema();

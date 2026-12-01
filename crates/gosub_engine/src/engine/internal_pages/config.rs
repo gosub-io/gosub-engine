@@ -62,10 +62,12 @@ impl Filter {
 enum Outcome {
     Saved(String),
     Reset(String),
-    /// Nothing stored: `typed` is what was typed, shown again so it can be fixed.
+    /// Nothing stored: `typed` (and a color row's `alpha`) is what was typed, shown again so
+    /// it can be fixed.
     Failed {
         key: String,
         typed: Option<String>,
+        alpha: Option<String>,
         error: String,
     },
     /// Not from this page, or without its token: nothing looked at, nothing stored.
@@ -101,7 +103,17 @@ pub(super) fn config(r: &PageRequest<'_>, token: &str) -> PageResponse {
     }
 
     let failed = match &outcome {
-        Some(Outcome::Failed { key, typed, error }) => Some((key.as_str(), typed.as_deref(), error.as_str())),
+        Some(Outcome::Failed {
+            key,
+            typed,
+            alpha,
+            error,
+        }) => Some(Failed {
+            key,
+            typed: typed.as_deref(),
+            alpha: alpha.as_deref(),
+            error,
+        }),
         _ => None,
     };
     let action = escape(r.url.as_str());
@@ -123,7 +135,7 @@ pub(super) fn config(r: &PageRequest<'_>, token: &str) -> PageResponse {
             .ok()
             .flatten()
             .unwrap_or_else(|| info.default.clone());
-        let failed = failed.filter(|(key, _, _)| *key == info.key);
+        let failed = failed.filter(|f| f.key == info.key);
         body.push_str(&row(info, &current, *modified, failed, &action, token, shown));
         shown += 1;
     }
@@ -149,6 +161,7 @@ fn apply(r: &PageRequest<'_>, form: &[(String, String)], token: &str) -> Outcome
     let failed = |typed: Option<&str>, error: String| Outcome::Failed {
         key: key.to_string(),
         typed: typed.map(str::to_string),
+        alpha: typed.and(field("alpha")).map(str::to_string),
         error,
     };
     let Some(info) = r.settings.get_info(key) else {
@@ -271,12 +284,21 @@ fn banner(r: &PageRequest<'_>, outcome: &Outcome) -> String {
     }
 }
 
+/// The row a failed submission came from, with what was typed into it.
+#[derive(Clone, Copy)]
+struct Failed<'a> {
+    key: &'a str,
+    typed: Option<&'a str>,
+    alpha: Option<&'a str>,
+    error: &'a str,
+}
+
 /// One setting: key, label and what it is for; its form; its type.
 fn row(
     info: &SettingInfo,
     current: &Setting,
     modified: bool,
-    failed: Option<(&str, Option<&str>, &str)>,
+    failed: Option<Failed<'_>>,
     action: &str,
     token: &str,
     i: usize,
@@ -316,7 +338,12 @@ fn row(
          <input type=\"hidden\" name=\"token\" value=\"{}\"><input type=\"hidden\" name=\"key\" value=\"{key}\">",
         escape(token)
     );
-    value.push_str(&control(info, current, failed.and_then(|(_, typed, _)| typed)));
+    value.push_str(&control(
+        info,
+        current,
+        failed.and_then(|f| f.typed),
+        failed.and_then(|f| f.alpha),
+    ));
     if let Some(unit) = &info.unit {
         value.push_str(&format!(" <span class=\"muted\">{}</span>", escape(unit)));
     }
@@ -328,8 +355,8 @@ fn row(
         value.push_str(" <button type=\"submit\" name=\"action\" value=\"reset\" formnovalidate>Reset</button>");
     }
     value.push_str("</form>");
-    if let Some((_, _, error)) = failed {
-        value.push_str(&format!("<div class=\"err\">{}</div>", escape(error)));
+    if let Some(f) = failed {
+        value.push_str(&format!("<div class=\"err\">{}</div>", escape(f.error)));
     }
 
     let mut kind = escape(info.default.type_name());
@@ -361,9 +388,9 @@ fn shown_value(info: &SettingInfo, value: &Setting) -> String {
     }
 }
 
-/// The form control for `info`'s value. `typed` is what the user typed last, when it was not
-/// stored, so it can be fixed rather than typed again.
-fn control(info: &SettingInfo, current: &Setting, typed: Option<&str>) -> String {
+/// The form control for `info`'s value. `typed` (and `typed_alpha` for a color) is what the
+/// user typed last, when it was not stored, so it can be fixed rather than typed again.
+fn control(info: &SettingInfo, current: &Setting, typed: Option<&str>, typed_alpha: Option<&str>) -> String {
     let text_input = |value: &str| {
         format!(
             "<input type=\"text\" name=\"value\" value=\"{}\" size=\"30\">",
@@ -393,10 +420,14 @@ fn control(info: &SettingInfo, current: &Setting, typed: Option<&str>) -> String
         // A color input has no alpha, so the alpha gets a field of its own and survives a
         // change of the color.
         (Setting::String(color), Some(SettingKind::Color), _) => match parse_color(color) {
-            Some([r, g, b, a]) => format!(
-                "<input type=\"color\" name=\"value\" value=\"#{r:02x}{g:02x}{b:02x}\"> \
-                 alpha <input type=\"number\" name=\"alpha\" value=\"{a}\" min=\"0\" max=\"255\" step=\"1\">"
-            ),
+            Some(stored) => {
+                let [r, g, b, _] = typed.and_then(parse_color).unwrap_or(stored);
+                let a = typed_alpha.map_or_else(|| stored[3].to_string(), escape);
+                format!(
+                    "<input type=\"color\" name=\"value\" value=\"#{r:02x}{g:02x}{b:02x}\"> \
+                     alpha <input type=\"number\" name=\"alpha\" value=\"{a}\" min=\"0\" max=\"255\" step=\"1\">"
+                )
+            }
             None => text_input(color),
         },
         (Setting::UInt(bytes), Some(SettingKind::Size), _) => text_input(&format_size(*bytes as u64)),
