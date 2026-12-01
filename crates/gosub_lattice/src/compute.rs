@@ -198,7 +198,9 @@ pub fn compute_table_layout<T: TableTree>(
     // the table box, not in its margin. Grow the box by the widest perimeter half on
     // each side and shift the grid inward to make room.
     let perimeter = if collapse {
-        perimeter_halves::<T>(&collapsed_borders, &empty_slots, n_cols, &all_grids)
+        let halves = perimeter_halves::<T>(&collapsed_borders, &empty_slots, n_cols, &all_grids);
+        tree.set_collapsed_table_borders(table_node, halves);
+        halves
     } else {
         BOX_EDGES_ZERO
     };

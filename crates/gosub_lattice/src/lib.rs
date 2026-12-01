@@ -110,6 +110,11 @@ pub trait TableTree {
     /// collapse geometry says.
     fn set_collapsed_cell_borders(&mut self, _id: Self::NodeId, _layout: types::BoxEdges) {}
 
+    /// Under `border-collapse`, the widest outer half of the collapsed border on each side of
+    /// table `id`: the part of its border box outside the grid lines, where the table's padding
+    /// box ends (css-tables-3 §3.6.2). Called once, before any cell is placed.
+    fn set_collapsed_table_borders(&mut self, _id: Self::NodeId, _halves: types::BoxEdges) {}
+
     /// Under `border-collapse`, how cell `id` paints its share of the table's borders. Called
     /// once the cell is placed, after [`TableTree::set_layout`].
     fn set_collapsed_cell_paint(&mut self, _id: Self::NodeId, _paint: CollapsedPaint<Self::NodeId>) {}

@@ -36,6 +36,8 @@ pub struct PipelineTableTree<'a> {
     relaid: HashSet<DomNodeId>,
     /// Per cell, the background layers lattice reported, positioned relative to the table.
     layers: HashMap<DomNodeId, Vec<CellLayer<DomNodeId>>>,
+    /// Under `border-collapse`, the table's outer border halves, as lattice reported them.
+    collapsed_table_borders: Option<BoxEdges>,
     /// Memo for `subtree_contains_table`: `layout_cell` asks per cell per pass, and each
     /// walk re-materializes anonymous wrappers, so uncached it is superlinear in table size.
     contains_table_cache: RefCell<HashMap<DomNodeId, bool>>,
@@ -58,6 +60,7 @@ impl<'a> PipelineTableTree<'a> {
             collapsed_slots: HashMap::new(),
             relaid: HashSet::new(),
             layers: HashMap::new(),
+            collapsed_table_borders: None,
             contains_table_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -561,6 +564,10 @@ impl TableTree for PipelineTableTree<'_> {
         }
     }
 
+    fn set_collapsed_table_borders(&mut self, _id: DomNodeId, halves: BoxEdges) {
+        self.collapsed_table_borders = Some(halves);
+    }
+
     fn set_collapsed_cell_paint(&mut self, id: DomNodeId, paint: CollapsedCellBorders) {
         self.collapsed_paint.insert(id, paint);
     }
@@ -838,6 +845,8 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     // persistent across both passes (see apply_recursive).
     let mut border_corrected: HashSet<DomNodeId> = HashSet::new();
     let mut flow_shifts = FlowShifts::default();
+    // Per collapsed table, the outer halves of its collapsed border, from the last pass.
+    let mut collapsed_halves: HashMap<LayoutElementId, Edges> = HashMap::new();
     let is_nested = |dom_id: DomNodeId| -> bool {
         let mut cur = doc.parent(dom_id);
         while let Some(p) = cur {
@@ -868,6 +877,7 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 viewport_width,
                 &mut border_corrected,
                 &mut flow_shifts,
+                &mut collapsed_halves,
             );
         }
     }
@@ -925,6 +935,16 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
             bm.border,
             margin,
         );
+    }
+
+    // The outer halves of a collapsed table's border are its border: its padding box ends at
+    // the grid lines. Set only now, after both passes, which take an absolutely positioned
+    // table's width from its content box as the first pass left it.
+    for (table_layout_id, halves) in collapsed_halves {
+        if let Some(el) = layout_tree.arena.get_mut(&table_layout_id) {
+            let bm = el.box_model;
+            el.box_model = BoxModel::new(bm.border_box, bm.padding, halves, bm.margin);
+        }
     }
 
     // Collapsed borders paint IN FRONT of all table content (css-tables /
@@ -1001,6 +1021,7 @@ fn lay_out_one_table(
     viewport_width: Option<f64>,
     border_corrected: &mut HashSet<DomNodeId>,
     flow_shifts: &mut FlowShifts,
+    collapsed_halves: &mut HashMap<LayoutElementId, Edges>,
 ) {
     // Use the parent element's content width as available_width. For nested
     // tables the parent is a table cell whose box model was already updated
@@ -1040,6 +1061,15 @@ fn lay_out_one_table(
     match gosub_lattice::compute_table_layout(&mut tree, table_dom_id, available_width, None) {
         Ok((table_width, table_height)) => {
             tree.apply_positions(table_dom_id, table_width, border_corrected);
+            if let Some(halves) = tree.collapsed_table_borders {
+                let halves = Edges {
+                    top: halves.top,
+                    right: halves.right,
+                    bottom: halves.bottom,
+                    left: halves.left,
+                };
+                collapsed_halves.insert(table_layout_id, halves);
+            }
             // Write back both dimensions so deeply-nested tables can read the
             // correct width from this table's box model via their parent lookup.
             // Lattice returns the GRID extents (content box); the table's own border
