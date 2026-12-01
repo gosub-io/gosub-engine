@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock};
 
 use cow_utils::CowUtils;
 use gosub_interface::style::{
-    AlignValue, Anchor, AspectRatio, BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize,
+    AlignValue, Anchor, AspectRatio, BackgroundBox, BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize,
     BackgroundTile, BorderCollapse, BorderStyle, BoxShadow, BoxSizing, CaptionSide, Clear, Color, ComputedStyle,
     Display, EmptyCells, FlexDirection, FlexWrap, Float, FontStyle, FontWeight, GradientStop, GridAreas, GridAutoFlow,
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
@@ -482,23 +482,55 @@ fn background_repeat(group: &[CssValue]) -> Option<(BackgroundRepeat, Background
     }
 }
 
-/// The background layers: one per `background-image` layer, each taking the size, position and
-/// repeat at its index, the lists repeated as often as they need to be (css-backgrounds-3
-/// §2.1). A list longer than the images has its extra entries ignored.
+/// One layer of `background-origin` or `background-clip`. `text` (css-backgrounds-4) is not
+/// painted, so it is read as `border-box`.
+fn background_box(group: &[CssValue]) -> Option<BackgroundBox> {
+    match group {
+        [only] => Some(match as_string(only)?.cow_to_ascii_lowercase().as_ref() {
+            "border-box" | "text" => BackgroundBox::BorderBox,
+            "padding-box" => BackgroundBox::PaddingBox,
+            "content-box" => BackgroundBox::ContentBox,
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// A comma-separated background longhand, one group of tokens per layer. Empty when it is not
+/// declared.
+fn background_list(map: &CssProperties, id: LonghandId) -> Vec<&[CssValue]> {
+    value(map, longhand(id))
+        .map(|value| comma_groups(value).collect())
+        .unwrap_or_default()
+}
+
+/// The entry of a background list at layer `index`, the list repeated as often as it needs to
+/// be (css-backgrounds-3 §2.1).
+fn cycled<'a>(groups: &[&'a [CssValue]], index: usize) -> Option<&'a [CssValue]> {
+    groups.get(index % groups.len().max(1)).copied()
+}
+
+/// The box the background colour is clipped to: the `background-clip` of the bottom layer, the
+/// last `background-image` layer, or of the only one when no image is declared (§3.2).
+fn background_color_clip(map: &CssProperties) -> BackgroundBox {
+    let layers = background_list(map, LonghandId::BackgroundImage).len().max(1);
+    cycled(&background_list(map, LonghandId::BackgroundClip), layers - 1)
+        .and_then(background_box)
+        .unwrap_or(BackgroundTile::INITIAL.clip)
+}
+
+/// The background layers: one per `background-image` layer, each taking the size, position,
+/// repeat, origin and clip at its index, the lists repeated as often as they need to be
+/// (css-backgrounds-3 §2.1). A list longer than the images has its extra entries ignored.
 fn background_layers(map: &CssProperties, current: Color, font_size: f32) -> Option<Arc<[BackgroundLayer]>> {
     let images = value(map, longhand(LonghandId::BackgroundImage))?;
-    let list = |id| -> Vec<&[CssValue]> {
-        value(map, longhand(id))
-            .map(|value| comma_groups(value).collect())
-            .unwrap_or_default()
-    };
+    let list = |id| background_list(map, id);
     let sizes = list(LonghandId::BackgroundSize);
     let xs = list(LonghandId::BackgroundPositionX);
     let ys = list(LonghandId::BackgroundPositionY);
     let repeats = list(LonghandId::BackgroundRepeat);
-    fn cycled<'a>(groups: &[&'a [CssValue]], index: usize) -> Option<&'a [CssValue]> {
-        groups.get(index % groups.len().max(1)).copied()
-    }
+    let origins = list(LonghandId::BackgroundOrigin);
+    let clips = list(LonghandId::BackgroundClip);
 
     let initial = BackgroundTile::INITIAL;
     let layers: Vec<BackgroundLayer> = comma_groups(images)
@@ -520,6 +552,10 @@ fn background_layers(map: &CssProperties, current: Color, font_size: f32) -> Opt
                 repeat: cycled(&repeats, index)
                     .and_then(background_repeat)
                     .unwrap_or(initial.repeat),
+                origin: cycled(&origins, index)
+                    .and_then(background_box)
+                    .unwrap_or(initial.origin),
+                clip: cycled(&clips, index).and_then(background_box).unwrap_or(initial.clip),
             },
         })
         .collect();
@@ -1173,6 +1209,8 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::BackgroundPositionX, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BackgroundPositionY, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BackgroundRepeat, Prop::BackgroundImage, G_BACKGROUND),
+    (LonghandId::BackgroundOrigin, Prop::BackgroundImage, G_BACKGROUND),
+    (LonghandId::BackgroundClip, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BoxShadow, Prop::BoxShadow, G_BACKGROUND),
     // inset
     (LonghandId::InsetBlockStart, Prop::InsetBlockStart, G_INSET),
@@ -2062,18 +2100,25 @@ fn resolve_background(map: &CssProperties, style: &mut ComputedStyle, font_size:
         color,
         move |value: &CssValue| used_color(value, current)
     );
-    // Five longhands make one list of layers, so they are read together. A size or a position
+    // Seven longhands make one list of layers, so they are read together. A size or a position
     // with no image to apply to sets nothing, but it is still something the element declared.
+    // The colour's clip comes from the same lists.
     let layer_longhands = [
         LonghandId::BackgroundImage,
         LonghandId::BackgroundSize,
         LonghandId::BackgroundPositionX,
         LonghandId::BackgroundPositionY,
         LonghandId::BackgroundRepeat,
+        LonghandId::BackgroundOrigin,
+        LonghandId::BackgroundClip,
     ];
     if layer_longhands.iter().any(|id| value(map, longhand(*id)).is_some()) {
         if let Some(layers) = background_layers(map, current, font_size) {
             style.background_mut().layers = layers;
+        }
+        let clip = background_color_clip(map);
+        if style.background.clip != clip {
+            style.background_mut().clip = clip;
         }
         style.declared.set(Prop::BackgroundImage);
     }
@@ -3393,6 +3438,53 @@ mod tests {
         assert_eq!(layers[2].tile.size, layers[0].tile.size);
         let no_repeat = (BackgroundRepeat::NoRepeat, BackgroundRepeat::NoRepeat);
         assert!(layers.iter().all(|layer| layer.tile.repeat == no_repeat));
+    }
+
+    /// `background-origin` and `background-clip` cycle over the layers like the other lists, and
+    /// the colour is clipped as the bottom layer, the last one (css-backgrounds-3 §3.2).
+    #[test]
+    fn background_origin_and_clip_are_per_layer() {
+        let style = style_of(
+            "background-image: url(a.png), none, url(b.png); \
+             background-origin: content-box, border-box; background-clip: padding-box, content-box",
+        );
+        let boxes: Vec<_> = style
+            .background
+            .layers
+            .iter()
+            .map(|layer| (layer.tile.origin, layer.tile.clip))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                (BackgroundBox::ContentBox, BackgroundBox::PaddingBox),
+                (BackgroundBox::BorderBox, BackgroundBox::ContentBox),
+                (BackgroundBox::ContentBox, BackgroundBox::PaddingBox),
+            ]
+        );
+        assert_eq!(style.background.clip, BackgroundBox::PaddingBox);
+
+        // The initial values, and the colour's clip with no image declared, from the shorthand.
+        let plain = style_of("background-image: url(a.png)");
+        let tile = plain.background.layers[0].tile;
+        assert_eq!(
+            (tile.origin, tile.clip),
+            (BackgroundBox::PaddingBox, BackgroundBox::BorderBox)
+        );
+        assert_eq!(plain.background.clip, BackgroundBox::BorderBox);
+        assert_eq!(
+            style_of("background: red content-box").background.clip,
+            BackgroundBox::ContentBox
+        );
+        assert_eq!(
+            style_of("background: red padding-box content-box").background.clip,
+            BackgroundBox::ContentBox
+        );
+        // `text` is not painted; it reads as the border box.
+        assert_eq!(
+            style_of("background-clip: text").background.clip,
+            BackgroundBox::BorderBox
+        );
     }
 
     /// Background layers do not inherit: a child that declares only a size has no image to size,

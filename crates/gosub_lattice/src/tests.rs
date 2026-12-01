@@ -1914,6 +1914,38 @@ mod layout_tests {
         assert_eq!(owner(&tree, c[3], Side::Right, 0), Some((group, Side::Right)));
     }
 
+    // A collapsed table's border is the outer half of each collapsed border on its perimeter,
+    // whichever box's border won it (css-tables-3 §3.6.2).
+    #[test]
+    fn border_collapse_reports_the_tables_outer_halves() {
+        let (mut tree, root) = MockTable::new(100.0)
+            .width(100.0)
+            .spacing(0.0, 0.0)
+            .collapse()
+            .body_row(vec![
+                cell("a").border(10.0).padding(0.0),
+                cell("b").border(4.0).padding(0.0),
+            ])
+            .into_tree();
+        compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
+
+        let halves = tree.collapsed_table_borders[&root];
+        assert_approx!(halves.left, 5.0, "a's left border");
+        assert_approx!(halves.right, 2.0, "b's right border");
+        assert_approx!(halves.top, 5.0, "a's top border is the widest");
+        assert_approx!(halves.bottom, 5.0, "a's bottom border is the widest");
+    }
+
+    #[test]
+    fn separated_tables_report_no_collapsed_borders() {
+        let (mut tree, root) = MockTable::new(100.0)
+            .width(100.0)
+            .body_row(vec![cell("a").border(10.0)])
+            .into_tree();
+        compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
+        assert!(tree.collapsed_table_borders.is_empty());
+    }
+
     // A slot no cell covers is painted by its row: the row's border runs on over it, and the
     // cells next to it paint only their own half (WPT border-collapse-empty-row).
     #[test]

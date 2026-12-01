@@ -9,7 +9,8 @@ use crate::compute::compute_table_layout;
 use crate::grid::{build_section_grid, PlacedCell, SectionGrid};
 use crate::model::{build_model, RowGroup};
 use crate::types::{
-    BorderStyle, CellLayout, CollapsedPaint, CssLength, CssProp, EmptySlotPaint, Side, TableRole, VerticalAlign,
+    BorderStyle, BoxEdges, CellLayout, CollapsedPaint, CssLength, CssProp, EmptySlotPaint, Side, TableRole,
+    VerticalAlign,
 };
 use crate::TableTree;
 
@@ -384,6 +385,8 @@ pub struct MockTree {
     pub border_box: bool,
     /// What `set_cell_layers` reported, per cell.
     pub cell_layers: HashMap<u32, Vec<crate::types::CellLayer<u32>>>,
+    /// What `set_collapsed_table_borders` reported, per table.
+    pub collapsed_table_borders: HashMap<u32, BoxEdges>,
 }
 
 impl MockTree {
@@ -398,6 +401,7 @@ impl MockTree {
             caption_bottom: false,
             border_box: false,
             cell_layers: HashMap::new(),
+            collapsed_table_borders: HashMap::new(),
         }
     }
 
@@ -650,6 +654,10 @@ impl TableTree for MockTree {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.collapsed_paint = Some(paint);
         }
+    }
+
+    fn set_collapsed_table_borders(&mut self, id: u32, halves: BoxEdges) {
+        self.collapsed_table_borders.insert(id, halves);
     }
 
     fn set_collapsed_row_paint(&mut self, id: u32, slots: Vec<EmptySlotPaint<u32>>) {

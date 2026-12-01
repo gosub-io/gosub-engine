@@ -1010,6 +1010,9 @@ pub struct BackgroundGroup {
     /// One per `background-image` layer, in the order written: the first paints on top. Empty
     /// when no image is declared.
     pub layers: Arc<[BackgroundLayer]>,
+    /// The box the colour is clipped to: the bottom layer's `background-clip`
+    /// (css-backgrounds-3 §3.2).
+    pub clip: BackgroundBox,
     /// `box-shadow`, in the order written: the first one paints on top. Empty for `none`, and
     /// a shadow whose colour is fully transparent is left out, since it paints nothing.
     pub shadows: Arc<[BoxShadow]>,
@@ -1108,21 +1111,36 @@ pub enum BackgroundRepeat {
     NoRepeat,
 }
 
+/// One of a box's three edges, as `background-origin` and `background-clip` name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundBox {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
 /// How a background layer's image is sized, placed and tiled: the per-layer
-/// `background-size`, `background-position` and `background-repeat`.
+/// `background-size`, `background-position`, `background-repeat`, `background-origin` and
+/// `background-clip`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackgroundTile {
     pub size: BackgroundSize,
     pub position: (Anchor, Anchor),
     pub repeat: (BackgroundRepeat, BackgroundRepeat),
+    /// The positioning area: the box `size` and `position` are taken against (§3.8).
+    pub origin: BackgroundBox,
+    /// The painting area: the box the layer shows inside (§3.7).
+    pub clip: BackgroundBox,
 }
 
 impl BackgroundTile {
-    /// The initial values: `auto`, `0% 0%`, `repeat`.
+    /// The initial values: `auto`, `0% 0%`, `repeat`, `padding-box`, `border-box`.
     pub const INITIAL: BackgroundTile = BackgroundTile {
         size: BackgroundSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto),
         position: (Anchor::START, Anchor::START),
         repeat: (BackgroundRepeat::Repeat, BackgroundRepeat::Repeat),
+        origin: BackgroundBox::PaddingBox,
+        clip: BackgroundBox::BorderBox,
     };
 }
 
@@ -1525,6 +1543,7 @@ impl ComputedStyle {
             background: Arc::new(BackgroundGroup {
                 color: Color::TRANSPARENT,
                 layers: Arc::new([]),
+                clip: BackgroundBox::BorderBox,
                 shadows: Arc::new([]),
             }),
             inset: Arc::new(InsetGroup {
