@@ -355,7 +355,8 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
 /// Made by the class's own constructor native for a JS subclass (`class B extends A`,
 /// `Reflect.construct`), the first instance gets new.target's prototype, as WebIDL's
 /// "internally create a new object implementing the interface" does, or keeps the class's
-/// when new.target's is not an object.
+/// when new.target's is not an object. One made by a native the constructor calls through
+/// JS keeps the class's.
 ///
 /// V8 read new.target's prototype before the call, for the receiver, so it is taken from
 /// there and no JS runs. Except when the receiver has `Object.prototype`: V8 also falls back
@@ -370,7 +371,9 @@ fn take_new_target_prototype(
     let pending = {
         let mut constructing = state.constructing.borrow_mut();
         match constructing.last_mut() {
-            Some(running) if Some(running.class) == class => running.pending.take(),
+            Some(running) if Some(running.class) == class && running.depth == state.in_callback.get() => {
+                running.pending.take()
+            }
             _ => None,
         }
     };

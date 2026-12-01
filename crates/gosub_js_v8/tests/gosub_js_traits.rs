@@ -836,6 +836,31 @@ impl<R: Runtime> Class<R> for Calling {
     };
 }
 
+/// Calls its argument, then makes its instance: constructor steps that run JS first.
+fn late_new<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    if let Some(f) = s.as_function(args.get(0)) {
+        let this = s.undefined();
+        s.call(f, this, &[])?;
+    }
+    Ok(s.new_instance::<Late>(Pt { x: 0.0, y: 0.0 })?.into())
+}
+
+/// A `Late` made by a plain native, not by the constructor.
+fn make_late<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    Ok(s.new_instance::<Late>(Pt { x: 0.0, y: 0.0 })?.into())
+}
+
+struct Late;
+
+impl<R: Runtime> Class<R> for Late {
+    type Data = Pt;
+    const NAME: &'static str = "Late";
+    const CONSTRUCTOR: Constructor<R> = Constructor::Native {
+        length: 1,
+        call: late_new::<R>,
+    };
+}
+
 fn check_classes<R: Runtime>() {
     realm::<R>().enter(|s| {
         for (name, constructor) in [
@@ -847,6 +872,7 @@ fn check_classes<R: Runtime>() {
             ("Point", s.constructor::<Point>().unwrap()),
             ("Echo", s.constructor::<Echo>().unwrap()),
             ("Calling", s.constructor::<Calling>().unwrap()),
+            ("Late", s.constructor::<Late>().unwrap()),
         ] {
             put::<R>(s, name, constructor.into());
         }
@@ -856,6 +882,7 @@ fn check_classes<R: Runtime>() {
         install::<R>(s, "isUnrelated", 1, is::<R, Unrelated>);
         install::<R>(s, "isCounter", 1, is::<R, Counter>);
         install::<R>(s, "isPoint", 1, is::<R, Point>);
+        install::<R>(s, "makeLate", 0, make_late::<R>);
 
         // members, on the prototype once
         let a = s.new_instance::<Counter>(Count::default()).unwrap();
@@ -992,6 +1019,24 @@ fn check_classes<R: Runtime>() {
                try { Reflect.construct(Calling, [() => { ran = true }], target) } \
                catch (e) { return e instanceof RangeError && !ran } \
                return false })()",
+        );
+
+        // an instance a native other than the constructor makes, while the constructor
+        // runs, keeps the class's prototype
+        check!(
+            s,
+            "(() => { class Sub extends Late {} \
+               let inner; const outer = new Sub(() => { inner = makeLate() }); \
+               return Object.getPrototypeOf(inner) === Late.prototype \
+                 && Object.getPrototypeOf(outer) === Sub.prototype && outer instanceof Sub })()",
+            "(() => { let inner; const outer = Reflect.construct(Late, [() => { inner = makeLate() }], Object); \
+               return Object.getPrototypeOf(inner) === Late.prototype \
+                 && Object.getPrototypeOf(outer) === Object.prototype })()",
+            // nor does one a nested `new` makes take the outer new.target's
+            "(() => { class Sub extends Late {} \
+               let inner; const outer = new Sub(() => { inner = new Late() }); \
+               return Object.getPrototypeOf(inner) === Late.prototype \
+                 && Object.getPrototypeOf(outer) === Sub.prototype })()",
         );
 
         // new.target's prototype is not an object: the class's

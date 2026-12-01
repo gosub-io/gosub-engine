@@ -140,8 +140,8 @@ pub(crate) fn constructor<'s>(
     let Some(constructor) = constructor_of(args.data()) else {
         return;
     };
-    // the first instance of the class made in the native takes new.target's prototype
-    // (`class::new_instance`)
+    // the first instance of the class made in the native itself takes new.target's
+    // prototype (`class::new_instance`)
     let pending = Some((
         v8::Global::new(s.pin(), args.this()),
         v8::Global::new(s.pin(), args.new_target()),
@@ -149,6 +149,7 @@ pub(crate) fn constructor<'s>(
     let state = s.state();
     state.constructing.borrow_mut().push(Constructing {
         class: constructor.class,
+        depth: state.in_callback.get() + 1,
         pending,
     });
     let args = Args::new(V8NativeArgs::call(args));
