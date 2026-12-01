@@ -504,6 +504,11 @@ impl ConfigStore {
             return Err(Error::Config(format!("Setting {key} is not known")));
         };
 
+        // A key this one replaced goes too, first: one left behind would be moved here again
+        // on the next load and bring the override back.
+        if let Some(replaces) = &info.replaces {
+            self.storage.remove(&replaces.key)?;
+        }
         self.storage.remove(key)?;
 
         // Revert the in-memory value back to the default so subsequent reads return the default.
@@ -1099,6 +1104,59 @@ mod test {
         let cfg = renamed(storage.clone());
         assert_eq!(cfg.get_uint("tile.new_bytes"), 128 * 1024 * 1024);
         assert_eq!(storage.get("tile.old_mb").unwrap(), Some(Setting::UInt(8192)));
+    }
+
+    /// Like `SharedStorage`, but refuses every remove while `refuse` is set.
+    struct NoRemove(Arc<MemoryStorageAdapter>, Arc<std::sync::atomic::AtomicBool>);
+    impl StorageAdapter for NoRemove {
+        fn get(&self, key: &str) -> Result<Option<Setting>> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: Setting) -> Result<()> {
+            self.0.set(key, value)
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Config("remove refused".into()));
+            }
+            self.0.remove(key)
+        }
+        fn all(&self) -> Result<HashMap<String, Setting>> {
+            self.0.all()
+        }
+    }
+
+    #[test]
+    fn a_reset_also_drops_the_replaced_key() {
+        // The old key outlives the move when its removal fails; a reset must not let the
+        // next load move it back.
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        storage.set("tile.old_mb", Setting::UInt(64)).unwrap();
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let info = || {
+            [SettingInfo {
+                replaces: Some(Replaces {
+                    key: "tile.old_mb".into(),
+                    scale: 1024 * 1024,
+                }),
+                ..SettingInfo::new("tile.new_bytes", "", Setting::UInt(128))
+            }]
+        };
+
+        let cfg = Config::with_storage(info(), Box::new(NoRemove(storage.clone(), refuse.clone())));
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 64 * 1024 * 1024);
+        assert!(cfg.remove("tile.new_bytes").is_err(), "a failed cleanup is reported");
+        assert_eq!(
+            storage.get("tile.new_bytes").unwrap(),
+            Some(Setting::UInt(64 * 1024 * 1024))
+        );
+
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        cfg.remove("tile.new_bytes").unwrap();
+        assert!(storage.get("tile.old_mb").unwrap().is_none());
+
+        let cfg = Config::with_storage(info(), Box::new(SharedStorage(storage)));
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 128);
     }
 
     #[test]
