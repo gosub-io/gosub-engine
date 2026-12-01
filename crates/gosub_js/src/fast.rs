@@ -7,6 +7,9 @@
 //! function; one that does not ignores it. Either way the ordinary function stays the
 //! reference behaviour, and the fast one must do the same.
 
+// `FastPath::new` is unsafe: the engine calls through the pointer it is given.
+#![allow(unsafe_code)]
+
 /// The argument and return types a fast path may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -22,16 +25,38 @@ pub enum FastType {
 
 /// A typed fast path for a member.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct FastPath {
-    pub args: &'static [FastType],
-    pub ret: FastType,
-    /// The function. Its real signature is given by `args` and `ret`; the engine casts it.
-    pub function: extern "C" fn(),
+    args: &'static [FastType],
+    ret: FastType,
+    function: extern "C" fn(),
 }
 
 impl FastPath {
-    pub const fn new(args: &'static [FastType], ret: FastType, function: extern "C" fn()) -> Self {
+    /// # Safety
+    ///
+    /// `function`'s real signature is the one `args` and `ret` describe, the receiver
+    /// included (as the engine's object handle). The engine casts the pointer to that
+    /// signature and calls it, so a mismatch is undefined behaviour.
+    ///
+    /// ```compile_fail,E0133
+    /// extern "C" fn nothing() {}
+    /// let _ = gosub_js::FastPath::new(&[], gosub_js::FastType::I32, nothing);
+    /// ```
+    pub const unsafe fn new(args: &'static [FastType], ret: FastType, function: extern "C" fn()) -> Self {
         Self { args, ret, function }
+    }
+
+    pub fn args(&self) -> &'static [FastType] {
+        self.args
+    }
+
+    pub fn ret(&self) -> FastType {
+        self.ret
+    }
+
+    /// For engines: the function, to be cast to the signature [`FastPath::args`] and
+    /// [`FastPath::ret`] describe.
+    pub fn function(&self) -> extern "C" fn() {
+        self.function
     }
 }
