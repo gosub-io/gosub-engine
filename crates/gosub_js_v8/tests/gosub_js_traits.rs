@@ -2118,8 +2118,34 @@ fn ended<'s, R: Runtime>(s: &mut R::Scope<'s>, code: &str) -> Option<Ended> {
     }
 }
 
+/// How often `spin` or `started` was called, for `terminate_once_started`.
+static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Ends whatever the realm runs once it calls `spin` or `started`. False when that did
+/// not happen within a few seconds; the request is made then anyway, so the realm stops.
+fn terminate_once_started<R: Runtime>(realm: &R::Realm) -> std::thread::JoinHandle<bool> {
+    use std::sync::atomic::Ordering;
+
+    let terminator = realm.terminator();
+    let before = STARTED.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while STARTED.load(Ordering::SeqCst) == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = STARTED.load(Ordering::SeqCst) != before;
+        terminator.terminate() && started
+    })
+}
+
+fn started<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(s.undefined())
+}
+
 /// Runs a script that does not end, and passes its end on.
 fn spin<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     match s.try_catch(|s| s.evaluate("for (;;) {}", &origin("spin.js", 0))) {
         Err(Caught::Terminated(_)) => Err(Thrown::pending()),
         Err(Caught::Exception { value, .. }) => Err(s.throw(value)),
@@ -2158,9 +2184,13 @@ fn check_termination<R: Runtime>() {
     });
 
     // a native that ran a script that was ended passes it on, and its caller ends too:
-    // its catch does not run, nor what follows
-    realm.enter(|s| install::<R>(s, "spin", 0, spin::<R>));
-    let stopper = terminate_soon::<R>(&realm);
+    // its catch does not run, nor what follows. The request comes once the native runs:
+    // made before, it ends the caller before the call.
+    realm.enter(|s| {
+        install::<R>(s, "spin", 0, spin::<R>);
+        install::<R>(s, "started", 0, started::<R>);
+    });
+    let stopper = terminate_once_started::<R>(&realm);
     realm.enter(|s| {
         let code = "try { spin() } catch (e) { globalThis.caught = 1 } globalThis.after = 1";
         assert_eq!(ended::<R>(s, code), Some(Ended::Requested));
@@ -2168,16 +2198,16 @@ fn check_termination<R: Runtime>() {
     assert!(stopper.join().unwrap());
     realm.enter(|s| check!(s, "typeof caught === 'undefined' && typeof after === 'undefined'"));
     // also when the native's end is all there is
-    let stopper = terminate_soon::<R>(&realm);
+    let stopper = terminate_once_started::<R>(&realm);
     realm.enter(|s| assert_eq!(ended::<R>(s, "spin()"), Some(Ended::Requested)));
     assert!(stopper.join().unwrap());
     realm.enter(|s| check!(s, "1 + 1 === 2"));
 
     // a job that does not end; queued before the request can come
     realm.enter(|s| {
-        eval::<R>(s, "Promise.resolve().then(() => { for (;;) {} })");
+        eval::<R>(s, "Promise.resolve().then(() => { started(); for (;;) {} })");
     });
-    let stopper = terminate_soon::<R>(&realm);
+    let stopper = terminate_once_started::<R>(&realm);
     realm.enter(|s| assert_eq!(s.run_jobs(), Err(Ended::Requested)));
     assert!(stopper.join().unwrap());
     realm.enter(|s| {
