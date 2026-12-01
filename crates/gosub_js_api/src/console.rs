@@ -238,24 +238,37 @@ impl Console {
 
     /// Log time
     pub fn time_log(&mut self, label: &str, data: &[&dyn fmt::Display]) {
+        let elapsed = self.elapsed(label);
+        self.time_log_elapsed(label, elapsed, data);
+    }
+
+    /// Milliseconds since the timer with the given label started, `None` if there is no
+    /// such timer
+    #[must_use]
+    pub fn elapsed(&self, label: &str) -> Option<u128> {
+        let cur = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(n) => n.as_millis(),
+            Err(_) => 0,
+        };
+
+        self.timer_map.get(label).map(|timer| cur - timer.start)
+    }
+
+    /// Log time, `elapsed` as [`Console::elapsed`] gave it before the data was made
+    pub fn time_log_elapsed(&mut self, label: &str, elapsed: Option<u128>, data: &[&dyn fmt::Display]) {
         let mut message = String::from(" ");
         for arg in data {
             message.push_str(&format!("{arg} "));
         }
         let message = message.trim_end();
 
-        let cur = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(n) => n.as_millis(),
-            Err(_) => 0,
-        };
-
-        let Some(timer) = self.timer_map.get(label) else {
+        let Some(elapsed) = elapsed else {
             self.printer
                 .print(LogLevel::Warn, &[&format!("Timer '{label}' does not exist")], &[]);
             return;
         };
 
-        let concat = format!("{}: {}ms{}", label.to_owned(), cur - timer.start, message);
+        let concat = format!("{}: {}ms{}", label.to_owned(), elapsed, message);
         self.printer.print(LogLevel::TimeLog, &[&concat], &[]);
     }
 

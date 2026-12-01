@@ -324,6 +324,43 @@ fn check_console<R: Runtime>() {
     });
 }
 
+fn check_console_time_log<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let Ok(console) = s.new_instance::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
+        else {
+            panic!("no console");
+        };
+        put::<R>(s, "console", console.into());
+
+        // the timer is looked up before the data turns into text: the time it reports is at
+        // most the timer's age when toString starts, which then takes 50 ms more
+        check!(
+            s,
+            "console.timeLog('a', { toString() { console.time('a'); return 'x' } }), true",
+            "globalThis.t0 = Date.now(), console.time('b'), true",
+            "console.timeLog('b', { toString() { globalThis.age = Date.now() - t0; \
+             const t = Date.now(); while (Date.now() - t < 50); return 'y' } }), true",
+            "console.log(age), true",
+        );
+        let lines = lines.borrow();
+        assert_eq!(lines[0], "[warn] Timer 'a' does not exist");
+        let ms = lines[1]
+            .strip_prefix("[timelog] b: ")
+            .and_then(|rest| rest.strip_suffix("ms y"))
+            .and_then(|ms| ms.parse::<u32>().ok());
+        let age = lines[2].strip_prefix("[log] ").and_then(|age| age.parse::<u32>().ok());
+        // 1 ms for the two clocks rounding apart
+        assert!(
+            ms.zip(age).is_some_and(|(ms, age)| ms <= age + 1),
+            "{} after {}",
+            lines[1],
+            lines[2]
+        );
+        assert_eq!(lines.len(), 3);
+    });
+}
+
 #[test]
 fn v8_inheritance_and_constants() {
     check_inheritance::<V8>();
@@ -357,4 +394,9 @@ fn v8_constructor() {
 #[test]
 fn v8_console() {
     check_console::<V8>();
+}
+
+#[test]
+fn v8_console_time_log_takes_the_timer_before_the_data() {
+    check_console_time_log::<V8>();
 }

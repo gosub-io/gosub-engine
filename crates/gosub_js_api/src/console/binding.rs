@@ -258,8 +258,13 @@ impl ConsoleObject {
         #[optional(default = String::from("default"))] label: String,
         #[variadic] data: Vec<R::Value<'s>>,
     ) -> JsResult<()> {
+        // the timer is looked up before the data turns into text, as the spec says: that
+        // runs script, which can start the timer or take time
+        let Ok(elapsed) = self.console.try_borrow().map(|c| c.elapsed(&label)) else {
+            return Ok(());
+        };
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.time_log(&label, &displays(&data)));
+        self.with(|c| c.time_log_elapsed(&label, elapsed, &displays(&data)));
         Ok(())
     }
 
