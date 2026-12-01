@@ -466,6 +466,7 @@ mod test {
                 "net.user_agent",
                 "security.cookie_vault",
                 "security.network_process",
+                "security.process_isolation",
                 "security.renderer_process",
                 "security.storage_service",
             ]
