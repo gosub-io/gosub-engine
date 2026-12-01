@@ -3,6 +3,7 @@
     {
       "key": "cache.max_entries",
       "type": "u",
+      "label": "DNS cache size",
       "values": "0-1000000",
       "default": "u:1000",
       "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted."
@@ -10,12 +11,15 @@
     {
       "key": "cache.ttl.override.enabled",
       "type": "b",
+      "label": "Override DNS TTL",
       "default": "b:false",
       "description": "When enabled, the TTL of each entry will be overridden with the value defined in resolve.ttl.override."
     },
     {
       "key": "cache.ttl.override.seconds",
       "type": "u",
+      "label": "DNS TTL override",
+      "unit": "s",
       "values": "0-86400",
       "default": "u:0",
       "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly"
@@ -23,36 +27,42 @@
     {
       "key": "local.enabled",
       "type": "b",
+      "label": "Local DNS table",
       "default": "b:true",
       "description": "This setting enables the local DNS override table. When enabled, Gosub will return any IP address that is defined in the local DNS override table."
     },
     {
       "key": "local.table",
       "type": "m",
+      "label": "Local DNS entries",
       "default": "m:",
       "description": "This setting defines the local DNS override table."
     },
     {
       "key": "remote.doh.enabled",
       "type": "b",
+      "label": "DNS over HTTPS",
       "default": "b:false",
       "description": "This setting enabled DNS over HTTPS. A secure way of communicating with DNS servers."
     },
     {
       "key": "remote.dot.enabled",
       "type": "b",
+      "label": "DNS over TLS",
       "default": "b:false",
       "description": "This setting enabled DNS over TLS. A secure way of communicating with DNS servers."
     },
     {
       "key": "remote.nameservers",
       "type": "m",
+      "label": "Name servers",
       "default": "m:",
       "description": "Any resolvers defined here will be used for DNS lookups. If no resolvers are defined, the system resolvers will be used."
     },
     {
       "key": "remote.retries",
       "type": "u",
+      "label": "DNS retries",
       "values": "0-10",
       "default": "u:3",
       "description": "How many times to retry a DNS lookup before giving up."
@@ -60,6 +70,8 @@
     {
       "key": "remote.timeout",
       "type": "u",
+      "label": "DNS timeout",
+      "unit": "s",
       "values": "1-60",
       "default": "u:5",
       "description": "How many seconds to wait for a DNS lookup to complete before giving up."
@@ -67,6 +79,7 @@
     {
       "key": "remote.use_hosts_file",
       "type": "b",
+      "label": "Use hosts file",
       "default": "b:true",
       "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well."
     }
@@ -76,6 +89,7 @@
       "key": "document.max_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Maximum document size",
       "values": "1024-1073741824",
       "default": "u:10485760",
       "description": "Maximum size in bytes of a main document; larger documents are truncated (with a warning) before parsing."
@@ -84,100 +98,136 @@
       "key": "download.max_spool_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Maximum download spool",
       "values": "0,1024-4294967295",
       "default": "u:1073741824",
+      "special": {
+        "0": "no limit"
+      },
       "description": "Maximum size in bytes of a download body the engine spools to a temp file while the embedder decides on a DownloadRequested offer; larger responses fail the navigation. 0 means no limit."
     },
     {
       "key": "download.max_total_spool_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Total download spool",
       "values": "0,1024-4294967295",
       "default": "u:4294967295",
+      "special": {
+        "0": "no limit"
+      },
       "description": "Maximum bytes the spooled bodies of all pending download offers may hold together, across every tab; a download that would go over fails its navigation. Keep it at least net.download.max_spool_bytes, or the largest downloads can never spool. 0 means no limit."
     },
     {
       "key": "user_agent",
       "type": "s",
+      "label": "User-Agent string",
       "default": "s:",
+      "restart": true,
       "description": "User-Agent string sent with outgoing HTTP requests. Empty (the default) sends the computed compat UA (see net::default_user_agent); embedders set this key to add their product token or send a fully custom UA."
     },
     {
       "key": "file.enabled",
       "type": "b",
+      "label": "file: URLs",
       "default": "b:true",
       "description": "Serve file:// URLs from the local filesystem (navigations, downloads, and subresources of file:// documents only; remote pages can never reference local files). Embedders rendering untrusted content in a non-browser setting may want this off."
     },
     {
       "key": "gopher.enabled",
       "type": "b",
+      "label": "gopher: URLs",
       "default": "b:true",
       "description": "Speak gopher:// (navigations only; menus and text files are shown as HTML pages). Needs a build with the engine's gopher feature, which is on by default."
     },
     {
       "key": "finger.enabled",
       "type": "b",
+      "label": "finger: URLs",
       "default": "b:true",
       "description": "Speak finger:// (navigations only; the answer is shown as a page of text, and asking a server to finger another host is refused). Needs a build with the engine's finger feature, which is on by default."
     },
     {
       "key": "gemini.enabled",
       "type": "b",
+      "label": "gemini: URLs",
       "default": "b:true",
       "description": "Speak gemini:// (navigations only). A server's certificate is trusted on first use and must stay the same on later visits. Needs a build with the engine's gemini feature, which is on by default."
     },
     {
       "key": "timeout.connect_secs",
       "type": "u",
+      "label": "Connect timeout",
+      "unit": "s",
       "values": "1-300",
       "default": "u:5",
+      "restart": true,
       "description": "TCP+TLS handshake timeout (seconds) before request bytes are sent."
     },
     {
       "key": "timeout.request_secs",
       "type": "u",
+      "label": "Request timeout",
+      "unit": "s",
       "values": "1-3600",
       "default": "u:60",
+      "restart": true,
       "description": "Timeout (seconds) from sending the first request byte until response headers arrive."
     },
     {
       "key": "timeout.read_idle_secs",
       "type": "u",
+      "label": "Read idle timeout",
+      "unit": "s",
       "values": "1-3600",
       "default": "u:15",
+      "restart": true,
       "description": "Maximum silence (seconds) between consecutive response body chunks before timing out."
     },
     {
       "key": "timeout.body_secs",
       "type": "u",
+      "label": "Body timeout",
+      "unit": "s",
       "values": "0-86400",
       "default": "u:180",
+      "special": {
+        "0": "no limit"
+      },
+      "restart": true,
       "description": "Wall-clock deadline (seconds) for receiving the entire response body. 0 disables the limit."
     },
     {
       "key": "http.global_slots",
       "type": "u",
+      "label": "Connections in total",
       "values": "1-256",
       "default": "u:32",
+      "restart": true,
       "description": "Maximum number of concurrent HTTP connections across all origins."
     },
     {
       "key": "http.per_origin_h1",
       "type": "u",
+      "label": "HTTP/1 connections per origin",
       "values": "1-32",
       "default": "u:6",
+      "restart": true,
       "description": "Maximum concurrent HTTP/1.x connections per origin."
     },
     {
       "key": "http.per_origin_h2",
       "type": "u",
+      "label": "HTTP/2 streams per origin",
       "values": "1-256",
       "default": "u:16",
+      "restart": true,
       "description": "Maximum concurrent HTTP/2 streams per origin."
     },
     {
       "key": "http.max_redirects",
       "type": "u",
+      "label": "Maximum redirects",
       "values": "0-50",
       "default": "u:20",
       "description": "Maximum number of HTTP redirects to follow before giving up."
@@ -185,12 +235,14 @@
     {
       "key": "http.http2_enabled",
       "type": "b",
+      "label": "HTTP/2",
       "default": "b:true",
       "description": "Enable HTTP/2 support."
     },
     {
       "key": "http.http3_enabled",
       "type": "b",
+      "label": "HTTP/3",
       "default": "b:false",
       "description": "Enable HTTP/3 support (if the backend supports it)."
     },
@@ -198,6 +250,7 @@
       "key": "http.max_body_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Maximum body size",
       "values": "1024-1073741824",
       "default": "u:10485760",
       "description": "Maximum response body size (bytes) for synchronous HTTP operations."
@@ -205,12 +258,14 @@
     {
       "key": "cookies.persist",
       "type": "b",
+      "label": "Keep cookies",
       "default": "b:true",
       "description": "Persist cookies to disk between sessions."
     },
     {
       "key": "cookies.partitioning",
       "type": "s",
+      "label": "Cookie partitioning",
       "values": "disabled,top_level,strict_site",
       "default": "s:top_level",
       "description": "Cookie partitioning policy."
@@ -218,6 +273,7 @@
     {
       "key": "cookies.third_party_policy",
       "type": "s",
+      "label": "Third-party cookies",
       "values": "allow,block,samesite_none_only",
       "default": "s:allow",
       "description": "How third-party cookies are handled."
@@ -226,6 +282,7 @@
       "key": "cache.disk_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Disk cache size",
       "values": "0-4294967295",
       "default": "u:536870912",
       "description": "Maximum on-disk HTTP cache size in bytes (default 512 MB)."
@@ -234,6 +291,7 @@
       "key": "cache.memory_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Memory cache size",
       "values": "0-4294967295",
       "default": "u:134217728",
       "description": "Maximum in-memory HTTP cache size in bytes (default 128 MB)."
@@ -241,48 +299,56 @@
     {
       "key": "security.cors_enforcement",
       "type": "b",
+      "label": "Enforce CORS",
       "default": "b:true",
       "description": "Enforce CORS policies on cross-origin requests."
     },
     {
       "key": "security.blocked_domains",
       "type": "m",
+      "label": "Blocked domains",
       "default": "m:",
       "description": "List of domains to block (exact match)."
     },
     {
       "key": "security.allowlist_domains",
       "type": "m",
+      "label": "Allowed domains",
       "default": "m:",
       "description": "List of explicitly allowed domains (exact match). Empty means no allowlist."
     },
     {
       "key": "proxy.http",
       "type": "s",
+      "label": "HTTP proxy",
       "default": "s:",
       "description": "Proxy URL for HTTP requests (e.g. http://user:pass@host:port). Empty disables."
     },
     {
       "key": "proxy.https",
       "type": "s",
+      "label": "HTTPS proxy",
       "default": "s:",
       "description": "Proxy URL for HTTPS requests. Empty disables."
     },
     {
       "key": "proxy.socks5",
       "type": "s",
+      "label": "SOCKS5 proxy",
       "default": "s:",
       "description": "SOCKS5 proxy URL (e.g. socks5://host:1080). Empty disables."
     },
     {
       "key": "proxy.no_proxy",
       "type": "m",
+      "label": "No proxy for",
       "default": "m:",
       "description": "List of domains that bypass the proxy."
     },
     {
       "key": "tls.system_roots",
       "type": "b",
+      "label": "System root certificates",
       "default": "b:true",
       "description": "Use the system root certificate store for TLS validation."
     }
@@ -291,12 +357,14 @@
     {
       "key": "opengl.enabled",
       "type": "b",
+      "label": "OpenGL",
       "default": "b:true",
       "description": "When set to true, the OpenGL renderer will be used. When set to false, the software renderer will be used."
     },
     {
       "key": "device_pixel_ratio",
       "type": "u",
+      "label": "Device pixel ratio",
       "values": "1-4",
       "default": "u:1",
       "description": "Physical-to-CSS pixel ratio (HiDPI scaling)."
@@ -304,18 +372,22 @@
     {
       "key": "prefers_color_scheme",
       "type": "s",
+      "label": "Preferred color scheme",
       "default": "s:light",
       "description": "Colour scheme reported to the 'prefers-color-scheme' media feature: 'light' or 'dark'. Any other value is treated as light."
     },
     {
       "key": "prefers_reduced_motion",
       "type": "b",
+      "label": "Prefer reduced motion",
       "default": "b:false",
       "description": "When enabled, the 'prefers-reduced-motion' media feature reports 'reduce' instead of 'no-preference'."
     },
     {
       "key": "tile.size",
       "type": "u",
+      "label": "Tile size",
+      "unit": "px",
       "values": "64-2048",
       "default": "u:256",
       "description": "Square tile dimension (pixels) used by the rasterization grid."
@@ -324,8 +396,12 @@
       "key": "tile.cache_budget_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Tile cache budget",
       "values": "0-4294967295",
       "default": "u:134217728",
+      "special": {
+        "0": "no budget"
+      },
       "description": "Memory budget per tab for cached rasterized tiles. Least-recently used tiles outside the viewport are evicted when the budget is exceeded. 0 disables the budget.",
       "replaces": {
         "key": "renderer.tile.cache_budget_mb",
@@ -336,19 +412,27 @@
       "key": "clear_color",
       "type": "s",
       "kind": "color",
+      "label": "Clear color",
       "default": "s:#ffffffff",
       "description": "Background color (#rrggbbaa) used to clear the surface before compositing."
     },
     {
       "key": "target_fps",
       "type": "u",
+      "label": "Frame-rate cap",
+      "unit": "fps",
       "values": "0-240",
       "default": "u:0",
+      "special": {
+        "0": "uncapped"
+      },
       "description": "Frame-rate cap in FPS. 0 means uncapped."
     },
     {
       "key": "tab.default_fps",
       "type": "u",
+      "label": "Tab frame rate",
+      "unit": "fps",
       "values": "1-200",
       "default": "u:60",
       "description": "Default per-tab render frame rate."
@@ -356,12 +440,14 @@
     {
       "key": "pixel_snap",
       "type": "b",
+      "label": "Pixel snapping",
       "default": "b:true",
       "description": "Snap rendering coordinates to pixel boundaries for sharper text."
     },
     {
       "key": "gpu.msaa_samples",
       "type": "u",
+      "label": "MSAA samples",
       "values": "1,2,4,8",
       "default": "u:1",
       "description": "Multi-sample anti-aliasing sample count."
@@ -369,24 +455,28 @@
     {
       "key": "gpu.vsync",
       "type": "b",
+      "label": "VSync",
       "default": "b:true",
       "description": "Enable vertical sync (may increase latency)."
     },
     {
       "key": "gpu.srgb_framebuffer",
       "type": "b",
+      "label": "sRGB framebuffer",
       "default": "b:true",
       "description": "Use an sRGB framebuffer if supported."
     },
     {
       "key": "gpu.prefer_low_power",
       "type": "b",
+      "label": "Prefer low-power GPU",
       "default": "b:false",
       "description": "Prefer a low-power (integrated) GPU on multi-GPU systems."
     },
     {
       "key": "font.antialias",
       "type": "s",
+      "label": "Font antialiasing",
       "values": "none,gray,subpixel",
       "default": "s:gray",
       "description": "Font anti-aliasing method."
@@ -394,6 +484,7 @@
     {
       "key": "font.hint_style",
       "type": "s",
+      "label": "Font hinting",
       "values": "none,slight,medium,full",
       "default": "s:slight",
       "description": "Font hinting style."
@@ -401,6 +492,8 @@
     {
       "key": "font.dpi",
       "type": "f",
+      "label": "Font DPI",
+      "unit": "dpi",
       "values": "48-384",
       "default": "f:96.0",
       "description": "DPI resolution used for font rendering (CSS px to point conversion)."
@@ -410,6 +503,7 @@
     {
       "key": "max_zones",
       "type": "u",
+      "label": "Maximum zones",
       "values": "1-64",
       "default": "u:8",
       "description": "Maximum number of zones that may be created within the engine."
@@ -417,6 +511,7 @@
     {
       "key": "zone.max_tabs",
       "type": "u",
+      "label": "Tabs per zone",
       "values": "1-1024",
       "default": "u:16",
       "description": "Maximum number of tabs allowed within a single zone."
@@ -424,13 +519,18 @@
     {
       "key": "worker_threads",
       "type": "u",
+      "label": "Worker threads",
       "values": "0-256",
       "default": "u:0",
+      "special": {
+        "0": "auto"
+      },
       "description": "Engine worker thread-pool size. 0 means auto-detect from CPU cores."
     },
     {
       "key": "io_concurrency",
       "type": "u",
+      "label": "I/O tasks",
       "values": "1-1024",
       "default": "u:64",
       "description": "Maximum number of concurrent network/disk I/O tasks."
@@ -438,6 +538,7 @@
     {
       "key": "script_concurrency",
       "type": "u",
+      "label": "Script tasks",
       "values": "1-256",
       "default": "u:8",
       "description": "Maximum number of concurrent script (JS/WASM) tasks."
@@ -445,6 +546,7 @@
     {
       "key": "channel_capacity",
       "type": "u",
+      "label": "Channel capacity",
       "values": "16-65536",
       "default": "u:512",
       "description": "Default buffer capacity for the engine's async command/event channels."
@@ -452,6 +554,8 @@
     {
       "key": "io_shutdown_secs",
       "type": "u",
+      "label": "I/O shutdown grace",
+      "unit": "s",
       "values": "1-120",
       "default": "u:10",
       "description": "Grace period (seconds) for the I/O thread to shut down cleanly."
@@ -460,6 +564,7 @@
       "key": "storage.quota_per_zone_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Storage quota per zone",
       "values": "0-4294967295",
       "default": "u:268435456",
       "description": "Per-zone storage quota in bytes (localStorage, IndexedDB; default 256 MB)."
@@ -468,6 +573,7 @@
       "key": "storage.font_cache_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Font cache size",
       "values": "1048576-1073741824",
       "default": "u:67108864",
       "description": "Maximum font cache size in bytes (default 64 MB)."
@@ -475,6 +581,8 @@
     {
       "key": "storage.sqlite_busy_ms",
       "type": "u",
+      "label": "SQLite busy timeout",
+      "unit": "ms",
       "values": "0-60000",
       "default": "u:500",
       "description": "SQLite busy timeout in milliseconds for concurrent access."
@@ -482,6 +590,7 @@
     {
       "key": "storage.sqlite_pool_max",
       "type": "u",
+      "label": "SQLite connections",
       "values": "1-64",
       "default": "u:16",
       "description": "Maximum number of pooled SQLite connections."
@@ -491,24 +600,29 @@
     {
       "key": "javascript_enabled",
       "type": "b",
+      "label": "JavaScript",
       "default": "b:true",
       "description": "Enable JavaScript execution engine-wide."
     },
     {
       "key": "lua_enabled",
       "type": "b",
+      "label": "Lua",
       "default": "b:true",
       "description": "Enable Lua scripting engine-wide."
     },
     {
       "key": "wasm_enabled",
       "type": "b",
+      "label": "WebAssembly",
       "default": "b:true",
       "description": "Enable WebAssembly execution engine-wide."
     },
     {
       "key": "max_run_ms",
       "type": "u",
+      "label": "Script time limit",
+      "unit": "ms",
       "values": "100-600000",
       "default": "u:10000",
       "description": "Time in milliseconds a script may run before it is terminated."
@@ -517,6 +631,7 @@
       "key": "heap_limit_bytes",
       "type": "u",
       "kind": "size",
+      "label": "Script heap limit",
       "values": "16777216-4294967295",
       "default": "u:536870912",
       "description": "JavaScript heap size per page at which a script is ended. A renderer process caps it at a quarter of its own memory limit.",
@@ -528,6 +643,8 @@
     {
       "key": "max_cpu_ms_per_frame",
       "type": "u",
+      "label": "Script time per frame",
+      "unit": "ms",
       "values": "1-1000",
       "default": "u:8",
       "description": "Maximum CPU time (milliseconds) scripts may use per frame."
@@ -537,42 +654,53 @@
     {
       "key": "process_isolation",
       "type": "b",
+      "label": "Process isolation",
       "default": "b:true",
       "description": "The one switch for running the engine's components in separate sandboxed processes. Set explicitly, it decides all five process settings (network_process, image_decoder_process, renderer_process, cookie_vault, storage_service): false is the single-process engine, exactly as without process isolation built; true requests every one of them, with a warning for each that cannot apply here. Left unset, the five settings decide on their own (on by default on Linux). Persisted like any setting, so with a persistent adapter it holds for later runs until removed; GosubEngine::set_process_isolation_for_this_run makes the same choice for one run without writing it. Takes effect at start(); needs gosub_engine::child_process::dispatch_with() first thing in main() like the settings it governs."
     },
     {
       "key": "network_process",
       "type": "b",
+      "label": "Network process",
       "default": "b:true",
+      "restart": true,
       "description": "Run the network stack in a separate, sandboxed process. On by default on Linux; elsewhere the default is off until those platforms are verified (set it explicitly to try). Takes effect only when the embedder calls gosub_engine::child_process::dispatch() first thing in main() - without that the engine turns it off at start with a log line; if the child cannot be started the engine falls back to in-process networking (with a warning). Streamed bodies cross the process boundary through a shared-memory ring on Linux, and are buffered on other platforms."
     },
     {
       "key": "image_decoder_process",
       "type": "b",
+      "label": "Image decoder process",
       "default": "b:true",
       "description": "Decode raster images in a throwaway, sandboxed process, one per image. On by default on Linux (off elsewhere until verified). Takes effect only when the embedder calls gosub_engine::child_process::dispatch() first thing in main(). Costs a process spawn per image. SVG is rasterized in that process at its intrinsic size (without system fonts), since a parsed vector tree cannot cross a process boundary; a decode the process refuses or cannot start is a failed image, never decoded in-process instead."
     },
     {
       "key": "renderer_process",
       "type": "b",
+      "label": "Renderer process",
       "default": "b:true",
+      "restart": true,
       "description": "Spawn the renderer fork server at engine start: a warmed, sandboxed process that resident renderers are forked from - one long-lived renderer per (zone, site), hosting that site's tabs, confined to the tier the configured font system answers. On by default on Linux when the embedder calls gosub_engine::child_process::dispatch_with::<AppConfig>() first thing in main() (plain dispatch() cannot run this role), the configured font system can run fully confined (Parley, cosmic-text) and the configuration has a forked rasterizer (the engine's cairo-tiles/skia-tiles feature, or a custom RenderConfiguration); a font system that reads font files while operating (Skia, Pango) renders in a throwaway process per render instead and must be opted into explicitly. If the fork server cannot start, pages render in-process (with a warning at startup); once it runs, page content is never rendered in-process - a failed render leaves the tab blank and emits EngineEvent::RendererCrashed. See docs/process-isolation.md. Linux only."
     },
     {
       "key": "cookie_vault",
       "type": "b",
+      "label": "Cookie vault",
       "default": "b:true",
+      "restart": true,
       "description": "Keep the engine's cookie jars in a separate, sandboxed vault process (Linux). Tabs and the embedder API see an ordinary jar that forwards; the network process, when it runs, gets a direct line to the vault so cookie values attached to requests never pass through the engine process. Persistence stays with the zone's cookie store: the vault sends it a snapshot after every change and never touches a file itself. On by default on Linux (off elsewhere); takes effect only when the embedder calls gosub_engine::child_process::dispatch() first thing in main(), and falls back to in-process jars with a warning if the vault cannot start."
     },
     {
       "key": "storage_service",
       "type": "b",
+      "label": "Storage service",
       "default": "b:true",
+      "restart": true,
       "description": "Serve a zone's localStorage from a separate, sandboxed storage process when its local store can be (a FileLocalStore, or a ServiceLocalStore): one process per directory, confined to opening files there. Stores of other kinds stay in-process. Linux; takes effect only when the embedder calls gosub_engine::child_process::dispatch() first thing in main()."
     },
     {
       "key": "sandbox_mode",
       "type": "s",
+      "label": "Sandbox mode",
       "values": "off,balanced,strict",
       "default": "s:balanced",
       "description": "Sandboxing level applied to zones."
@@ -582,6 +710,7 @@
     {
       "key": "log_level",
       "type": "s",
+      "label": "Log level",
       "values": "error,warn,info,debug,trace",
       "default": "s:info",
       "description": "Logging verbosity level."
@@ -589,12 +718,14 @@
     {
       "key": "metrics_enabled",
       "type": "b",
+      "label": "Metrics",
       "default": "b:false",
       "description": "Collect engine metrics."
     },
     {
       "key": "trace_enabled",
       "type": "b",
+      "label": "Tracing",
       "default": "b:false",
       "description": "Collect tracing spans."
     }

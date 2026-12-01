@@ -547,10 +547,26 @@ pub struct SettingInfo {
     pub choices: Vec<Choice>,
     /// The old key this setting replaces, if it was renamed.
     pub replaces: Option<Replaces>,
+    /// A short title for the setting ("Default size"); shells show the key without one.
+    pub label: Option<String>,
+    /// The unit of a number (`px`, `ms`, `s`), shown next to its value.
+    pub unit: Option<String>,
+    /// Names for values with a special meaning, e.g. `0` -> `off`.
+    pub special: Vec<Special>,
+    /// The value is read once (at startup, or when a zone starts), so a change shows only
+    /// after a restart.
+    pub restart: bool,
+}
+
+/// A value of a setting with a special meaning, and its name (`0` -> `off`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Special {
+    pub value: Setting,
+    pub name: String,
 }
 
 impl SettingInfo {
-    /// A setting with no constraint, kind, choices or old key.
+    /// A setting with only a key, description and default; every other field empty.
     #[must_use]
     pub fn new(key: impl Into<String>, description: impl Into<String>, default: Setting) -> Self {
         SettingInfo {
@@ -561,7 +577,17 @@ impl SettingInfo {
             kind: None,
             choices: Vec::new(),
             replaces: None,
+            label: None,
+            unit: None,
+            special: Vec::new(),
+            restart: false,
         }
+    }
+
+    /// The name of `value` when it has a special meaning (`off` for `0`).
+    #[must_use]
+    pub fn special_name(&self, value: &Setting) -> Option<&str> {
+        self.special.iter().find(|s| &s.value == value).map(|s| s.name.as_str())
     }
 
     /// The label and description of enum value `value`, if it has either.

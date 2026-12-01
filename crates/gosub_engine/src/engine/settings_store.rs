@@ -6,7 +6,7 @@
 //! `useragent-settings.json` (user-agent settings, merged under the `useragent` namespace) - which
 //! are parsed here into the [`SettingInfo`] lists that seed a [`Config`].
 
-use gosub_config::settings::{Choice, Constraint, Replaces, Setting, SettingInfo, SettingKind};
+use gosub_config::settings::{Choice, Constraint, Replaces, Setting, SettingInfo, SettingKind, Special};
 use gosub_config::Config;
 use serde::Deserialize;
 use serde_json::Value;
@@ -47,6 +47,18 @@ struct JsonEntry {
     /// The key this one was renamed from, with the factor an old unsigned value is scaled by.
     #[serde(default)]
     replaces: Option<JsonReplaces>,
+    /// A short title for the setting.
+    #[serde(default)]
+    label: Option<String>,
+    /// The unit of a number (`px`, `ms`).
+    #[serde(default)]
+    unit: Option<String>,
+    /// Names for special values, keyed by the value as written after the type prefix (`"0"`).
+    #[serde(default)]
+    special: HashMap<String, String>,
+    /// Read once, so a change needs a restart.
+    #[serde(default)]
+    restart: bool,
 }
 
 /// One entry of `choices`.
@@ -156,6 +168,24 @@ fn setting_info(key: String, entry: JsonEntry) -> anyhow::Result<SettingInfo> {
         }
     }
 
+    // A special value must be one the setting can hold: same type, inside its constraint.
+    let prefix = format!("{default}");
+    let prefix = &prefix[..prefix.find(':').unwrap_or(0) + 1];
+    let mut special = Vec::new();
+    for (value, name) in entry.special {
+        let parsed = Setting::from_str(&format!("{prefix}{value}"))
+            .map_err(|err| anyhow::anyhow!("{key}: special value `{value}`: {err}"))?;
+        if let Some(constraint) = &constraint {
+            anyhow::ensure!(
+                constraint.allows(&parsed),
+                "{key}: special value `{value}` is outside its values"
+            );
+        }
+        special.push(Special { value: parsed, name });
+    }
+    // JSON objects carry no order; keep it stable for the shells.
+    special.sort_by(|a, b| a.value.to_float().total_cmp(&b.value.to_float()));
+
     Ok(SettingInfo {
         key,
         description: entry.description,
@@ -167,6 +197,10 @@ fn setting_info(key: String, entry: JsonEntry) -> anyhow::Result<SettingInfo> {
             key: r.key,
             scale: r.scale,
         }),
+        label: entry.label,
+        unit: entry.unit,
+        special,
+        restart: entry.restart,
     })
 }
 
@@ -369,7 +403,74 @@ mod test {
         for key in ["net.download.max_spool_bytes", "net.download.max_total_spool_bytes"] {
             assert!(cfg.set(key, Setting::UInt(0)).is_ok(), "{key}: 0 means no limit");
             assert!(cfg.set(key, Setting::UInt(512)).is_err(), "{key}: below the floor");
+            let info = cfg.get_info(key).unwrap();
+            assert_eq!(info.special_name(&Setting::UInt(0)), Some("no limit"));
         }
+    }
+
+    #[test]
+    fn every_setting_has_a_label() {
+        let cfg = default_config();
+        for key in cfg.find("*") {
+            let label = cfg.get_info(&key).unwrap().label;
+            assert!(label.is_some_and(|l| !l.is_empty()), "`{key}` has no label");
+        }
+    }
+
+    #[test]
+    fn labels_units_and_special_values_are_read() {
+        let cfg = default_config();
+        let info = cfg.get_info("useragent.fonts.minimum_size").unwrap();
+        assert_eq!(info.label.as_deref(), Some("Minimum size"));
+        assert_eq!(info.unit.as_deref(), Some("px"));
+        assert_eq!(info.special_name(&Setting::UInt(0)), Some("off"));
+        assert_eq!(info.special_name(&Setting::UInt(12)), None);
+
+        let tabs = cfg.get_info("useragent.tab.max_opened").unwrap();
+        assert_eq!(tabs.special_name(&Setting::SInt(-1)), Some("unlimited"));
+    }
+
+    #[test]
+    fn only_settings_read_once_need_a_restart() {
+        // `fetcher_config_from` reads the net ones when a zone's fetchers start, `Engine::start`
+        // the process ones, and a new zone `security.storage_service`.
+        let cfg = default_config();
+        let mut restart: Vec<String> = cfg
+            .find("*")
+            .into_iter()
+            .filter(|k| cfg.get_info(k).unwrap().restart)
+            .collect();
+        restart.sort();
+        assert_eq!(
+            restart,
+            [
+                "net.http.global_slots",
+                "net.http.per_origin_h1",
+                "net.http.per_origin_h2",
+                "net.timeout.body_secs",
+                "net.timeout.connect_secs",
+                "net.timeout.read_idle_secs",
+                "net.timeout.request_secs",
+                "net.user_agent",
+                "security.cookie_vault",
+                "security.network_process",
+                "security.renderer_process",
+                "security.storage_service",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_special_value_must_fit_the_setting() {
+        // Not a number for an unsigned setting.
+        assert!(one(r#"{"key": "k", "type": "u", "values": "0-9", "default": "u:1", "description": "", "special": {"x": "off"}}"#).is_err());
+        // Outside its range.
+        assert!(one(r#"{"key": "k", "type": "u", "values": "1-9", "default": "u:1", "description": "", "special": {"0": "off"}}"#).is_err());
+        // A negative number for an unsigned setting.
+        assert!(one(r#"{"key": "k", "type": "u", "values": "0-9", "default": "u:1", "description": "", "special": {"-1": "off"}}"#).is_err());
+        let ok = one(r#"{"key": "k", "type": "i", "values": "-1,0-9", "default": "i:1", "description": "", "special": {"-1": "unlimited", "0": "none"}}"#).unwrap();
+        let names: Vec<&str> = ok[0].special.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["unlimited", "none"], "in value order");
     }
 
     #[test]
