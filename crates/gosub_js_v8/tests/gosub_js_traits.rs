@@ -1320,6 +1320,10 @@ fn bag_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResu
         .collect())
 }
 
+fn bag_supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<bool> {
+    Ok(entries::<R>(s, args)?.entries.borrow().iter().any(|(n, _)| n == name))
+}
+
 fn bag_get<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<Option<R::Value<'s>>> {
     let entries = entries::<R>(s, args)?;
     let value = entries
@@ -1364,6 +1368,7 @@ impl<R: Runtime> Class<R> for Bag {
     const MEMBERS: &'static [Member<R>] = &[Member::operation("item", 0, bag_item::<R>)];
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: bag_names::<R>,
+        supports: Some(bag_supports::<R>),
         get: bag_get::<R>,
         set: None,
         delete: Some(bag_delete::<R>),
@@ -1381,6 +1386,7 @@ impl<R: Runtime> Class<R> for WritableBag {
     const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Bag>);
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: bag_names::<R>,
+        supports: None,
         get: bag_get::<R>,
         set: Some(bag_set::<R>),
         delete: None,
@@ -1398,6 +1404,7 @@ impl<R: Runtime> Class<R> for HiddenBag {
     const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Bag>);
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: bag_names::<R>,
+        supports: None,
         get: bag_get::<R>,
         set: None,
         delete: None,
@@ -1425,6 +1432,7 @@ impl<R: Runtime> Class<R> for OverridingBag {
     }];
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: bag_names::<R>,
+        supports: None,
         get: bag_get::<R>,
         set: None,
         delete: None,
@@ -1460,6 +1468,7 @@ impl<R: Runtime> Class<R> for Counted {
     const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Bag>);
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: counted_names::<R>,
+        supports: None,
         get: bag_get::<R>,
         set: None,
         delete: None,
@@ -1504,6 +1513,7 @@ impl<R: Runtime> Class<R> for Mixed {
     });
     const NAMED: Option<NamedProps<R>> = Some(NamedProps {
         names: bag_names::<R>,
+        supports: None,
         get: bag_get::<R>,
         set: Some(bag_set::<R>),
         delete: None,
@@ -1609,6 +1619,23 @@ fn check_named<R: Runtime>() {
                return pbag.a === 1 && 'a' in pbag && Object.keys(pbag).includes('a') \
                  && pbag.deep === 'middle' && !Object.keys(pbag).includes('deep') })()",
         );
+        // support is asked before the prototype chain, which is not walked for a name that
+        // is not supported
+        let trapped = bag::<R, Bag>(s, &[("a", 1.0), ("b", 2.0)]);
+        put::<R>(s, "tbag", trapped.into());
+        check!(
+            s,
+            "(() => { \
+               const proto = Object.getPrototypeOf(tbag); \
+               const trap = (target, key) => { if (key === 'a') return undefined; throw new Error('trap ' + key) }; \
+               Object.setPrototypeOf(tbag, new Proxy(proto, { getOwnPropertyDescriptor: trap })); \
+               return true })()",
+            "Object.getOwnPropertyDescriptor(tbag, 'missing') === undefined",
+            "!('missing' in tbag)",
+            "tbag.missing === undefined",
+            "tbag.a === 1 && 'a' in tbag",
+        );
+        assert!(thrown::<R>(s, "tbag.b").contains("trap b"));
 
         let writable = bag::<R, WritableBag>(s, &[("a", 1.0)]);
         put::<R>(s, "wbag", writable.into());

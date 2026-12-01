@@ -396,8 +396,9 @@ fn shadowed<'s>(
 }
 
 /// The value of a visible named property, `None` for a name that is not supported or is
-/// shadowed. "Supported" is `get` giving a value: asking `names` for every key would make
-/// `Object.keys` quadratic.
+/// shadowed. Support is checked first, as WebIDL does, when the class has `supports`;
+/// without it "supported" is `get` giving a value, after the prototype chain. Asking
+/// `names` for every key would make `Object.keys` quadratic.
 fn visible<'s>(
     s: &mut V8Scope<'s>,
     args: &Args<'s, V8>,
@@ -405,13 +406,18 @@ fn visible<'s>(
     holder: Local<'s, v8::Object>,
     key: Local<'s, v8::Name>,
 ) -> JsResult<Option<Local<'s, v8::Value>>> {
+    let Some(name) = name_of(s.pin(), key) else {
+        return Ok(None);
+    };
+    if let Some(supports) = props.supports {
+        if !supports(s, args, &name)? {
+            return Ok(None);
+        }
+    }
     if shadowed(s, holder, key, !props.override_builtins)? {
         return Ok(None);
     }
-    match name_of(s.pin(), key) {
-        Some(name) => (props.get)(s, args, &name),
-        None => Ok(None),
-    }
+    (props.get)(s, args, &name)
 }
 
 fn named_getter<'s>(
@@ -537,7 +543,13 @@ fn named_definer<'s>(
         if !props.override_builtins && shadowed(s, holder, key, false)? {
             return Ok(true);
         }
-        Ok(props.set.is_none() && (props.get)(s, args, &name)?.is_none())
+        if props.set.is_some() {
+            return Ok(false);
+        }
+        match props.supports {
+            Some(supports) => Ok(!supports(s, args, &name)?),
+            None => Ok((props.get)(s, args, &name)?.is_none()),
+        }
     });
     match ordinary {
         Ok(true) => return Intercepted::kNo,

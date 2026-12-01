@@ -261,6 +261,8 @@ pub struct IndexedProps<R: Runtime> {
 
 /// The names an instance supports, in order.
 pub type NamedNames<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>) -> JsResult<Vec<String>>;
+/// Whether a name is supported. Runs no JS.
+pub type NamedSupports<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<bool>;
 /// The value for a name, or `None` when the name is not supported.
 pub type NamedGetter<R> =
     for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<Option<<R as Runtime>::Value<'s>>>;
@@ -272,6 +274,13 @@ pub type NamedDeleter<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, 
 /// WebIDL "supports named properties". Engines as for [`IndexedProps`].
 pub struct NamedProps<R: Runtime> {
     pub names: NamedNames<R>,
+    /// "P is a supported property name of O", which WebIDL asks before it looks at the
+    /// prototype chain. Give it when the binding can answer without making the value, e.g.
+    /// with a map lookup: a name that is not supported then touches neither `get` nor the
+    /// prototype chain. `None` falls back to `get` giving a value, asked after the chain so
+    /// that `get` does not run for every method lookup: a name that is not supported still
+    /// walks the chain, and a proxy there whose traps throw makes the lookup throw.
+    pub supports: Option<NamedSupports<R>>,
     pub get: NamedGetter<R>,
     pub set: Option<NamedSetter<R>>,
     pub delete: Option<NamedDeleter<R>>,
