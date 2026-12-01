@@ -3,7 +3,7 @@ use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Coordinate, Dimension, Rect};
 use crate::common::texture::TextureId;
 use crate::layering::layer::{LayerId, LayerList};
-use crate::layouter::{LayoutElementId, LayoutElementNode};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode};
 use crate::painter::commands::shadow::blur_reach;
 use crate::painter::commands::PaintCommand;
 use crate::painter::shape_cache::ShapeCache;
@@ -476,7 +476,7 @@ impl TileList {
                 let mut max_y = f64::MIN;
                 for &eid in &layer.elements {
                     if let Some(el) = self.layer_list.layout_tree.get_node_by_id(eid) {
-                        let m = paint_extent(el);
+                        let m = ink_box(&*self.layer_list.layout_tree.render_tree.doc, el);
                         if m.width > 0.0 && m.height > 0.0 {
                             min_x = min_x.min(m.x);
                             min_y = min_y.min(m.y);
@@ -507,18 +507,7 @@ impl TileList {
                     log::warn!("Warning: Element {:?} not found in layout tree!", element_id);
                     continue;
                 };
-                // An outline and an outer shadow paint outside the margin box; without this they
-                // are clipped at the edge of a tile the element isn't assigned to.
-                let mut margin_box = paint_extent(element);
-                let ext = ink_extent(&*self.layer_list.layout_tree.render_tree.doc, element.dom_node_id);
-                if ext > 0.0 {
-                    margin_box = Rect::new(
-                        margin_box.x - ext,
-                        margin_box.y - ext,
-                        margin_box.width + ext * 2.0,
-                        margin_box.height + ext * 2.0,
-                    );
-                }
+                let mut margin_box = ink_box(&*self.layer_list.layout_tree.render_tree.doc, element);
                 // Only the part its clip lets through needs tiles.
                 if let Some(clip) = self.layer_list.clip(element_id) {
                     margin_box = crate::layering::clip::intersect(margin_box, clip);
@@ -625,12 +614,26 @@ fn tile_elements(index: &LayerIndex, tile_rect: Rect) -> Vec<TiledLayoutElement>
         .collect()
 }
 
+/// What an element paints over: its paint extent and the ink past it. An outline and an outer
+/// or text shadow paint outside the margin box; without this they are clipped at the edge of a
+/// tile the element isn't assigned to.
+fn ink_box(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> Rect {
+    let b = paint_extent(element);
+    let ext = ink_extent(doc, element);
+    if ext > 0.0 {
+        Rect::new(b.x - ext, b.y - ext, b.width + ext * 2.0, b.height + ext * 2.0)
+    } else {
+        b
+    }
+}
+
 /// How far an element's paint reaches beyond its border box: a visible outline (width +
-/// positive offset) or an outer shadow (offset + spread + blur), whichever goes further. Must
-/// agree with `Painter::outline_command` and with
-/// [`Shadow::ink_rect`](crate::painter::commands::shadow::Shadow::ink_rect).
-fn ink_extent(doc: &dyn PipelineDocument, node_id: NodeId) -> f64 {
-    let style = doc.computed_style(node_id);
+/// positive offset), an outer shadow (offset + spread + blur) or, for a piece of text, a text
+/// shadow (offset + blur), whichever goes further. Must agree with `Painter::outline_command`,
+/// with [`Shadow::ink_rect`](crate::painter::commands::shadow::Shadow::ink_rect) and with
+/// [`Text::shadow_box`](crate::painter::commands::text::Text::shadow_box).
+fn ink_extent(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> f64 {
+    let style = doc.computed_style(element.dom_node_id);
     let outline = &style.outline;
     let width = f64::from(outline.width);
     let outline_reach = if width <= 0.0 || !outline.style.is_visible() {
@@ -638,6 +641,18 @@ fn ink_extent(doc: &dyn PipelineDocument, node_id: NodeId) -> f64 {
     } else {
         width + f64::from(outline.offset).max(0.0)
     };
+    // `text-shadow` inherits to every box, but only text paints it.
+    let text_shadows: &[_] = match element.context {
+        ElementContext::Text(_) => &style.inherited.text_shadows,
+        _ => &[],
+    };
+    let text_reach = text_shadows
+        .iter()
+        .map(|shadow| {
+            let offset = shadow.offset_x.abs().max(shadow.offset_y.abs());
+            f64::from(offset) + blur_reach(f64::from(shadow.blur) / 2.0)
+        })
+        .fold(outline_reach, f64::max);
     style
         .background
         .shadows
@@ -647,7 +662,7 @@ fn ink_extent(doc: &dyn PipelineDocument, node_id: NodeId) -> f64 {
             let offset = shadow.offset_x.abs().max(shadow.offset_y.abs());
             f64::from(offset + shadow.spread.max(0.0)) + blur_reach(f64::from(shadow.blur) / 2.0)
         })
-        .fold(outline_reach, f64::max)
+        .fold(text_reach, f64::max)
 }
 
 fn get_background_color_from_node(node_id: Option<NodeId>, doc: &dyn PipelineDocument) -> Option<(f32, f32, f32, f32)> {

@@ -9,7 +9,8 @@ use gosub_render_pipeline::common::geo::Dimension;
 use gosub_render_pipeline::common::media::MediaStore;
 use gosub_render_pipeline::painter::commands::text::Text;
 use vello::kurbo::{Affine, Point, Rect as KurboRect};
-use vello::peniko::{Blob, Fill, FontData};
+use vello::peniko::color::AlphaColor;
+use vello::peniko::{BlendMode, Blob, Brush as VelloBrush, Compose, Fill, FontData, Mix};
 use vello::Scene;
 
 /// Snap a glyph origin, given in page space, to the device-pixel grid it is drawn on.
@@ -51,17 +52,53 @@ pub fn do_paint_text(
 ) -> Result<(), anyhow::Error> {
     // Shaping already happened at paint-command build time, with the same font system the layouter
     // measured with; this function only paints the runs.
-    let shaped = &cmd.shaped;
-    if shaped.is_empty() {
+    if cmd.shaped.is_empty() {
         return Ok(());
+    }
+
+    // Under the text, last listed first so the first ends up on top. Vello has no blur for
+    // glyphs: a blurred shadow is painted sharp, at its offset and in its colour.
+    //
+    // A colour glyph (emoji) paints in its own colours whatever the brush, and its shadow is its
+    // shape only. So the runs go into a layer of their own, opaque, and the shadow colour is
+    // filled over them keeping only what they cover.
+    let grid = device_grid(affine, device_scale);
+    let opaque = VelloBrush::Solid(AlphaColor::new([0.0, 0.0, 0.0, 1.0]));
+    for shadow in cmd.shadows.iter().rev() {
+        let c = &shadow.color;
+        let brush = VelloBrush::Solid(AlphaColor::new([c.r(), c.g(), c.b(), c.a()]));
+        let b = cmd.shadow_box(shadow);
+        let area = KurboRect::new(b.x, b.y, b.x + b.width, b.y + b.height);
+        scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, affine, &area);
+        let offset = (shadow.offset_x, shadow.offset_y);
+        draw_runs(scene, cmd, &opaque, surface, affine, grid, offset);
+        let keep = BlendMode::new(Mix::Normal, Compose::SrcIn);
+        scene.push_layer(Fill::NonZero, keep, 1.0, affine, &area);
+        scene.fill(Fill::NonZero, affine, &brush, None, &area);
+        scene.pop_layer();
+        scene.pop_layer();
     }
 
     // Glyph runs take only the brush; an image brush transform has no meaningful mapping onto
     // individual glyphs, so it is intentionally dropped here.
     let (vello_brush, _) = set_brush(&cmd.brush, cmd.rect, media_store);
-    let grid = device_grid(affine, device_scale);
+    draw_runs(scene, cmd, &vello_brush, surface, affine, grid, (0.0, 0.0));
 
-    for run in &shaped.runs {
+    Ok(())
+}
+
+/// The glyph runs and their decorations, moved by `offset`, in `brush`.
+fn draw_runs(
+    scene: &mut Scene,
+    cmd: &Text,
+    brush: &VelloBrush,
+    surface: Dimension,
+    affine: Affine,
+    grid: Affine,
+    offset: (f64, f64),
+) {
+    let (x0, y0) = (cmd.rect.x + offset.0, cmd.rect.y + offset.1);
+    for run in &cmd.shaped.runs {
         let font = peniko_font(run);
         // Only the glyphs that land on the surface. A command is culled whole when it misses
         // the surface, but one that touches it brings every glyph it has, and a single run can
@@ -71,7 +108,7 @@ pub fn do_paint_text(
         let visible = KurboRect::new(0.0, 0.0, surface.width, surface.height).inflate(pad, pad);
         scene
             .draw_glyphs(&font)
-            .brush(&vello_brush)
+            .brush(brush)
             .font_size(run.font_size)
             .hint(true)
             .transform(affine)
@@ -79,7 +116,7 @@ pub fn do_paint_text(
                 Fill::NonZero,
                 run.glyphs
                     .iter()
-                    .map(|g| (g, cmd.rect.x + f64::from(g.x), cmd.rect.y + f64::from(g.y)))
+                    .map(|g| (g, x0 + f64::from(g.x), y0 + f64::from(g.y)))
                     .filter(|&(_, x, y)| visible.contains(affine * Point::new(x, y)))
                     .map(|(g, x, y)| {
                         let (x, y) = snap(grid, x, y);
@@ -89,10 +126,10 @@ pub fn do_paint_text(
 
         // Decorations are a filled rect per run, using the run font's own metrics.
         let mut decoration = |offset: f32, size: f32| {
-            let x0 = cmd.rect.x + run.x as f64;
-            let y0 = cmd.rect.y + (run.baseline + offset) as f64;
-            let rect = KurboRect::new(x0, y0, x0 + run.width as f64, y0 + size.max(1.0) as f64);
-            scene.fill(Fill::NonZero, affine, &vello_brush, None, &rect);
+            let x = x0 + run.x as f64;
+            let y = y0 + (run.baseline + offset) as f64;
+            let rect = KurboRect::new(x, y, x + run.width as f64, y + size.max(1.0) as f64);
+            scene.fill(Fill::NonZero, affine, brush, None, &rect);
         };
         if cmd.font_info.underline {
             decoration(run.metrics.underline_offset, run.metrics.underline_size);
@@ -101,8 +138,6 @@ pub fn do_paint_text(
             decoration(run.metrics.strikethrough_offset, run.metrics.strikethrough_size);
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -114,6 +149,7 @@ mod tests {
     use gosub_render_pipeline::common::geo::Rect as GeoRect;
     use gosub_render_pipeline::painter::commands::brush::Brush;
     use gosub_render_pipeline::painter::commands::color::Color;
+    use gosub_render_pipeline::painter::commands::text::TextShadow;
 
     /// Glyphs land on device pixels, not CSS pixels: under a 3x scale a glyph at 10.4 CSS px
     /// stays within a third of a CSS pixel of where it was shaped, instead of jumping to 10.
@@ -243,5 +279,206 @@ mod tests {
         .unwrap();
         let encoded = scene.encoding().resources.glyphs.len();
         assert!(encoded > 0 && encoded < 100, "{encoded} glyphs encoded");
+    }
+
+    fn shadow(offset_y: f64, blur: f64, color: Color) -> TextShadow {
+        TextShadow {
+            offset_x: 0.0,
+            offset_y,
+            blur,
+            color,
+        }
+    }
+
+    /// `text` in black, 24px sans-serif, from (10, 10) in a 180x28 box, with `shadows`.
+    fn shadowed(text: &str, underline: bool, shadows: Vec<TextShadow>) -> Text {
+        let mut fs = ParleyFontSystem::new();
+        let font_info = FontInfo {
+            family: "sans-serif".to_string(),
+            size: 24.0,
+            weight: 400,
+            width: 100,
+            slant: 0,
+            line_height: Some(28.0),
+            letter_spacing: 0.0,
+            alignment: FontAlignment::Start,
+            underline,
+            line_through: false,
+            word_break: gosub_interface::style::WordBreak::Normal,
+            overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+        };
+        let mut style = TextStyle::new("sans-serif", 24.0);
+        style.line_height = Some(28.0);
+        style.max_width = Some(180.0);
+        let shaped = std::sync::Arc::new(fs.shape(text, &style));
+        Text::new(
+            GeoRect::new(10.0, 10.0, 180.0, 28.0),
+            text,
+            &font_info,
+            Brush::Solid(Color::BLACK),
+            180.0,
+            shaped,
+        )
+        .with_shadows(shadows.into())
+    }
+
+    /// `cmd` rendered on the GPU onto a clear 200x120 texture: the RGBA bytes (premultiplied) of
+    /// each pixel, row by row. `None` when there is no wgpu adapter; anything that fails after
+    /// that fails the test.
+    fn render(cmd: &Text) -> Option<Vec<[u8; 4]>> {
+        use vello::{wgpu, AaConfig, AaSupport, RenderParams, Renderer, RendererOptions};
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
+        let mut renderer = Renderer::new(
+            &device,
+            RendererOptions {
+                antialiasing_support: AaSupport::all(),
+                ..Default::default()
+            },
+        )
+        .expect("renderer");
+        let (w, h) = (200, 120);
+        let mut scene = Scene::new();
+        let surface = Dimension::new(f64::from(w), f64::from(h));
+        do_paint_text(&mut scene, cmd, surface, Affine::IDENTITY, 1.0, &MediaStore::new()).expect("paint text");
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("text-shadow-test"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let params = RenderParams {
+            base_color: vello::peniko::Color::TRANSPARENT,
+            width: w,
+            height: h,
+            antialiasing_method: AaConfig::Area,
+        };
+        renderer
+            .render_to_texture(&device, &queue, &scene, &view, &params)
+            .expect("render");
+        let bytes = crate::gpu_tiles::tests::read_back(&device, &queue, &target, w, h);
+        Some(bytes.as_chunks::<4>().0.to_vec())
+    }
+
+    /// Rows `from..to` of a 200px wide surface.
+    fn rows(pixels: &[[u8; 4]], from: usize, to: usize) -> &[[u8; 4]] {
+        &pixels[from * 200..to * 200]
+    }
+
+    fn is_red(px: &&[u8; 4]) -> bool {
+        px[0] > 200 && px[1] < 60 && px[2] < 60
+    }
+
+    /// A shadow is the text again, moved by its offset and in its colour; the first listed is on
+    /// top of the others. Translucent ones keep their alpha.
+    #[test]
+    fn paints_shadows_under_the_text_first_on_top() {
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
+        let Some(pixels) = render(&shadowed(
+            "Hello",
+            false,
+            vec![shadow(60.0, 0.0, red), shadow(60.0, 0.0, blue)],
+        )) else {
+            eprintln!("no wgpu adapter - skipping");
+            return;
+        };
+        let below = rows(&pixels, 60, 120);
+        let is_blue = |px: &&[u8; 4]| px[2] > 200 && px[0] < 60 && px[1] < 60;
+        assert!(below.iter().filter(is_red).count() > 20, "the red shadow 60px down");
+        assert_eq!(
+            below.iter().filter(is_blue).count(),
+            0,
+            "the blue one is under the red one"
+        );
+        assert_eq!(
+            rows(&pixels, 0, 50).iter().filter(is_red).count(),
+            0,
+            "none where the text is"
+        );
+
+        let Some(pixels) = render(&shadowed(
+            "Hello",
+            false,
+            vec![shadow(60.0, 0.0, Color::from_rgba8(255, 0, 0, 128))],
+        )) else {
+            return;
+        };
+        let alpha = rows(&pixels, 60, 120).iter().map(|px| px[3]).max().unwrap_or(0);
+        assert!((120..=136).contains(&alpha), "alpha {alpha}");
+    }
+
+    /// The underline is shadowed with the glyphs: a red line as long as the word.
+    #[test]
+    fn a_shadow_takes_the_decorations_too() {
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let reddish = |px: &&[u8; 4]| px[0] > 60 && px[1] < 30 && px[2] < 30;
+        let widest = |pixels: &[[u8; 4]]| {
+            (60..120)
+                .map(|y| rows(pixels, y, y + 1).iter().filter(reddish).count())
+                .max()
+                .unwrap_or(0)
+        };
+        let (Some(plain), Some(underlined)) = (
+            render(&shadowed("Hello", false, vec![shadow(60.0, 0.0, red.clone())])),
+            render(&shadowed("Hello", true, vec![shadow(60.0, 0.0, red)])),
+        ) else {
+            eprintln!("no wgpu adapter - skipping");
+            return;
+        };
+        let (plain, underlined) = (widest(&plain), widest(&underlined));
+        assert!(
+            underlined > plain + 20,
+            "an underline in the shadow: {underlined} vs {plain}"
+        );
+    }
+
+    /// The shadow of a colour glyph (emoji) is its shape in the shadow colour, not a copy of the
+    /// glyph in its own colours.
+    #[test]
+    fn a_colour_glyphs_shadow_is_in_the_shadow_colour() {
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let Some(pixels) = render(&shadowed("\u{1F600}", false, vec![shadow(60.0, 0.0, red)])) else {
+            eprintln!("no wgpu adapter - skipping");
+            return;
+        };
+        let below = rows(&pixels, 60, 120);
+        let covered = below.iter().filter(|px| px[3] > 0).count();
+        assert!(covered > 50, "a shadow, {covered} pixels");
+        // Premultiplied: any green or blue at all is the emoji's own colour.
+        let coloured = below.iter().filter(|px| px[1] > 8 || px[2] > 8).count();
+        assert_eq!(coloured, 0, "only red in the shadow");
+        assert!(rows(&pixels, 0, 50).iter().any(|px| px[1] > 100), "the emoji");
+    }
+
+    /// Text far above the surface whose shadow lands on it is painted: culling goes by where the
+    /// command paints, shadows included, not by its box.
+    #[test]
+    fn text_off_the_surface_with_its_shadow_on_it_is_painted() {
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let mut cmd = shadowed("Hello", false, vec![shadow(400.0, 0.0, red)]);
+        cmd.rect = GeoRect::new(10.0, -350.0, 180.0, 28.0);
+        let mut scene = Scene::new();
+        crate::rasterizer::paint_commands_to_scene(
+            &mut scene,
+            &[gosub_render_pipeline::painter::commands::PaintCommand::Text(cmd)],
+            Dimension::new(200.0, 120.0),
+            Affine::IDENTITY,
+            1.0,
+            (0.0, 0.0),
+            &MediaStore::new(),
+        );
+        assert!(!scene.encoding().resources.glyphs.is_empty(), "the shadow's glyphs");
     }
 }

@@ -29,7 +29,7 @@ use crate::painter::commands::color::Color;
 use crate::painter::commands::gradient::{ColorStop, Gradient, LinearGradient, Tiling};
 use crate::painter::commands::rectangle::{BlendMode, Radius, Rectangle};
 use crate::painter::commands::shadow::{RoundedRect, Shadow};
-use crate::painter::commands::text::Text;
+use crate::painter::commands::text::{Text, TextShadow};
 use crate::painter::commands::PaintCommand;
 use crate::painter::shape_cache::ShapeCache;
 use crate::render::backend::TileAnchor;
@@ -258,6 +258,35 @@ impl Painter {
         let color = color_of(&doc.computed_style(node_id));
         let brush = Brush::solid(Color::from_rgba8(color.r, color.g, color.b, color.a));
         self.apply_opacity(node_id, brush)
+    }
+
+    /// The node's `text-shadow`s with their colours settled: `currentColor` is its `color`, and
+    /// its `opacity` fades them as it fades the text.
+    fn text_shadows(&self, node_id: NodeId) -> Arc<[TextShadow]> {
+        let doc = &self.layer_list.layout_tree.render_tree.doc;
+        let style = doc.computed_style(node_id);
+        if style.inherited.text_shadows.is_empty() {
+            return Arc::new([]);
+        }
+        let current = style.inherited.color;
+        style
+            .inherited
+            .text_shadows
+            .iter()
+            .filter_map(|shadow| {
+                let c = shadow.color.unwrap_or(current);
+                let brush = self.apply_opacity(node_id, Brush::solid(Color::from_rgba8(c.r, c.g, c.b, c.a)));
+                let Brush::Solid(color) = brush else {
+                    return None;
+                };
+                (color.a() > 0.0).then_some(TextShadow {
+                    offset_x: f64::from(shadow.offset_x),
+                    offset_y: f64::from(shadow.offset_y),
+                    blur: f64::from(shadow.blur),
+                    color,
+                })
+            })
+            .collect()
     }
 
     /// Scales a brush's alpha by the element's `opacity`. Per-element approximation - no group
@@ -616,16 +645,17 @@ impl Painter {
                     .map_or(text_overflow::Cut::Whole, |edge| {
                         text_overflow::cut(&ctx.text, r.x, r.width, edge, |text| self.advance(text, &ctx.font_info))
                     });
+                let shadows = self.text_shadows(dom_node_id);
                 match cut {
                     text_overflow::Cut::Whole => {
                         let t = Text::new(r, &ctx.text, &ctx.font_info, brush, avail_w, shaped);
-                        commands.push(PaintCommand::text(t));
+                        commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                     text_overflow::Cut::Hidden => {}
                     text_overflow::Cut::Ellipsis(text) => {
                         let shaped = self.shape_text(&text, &ctx.font_info, r.width, avail_w);
                         let t = Text::new(r, &text, &ctx.font_info, brush, avail_w, shaped);
-                        commands.push(PaintCommand::text(t));
+                        commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                 }
             }

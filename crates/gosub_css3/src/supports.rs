@@ -40,7 +40,6 @@ const UNIMPLEMENTED: &[(&str, Option<&str>)] = &[
     ("transform-style", None),
     ("perspective", None),
     ("box-shadow", None),
-    ("text-shadow", None),
     ("filter", None),
     ("backdrop-filter", None),
     ("clip-path", None),
@@ -514,6 +513,12 @@ mod tests {
         assert!(matches("(position: absolute)"));
         // And the fallback branch a site would write is now reachable.
         assert!(matches("not (position: sticky)"));
+    }
+
+    #[test]
+    fn text_shadow_is_supported() {
+        assert!(matches("(text-shadow: 1px 1px red)"));
+        assert!(matches("(text-shadow: none)"));
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn shadow_mask(shadow: &Shadow, area: Rect, dpr: f64) -> Option<ImageSurface> {
     Some(mask)
 }
 
-fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     let x2 = (a.x + a.width).min(b.x + b.width);
@@ -108,7 +108,7 @@ fn rounded_path(cr: &Context, rounded: &RoundedRect) {
 
 /// A Gaussian blur of an 8-bit alpha plane, as three box blurs in each direction - within a few
 /// percent of the real thing, and linear in the image whatever the radius.
-fn blur_alpha(data: &mut [u8], width: usize, height: usize, stride: usize, sigma: f64) {
+pub(crate) fn blur_alpha(data: &mut [u8], width: usize, height: usize, stride: usize, sigma: f64) {
     let mut line = Vec::new();
     for radius in box_radii(sigma) {
         for y in 0..height {

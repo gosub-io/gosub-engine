@@ -950,6 +950,48 @@ mod rendertree_from_engine {
         assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
     }
 
+    /// A box in a layer of its own (positioned) gets the tiles its shadow reaches too: the layer
+    /// is tiled over what its elements paint, not only over their boxes.
+    #[test]
+    fn a_positioned_boxs_shadow_reaches_its_tiles() {
+        use crate::common::geo::Dimension;
+        use crate::layering::layer::LayerList;
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout;
+        use crate::tiler::TileList;
+
+        let html = r#"<html><body style="margin: 0">
+          <div id="card" style="position: absolute; top: 100px; width: 100px; height: 100px; box-shadow: 0 80px red"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
+        let card_node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), "card").expect("card");
+        let mut render_tree = RenderTree::new(adapter);
+        render_tree.parse().expect("render tree");
+        let layout_tree = TaffyLayouter::new().layout(render_tree, Some(Dimension::new(800.0, 600.0)), 1.0);
+        let card = layout_tree
+            .arena
+            .values()
+            .find(|el| el.dom_node_id == card_node)
+            .map(|el| el.id)
+            .expect("the card is laid out");
+
+        // The box ends at 200px, in the first 256px row; its shadow reaches 280px.
+        let mut tile_list = TileList::from_arc(
+            Arc::new(LayerList::new(Arc::new(layout_tree))),
+            Dimension::new(256.0, 256.0),
+        );
+        tile_list.generate();
+        let rows: std::collections::BTreeSet<_> = tile_list
+            .get_tiles_for_element(card)
+            .into_iter()
+            .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
+            .collect();
+        assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
+    }
+
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on
     /// `<html>` reaches every element and a nested one overrides it.
     #[test]
@@ -6247,5 +6289,7 @@ mod table_backgrounds;
 mod table_cell_sizing;
 #[cfg(test)]
 mod table_cells;
+#[cfg(test)]
+mod text_shadow;
 #[cfg(test)]
 mod text_wrapping;
