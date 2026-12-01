@@ -2,8 +2,8 @@
 //!
 //! A binding (a DOM interface, a Web API) is generic over a runtime `R: Runtime` and is
 //! monomorphised per engine: nothing here is `dyn`, and no engine type appears. An engine
-//! crate (`gosub_js_v8`) implements the traits. The design, and how each part maps onto V8
-//! and SpiderMonkey, is in `gosub-docs/design/js-trait-layer-2026-11-26.md`.
+//! crate (`gosub_js_v8`) implements the traits; the `Engines:` paragraphs say how each part
+//! maps onto V8 and SpiderMonkey.
 //!
 //! The model in brief:
 //!
