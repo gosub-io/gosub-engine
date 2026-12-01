@@ -56,6 +56,10 @@ pub enum ScriptKind {
 /// go on running JS, or until the realm forgets it
 /// ([`Realm::forget_termination`](crate::Realm::forget_termination)).
 ///
+/// A request is not tied to a script. A watchdog that may still fire after its script
+/// returned must be stopped before the realm forgets the request for the next script, or it
+/// ends that one.
+///
 /// Engines: V8 `IsolateHandle::terminate_execution`, which V8 drops when the outermost call
 /// returns. SpiderMonkey has no lasting request: set a flag and
 /// `JS_RequestInterruptCallback`; the interrupt callback answers false while the flag is

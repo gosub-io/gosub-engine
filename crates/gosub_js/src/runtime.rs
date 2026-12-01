@@ -99,6 +99,10 @@ pub trait Realm<R: Runtime>: Sized {
 
     /// Drops a termination request that has not ended a script yet. Called before each
     /// script, so a request that came too late for one is not taken by the next.
+    ///
+    /// Only requests made before the call are dropped. The host stops the previous script's
+    /// watchdog (or makes it unable to call [`Terminator::terminate`]) before calling this;
+    /// a request made after it ends the next script.
     fn forget_termination(&mut self);
 }
 
