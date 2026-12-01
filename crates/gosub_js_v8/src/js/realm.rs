@@ -299,6 +299,15 @@ mod tests {
             });
             assert_eq!(ended, Some(Ended::OutOfMemory));
             assert_eq!(limit(&mut realm), applied);
+
+            // no try-catch: V8 drops the termination, and only `enter` puts the limit back
+            let (failed, raised) = realm.enter(|s| {
+                let failed = s.evaluate(FILL, &ScriptOrigin::default()).is_err();
+                (failed, s.pin().get_heap_statistics().heap_size_limit() > applied)
+            });
+            assert!(failed);
+            assert!(raised);
+            assert_eq!(limit(&mut realm), applied);
         }
     }
 
