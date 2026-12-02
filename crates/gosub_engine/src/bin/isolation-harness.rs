@@ -169,6 +169,7 @@ fn main() {
         "direct" => direct(),
         "net-events" => net_events(),
         "engine-net-events" => engine_net_events(),
+        "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
@@ -237,7 +238,7 @@ fn guard() -> i32 {
         return 2;
     }
 
-    match NetProcess::spawn(None) {
+    match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(_) => {
             eprintln!("spawning should have been refused: an undispatched child must not spawn more");
             1
@@ -310,7 +311,7 @@ fn resolve() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -7238,7 +7239,7 @@ fn stream() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8662,7 +8663,7 @@ fn direct() -> i32 {
         return 1;
     };
 
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8783,7 +8784,7 @@ fn net_events() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -9003,7 +9004,7 @@ fn oversized() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -9539,6 +9540,225 @@ fn engine_net_events() -> i32 {
 
     drop(server);
     code
+}
+
+/// The `net.*` settings reach the fetchers in the network process: a navigation
+/// leaves it with the `User-Agent` the settings name, and a request timeout set
+/// there ends a request the server never answers. argv[2] picks the variant:
+/// `default` (nothing set: the compat UA), `empty` (`net.user_agent` set to ""),
+/// `custom` (a UA of its own) or `timeout` (`net.timeout.request_secs` of 1).
+fn engine_net_settings() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::{GosubEngine, LoadError};
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    // The network process reports a failure as text, so a timeout there arrives as `Other`
+    // with the timeout's message rather than as `Timeout`.
+    fn is_timeout(error: &LoadError) -> bool {
+        match error {
+            LoadError::Timeout { .. } => true,
+            LoadError::Other { message } => message.contains("timed out"),
+            _ => false,
+        }
+    }
+
+    const CUSTOM_UA: &str = "GosubHarness/1.0 (net-settings)";
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let (user_agent, expected_ua, hold) = match variant.as_str() {
+        "default" => (None, gosub_engine::net::default_user_agent(None), false),
+        "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
+        "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
+        "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        other => {
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            return 2;
+        }
+    };
+
+    // Records the `User-Agent` of each request; answers it, or with `hold`
+    // never does, for longer than the scenario waits.
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        eprintln!("the test server has no port");
+        return 1;
+    };
+    let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let seen = Arc::clone(&seen_srv);
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let ua = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.trim().to_string())
+                    .unwrap_or_default();
+                seen.lock().push(ua);
+                if hold {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(BODY.as_bytes());
+            });
+        }
+    });
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let mut settings = vec![("security.network_process", Setting::Bool(true))];
+        if let Some(ua) = user_agent {
+            settings.push(("net.user_agent", Setting::String(ua.to_string())));
+        }
+        if hold {
+            settings.push(("net.timeout.request_secs", Setting::UInt(1)));
+        }
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+            eprintln!("navigate failed");
+            return 1;
+        }
+
+        // Well under the defaults: a held request that fails inside this was
+        // ended by the 1 s request timeout, not by sonar's 60 s one.
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return Ok(()),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => return Err(error),
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => {
+                        return Err(LoadError::Other {
+                            message: format!("event channel closed: {e}"),
+                        })
+                    }
+                }
+            }
+        })
+        .await;
+
+        let code = match (hold, outcome) {
+            (_, Err(_)) => {
+                eprintln!(
+                    "the navigation neither finished nor failed within {:?}",
+                    started.elapsed()
+                );
+                1
+            }
+            (false, Ok(Err(error))) => {
+                eprintln!("navigation failed: {error}");
+                1
+            }
+            (true, Ok(Ok(()))) => {
+                eprintln!("a request the server never answered finished");
+                1
+            }
+            (true, Ok(Err(error))) if is_timeout(&error) => {
+                println!("the held request timed out after {:?}: {error}", started.elapsed());
+                0
+            }
+            (true, Ok(Err(error))) => {
+                eprintln!("the held request failed, but not on its timeout: {error:?}");
+                1
+            }
+            (false, Ok(Ok(()))) => 0,
+        };
+
+        let seen = seen.lock().clone();
+        let code = if seen.is_empty() {
+            eprintln!("no request reached the server");
+            1
+        } else if let Some(ua) = seen.iter().find(|ua| **ua != expected_ua) {
+            eprintln!("a request left with User-Agent {ua:?}, expected {expected_ua:?}");
+            1
+        } else {
+            println!("{} request(s) with User-Agent {expected_ua:?}", seen.len());
+            code
+        };
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        code
+    })
 }
 
 /// A gopher navigation served from the network process: the menu streams to its page, a binary

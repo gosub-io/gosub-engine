@@ -118,6 +118,9 @@ pub use fetcher::FetcherConfig;
 /// Build a [`FetcherConfig`] from the engine's settings store.
 pub use fetcher::fetcher_config_from;
 
+/// What the `net.*` settings set on a fetcher, as values the network process can be sent.
+pub use fetcher::FetcherSettings;
+
 /// Compat-shaped `User-Agent` for this engine build, with an optional embedder product token.
 pub use fetcher::default_user_agent;
 
