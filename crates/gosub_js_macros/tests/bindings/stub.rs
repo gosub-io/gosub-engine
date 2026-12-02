@@ -398,6 +398,22 @@ impl<'s> Scope<'s, Stub> for StubScope {
         f(self)
     }
 
+    fn nested_with<T, const N: usize>(
+        &mut self,
+        values: [Val; N],
+        f: impl for<'t> FnOnce(&mut <Stub as Runtime>::Scope<'t>, [Val; N]) -> T,
+    ) -> T {
+        f(self, values)
+    }
+
+    fn nested_escape<const N: usize>(
+        &mut self,
+        values: [Val; N],
+        f: impl for<'t> FnOnce(&'t mut <Stub as Runtime>::Scope<'t>, [Val; N]) -> JsResult<Val>,
+    ) -> JsResult<Val> {
+        f(self, values)
+    }
+
     fn new_instance<C: Class<Stub>>(&mut self, data: C::Data) -> JsResult<Val> {
         Ok(self.instance::<C>(data))
     }

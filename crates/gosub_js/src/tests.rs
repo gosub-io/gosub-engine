@@ -246,6 +246,20 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn nested<T>(&mut self, _: impl FnOnce(&mut MockScope) -> T) -> T {
         unused!()
     }
+    fn nested_with<T, const N: usize>(
+        &mut self,
+        _: [Handle; N],
+        _: impl FnOnce(&mut MockScope, [Handle; N]) -> T,
+    ) -> T {
+        unused!()
+    }
+    fn nested_escape<const N: usize>(
+        &mut self,
+        _: [Handle; N],
+        _: impl FnOnce(&mut MockScope, [Handle; N]) -> JsResult<Handle>,
+    ) -> JsResult<Handle> {
+        unused!()
+    }
     fn new_instance<C: Class<Mock>>(&mut self, _: C::Data) -> JsResult<Handle> {
         unused!()
     }

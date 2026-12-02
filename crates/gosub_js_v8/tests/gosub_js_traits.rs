@@ -526,15 +526,39 @@ fn check_exceptions<R: Runtime>() {
 fn sum_nested<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let mut sum = 0.0;
     for i in 0..args.len() {
-        let value = args.get(i);
-        let text = s.to_string(value)?;
-        sum += s.nested(|inner| {
-            let made = inner.string(&text).unwrap();
-            let made: R::Value<'_> = made.into();
-            inner.to_number(made).unwrap()
-        });
+        sum += s.nested_with([args.get(i)], |inner, [value]| inner.to_number(value))?;
     }
     Ok(s.number(sum))
+}
+
+/// `{ inner: argument }`, made in a child scope.
+fn wrap_nested<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    s.nested_escape([args.get(0)], |inner, [value]| {
+        let wrapper = inner.new_object()?;
+        inner.set(wrapper, "inner", value)?;
+        Ok(wrapper.into())
+    })
+}
+
+/// ToBoolean of an outer value, in a child scope.
+fn truthy_nested<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> bool {
+    s.nested_with([value], |inner, [value]| inner.to_boolean(value))
+}
+
+/// Calls each listener with `event`, in a scope per listener. A listener that throws is
+/// reported and the next one runs. Returns what was reported.
+fn dispatch<'s, R: Runtime>(s: &mut R::Scope<'s>, listeners: &[R::Value<'s>], event: R::Value<'s>) -> Vec<String> {
+    let mut reported = Vec::new();
+    for &listener in listeners {
+        let caught = s.nested_with([listener, event], |inner, [listener, event]| {
+            let listener = inner.as_function(listener).unwrap();
+            let this = inner.undefined();
+            let result = inner.try_catch(|inner| inner.call(listener, this, &[event]));
+            result.err().map(|caught| describe::<R>(&caught))
+        });
+        reported.extend(caught);
+    }
+    reported
 }
 
 fn check_nested<R: Runtime>() {
@@ -561,6 +585,152 @@ fn check_nested<R: Runtime>() {
         // in a native
         install::<R>(s, "sumNested", 0, sum_nested::<R>);
         check!(s, "sumNested(1, '2', 3.5) === 6.5");
+    });
+}
+
+fn check_nested_handles<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        // an outer value used in a child scope
+        let object = s.new_object().unwrap();
+        assert!(truthy_nested::<R>(s, object.into()));
+        let zero = s.number(0.0);
+        assert!(!truthy_nested::<R>(s, zero));
+        let none = s.nested_with([], |inner, []| inner.evaluate("1", &origin("a.js", 0)).is_ok());
+        assert!(none);
+
+        // one event object for every listener
+        eval::<R>(
+            s,
+            "var seen = []; var listeners = [\
+                e => { seen.push(e) },\
+                e => { seen.push(e); throw new TypeError('second') },\
+                e => { seen.push(e) }]",
+        );
+        let mut listeners = Vec::new();
+        for i in 0..3 {
+            listeners.push(eval::<R>(s, &format!("listeners[{i}]")));
+        }
+        let event = s.new_object().unwrap();
+        put::<R>(s, "event", event.into());
+        let reported = dispatch::<R>(s, &listeners, event.into());
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("TypeError: second"), "{reported:?}");
+        check!(s, "seen.length === 3", "seen.every(e => e === event)");
+
+        // an outer array filled in child scopes
+        let array = s.new_array(&[]).unwrap();
+        for i in 0..10_000 {
+            s.nested_with([array.into()], |inner, [array]| {
+                let array = inner.as_object(array).unwrap();
+                let item = inner.new_object().unwrap();
+                let n = inner.number(f64::from(i));
+                inner.set(item, "i", n).unwrap();
+                inner.set_index(array, i, item.into()).unwrap();
+            });
+        }
+        put::<R>(s, "filled", array.into());
+        check!(s, "filled.length === 10000", "filled.every((item, i) => item.i === i)");
+
+        // ... or with values made in child scopes and set here
+        let array = s.new_array(&[]).unwrap();
+        for i in 0..10_000 {
+            let item = s
+                .nested_escape([], |inner, []| {
+                    let item = inner.new_object()?;
+                    let n = inner.number(f64::from(i));
+                    inner.set(item, "i", n)?;
+                    Ok(item.into())
+                })
+                .unwrap();
+            s.set_index(array, i, item).unwrap();
+        }
+        put::<R>(s, "escaped", array.into());
+        check!(
+            s,
+            "escaped.length === 10000",
+            "escaped.every((item, i) => item.i === i)"
+        );
+
+        // an escaped value is held by this scope through a collection
+        let kept = s
+            .nested_escape([], |inner, []| Ok(eval::<R>(inner, "({ kept: 'yes' })")))
+            .unwrap();
+        R::collect(s);
+        eval::<R>(s, "{ const a = []; for (let i = 0; i < 100000; i++) a.push({ i }) }");
+        R::collect(s);
+        put::<R>(s, "kept", kept);
+        check!(s, "kept.kept === 'yes'");
+
+        // a wrapper made around an outer value
+        let target = eval::<R>(s, "({ name: 'target' })");
+        let wrapper = s
+            .nested_escape([target], |inner, [target]| {
+                let wrapper = inner.new_object()?;
+                inner.set(wrapper, "target", target)?;
+                Ok(wrapper.into())
+            })
+            .unwrap();
+        put::<R>(s, "wrapper", wrapper);
+        put::<R>(s, "target", target);
+        check!(s, "wrapper.target === target");
+
+        // nothing comes out of a child that threw, and the exception is pending here
+        let caught =
+            s.try_catch(|s| s.nested_escape([], |inner, []| Err(inner.throw_error(ErrorKind::RangeError, "inside"))));
+        match caught {
+            Ok(_) => panic!("nested_escape: did not throw"),
+            Err(caught) => assert!(describe::<R>(&caught).contains("RangeError: inside")),
+        }
+
+        // two levels down and back up
+        let word = s.string("deep").unwrap();
+        let length = s.nested_with([word.into()], |a, [word]| {
+            a.nested_with([word], |b, [word]| b.to_string(word).unwrap().len())
+        });
+        assert_eq!(length, 4);
+        let deeper = s
+            .nested_escape([word.into()], |a, [word]| {
+                a.nested_escape([word], |b, [word]| {
+                    let text = b.to_string(word)?;
+                    Ok(b.string(&format!("{text}er"))?.into())
+                })
+            })
+            .unwrap();
+        assert_eq!(s.to_string(deeper).unwrap(), "deeper");
+
+        // an outer value given back as it is
+        let same = s.nested_escape([target], |_, [target]| Ok(target)).unwrap();
+        assert!(s.strict_equals(same, target));
+
+        // one value out of a round that catches, inside a round that took it in
+        let first = s.nested_with([target], |a, [target]| {
+            let caught = a
+                .nested_escape([target], |b, [target]| {
+                    match b.try_catch(|b| b.evaluate("throw 1", &origin("a.js", 0))) {
+                        Ok(_) => panic!("throw 1: did not throw"),
+                        Err(Caught::Exception { value, .. }) => {
+                            let pair = b.new_array(&[value, target])?;
+                            Ok(pair.into())
+                        }
+                        Err(Caught::Terminated(ended)) => panic!("{ended}"),
+                    }
+                })
+                .unwrap();
+            let pair = a.as_object(caught).unwrap();
+            let first = a.get_index(pair, 0).unwrap();
+            let second = a.get_index(pair, 1).unwrap();
+            assert!(a.strict_equals(second, target));
+            a.number_value(first)
+        });
+        assert_eq!(first, Some(1.0));
+
+        // in a native, many calls from one script
+        install::<R>(s, "wrapNested", 1, wrap_nested::<R>);
+        check!(
+            s,
+            "const wraps = []; for (let i = 0; i < 1000; i++) wraps.push(wrapNested({ i }));\
+             wraps.every((w, i) => w.inner.i === i)",
+        );
     });
 }
 
@@ -2493,6 +2663,11 @@ fn exceptions() {
 #[test]
 fn nested_scopes() {
     check_nested::<V8>();
+}
+
+#[test]
+fn nested_scope_handles() {
+    check_nested_handles::<V8>();
 }
 
 #[test]
