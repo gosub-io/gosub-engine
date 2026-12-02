@@ -20,8 +20,8 @@ use gosub_interface::style::{
     Display, EmptyCells, FlexDirection, FlexWrap, Float, FontStyle, FontWeight, GradientStop, GridAreas, GridAutoFlow,
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
     ListStyleType, ObjectFit, Overflow, OverflowWrap, Paint, Position, Prop, RepeatCount, TabSize, TableLayout,
-    TextAlign, TextDecorationLine, TextOverflow, TextTransform, TextWrap, TrackBreadth, TrackList, TrackListItem,
-    TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
+    TextAlign, TextDecorationLine, TextIndent, TextOverflow, TextTransform, TextWrap, TrackBreadth, TrackList,
+    TrackListItem, TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 use crate::colors::resolve::{resolve_color, ColorContext};
@@ -1095,6 +1095,7 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::WordBreak, Prop::WordBreak, G_INHERITED),
     (LonghandId::LetterSpacing, Prop::LetterSpacing, G_INHERITED),
     (LonghandId::TabSize, Prop::TabSize, G_INHERITED),
+    (LonghandId::TextIndent, Prop::TextIndent, G_INHERITED),
     (LonghandId::CaptionSide, Prop::CaptionSide, G_INHERITED),
     (LonghandId::EmptyCells, Prop::EmptyCells, G_INHERITED),
     (LonghandId::ListStyleType, Prop::ListStyleType, G_INHERITED),
@@ -1570,6 +1571,10 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
             None => as_number(value).map(TabSize::Spaces),
         }
     );
+
+    read!(map, style, TextIndent, inherited_mut, text_indent, |value| text_indent(
+        value, font_size
+    ));
 
     read!(map, style, CaptionSide, inherited_mut, caption_side, |value| as_string(
         value
@@ -2132,6 +2137,23 @@ fn resolve_background(map: &CssProperties, style: &mut ComputedStyle, font_size:
     );
 }
 
+/// `text-indent`: one `<length-percentage>` with `hanging` and `each-line` in any order around it.
+fn text_indent(value: &CssValue, font_size: f32) -> Option<TextIndent> {
+    let mut indent = TextIndent::ZERO;
+    let mut length = None;
+    for token in as_list(value).unwrap_or(std::slice::from_ref(value)) {
+        if is_keyword(token, "hanging") {
+            indent.hanging = true;
+        } else if is_keyword(token, "each-line") {
+            indent.each_line = true;
+        } else {
+            length = Some(length_percentage(token, font_size)?);
+        }
+    }
+    indent.length = length?;
+    Some(indent)
+}
+
 /// A `box-shadow` list, or `None` when it is not one. `none` is the empty list.
 ///
 /// The grammar has already checked each shadow, so this only sorts its parts: `inset`, two to
@@ -2419,6 +2441,30 @@ mod tests {
         assert_eq!(ratio("auto"), AspectRatio::Auto);
         assert_eq!(ratio("0 / 1"), AspectRatio::Auto);
         assert_eq!(ratio("auto 1 / 0"), AspectRatio::Auto);
+    }
+
+    /// `text-indent` keeps a percentage for layout, turns `em` into px, and reads the two keywords
+    /// on either side of the length.
+    #[test]
+    fn text_indent_reads_the_length_and_its_keywords() {
+        let indent = |css: &str| style_of(&format!("text-indent: {css}")).inherited.text_indent;
+        let of = |length, hanging, each_line| TextIndent {
+            length,
+            hanging,
+            each_line,
+        };
+        assert_eq!(indent("30px"), of(LengthPercentage::Px(30.0), false, false));
+        assert_eq!(indent("2em"), of(LengthPercentage::Px(32.0), false, false));
+        assert_eq!(indent("-1.5em"), of(LengthPercentage::Px(-24.0), false, false));
+        assert_eq!(indent("10%"), of(LengthPercentage::Percent(10.0), false, false));
+        assert_eq!(indent("0"), TextIndent::ZERO);
+        assert_eq!(indent("5px hanging"), of(LengthPercentage::Px(5.0), true, false));
+        assert_eq!(indent("each-line 5px"), of(LengthPercentage::Px(5.0), false, true));
+        assert_eq!(
+            indent("hanging 5px each-line"),
+            of(LengthPercentage::Px(5.0), true, true)
+        );
+        assert_eq!(style_of("color: red").inherited.text_indent, TextIndent::ZERO);
     }
 
     /// `list-item` gives the box a marker on top of the box the rest of `display` names.

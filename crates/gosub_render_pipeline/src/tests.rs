@@ -6250,4 +6250,6 @@ mod table_cell_sizing;
 #[cfg(test)]
 mod table_cells;
 #[cfg(test)]
+mod text_indent;
+#[cfg(test)]
 mod text_wrapping;
