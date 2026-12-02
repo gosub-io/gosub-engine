@@ -536,8 +536,7 @@ mod cookie_tests {
         if !lower.contains("expires") {
             return header.to_string();
         }
-        use chrono::Datelike as _;
-        let current_year = chrono::Utc::now().year();
+        let current_year = time::OffsetDateTime::now_utc().year();
         // Match 4-digit years in the 20xx range.
         let re = regex::Regex::new(r"\b(20\d{2})\b").unwrap();
         re.replace_all(header, |caps: &regex::Captures| {

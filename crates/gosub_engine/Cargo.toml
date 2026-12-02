@@ -72,7 +72,6 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], 
 zeroize = "1.8"
 parking_lot = { workspace = true }
 mime = "0.3.17"
-chrono = { workspace = true }
 regex = { workspace = true }
 mimetype-detector = "0.3.11"
 image = { workspace = true }
