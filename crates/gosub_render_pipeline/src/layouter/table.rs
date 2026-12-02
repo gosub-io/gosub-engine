@@ -38,6 +38,9 @@ pub struct PipelineTableTree<'a> {
     layers: HashMap<DomNodeId, Vec<CellLayer<DomNodeId>>>,
     /// Under `border-collapse`, the table's outer border halves, as lattice reported them.
     collapsed_table_borders: Option<BoxEdges>,
+    /// Per cell and caption, its padding as lattice resolved it: percentages are of the table,
+    /// which the cell's own re-layout cannot resolve against.
+    cell_padding: HashMap<DomNodeId, BoxEdges>,
     /// Memo for `subtree_contains_table`: `layout_cell` asks per cell per pass, and each
     /// walk re-materializes anonymous wrappers, so uncached it is superlinear in table size.
     contains_table_cache: RefCell<HashMap<DomNodeId, bool>>,
@@ -61,6 +64,7 @@ impl<'a> PipelineTableTree<'a> {
             relaid: HashSet::new(),
             layers: HashMap::new(),
             collapsed_table_borders: None,
+            cell_padding: HashMap::new(),
             contains_table_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -153,6 +157,18 @@ impl<'a> PipelineTableTree<'a> {
         })
     }
 
+    /// The padding of cell or caption `id` as lattice resolved it, which it does before measuring
+    /// it. The padding of the box the first pass laid out stands in only for a node lattice did
+    /// not hand one, which does not happen for a table it lays out.
+    fn cell_padding(&self, id: DomNodeId, bm: &BoxModel) -> BoxEdges {
+        self.cell_padding.get(&id).copied().unwrap_or(BoxEdges {
+            top: bm.padding.top,
+            right: bm.padding.right,
+            bottom: bm.padding.bottom,
+            left: bm.padding.left,
+        })
+    }
+
     fn nested_table_height(&self, cell_layout_id: LayoutElementId) -> f32 {
         let Some(el) = self.layout_tree.arena.get(&cell_layout_id) else {
             return 0.0;
@@ -201,8 +217,8 @@ impl<'a> PipelineTableTree<'a> {
                 Coordinate::new(b.x, b.y)
             })
             .unwrap_or(Coordinate::ZERO);
-        // A caption sits in the table wrapper, as wide as the table's border box; the grid's
-        // parts in the grid. Under collapse lattice's width already is the border box.
+        // A caption's containing block is the table wrapper, as wide as the table's border box;
+        // the grid's parts are in the grid. Under collapse lattice's width already is the border box.
         let own_edges_x = table_bm.filter(|_| !collapse).map_or(0.0, |bm| {
             bm.border.left + bm.border.right + bm.padding.left + bm.padding.right
         });
@@ -342,10 +358,12 @@ fn apply_recursive(
                     );
                     // Read old position before overwriting so we can compute the
                     // translation needed for non-pending children of this cell.
-                    let old_abs = dom_to_layout
+                    let old_box = dom_to_layout
                         .get(&child_id)
                         .and_then(|&lid| arena.get(&lid))
-                        .map(|el| Coordinate::new(el.box_model.border_box.x, el.box_model.border_box.y))
+                        .map(|el| el.box_model);
+                    let old_abs = old_box
+                        .map(|bm| Coordinate::new(bm.border_box.x, bm.border_box.y))
                         .unwrap_or(abs);
                     if let Some(&layout_id) = dom_to_layout.get(&child_id) {
                         if let Some(element) = arena.get_mut(&layout_id) {
@@ -384,9 +402,24 @@ fn apply_recursive(
                     } else {
                         Coordinate::ZERO
                     };
+                    // Likewise the padding: the content of a cell that was not laid out again sits
+                    // inside the padding of the box it replaces, which for a percentage is not
+                    // what lattice resolved against the table.
+                    let padding_delta = match old_box {
+                        Some(bm)
+                            if !relaid.contains(&child_id)
+                                && matches!(table_role(doc, child_id), TableRole::Cell | TableRole::Caption) =>
+                        {
+                            Coordinate::new(
+                                cell_layout.padding.left - bm.padding.left,
+                                cell_layout.padding.top - bm.padding.top,
+                            )
+                        }
+                        _ => Coordinate::ZERO,
+                    };
                     let child_offset = Coordinate::new(
-                        abs.x - old_abs.x + border_delta.x,
-                        abs.y - old_abs.y + valign_shift + border_delta.y,
+                        abs.x - old_abs.x + border_delta.x + padding_delta.x,
+                        abs.y - old_abs.y + valign_shift + border_delta.y + padding_delta.y,
                     );
                     stack.push((child_id, abs, child_offset));
                 }
@@ -568,6 +601,10 @@ impl TableTree for PipelineTableTree<'_> {
         self.collapsed_table_borders = Some(halves);
     }
 
+    fn set_cell_padding(&mut self, id: DomNodeId, padding: BoxEdges) {
+        self.cell_padding.insert(id, padding);
+    }
+
     fn set_collapsed_cell_paint(&mut self, id: DomNodeId, paint: CollapsedCellBorders) {
         self.collapsed_paint.insert(id, paint);
     }
@@ -622,18 +659,11 @@ impl TableTree for PipelineTableTree<'_> {
         // real cell geometry instead of the first pass's equal-share width.
         // `available_width` is the inner (content) width; taffy sizes the cell's
         // border box, so add the cell's own border and padding back.
-        let extras = self
-            .layout_tree
-            .arena
-            .get(&layout_id)
-            .map(|el| {
-                el.box_model.border.left
-                    + el.box_model.border.right
-                    + el.box_model.padding.left
-                    + el.box_model.padding.right
-            })
-            .unwrap_or(0.0);
-        let is_cell = self.table_role(id) == TableRole::Cell;
+        let Some(bm) = self.layout_tree.arena.get(&layout_id).map(|el| el.box_model) else {
+            return 0.0;
+        };
+        let padding = self.cell_padding(id, &bm);
+        let extras = bm.border.left + bm.border.right + padding.left + padding.right;
         let height = CellHeight::Measure {
             specified: self.percent_heights_resolve(id),
         };
@@ -641,7 +671,7 @@ impl TableTree for PipelineTableTree<'_> {
             self.layout_tree,
             layout_id,
             (available_width + extras) as f32,
-            is_cell,
+            padding,
             height,
         ) {
             self.relaid.insert(id);
@@ -675,15 +705,16 @@ impl TableTree for PipelineTableTree<'_> {
             return None;
         }
 
-        let bm = &self.layout_tree.arena.get(&layout_id)?.box_model;
-        let width = inner_width + bm.border.left + bm.border.right + bm.padding.left + bm.padding.right;
-        let height = inner_height + bm.border.top + bm.border.bottom + bm.padding.top + bm.padding.bottom;
+        let bm = self.layout_tree.arena.get(&layout_id)?.box_model;
+        let padding = self.cell_padding(id, &bm);
+        let width = inner_width + bm.border.left + bm.border.right + padding.left + padding.right;
+        let height = inner_height + bm.border.top + bm.border.bottom + padding.top + padding.bottom;
         self.layouter
             .relayout_cell(
                 self.layout_tree,
                 layout_id,
                 width as f32,
-                true,
+                padding,
                 CellHeight::Final {
                     height: height as f32,
                     specified,
@@ -718,18 +749,16 @@ impl TableTree for PipelineTableTree<'_> {
         // min-content pass, back when an inline-block was laid out as a non-wrapping flex
         // row, could not break between its items and reported Wikipedia's comma-separated
         // infobox lists as one unbreakable 1100px run. Both are border-box widths, so the walk - which only sees
-        // content - gets the cell's own padding and border added back.
+        // content - gets the cell's own padding and border added back. A percentage padding adds
+        // nothing to an intrinsic width (css-sizing-3 section 5.2.1), as in lattice.
         let max = f64::from(self.layouter.measure_max_content_width(layout_id).unwrap_or(0.0));
+        let padding = self.css_length(id, CssProp::PaddingLeft).px_or(0.0)
+            + self.css_length(id, CssProp::PaddingRight).px_or(0.0);
         let extras = self
             .layout_tree
             .arena
             .get(&layout_id)
-            .map(|el| {
-                el.box_model.border.left
-                    + el.box_model.border.right
-                    + el.box_model.padding.left
-                    + el.box_model.padding.right
-            })
+            .map(|el| el.box_model.border.left + el.box_model.border.right + padding)
             .unwrap_or(0.0);
         let min = f64::from(subtree_min_content_width(
             self.doc,
