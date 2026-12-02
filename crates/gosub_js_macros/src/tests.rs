@@ -656,3 +656,94 @@ fn an_interface_type_is_not_named_like_the_runtime_parameter() {
     let out = expansion("", "impl self::R { #[operation] fn f(&self) {} }");
     assert!(!out.contains("compile_error"), "{out}");
 }
+
+/// The `#[derive(Trace)]` expansion of `item`, as text, or its error.
+fn derived(item: &str) -> String {
+    let input: syn::DeriveInput = match syn::parse_str(item) {
+        Ok(input) => input,
+        Err(e) => panic!("bad test input: {e}"),
+    };
+    match crate::trace::derive(input) {
+        Ok(out) => out.to_string(),
+        Err(e) => e.to_compile_error().to_string(),
+    }
+}
+
+#[test]
+fn derived_trace_reports_each_field_but_the_skipped_ones() {
+    let out = derived("struct Data<R: Runtime> { a: Traced<R>, #[trace(skip)] b: Foreign, c: Vec<Traced<R>> }");
+    assert!(out.contains("a : ref __field0"), "{out}");
+    assert!(!out.contains("__field1"), "{out}");
+    assert!(out.contains("c : ref __field2"), "{out}");
+
+    let out = derived("struct Pair<R: Runtime>(Traced<R>, #[trace(skip)] Foreign, Traced<R>);");
+    assert!(out.contains("0 : ref __field0"), "{out}");
+    assert!(!out.contains("__field1"), "{out}");
+    assert!(out.contains("2 : ref __field2"), "{out}");
+
+    let out =
+        derived("enum Choice<R: Runtime> { None, One(Traced<R>), Two { a: Traced<R>, #[trace(skip)] b: Foreign } }");
+    assert!(out.contains("Self :: None { .. }"), "{out}");
+    assert!(out.contains("Self :: One { 0 : ref __field0"), "{out}");
+    assert!(out.contains("Self :: Two { a : ref __field0 , .. }"), "{out}");
+}
+
+#[test]
+fn derived_trace_is_for_the_runtime_parameter_or_any_runtime() {
+    let out = derived("struct Data<R: Runtime> { a: Traced<R> }");
+    assert!(out.contains(":: gosub_js :: Trace < R > for Data < R >"), "{out}");
+    let out = derived("struct Data<Rt> where Rt: gosub_js::Runtime { a: Traced<Rt> }");
+    assert!(out.contains(":: gosub_js :: Trace < Rt > for Data < Rt >"), "{out}");
+    let out = derived("struct Data { a: u32 }");
+    assert!(out.contains("__R : :: gosub_js :: Runtime"), "{out}");
+    assert!(out.contains(":: gosub_js :: Trace < __R > for Data"), "{out}");
+    // nothing to report: the tracer is unused
+    let out = derived("struct Unit;");
+    assert!(out.contains("_tracer"), "{out}");
+}
+
+#[test]
+fn derived_trace_adds_a_runtime_parameter_the_type_does_not_have() {
+    let out = derived("struct Data<__R, const __R1: usize> { a: [__R; __R1] }");
+    assert!(out.contains("__R2 : :: gosub_js :: Runtime"), "{out}");
+    assert!(out.contains("__R : :: gosub_js :: Trace < __R2 >"), "{out}");
+    assert!(
+        out.contains(":: gosub_js :: Trace < __R2 > for Data < __R , __R1 >"),
+        "{out}"
+    );
+}
+
+#[test]
+fn derived_trace_bounds_the_type_parameters_of_reported_fields() {
+    let out = derived("struct Pair<A, B> { a: Vec<A>, #[trace(skip)] b: B }");
+    assert!(out.contains("A : :: gosub_js :: Trace < __R >"), "{out}");
+    assert!(!out.contains("B : :: gosub_js :: Trace"), "{out}");
+}
+
+#[test]
+fn derived_trace_is_not_for_a_union() {
+    let out = derived("union U { a: u32 }");
+    assert!(out.contains("Trace cannot be derived for a union"), "{out}");
+}
+
+#[test]
+fn derived_trace_is_for_one_runtime_parameter() {
+    let out = derived("struct Data<A: Runtime, B: gosub_js::Runtime> { a: Traced<A> }");
+    assert!(out.contains("two parameters bounded by Runtime"), "{out}");
+}
+
+#[test]
+fn a_trace_attribute_is_skip_on_a_field() {
+    let out = derived("struct Data { #[trace(ignore)] a: u32 }");
+    assert!(out.contains("unknown trace attribute"), "{out}");
+    let out = derived("struct Data { #[trace()] a: u32 }");
+    assert!(out.contains("an empty #[trace()]"), "{out}");
+    for item in [
+        "#[trace(skip)] struct Data { a: u32 }",
+        "#[trace(skip)] enum Choice { A(u32) }",
+        "enum Choice { #[trace(skip)] A(u32), B }",
+    ] {
+        let out = derived(item);
+        assert!(out.contains("#[trace(...)] goes on a field"), "{item}: {out}");
+    }
+}

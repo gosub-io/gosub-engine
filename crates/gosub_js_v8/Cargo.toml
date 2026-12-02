@@ -17,6 +17,9 @@ getrandom = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# path only: gosub_js_macros has this crate as a dev-dependency, and cargo drops a
+# dev-dependency without a version when publishing
+gosub_js_macros = { path = "../gosub_js_macros" }
 gosub_webinterop = { version = "0.1.1", registry = "gosub", path = "../gosub_webinterop" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -3,7 +3,7 @@
 
 // panics are how a test helper fails
 #![allow(clippy::panic)]
-// the test classes implement the unsafe `Trace` and make `Traced` slots
+// the test classes make `Traced` slots
 #![allow(unsafe_code)]
 
 mod console;
@@ -15,12 +15,13 @@ use std::pin::Pin;
 
 use gosub_js::{
     class_info, Class, Constant, Constructor, ErrorKind, JsResult, Member, MemberFlags, NativeFn, Runtime, Scope,
-    Trace, Traced,
+    Traced,
 };
-use gosub_js_macros::interface;
+use gosub_js_macros::{interface, Trace};
 
 use stub::{Stub, StubScope, Val};
 
+#[derive(Trace)]
 pub struct NodeData<R: Runtime> {
     name: String,
     id: RefCell<String>,
@@ -38,13 +39,6 @@ impl<R: Runtime> NodeData<R> {
             // and `trace` reports it
             style: unsafe { Traced::boxed() },
         }
-    }
-}
-
-// SAFETY: reports its one slot
-unsafe impl<R: Runtime> Trace<R> for NodeData<R> {
-    fn trace(&self, tracer: &mut R::Tracer<'_>) {
-        self.style.trace(tracer);
     }
 }
 
@@ -225,13 +219,9 @@ mod own_data {
 
     use gosub_js::Scope as _;
 
+    #[derive(gosub_js_macros::Trace)]
     pub struct Counter {
         pub count: Cell<u32>,
-    }
-
-    // SAFETY: holds no `Traced`
-    unsafe impl<R: gosub_js::Runtime> gosub_js::Trace<R> for Counter {
-        fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
     }
 
     #[gosub_js_macros::interface]
@@ -643,8 +633,10 @@ mod probe {
     use std::cell::Cell;
     use std::pin::Pin;
 
-    use gosub_js::{JsResult, Runtime, Scope, Trace, Traced};
+    use gosub_js::{JsResult, Runtime, Scope, Traced};
+    use gosub_js_macros::Trace;
 
+    #[derive(Trace)]
     pub struct ProbeData<R: Runtime> {
         pub cache: Pin<Box<Traced<R>>>,
         /// A function the getter of `cached` calls, on `me`, before it makes its object.
@@ -667,15 +659,6 @@ mod probe {
                     seen: Traced::boxed(),
                     calls: Cell::new(0),
                 }
-            }
-        }
-    }
-
-    // SAFETY: reports its four slots
-    unsafe impl<R: Runtime> Trace<R> for ProbeData<R> {
-        fn trace(&self, tracer: &mut R::Tracer<'_>) {
-            for slot in [&self.cache, &self.hook, &self.me, &self.seen] {
-                slot.trace(tracer);
             }
         }
     }
@@ -832,12 +815,8 @@ use probe::{Probe, ProbeData};
 
 /// A class whose Rust name is the one the expansion gives the runtime, through a path.
 mod named_r {
+    #[derive(gosub_js_macros::Trace)]
     pub struct R;
-
-    // SAFETY: holds no `Traced`
-    unsafe impl<Rt: gosub_js::Runtime> gosub_js::Trace<Rt> for R {
-        fn trace(&self, _tracer: &mut Rt::Tracer<'_>) {}
-    }
 
     #[gosub_js_macros::interface(name = "R")]
     impl self::R {
