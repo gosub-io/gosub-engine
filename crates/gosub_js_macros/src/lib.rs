@@ -277,10 +277,12 @@ pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// Every field that is not skipped must be `Trace`. A type with a parameter bounded by
-/// `Runtime` gets the impl for that runtime; one without gets it for every runtime. A type
-/// parameter that a reported field uses is bounded by `Trace` as well, also where only a
-/// map key uses it (`HashMap<K, Traced<R>>`), which the map's `Trace` does not need: such a
-/// type writes its `unsafe impl Trace` by hand.
+/// `Runtime` gets the impl for that runtime; one without gets it for every runtime. The
+/// derive sees only the tokens, so the bound has to read `Runtime` (`gosub_js::Runtime` is
+/// fine): under an alias (`use gosub_js::Runtime as JsRuntime`) the parameter is not found and
+/// the impl does not compile. A type parameter that a reported field uses is bounded by
+/// `Trace` as well, also where only a map key uses it (`HashMap<K, Traced<R>>`), which the
+/// map's `Trace` does not need: such a type writes its `unsafe impl Trace` by hand.
 ///
 /// `#[trace(skip)]` leaves a field out, for a type that is not `Trace` and cannot be (one
 /// from another crate). A skipped field holds no `Traced`, as
