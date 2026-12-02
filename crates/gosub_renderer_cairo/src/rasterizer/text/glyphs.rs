@@ -133,6 +133,12 @@ fn draw_runs(cr: &Context, cmd: &Text, dx: f64, dy: f64) -> Result<(), Error> {
         cr.set_font_face(&face);
         cr.set_font_size(run.font_size as f64);
 
+        // Cairo draws a glyph at a fractional y by shifting its hinted image part of a pixel,
+        // which smears every horizontal stroke over two rows. Move the whole run so its
+        // baseline lands on a device pixel of `cr` (the tile, or a shadow's mask); glyph
+        // offsets and decorations move with it.
+        let y = y + baseline_snap(cr, y + run.baseline as f64);
+
         let glyphs: Vec<Glyph> = run
             .glyphs
             .iter()
@@ -161,6 +167,20 @@ fn draw_runs(cr: &Context, cmd: &Text, dx: f64, dy: f64) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The user-space y shift that puts a baseline at user-space `y` on a whole device pixel. Zero
+/// when the context is rotated or skewed: there a device row is not a user-space line.
+fn baseline_snap(cr: &Context, y: f64) -> f64 {
+    let m = cr.matrix();
+    if m.xy() != 0.0 || m.yx() != 0.0 || m.yy() == 0.0 {
+        return 0.0;
+    }
+    let dev_y = m.yy() * y + m.y0();
+    // Halves round upward, as in the vello rasterizer. Each tile snaps in its own coordinates,
+    // so a baseline on a tile edge is at 255.5 in one tile and -0.5 in the next; `round()`
+    // takes both away from zero and the two halves of the glyph would land a row apart.
+    ((dev_y + 0.5).floor() - dev_y) / m.yy()
 }
 
 /// One shadow: the text drawn into an alpha mask over the part of the tile it can reach, blurred
@@ -207,8 +227,8 @@ fn paint_shadow(cr: &Context, tile: &Tile, cmd: &Text, shadow: &TextShadow, dpr:
 #[cfg(all(test, feature = "pango"))]
 mod tests {
     use super::*;
-    use gosub_fontmanager::PangoFontSystem;
-    use gosub_interface::font_system::{FontSystem, TextStyle};
+    use gosub_fontmanager::{CosmicFontSystem, PangoFontSystem};
+    use gosub_interface::font_system::{FontSystem, ShapedText, TextStyle};
     use gosub_render_pipeline::common::font::{FontAlignment, FontInfo};
     use gosub_render_pipeline::common::geo::Rect as GeoRect;
     use gosub_render_pipeline::painter::commands::brush::Brush;
@@ -523,5 +543,292 @@ mod tests {
             cairo::Matrix::identity(),
             "the tile's transform is left as it was"
         );
+    }
+
+    /// "Hexagon" in 13px sans-serif.
+    fn hexagon(fs: &mut impl FontSystem) -> ShapedText {
+        fs.shape("Hexagon", &TextStyle::new("sans-serif", 13.0))
+    }
+
+    /// Paint `shaped` in black with its rect at `y` on a 120x40 CSS-px tile rasterized at
+    /// `scale`, and return the surface rows.
+    fn paint_rows(shaped: &ShapedText, y: f64, scale: f64, underline: bool, line_through: bool) -> Vec<Vec<u8>> {
+        let ink = Ink {
+            text: Color::BLACK,
+            underline,
+            line_through,
+        };
+        paint_tile(shaped, y, scale, &ink, 40.0, Vec::new())
+    }
+
+    /// How `paint_tile` paints the text.
+    struct Ink {
+        text: Color,
+        underline: bool,
+        line_through: bool,
+    }
+
+    /// `shaped` with its rect at `y` and `shadows`, on a 120 CSS-px wide, `height` tall tile
+    /// rasterized at `scale`: the surface rows.
+    #[allow(clippy::unwrap_used)] // test helper: a surface that cannot be painted must fail the test
+    fn paint_tile(
+        shaped: &ShapedText,
+        y: f64,
+        scale: f64,
+        ink: &Ink,
+        height: f64,
+        shadows: Vec<TextShadow>,
+    ) -> Vec<Vec<u8>> {
+        let (underline, line_through) = (ink.underline, ink.line_through);
+        let w = (120.0 * scale) as i32;
+        let h = (height * scale) as i32;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().unwrap();
+            cr.scale(scale, scale);
+
+            let font_info = FontInfo {
+                family: "sans-serif".to_string(),
+                size: 13.0,
+                weight: 400,
+                width: 100,
+                slant: 0,
+                line_height: None,
+                letter_spacing: 0.0,
+                alignment: FontAlignment::Start,
+                underline,
+                line_through,
+                word_break: gosub_interface::style::WordBreak::Normal,
+                overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+            };
+            let cmd = Text::new(
+                GeoRect::new(4.0, y, 110.0, 20.0),
+                "Hexagon",
+                &font_info,
+                Brush::Solid(ink.text.clone()),
+                110.0,
+                std::sync::Arc::new(shaped.clone()),
+            )
+            .with_shadows(shadows.into());
+            let tile = Tile {
+                id: gosub_render_pipeline::tiler::TileId::new(0),
+                layer_id: gosub_render_pipeline::layering::layer::LayerId::new(0),
+                elements: Vec::new(),
+                texture_id: None,
+                state: gosub_render_pipeline::tiler::TileState::Dirty,
+                rect: GeoRect::new(0.0, 0.0, 120.0, height),
+                bgcolor: None,
+            };
+            do_paint_text(&cr, &tile, &cmd, &MediaStore::new(), scale).unwrap();
+        }
+        let mut surface = surface;
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        data.chunks(stride).map(<[u8]>::to_vec).collect()
+    }
+
+    /// Whether `a` is `b` moved up or down by at most `max` whole rows.
+    fn is_row_shift(a: &[Vec<u8>], b: &[Vec<u8>], max: usize) -> bool {
+        (0..=max).any(|k| (k..a.len()).all(|r| a[r] == b[r - k]) || (k..a.len()).all(|r| b[r] == a[r - k]))
+    }
+
+    /// Text whose rect sits at a fractional y must come out as the same pixels as at a whole y,
+    /// moved down by whole device rows: the baseline snaps, so cairo never draws a glyph (or a
+    /// decoration) at a sub-pixel vertical phase, which would blur its horizontal strokes.
+    fn assert_fractional_y_is_a_row_shift(scale: f64, underline: bool, line_through: bool) {
+        let shaped = hexagon(&mut PangoFontSystem::new());
+        let base = paint_rows(&shaped, 10.0, scale, underline, line_through);
+        for frac in [0.25, 0.5, 0.75] {
+            let moved = paint_rows(&shaped, 10.0 + frac, scale, underline, line_through);
+            assert!(
+                is_row_shift(&moved, &base, (frac * scale).ceil() as usize),
+                "text at y=10+{frac} (scale {scale}) is not the y=10 text moved by whole device rows"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_y_snaps_to_device_rows() {
+        assert_fractional_y_is_a_row_shift(1.0, false, false);
+    }
+
+    #[test]
+    fn fractional_y_snaps_to_device_rows_at_dpr_2() {
+        assert_fractional_y_is_a_row_shift(2.0, false, false);
+    }
+
+    #[test]
+    fn underline_moves_with_snapped_baseline() {
+        assert_fractional_y_is_a_row_shift(1.0, true, false);
+    }
+
+    #[test]
+    fn line_through_moves_with_snapped_baseline() {
+        assert_fractional_y_is_a_row_shift(1.0, false, true);
+    }
+
+    /// cosmic-text puts the baseline at a fraction of a pixel (Pango's is whole here), so text
+    /// at a whole y must still be drawn on a whole device row. The reference is the same run
+    /// moved by hand so its baseline is on a row: no snap is needed to paint it right.
+    fn assert_fractional_baseline_is_a_row_shift(scale: f64, underline: bool) {
+        let shaped = hexagon(&mut CosmicFontSystem::default());
+        let baseline = shaped.runs[0].baseline;
+        assert!(
+            (baseline * scale as f32).fract() != 0.0,
+            "cosmic baseline {baseline} is whole: this test needs a fractional one"
+        );
+        let reference = paint_rows(&on_row(&shaped, scale), 10.0, scale, underline, false);
+        for y in [10.0, 10.25, 10.5, 10.75] {
+            let painted = paint_rows(&shaped, y, scale, underline, false);
+            assert!(
+                is_row_shift(&painted, &reference, 2 * scale as usize),
+                "text at y={y} (baseline {baseline}, scale {scale}) is not the on-row text moved by whole device rows"
+            );
+        }
+    }
+
+    /// `shaped` with each run moved by hand so its baseline is on a device row at `scale`.
+    fn on_row(shaped: &ShapedText, scale: f64) -> ShapedText {
+        let mut moved = shaped.clone();
+        for run in &mut moved.runs {
+            let dy = (run.baseline * scale as f32).round() / scale as f32 - run.baseline;
+            run.baseline += dy;
+            for glyph in &mut run.glyphs {
+                glyph.y += dy;
+            }
+        }
+        moved
+    }
+
+    /// A shadow is drawn in its own mask context and snapped there: an unblurred shadow is the
+    /// on-row text again, give or take whole rows, for a fractional baseline, rect y or offset.
+    /// The text itself is transparent, so only the shadow is compared.
+    fn assert_shadow_is_a_row_shift(scale: f64, underline: bool) {
+        let shaped = hexagon(&mut CosmicFontSystem::default());
+        let black = Ink {
+            text: Color::BLACK,
+            underline,
+            line_through: false,
+        };
+        let reference = paint_tile(&on_row(&shaped, scale), 50.0, scale, &black, 80.0, Vec::new());
+        let clear = Ink {
+            text: Color::from_rgba8(0, 0, 0, 0),
+            ..black
+        };
+        for y in [10.0, 10.25, 10.5] {
+            for offset_y in [40.0, 40.25, 40.5, 40.75] {
+                let shadow = TextShadow {
+                    offset_x: 0.0,
+                    offset_y,
+                    blur: 0.0,
+                    color: Color::BLACK,
+                };
+                let painted = paint_tile(&shaped, y, scale, &clear, 80.0, vec![shadow]);
+                assert!(
+                    is_row_shift(&painted, &reference, 2 * scale as usize),
+                    "shadow {offset_y} of text at y={y} (scale {scale}) is not the on-row text moved by whole device rows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unblurred_shadow_snaps_to_device_rows() {
+        assert_shadow_is_a_row_shift(1.0, false);
+    }
+
+    #[test]
+    fn an_unblurred_shadow_snaps_to_device_rows_at_dpr_2() {
+        assert_shadow_is_a_row_shift(2.0, false);
+    }
+
+    #[test]
+    fn a_shadows_underline_moves_with_its_snapped_baseline() {
+        assert_shadow_is_a_row_shift(1.0, true);
+    }
+
+    #[test]
+    fn fractional_shaped_baseline_snaps_to_device_rows() {
+        assert_fractional_baseline_is_a_row_shift(1.0, false);
+    }
+
+    #[test]
+    fn fractional_shaped_baseline_snaps_to_device_rows_at_dpr_2() {
+        assert_fractional_baseline_is_a_row_shift(2.0, false);
+    }
+
+    #[test]
+    fn underline_moves_with_snapped_fractional_baseline() {
+        assert_fractional_baseline_is_a_row_shift(1.0, true);
+    }
+}
+
+#[cfg(test)]
+mod baseline_snap_tests {
+    use super::*;
+
+    #[allow(clippy::unwrap_used)] // test helper: an 8x8 surface that cannot be created must fail the test
+    fn context() -> Context {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 8, 8).unwrap();
+        Context::new(&surface).unwrap()
+    }
+
+    #[test]
+    fn snaps_to_the_nearest_device_row() {
+        let cr = context();
+        assert!((baseline_snap(&cr, 13.3) + 0.3).abs() < 1e-9);
+        assert!((baseline_snap(&cr, 13.7) - 0.3).abs() < 1e-9);
+        assert_eq!(baseline_snap(&cr, 13.0), 0.0);
+    }
+
+    #[test]
+    fn snaps_in_device_pixels_under_a_scale() {
+        let cr = context();
+        cr.scale(2.0, 2.0);
+        // 13.3 css px is device row 26.6: one device row is half a css px.
+        assert!((baseline_snap(&cr, 13.3) - 0.2).abs() < 1e-9);
+        assert_eq!(baseline_snap(&cr, 13.5), 0.0);
+    }
+
+    #[test]
+    fn counts_the_tile_translation() {
+        let cr = context();
+        cr.translate(0.0, -0.4);
+        // 13.0 lands on device row 12.6.
+        assert!((baseline_snap(&cr, 13.0) - 0.4).abs() < 1e-9);
+    }
+
+    /// A glyph on a tile edge is painted by both tiles; each must move it by the same amount,
+    /// or its halves land a row apart. Half-pixel baselines are the case `round()` gets wrong.
+    #[test]
+    fn snaps_the_same_in_every_tile() {
+        for (scale, y) in [(1.0, 255.5), (1.0, 255.3), (1.0, 256.5), (2.0, 255.75), (2.0, 255.25)] {
+            let above = context();
+            above.scale(scale, scale);
+            let below = context();
+            below.scale(scale, scale);
+            below.translate(0.0, -256.0);
+            let (a, b) = (baseline_snap(&above, y), baseline_snap(&below, y));
+            assert!(
+                (a - b).abs() < 1e-9,
+                "baseline {y} at scale {scale}: {a} in one tile, {b} in the next"
+            );
+            let row = (y + a) * scale;
+            assert!(
+                (row - row.round()).abs() < 1e-9,
+                "baseline {y} at scale {scale} lands on {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_a_rotated_baseline_alone() {
+        let cr = context();
+        assert_ne!(baseline_snap(&cr, 13.3), 0.0);
+        cr.rotate(0.3);
+        assert_eq!(baseline_snap(&cr, 13.3), 0.0);
     }
 }
