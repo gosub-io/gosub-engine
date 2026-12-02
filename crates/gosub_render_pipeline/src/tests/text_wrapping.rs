@@ -466,3 +466,43 @@ fn a_nowrap_inline_stays_with_the_text_it_touches() {
     let two = boxes.iter().rev().nth(1).expect("text");
     assert_eq!(two.y.round(), three.y.round(), "`two` and `three` share a line");
 }
+
+#[test]
+fn a_space_at_the_edge_of_a_full_line_adds_no_line() {
+    // The box fills the line all but 2px, so the space after it does not fit and starts the next
+    // row, where it is removed (css-text-3 §4.1.2). The word after it is on the second line.
+    let (tree, _, [full, roomy]) = lay_out(
+        r#"<body style="margin: 0">
+        <p id="full" style="margin: 0; width: 300px; line-height: 20px"><span style="display: inline-block; width: 298px; height: 10px"></span> word</p>
+        <p id="roomy" style="margin: 0; width: 300px; line-height: 20px"><span style="display: inline-block; width: 280px; height: 10px"></span> word word</p>
+        </body>"#,
+        ["full", "roomy"],
+    );
+    let full_box = border_box(&tree, full);
+    let roomy_box = border_box(&tree, roomy);
+    assert!(
+        (full_box.height - roomy_box.height).abs() < 0.5,
+        "two lines either way: {} vs {}",
+        full_box.height,
+        roomy_box.height
+    );
+    let word = text_boxes(&tree, full).last().copied().expect("the word");
+    // Each line is 20px.
+    let line = (word.y - full_box.y) / 20.0;
+    assert!((1.0..2.0).contains(&line), "the word is on the second line: {word:?}");
+}
+
+#[test]
+fn a_space_after_a_broken_word_keeps_no_width() {
+    // The space after the word starts the next line, where it is removed (css-text-3 §4.1.2),
+    // even though a space that may break inside words is given a minimum width.
+    let (tree, _, [block, after]) = lay_out(
+        &format!(
+            r#"<body style="margin: 0"><div id="block" style="width: 100px; overflow-wrap: break-word"><b>x</b>{LONG_WORD} <i id="after">go</i></div></body>"#
+        ),
+        ["block", "after"],
+    );
+    let left = border_box(&tree, block).x;
+    let go = text_boxes(&tree, after)[0];
+    assert!((go.x - left).abs() < 0.5, "go starts its line: {go:?}");
+}

@@ -399,9 +399,9 @@ pub struct TaffyLayouter {
     /// Outside markers that show an image, with their list item: put on the item's first
     /// baseline once the item is laid out (see [`TaffyLayouter::align_image_markers`]).
     image_markers: HashMap<TaffyNodeId, TaffyNodeId>,
-    /// Space items that start a wrapped row, set to no width: the CSS width each had, to put
-    /// back should a relayout of the same tree move it off the row's start.
-    collapsed_spaces: HashMap<TaffyNodeId, f32>,
+    /// Space items that start a wrapped row, set to no size: the size each had, to put back should
+    /// a relayout of the same tree move it off the row's start.
+    collapsed_spaces: HashMap<TaffyNodeId, SpaceSize>,
     /// First-line ascent (half-leading included) and line height per font, for baselines.
     font_metrics: HashMap<FontMetricsKey, (f32, f32)>,
     /// The line boxes and DOM nodes of the whole taffy tree, for baseline alignment. Built on
@@ -430,6 +430,15 @@ pub struct TaffyLayouter {
     /// The box of each preserved tab, with its `tab-size` and the width settled for it once its
     /// line is known (see [`TaffyLayouter::settle_tabs`]).
     tab_stops: HashMap<LayoutElementId, (TabSize, f64)>,
+}
+
+/// The size a space item had before it was collapsed (see [`TaffyLayouter::collapse_space`]):
+/// its width, and its height and minimum width, `None` for `auto`.
+#[derive(Clone, Copy, Debug)]
+struct SpaceSize {
+    width: f32,
+    height: Option<f32>,
+    min_width: Option<f32>,
 }
 
 /// family, size, weight and line-height, the inputs that set a font's line metrics.
@@ -1346,6 +1355,12 @@ impl TaffyLayouter {
     /// a space: CSS removes a collapsible space at the start of a line (css-text-3 §4.1.2), so
     /// the second line of a wrapped Hacker News title started one space in. Returns whether
     /// anything changed.
+    ///
+    /// The height goes too. The relayout can put the emptied space back at the end of the row
+    /// before, in the sliver a full row leaves; measured at that width it wrapped onto a second
+    /// line of its own, and the row came out a line taller. So does the minimum width a space
+    /// that may break inside words is given (see [`TaffyLayouter::narrowest_line`]), which kept it
+    /// as wide as before.
     fn collapse_space(&mut self, item: TaffyNodeId, starts_row: bool) -> bool {
         let Ok(style) = self.tree.style(item) else {
             return false;
@@ -1357,12 +1372,31 @@ impl TaffyLayouter {
                 let taffy::ExpandedDimension::Length(width) = style.size.width.expand() else {
                     return false;
                 };
-                self.collapsed_spaces.insert(item, width);
+                // A space's height is `auto`, or a length where a line pinned it.
+                let height = match style.size.height.expand() {
+                    taffy::ExpandedDimension::Length(height) => Some(height),
+                    _ => None,
+                };
+                let min_width = lpa_length(style.min_size.width);
+                self.collapsed_spaces.insert(
+                    item,
+                    SpaceSize {
+                        width,
+                        height,
+                        min_width,
+                    },
+                );
                 style.size.width = Dimension::from_length(0.0);
+                style.size.height = Dimension::from_length(0.0);
+                style.min_size.width = LengthPercentageAuto::length(0.0);
             }
-            (false, Some(width)) => {
+            (false, Some(size)) => {
                 self.collapsed_spaces.remove(&item);
-                style.size.width = Dimension::from_length(width);
+                style.size.width = Dimension::from_length(size.width);
+                style.size.height = size.height.map_or(Dimension::auto(), Dimension::from_length);
+                style.min_size.width = size
+                    .min_width
+                    .map_or(LengthPercentageAuto::auto(), LengthPercentageAuto::length);
             }
             _ => return false,
         }
