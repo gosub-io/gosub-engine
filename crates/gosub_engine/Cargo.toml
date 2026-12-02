@@ -90,6 +90,11 @@ tempfile = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+# Cookie dates read the clock. On wasm32-unknown-unknown `SystemTime::now()` panics;
+# `wasm-bindgen` makes `time` read it from JavaScript's `Date` instead.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+time = { version = "0.3.41", features = ["wasm-bindgen"] }
+
 [[bin]]
 name = "isolation-harness"
 path = "src/bin/isolation-harness.rs"
