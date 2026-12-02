@@ -506,3 +506,41 @@ fn a_space_after_a_broken_word_keeps_no_width() {
     let go = text_boxes(&tree, after)[0];
     assert!((go.x - left).abs() < 0.5, "go starts its line: {go:?}");
 }
+
+#[test]
+fn the_line_after_a_float_band_starts_at_the_edge() {
+    // The line beside the float ends with a space that does not fit there. It is the break
+    // between the bands, and CSS removes it (css-text-3 §4.1.2): the next line starts at the
+    // block's edge, not one space in. The space between words is drawn as an NBSP.
+    let (tree, _, [block]) = lay_out(
+        r#"<body style="margin: 0"><div id="block" style="width: 245px"><div style="float: left; width: 100px; height: 30px"></div><b>one</b> one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty</div></body>"#,
+        ["block"],
+    );
+    let left = border_box(&tree, block).x;
+    // The words, not the spaces, in reading order.
+    let mut words: Vec<Rect> = tree
+        .arena
+        .values()
+        .filter(|el| {
+            matches!(&el.context, ElementContext::Text(t) if !t.text.trim().is_empty())
+                && within(&tree, el.dom_node_id, block)
+        })
+        .map(|el| el.box_model.border_box)
+        .collect();
+    words.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    let mut starts: Vec<f64> = Vec::new();
+    let mut last_y = f64::NAN;
+    for rect in words {
+        if last_y.is_nan() || (rect.y - last_y).abs() >= 1.0 {
+            starts.push(rect.x - left);
+            last_y = rect.y;
+        }
+    }
+    assert!((starts[0] - 100.0).abs() < 0.5, "beside the float: {starts:?}");
+    assert!(
+        starts[1..]
+            .iter()
+            .all(|start| start.abs() < 0.5 || (start - 100.0).abs() < 0.5),
+        "every other line starts at the float or the edge: {starts:?}"
+    );
+}

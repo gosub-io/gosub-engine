@@ -80,14 +80,30 @@ pub(crate) const MAX_CONTENT_WIDTH: f64 = 1_000_000_000.0;
 /// Whether an inline item is a run of whitespace, which is what the word splitter emits between
 /// words and what CSS drops at a line break.
 fn is_whitespace_item(layout_tree: &LayoutTree, id: &LayoutElementId) -> bool {
-    match layout_tree.arena.get(id).map(|el| &el.context) {
+    let Some(el) = layout_tree.arena.get(id) else {
+        return false;
+    };
+    match &el.context {
         // `is_ascii_whitespace`, not `is_whitespace`: an `&nbsp;` is a character to render, not
-        // a break opportunity, so it must not be dropped at a band boundary.
-        Some(ElementContext::Text(text)) => {
-            !text.text.is_empty() && text.text.chars().all(|c: char| c.is_ascii_whitespace())
+        // a break opportunity, so it must not be dropped at a band boundary. The space between
+        // two words is drawn as an NBSP too, and that one is dropped.
+        ElementContext::Text(text) => {
+            (!text.text.is_empty() && text.text.chars().all(|c: char| c.is_ascii_whitespace()))
+                || is_collapsed_space(&*layout_tree.render_tree.doc, el.dom_node_id, &text.text)
         }
         _ => false,
     }
+}
+
+/// Whether a text item is a space CSS collapses: source whitespace under a `white-space` that does
+/// not preserve it, which the word splitter draws as one NBSP, the same as an `&nbsp;`. The DOM
+/// text behind it tells them apart: an `&nbsp;` of its own has no ASCII whitespace in it.
+fn is_collapsed_space(doc: &dyn PipelineDocument, dom: DomNodeId, text: &str) -> bool {
+    text == "\u{00A0}"
+        && !doc.computed_style(dom).inherited.white_space.preserves_spaces()
+        && doc
+            .get_node_by_id(dom)
+            .is_some_and(|n| matches!(&n.node_type, NodeType::Text(t) if t.contains(|c: char| c.is_ascii_whitespace())))
 }
 
 /// Length of `items` with any trailing whitespace items removed.
@@ -1182,11 +1198,7 @@ impl TaffyLayouter {
                 let Some(dom) = ctx.dom_of.get(item) else {
                     return false;
                 };
-                matches!(self.tree.get_node_context(*item), Some(TaffyContext::Text(t)) if t.text == "\u{00A0}")
-                    && !ctx.doc.computed_style(*dom).inherited.white_space.preserves_spaces()
-                    && ctx.doc.get_node_by_id(*dom).is_some_and(
-                        |n| matches!(&n.node_type, NodeType::Text(t) if t.contains(|c: char| c.is_ascii_whitespace())),
-                    )
+                matches!(self.tree.get_node_context(*item), Some(TaffyContext::Text(t)) if is_collapsed_space(ctx.doc, *dom, &t.text))
             };
             for (i, (item, baseline)) in items.iter_mut().enumerate() {
                 if i < first || i >= last {
