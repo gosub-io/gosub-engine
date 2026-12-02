@@ -421,8 +421,10 @@ fn a_counter_nobody_made_reads_zero() {
 }
 
 #[test]
-fn counters_are_clamped_to_32_bits() {
-    // WPT counter-reset-increment-overflow-underflow.
+fn an_increment_that_leaves_32_bits_is_skipped() {
+    // WPT counter-reset-increment-overflow-underflow: the third increment would go past
+    // i32::MAX (i32::MIN), so the counter keeps its value. Every engine does this, where the
+    // spec text says to clamp.
     let a = adapter(
         r#"<style>
             .over { counter-reset: o 2000000000 }
@@ -431,14 +433,52 @@ fn counters_are_clamped_to_32_bits() {
             .under h3::before { counter-increment: u -50000000; content: counter(u) }
             #exact::before { content: counter(e) }
         </style>
-        <div class="over"><h3></h3><h3></h3><h3 id="o3"></h3></div>
-        <div class="under"><h3></h3><h3></h3><h3 id="u3"></h3></div>
+        <div class="over"><h3 id="o1"></h3><h3 id="o2"></h3><h3 id="o3"></h3></div>
+        <div class="under"><h3 id="u1"></h3><h3 id="u2"></h3><h3 id="u3"></h3></div>
         <p id="exact" style="counter-reset: e 16777217"></p>"#,
     );
-    assert_eq!(text(&a, "o3"), "2147483647");
-    assert_eq!(text(&a, "u3"), "-2147483648");
+    assert_eq!(text(&a, "o1"), "2050000000");
+    assert_eq!(text(&a, "o2"), "2100000000");
+    assert_eq!(text(&a, "o3"), "2100000000");
+    assert_eq!(text(&a, "u1"), "-2050000000");
+    assert_eq!(text(&a, "u2"), "-2100000000");
+    assert_eq!(text(&a, "u3"), "-2100000000");
     // Not rounded through an f32 on the way.
     assert_eq!(text(&a, "exact"), "16777217");
+}
+
+#[test]
+fn an_increment_up_to_the_32_bit_limit_is_applied() {
+    let a = adapter(
+        r#"<style>
+            #max { counter-reset: m 2147483000 }
+            #max > span { counter-increment: m 647 }
+            #min { counter-reset: n -2147483000 }
+            #min > span { counter-increment: n -648 }
+            #max > span::before { content: counter(m) " " }
+            #min > span::before { content: counter(n) " " }
+        </style>
+        <div id="max"><span></span><span></span></div>
+        <div id="min"><span></span><span></span></div>"#,
+    );
+    // The first step lands on the limit; the second would pass it and is skipped.
+    assert_eq!(text(&a, "max"), "2147483647 2147483647 ");
+    assert_eq!(text(&a, "min"), "-2147483648 -2147483648 ");
+}
+
+#[test]
+fn reset_and_set_values_are_clamped_to_32_bits() {
+    let a = adapter(
+        r#"<style>
+            #r { counter-reset: r 9999999999 }
+            #r::before { content: counter(r) }
+            #s { counter-reset: s; counter-set: s -9999999999 }
+            #s::before { content: counter(s) }
+        </style>
+        <p id="r"></p><p id="s"></p>"#,
+    );
+    assert_eq!(text(&a, "r"), "2147483647");
+    assert_eq!(text(&a, "s"), "-2147483648");
 }
 
 #[test]

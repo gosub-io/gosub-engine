@@ -331,6 +331,16 @@ pub fn tile_cache_key(tile: &crate::tiler::Tile) -> TileCacheKey {
                     hbool!(t.font_info.underline);
                     hbool!(t.font_info.line_through);
                     hash_brush!(&t.brush);
+                    hu64!(t.shadows.len() as u64);
+                    for shadow in t.shadows.iter() {
+                        hf64!(shadow.offset_x);
+                        hf64!(shadow.offset_y);
+                        hf64!(shadow.blur);
+                        hf64!(f64::from(shadow.color.r()));
+                        hf64!(f64::from(shadow.color.g()));
+                        hf64!(f64::from(shadow.color.b()));
+                        hf64!(f64::from(shadow.color.a()));
+                    }
                 }
                 PaintCommand::Svg(s) => {
                     fnv!(&[2u8]);
@@ -589,5 +599,75 @@ mod tests {
         // must treat that as "no rasterizer" rather than panicking.
         let marker: Box<dyn Any + Send + Sync> = Box::new(());
         assert!(downcast_rasterizer(marker).is_none());
+    }
+
+    /// A tile whose text gains, loses or changes a shadow is painted again, not served from the
+    /// cache.
+    #[test]
+    fn a_text_shadow_is_part_of_the_tile_key() {
+        use crate::common::font::{FontAlignment, FontInfo};
+        use crate::common::geo::Rect;
+        use crate::layering::layer::LayerId;
+        use crate::layouter::LayoutElementId;
+        use crate::painter::commands::brush::Brush;
+        use crate::painter::commands::color::Color;
+        use crate::painter::commands::text::{Text, TextShadow};
+        use crate::painter::commands::PaintCommand;
+        use crate::tiler::{Tile, TileId, TileState, TiledLayoutElement};
+        use gosub_interface::font_system::ShapedText;
+
+        let key = |shadows: Vec<TextShadow>| {
+            let font_info = FontInfo {
+                family: "sans-serif".to_string(),
+                size: 16.0,
+                weight: 400,
+                width: 100,
+                slant: 0,
+                line_height: None,
+                letter_spacing: 0.0,
+                alignment: FontAlignment::Start,
+                underline: false,
+                line_through: false,
+                word_break: gosub_interface::style::WordBreak::Normal,
+                overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+            };
+            let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+            let text = Text::new(
+                rect,
+                "Hello",
+                &font_info,
+                Brush::solid(Color::BLACK),
+                100.0,
+                Arc::new(ShapedText::empty()),
+            )
+            .with_shadows(shadows.into());
+            tile_cache_key(&Tile {
+                id: TileId::new(0),
+                layer_id: LayerId::new(0),
+                elements: vec![TiledLayoutElement {
+                    id: LayoutElementId::new(1),
+                    rect,
+                    position: crate::common::geo::Coordinate::new(0.0, 0.0),
+                    paint_commands: vec![PaintCommand::Text(text)],
+                }],
+                texture_id: None,
+                state: TileState::Dirty,
+                rect: Rect::new(0.0, 0.0, 256.0, 256.0),
+                bgcolor: None,
+            })
+        };
+        let shadow = |offset_x: f64, blur: f64, color: Color| TextShadow {
+            offset_x,
+            offset_y: 1.0,
+            blur,
+            color,
+        };
+        let none = key(vec![]);
+        let one = key(vec![shadow(1.0, 0.0, Color::BLACK)]);
+        assert_ne!(none, one);
+        assert_ne!(one, key(vec![shadow(2.0, 0.0, Color::BLACK)]));
+        assert_ne!(one, key(vec![shadow(1.0, 4.0, Color::BLACK)]));
+        assert_ne!(one, key(vec![shadow(1.0, 0.0, Color::RED)]));
+        assert_eq!(one, key(vec![shadow(1.0, 0.0, Color::BLACK)]));
     }
 }

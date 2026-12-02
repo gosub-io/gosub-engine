@@ -525,9 +525,8 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
-/// `vertical-align`, keyword form. `Other` is every value this engine does not act on - a
-/// length, and the `inherit` the user-agent sheet puts on cells - which the cell-alignment
-/// walk treats as "keep looking further up".
+/// `vertical-align`, keyword form. `Other` is a keyword this engine does not act on; a table
+/// cell with it is aligned on the baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerticalAlign {
     Baseline,
@@ -682,9 +681,8 @@ macro_rules! declare_props {
         ///
         /// Every field of a `ComputedStyle` always holds a value, so "the author said nothing" is not
         /// visible in the value itself - and a handful of readers need it: an element with no `display`
-        /// of its own falls back to what its tag name means, `z-index: auto` and an undeclared
-        /// `z-index` put the box in different stacking branches, and the cell-alignment walk keeps
-        /// climbing until it finds an ancestor that declared `vertical-align`.
+        /// of its own falls back to what its tag name means, and `z-index: auto` and an undeclared
+        /// `z-index` put the box in different stacking branches.
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Prop {
@@ -719,6 +717,7 @@ declare_props! {
     ListStyleType,
     ListStylePosition,
     ListStyleImage,
+    TextShadow,
     BorderSpacingX,
     BorderSpacingY,
     BorderCollapse,
@@ -901,6 +900,8 @@ pub struct InheritedGroup {
     /// `list-style-image` as its `url()` target, unresolved against the document's base URL.
     /// `None` for `none`, and for the gradients, which no marker draws yet.
     pub list_style_image: Option<Arc<str>>,
+    /// `text-shadow`, in the order written: the first is painted on top. Empty for `none`.
+    pub text_shadows: Arc<[TextShadow]>,
     /// Horizontal component of `border-spacing`, in px.
     pub border_spacing_x: f32,
     /// Vertical component of `border-spacing`, in px.
@@ -1191,6 +1192,19 @@ pub struct BoxShadow {
     pub blur: f32,
     pub spread: f32,
     pub color: Color,
+}
+
+/// One `text-shadow`. The lengths are px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Never negative.
+    pub blur: f32,
+    /// `None` is `currentColor`. The property inherits and `currentColor` computes to itself, so
+    /// it stays unresolved here: an element whose `color` differs from the one that declared the
+    /// shadow paints it in its own colour.
+    pub color: Option<Color>,
 }
 
 /// The insets, named logically. The physical `top`/`right`/`bottom`/`left` map onto them
@@ -1489,6 +1503,7 @@ impl ComputedStyle {
                 list_style_type: ListStyleType::Disc,
                 list_style_position: ListStylePosition::Outside,
                 list_style_image: None,
+                text_shadows: Arc::new([]),
                 border_spacing_x: 0.0,
                 border_spacing_y: 0.0,
                 border_collapse: BorderCollapse::Separate,

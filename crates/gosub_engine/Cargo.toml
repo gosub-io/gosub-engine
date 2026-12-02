@@ -72,7 +72,6 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], 
 zeroize = "1.8"
 parking_lot = { workspace = true }
 mime = "0.3.17"
-chrono = { workspace = true }
 regex = { workspace = true }
 mimetype-detector = "0.3.11"
 image = { workspace = true }
@@ -90,6 +89,11 @@ tempfile = { workspace = true }
 # the machinery it drives.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# Cookie dates read the clock. On wasm32-unknown-unknown `SystemTime::now()` panics;
+# `wasm-bindgen` makes `time` read it from JavaScript's `Date` instead.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+time = { version = "0.3.41", features = ["wasm-bindgen"] }
 
 [[bin]]
 name = "isolation-harness"

@@ -97,7 +97,8 @@ impl Rasterable for CairoRasterizer {
                             rectangle::do_paint_rectangle(&cr.clone(), tile, command, media_store, f64::from(dpr));
                         }
                         PaintCommand::Text(command) => {
-                            if let Err(e) = text::glyphs::do_paint_text(&cr, tile, command, media_store) {
+                            if let Err(e) = text::glyphs::do_paint_text(&cr, tile, command, media_store, f64::from(dpr))
+                            {
                                 log::warn!("Failed to paint text: {:?}", e);
                             }
                         }
