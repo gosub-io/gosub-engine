@@ -9,7 +9,7 @@ use syn::{
 pub(crate) fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
     not_here(&input.attrs)?;
     let runtime = runtime_param(&input)?;
-    let r = runtime.clone().unwrap_or_else(|| Ident::new("__R", Span::call_site()));
+    let r = runtime.clone().unwrap_or_else(|| unused_param(&input));
 
     let mut arms = Vec::new();
     let mut traced_types = Vec::new();
@@ -112,6 +112,28 @@ fn runtime_param(input: &DeriveInput) -> syn::Result<Option<Ident>> {
             "Trace is derived for one runtime: this type has two parameters bounded by Runtime",
         )),
     }
+}
+
+/// A name for the runtime parameter the impl adds: `__R`, or `__R1`, `__R2`... when the type
+/// already has a parameter of that name.
+fn unused_param(input: &DeriveInput) -> Ident {
+    let taken: Vec<&Ident> = input
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(param) => Some(&param.ident),
+            GenericParam::Const(param) => Some(&param.ident),
+            GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    let mut ident = Ident::new("__R", Span::call_site());
+    let mut n = 0u32;
+    while taken.contains(&&ident) {
+        n += 1;
+        ident = format_ident!("__R{}", n);
+    }
+    ident
 }
 
 fn is_runtime(bound: &TypeParamBound) -> bool {

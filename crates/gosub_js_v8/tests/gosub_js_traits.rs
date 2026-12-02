@@ -2009,6 +2009,15 @@ enum Choice<R: Runtime> {
 #[derive(Trace)]
 struct Holder<T>(T);
 
+/// A parameter with the name the derive gives the runtime parameter it adds: it takes another.
+#[derive(Trace)]
+#[allow(dead_code)] // the impl the derive makes for it is what is tested, by compiling
+struct Named<__R>(__R);
+
+fn _named_is_trace<R: Runtime>(slot: Pin<Box<Traced<R>>>) -> impl Trace<R> {
+    Named(slot)
+}
+
 impl<R: Runtime> Everywhere<R> {
     /// Calls `f` with each slot and its number.
     fn each_slot(&self, mut f: impl FnMut(usize, Pin<&Traced<R>>)) {

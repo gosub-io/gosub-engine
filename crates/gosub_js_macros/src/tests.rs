@@ -703,6 +703,17 @@ fn derived_trace_is_for_the_runtime_parameter_or_any_runtime() {
 }
 
 #[test]
+fn derived_trace_adds_a_runtime_parameter_the_type_does_not_have() {
+    let out = derived("struct Data<__R, const __R1: usize> { a: [__R; __R1] }");
+    assert!(out.contains("__R2 : :: gosub_js :: Runtime"), "{out}");
+    assert!(out.contains("__R : :: gosub_js :: Trace < __R2 >"), "{out}");
+    assert!(
+        out.contains(":: gosub_js :: Trace < __R2 > for Data < __R , __R1 >"),
+        "{out}"
+    );
+}
+
+#[test]
 fn derived_trace_bounds_the_type_parameters_of_reported_fields() {
     let out = derived("struct Pair<A, B> { a: Vec<A>, #[trace(skip)] b: B }");
     assert!(out.contains("A : :: gosub_js :: Trace < __R >"), "{out}");
