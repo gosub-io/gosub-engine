@@ -363,7 +363,7 @@ mod tests {
             assert_eq!(coloured, 0, "blur {blur}: only red in the shadow");
             assert!(
                 rows(&pixels, 0, 50).iter().any(|px| px[1] > 100),
-                "blur {blur}: the emoji"
+                "blur {blur}: the emoji (needs a colour emoji font, e.g. fonts-noto-color-emoji)"
             );
         }
     }

@@ -459,7 +459,10 @@ mod tests {
         // Premultiplied: any green or blue at all is the emoji's own colour.
         let coloured = below.iter().filter(|px| px[1] > 8 || px[2] > 8).count();
         assert_eq!(coloured, 0, "only red in the shadow");
-        assert!(rows(&pixels, 0, 50).iter().any(|px| px[1] > 100), "the emoji");
+        assert!(
+            rows(&pixels, 0, 50).iter().any(|px| px[1] > 100),
+            "the emoji (needs a colour emoji font, e.g. fonts-noto-color-emoji)"
+        );
     }
 
     /// Text far above the surface whose shadow lands on it is painted: culling goes by where the
