@@ -20,8 +20,8 @@ use gosub_interface::style::{
     Display, EmptyCells, FlexDirection, FlexWrap, Float, FontStyle, FontWeight, GradientStop, GridAreas, GridAutoFlow,
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
     ListStyleType, ObjectFit, Overflow, OverflowWrap, Paint, Position, Prop, RepeatCount, TabSize, TableLayout,
-    TextAlign, TextDecorationLine, TextOverflow, TextTransform, TextWrap, TrackBreadth, TrackList, TrackListItem,
-    TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
+    TextAlign, TextDecorationLine, TextOverflow, TextShadow, TextTransform, TextWrap, TrackBreadth, TrackList,
+    TrackListItem, TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 use crate::colors::resolve::{resolve_color, ColorContext};
@@ -1100,6 +1100,7 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::ListStyleType, Prop::ListStyleType, G_INHERITED),
     (LonghandId::ListStylePosition, Prop::ListStylePosition, G_INHERITED),
     (LonghandId::ListStyleImage, Prop::ListStyleImage, G_INHERITED),
+    (LonghandId::TextShadow, Prop::TextShadow, G_INHERITED),
     (LonghandId::BorderCollapse, Prop::BorderCollapse, G_INHERITED),
     (LonghandId::Visibility, Prop::Visibility, G_INHERITED),
     (LonghandId::Fill, Prop::Fill, G_INHERITED),
@@ -1611,6 +1612,16 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
     read!(map, style, ListStyleImage, inherited_mut, list_style_image, |value| {
         Some(first_url(value).filter(|url| !url.is_empty()).map(Arc::from))
     });
+
+    let current = style.inherited.color;
+    read!(
+        map,
+        style,
+        TextShadow,
+        inherited_mut,
+        text_shadows,
+        move |value: &CssValue| { text_shadows(value, current, font_size) }
+    );
 
     read!(map, style, BorderCollapse, inherited_mut, border_collapse, |value| {
         keyword(value).map(|keyword| match keyword {
@@ -2176,6 +2187,49 @@ fn box_shadows(value: &CssValue, current: Color, font_size: f32) -> Option<Arc<[
     Some(shadows.into())
 }
 
+/// A `text-shadow` list (css-text-decor-3 §4), or `None` when it is not one. `none` is the empty
+/// list.
+///
+/// Each shadow is two or three lengths and at most one colour, `currentColor` when left out. A
+/// bare `currentcolor` stays unresolved, as the property inherits; a colour function built on it
+/// is settled against this element's `color`. A shadow that is fully transparent is dropped.
+fn text_shadows(value: &CssValue, current: Color, font_size: f32) -> Option<Arc<[TextShadow]>> {
+    if is_keyword(value, "none") {
+        return Some(Arc::new([]));
+    }
+    let tokens = as_list(value)?;
+    let mut shadows = Vec::new();
+    for shadow in tokens.split(|token| matches!(token, CssValue::Comma)) {
+        let mut lengths = Vec::with_capacity(3);
+        let mut color = None;
+        for token in shadow {
+            if let Some(px) = length_px(token, font_size) {
+                lengths.push(px);
+            } else if is_keyword(token, "currentcolor") {
+                color = None;
+            } else {
+                color = Some(used_color(token, current)?);
+            }
+        }
+        let [offset_x, offset_y, rest @ ..] = lengths.as_slice() else {
+            return None;
+        };
+        if rest.len() > 1 {
+            return None;
+        }
+        let shadow = TextShadow {
+            offset_x: *offset_x,
+            offset_y: *offset_y,
+            blur: rest.first().copied().unwrap_or(0.0).max(0.0),
+            color,
+        };
+        if shadow.color.is_none_or(|color| color.a > 0) {
+            shadows.push(shadow);
+        }
+    }
+    Some(shadows.into())
+}
+
 /// `overflow-wrap`, from whichever of it and its legacy name `word-wrap` was declared the stronger
 /// (css-text-3 §5.5: the two are one property). An element that declares neither keeps what it
 /// inherited, which the style already holds, so neither name's inherited value is read here.
@@ -2541,6 +2595,49 @@ mod tests {
         assert_eq!(child.inherited.list_style_image, Some(Arc::from("dot.png")));
         let child = computed_style(&map_of("list-style-image: none"), Some(&parent));
         assert_eq!(child.inherited.list_style_image, None);
+    }
+
+    #[test]
+    fn text_shadow_reads_every_shadow_in_order() {
+        let shadows = |css: &str| style_of(css).inherited.text_shadows.clone();
+        let shadow = |offset_x, offset_y, blur, color| TextShadow {
+            offset_x,
+            offset_y,
+            blur,
+            color,
+        };
+        assert!(shadows("").is_empty());
+        assert!(shadows("text-shadow: none").is_empty());
+        assert_eq!(
+            &*shadows("text-shadow: 1px 2px red, -3px -4px 5px rgb(0 0 255 / 40%), 6px 7px"),
+            &[
+                shadow(1.0, 2.0, 0.0, Some(Color::rgba(255, 0, 0, 255))),
+                shadow(-3.0, -4.0, 5.0, Some(Color::rgba(0, 0, 255, 102))),
+                shadow(6.0, 7.0, 0.0, None),
+            ]
+        );
+        // The colour may come first; `currentcolor` stays unresolved.
+        assert_eq!(
+            &*shadows("text-shadow: red 1px 2px, currentcolor 3px 4px"),
+            &[
+                shadow(1.0, 2.0, 0.0, Some(Color::rgba(255, 0, 0, 255))),
+                shadow(3.0, 4.0, 0.0, None),
+            ]
+        );
+        // A colour function on `currentcolor` is settled against this element's colour.
+        assert_eq!(
+            &*shadows("color: blue; text-shadow: 1px 1px color-mix(in srgb, currentcolor, currentcolor)"),
+            &[shadow(1.0, 1.0, 0.0, Some(Color::rgba(0, 0, 255, 255)))]
+        );
+        // A transparent shadow paints nothing and is dropped.
+        assert!(shadows("text-shadow: 1px 1px transparent").is_empty());
+
+        // It inherits, `currentcolor` and all, and `none` takes it away again.
+        let parent = style_of("color: red; text-shadow: 1px 1px");
+        let child = computed_style(&map_of("color: blue"), Some(&parent));
+        assert_eq!(&*child.inherited.text_shadows, &[shadow(1.0, 1.0, 0.0, None)]);
+        let child = computed_style(&map_of("text-shadow: none"), Some(&parent));
+        assert!(child.inherited.text_shadows.is_empty());
     }
 
     /// The typed style reads the longhands a shorthand expands to, so the later declaration wins
