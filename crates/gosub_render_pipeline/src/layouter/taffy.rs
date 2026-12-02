@@ -830,7 +830,7 @@ impl TaffyLayouter {
         let root_id = layout_tree.root_id;
         let root_width = layout_tree.root_dimension.width;
         self.populate_boxmodel(layout_tree, root_id, Coordinate::ZERO, root_width);
-        post_process_tables(self, layout_tree, viewport.map(|v| v.width));
+        post_process_tables(self, layout_tree, viewport);
         self.align_image_markers_on_tables(layout_tree);
         // After tables: a float inside a table cell must be placed against the cell's final
         // position, which lattice only fixes during the table pass.
@@ -2472,6 +2472,65 @@ impl TaffyLayouter {
             node = self.tree.parent(node)?;
         }
         Some(node)
+    }
+
+    /// Whether the box `id`, laid out with `content_height`, keeps its height when what is in it
+    /// grows or shrinks: the height is definite (CSS 2 §10.5), so what does not fit overflows
+    /// (§10.6.3).
+    pub(super) fn keeps_its_height(
+        &self,
+        id: LayoutElementId,
+        content_height: f64,
+        viewport_height: Option<f32>,
+    ) -> bool {
+        let Some(&node) = self.layout_taffy_mapping.get(&id) else {
+            return false;
+        };
+        if !self.height_is_definite(node, viewport_height, 0) {
+            return false;
+        }
+        // An item's height along a flex column is its flex size, which only starts from `height`
+        // (css-flexbox §4.5, §9.7). It is the item's own only where the flex layout left it.
+        let in_column = self
+            .tree
+            .parent(node)
+            .and_then(|parent| self.tree.style(parent).ok())
+            .is_some_and(|parent| {
+                parent.display == Display::Flex
+                    && matches!(
+                        parent.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    )
+            });
+        !in_column
+            || self
+                .definite_content_height(node, viewport_height, 0)
+                .is_some_and(|height| (f64::from(height) - content_height).abs() < 0.5)
+    }
+
+    /// Whether a block's height is definite: a length, or a percentage of a block whose height is
+    /// definite in turn (CSS 2 §10.5) - at the root, of the viewport. As
+    /// [`Self::definite_content_height`], without needing the length.
+    fn height_is_definite(&self, block: TaffyNodeId, viewport_height: Option<f32>, depth: usize) -> bool {
+        if depth >= MAX_LAYOUT_DEPTH {
+            return false;
+        }
+        if let Some((line, _)) = self.percent_line_items.get(&block) {
+            return self
+                .block_around(*line)
+                .is_some_and(|outer| self.height_is_definite(outer, viewport_height, depth + 1));
+        }
+        let Ok(style) = self.tree.style(block) else {
+            return false;
+        };
+        match style.size.height.expand() {
+            taffy::ExpandedDimension::Length(_) => true,
+            taffy::ExpandedDimension::Percent(_) => match self.block_around(block) {
+                Some(outer) => self.height_is_definite(outer, viewport_height, depth + 1),
+                None => viewport_height.is_some(),
+            },
+            _ => false,
+        }
     }
 
     /// A block's content height, when it is definite: a length, or a percentage of a block whose
