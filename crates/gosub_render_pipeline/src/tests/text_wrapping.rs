@@ -544,3 +544,27 @@ fn the_line_after_a_float_band_starts_at_the_edge() {
         "every other line starts at the float or the edge: {starts:?}"
     );
 }
+
+#[test]
+fn an_nbsp_after_a_float_band_split_is_kept() {
+    // The band beside the float ends right after "abcdefgh", so the line breaks at the space after
+    // it, which is dropped. The `&nbsp;` after that space is content: it starts the next line, and
+    // "bbb" comes after it and the space that follows (css-text-3 §4.1.2).
+    let (tree, _, [block, word]) = lay_out(
+        r#"<body style="margin: 0"><div id="block" style="width: 200px"><div style="float: left; width: 118px; height: 30px"></div><b>x</b>abcdefgh &nbsp; <i id="word">bbb</i> ccc ddd eee fff ggg hhh iii jjj kkk</div></body>"#,
+        ["block", "word"],
+    );
+    let left = border_box(&tree, block).x;
+    let bbb = text_boxes(&tree, word)[0];
+    let first = text_boxes(&tree, block)
+        .into_iter()
+        .find(|rect| rect.width > 0.0)
+        .expect("the first line");
+    assert!(bbb.y > first.y + 0.5, "bbb is on the second line: {bbb:?}");
+    // One NBSP and one space.
+    let offset = bbb.x - left;
+    assert!(
+        (6.0..10.0).contains(&offset),
+        "bbb starts after the NBSP and a space: {offset}"
+    );
+}

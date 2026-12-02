@@ -78,8 +78,12 @@ const DEFAULT_FONT_SIZE: f64 = 16.0;
 pub(crate) const MAX_CONTENT_WIDTH: f64 = 1_000_000_000.0;
 
 /// Whether an inline item is a run of whitespace, which is what the word splitter emits between
-/// words and what CSS drops at a line break.
-fn is_whitespace_item(layout_tree: &LayoutTree, id: &LayoutElementId) -> bool {
+/// words and what CSS drops at a line break. `authored` are the `&nbsp;`s the splitter kept as
+/// words of their own.
+fn is_whitespace_item(layout_tree: &LayoutTree, authored: &HashSet<LayoutElementId>, id: &LayoutElementId) -> bool {
+    if authored.contains(id) {
+        return false;
+    }
     let Some(el) = layout_tree.arena.get(id) else {
         return false;
     };
@@ -107,9 +111,13 @@ fn is_collapsed_space(doc: &dyn PipelineDocument, dom: DomNodeId, text: &str) ->
 }
 
 /// Length of `items` with any trailing whitespace items removed.
-fn trim_trailing_whitespace(layout_tree: &LayoutTree, items: &[(LayoutElementId, TaffyNodeId)]) -> usize {
+fn trim_trailing_whitespace(
+    layout_tree: &LayoutTree,
+    authored: &HashSet<LayoutElementId>,
+    items: &[(LayoutElementId, TaffyNodeId)],
+) -> usize {
     let mut end = items.len();
-    while end > 0 && is_whitespace_item(layout_tree, &items[end - 1].0) {
+    while end > 0 && is_whitespace_item(layout_tree, authored, &items[end - 1].0) {
         end -= 1;
     }
     end
@@ -118,10 +126,11 @@ fn trim_trailing_whitespace(layout_tree: &LayoutTree, items: &[(LayoutElementId,
 /// `items` with any leading whitespace items dropped.
 fn skip_leading_whitespace<'a>(
     layout_tree: &LayoutTree,
+    authored: &HashSet<LayoutElementId>,
     items: &'a [(LayoutElementId, TaffyNodeId)],
 ) -> &'a [(LayoutElementId, TaffyNodeId)] {
     let mut start = 0;
-    while start < items.len() && is_whitespace_item(layout_tree, &items[start].0) {
+    while start < items.len() && is_whitespace_item(layout_tree, authored, &items[start].0) {
         start += 1;
     }
     &items[start..]
@@ -576,6 +585,9 @@ pub struct TaffyLayouter {
     /// They have no entry in `dom_to_layout_mapping`, which holds one box per DOM node, so a pass
     /// that moves boxes by DOM node finds them here.
     text_words: HashMap<DomNodeId, Vec<LayoutElementId>>,
+    /// Word boxes of nothing but `&nbsp;`s. They are drawn the same as the spaces between words
+    /// and come from the same DOM text, but they are content and are not dropped at a line break.
+    authored_spaces: HashSet<LayoutElementId>,
     /// Text items that touch with no space between them, and the non-wrapping box holding them
     /// inside their line box (see [`TaffyLayouter::emit_line`]). Their taffy position is relative
     /// to that box.
@@ -801,6 +813,7 @@ impl TaffyLayouter {
             inline_level: std::collections::HashSet::new(),
             flattened_inlines: Vec::new(),
             text_words: HashMap::new(),
+            authored_spaces: HashSet::new(),
             glue_map: HashMap::new(),
             tab_stops: HashMap::new(),
             lines_started: HashSet::new(),
@@ -2387,6 +2400,7 @@ impl TaffyLayouter {
         self.dom_to_layout_mapping.clear();
         self.flattened_inlines.clear();
         self.text_words.clear();
+        self.authored_spaces.clear();
         self.glue_map.clear();
         self.tab_stops.clear();
         self.lines_started.clear();
@@ -2752,7 +2766,7 @@ impl TaffyLayouter {
             // A space that falls at a band boundary is a line break's worth of whitespace, which
             // CSS collapses away. Keeping it also risked a blank line: a trailing space pushed
             // past the band's width wraps to a line of its own in that container.
-            let chunk_end = trim_trailing_whitespace(layout_tree, &rest[..taken]);
+            let chunk_end = trim_trailing_whitespace(layout_tree, &self.authored_spaces, &rest[..taken]);
             let placement = cursor.placement();
             self.emit_line(
                 layout_tree,
@@ -2766,7 +2780,7 @@ impl TaffyLayouter {
             );
             opens = false;
             // The line that closes the whole run is the last line of its last chunk.
-            let remaining = skip_leading_whitespace(layout_tree, &rest[taken..]);
+            let remaining = skip_leading_whitespace(layout_tree, &self.authored_spaces, &rest[taken..]);
             let tail = if remaining.is_empty() { closing_extra } else { 0.0 };
             cursor.take_lines_tall_last(lines, line_height, tail);
             rest = remaining;
@@ -3341,9 +3355,14 @@ impl TaffyLayouter {
         }
 
         for tok in tokens {
+            // A word of whitespace can only be `&nbsp;`s: the words were split at ASCII whitespace.
+            let authored = tok.chars().all(char::is_whitespace) && !tok.starts_with(|c: char| c.is_ascii_whitespace());
             let mut token_node = text_node.clone();
             token_node.node_type = NodeType::Text(tok);
             if let Some(pair) = self.build_text_word_leaf(layout_tree, &token_node, render_node_id) {
+                if authored {
+                    self.authored_spaces.insert(pair.0);
+                }
                 group.push(InlineEntry::Item(pair.0, pair.1));
             }
         }
