@@ -189,15 +189,17 @@ mod tests {
         assert!(dark > 20, "expected dark glyph pixels on the canvas, found {dark}");
     }
 
-    /// What `paint_shadowed` paints: `text` in black, 24px sans-serif, from (10, 10) in a box
+    /// What `paint_shadowed` paints: `text` in black, 24px `family`, from (10, 10) in a box
     /// 180px wide and 28px tall.
     struct Case {
         text: &'static str,
+        family: &'static str,
         underline: bool,
     }
 
     const HELLO: Case = Case {
         text: "Hello",
+        family: "sans-serif",
         underline: false,
     };
 
@@ -226,7 +228,7 @@ mod tests {
         let canvas = surface.canvas();
         canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
         let font_info = FontInfo {
-            family: "sans-serif".to_string(),
+            family: case.family.to_string(),
             size: 24.0,
             weight: 400,
             width: 100,
@@ -239,7 +241,7 @@ mod tests {
             word_break: gosub_interface::style::WordBreak::Normal,
             overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
         };
-        let mut style = TextStyle::new("sans-serif", 24.0);
+        let mut style = TextStyle::new(case.family, 24.0);
         style.line_height = Some(28.0);
         style.max_width = Some(180.0);
         let shaped = std::sync::Arc::new(fs.shape(case.text, &style));
@@ -349,8 +351,10 @@ mod tests {
     #[test]
     fn a_colour_glyphs_shadow_is_in_the_shadow_colour() {
         let red = Color::from_rgba8(255, 0, 0, 255);
+        // Named: a sans-serif with a monochrome U+1F600 of its own (DejaVu Sans) never falls back.
         let emoji = Case {
             text: "\u{1F600}",
+            family: "Noto Color Emoji",
             ..HELLO
         };
         for blur in [0.0, 4.0] {

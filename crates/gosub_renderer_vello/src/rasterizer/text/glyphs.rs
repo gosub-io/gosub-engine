@@ -292,9 +292,13 @@ mod tests {
 
     /// `text` in black, 24px sans-serif, from (10, 10) in a 180x28 box, with `shadows`.
     fn shadowed(text: &str, underline: bool, shadows: Vec<TextShadow>) -> Text {
+        shadowed_in("sans-serif", text, underline, shadows)
+    }
+
+    fn shadowed_in(family: &str, text: &str, underline: bool, shadows: Vec<TextShadow>) -> Text {
         let mut fs = ParleyFontSystem::new();
         let font_info = FontInfo {
-            family: "sans-serif".to_string(),
+            family: family.to_string(),
             size: 24.0,
             weight: 400,
             width: 100,
@@ -307,7 +311,7 @@ mod tests {
             word_break: gosub_interface::style::WordBreak::Normal,
             overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
         };
-        let mut style = TextStyle::new("sans-serif", 24.0);
+        let mut style = TextStyle::new(family, 24.0);
         style.line_height = Some(28.0);
         style.max_width = Some(180.0);
         let shaped = std::sync::Arc::new(fs.shape(text, &style));
@@ -449,7 +453,9 @@ mod tests {
     #[test]
     fn a_colour_glyphs_shadow_is_in_the_shadow_colour() {
         let red = Color::from_rgba8(255, 0, 0, 255);
-        let Some(pixels) = render(&shadowed("\u{1F600}", false, vec![shadow(60.0, 0.0, red)])) else {
+        // Named: a sans-serif with a monochrome U+1F600 of its own (DejaVu Sans) never falls back.
+        let emoji = shadowed_in("Noto Color Emoji", "\u{1F600}", false, vec![shadow(60.0, 0.0, red)]);
+        let Some(pixels) = render(&emoji) else {
             eprintln!("no wgpu adapter - skipping");
             return;
         };
