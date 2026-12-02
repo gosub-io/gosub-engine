@@ -47,16 +47,15 @@
 //!   the error code; this differs from the one above in the parent's `data` only):
 //!
 //!   ```compile_fail,E0308
-//!   # use gosub_js::{Runtime, Trace};
-//!   # use gosub_js_macros::interface;
+//!   # use gosub_js_macros::{interface, Trace};
+//!   #[derive(Trace)]
 //!   pub struct Inner;
+//!   #[derive(Trace)]
 //!   pub struct Outer(Inner);
 //!   impl std::ops::Deref for Outer {
 //!       type Target = Inner;
 //!       fn deref(&self) -> &Inner { &self.0 }
 //!   }
-//!   # unsafe impl<R: Runtime> Trace<R> for Inner { fn trace(&self, _: &mut R::Tracer<'_>) {} }
-//!   # unsafe impl<R: Runtime> Trace<R> for Outer { fn trace(&self, _: &mut R::Tracer<'_>) {} }
 //!   pub struct Parent;
 //!   pub struct Child;
 //!
@@ -180,18 +179,14 @@
 //! ```
 //! use std::cell::RefCell;
 //!
-//! use gosub_js::{ErrorKind, JsResult, Runtime, Scope, Trace};
-//! use gosub_js_macros::interface;
+//! use gosub_js::{ErrorKind, JsResult, Runtime, Scope};
+//! use gosub_js_macros::{interface, Trace};
 //!
 //! /// What every node carries: `Node` and `Element` share it.
+//! #[derive(Trace)]
 //! pub struct NodeData {
 //!     name: String,
 //!     id: RefCell<String>,
-//! }
-//!
-//! // SAFETY: holds no `Traced`
-//! unsafe impl<R: Runtime> Trace<R> for NodeData {
-//!     fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 //! }
 //!
 //! pub struct Node;
@@ -251,6 +246,7 @@
 
 mod generate;
 mod parse;
+mod trace;
 
 use proc_macro::TokenStream;
 use quote::ToTokens;
@@ -259,6 +255,105 @@ use quote::ToTokens;
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(attr.into(), item.into()).into()
+}
+
+/// A [`Trace`](gosub_js::Trace) impl that reports every field of a struct, or of each
+/// variant of an enum, so a binding writes no `unsafe impl Trace`.
+///
+/// ```
+/// use std::cell::{Cell, RefCell};
+/// use std::pin::Pin;
+///
+/// use gosub_js::{Runtime, Traced};
+/// use gosub_js_macros::Trace;
+///
+/// #[derive(Trace)]
+/// pub struct Listeners<R: Runtime> {
+///     list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+///     fired: Cell<u32>,
+///     #[trace(skip)]
+///     printer: Box<dyn Fn(&str)>,
+/// }
+/// ```
+///
+/// Every field that is not skipped must be `Trace`. A type with a parameter bounded by
+/// `Runtime` gets the impl for that runtime; one without gets it for every runtime. A type
+/// parameter that a reported field uses is bounded by `Trace` as well, also where only a
+/// map key uses it (`HashMap<K, Traced<R>>`), which the map's `Trace` does not need: such a
+/// type writes its `unsafe impl Trace` by hand.
+///
+/// `#[trace(skip)]` leaves a field out, for a type that is not `Trace` and cannot be (one
+/// from another crate). A skipped field holds no `Traced`, as
+/// [`Traced::new`](gosub_js::Traced::new) requires of whoever made the slot.
+///
+/// A `RefCell` field is borrowed at every collection, as any `Trace` of a `RefCell` does, so
+/// the rule of [`gosub_js::gc`] holds for each one: no mutable borrow across an engine call.
+/// A field that holds no JS value and is borrowed that way anyway can be skipped instead.
+///
+/// A field that is neither `Trace` nor skipped is an error:
+///
+/// ```compile_fail,E0277
+/// use gosub_js::{Runtime, Traced};
+/// use gosub_js_macros::Trace;
+///
+/// struct NotTrace;
+///
+/// #[derive(Trace)]
+/// pub struct Data<R: Runtime> {
+///     slot: Traced<R>,
+///     other: NotTrace,
+/// }
+/// ```
+///
+/// So is a type parameter that a reported field uses, where it is not `Trace`; one used only
+/// in a skipped field is not bounded:
+///
+/// ```
+/// use gosub_js::{Runtime, Trace};
+/// use gosub_js_macros::Trace;
+///
+/// struct NotTrace;
+///
+/// #[derive(Trace)]
+/// struct Pair<A, B> {
+///     traced: A,
+///     #[trace(skip)]
+///     skipped: B,
+/// }
+///
+/// fn is_trace<R: Runtime, T: Trace<R>>() {}
+///
+/// fn check<R: Runtime>() {
+///     is_trace::<R, Pair<u32, NotTrace>>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use gosub_js::{Runtime, Trace};
+/// use gosub_js_macros::Trace;
+///
+/// struct NotTrace;
+///
+/// #[derive(Trace)]
+/// struct Pair<A, B> {
+///     traced: A,
+///     #[trace(skip)]
+///     skipped: B,
+/// }
+///
+/// fn is_trace<R: Runtime, T: Trace<R>>() {}
+///
+/// fn check<R: Runtime>() {
+///     is_trace::<R, Pair<NotTrace, u32>>();
+/// }
+/// ```
+#[proc_macro_derive(Trace, attributes(trace))]
+pub fn derive_trace(item: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(item as syn::DeriveInput);
+    match trace::derive(input) {
+        Ok(out) => out.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
 }
 
 /// The block, stripped of the macro's attributes, then the generated code or the errors.

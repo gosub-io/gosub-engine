@@ -59,7 +59,7 @@ impl<R: Runtime> Traced<R> {
     /// `Pin<Box<Traced<R>>>` removed from a list is dropped, not kept, and data shared
     /// through an `Rc` keeps no clone outside the engine's object.
     /// Nor is it part of a map key: the `Trace` of `HashMap` and `BTreeMap` reports only the
-    /// values.
+    /// values. Nor is it in a field that `#[derive(Trace)]` skips (`#[trace(skip)]`).
     ///
     /// Like [`Pin::new_unchecked`], this is a promise about what later code does with the
     /// slot, not only about this call.
@@ -126,6 +126,9 @@ pub trait Tracer<R: Runtime> {
 /// allocate, call JS, or skip a slot because a borrow is held.
 ///
 /// Data with no JS values in it implements this with an empty body.
+///
+/// Bindings derive it: `#[derive(Trace)]` from `gosub_js_macros` reports every field, so
+/// no `unsafe impl` is written for the usual case.
 ///
 /// Engines: call it from the class's trace hook (V8: `GarbageCollected::trace` of the cppgc
 /// object holding the data; SpiderMonkey: `JSClassOps::trace`).

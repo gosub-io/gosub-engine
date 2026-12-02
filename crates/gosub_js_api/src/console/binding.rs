@@ -16,8 +16,8 @@ use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, Trace, ValueKind};
-use gosub_js_macros::interface;
+use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, ValueKind};
+use gosub_js_macros::{interface, Trace};
 
 use super::{Console, LogLevel, Printer};
 
@@ -31,7 +31,10 @@ pub const MAX_CALL_TEXT: usize = 64 * 1024;
 pub const CUT: &str = "... (cut)";
 
 /// The data of `console`: a [`Console`] printing to the host.
+#[derive(Trace)]
 pub struct ConsoleObject {
+    /// Holds no JS value.
+    #[trace(skip)]
     console: RefCell<Console>,
 }
 
@@ -50,12 +53,6 @@ impl ConsoleObject {
             f(&mut console);
         }
     }
-}
-
-// SAFETY: holds no `Traced`
-#[allow(unsafe_code)]
-unsafe impl<R: Runtime> Trace<R> for ConsoleObject {
-    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
 /// `value` as `String(value)` gives it; empty where that throws. Only a termination is

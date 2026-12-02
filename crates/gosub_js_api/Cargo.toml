@@ -16,17 +16,5 @@ cow-utils = { workspace = true }
 encoding_rs = "0.8.35"
 url = { workspace = true }
 
-# Mirrors the workspace lints, except unsafe_code: deny, not forbid, so that the unsafe
-# `Trace` impls and `Traced` constructors can allow it where they are (see `gosub_js::gc`).
-[lints.rust]
-unsafe_code = "deny"
-
-[lints.clippy]
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-unreachable = "deny"
-mod_module_files = "deny"
+[lints]
+workspace = true

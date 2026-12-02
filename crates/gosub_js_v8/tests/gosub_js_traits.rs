@@ -16,6 +16,7 @@ use gosub_js::{
     Member, MemberFlags, NamedProps, NativeFn, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin,
     Terminator, Thrown, Trace, Traced, ValueKind,
 };
+use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
 
 /// What the tests need of an engine beyond `gosub_js`: a full, precise collection.
@@ -565,15 +566,10 @@ fn check_nested<R: Runtime>() {
 }
 
 /// The data of the test classes that hold no JS value.
-#[derive(Default)]
+#[derive(Default, Trace)]
 struct Count {
     count: Cell<u32>,
     step: Cell<u32>,
-}
-
-// SAFETY: holds no `Traced`
-unsafe impl<R: Runtime> Trace<R> for Count {
-    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
 fn this_as<'s, R: Runtime, C: Class<R>>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s C::Data> {
@@ -762,14 +758,10 @@ impl<R: Runtime> Class<R> for Mismatched {
     const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Base>);
 }
 
+#[derive(Trace)]
 struct Pt {
     x: f64,
     y: f64,
-}
-
-// SAFETY: holds no `Traced`
-unsafe impl<R: Runtime> Trace<R> for Pt {
-    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
 fn point_new<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
@@ -1151,13 +1143,9 @@ fn check_classes<R: Runtime>() {
     });
 }
 
+#[derive(Trace)]
 struct Items {
     items: RefCell<Vec<f64>>,
-}
-
-// SAFETY: holds no `Traced`
-unsafe impl<R: Runtime> Trace<R> for Items {
-    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
 fn items<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s Items> {
@@ -1325,13 +1313,9 @@ fn check_indexed<R: Runtime>() {
     });
 }
 
+#[derive(Trace)]
 struct Entries {
     entries: RefCell<Vec<(String, f64)>>,
-}
-
-// SAFETY: holds no `Traced`
-unsafe impl<R: Runtime> Trace<R> for Entries {
-    fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
 
 fn entries<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s Entries> {
@@ -1795,15 +1779,9 @@ fn targets_dropped() -> usize {
 }
 
 /// The data of an event target: its listeners, which JS does not see otherwise.
+#[derive(Trace)]
 struct Listeners<R: Runtime> {
     list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
-}
-
-// SAFETY: reports its list, which holds every slot it has
-unsafe impl<R: Runtime> Trace<R> for Listeners<R> {
-    fn trace(&self, tracer: &mut R::Tracer<'_>) {
-        self.list.trace(tracer);
-    }
 }
 
 impl<R: Runtime> Drop for Listeners<R> {
@@ -1951,17 +1929,10 @@ fn check_traced<R: Runtime + Collect>() {
 struct Key(u32);
 
 /// Wrappers by key, as a document keeps them for its nodes.
+#[derive(Trace)]
 struct Wrappers<R: Runtime> {
     by_hash: RefCell<HashMap<Key, Pin<Box<Traced<R>>>>>,
     by_order: RefCell<BTreeMap<Key, Pin<Box<Traced<R>>>>>,
-}
-
-// SAFETY: reports both maps, whose values are every slot it has; no key holds one
-unsafe impl<R: Runtime> Trace<R> for Wrappers<R> {
-    fn trace(&self, tracer: &mut R::Tracer<'_>) {
-        self.by_hash.trace(tracer);
-        self.by_order.trace(tracer);
-    }
 }
 
 struct Document;
@@ -2001,6 +1972,107 @@ fn check_traced_maps<R: Runtime + Collect>() {
         put::<R>(s, "one", one);
         put::<R>(s, "two", two);
         check!(s, "one.node === 1 && two.node === 2");
+    });
+}
+
+/// Not `Trace`: a field of this type is skipped.
+struct Opaque;
+
+/// A slot in each place the derive reports from: a named field, tuple fields, an enum
+/// variant, a field of a generic type, and a list, with skipped fields between them.
+#[derive(Trace)]
+struct Everywhere<R: Runtime> {
+    #[trace(skip)]
+    _before: Opaque,
+    field: Pin<Box<Traced<R>>>,
+    pair: Pair<R>,
+    choice: Choice<R>,
+    #[trace(skip)]
+    _between: Opaque,
+    generic: Holder<Pin<Box<Traced<R>>>>,
+    list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+}
+
+#[derive(Trace)]
+struct Pair<R: Runtime>(Pin<Box<Traced<R>>>, Pin<Box<Traced<R>>>);
+
+#[derive(Trace)]
+enum Choice<R: Runtime> {
+    #[allow(dead_code)] // the arm the derive makes for it is what is tested, by compiling
+    Empty,
+    Full {
+        slot: Pin<Box<Traced<R>>>,
+    },
+}
+
+/// No runtime parameter: `Trace` for any runtime its content is `Trace` for.
+#[derive(Trace)]
+struct Holder<T>(T);
+
+impl<R: Runtime> Everywhere<R> {
+    /// Calls `f` with each slot and its number.
+    fn each_slot(&self, mut f: impl FnMut(usize, Pin<&Traced<R>>)) {
+        let list = self.list.borrow();
+        let mut slots = vec![self.field.as_ref(), self.pair.0.as_ref(), self.pair.1.as_ref()];
+        if let Choice::Full { slot } = &self.choice {
+            slots.push(slot.as_ref());
+        }
+        slots.push(self.generic.0.as_ref());
+        slots.extend(list.iter().map(|slot| slot.as_ref()));
+        assert_eq!(slots.len(), 7);
+        for (i, slot) in slots.into_iter().enumerate() {
+            f(i, slot);
+        }
+    }
+}
+
+struct Spread;
+
+impl<R: Runtime> Class<R> for Spread {
+    type Data = Everywhere<R>;
+    const NAME: &'static str = "Spread";
+}
+
+/// A value stored in each slot of derived data survives collections: the derive reports
+/// every slot. One it left out would let its value go (and loading it is undefined).
+fn check_derived_trace<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        // SAFETY: every slot is in the data handed to `new_instance` below before it is
+        // stored to, the derive reports each, and none leaves the data
+        let data = unsafe {
+            Everywhere {
+                _before: Opaque,
+                field: Traced::boxed(),
+                pair: Pair(Traced::boxed(), Traced::boxed()),
+                choice: Choice::Full { slot: Traced::boxed() },
+                _between: Opaque,
+                generic: Holder(Traced::boxed()),
+                list: RefCell::new(vec![Traced::boxed(), Traced::boxed()]),
+            }
+        };
+        let object = s.new_instance::<Spread>(data).unwrap();
+        put::<R>(s, "spread", object.into());
+        let data = s.unwrap::<Spread>(object).unwrap();
+        s.nested(|s| {
+            eval::<R>(s, "globalThis.weak = []");
+            data.each_slot(|i, slot| {
+                let value = eval::<R>(
+                    s,
+                    &format!("{{ const v = {{ n: {i} }}; weak.push(new WeakRef(v)); v }}"),
+                );
+                s.store(slot, Some(value));
+            });
+        });
+        s.run_jobs().unwrap();
+        R::collect(s);
+        R::collect(s);
+        // checked before any load: a slot that was left out is not read
+        check!(s, "weak.length === 7 && weak.every(w => w.deref() !== undefined)");
+        data.each_slot(|i, slot| {
+            let value = s.load(slot).unwrap();
+            put::<R>(s, "value", value);
+            check!(s, &format!("value.n === {i}"));
+        });
     });
 }
 
@@ -2542,6 +2614,11 @@ fn traced_slots() {
 #[test]
 fn traced_slots_removed_and_stored_over() {
     check_traced_changes::<V8>();
+}
+
+#[test]
+fn derived_trace_reports_every_slot() {
+    check_derived_trace::<V8>();
 }
 
 #[test]
