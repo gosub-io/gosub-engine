@@ -18,6 +18,11 @@
 //! with a moving collector (SpiderMonkey) objects move. A handle survives that; nothing
 //! here hands out a raw pointer.
 //!
+//! A child scope ([`Scope::nested`]) cannot use a handle of its parent, nor give one back:
+//! to generic code `R::Value<'s>` and `R::Value<'t>` are different types. The parent's
+//! values go in through [`Scope::nested_with`], one value comes out through
+//! [`Scope::nested_escape`].
+//!
 //! A value needed after its scope ends goes into a [`Traced`] slot (held
 //! by native data) or a [`Root`] (held by the host). Anything else is a bug the
 //! borrow checker catches: a handle cannot outlive `'s`.
@@ -212,6 +217,32 @@ pub trait Scope<'s, R: Runtime> {
     /// Runs `f` in a child scope; its handles are released when it returns. For loops that
     /// make many short-lived values. Plain data comes out.
     fn nested<T>(&mut self, f: impl for<'t> FnOnce(&mut R::Scope<'t>) -> T) -> T;
+    /// As [`nested`](Scope::nested), with `values` of this scope given to `f` as handles of
+    /// the child: `s.nested_with([event, listener], |inner, [event, listener]| ...)`. A handle
+    /// captured from outside cannot be used with `inner`; its type names the outer scope.
+    ///
+    /// Engines: give back the same values. On V8 a parent's `Local` is good in a child
+    /// scope, so only the lifetime shortens. On SpiderMonkey the parent's rooted vector
+    /// outlives the child, so its handles stay rooted.
+    fn nested_with<T, const N: usize>(
+        &mut self,
+        values: [R::Value<'s>; N],
+        f: impl for<'t> FnOnce(&mut R::Scope<'t>, [R::Value<'t>; N]) -> T,
+    ) -> T;
+    /// As [`nested_with`](Scope::nested_with), and the value `f` returns comes out as a handle
+    /// of this scope; the child's other handles are released. Nothing comes out when `f`
+    /// fails.
+    ///
+    /// `f` gets the child as `&'t mut`: Rust lets a closure return an `R::Value<'t>` only
+    /// when `'t` is in a reference among its arguments.
+    ///
+    /// Engines: V8 runs `f` in an `EscapableHandleScope` and escapes the value; SpiderMonkey
+    /// truncates the child's rooted vector and roots the value in the parent's.
+    fn nested_escape<const N: usize>(
+        &mut self,
+        values: [R::Value<'s>; N],
+        f: impl for<'t> FnOnce(&'t mut R::Scope<'t>, [R::Value<'t>; N]) -> JsResult<R::Value<'t>>,
+    ) -> JsResult<R::Value<'s>>;
 
     /// A new instance of class `C` carrying `data`. The class's prototype is made on first
     /// use in this realm and kept.

@@ -31,6 +31,13 @@ impl<'s> V8Scope<'s> {
         unsafe { &mut *(scope as *mut v8::PinScope<'s, 'i>).cast::<Self>() }
     }
 
+    /// This scope, its handles' lifetime shortened to the borrow.
+    fn shorten<'a>(&'a mut self) -> &'a mut V8Scope<'a> {
+        // SAFETY: as in `from_pin`: `'s: 'a`, `HandleScope<'s>` is covariant in `'s` and
+        // pinned, so no `HandleScope<'a>` can be written through this.
+        unsafe { &mut *(self as *mut Self).cast::<V8Scope<'a>>() }
+    }
+
     pub(crate) fn pin(&mut self) -> &mut v8::PinScope<'s, 's> {
         &mut self.0
     }
@@ -389,6 +396,32 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         v8::scope!(let inner, &mut self.0);
         // SAFETY: a handle scope inside this one, on the same context.
         f(unsafe { V8Scope::from_pin(inner) })
+    }
+
+    fn nested_with<T, const N: usize>(
+        &mut self,
+        values: [Local<'s, v8::Value>; N],
+        f: impl for<'t> FnOnce(&mut V8Scope<'t>, [Local<'t, v8::Value>; N]) -> T,
+    ) -> T {
+        v8::scope!(let inner, &mut self.0);
+        // SAFETY: a handle scope inside this one, on the same context.
+        // `values` stay in this scope, which outlives `inner`: `Local` is covariant.
+        f(unsafe { V8Scope::from_pin(inner) }, values)
+    }
+
+    fn nested_escape<const N: usize>(
+        &mut self,
+        values: [Local<'s, v8::Value>; N],
+        f: impl for<'t> FnOnce(&'t mut V8Scope<'t>, [Local<'t, v8::Value>; N]) -> JsResult<Local<'t, v8::Value>>,
+    ) -> JsResult<Local<'s, v8::Value>> {
+        v8::escapable_handle_scope!(let inner, &mut self.0);
+        // Through a pointer, so the value `f` returns does not keep `inner` borrowed for the
+        // escape. `child` is not used after `f`.
+        let child: *mut v8::PinScope<'_, '_> = &mut **inner;
+        // SAFETY: a handle scope inside this one, on the same context (an escapable scope
+        // is a handle scope with a slot in its parent).
+        let value = f(unsafe { V8Scope::from_pin(&mut *child) }.shorten(), values)?;
+        Ok(inner.escape(value))
     }
 
     fn new_instance<C: Class<V8>>(&mut self, data: C::Data) -> JsResult<Local<'s, v8::Object>> {
