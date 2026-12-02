@@ -692,10 +692,7 @@ impl TableTree for PipelineTableTree<'_> {
             .map(f64::from)
     }
 
-    /// Resolves `vertical-align` for a cell by walking up to the table: the
-    /// HTML rendering spec puts `vertical-align: inherit` on cells and
-    /// `middle` on rows/sections, so the browser default falls out of the walk.
-    /// `baseline` (and the inline-only keywords) approximate as Top.
+    /// The cell's own `vertical-align`; see the free function of the same name.
     fn vertical_align(&self, id: DomNodeId) -> VerticalAlign {
         vertical_align(self.doc, id)
     }
@@ -1399,36 +1396,29 @@ pub(super) fn has_first_baseline(doc: &dyn PipelineDocument, id: DomNodeId) -> b
     })
 }
 
-/// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
+/// A cell's `vertical-align` as lattice reads it: the cell's own computed value, since the
+/// property does not inherit (CSS 2 §10.8.1). An HTML `<td>` gets its row's `middle`: the
+/// user-agent sheet gives it `vertical-align: inherit`, which the cascade resolves.
 fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
     use gosub_interface::style::VerticalAlign as CssVerticalAlign;
-    let mut cur = Some(id);
-    while let Some(node) = cur {
-        let style = doc.computed_style(node);
-        if style.has(Prop::VerticalAlign) {
-            match style.box_group.vertical_align {
-                CssVerticalAlign::Top => return VerticalAlign::Top,
-                CssVerticalAlign::Middle => return VerticalAlign::Middle,
-                CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
-                // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
-                // as baseline.
-                CssVerticalAlign::Baseline
-                | CssVerticalAlign::TextTop
-                | CssVerticalAlign::TextBottom
-                | CssVerticalAlign::Sub
-                | CssVerticalAlign::Super => return VerticalAlign::Baseline,
-                // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
-                CssVerticalAlign::Other => {}
-            }
-        }
-        if table_role(doc, node) == TableRole::Table {
-            break;
-        }
-        cur = doc.parent(node);
+    let style = doc.computed_style(id);
+    // Nothing declared, an anonymous cell included: the initial value. A length or a percentage
+    // is not recorded in the style either, and is the baseline too (CSS 2 §17.5.3).
+    if !style.has(Prop::VerticalAlign) {
+        return VerticalAlign::Baseline;
     }
-    // None found: the initial value. An HTML `<td>` inherits `middle` from its row, as the
-    // user-agent sheet says; an anonymous cell, or a `display: table-cell` box, declares nothing.
-    VerticalAlign::Baseline
+    match style.box_group.vertical_align {
+        CssVerticalAlign::Top => VerticalAlign::Top,
+        CssVerticalAlign::Middle => VerticalAlign::Middle,
+        CssVerticalAlign::Bottom => VerticalAlign::Bottom,
+        // CSS 2 §17.5.3: any other value behaves as baseline.
+        CssVerticalAlign::Baseline
+        | CssVerticalAlign::TextTop
+        | CssVerticalAlign::TextBottom
+        | CssVerticalAlign::Sub
+        | CssVerticalAlign::Super
+        | CssVerticalAlign::Other => VerticalAlign::Baseline,
+    }
 }
 
 /// What the first line under a cell starts with, in tree order.
