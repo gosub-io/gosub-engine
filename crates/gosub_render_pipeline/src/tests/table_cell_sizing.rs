@@ -155,6 +155,35 @@ fn collapsed_cell_child_fills_the_content_box() {
     );
 }
 
+/// A collapsed cell's content is laid out at the cell's content width on every table pass. A
+/// form control keeps the width it was laid out at, and the next pass reads that back as the
+/// cell's min-content, so the table stays at its own `width` only if the first pass got it right.
+#[test]
+fn collapsed_cell_control_keeps_the_table_at_its_width() {
+    for sizing in ["content-box", "border-box"] {
+        let (layers, [table, cell, input]) = lay_out(
+            &format!(
+                r#"<html><body style="margin: 0">
+                  <table id="t" style="width: 300px; border-collapse: collapse">
+                    <tr><td id="c" style="border: 10px solid; box-sizing: {sizing}"><input id="i" style="width: 100%; box-sizing: border-box"></td><td>y</td></tr>
+                  </table>
+                </body></html>"#
+            ),
+            ["t", "c", "i"],
+        );
+        let (table, inner, input) = (
+            border_box(&layers, table),
+            content_box(&layers, cell),
+            border_box(&layers, input),
+        );
+        assert_eq!(table.width, 300.0, "{sizing}: table {table:?}");
+        assert!(
+            input.x == inner.x && (input.width - inner.width).abs() < 0.01,
+            "{sizing}: input {input:?} content {inner:?}"
+        );
+    }
+}
+
 /// Pinning the width must leave the height alone: a content-box cell's `height` is still its
 /// content height, so a `height: 100%` child is that tall.
 #[test]

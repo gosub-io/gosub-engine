@@ -104,6 +104,18 @@ fn clamp(value: i64) -> i64 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
 }
 
+/// `value` incremented by `by`. An increment that would leave the 32-bit range is skipped and
+/// the value kept. §4 says to clamp, but every engine skips, and so does WPT
+/// counter-reset-increment-overflow-underflow.
+fn step(value: i64, by: i64) -> i64 {
+    let next = value.saturating_add(by);
+    if next == clamp(next) {
+        next
+    } else {
+        value
+    }
+}
+
 /// A counter: its name and creator identify it.
 #[derive(Clone, Debug)]
 struct Counter {
@@ -257,7 +269,7 @@ impl<'a> Walk<'a> {
             let index = innermost_or_new(set, name, item, parent);
             let counter = &mut set[index];
             let by = by.unwrap_or(if counter.reversed { -1 } else { 1 });
-            counter.value = counter.value.map(|value| clamp(value.saturating_add(by)));
+            counter.value = counter.value.map(|value| step(value, by));
             touch(index, by, None);
         }
         for (name, value) in &effects.set {

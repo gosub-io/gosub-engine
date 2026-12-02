@@ -1864,8 +1864,7 @@ fn resolve_box(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
         "middle" => VerticalAlign::Middle,
         "top" => VerticalAlign::Top,
         "bottom" => VerticalAlign::Bottom,
-        // A length, and the `inherit` the user-agent sheet puts on cells: nothing this
-        // engine acts on, and the cell-alignment walk keeps climbing past it.
+        // A keyword this engine does not act on.
         _ => VerticalAlign::Other,
     }));
 }
