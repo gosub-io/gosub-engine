@@ -6292,6 +6292,8 @@ mod table_cell_sizing;
 #[cfg(test)]
 mod table_cells;
 #[cfg(test)]
+mod text_decoration;
+#[cfg(test)]
 mod text_shadow;
 #[cfg(test)]
 mod text_wrapping;

@@ -7,6 +7,7 @@ use crate::rasterizer::brush::set_brush;
 use gosub_interface::font_system::ShapedRun;
 use gosub_render_pipeline::common::geo::Dimension;
 use gosub_render_pipeline::common::media::MediaStore;
+use gosub_render_pipeline::painter::commands::brush::Brush;
 use gosub_render_pipeline::painter::commands::text::Text;
 use vello::kurbo::{Affine, Point, Rect as KurboRect};
 use vello::peniko::color::AlphaColor;
@@ -71,7 +72,7 @@ pub fn do_paint_text(
         let area = KurboRect::new(b.x, b.y, b.x + b.width, b.y + b.height);
         scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, affine, &area);
         let offset = (shadow.offset_x, shadow.offset_y);
-        draw_runs(scene, cmd, &opaque, surface, affine, grid, offset);
+        draw_runs(scene, cmd, (&opaque, &opaque), surface, affine, grid, offset);
         let keep = BlendMode::new(Mix::Normal, Compose::SrcIn);
         scene.push_layer(Fill::NonZero, keep, 1.0, affine, &area);
         scene.fill(Fill::NonZero, affine, &brush, None, &area);
@@ -82,22 +83,31 @@ pub fn do_paint_text(
     // Glyph runs take only the brush; an image brush transform has no meaningful mapping onto
     // individual glyphs, so it is intentionally dropped here.
     let (vello_brush, _) = set_brush(&cmd.brush, cmd.rect, media_store);
-    draw_runs(scene, cmd, &vello_brush, surface, affine, grid, (0.0, 0.0));
+    // The lines take their own colour when the decorating box gives one; a shadow's do not.
+    let line_brush = match &cmd.decoration.color {
+        Some(color) => set_brush(&Brush::Solid(color.clone()), cmd.rect, media_store).0,
+        None => vello_brush.clone(),
+    };
+    let brushes = (&vello_brush, &line_brush);
+    draw_runs(scene, cmd, brushes, surface, affine, grid, (0.0, 0.0));
 
     Ok(())
 }
 
-/// The glyph runs and their decorations, moved by `offset`, in `brush`.
+/// The glyph runs and their decorations, moved by `offset`, in the first and second of
+/// `brushes`.
 fn draw_runs(
     scene: &mut Scene,
     cmd: &Text,
-    brush: &VelloBrush,
+    (brush, line_brush): (&VelloBrush, &VelloBrush),
     surface: Dimension,
     affine: Affine,
     grid: Affine,
     offset: (f64, f64),
 ) {
     let (x0, y0) = (cmd.rect.x + offset.0, cmd.rect.y + offset.1);
+    // `grid` scales page px to device px; `affine` only moves.
+    let device_px = (1.0 / grid.as_coeffs()[3]) as f32;
     for run in &cmd.shaped.runs {
         let font = peniko_font(run);
         // Only the glyphs that land on the surface. A command is culled whole when it misses
@@ -124,18 +134,19 @@ fn draw_runs(
                     }),
             );
 
-        // Decorations are a filled rect per run, using the run font's own metrics.
-        let mut decoration = |offset: f32, size: f32| {
+        // Decorations are a filled rect per run, placed by `cmd.decoration` or the run font's own
+        // metrics.
+        let mut decoration = |(offset, size): (f32, f32)| {
             let x = x0 + run.x as f64;
             let y = y0 + (run.baseline + offset) as f64;
-            let rect = KurboRect::new(x, y, x + run.width as f64, y + size.max(1.0) as f64);
-            scene.fill(Fill::NonZero, affine, brush, None, &rect);
+            let rect = KurboRect::new(x, y, x + run.width as f64, y + size as f64);
+            scene.fill(Fill::NonZero, affine, line_brush, None, &rect);
         };
         if cmd.font_info.underline {
-            decoration(run.metrics.underline_offset, run.metrics.underline_size);
+            decoration(cmd.decoration.underline(&run.metrics, device_px));
         }
         if cmd.font_info.line_through {
-            decoration(run.metrics.strikethrough_offset, run.metrics.strikethrough_size);
+            decoration(cmd.decoration.line_through(&run.metrics, device_px));
         }
     }
 }
@@ -149,7 +160,7 @@ mod tests {
     use gosub_render_pipeline::common::geo::Rect as GeoRect;
     use gosub_render_pipeline::painter::commands::brush::Brush;
     use gosub_render_pipeline::painter::commands::color::Color;
-    use gosub_render_pipeline::painter::commands::text::TextShadow;
+    use gosub_render_pipeline::painter::commands::text::{TextDecoration, TextShadow};
 
     /// Glyphs land on device pixels, not CSS pixels: under a 3x scale a glyph at 10.4 CSS px
     /// stays within a third of a CSS pixel of where it was shaped, instead of jumping to 10.
@@ -489,5 +500,136 @@ mod tests {
             &MediaStore::new(),
         );
         assert!(!scene.encoding().resources.glyphs.is_empty(), "the shadow's glyphs");
+    }
+
+    /// "Hello" in black, 24px sans-serif, at (10, 10), with the lines in `lines` (underline,
+    /// line-through) drawn as `decoration` says.
+    fn decorated(lines: (bool, bool), decoration: TextDecoration) -> Text {
+        let mut fs = ParleyFontSystem::new();
+        let font_info = FontInfo {
+            family: "sans-serif".to_string(),
+            size: 24.0,
+            weight: 400,
+            width: 100,
+            slant: 0,
+            line_height: Some(28.0),
+            letter_spacing: 0.0,
+            alignment: FontAlignment::Start,
+            underline: lines.0,
+            line_through: lines.1,
+            word_break: gosub_interface::style::WordBreak::Normal,
+            overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+        };
+        let mut style = TextStyle::new("sans-serif", 24.0);
+        style.line_height = Some(28.0);
+        style.max_width = Some(180.0);
+        let shaped = std::sync::Arc::new(fs.shape("Hello", &style));
+        Text::new(
+            GeoRect::new(10.0, 10.0, 180.0, 40.0),
+            "Hello",
+            &font_info,
+            Brush::Solid(Color::BLACK),
+            180.0,
+            shaped,
+        )
+        .with_decoration(decoration)
+    }
+
+    /// The red in column 40 (in the middle of the word): the first row with any, and how many
+    /// rows of it there are, partly covered ones counted by their share. The texture holds
+    /// straight colour, so the share is the alpha of a red pixel.
+    fn red_line(pixels: &[[u8; 4]]) -> Option<(usize, f32)> {
+        let column: Vec<f32> = (0..60)
+            .map(|y| pixels[y * 200 + 40])
+            .map(|px| {
+                if px[0] > 200 && px[1] < 60 {
+                    f32::from(px[3]) / 255.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let top = column.iter().position(|&red| red > 0.0)?;
+        Some((top, column.iter().sum()))
+    }
+
+    fn red(thickness: Option<f32>, underline_offset: Option<f32>) -> TextDecoration {
+        TextDecoration {
+            color: Some(Color::from_rgba8(255, 0, 0, 255)),
+            thickness,
+            underline_offset,
+        }
+    }
+
+    #[test]
+    fn decorations_are_painted_in_their_own_colour_and_size() {
+        let cmd = decorated((true, false), red(Some(6.0), Some(5.0)));
+        let baseline = 10.0 + cmd.shaped.runs[0].baseline;
+        let Some(pixels) = render(&cmd) else {
+            eprintln!("no wgpu adapter - skipping");
+            return;
+        };
+        let Some((top, thickness)) = red_line(&pixels) else {
+            panic!("no red underline");
+        };
+        assert_eq!(top, (baseline + 5.0).floor() as usize);
+        assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
+        let dark = |px: &&[u8; 4]| px[3] > 200 && px[0] < 60 && px[1] < 60 && px[2] < 60;
+        assert!(pixels.iter().filter(dark).count() > 20, "black glyphs");
+
+        // The line-through takes the thickness, not the offset.
+        let Some(font) = render(&decorated((false, true), red(None, None))) else {
+            return;
+        };
+        let Some(offset) = render(&decorated((false, true), red(None, Some(12.0)))) else {
+            return;
+        };
+        assert_eq!(red_line(&font), red_line(&offset));
+        let Some(thick) = render(&decorated((false, true), red(Some(4.0), None))) else {
+            return;
+        };
+        let Some((_, thickness)) = red_line(&thick) else {
+            panic!("no red line-through");
+        };
+        assert!((thickness - 4.0).abs() < 0.1, "4px thick: {thickness}");
+    }
+
+    /// A shadow draws the lines where the text draws them, as thick, but in the shadow colour:
+    /// here a blue shadow 100px to the right of a red 6px underline 5px below the baseline.
+    #[test]
+    fn a_shadows_lines_are_placed_as_the_texts_in_the_shadow_colour() {
+        let shadow = TextShadow {
+            offset_x: 100.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            color: Color::from_rgba8(0, 0, 255, 255),
+        };
+        let cmd = decorated((true, false), red(Some(6.0), Some(5.0))).with_shadows(vec![shadow].into());
+        let baseline = 10.0 + cmd.shaped.runs[0].baseline;
+        let Some(pixels) = render(&cmd) else {
+            eprintln!("no wgpu adapter - skipping");
+            return;
+        };
+        // Column `x` from below the glyphs (which are shadowed too) down: the first row in
+        // `colour` and how many rows of it, partly covered ones by their share (the alpha: the
+        // texture holds straight colour).
+        let line = |x: usize, colour: fn(&[u8; 4]) -> bool| {
+            let from = baseline.floor() as usize + 2;
+            let column: Vec<f32> = (from..60)
+                .map(|y| pixels[y * 200 + x])
+                .map(|px| if colour(&px) { f32::from(px[3]) / 255.0 } else { 0.0 })
+                .collect();
+            let top = column.iter().position(|&share| share > 0.0)?;
+            Some((from + top, column.iter().sum::<f32>()))
+        };
+        let red = |px: &[u8; 4]| px[0] > 200 && px[1] < 60 && px[2] < 60;
+        let blue = |px: &[u8; 4]| px[2] > 200 && px[0] < 60 && px[1] < 60;
+        let Some((top, thickness)) = line(40, red) else {
+            panic!("no red underline");
+        };
+        assert_eq!(top, (baseline + 5.0).floor() as usize);
+        assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
+        assert_eq!(line(140, blue), Some((top, thickness)), "the shadow's, in blue");
+        assert_eq!(line(140, red), None, "no red in the shadow");
     }
 }

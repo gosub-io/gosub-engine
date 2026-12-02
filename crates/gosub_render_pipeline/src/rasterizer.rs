@@ -341,6 +341,17 @@ pub fn tile_cache_key(tile: &crate::tiler::Tile) -> TileCacheKey {
                         hf64!(f64::from(shadow.color.b()));
                         hf64!(f64::from(shadow.color.a()));
                     }
+                    let decoration = &t.decoration;
+                    hbool!(decoration.color.is_some());
+                    if let Some(color) = &decoration.color {
+                        hf32!(color.r());
+                        hf32!(color.g());
+                        hf32!(color.b());
+                        hf32!(color.a());
+                    }
+                    // The font's own (`None`) hashes as NaN, which no length is.
+                    hf32!(decoration.thickness.unwrap_or(f32::NAN));
+                    hf32!(decoration.underline_offset.unwrap_or(f32::NAN));
                 }
                 PaintCommand::Svg(s) => {
                     fnv!(&[2u8]);
@@ -669,5 +680,78 @@ mod tests {
         assert_ne!(one, key(vec![shadow(1.0, 4.0, Color::BLACK)]));
         assert_ne!(one, key(vec![shadow(1.0, 0.0, Color::RED)]));
         assert_eq!(one, key(vec![shadow(1.0, 0.0, Color::BLACK)]));
+    }
+
+    /// A tile whose text changes the colour, thickness or offset of its decorations is painted
+    /// again, not served from the cache.
+    #[test]
+    fn a_text_decoration_is_part_of_the_tile_key() {
+        use crate::common::font::{FontAlignment, FontInfo};
+        use crate::common::geo::Rect;
+        use crate::layering::layer::LayerId;
+        use crate::layouter::LayoutElementId;
+        use crate::painter::commands::brush::Brush;
+        use crate::painter::commands::color::Color;
+        use crate::painter::commands::text::{Text, TextDecoration};
+        use crate::painter::commands::PaintCommand;
+        use crate::tiler::{Tile, TileId, TileState, TiledLayoutElement};
+        use gosub_interface::font_system::ShapedText;
+
+        let key = |decoration: TextDecoration| {
+            let font_info = FontInfo {
+                family: "sans-serif".to_string(),
+                size: 16.0,
+                weight: 400,
+                width: 100,
+                slant: 0,
+                line_height: None,
+                letter_spacing: 0.0,
+                alignment: FontAlignment::Start,
+                underline: true,
+                line_through: false,
+                word_break: gosub_interface::style::WordBreak::Normal,
+                overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+            };
+            let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+            let text = Text::new(
+                rect,
+                "Hello",
+                &font_info,
+                Brush::solid(Color::BLACK),
+                100.0,
+                Arc::new(ShapedText::empty()),
+            )
+            .with_decoration(decoration);
+            tile_cache_key(&Tile {
+                id: TileId::new(0),
+                layer_id: LayerId::new(0),
+                elements: vec![TiledLayoutElement {
+                    id: LayoutElementId::new(1),
+                    rect,
+                    position: crate::common::geo::Coordinate::new(0.0, 0.0),
+                    paint_commands: vec![PaintCommand::Text(text)],
+                }],
+                texture_id: None,
+                state: TileState::Dirty,
+                rect: Rect::new(0.0, 0.0, 256.0, 256.0),
+                bgcolor: None,
+            })
+        };
+        let decoration = |color: Option<Color>, thickness, underline_offset| TextDecoration {
+            color,
+            thickness,
+            underline_offset,
+        };
+        let auto = key(TextDecoration::default());
+        let red = key(decoration(Some(Color::RED), None, None));
+        assert_ne!(auto, red);
+        assert_ne!(red, key(decoration(Some(Color::BLACK), None, None)));
+        assert_ne!(auto, key(decoration(None, Some(3.0), None)));
+        assert_ne!(auto, key(decoration(None, None, Some(3.0))));
+        assert_ne!(
+            key(decoration(None, Some(3.0), None)),
+            key(decoration(None, None, Some(3.0)))
+        );
+        assert_eq!(red, key(decoration(Some(Color::RED), None, None)));
     }
 }

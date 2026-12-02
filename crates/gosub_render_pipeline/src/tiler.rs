@@ -5,6 +5,7 @@ use crate::common::texture::TextureId;
 use crate::layering::layer::{LayerId, LayerList};
 use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode};
 use crate::painter::commands::shadow::blur_reach;
+use crate::painter::commands::text::TextDecoration;
 use crate::painter::commands::PaintCommand;
 use crate::painter::shape_cache::ShapeCache;
 use crate::render::backend::TileAnchor;
@@ -629,8 +630,10 @@ fn ink_box(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> Rect {
 
 /// How far an element's paint reaches beyond its border box: a visible outline (width +
 /// positive offset), an outer shadow (offset + spread + blur) or, for a piece of text, a text
-/// shadow (offset + blur), whichever goes further. Must agree with `Painter::outline_command`,
-/// with [`Shadow::ink_rect`](crate::painter::commands::shadow::Shadow::ink_rect) and with
+/// shadow (offset + blur) or a decoration line moved or thickened past the text (see
+/// [`TextDecoration::reach`]), whichever goes further. Must agree with
+/// `Painter::outline_command`, with
+/// [`Shadow::ink_rect`](crate::painter::commands::shadow::Shadow::ink_rect) and with
 /// [`Text::shadow_box`](crate::painter::commands::text::Text::shadow_box).
 fn ink_extent(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> f64 {
     let style = doc.computed_style(element.dom_node_id);
@@ -641,18 +644,19 @@ fn ink_extent(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> f64 {
     } else {
         width + f64::from(outline.offset).max(0.0)
     };
-    // `text-shadow` inherits to every box, but only text paints it.
-    let text_shadows: &[_] = match element.context {
-        ElementContext::Text(_) => &style.inherited.text_shadows,
-        _ => &[],
+    // `text-shadow` and the decoration lines inherit to every box, but only text paints them.
+    let (text_shadows, line_reach): (&[_], f64) = match element.context {
+        ElementContext::Text(_) => (&style.inherited.text_shadows, decoration_reach(&style.inherited)),
+        _ => (&[], 0.0),
     };
+    // A shadow is the text again, lines and all, so it reaches past the lines.
     let text_reach = text_shadows
         .iter()
         .map(|shadow| {
             let offset = shadow.offset_x.abs().max(shadow.offset_y.abs());
-            f64::from(offset) + blur_reach(f64::from(shadow.blur) / 2.0)
+            line_reach + f64::from(offset) + blur_reach(f64::from(shadow.blur) / 2.0)
         })
-        .fold(outline_reach, f64::max);
+        .fold(outline_reach.max(line_reach), f64::max);
     style
         .background
         .shadows
@@ -663,6 +667,20 @@ fn ink_extent(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> f64 {
             f64::from(offset + shadow.spread.max(0.0)) + blur_reach(f64::from(shadow.blur) / 2.0)
         })
         .fold(text_reach, f64::max)
+}
+
+/// How far the decoration lines of text in `text` can reach past its box.
+fn decoration_reach(text: &gosub_interface::style::InheritedGroup) -> f64 {
+    let lines = text.text_decoration_line;
+    if !lines.underline && !lines.line_through {
+        return 0.0;
+    }
+    let decoration = TextDecoration {
+        color: None,
+        thickness: text.text_decoration_thickness,
+        underline_offset: text.text_underline_offset,
+    };
+    f64::from(decoration.reach(text.font_size))
 }
 
 fn get_background_color_from_node(node_id: Option<NodeId>, doc: &dyn PipelineDocument) -> Option<(f32, f32, f32, f32)> {
