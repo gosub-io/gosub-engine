@@ -516,7 +516,7 @@ fn the_line_after_a_float_band_starts_at_the_edge() {
         r#"<body style="margin: 0"><div id="block" style="width: 245px"><div style="float: left; width: 100px; height: 30px"></div><b>one</b> one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty</div></body>"#,
         ["block"],
     );
-    let left = border_box(&tree, block).x;
+    let block_box = border_box(&tree, block);
     // The words, not the spaces, in reading order.
     let mut words: Vec<Rect> = tree
         .arena
@@ -528,20 +528,26 @@ fn the_line_after_a_float_band_starts_at_the_edge() {
         .map(|el| el.box_model.border_box)
         .collect();
     words.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-    let mut starts: Vec<f64> = Vec::new();
-    let mut last_y = f64::NAN;
+    // Each line: how far below the block's top and how far in it starts.
+    let mut lines: Vec<(f64, f64)> = Vec::new();
     for rect in words {
-        if last_y.is_nan() || (rect.y - last_y).abs() >= 1.0 {
-            starts.push(rect.x - left);
-            last_y = rect.y;
+        if lines
+            .last()
+            .is_none_or(|(y, _)| (rect.y - block_box.y - y).abs() >= 1.0)
+        {
+            lines.push((rect.y - block_box.y, rect.x - block_box.x));
         }
     }
-    assert!((starts[0] - 100.0).abs() < 0.5, "beside the float: {starts:?}");
+    let (beside, below): (Vec<_>, Vec<_>) = lines.iter().partition(|(y, _)| *y < 30.0);
+    assert!(!beside.is_empty(), "a line beside the float: {lines:?}");
+    assert!(!below.is_empty(), "lines below the float: {lines:?}");
     assert!(
-        starts[1..]
-            .iter()
-            .all(|start| start.abs() < 0.5 || (start - 100.0).abs() < 0.5),
-        "every other line starts at the float or the edge: {starts:?}"
+        beside.iter().all(|(_, x)| (x - 100.0).abs() < 0.5),
+        "the lines beside the float start at it: {lines:?}"
+    );
+    assert!(
+        below.iter().all(|(_, x)| x.abs() < 0.5),
+        "the lines below the float start at the edge: {lines:?}"
     );
 }
 
