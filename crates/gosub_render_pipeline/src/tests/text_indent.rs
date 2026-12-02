@@ -108,6 +108,32 @@ fn line_starts(tree: &LayoutTree, node: NodeId, block: NodeId) -> Vec<f64> {
     lines(tree, node).iter().map(|line| line[0].1.x - left).collect()
 }
 
+/// Where the lines of `#v` in `html` start, laid out at the first of `widths` and laid out again on
+/// the same tree (a resize) at each of the others.
+fn starts_after_relayouts(html: &str, widths: &[f64]) -> Vec<f64> {
+    let mut doc = html_compile::<Config>(html);
+    doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+    let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+    let v = {
+        fn find(a: &GosubDocumentAdapter<Config>, node: NodeId) -> Option<NodeId> {
+            if a.doc.attribute(node, "id") == Some("v") {
+                return Some(node);
+            }
+            a.doc.children(node).iter().find_map(|&child| find(a, child))
+        }
+        find(&adapter, adapter.doc.root()).expect("#v")
+    };
+    let mut render_tree = RenderTree::new(Arc::new(adapter));
+    render_tree.parse().expect("render tree");
+    let font_system: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(ParleyFontSystem::new()));
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(font_system, Arc::new(MediaStore::new()));
+    let mut tree = layouter.layout(render_tree, Some(Dimension::new(widths[0], 600.0)), 1.0);
+    for width in &widths[1..] {
+        layouter.relayout(&mut tree, Some(Dimension::new(*width, 600.0)));
+    }
+    line_starts(&tree, v, v)
+}
+
 #[track_caller]
 fn assert_starts(starts: &[f64], expected: &[f64]) {
     assert!(
@@ -535,29 +561,7 @@ fn a_relayout_asks_again_whether_the_first_word_broke() {
     // other has to lose the indent, or get it back, as a fresh layout at that width would.
     let html = "<body style=\"margin: 0\"><div id=\"v\" style=\"width: 50%; overflow-wrap: break-word; \
                 text-indent: 30px\">abcdefghijklmnopqrstuvwxyz go on and on</div></body>";
-    let layout_at = |widths: &[f64]| {
-        let mut doc = html_compile::<Config>(html);
-        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
-        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
-        let v = {
-            fn find(a: &GosubDocumentAdapter<Config>, node: NodeId) -> Option<NodeId> {
-                if a.doc.attribute(node, "id") == Some("v") {
-                    return Some(node);
-                }
-                a.doc.children(node).iter().find_map(|&child| find(a, child))
-            }
-            find(&adapter, adapter.doc.root()).expect("#v")
-        };
-        let mut render_tree = RenderTree::new(Arc::new(adapter));
-        render_tree.parse().expect("render tree");
-        let font_system: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(ParleyFontSystem::new()));
-        let mut layouter = TaffyLayouter::with_font_system_and_media_store(font_system, Arc::new(MediaStore::new()));
-        let mut tree = layouter.layout(render_tree, Some(Dimension::new(widths[0], 600.0)), 1.0);
-        for width in &widths[1..] {
-            layouter.relayout(&mut tree, Some(Dimension::new(*width, 600.0)));
-        }
-        line_starts(&tree, v, v)
-    };
+    let layout_at = |widths: &[f64]| starts_after_relayouts(html, widths);
     // Fits at 2000px (block 1000px), breaks at 200px (block 100px).
     assert_starts(&layout_at(&[200.0]), &[0.0, 0.0]);
     assert_starts(&layout_at(&[2000.0]), &[30.0]);
@@ -591,5 +595,28 @@ fn hanging_applies_to_a_percentage_width_of_a_definite_block() {
     // 50% of a float sized by its content: the text is wider than the box and wraps, and no line
     // is indented more than another.
     let starts = line_starts(&tree, shrinks, shrinks);
-    assert!(starts.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5), "{starts:?}");
+    assert!(
+        starts.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5),
+        "{starts:?}"
+    );
+}
+
+#[test]
+fn a_percentage_indent_beside_a_float_follows_a_relayout() {
+    // Beside a float the indent is taken of the block's width when the lines are built. A resize
+    // that changes that width has to give the indent a fresh layout would.
+    let html = "<body style=\"margin: 0\"><div id=\"v\" style=\"width: 50%; white-space: nowrap; \
+                text-indent: 10%\"><div style=\"float: left; width: 100px; height: 30px\"></div>word</div></body>";
+    assert_starts(&starts_after_relayouts(html, &[800.0]), &[140.0]);
+    assert_starts(&starts_after_relayouts(html, &[1200.0]), &[160.0]);
+    assert_eq!(
+        starts_after_relayouts(html, &[800.0, 1200.0]),
+        starts_after_relayouts(html, &[1200.0]),
+        "widened by a relayout"
+    );
+    assert_eq!(
+        starts_after_relayouts(html, &[1200.0, 800.0]),
+        starts_after_relayouts(html, &[800.0]),
+        "narrowed by a relayout"
+    );
 }

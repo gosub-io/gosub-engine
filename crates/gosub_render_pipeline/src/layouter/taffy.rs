@@ -592,6 +592,9 @@ pub struct TaffyLayouter {
     /// Word boxes of nothing but `&nbsp;`s. They are drawn the same as the spaces between words
     /// and come from the same DOM text, but they are content and are not dropped at a line break.
     authored_spaces: HashSet<LayoutElementId>,
+    /// Blocks whose percentage `text-indent` was turned into px beside a float, with the block
+    /// width it was taken of. A relayout at another width lays the tree out again from scratch.
+    banded_percent_indents: HashMap<LayoutElementId, f32>,
     /// Text items that touch with no space between them, and the non-wrapping box holding them
     /// inside their line box (see [`TaffyLayouter::emit_line`]). Their taffy position is relative
     /// to that box.
@@ -818,6 +821,7 @@ impl TaffyLayouter {
             flattened_inlines: Vec::new(),
             text_words: HashMap::new(),
             authored_spaces: HashSet::new(),
+            banded_percent_indents: HashMap::new(),
             glue_map: HashMap::new(),
             tab_stops: HashMap::new(),
             lines_started: HashSet::new(),
@@ -1015,13 +1019,24 @@ impl TaffyLayouter {
         // percentage heights up to the root: resolved again for the new one.
         self.resolve_line_percent_heights(viewport);
         let (_, stretched) = self.compute_and_populate(layout_tree, viewport);
-        if !sizes_match(&self.abspos_insets, &stretched) {
+        if !sizes_match(&self.abspos_insets, &stretched) || !self.banded_indents_match(layout_tree) {
             let render_tree = layout_tree.render_tree.clone();
             *layout_tree = self.layout(render_tree, viewport, 1.0);
             return;
         }
         translate_and_measure(layout_tree);
         self.settle_flattened_inlines(layout_tree);
+    }
+
+    /// Whether each block's percentage indent beside a float was taken of the width the block has
+    /// now (see `banded_percent_indents`).
+    fn banded_indents_match(&self, layout_tree: &LayoutTree) -> bool {
+        self.banded_percent_indents.iter().all(|(block, width)| {
+            layout_tree
+                .arena
+                .get(block)
+                .is_none_or(|el| (el.box_model.content_box.width as f32 - width).abs() < 0.5)
+        })
     }
 
     /// Run taffy over the current tree and write the results back as box models, then run the
@@ -2405,6 +2420,7 @@ impl TaffyLayouter {
         self.flattened_inlines.clear();
         self.text_words.clear();
         self.authored_spaces.clear();
+        self.banded_percent_indents.clear();
         self.glue_map.clear();
         self.tab_stops.clear();
         self.lines_started.clear();
@@ -3039,6 +3055,12 @@ impl TaffyLayouter {
             Some(placement) => (placement.band.left_inset, Some(placement.band.line_width)),
             None => (0.0, None),
         });
+        if let (Some(indent), Some(placement)) = (line_style.indent, placement) {
+            if matches!(indent.length, CssLp::Percent(_)) {
+                self.banded_percent_indents
+                    .insert(element_node.id, placement.block_width);
+            }
+        }
         if let Some(indent) = line_indent {
             match placement {
                 Some(placement) => {
