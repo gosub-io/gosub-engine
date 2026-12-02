@@ -329,20 +329,24 @@ fn line_indent(style: &ComputedStyle) -> Option<TextIndent> {
     (block_container && !indent.is_zero() && !matches!(indent.length, CssLp::Calc { .. })).then_some(indent)
 }
 
-/// Whether `block`'s width is known before its content is: a length, or `auto` on a block in
-/// normal flow, and so on up. A float, an inline-block, a table cell, an absolutely positioned box
-/// and a flex or grid item shrink to fit their content, and so does any block inside one.
+/// Whether `block`'s width is known before its content is: a length; a percentage of a containing
+/// block whose width is known; or `auto` on a block in normal flow, which fills its containing
+/// block. A float, an inline-block, a table cell, an absolutely positioned box and a flex or grid
+/// item with an `auto` width shrink to fit their content, and so does any block inside one.
 fn width_is_definite(doc: &dyn PipelineDocument, block: DomNodeId) -> bool {
     let mut node = block;
     loop {
         let style = doc.computed_style(node);
-        if matches!(style.size.width, CssLpa::Px(_)) {
-            return true;
-        }
-        if !matches!(style.box_group.display, CssDisplay::Block | CssDisplay::FlowRoot)
-            || matches!(style.box_group.position, CssPosition::Absolute | CssPosition::Fixed)
-            || float_side(doc, node).is_some()
-        {
+        let display = style.box_group.display;
+        let sized_by_parent = match style.size.width {
+            CssLpa::Px(_) => return true,
+            CssLpa::Percent(_) => matches!(
+                display,
+                CssDisplay::Block | CssDisplay::FlowRoot | CssDisplay::InlineBlock
+            ),
+            _ => matches!(display, CssDisplay::Block | CssDisplay::FlowRoot) && float_side(doc, node).is_none(),
+        };
+        if !sized_by_parent || matches!(style.box_group.position, CssPosition::Absolute | CssPosition::Fixed) {
             return false;
         }
         let Some(parent) = doc.parent(node).filter(|parent| {

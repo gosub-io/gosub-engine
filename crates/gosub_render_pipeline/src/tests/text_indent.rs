@@ -572,3 +572,24 @@ fn a_relayout_asks_again_whether_the_first_word_broke() {
         "widened by a relayout"
     );
 }
+
+#[test]
+fn hanging_applies_to_a_percentage_width_of_a_definite_block() {
+    // A percentage width is of the containing block: definite when that is, whatever the box's
+    // display. Inside a box that shrinks to fit it is not.
+    let html = format!(
+        "<body style=\"margin: 0\"><div style=\"width: 400px\">\
+         <span id=\"inline-block\" style=\"display: inline-block; width: 50%; text-indent: 30px hanging\">{LONG_TEXT}</span>\
+         <div id=\"float\" style=\"float: left; width: 50%; text-indent: 30px hanging\">{LONG_TEXT}</div>\
+         </div>\
+         <div style=\"clear: both; float: left\"><span id=\"shrinks\" style=\"display: inline-block; width: 50%; text-indent: 30px hanging\">abc def</span></div>\
+         </body>"
+    );
+    let (tree, [inline_block, float, shrinks]) = lay_out(&html, ["inline-block", "float", "shrinks"]);
+    assert_starts(&line_starts(&tree, inline_block, inline_block), &[0.0, 30.0, 30.0]);
+    assert_starts(&line_starts(&tree, float, float), &[0.0, 30.0, 30.0]);
+    // 50% of a float sized by its content: the text is wider than the box and wraps, and no line
+    // is indented more than another.
+    let starts = line_starts(&tree, shrinks, shrinks);
+    assert!(starts.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5), "{starts:?}");
+}
