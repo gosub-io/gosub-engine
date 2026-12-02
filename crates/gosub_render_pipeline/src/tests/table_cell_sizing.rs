@@ -703,6 +703,28 @@ fn caption_auto_margins_place_it_in_the_wrapper() {
     }
 }
 
+/// A `calc()` margin mixing a length and a percentage is laid out as though it were not declared
+/// (0, as taffy does), not as `auto`: it neither moves the caption nor takes part in centring it.
+#[test]
+fn caption_calc_margins_are_not_auto() {
+    let cases = [
+        ("width: 40px; margin-left: calc(10px + 5%); padding: 0", 0.0),
+        (
+            "width: 40px; margin-left: calc(10px + 5%); margin-right: auto; padding: 0",
+            0.0,
+        ),
+        (
+            "width: 40px; margin-left: auto; margin-right: calc(10px + 5%); padding: 0",
+            160.0,
+        ),
+    ];
+    for (style, x) in cases {
+        let (caption, child) = caption_and_child("border-spacing: 0", style);
+        assert_eq!((caption.x, caption.width), (x, 40.0), "{style}: caption {caption:?}");
+        assert_eq!(child.x, x, "{style}: child {child:?}");
+    }
+}
+
 /// An auto-width caption fills the wrapper less its margins, and its content gets that width.
 #[test]
 fn caption_content_fills_its_box_inside_the_margins() {

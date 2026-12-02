@@ -515,8 +515,8 @@ impl TableTree for PipelineTableTree<'_> {
         let style = self.doc.computed_style(id);
         let (size, border, padding, margin) = (&style.size, &style.border, &style.padding, &style.margin);
         // A `calc()` mixing a length and a percentage is laid out as though it were not declared,
-        // as it is by taffy (see `CssTaffyConverter::lpa`): the lengths read here are paddings,
-        // unset at 0, and sizes, unset at `auto`.
+        // as it is by taffy (see `CssTaffyConverter::lpa`): the lengths read here are paddings and
+        // margins, unset at 0, and sizes, unset at `auto`.
         let length = |value: LengthPercentage| match value {
             LengthPercentage::Px(px) => CssLength::Px(f64::from(px)),
             LengthPercentage::Percent(pct) => CssLength::Percent(f64::from(pct)),
@@ -526,6 +526,10 @@ impl TableTree for PipelineTableTree<'_> {
             LengthPercentageAuto::Px(px) => CssLength::Px(f64::from(px)),
             LengthPercentageAuto::Percent(pct) => CssLength::Percent(f64::from(pct)),
             LengthPercentageAuto::Auto | LengthPercentageAuto::Calc { .. } => CssLength::Auto,
+        };
+        let margin_length = |value: LengthPercentageAuto| match value {
+            LengthPercentageAuto::Calc { .. } => CssLength::Px(0.0),
+            value => length_auto(value),
         };
         match prop {
             CssProp::Width => length_auto(size.width),
@@ -542,10 +546,10 @@ impl TableTree for PipelineTableTree<'_> {
             CssProp::PaddingRight => length(padding.right),
             CssProp::PaddingBottom => length(padding.bottom),
             CssProp::PaddingLeft => length(padding.left),
-            CssProp::MarginTop => length_auto(margin.top),
-            CssProp::MarginRight => length_auto(margin.right),
-            CssProp::MarginBottom => length_auto(margin.bottom),
-            CssProp::MarginLeft => length_auto(margin.left),
+            CssProp::MarginTop => margin_length(margin.top),
+            CssProp::MarginRight => margin_length(margin.right),
+            CssProp::MarginBottom => margin_length(margin.bottom),
+            CssProp::MarginLeft => margin_length(margin.left),
             // border-spacing is inherited, so the computed value carries the cascade down to
             // the user-agent default (`table { border-spacing: 2px }`).
             CssProp::BorderSpacingX => CssLength::Px(f64::from(style.inherited.border_spacing_x)),
