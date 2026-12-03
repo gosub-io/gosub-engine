@@ -5323,7 +5323,7 @@ mod rendertree_from_engine {
           </div>
           <div id="after" style="height: 5px"></div>
           <div id="grows" class="p">
-            <table style="height: 100px"><caption>x</caption><tr><td><div></div></td></tr></table>
+            <table style="height: 100px"><caption><p style="margin: 0; height: 22px"></p></caption><tr><td><div></div></td></tr></table>
             <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
           </div>
           <div id="flex" class="p" style="display: flex">
