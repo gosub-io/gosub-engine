@@ -525,9 +525,8 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
-/// `vertical-align`, keyword form. `Other` is every value this engine does not act on - a
-/// length, and the `inherit` the user-agent sheet puts on cells - which the cell-alignment
-/// walk treats as "keep looking further up".
+/// `vertical-align`, keyword form. `Other` is a keyword this engine does not act on; a table
+/// cell with it is aligned on the baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerticalAlign {
     Baseline,
@@ -654,9 +653,8 @@ macro_rules! declare_props {
         ///
         /// Every field of a `ComputedStyle` always holds a value, so "the author said nothing" is not
         /// visible in the value itself - and a handful of readers need it: an element with no `display`
-        /// of its own falls back to what its tag name means, `z-index: auto` and an undeclared
-        /// `z-index` put the box in different stacking branches, and the cell-alignment walk keeps
-        /// climbing until it finds an ancestor that declared `vertical-align`.
+        /// of its own falls back to what its tag name means, and `z-index: auto` and an undeclared
+        /// `z-index` put the box in different stacking branches.
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Prop {

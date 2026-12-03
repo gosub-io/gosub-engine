@@ -350,6 +350,8 @@ struct MockNode {
     collapsed_paint: Option<CollapsedPaint<u32>>,
     empty_slots: Vec<EmptySlotPaint<u32>>,
     padding: f64,
+    /// Per-side percentage padding, overriding `padding` (`[top, right, bottom, left]`).
+    padding_pct: [Option<f64>; 4],
     content_width: f64,
     min_content_width: f64,
     content_height: f64,
@@ -391,6 +393,10 @@ pub struct MockTree {
     pub collapsed_table_borders: HashMap<u32, BoxEdges>,
     /// What `set_cell_clip` reported, per cell.
     pub cell_clips: HashMap<u32, CellClip>,
+    /// What `set_cell_padding` reported, per cell and caption.
+    pub cell_padding: HashMap<u32, BoxEdges>,
+    /// The width `layout_cell` was last called with, per cell and caption.
+    pub measured_widths: HashMap<u32, f64>,
 }
 
 impl MockTree {
@@ -407,6 +413,8 @@ impl MockTree {
             cell_layers: HashMap::new(),
             collapsed_table_borders: HashMap::new(),
             cell_clips: HashMap::new(),
+            cell_padding: HashMap::new(),
+            measured_widths: HashMap::new(),
         }
     }
 
@@ -442,6 +450,7 @@ impl MockTree {
                 collapsed_paint: None,
                 empty_slots: Vec::new(),
                 padding,
+                padding_pct: [None; 4],
                 content_width: 0.0,
                 min_content_width: 0.0,
                 content_height: 0.0,
@@ -491,6 +500,27 @@ impl MockTree {
     pub fn set_height_pct(&mut self, id: u32, p: f64) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.height_pct = Some(p);
+        }
+    }
+
+    /// Give any node a percentage `width`, which wins over a pixel one.
+    pub fn set_width_pct(&mut self, id: u32, p: f64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.width_pct = Some(p);
+        }
+    }
+
+    /// `box-sizing: border-box` on any node.
+    pub fn set_border_box(&mut self, id: u32) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.border_box = true;
+        }
+    }
+
+    /// A percentage padding on one side of any node, which wins over its pixel padding.
+    pub fn set_padding_pct(&mut self, id: u32, side: Side, p: f64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.padding_pct[side as usize] = Some(p);
         }
     }
 
@@ -598,7 +628,13 @@ impl TableTree for MockTree {
             CssProp::BorderBottomWidth => CssLength::Px(node.border_width(Side::Bottom)),
             CssProp::BorderLeftWidth => CssLength::Px(node.border_width(Side::Left)),
             CssProp::PaddingTop | CssProp::PaddingRight | CssProp::PaddingBottom | CssProp::PaddingLeft => {
-                CssLength::Px(node.padding)
+                let side = match prop {
+                    CssProp::PaddingTop => Side::Top,
+                    CssProp::PaddingRight => Side::Right,
+                    CssProp::PaddingBottom => Side::Bottom,
+                    _ => Side::Left,
+                };
+                node.padding_pct[side as usize].map_or(CssLength::Px(node.padding), CssLength::Percent)
             }
             CssProp::MarginTop | CssProp::MarginRight | CssProp::MarginBottom | CssProp::MarginLeft => {
                 CssLength::Px(node.margin)
@@ -640,7 +676,8 @@ impl TableTree for MockTree {
         self.cell_clips.insert(id, clip);
     }
 
-    fn layout_cell(&mut self, id: u32, _available_width: f64) -> f64 {
+    fn layout_cell(&mut self, id: u32, available_width: f64) -> f64 {
+        self.measured_widths.insert(id, available_width);
         // MockTree carries no real child content; a cell's `content_height`
         // spec field stands in for the height its children would occupy.
         // Cells without one (the default 0.0) are driven by explicit CSS
@@ -678,6 +715,10 @@ impl TableTree for MockTree {
 
     fn set_collapsed_table_borders(&mut self, id: u32, halves: BoxEdges) {
         self.collapsed_table_borders.insert(id, halves);
+    }
+
+    fn set_cell_padding(&mut self, id: u32, padding: BoxEdges) {
+        self.cell_padding.insert(id, padding);
     }
 
     fn set_collapsed_row_paint(&mut self, id: u32, slots: Vec<EmptySlotPaint<u32>>) {

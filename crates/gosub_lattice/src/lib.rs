@@ -110,6 +110,14 @@ pub trait TableTree {
     /// collapse geometry says.
     fn set_collapsed_cell_borders(&mut self, _id: Self::NodeId, _layout: types::BoxEdges) {}
 
+    /// The padding of cell or caption `id` in px, given before the cell is measured. A cell's
+    /// percentages are of the grid's width (its columns and the gutters between them), a
+    /// caption's of the table's border box. The widths passed to [`TableTree::layout_cell`] and
+    /// [`TableTree::layout_cell_at_height`] are what is left inside it, so an implementor that
+    /// lays the content out with a layout engine uses these edges rather than resolving the
+    /// percentages itself.
+    fn set_cell_padding(&mut self, _id: Self::NodeId, _padding: types::BoxEdges) {}
+
     /// Under `border-collapse`, the widest outer half of the collapsed border on each side of
     /// table `id`: the part of its border box outside the grid lines, where the table's padding
     /// box ends (css-tables-3 §3.6.2). Called once, before any cell is placed.

@@ -1381,6 +1381,11 @@ fn an_outside_marker_image_sits_on_the_first_line_of_a_cell_with_no_vertical_ali
         r#"<div style="display: table"><div style="display: table-row"><div style="display: table-cell"><span id="cell">first</span></div><div style="display: table-cell; font-size: 30px">x</div></div></div>"#,
         // declared, as inherited from a table that says nothing: the initial value too
         r#"<div style="display: table"><div style="display: table-cell; vertical-align: inherit"><span id="cell">first</span></div></div>"#,
+        // a table's or row's value is not the cell's: `vertical-align` does not inherit
+        r#"<div style="display: table; vertical-align: top"><div style="display: table-cell"><span id="cell">first</span></div></div>"#,
+        r#"<div style="display: table"><div style="display: table-row; vertical-align: middle"><div style="display: table-cell"><span id="cell">first</span></div></div></div>"#,
+        // a length is the baseline too, not the row's `middle`
+        r#"<table><tr><td style="vertical-align: 5px"><span id="cell">first</span></td></tr></table>"#,
     ] {
         let html = format!(
             r#"<body style="margin: 0"><ul style="margin: 0; padding: 60px 0 0 40px; list-style-image: url({dot})"><li id="item">{table}</li></ul></body>"#

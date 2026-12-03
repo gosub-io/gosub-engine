@@ -11,7 +11,8 @@ use crate::sizing::rows::{
     read_padding_against, SectionRows,
 };
 use crate::types::{
-    BorderCollapse, CellClip, CellLayer, CellLayout, CollapsedBorders, CssLength, CssProp, EmptySlotPaint, TableSizing,
+    BorderCollapse, BoxEdges, CellClip, CellLayer, CellLayout, CollapsedBorders, CssLength, CssProp, EmptySlotPaint,
+    TableSizing,
 };
 use crate::TableTree;
 
@@ -226,7 +227,7 @@ pub fn compute_table_layout<T: TableTree>(
     };
     let fit_width = (available_width - fit_edges_x).max(0.0);
 
-    // The caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), and
+    // The caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), which
     // is as wide as the table's border box. Positions here are relative to the table's content
     // box under the separated model, so the caption is placed out past the table's own border
     // and padding; under collapse they are relative to the border box already. CAPMIN floors
@@ -315,6 +316,20 @@ pub fn compute_table_layout<T: TableTree>(
         *x += perimeter.left;
     }
 
+    // A cell's percentage padding resolves against the grid's width, the columns and the gutters
+    // between them, as Blink and Gecko do (WPT css-tables/tentative/padding-percentage.html);
+    // css-tables-3 leaves it open. It is resolved once here, for measuring, placing and the
+    // implementor alike. Intrinsic widths took it as zero (css-sizing-3 section 5.2.1). The grid
+    // is taken as sized, with every column visible: cells are laid out at that size whether a
+    // column collapses or not (css-tables-3 §3.11).
+    let grid_width = col_widths.iter().sum::<f64>() + spacing_x * n_cols.saturating_sub(1) as f64;
+    let mut cell_padding: HashMap<T::NodeId, BoxEdges> = HashMap::new();
+    for cell in all_grids.iter().flat_map(|grid| grid.cells()) {
+        let padding = read_padding_against(tree, cell.node, grid_width);
+        tree.set_cell_padding(cell.node, padding);
+        cell_padding.insert(cell.node, padding);
+    }
+
     // Row heights per section
     //
     // `compute_row_heights` takes `&mut tree` so it can call `layout_cell` to
@@ -332,6 +347,7 @@ pub fn compute_table_layout<T: TableTree>(
             &col_widths,
             spacing_x,
             spacing_y,
+            &cell_padding,
             &mut content_heights,
             &collapsed_borders,
             &mut baseline_shifts,
@@ -346,6 +362,7 @@ pub fn compute_table_layout<T: TableTree>(
             &col_widths,
             spacing_x,
             spacing_y,
+            &cell_padding,
             &mut content_heights,
             &collapsed_borders,
             &mut baseline_shifts,
@@ -360,6 +377,7 @@ pub fn compute_table_layout<T: TableTree>(
             &col_widths,
             spacing_x,
             spacing_y,
+            &cell_padding,
             &mut content_heights,
             &collapsed_borders,
             &mut baseline_shifts,
@@ -410,9 +428,11 @@ pub fn compute_table_layout<T: TableTree>(
         _ => 0.0,
     };
 
-    // Caption: measured like a cell spanning the full table width less its margins; placed
+    // Caption: a block in the table wrapper, measured like a cell at its used width; placed
     // above (default) or below the grid per `caption-side`. Its margins stay inside the
-    // table wrapper box (CSS 2 §17.4), so `caption_height` is the margin-box height.
+    // table wrapper box (CSS 2 §17.4), so `caption_height` is the margin-box height. That box,
+    // as wide as the table's border box, is its containing block: its percentage margins and
+    // padding resolve against it.
     let caption_bottom = model
         .caption
         .map(|cap| matches!(tree.css_length(cap, CssProp::CaptionSide), CssLength::Px(v) if v == 1.0))
@@ -421,13 +441,18 @@ pub fn compute_table_layout<T: TableTree>(
     let caption_margin = model.caption.map_or(BOX_EDGES_ZERO, |cap| {
         read_margin_against(tree, cap, caption_outer_width)
     });
+    let caption_padding = model.caption.map_or(BOX_EDGES_ZERO, |cap| {
+        read_padding_against(tree, cap, caption_outer_width)
+    });
+    let (caption_width, caption_left) = model.caption.map_or((0.0, 0.0), |cap| {
+        caption_box(tree, cap, caption_outer_width, caption_margin, caption_padding)
+    });
     let caption_height = match model.caption {
         Some(cap) => {
             let border = read_border(tree, cap);
-            let padding = read_padding(tree, cap);
-            let inner_w =
-                (caption_outer_width - caption_margin.horizontal() - border.horizontal() - padding.horizontal())
-                    .max(0.0);
+            let padding = caption_padding;
+            tree.set_cell_padding(cap, padding);
+            let inner_w = (caption_width - border.horizontal() - padding.horizontal()).max(0.0);
             let content_h = tree.layout_cell(cap, inner_w);
             let explicit_h = match tree.css_length(cap, CssProp::Height) {
                 CssLength::Px(px) => px,
@@ -532,6 +557,7 @@ pub fn compute_table_layout<T: TableTree>(
                 grid_width,
                 group_y,
                 group_box,
+                cell_padding: &cell_padding,
             };
             place_rows(
                 tree,
@@ -585,17 +611,13 @@ pub fn compute_table_layout<T: TableTree>(
             -caption_edges.top
         };
         let border = read_border(tree, cap);
-        let padding = read_padding(tree, cap);
         tree.set_layout(
             cap,
             CellLayout {
-                position: Point::new(-caption_edges.left + caption_margin.left, y + caption_margin.top),
-                size: Size::new(
-                    (caption_outer_width - caption_margin.horizontal()).max(0.0),
-                    caption_height - caption_margin.vertical(),
-                ),
+                position: Point::new(-caption_edges.left + caption_left, y + caption_margin.top),
+                size: Size::new(caption_width, caption_height - caption_margin.vertical()),
                 border,
-                padding,
+                padding: caption_padding,
                 content_offset_y: 0.0,
             },
         );
@@ -607,6 +629,41 @@ pub fn compute_table_layout<T: TableTree>(
     Ok((table_width, total_height))
 }
 
+/// The caption's border-box width and its left margin, laid out as a block in the table wrapper
+/// box, which is `wrapper_width` wide (CSS 2 §17.4, §10.3.3, §10.4). `margin` has its `auto`
+/// sides as zero; `padding` is resolved against the wrapper. Over-constrained, `margin-right`
+/// gives way.
+fn caption_box<T: TableTree>(
+    tree: &T,
+    cap: T::NodeId,
+    wrapper_width: f64,
+    margin: BoxEdges,
+    padding: BoxEdges,
+) -> (f64, f64) {
+    let edges = read_border(tree, cap).horizontal() + padding.horizontal();
+    let border_box = matches!(tree.css_length(cap, CssProp::BoxSizing), CssLength::Px(v) if v == 1.0);
+    let length =
+        |prop| specified_length(tree, cap, prop, wrapper_width).map(|w| if border_box { w } else { w + edges });
+    let mut width = length(CssProp::Width).unwrap_or(wrapper_width - margin.horizontal());
+    if let Some(max) = length(CssProp::MaxWidth) {
+        width = width.min(max);
+    }
+    if let Some(min) = length(CssProp::MinWidth) {
+        width = width.max(min);
+    }
+    let width = width.max(edges);
+
+    let free = wrapper_width - margin.horizontal() - width;
+    let auto = |prop| tree.css_length(cap, prop) == CssLength::Auto;
+    let left = match (auto(CssProp::MarginLeft), auto(CssProp::MarginRight)) {
+        _ if free <= 0.0 => margin.left,
+        (true, true) => free / 2.0,
+        (true, false) => free,
+        _ => margin.left,
+    };
+    (width, left)
+}
+
 /// A cell, the column it starts in, and the row group and row layers under it.
 type RowLayers<N> = (N, usize, Vec<CellLayer<N>>);
 
@@ -615,7 +672,7 @@ type RowLayers<N> = (N, usize, Vec<CellLayer<N>>);
 ///
 /// The placed tracks (`row_heights`, `col_widths`) are 0 for a collapsed track; the sized ones
 /// are what the tracks were sized to with every track visible.
-struct Placement<'a> {
+struct Placement<'a, N> {
     row_heights: &'a [f64],
     row_y: &'a [f64],
     row_visible: &'a [bool],
@@ -629,6 +686,8 @@ struct Placement<'a> {
     grid_width: f64,
     group_y: f64,
     group_box: (Point, Size),
+    /// Each cell's padding, percentages resolved.
+    cell_padding: &'a HashMap<N, BoxEdges>,
 }
 
 /// Write layouts for every row and cell within one section, and collect each cell's row group
@@ -642,7 +701,7 @@ fn place_rows<T: TableTree>(
     tree: &mut T,
     group: &RowGroup<T::NodeId>,
     grid: &SectionGrid<T::NodeId>,
-    at: &Placement<'_>,
+    at: &Placement<'_, T::NodeId>,
     content_heights: &HashMap<T::NodeId, f64>,
     collapsed_borders: &HashMap<T::NodeId, CollapsedBorders>,
     collapsed_edges: &HashMap<T::NodeId, CellEdges<T::NodeId>>,
@@ -732,7 +791,7 @@ fn place_rows<T: TableTree>(
 fn place_cell<T: TableTree>(
     tree: &mut T,
     cell: &PlacedCell<T::NodeId>,
-    at: &Placement<'_>,
+    at: &Placement<'_, T::NodeId>,
     parent: Point,
     content_heights: &HashMap<T::NodeId, f64>,
     collapsed_borders: &HashMap<T::NodeId, CollapsedBorders>,
@@ -774,7 +833,7 @@ fn place_cell<T: TableTree>(
     };
 
     let border = effective_border(tree, cell.node, collapsed_borders);
-    let padding = read_padding(tree, cell.node);
+    let padding = at.cell_padding.get(&cell.node).copied().unwrap_or_default();
 
     // vertical-align: shift the cell's children down within the free space
     // between its content and its (row-driven) height.
