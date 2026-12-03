@@ -609,3 +609,47 @@ fn an_nbsp_after_a_float_band_split_is_kept() {
         "bbb starts after the NBSP and a space ({space} each): {offset}"
     );
 }
+
+#[test]
+fn an_nbsp_that_starts_a_wrapped_row_is_kept() {
+    // The row ends after "aaaa": the space after it is dropped at the break, and the `&nbsp;` is
+    // content, so it starts the next row and "bbb" comes after it and the space that follows
+    // (css-text-3 §4.1.2). The word splitter cuts both texts into word boxes: the indented one
+    // because of its indent, the other because of the `<b>` beside it.
+    for (style, head) in [("text-indent: 20px", ""), ("", "<b>x</b>")] {
+        let html = |width: f64| {
+            format!(
+                r#"<body style="margin: 0"><div id="block" style="width: {width}px; {style}">{head}aaaa &nbsp; bbb ccc</div></body>"#
+            )
+        };
+        // Where "aaaa" ends and how wide a space is, on one line.
+        let (tree, _, [block]) = lay_out(&html(700.0), ["block"]);
+        let left = border_box(&tree, block).x;
+        let boxes = text_boxes(&tree, block);
+        let aaaa = boxes
+            .iter()
+            .copied()
+            .max_by(|a, b| a.width.total_cmp(&b.width))
+            .expect("aaaa");
+        let space = boxes
+            .iter()
+            .find(|rect| rect.x > aaaa.x)
+            .expect("the space after aaaa")
+            .width;
+        assert!(space > 1.0, "{style}{head}: a space has a width: {space}");
+
+        // Half a space past "aaaa": the `&nbsp;` does not fit after it.
+        let (tree, _, [block]) = lay_out(&html(aaaa.x + aaaa.width - left + 0.5 * space), ["block"]);
+        let left = border_box(&tree, block).x;
+        let first = text_boxes(&tree, block)[0].y;
+        let bbb = text_boxes(&tree, block)
+            .into_iter()
+            .find(|rect| rect.y > first + 0.5 && rect.width > 2.0 * space)
+            .expect("bbb on the second row");
+        let offset = bbb.x - left;
+        assert!(
+            (offset - 2.0 * space).abs() < 0.5,
+            "{style}{head}: bbb starts after the NBSP and a space ({space} each): {offset}"
+        );
+    }
+}

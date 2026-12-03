@@ -669,6 +669,7 @@ type ItemBaseline = (TaffyNodeId, Option<f32>);
 struct BaselineIndex {
     line_boxes: std::collections::HashSet<TaffyNodeId>,
     dom_of: HashMap<TaffyNodeId, DomNodeId>,
+    authored_spaces: HashSet<TaffyNodeId>,
 }
 
 /// What baseline alignment reads besides the taffy tree.
@@ -677,6 +678,8 @@ struct BaselineCtx<'a> {
     line_boxes: &'a std::collections::HashSet<TaffyNodeId>,
     /// The DOM node behind each taffy node that has one, for its computed style.
     dom_of: &'a HashMap<TaffyNodeId, DomNodeId>,
+    /// The `&nbsp;`s the word splitter kept as words of their own: content, never collapsed.
+    authored_spaces: &'a HashSet<TaffyNodeId>,
     doc: &'a dyn PipelineDocument,
 }
 
@@ -1169,6 +1172,11 @@ impl TaffyLayouter {
                 .iter()
                 .filter_map(|(layout_id, taffy_id)| Some((*taffy_id, layout_tree.arena.get(layout_id)?.dom_node_id)))
                 .collect(),
+            authored_spaces: self
+                .authored_spaces
+                .iter()
+                .filter_map(|layout_id| self.layout_taffy_mapping.get(layout_id).copied())
+                .collect(),
         });
         let mut lines = Vec::new();
         let mut markers = Vec::new();
@@ -1207,6 +1215,7 @@ impl TaffyLayouter {
         let ctx = BaselineCtx {
             line_boxes: &index.line_boxes,
             dom_of: &index.dom_of,
+            authored_spaces: &index.authored_spaces,
             doc: &*layout_tree.render_tree.doc,
         };
         let mut changed = false;
@@ -1253,6 +1262,7 @@ impl TaffyLayouter {
         let ctx = BaselineCtx {
             line_boxes: &index.line_boxes,
             dom_of: &index.dom_of,
+            authored_spaces: &index.authored_spaces,
             doc: &*doc,
         };
         let mut moves = Vec::new();
@@ -1338,6 +1348,7 @@ impl TaffyLayouter {
         let ctx = BaselineCtx {
             line_boxes: &index.line_boxes,
             dom_of: &index.dom_of,
+            authored_spaces: &index.authored_spaces,
             doc: &*layout_tree.render_tree.doc,
         };
 
@@ -1411,13 +1422,21 @@ impl TaffyLayouter {
             // no part: a space in a smaller font, moved down to the baseline, made the line taller.
             // That is the space before " (site)" when the site wraps after a long title.
             let space = |item: &TaffyNodeId| matches!(self.tree.get_node_context(*item), Some(TaffyContext::Text(t)) if !t.text.is_empty() && t.text.chars().all(char::is_whitespace));
-            let first = items.iter().take_while(|(item, _)| space(item)).count();
+            // An `&nbsp;` the word splitter kept is content, so the spaces at a row's start end at it.
+            let first = items
+                .iter()
+                .take_while(|(item, _)| space(item) && !ctx.authored_spaces.contains(item))
+                .count();
             let last = items.len() - items.iter().rev().take_while(|(item, _)| space(item)).count();
             // Only a space CSS collapses is removed at a line's start: source whitespace under
             // `white-space: normal`, not an `&nbsp;`, an ideographic space or a preserved one.
             // A collapsed space is drawn as one NBSP, the same as an `&nbsp;`, so the DOM text
-            // behind it decides: an `&nbsp;` of its own has no ASCII whitespace in it.
+            // behind it decides: an `&nbsp;` of its own has no ASCII whitespace in it. In a text
+            // the word splitter cut up, the DOM text has spaces either way; it marked its `&nbsp;`s.
             let collapsible = |item: &TaffyNodeId| {
+                if ctx.authored_spaces.contains(item) {
+                    return false;
+                }
                 let Some(dom) = ctx.dom_of.get(item) else {
                     return false;
                 };
