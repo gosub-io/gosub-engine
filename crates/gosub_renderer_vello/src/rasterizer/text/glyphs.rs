@@ -537,13 +537,15 @@ mod tests {
 
     /// The red in column 40 (in the middle of the word): the first row with any, and how many
     /// rows of it there are, partly covered ones counted by their share. The texture holds
-    /// straight colour, so the share is the alpha of a red pixel.
+    /// straight colour, so the share is the premultiplied red: the alpha where the row is only
+    /// partly covered over nothing, the red where it is over a black glyph stroke, whose rows a
+    /// line-through can cross at a fractional edge.
     fn red_line(pixels: &[[u8; 4]]) -> Option<(usize, f32)> {
         let column: Vec<f32> = (0..60)
             .map(|y| pixels[y * 200 + 40])
             .map(|px| {
-                if px[0] > 200 && px[1] < 60 {
-                    f32::from(px[3]) / 255.0
+                if px[1] < 60 && px[2] < 60 {
+                    f32::from(px[0]) / 255.0 * f32::from(px[3]) / 255.0
                 } else {
                     0.0
                 }

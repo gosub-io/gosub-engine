@@ -860,6 +860,12 @@ mod tests {
         Some((from + top, column.iter().sum()))
     }
 
+    /// The device row `baseline` is painted on at a device pixel ratio of 1: it snaps as
+    /// `baseline_snap` does, halves rounding up. An offset in whole pixels keeps a line on rows.
+    fn snapped(baseline: f64) -> usize {
+        (baseline + 0.5).floor() as usize
+    }
+
     fn red(thickness: Option<f32>, underline_offset: Option<f32>) -> TextDecoration {
         TextDecoration {
             color: Some(Color::from_rgba8(255, 0, 0, 255)),
@@ -890,7 +896,7 @@ mod tests {
         let Some((top, thickness)) = red_line(&pixels) else {
             panic!("no underline");
         };
-        assert_eq!(top, (baseline + 5.0).floor() as usize);
+        assert_eq!(top, snapped(baseline) + 5);
         assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
 
         // A negative offset lifts it above the baseline, into the glyphs.
@@ -898,7 +904,7 @@ mod tests {
         let Some((top, thickness)) = red_line(&pixels) else {
             panic!("no underline");
         };
-        assert_eq!(top, (baseline - 3.0).floor() as usize);
+        assert_eq!(top, snapped(baseline) - 3);
         assert!((thickness - 2.0).abs() < 0.1, "2px thick: {thickness}");
     }
 
@@ -941,7 +947,7 @@ mod tests {
         let Some((top, thickness)) = line(&pixels, 40, 2, from) else {
             panic!("no red underline");
         };
-        assert_eq!(top, (baseline + 5.0).floor() as usize);
+        assert_eq!(top, snapped(baseline) + 5);
         assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
         assert_eq!(
             line(&pixels, 140, 0, from),
