@@ -1701,7 +1701,11 @@ impl TaffyLayouter {
     /// content-box height at that width, or `None` when the cell is unknown or
     /// the compute fails.
     ///
-    /// Captions come through here too, with `is_cell` false, and keep their own `width`.
+    /// Captions come through here too, at the width lattice gives them.
+    ///
+    /// `padding` is the cell's padding as lattice resolved it. Its percentages resolve against
+    /// the table, which taffy, with the cell as the root, cannot see, so it replaces the cell's
+    /// own padding for this compute.
     ///
     /// Measured, the cell's height is auto and so are the percentage heights under it, and the
     /// height returned is its content box. At a final height, percentage heights under it resolve
@@ -1711,7 +1715,7 @@ impl TaffyLayouter {
         layout_tree: &mut LayoutTree,
         cell_layout_id: LayoutElementId,
         border_box_width: f32,
-        is_cell: bool,
+        padding: gosub_lattice::BoxEdges,
         height: CellHeight,
     ) -> Option<f32> {
         let &taffy_id = self.layout_taffy_mapping.get(&cell_layout_id)?;
@@ -1719,39 +1723,40 @@ impl TaffyLayouter {
             let bm = &el.box_model;
             (
                 Coordinate::new(bm.border_box.x, bm.border_box.y),
-                bm.border.top + bm.border.bottom + bm.padding.top + bm.padding.bottom,
+                bm.border.top + bm.border.bottom + padding.top + padding.bottom,
             )
         })?;
 
         // Lattice has settled the cell's width; its own `width` is one of the inputs to that and
         // has done its job. Left in the style, a percentage would resolve a second time, now
         // against the cell itself, since the cell is the root here: `width: 1%` on a 50px cell
-        // made a 0.5px box and squeezed the content to nothing. A caption's width is not one
-        // lattice settles, and its percentage resolves correctly against the table width it is
-        // handed here, so it stays.
+        // made a 0.5px box and squeezed the content to nothing. The same goes for a caption's
+        // width, which lattice resolves against the table wrapper.
         let original = self.tree.style(taffy_id).ok()?.clone();
-        if is_cell {
-            let mut fixed = original.clone();
-            // In the cell's own box-sizing: switching it would also change what its `height`
-            // measures. Taffy resolves the root's percentage padding against `border_box_width`,
-            // so the edges come off that the same way; lattice's content width counts percentage
-            // padding as zero.
-            let width = match original.box_sizing {
-                BoxSizing::ContentBox => {
-                    let basis = Some(border_box_width);
-                    let edges = original.padding.resolve_or_zero(basis, |_, b| b)
-                        + original.border.resolve_or_zero(basis, |_, b| b);
-                    (border_box_width - edges.horizontal_axis_sum()).max(0.0)
-                }
-                BoxSizing::BorderBox => border_box_width,
-            };
-            fixed.size.width = Dimension::length(width);
-            fixed.min_size.width = LengthPercentageAuto::auto();
-            fixed.max_size.width = LengthPercentageAuto::auto();
-            if let Err(e) = self.tree.set_style(taffy_id, fixed) {
-                log::warn!("lattice: cell re-layout failed for {:?}: {:?}", cell_layout_id, e);
-                return None;
+        let mut fixed = original.clone();
+        fixed.padding = taffy::Rect {
+            left: LengthPercentage::length(padding.left as f32),
+            right: LengthPercentage::length(padding.right as f32),
+            top: LengthPercentage::length(padding.top as f32),
+            bottom: LengthPercentage::length(padding.bottom as f32),
+        };
+        // In the cell's own box-sizing: switching it would also change what its `height`
+        // measures.
+        let width = match fixed.box_sizing {
+            BoxSizing::ContentBox => {
+                let basis = Some(border_box_width);
+                let edges =
+                    fixed.padding.resolve_or_zero(basis, |_, b| b) + fixed.border.resolve_or_zero(basis, |_, b| b);
+                (border_box_width - edges.horizontal_axis_sum()).max(0.0)
             }
+            BoxSizing::BorderBox => border_box_width,
+        };
+        fixed.size.width = Dimension::length(width);
+        fixed.min_size.width = LengthPercentageAuto::auto();
+        fixed.max_size.width = LengthPercentageAuto::auto();
+        if let Err(e) = self.tree.set_style(taffy_id, fixed) {
+            log::warn!("lattice: cell re-layout failed for {:?}: {:?}", cell_layout_id, e);
+            return None;
         }
 
         let size = Size {
@@ -1948,13 +1953,15 @@ impl TaffyLayouter {
         saved
     }
 
-    /// Put back the sizes `relayout_cell` set for one compute, from the cell's `original` style
-    /// and the heights `saved` under it. Only those: a baseline shift made meanwhile stays.
+    /// Put back the sizes and padding `relayout_cell` set for one compute, from the cell's
+    /// `original` style and the heights `saved` under it. Only those: a baseline shift made
+    /// meanwhile stays.
     fn restore_cell(&mut self, cell: TaffyNodeId, original: &Style, saved: Vec<(TaffyNodeId, Dimension)>) {
         if let Ok(mut style) = self.tree.style(cell).cloned() {
             style.size = original.size;
             style.min_size.width = original.min_size.width;
             style.max_size = original.max_size;
+            style.padding = original.padding;
             let _ = self.tree.set_style(cell, style);
         }
         for (node, height) in saved {
