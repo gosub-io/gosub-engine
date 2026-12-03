@@ -886,6 +886,15 @@ pub struct InheritedGroup {
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub text_decoration_line: TextDecorationLine,
+    /// `text-decoration-color` of the box the lines come from, which colours them whatever a
+    /// descendant says (css-text-decor-4 §2.3). `currentcolor` is that box's `color`.
+    pub text_decoration_color: Color,
+    /// `text-decoration-thickness` of that box, in px. `None` for `auto` and `from-font`: the
+    /// font's own thickness.
+    pub text_decoration_thickness: Option<f32>,
+    /// `text-underline-offset` of that box, in px below the alphabetic baseline to the top of the
+    /// underline. `None` for `auto`: the font's own position.
+    pub text_underline_offset: Option<f32>,
     pub white_space: WhiteSpace,
     /// `overflow-wrap`, or `word-wrap` where that was the stronger declaration.
     pub overflow_wrap: OverflowWrap,
@@ -1492,6 +1501,9 @@ impl ComputedStyle {
                 text_align: TextAlign::Start,
                 text_transform: TextTransform::None,
                 text_decoration_line: TextDecorationLine::NONE,
+                text_decoration_color: Color::BLACK,
+                text_decoration_thickness: None,
+                text_underline_offset: None,
                 white_space: WhiteSpace::Normal,
                 overflow_wrap: OverflowWrap::Normal,
                 word_break: WordBreak::Normal,
