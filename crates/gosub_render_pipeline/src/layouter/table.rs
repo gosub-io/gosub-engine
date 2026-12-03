@@ -1294,8 +1294,12 @@ impl FlowShifts {
                 if offset != 0.0 {
                     moved.insert(child, offset);
                 }
-                old_lowest = old_lowest.max(old_bottom);
-                new_lowest = new_lowest.max(old_bottom + growth + offset);
+                // An absolutely positioned child takes no room in its parent, so its bottom does
+                // not size the parent (CSS 2 §10.6.3).
+                if !position_is_out_of_flow(&*layout_tree.render_tree.doc, el.dom_node_id) {
+                    old_lowest = old_lowest.max(old_bottom);
+                    new_lowest = new_lowest.max(old_bottom + growth + offset);
+                }
             }
 
             let keeps = layout_tree.arena.get(&parent).is_some_and(&keeps_height);

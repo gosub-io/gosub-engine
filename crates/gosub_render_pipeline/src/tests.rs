@@ -5292,6 +5292,106 @@ mod rendertree_from_engine {
         assert_eq!(ancestor.height, 80.0);
     }
 
+    /// After a table changes height, the block around it is as tall as its in-flow content: an
+    /// absolutely positioned or fixed child takes no room in it (CSS 2 §10.6.3). The collapsed
+    /// table here is 88px in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_out_of_flow_child_does_not_hold_up_a_block_after_a_table_resizes() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+          </style></head><body style="margin: 0">
+          <div id="min" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table id="t" style="position: absolute; top: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="height" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table style="position: absolute; top: 0; height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="div" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 100px; width: 10px"></div>
+          </div>
+          <div id="fixed" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table style="position: fixed; top: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="after" style="height: 5px"></div>
+          <div id="grows" class="p">
+            <table style="height: 100px"><caption>x</caption><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="flex" class="p" style="display: flex">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="grid" class="p" style="display: grid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="bottom" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="pinned" style="position: absolute; bottom: 0; height: 10px; width: 5px"></div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "min", "t", "height", "div", "fixed", "after", "grows", "flex", "grid", "bottom", "pinned",
+        ];
+        let [min, t, height, div, fixed, after, grows, flex, grid, bottom, pinned] = border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(t.height, 100.0, "the min-height table itself");
+        assert_eq!(min.height, 80.0, "beside an abspos min-height table");
+        assert_eq!(height.height, 80.0, "beside an abspos table with a height");
+        assert_eq!(div.height, 80.0, "beside an abspos div");
+        assert_eq!(fixed.height, 80.0, "beside a fixed table");
+        assert_eq!(after.y, 320.0, "what follows moves up with them");
+        assert_eq!(
+            grows.height, 122.0,
+            "a growing table is not hidden by a taller abspos child"
+        );
+        assert_eq!(flex.height, 80.0, "a flex container");
+        assert_eq!(grid.height, 80.0, "a grid container");
+        assert_eq!(pinned.y - bottom.y, 70.0, "a bottom: 0 child sits at the new bottom");
+    }
+
+    /// A block with a definite height keeps it when a table in it shrinks, also when a taller
+    /// absolutely positioned child no longer counts as its lowest child (CSS 2 §10.6.3, §10.5):
+    /// a fixed height, a percentage of one, an absolutely positioned box with a height, and one
+    /// holding an abspos child sized by its insets.
+    #[test]
+    fn a_definite_height_block_keeps_its_height_beside_an_out_of_flow_child() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="fixed" class="p" style="height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div>
+          <div id="outer" style="height: 400px"><div id="percent" class="p" style="height: 50%"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div></div>
+          <div class="p" style="height: 250px"><div id="abs" style="position: absolute; top: 0; height: 200px; width: 100px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div></div>
+          <div id="insets" class="p" style="height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table><div style="position: absolute; top: 0; bottom: 0; width: 5px"></div></div>
+        </body></html>"#;
+        let ids = ["fixed", "outer", "percent", "abs", "insets"];
+        let [fixed, outer, percent, abs, insets] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(fixed.height, 200.0, "a fixed height");
+        assert_eq!(percent.height, 200.0, "a percentage of a fixed height");
+        assert_eq!(outer.height, 400.0, "and the block around it");
+        assert_eq!(abs.height, 200.0, "an absolutely positioned box with a height");
+        assert_eq!(insets.height, 200.0, "holding an abspos child sized by its insets");
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {
