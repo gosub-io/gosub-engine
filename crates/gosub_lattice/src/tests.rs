@@ -2429,7 +2429,7 @@ mod layout_tests {
 
     /// A caption belongs to the wrapper around the table box, so under the separated model it
     /// is placed out past the table's own border and padding (positions are relative to the
-    /// table's content box) and is as wide as the table's border box.
+    /// table's content box), and with an auto width it is as wide as the table's border box.
     #[test]
     fn a_caption_sits_outside_the_tables_border_and_padding() {
         let layout = |bottom: bool| {
@@ -2459,6 +2459,68 @@ mod layout_tests {
         let (_, _, cap) = layout(true);
         assert_approx!(cap.1, 27.0, "below the grid, its padding and its border");
         assert_approx!(cap.2, 114.0, "the table's border-box width");
+    }
+
+    /// A caption with a `width` gets a box that wide plus its own border and padding, at the
+    /// wrapper's left edge, and is measured at that width; the grid does not follow it. The
+    /// wrapper is the table's 114px border box (a 100px grid, border 4, padding 3).
+    #[test]
+    fn a_caption_box_takes_its_own_width() {
+        // (table width, caption x, caption width, width the caption was measured at)
+        let layout = |collapse: bool, style: &dyn Fn(&mut MockTree, u32)| {
+            let mut tree = MockTree::new(0.0, 0.0);
+            tree.collapse = collapse;
+            let root = tree.alloc(TableRole::Table, None, 1, 1, None, None, 4.0, 3.0);
+            let cap = tree.alloc(
+                TableRole::Caption,
+                Some("cap".into()),
+                1,
+                1,
+                Some(40.0),
+                Some(30.0),
+                1.0,
+                2.0,
+            );
+            style(&mut tree, cap);
+            tree.add_child(root, cap);
+            let body = tree.alloc(TableRole::RowGroup, None, 1, 1, None, None, 0.0, 0.0);
+            tree.add_child(root, body);
+            let row = tree.alloc(TableRole::Row, None, 1, 1, None, None, 0.0, 0.0);
+            tree.add_child(body, row);
+            let a = tree.alloc_cell(cell("a").content_width(100.0).content_height(20.0).padding(0.0));
+            tree.add_child(row, a);
+            let (w, _) = compute_table_layout(&mut tree, root, 400.0, None).expect("layout");
+            let measured = tree.measured_widths.get(&cap).copied().expect("caption measured");
+            let cap = tree.layout(cap).expect("caption laid out");
+            (w, cap.position.x, cap.size.width, measured)
+        };
+
+        let (w, x, width, measured) = layout(false, &|_, _| {});
+        assert_approx!(w, 100.0, "grid width");
+        assert_approx!(x, -7.0, "at the left of the table's border box");
+        assert_approx!(width, 46.0, "40 plus its border and padding");
+        assert_approx!(measured, 40.0, "measured at its own width");
+
+        let (_, x, width, measured) = layout(true, &|_, _| {});
+        assert_approx!(x, 0.0, "collapsed: at the table's border edge");
+        assert_approx!(width, 46.0, "collapsed: 40 plus its border and padding");
+        assert_approx!(measured, 40.0, "collapsed: measured at its own width");
+
+        let (_, _, width, measured) = layout(false, &|tree, cap| tree.set_border_box(cap));
+        assert_approx!(width, 40.0, "border-box: the width is the border box");
+        assert_approx!(measured, 34.0, "border-box: less its border and padding");
+
+        let (_, _, width, measured) = layout(false, &|tree, cap| tree.set_width_pct(cap, 50.0));
+        assert_approx!(width, 63.0, "50% of the 114px wrapper plus border and padding");
+        assert_approx!(measured, 57.0, "50% of the wrapper");
+
+        // Percentage padding is of the wrapper too, and adds to the box like pixel padding.
+        let (_, _, width, measured) = layout(false, &|tree, cap| {
+            tree.set_padding_pct(cap, Side::Left, 10.0);
+            tree.set_padding_pct(cap, Side::Right, 10.0);
+        });
+        assert_approx!(width, 64.8, "40 + 2 x 11.4 padding + 2 x 1 border");
+        assert_approx!(measured, 40.0, "padding: measured at its own width");
     }
 
     // A table's specified height. Every expectation below is what Chromium lays out for the
@@ -2641,5 +2703,103 @@ mod layout_tests {
         let (rows, _) = row_heights_and_height(&mut tree, root);
         assert_approx!(rows[0], 100.0, "first row");
         assert_approx!(rows[1], 100.0, "second row");
+    }
+
+    // A cell's percentage padding is of the grid's width, not of the cell's: the columns and the
+    // gutter between them, without the gutters at the table's edges. 10% of 180 is 18 for an 85px
+    // cell. It sizes the row, places the content and is handed to the implementor.
+    #[test]
+    fn a_cells_percentage_padding_is_of_the_grid() {
+        let (mut tree, root) = MockTable::new(200.0)
+            .width(200.0)
+            .fixed()
+            .spacing(10.0, 0.0)
+            .body_row(vec![
+                cell("a").padding(0.0),
+                cell("b").padding(0.0).content_height(10.0),
+            ])
+            .into_tree();
+        let b = tree.nodes_with_role(TableRole::Cell)[1];
+        tree.set_padding_pct(b, Side::Left, 10.0);
+        tree.set_padding_pct(b, Side::Top, 5.0);
+
+        compute_table_layout(&mut tree, root, 200.0, None).expect("layout");
+
+        let layout = tree.layout(b).expect("cell b");
+        assert_approx!(layout.size.width, 85.0, "cell width");
+        assert_approx!(layout.padding.left, 18.0, "left padding");
+        assert_approx!(layout.padding.top, 9.0, "top padding");
+        assert_approx!(layout.size.height, 19.0, "content and top padding");
+        let reported = tree.cell_padding.get(&b).expect("padding reported");
+        assert_approx!(reported.left, 18.0, "reported left padding");
+        assert_approx!(reported.top, 9.0, "reported top padding");
+    }
+
+    // An auto table's columns are sized before the grid width is known, so the percentage adds
+    // nothing to them; once the width is there it resolves against it.
+    #[test]
+    fn a_cells_percentage_padding_is_not_in_its_intrinsic_width() {
+        let (mut tree, root) = MockTable::new(1000.0)
+            .spacing(0.0, 0.0)
+            .body_row(vec![cell("a").padding(0.0).content_width(50.0).min_content_width(50.0)])
+            .into_tree();
+        let a = tree.nodes_with_role(TableRole::Cell)[0];
+        tree.set_padding_pct(a, Side::Left, 50.0);
+
+        let (w, _) = compute_table_layout(&mut tree, root, 1000.0, None).expect("layout");
+
+        assert_approx!(w, 50.0, "table width from the content alone");
+        assert_approx!(tree.layout(a).expect("cell").padding.left, 25.0, "50% of 50");
+    }
+
+    // A caption's percentage padding is of the table's border box, which its margins are not
+    // taken off: 10% of 100 is 10, and it adds to the caption's height.
+    #[test]
+    fn a_captions_percentage_padding_is_of_the_table() {
+        let (mut tree, root) = MockTable::new(100.0)
+            .width(100.0)
+            .spacing(0.0, 0.0)
+            .caption(20.0, false)
+            .caption_margin(5.0)
+            .body_row(vec![cell("a").height(10.0).padding(0.0)])
+            .into_tree();
+        let caption = tree.nodes_with_role(TableRole::Caption)[0];
+        tree.set_padding_pct(caption, Side::Top, 10.0);
+        tree.set_padding_pct(caption, Side::Left, 10.0);
+
+        let (_, total_h) = compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
+
+        let cap = tree.layout(caption).expect("caption");
+        assert_approx!(cap.padding.top, 10.0, "top padding");
+        assert_approx!(cap.padding.left, 10.0, "left padding");
+        assert_approx!(cap.size.height, 30.0, "content and top padding");
+        assert_approx!(total_h, 50.0, "5 + 30 + 5 + 10");
+        let reported = tree.cell_padding.get(&caption).expect("padding reported");
+        assert_approx!(reported.left, 10.0, "reported left padding");
+    }
+
+    // The table's own border and padding are part of the box a caption's percentages are of: 10%
+    // of a 114px border box around a 100px grid is 11.4.
+    #[test]
+    fn a_captions_percentage_padding_counts_the_tables_border_and_padding() {
+        let mut tree = MockTree::new(0.0, 0.0);
+        let root = tree.alloc(TableRole::Table, None, 1, 1, None, None, 4.0, 3.0);
+        let cap = tree.alloc(TableRole::Caption, Some("cap".into()), 1, 1, None, None, 0.0, 0.0);
+        tree.add_child(root, cap);
+        tree.caption_bottom = true;
+        let body = tree.alloc(TableRole::RowGroup, None, 1, 1, None, None, 0.0, 0.0);
+        tree.add_child(root, body);
+        let row = tree.alloc(TableRole::Row, None, 1, 1, None, None, 0.0, 0.0);
+        tree.add_child(body, row);
+        let a = tree.alloc_cell(cell("a").content_width(100.0).content_height(20.0).padding(0.0));
+        tree.add_child(row, a);
+        tree.set_padding_pct(cap, Side::Left, 10.0);
+
+        let (w, _) = compute_table_layout(&mut tree, root, 400.0, None).expect("layout");
+
+        assert_approx!(w, 100.0, "grid width");
+        let layout = tree.layout(cap).expect("caption laid out");
+        assert_approx!(layout.size.width, 114.0, "the table's border-box width");
+        assert_approx!(layout.padding.left, 11.4, "10% of the border box");
     }
 }
