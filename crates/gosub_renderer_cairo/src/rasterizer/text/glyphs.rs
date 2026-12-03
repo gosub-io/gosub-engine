@@ -11,6 +11,7 @@ use crate::rasterizer::shadow::{blur_alpha, intersect};
 use cairo::{Antialias, Context, Error, FontOptions, Format, Glyph, HintMetrics, HintStyle, ImageSurface};
 use gosub_render_pipeline::common::geo::Rect;
 use gosub_render_pipeline::common::media::MediaStore;
+use gosub_render_pipeline::painter::commands::color::Color;
 use gosub_render_pipeline::painter::commands::shadow::blur_reach;
 use gosub_render_pipeline::painter::commands::text::{Text, TextShadow};
 use gosub_render_pipeline::tiler::Tile;
@@ -105,7 +106,8 @@ pub(crate) fn do_paint_text(
     }
 
     set_brush(cr, &cmd.brush, cmd.rect, media_store);
-    let painted = draw_runs(cr, cmd, 0.0, 0.0);
+    // The lines take their own colour when the decorating box gives one; a shadow's do not.
+    let painted = draw_runs(cr, cmd, cmd.decoration.color.as_ref(), dpr, 0.0, 0.0);
 
     // Restored whatever happened: the context is shared with the rest of the tile.
     cr.restore()?;
@@ -123,8 +125,10 @@ fn set_font_options(cr: &Context) {
     }
 }
 
-/// The glyph runs and their decorations, moved by (`dx`, `dy`), in the current source.
-fn draw_runs(cr: &Context, cmd: &Text, dx: f64, dy: f64) -> Result<(), Error> {
+/// The glyph runs and their decorations, moved by (`dx`, `dy`), in the current source; the
+/// decorations in `line_color` when there is one.
+fn draw_runs(cr: &Context, cmd: &Text, line_color: Option<&Color>, dpr: f64, dx: f64, dy: f64) -> Result<(), Error> {
+    let device_px = (1.0 / dpr) as f32;
     let (x, y) = (cmd.rect.x + dx, cmd.rect.y + dy);
     for run in &cmd.shaped.runs {
         let Some(face) = cairo_face_for(&run.font.blob) else {
@@ -149,21 +153,29 @@ fn draw_runs(cr: &Context, cmd: &Text, dx: f64, dy: f64) -> Result<(), Error> {
             cr.show_glyphs(&glyphs)?;
         }
 
-        // Text decorations: a filled rect per run, using the run font's own metrics.
-        let decoration = |offset: f32, size: f32| -> Result<(), Error> {
+        // Text decorations: a filled rect per run, placed by `cmd.decoration` or the run font's
+        // own metrics, in the decoration colour or the text's.
+        let decoration = |(offset, size): (f32, f32)| -> Result<(), Error> {
             cr.rectangle(
                 x + run.x as f64,
                 y + (run.baseline + offset) as f64,
                 run.width as f64,
-                size.max(1.0) as f64,
+                size as f64,
             );
-            cr.fill()
+            let Some(c) = line_color else {
+                return cr.fill();
+            };
+            cr.save()?;
+            cr.set_source_rgba(f64::from(c.r()), f64::from(c.g()), f64::from(c.b()), f64::from(c.a()));
+            let filled = cr.fill();
+            cr.restore()?;
+            filled
         };
         if cmd.font_info.underline {
-            decoration(run.metrics.underline_offset, run.metrics.underline_size)?;
+            decoration(cmd.decoration.underline(&run.metrics, device_px))?;
         }
         if cmd.font_info.line_through {
-            decoration(run.metrics.strikethrough_offset, run.metrics.strikethrough_size)?;
+            decoration(cmd.decoration.line_through(&run.metrics, device_px))?;
         }
     }
     Ok(())
@@ -212,7 +224,7 @@ fn paint_shadow(cr: &Context, tile: &Tile, cmd: &Text, shadow: &TextShadow, dpr:
         m.translate(-area.x, -area.y);
         set_font_options(&m);
         m.set_source_rgba(0.0, 0.0, 0.0, 1.0);
-        draw_runs(&m, cmd, shadow.offset_x, shadow.offset_y)?;
+        draw_runs(&m, cmd, None, dpr, shadow.offset_x, shadow.offset_y)?;
     }
     mask.flush();
     if sigma > 0.0 {
@@ -233,6 +245,7 @@ mod tests {
     use gosub_render_pipeline::common::geo::Rect as GeoRect;
     use gosub_render_pipeline::painter::commands::brush::Brush;
     use gosub_render_pipeline::painter::commands::color::Color;
+    use gosub_render_pipeline::painter::commands::text::TextDecoration;
 
     /// End-to-end paint through the generic glyph path: shape with the Pango font system, paint
     /// the carried runs via FreeType + `show_glyphs`, and assert dark pixels landed.
@@ -763,6 +776,200 @@ mod tests {
     #[test]
     fn underline_moves_with_snapped_fractional_baseline() {
         assert_fractional_baseline_is_a_row_shift(1.0, true);
+    }
+
+    /// "Hello" in black, 24px sans-serif, at (10, 10), with the lines in `lines` (underline,
+    /// line-through) drawn as `decoration` says, on a clear 200x60 surface. The premultiplied
+    /// BGRA bytes of each pixel, row by row, and the baseline's y on the surface. `None` if cairo
+    /// fails.
+    fn paint_decorated(lines: (bool, bool), decoration: TextDecoration) -> Option<(Vec<[u8; 4]>, f64)> {
+        paint_lines(lines, decoration, vec![], 1.0)
+    }
+
+    /// [`paint_decorated`] with `shadows`.
+    fn paint_lines(
+        lines: (bool, bool),
+        decoration: TextDecoration,
+        shadows: Vec<TextShadow>,
+        dpr: f64,
+    ) -> Option<(Vec<[u8; 4]>, f64)> {
+        let mut fs = PangoFontSystem::new();
+        let font_info = FontInfo {
+            family: "sans-serif".to_string(),
+            size: 24.0,
+            weight: 400,
+            width: 100,
+            slant: 0,
+            line_height: Some(28.0),
+            letter_spacing: 0.0,
+            alignment: FontAlignment::Start,
+            underline: lines.0,
+            line_through: lines.1,
+            word_break: gosub_interface::style::WordBreak::Normal,
+            overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+        };
+        let mut style = TextStyle::new("sans-serif", 24.0);
+        style.line_height = Some(28.0);
+        style.max_width = Some(180.0);
+        let shaped = std::sync::Arc::new(fs.shape("Hello", &style));
+        let baseline = 10.0 + f64::from(shaped.runs.first()?.baseline);
+        let cmd = Text::new(
+            GeoRect::new(10.0, 10.0, 180.0, 40.0),
+            "Hello",
+            &font_info,
+            Brush::Solid(Color::BLACK),
+            180.0,
+            shaped,
+        )
+        .with_decoration(decoration)
+        .with_shadows(shadows.into());
+        let tile = Tile {
+            id: gosub_render_pipeline::tiler::TileId::new(0),
+            layer_id: gosub_render_pipeline::layering::layer::LayerId::new(0),
+            elements: Vec::new(),
+            texture_id: None,
+            state: gosub_render_pipeline::tiler::TileState::Dirty,
+            rect: GeoRect::new(0.0, 0.0, 200.0, 60.0),
+            bgcolor: None,
+        };
+        let (w, h) = ((200.0 * dpr) as i32, (60.0 * dpr) as i32);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
+        let cr = Context::new(&surface).ok()?;
+        cr.scale(dpr, dpr);
+        do_paint_text(&cr, &tile, &cmd, &MediaStore::new(), dpr).ok()?;
+        drop(cr);
+        let mut surface = surface;
+        surface.flush();
+        let data = surface.data().ok()?;
+        Some((data.as_chunks::<4>().0.to_vec(), baseline))
+    }
+
+    /// The red in column 40 (in the middle of the word): the first row with any, and how many
+    /// rows of it there are, partly covered ones counted by their share. The glyphs are black, so
+    /// all the red is the decoration's.
+    fn red_line(pixels: &[[u8; 4]]) -> Option<(usize, f32)> {
+        line(pixels, 40, 2, 0)
+    }
+
+    /// The same for `channel` (0 blue, 2 red) in column `x`, from row `from` down.
+    fn line(pixels: &[[u8; 4]], x: usize, channel: usize, from: usize) -> Option<(usize, f32)> {
+        let column: Vec<f32> = (from..60)
+            .map(|y| f32::from(pixels[y * 200 + x][channel]) / 255.0)
+            .collect();
+        let top = column.iter().position(|&share| share > 0.0)?;
+        Some((from + top, column.iter().sum()))
+    }
+
+    /// The device row `baseline` is painted on at a device pixel ratio of 1: it snaps as
+    /// `baseline_snap` does, halves rounding up. An offset in whole pixels keeps a line on rows.
+    fn snapped(baseline: f64) -> usize {
+        (baseline + 0.5).floor() as usize
+    }
+
+    fn red(thickness: Option<f32>, underline_offset: Option<f32>) -> TextDecoration {
+        TextDecoration {
+            color: Some(Color::from_rgba8(255, 0, 0, 255)),
+            thickness,
+            underline_offset,
+        }
+    }
+
+    #[test]
+    fn decorations_are_painted_in_their_own_colour() {
+        let paint = |lines, decoration| paint_decorated(lines, decoration).unwrap_or_else(|| panic!("painting failed"));
+        let (pixels, _) = paint((true, true), red(None, None));
+        // Red at any coverage: a line thinner than a pixel is spread over two rows.
+        let is_red = |px: &&[u8; 4]| px[2] > 100 && px[1] < 30 && px[0] < 30;
+        assert!(pixels.iter().filter(is_red).count() > 60, "red lines");
+        let dark = |px: &&[u8; 4]| px[3] > 200 && px[0] < 60 && px[1] < 60 && px[2] < 60;
+        assert!(pixels.iter().filter(dark).count() > 20, "black glyphs");
+
+        // Without a colour of their own they are the text's.
+        let (pixels, _) = paint((true, true), TextDecoration::default());
+        assert_eq!(pixels.iter().filter(is_red).count(), 0);
+    }
+
+    #[test]
+    fn the_underline_is_as_thick_as_asked_and_offset_from_the_baseline() {
+        let paint = |lines, decoration| paint_decorated(lines, decoration).unwrap_or_else(|| panic!("painting failed"));
+        let (pixels, baseline) = paint((true, false), red(Some(6.0), Some(5.0)));
+        let Some((top, thickness)) = red_line(&pixels) else {
+            panic!("no underline");
+        };
+        assert_eq!(top, snapped(baseline) + 5);
+        assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
+
+        // A negative offset lifts it above the baseline, into the glyphs.
+        let (pixels, baseline) = paint((true, false), red(Some(2.0), Some(-3.0)));
+        let Some((top, thickness)) = red_line(&pixels) else {
+            panic!("no underline");
+        };
+        assert_eq!(top, snapped(baseline) - 3);
+        assert!((thickness - 2.0).abs() < 0.1, "2px thick: {thickness}");
+    }
+
+    /// The offset moves the underline only; the thickness is the line-through's too, around the
+    /// centre the font gives it.
+    #[test]
+    fn the_line_through_takes_the_thickness_but_not_the_offset() {
+        let paint = |lines, decoration| paint_decorated(lines, decoration).unwrap_or_else(|| panic!("painting failed"));
+        let (font, _) = paint((false, true), red(None, None));
+        let (offset, _) = paint((false, true), red(None, Some(12.0)));
+        assert_eq!(red_line(&font), red_line(&offset));
+
+        let (thick, _) = paint((false, true), red(Some(4.0), None));
+        let (Some((font_top, font_thickness)), Some((top, thickness))) = (red_line(&font), red_line(&thick)) else {
+            panic!("no line-through");
+        };
+        assert!((thickness - 4.0).abs() < 0.1, "4px thick: {thickness}");
+        let centre = |top: usize, thickness: f32| top as f32 + thickness / 2.0;
+        assert!(
+            (centre(top, thickness) - centre(font_top, font_thickness)).abs() <= 1.0,
+            "centred where the font's is"
+        );
+    }
+
+    /// A shadow draws the lines where the text draws them, as thick, but in the shadow colour:
+    /// here a blue shadow 100px to the right of a red 6px underline 5px below the baseline.
+    #[test]
+    fn a_shadows_lines_are_placed_as_the_texts_in_the_shadow_colour() {
+        let shadow = TextShadow {
+            offset_x: 100.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            color: Color::from_rgba8(0, 0, 255, 255),
+        };
+        let Some((pixels, baseline)) = paint_lines((true, false), red(Some(6.0), Some(5.0)), vec![shadow], 1.0) else {
+            panic!("painting failed");
+        };
+        // Below the glyphs, which are shadowed too.
+        let from = baseline.floor() as usize + 2;
+        let Some((top, thickness)) = line(&pixels, 40, 2, from) else {
+            panic!("no red underline");
+        };
+        assert_eq!(top, snapped(baseline) + 5);
+        assert!((thickness - 6.0).abs() < 0.1, "6px thick: {thickness}");
+        assert_eq!(
+            line(&pixels, 140, 0, from),
+            Some((top, thickness)),
+            "the shadow's, in blue"
+        );
+        assert_eq!(line(&pixels, 140, 2, from), None, "no red in the shadow");
+    }
+
+    /// At 2x a thickness of half a px is one device row, not the two a px floor gave; 6px is 12.
+    #[test]
+    fn a_thin_line_is_one_device_pixel_at_2x() {
+        let rows = |thickness| -> f32 {
+            let Some((pixels, _)) = paint_lines((true, false), red(Some(thickness), Some(5.0)), vec![], 2.0) else {
+                panic!("painting failed");
+            };
+            (0..120).map(|y| f32::from(pixels[y * 400 + 80][2]) / 255.0).sum()
+        };
+        let thin = rows(0.5);
+        assert!((thin - 1.0).abs() < 0.1, "one device row: {thin}");
+        let thick = rows(6.0);
+        assert!((thick - 12.0).abs() < 0.1, "twelve device rows: {thick}");
     }
 }
 
