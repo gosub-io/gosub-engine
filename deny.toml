@@ -21,10 +21,6 @@ ignore = [
     # updates its wayland-scanner dependency.
     "RUSTSEC-2026-0194", # quick-xml quadratic duplicate-attribute check (no untrusted input)
     "RUSTSEC-2026-0195", # quick-xml unbounded namespace allocation (no untrusted input)
-    # `chrono` is unmaintained and no release fixes that. The engine no longer uses it; only
-    # gosub-sonar 0.17 still pulls it in. Sonar main has moved to `time` (sonar #240): drop this
-    # once a sonar release with that change is in.
-    "RUSTSEC-2026-0543", # chrono unmaintained
 ]
 
 [licenses]
