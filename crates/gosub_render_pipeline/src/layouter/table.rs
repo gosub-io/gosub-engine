@@ -1795,7 +1795,7 @@ mod tests {
             table,
             dom_to_layout[&table],
             false,
-            Some(viewport.width),
+            Some(viewport),
             &mut HashSet::new(),
             &mut FlowShifts::default(),
             &mut HashMap::new(),
