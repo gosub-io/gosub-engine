@@ -25,6 +25,26 @@ fn specified_length<T: TableTree>(tree: &T, node: T::NodeId, prop: CssProp, basi
     }
 }
 
+/// The table's specified height, before its own edges come off: `height` (`auto` as 0), capped by
+/// `max-height` and then floored by `min-height`, so the minimum wins (CSS 2 §10.7). Percentages
+/// are of `basis`, the containing block's height; without one they count as `auto` and `none`, and
+/// a percentage `min-height` as 0.
+fn specified_table_height<T: TableTree>(tree: &T, table: T::NodeId, basis: Option<f64>) -> f64 {
+    let length = |prop| match tree.css_length(table, prop) {
+        CssLength::Px(h) => Some(h),
+        CssLength::Percent(p) => basis.map(|basis| p / 100.0 * basis),
+        _ => None,
+    };
+    let mut h = length(CssProp::Height).unwrap_or(0.0);
+    if let Some(max) = length(CssProp::MaxHeight) {
+        h = h.min(max);
+    }
+    if let Some(min) = length(CssProp::MinHeight) {
+        h = h.max(min);
+    }
+    h
+}
+
 /// Entry point for the CSS table layout algorithm.
 ///
 /// Reads the table structure from `tree` starting at `table_node`, computes
@@ -34,11 +54,14 @@ fn specified_length<T: TableTree>(tree: &T, node: T::NodeId, prop: CssProp, basi
 /// Returns `(content_width, content_height)` - the border-box size that the
 /// table occupies.  The caller is responsible for writing the table node's own
 /// layout (its position in the surrounding flow).
+///
+/// `available_height` is the containing block's height when it is definite, which percentage
+/// heights on the table resolve against; `None` makes them count as `auto` (CSS 2 §10.5).
 pub fn compute_table_layout<T: TableTree>(
     tree: &mut T,
     table_node: T::NodeId,
     available_width: f64,
-    _available_height: Option<f64>,
+    available_height: Option<f64>,
 ) -> Result<(f64, f64)> {
     let model = build_model(tree, table_node);
     let collapse = model.border_collapse == BorderCollapse::Collapse;
@@ -111,10 +134,7 @@ pub fn compute_table_layout<T: TableTree>(
             w = w.max(min);
         }
         let w = (w - own_edges_x).max(0.0);
-        let h = match tree.css_length(table_node, CssProp::Height) {
-            CssLength::Px(h) => (h - own_edges_y).max(0.0),
-            _ => 0.0,
-        };
+        let h = (specified_table_height(tree, table_node, available_height) - own_edges_y).max(0.0);
         return Ok((w, h));
     }
 
@@ -365,8 +385,8 @@ pub fn compute_table_layout<T: TableTree>(
     } else {
         own_edges_y
     };
-    let unplaced_height = match tree.css_length(table_node, CssProp::Height) {
-        CssLength::Px(h) => {
+    let unplaced_height = match specified_table_height(tree, table_node, available_height) {
+        h if h > 0.0 => {
             let mut sections: Vec<SectionRows<'_, T::NodeId>> = header_grids
                 .iter()
                 .zip(header_heights.iter_mut())

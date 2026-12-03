@@ -2629,6 +2629,76 @@ mod layout_tests {
         assert_approx!(rows[2], 50.0, "half the rest");
     }
 
+    /// A percentage `height` on the table is of the containing block's height the caller passes,
+    /// and counts as `auto` when the caller has none (CSS 2 §10.5).
+    #[test]
+    fn a_percentage_table_height_needs_a_containing_block_height() {
+        let (mut tree, root) = table_with_rows(vec![(None, vec![line("a")])]);
+        tree.set_height_pct(root, 50.0);
+        let (_, h) = compute_table_layout(&mut tree, root, 100.0, Some(300.0)).expect("layout");
+        assert_approx!(h, 150.0, "50% of 300");
+
+        let (mut tree, root) = table_with_rows(vec![(None, vec![line("a")])]);
+        tree.set_height_pct(root, 50.0);
+        let (_, h) = compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
+        assert_approx!(h, 10.0, "auto: the row's content");
+    }
+
+    /// `max-height` caps the table's specified height and `min-height` floors it after, so the
+    /// minimum wins; neither takes the grid below its rows (CSS 2 §10.7). Without a containing
+    /// block height a percentage `min-height` is 0 and a percentage `max-height` is `none`.
+    #[test]
+    fn min_and_max_height_clamp_the_tables_height() {
+        use crate::types::CssLength;
+
+        let height = |h: Option<f64>, min: Option<CssLength>, max: Option<CssLength>, basis| {
+            let (mut tree, root) = table_with_rows(vec![(None, vec![line("a")])]);
+            if let Some(h) = h {
+                tree.set_height(root, h);
+            }
+            if let Some(min) = min {
+                tree.set_min_height(root, min);
+            }
+            if let Some(max) = max {
+                tree.set_max_height(root, max);
+            }
+            compute_table_layout(&mut tree, root, 100.0, basis).expect("layout").1
+        };
+        let (px, pct) = (CssLength::Px, CssLength::Percent);
+        assert_approx!(
+            height(None, Some(px(50.0)), None, None),
+            50.0,
+            "min-height grows the rows"
+        );
+        assert_approx!(
+            height(Some(80.0), None, Some(px(40.0)), None),
+            40.0,
+            "max-height caps height"
+        );
+        assert_approx!(height(None, None, Some(px(0.0)), None), 10.0, "but not below the rows");
+        assert_approx!(
+            height(None, Some(px(60.0)), Some(px(30.0)), None),
+            60.0,
+            "min wins over max"
+        );
+        assert_approx!(height(None, Some(pct(50.0)), None, Some(200.0)), 100.0, "50% of 200");
+        assert_approx!(
+            height(None, Some(pct(50.0)), None, None),
+            10.0,
+            "no basis: min-height 0"
+        );
+        assert_approx!(
+            height(Some(80.0), None, Some(pct(50.0)), None),
+            80.0,
+            "no basis: max-height none"
+        );
+
+        let (mut tree, root) = table_with_rows(vec![]);
+        tree.set_min_height(root, CssLength::Px(40.0));
+        let (_, h) = compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
+        assert_approx!(h, 40.0, "a table without rows too");
+    }
+
     #[test]
     fn a_border_box_tables_height_loses_its_edges_and_gutters() {
         let mut tree = MockTree::new(0.0, 4.0);

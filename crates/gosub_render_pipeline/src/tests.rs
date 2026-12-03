@@ -5111,6 +5111,209 @@ mod rendertree_from_engine {
         assert_eq!(empty.width, 100.0, "min-width floors a table with no rows too");
     }
 
+    /// `min-height` floors a table's height and `max-height` caps its specified height, never
+    /// below the rows; the minimum wins over the maximum (CSS 2 §10.7, css-tables-3 §3.10.1). The
+    /// user-agent sheet makes a table `border-box`, so its border and padding are inside them.
+    #[test]
+    fn min_and_max_height_clamp_a_table() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; border: 1px solid; padding: 5px; }
+            td { padding: 0; }
+            td div { width: 10px; height: 5px; }
+          </style></head><body style="margin: 0">
+          <table id="min" style="min-height: 312px"><tr><td><div></div></td></tr></table>
+          <table id="cap" style="height: 200px; max-height: 100px"><tr><td><div></div></td></tr></table>
+          <table id="content" style="max-height: 0"><tr><td><div></div></td></tr></table>
+          <table id="wins" style="min-height: 80px; max-height: 40px"><tr><td><div></div></td></tr></table>
+          <table id="contentbox" style="box-sizing: content-box; min-height: 50px"><tr><td><div></div></td></tr></table>
+          <table id="collapse" style="border-collapse: collapse; padding: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          <table id="caption" style="min-height: 100px"><caption id="text">x</caption><tr><td><div></div></td></tr></table>
+          <table id="empty" style="min-height: 40px"></table>
+        </body></html>"#;
+        let ids = [
+            "min",
+            "cap",
+            "content",
+            "wins",
+            "contentbox",
+            "collapse",
+            "caption",
+            "text",
+            "empty",
+        ];
+        let [min, cap, content, wins, contentbox, collapse, caption, text, empty] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(min.height, 312.0, "min-height grows the table");
+        assert_eq!(cap.height, 100.0, "max-height caps a larger height");
+        assert_eq!(content.height, 17.0, "max-height cannot shrink the rows");
+        assert_eq!(wins.height, 80.0, "min-height wins over max-height");
+        assert_eq!(
+            contentbox.height, 62.0,
+            "content-box: 50px of grid inside 12px of edges"
+        );
+        assert_eq!(collapse.height, 100.0, "collapsed: the border halves are inside it");
+        assert_eq!(caption.height, 100.0, "the caption is outside the table box");
+        assert!(text.height > 0.0, "the caption keeps its own height, got {text:?}");
+        assert_eq!(empty.height, 40.0, "min-height floors a table with no rows too");
+    }
+
+    /// A percentage `height`, `min-height` or `max-height` on a table is of its containing block's
+    /// height when that does not depend on content, and counts as `auto` (`min-height` as 0,
+    /// `max-height` as `none`) when it does (CSS 2 §10.5, §10.7).
+    #[test]
+    fn a_tables_percentage_height_resolves_against_a_definite_containing_block() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 100px"><table id="empty" style="width: 100px; height: 100%; padding-bottom: 35px"></table></div>
+          <div style="height: 65px"><div id="div" style="display: table; width: 100px; height: 100%; padding-bottom: 35px"></div></div>
+          <div style="height: 200px"><table id="rows" style="height: 50%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 624px"><table id="min" style="min-height: 50%; max-height: 40px"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 300px"><div style="height: 50%"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></div></div>
+          <div><table id="auto" style="height: 100%; min-height: 50%"><tr><td><div></div></td></tr></table></div>
+          <div><table id="max" style="height: 200px; max-height: 50%"><tr><td><div></div></td></tr></table></div>
+        </body></html>"#;
+        let ids = ["empty", "div", "rows", "min", "chain", "auto", "max"];
+        let [empty, div, rows, min, chain, auto, max] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(empty.height, 100.0, "border-box: 100% of 100px, padding inside");
+        assert_eq!(div.height, 100.0, "content-box: 100% of 65px, padding outside");
+        assert_eq!(rows.height, 100.0, "50% of 200px");
+        assert_eq!(min.height, 312.0, "min-height 50% of 624px, over max-height");
+        assert_eq!(chain.height, 150.0, "through a percentage parent");
+        assert_eq!(auto.height, 20.0, "auto-height parent: the rows' height");
+        assert_eq!(max.height, 200.0, "max-height of an auto-height parent is none");
+    }
+
+    /// The box a table's percentage height is of: its parent's content box, after that parent's own
+    /// `box-sizing` and `max-height`.
+    #[test]
+    fn a_tables_percentage_height_is_of_its_containing_blocks_box() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 100px; padding: 20px; border: 5px solid"><table id="content" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="box-sizing: border-box; height: 100px; padding: 20px"><table id="sizing" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 100px; max-height: 50px"><table id="clamped" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 300px"><div style="height: 50%; padding: 10px"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></div></div>
+        </body></html>"#;
+        let ids = ["content", "sizing", "clamped", "chain"];
+        let [content, sizing, clamped, chain] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            content.height, 100.0,
+            "the parent's content box, not its padding or border box"
+        );
+        assert_eq!(sizing.height, 60.0, "a border-box parent's content box");
+        assert_eq!(clamped.height, 50.0, "the parent's height after its max-height");
+        assert_eq!(chain.height, 150.0, "a padded percentage parent's content box");
+    }
+
+    /// An inline box around a table is not its containing block, and `height` does not apply to
+    /// it (CSS 2 §10.1, §10.5): the percentage is of the block around the inline.
+    #[test]
+    fn a_tables_percentage_height_skips_an_inline_parent() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 200px"><span><table id="block" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="height: 100px"><table id="inline" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="height: 100px"><div id="div" style="height: 50%"><table id="nested" style="height: 500%"><tr><td><div></div></td></tr></table></div></span></div>
+        </body></html>"#;
+        let [block, inline, div, nested] = border_boxes(html, &["block", "inline", "div", "nested"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(block.height, 100.0, "50% of the div around the span");
+        assert_eq!(inline.height, 20.0, "the span's height does not apply: auto");
+        assert_eq!(div.height, 20.0, "auto, as the block is");
+        assert_eq!(nested.height, 20.0, "auto, through the span");
+    }
+
+    /// An element with `display: contents` has no box to measure from, so the block around it
+    /// counts. A floated or absolutely positioned span, or one that is a flex or grid item, is a
+    /// block container whose own `height` the table's percentage is of (CSS 2 §9.7,
+    /// css-display-3 §2.7).
+    #[test]
+    fn a_tables_percentage_height_is_of_a_blockified_inline_parent() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 200px"><div style="display: contents"><table id="contents" style="height: 50%"><tr><td><div></div></td></tr></table></div></div>
+          <div style="height: 200px"><span style="float: left; height: 100px"><table id="float" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="float: left; height: 100px"><table id="auto" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="height: 300px"><span style="float: left; height: 50%"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="position: relative; height: 200px"><span style="position: absolute; height: 100px"><table id="abs" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="display: flex; height: 200px"><span style="height: 100px"><table id="flex" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="display: grid; height: 200px"><span style="height: 100px"><table id="grid" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+        </body></html>"#;
+        let ids = ["contents", "float", "auto", "chain", "abs", "flex", "grid"];
+        let [contents, float, auto, chain, abs, flex, grid] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(contents.height, 100.0, "display: contents: 50% of the div around it");
+        assert_eq!(float.height, 50.0, "a floated span");
+        assert_eq!(auto.height, 50.0, "a floated span in an auto-height block");
+        assert_eq!(chain.height, 150.0, "a floated span's own percentage");
+        assert_eq!(abs.height, 50.0, "an absolutely positioned span");
+        assert_eq!(flex.height, 50.0, "a flex item");
+        assert_eq!(grid.height, 50.0, "a grid item");
+    }
+
+    /// An absolutely positioned table with a percentage height leaves its positioned ancestor as
+    /// tall as its in-flow content. Its percentage is not resolved in the table pass: the
+    /// ancestor's height there is still the one from before a sibling table was resized (here
+    /// 88 in the first pass, 80 once lattice collapses the borders).
+    #[test]
+    fn an_absolutely_positioned_percentage_table_leaves_its_ancestor_alone() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div id="ancestor" style="position: relative">
+            <table style="border-collapse: collapse; border: 4px solid"><tr><td style="border: 30px solid"><div></div></td></tr></table>
+            <table style="position: absolute; top: 0; height: 100%"><tr><td><div></div></td></tr></table>
+          </div>
+        </body></html>"#;
+        let [ancestor] = border_boxes(html, &["ancestor"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(ancestor.height, 80.0);
+    }
+
+    /// A root element made a table measures its percentage height from the viewport.
+    #[test]
+    fn a_root_tables_percentage_height_is_of_the_viewport() {
+        let html = r#"<html id="root" style="display: table; height: 100%"><body>x</body></html>"#;
+        let [root] = border_boxes(html, &["root"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(root.height, 600.0);
+    }
+
+    /// `html, body { height: 100% }` hands a table's percentage the viewport's height.
+    #[test]
+    fn a_tables_percentage_height_reaches_the_viewport_through_the_root() {
+        let html = r#"<html style="height: 100%"><body style="height: 100%; margin: 0">
+          <table id="full" style="height: 100%"><tr><td>x</td></tr></table>
+        </body></html>"#;
+        let [full] = border_boxes(html, &["full"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(full.height, 600.0);
+    }
+
     /// A form control made `display: block` keeps its intrinsic width, as a replaced element does
     /// (CSS 2.1 §10.3.4), instead of filling its container: a block-level text field is as wide
     /// as an inline one. A width the page gives it, and a flex container's stretch, still apply.

@@ -345,6 +345,8 @@ struct MockNode {
     width_pct: Option<f64>,
     height: Option<f64>,
     height_pct: Option<f64>,
+    min_height: Option<CssLength>,
+    max_height: Option<CssLength>,
     border: f64,
     border_sides: [Option<(f64, BorderStyle)>; 4],
     collapsed_paint: Option<CollapsedPaint<u32>>,
@@ -440,6 +442,8 @@ impl MockTree {
                 width_pct: None,
                 height,
                 height_pct: None,
+                min_height: None,
+                max_height: None,
                 border,
                 border_sides: [None; 4],
                 collapsed_paint: None,
@@ -515,6 +519,20 @@ impl MockTree {
     pub fn set_padding_pct(&mut self, id: u32, side: Side, p: f64) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.padding_pct[side as usize] = Some(p);
+        }
+    }
+
+    /// Give a node a `min-height`.
+    pub fn set_min_height(&mut self, id: u32, h: CssLength) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.min_height = Some(h);
+        }
+    }
+
+    /// Give a node a `max-height`.
+    pub fn set_max_height(&mut self, id: u32, h: CssLength) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.max_height = Some(h);
         }
     }
 
@@ -610,6 +628,8 @@ impl TableTree for MockTree {
                 .map(CssLength::Percent)
                 .or(node.height.map(CssLength::Px))
                 .unwrap_or(CssLength::Auto),
+            CssProp::MinHeight => node.min_height.unwrap_or(CssLength::Auto),
+            CssProp::MaxHeight => node.max_height.unwrap_or(CssLength::Auto),
             CssProp::BorderTopWidth => CssLength::Px(node.border_width(Side::Top)),
             CssProp::BorderRightWidth => CssLength::Px(node.border_width(Side::Right)),
             CssProp::BorderBottomWidth => CssLength::Px(node.border_width(Side::Bottom)),

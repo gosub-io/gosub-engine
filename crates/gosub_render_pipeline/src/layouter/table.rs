@@ -861,7 +861,6 @@ fn subtree_min_content_width(
 /// `viewport` is the initial containing block: a root table fits in its width, and a percentage
 /// height at the root is taken of its height.
 pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport: Option<Dimension>) {
-    let viewport_width = viewport.map(|v| v.width);
     // Clone the mapping so `layouter` can be borrowed mutably per table below.
     let dom_to_layout = layouter.dom_to_layout_mapping().clone();
     // Clone the doc Arc up front so we don't hold a borrow on layout_tree
@@ -920,7 +919,7 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 table_dom_id,
                 table_layout_id,
                 nested.contains(&table_dom_id),
-                viewport_width,
+                viewport,
                 &mut border_corrected,
                 &mut flow_shifts,
                 &mut collapsed_halves,
@@ -1068,7 +1067,7 @@ fn lay_out_one_table(
     table_dom_id: DomNodeId,
     table_layout_id: LayoutElementId,
     is_nested: bool,
-    viewport_width: Option<f64>,
+    viewport: Option<Dimension>,
     border_corrected: &mut HashSet<DomNodeId>,
     flow_shifts: &mut FlowShifts,
     collapsed_halves: &mut HashMap<LayoutElementId, Edges>,
@@ -1095,7 +1094,7 @@ fn lay_out_one_table(
     let available_width = if table_is_abs {
         own_width()
     } else if doc.html_node_id() == Some(table_dom_id) {
-        viewport_width.unwrap_or_else(own_width)
+        viewport.map(|v| v.width).unwrap_or_else(own_width)
     } else {
         doc.parent(table_dom_id)
             .and_then(|p| dom_to_layout.get(&p))
@@ -1104,11 +1103,20 @@ fn lay_out_one_table(
             .unwrap_or_else(own_width)
     };
 
+    let available_height = percent_height_basis(
+        doc,
+        layout_tree,
+        dom_to_layout,
+        table_dom_id,
+        table_is_abs,
+        viewport.map(|v| v.height),
+    );
+
     let old_box = layout_tree.arena.get(&table_layout_id).map(|e| e.box_model.border_box);
 
     let mut tree = PipelineTableTree::new(doc, layouter, layout_tree, dom_to_layout);
 
-    match gosub_lattice::compute_table_layout(&mut tree, table_dom_id, available_width, None) {
+    match gosub_lattice::compute_table_layout(&mut tree, table_dom_id, available_width, available_height) {
         Ok((table_width, table_height)) => {
             tree.apply_positions(table_dom_id, table_width, border_corrected);
             if let Some(halves) = tree.collapsed_table_borders {
@@ -1373,6 +1381,78 @@ fn collect_tables_preorder(
     for child in doc.children(id) {
         collect_tables_preorder(doc, child, dom_to_layout, out, depth + 1);
     }
+}
+
+/// The height a percentage `height`, `min-height` or `max-height` on table `table` is of
+/// (CSS 2 §10.5), or `None` when they count as `auto`. An in-flow table measures from its
+/// containing block's content box, but only when that block's height does not depend on its
+/// content.
+///
+/// A table in a table cell gets `None`: the cell's height is the outer table's to settle, and
+/// whether it is definite is a table rule (css-tables-3 §3.10.6), not this one.
+///
+/// So does an absolutely positioned table, although CSS resolves its percentage against its
+/// containing block whatever that is sized by. That block's height is only final once the flow
+/// shifts of the tables around it are applied, after this pass.
+fn percent_height_basis(
+    doc: &dyn PipelineDocument,
+    layout_tree: &LayoutTree,
+    dom_to_layout: &HashMap<DomNodeId, LayoutElementId>,
+    table: DomNodeId,
+    table_is_abs: bool,
+    viewport_height: Option<f64>,
+) -> Option<f64> {
+    if table_is_abs {
+        return None;
+    }
+    let box_model = |id| {
+        dom_to_layout
+            .get(&id)
+            .and_then(|lid| layout_tree.arena.get(lid))
+            .map(|el| &el.box_model)
+    };
+    if doc.html_node_id() == Some(table) {
+        return viewport_height;
+    }
+    // The containing block is the nearest block container (CSS 2 §10.1). An inline box is not
+    // one, and `height` does not apply to it. A floated or absolutely positioned inline, or one
+    // that is a flex or grid item, is blockified (CSS 2 §9.7, css-display-3 §2.7) and is one.
+    // An element with `display: contents` never shows up here: the document splices it away.
+    let has_no_block_box = |node| {
+        doc.computed_style(node).box_group.display == Display::Inline
+            && float_side(doc, node).is_none()
+            && !position_is_out_of_flow(doc, node)
+            && !doc.parent(node).is_some_and(|parent| {
+                matches!(
+                    doc.computed_style(parent).box_group.display,
+                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                )
+            })
+    };
+    let block_container = |mut node| {
+        while has_no_block_box(node) {
+            node = doc.parent(node)?;
+        }
+        Some(node)
+    };
+    let container = block_container(doc.parent(table)?)?;
+    // Walk up while the height is a percentage: it is definite once a length or the root is
+    // reached, and not at an `auto` height or a table part. Nor at an absolutely positioned box
+    // with a percentage height, for the same reason as an absolutely positioned table.
+    let mut node = container;
+    loop {
+        if table_role(doc, node) != TableRole::Other {
+            return None;
+        }
+        match doc.computed_style(node).size.height {
+            LengthPercentageAuto::Px(_) => break,
+            LengthPercentageAuto::Percent(_) if doc.html_node_id() == Some(node) => break,
+            LengthPercentageAuto::Percent(_) if position_is_out_of_flow(doc, node) => return None,
+            LengthPercentageAuto::Percent(_) => node = block_container(doc.parent(node)?)?,
+            LengthPercentageAuto::Auto | LengthPercentageAuto::Calc { .. } => return None,
+        }
+    }
+    box_model(container).map(|b| b.content_box.height)
 }
 
 /// Whether the element's own cascade made it a table box.
