@@ -83,6 +83,9 @@ impl Rasterable for CairoRasterizer {
                             // anti-alias into a seam, and page-sized rects overflow Cairo's fixed point.
                             let r = gosub_render_pipeline::layering::clip::intersect(*rect, tile.rect);
                             if r != tile.rect {
+                                // `clip()` takes the current path, and that is not part of the
+                                // saved state: a path an earlier command left would widen the clip.
+                                cr.new_path();
                                 cr.rectangle(r.x - tile.rect.x, r.y - tile.rect.y, r.width, r.height);
                                 cr.clip();
                             }
@@ -125,5 +128,65 @@ impl Rasterable for CairoRasterizer {
         );
 
         Some(texture_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gosub_render_pipeline::common::geo::{Coordinate, Rect};
+    use gosub_render_pipeline::layering::layer::LayerId;
+    use gosub_render_pipeline::layouter::LayoutElementId;
+    use gosub_render_pipeline::painter::commands::brush::Brush;
+    use gosub_render_pipeline::painter::commands::color::Color;
+    use gosub_render_pipeline::painter::commands::rectangle::Rectangle;
+    use gosub_render_pipeline::tiler::{TileId, TileState, TiledLayoutElement};
+
+    /// A clip is the rectangle it names, whatever path an earlier command left behind: a box
+    /// without a border leaves its border path unstroked.
+    #[test]
+    fn a_clip_ignores_a_path_left_by_an_earlier_command() {
+        let element = |id, paint_commands| TiledLayoutElement {
+            id: LayoutElementId::new(id),
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            position: Coordinate::new(0.0, 0.0),
+            paint_commands,
+        };
+        let tile = Tile {
+            id: TileId::new(0),
+            layer_id: LayerId::new(0),
+            elements: vec![
+                element(
+                    1,
+                    vec![PaintCommand::rectangle(Rectangle::new(Rect::new(
+                        50.0, 50.0, 50.0, 50.0,
+                    )))],
+                ),
+                element(
+                    2,
+                    vec![
+                        PaintCommand::PushClip(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                        PaintCommand::rectangle(
+                            Rectangle::new(Rect::new(0.0, 0.0, 100.0, 100.0)).with_background(Brush::Solid(Color::RED)),
+                        ),
+                        PaintCommand::PopClip,
+                    ],
+                ),
+            ],
+            texture_id: None,
+            state: TileState::Dirty,
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            bgcolor: None,
+        };
+        let mut store = TextureStore::new();
+        let id = CairoRasterizer::new()
+            .rasterize(&tile, &mut store, &MediaStore::new())
+            .expect("rasterized");
+        let texture = store.get(id).expect("stored");
+        let data = texture.cpu_data().expect("cpu pixels");
+        // ARGB32 is B, G, R, A in memory.
+        let alpha = |x: usize, y: usize| data[(y * texture.width + x) * 4 + 3];
+        assert_eq!(alpha(5, 5), 255, "inside the clip");
+        assert_eq!(alpha(75, 75), 0, "outside the clip, inside the earlier box");
     }
 }
