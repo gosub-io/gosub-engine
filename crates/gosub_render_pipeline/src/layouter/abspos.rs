@@ -325,6 +325,24 @@ fn parent_reference(
     Some(layout_tree.arena.get(&parent)?.box_model.padding_box)
 }
 
+/// The nearest positioned ancestor of `id`, whose padding box is the containing block of an
+/// absolutely positioned `id`; `None` when the initial containing block is.
+pub(crate) fn positioned_ancestor(
+    layout_tree: &LayoutTree,
+    doc: &dyn PipelineDocument,
+    id: LayoutElementId,
+) -> Option<LayoutElementId> {
+    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
+    while let Some(ancestor_id) = current {
+        let ancestor = layout_tree.arena.get(&ancestor_id)?;
+        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
+            return Some(ancestor_id);
+        }
+        current = ancestor.parent;
+    }
+    None
+}
+
 /// The containing block of an absolutely positioned box: the padding box of its nearest positioned
 /// ancestor, or the initial containing block when it has none (and always, for `fixed`).
 fn containing_block(
@@ -345,18 +363,9 @@ fn containing_block(
         return initial();
     }
 
-    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
-    while let Some(ancestor_id) = current {
-        let Some(ancestor) = layout_tree.arena.get(&ancestor_id) else {
-            break;
-        };
-        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
-            return ancestor.box_model.padding_box;
-        }
-        current = ancestor.parent;
-    }
-
-    initial()
+    positioned_ancestor(layout_tree, doc, id)
+        .and_then(|ancestor| layout_tree.arena.get(&ancestor))
+        .map_or_else(initial, |ancestor| ancestor.box_model.padding_box)
 }
 
 #[cfg(test)]

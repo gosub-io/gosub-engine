@@ -16,7 +16,7 @@ use crate::layouter::css_taffy_converter::CssTaffyConverter;
 use crate::layouter::float::{
     float_side, position_is_out_of_flow, post_process_floats, resolve_bands_in_document_order, FloatBand,
 };
-use crate::layouter::table::{post_process_tables, table_first_baseline};
+use crate::layouter::table::{moved_static_offsets, post_process_tables, table_first_baseline};
 use crate::layouter::text::get_text_layout;
 use crate::layouter::{
     box_model, fraction_between, BackgroundMedia, CanLayout, ElementContext, ElementContextFormControl,
@@ -389,6 +389,15 @@ pub struct TaffyLayouter {
     /// replayed on the second so taffy sizes those boxes itself. See [`RebasedInsets`].
     /// After a layout it holds what is baked into the taffy tree, which `relayout` compares against.
     abspos_insets: HashMap<DomNodeId, RebasedInsets>,
+    /// Per absolutely positioned table whose `left` and `right` are both `auto`: the offset of
+    /// its static position from its containing block, as the last pass settled it. The table pass
+    /// runs before floats are placed, so it reads a stale static position for a table in a float
+    /// that moves; the settled one is replayed. See `table::abspos_table_widths`.
+    table_static_offsets: HashMap<DomNodeId, f64>,
+    /// The static offsets the table pass of the current pass used.
+    used_static_offsets: HashMap<DomNodeId, f64>,
+    /// Whether the last pass settled a table's static offset away from the one its table pass used.
+    static_offsets_moved: bool,
     /// Items pushed down to share their line's baseline: the item's own CSS `margin-top`, and
     /// the shift added to it. Kept with the taffy tree, so a relayout of the same tree starts
     /// from the CSS margin rather than stacking a second shift on the first.
@@ -583,6 +592,9 @@ impl TaffyLayouter {
             dom_to_layout_mapping: HashMap::new(),
             float_insets: HashMap::new(),
             abspos_insets: HashMap::new(),
+            table_static_offsets: HashMap::new(),
+            used_static_offsets: HashMap::new(),
+            static_offsets_moved: false,
             baseline_shifts: HashMap::new(),
             strut_extents: HashMap::new(),
             image_markers: HashMap::new(),
@@ -646,6 +658,7 @@ impl CanLayout for TaffyLayouter {
         // needs neither - most of them - pays for one pass.
         self.float_insets.clear();
         self.abspos_insets.clear();
+        self.table_static_offsets.clear();
         let (mut layout_tree, mut placed, mut stretched) = self.layout_pass(render_tree, root_id, viewport);
 
         // Absolutely positioned boxes first. A box is measured against its containing block as the
@@ -679,6 +692,7 @@ impl CanLayout for TaffyLayouter {
             }
         }
         self.float_insets.clear();
+        self.settle_static_tables(&mut layout_tree, viewport);
         // `abspos_insets` stays: it is what the tree was built with, for `relayout` to check.
         translate_and_measure(&mut layout_tree);
         self.settle_flattened_inlines(&mut layout_tree);
@@ -793,8 +807,20 @@ impl TaffyLayouter {
             *layout_tree = self.layout(render_tree, viewport, 1.0);
             return;
         }
+        self.settle_static_tables(layout_tree, viewport);
         translate_and_measure(layout_tree);
         self.settle_flattened_inlines(layout_tree);
+    }
+
+    /// Lay the tree out again, without building it again, while an absolutely positioned table's
+    /// static position settled away from where its table pass read it. Only the table pass reads
+    /// it, so the taffy tree stays as it is. Bounded, like the other replays.
+    fn settle_static_tables(&mut self, layout_tree: &mut LayoutTree, viewport: Option<geo::Dimension>) {
+        let mut passes = 0;
+        while self.static_offsets_moved && passes < MAX_LAYOUT_PASSES {
+            self.compute_and_populate(layout_tree, viewport);
+            passes += 1;
+        }
     }
 
     /// Run taffy over the current tree and write the results back as box models, then run the
@@ -830,6 +856,7 @@ impl TaffyLayouter {
         let root_id = layout_tree.root_id;
         let root_width = layout_tree.root_dimension.width;
         self.populate_boxmodel(layout_tree, root_id, Coordinate::ZERO, root_width);
+        self.used_static_offsets.clear();
         post_process_tables(self, layout_tree, viewport);
         self.align_image_markers_on_tables(layout_tree);
         // After tables: a float inside a table cell must be placed against the cell's final
@@ -852,6 +879,15 @@ impl TaffyLayouter {
         // position, so every ancestor - tables and floats included - must have settled first.
         let icb = viewport.unwrap_or(layout_tree.root_dimension);
         let stretched = post_process_abspos(layout_tree, icb, &|tree, id| self.line_box_of(tree, id));
+
+        let moved = moved_static_offsets(
+            layout_tree,
+            &self.dom_to_layout_mapping,
+            &self.used_static_offsets,
+            viewport.map(|v| v.width),
+        );
+        self.static_offsets_moved = !moved.is_empty();
+        self.table_static_offsets.extend(moved);
 
         (placed, stretched)
     }
@@ -1585,6 +1621,16 @@ impl TaffyLayouter {
 
     pub(super) fn dom_to_layout_mapping(&self) -> &HashMap<DomNodeId, LayoutElementId> {
         &self.dom_to_layout_mapping
+    }
+
+    /// The settled static offset of the absolutely positioned table `id`, if a pass replays one.
+    pub(super) fn table_static_offset(&self, id: DomNodeId) -> Option<f64> {
+        self.table_static_offsets.get(&id).copied()
+    }
+
+    /// Note the static offset the table pass used for the table `id`.
+    pub(super) fn record_table_static_offset(&mut self, id: DomNodeId, offset: f64) {
+        self.used_static_offsets.insert(id, offset);
     }
 
     /// The word boxes of a text node that was split into words, which `dom_to_layout_mapping`
