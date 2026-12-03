@@ -95,6 +95,8 @@ pub enum CssProp {
     CaptionSide,
     /// `box-sizing` on the table: `border-box` | `content-box`
     BoxSizing,
+    /// `visibility` on rows, row groups, columns and column groups: `collapse` | other
+    Visibility,
 }
 
 /// Inset values for a single box edge (top / right / bottom / left), in pixels.
@@ -155,6 +157,18 @@ impl Default for CellLayout {
             content_offset_y: 0.0,
         }
     }
+}
+
+/// How a cell that spans a `visibility: collapse` track is clipped (css-tables-3 §5.4.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CellClip {
+    /// Some of its tracks are visible: its content is clipped to its border box, and the
+    /// top left of it keeps showing. `laid_out` is the border-box size the cell was laid out
+    /// at, as if every track were visible; it is the size of the cell as a containing block
+    /// (css-tables-3 §4.2).
+    Content { laid_out: Size },
+    /// Every track it spans in one direction is collapsed: nothing of the cell is painted.
+    Whole,
 }
 
 /// `table-layout` property.

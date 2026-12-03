@@ -11,6 +11,7 @@ use crate::layouter::scroll_extent::{clips, viewport_overflow_node};
 use crate::layouter::{LayoutElementId, LayoutTree};
 use gosub_interface::style::{ComputedStyle, Display, Float, Position, Prop};
 use gosub_interface::used::length;
+use gosub_lattice::CellClip;
 use std::collections::HashMap;
 
 /// Stands in for "no edge" on an axis that does not clip.
@@ -62,6 +63,14 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Rect> {
             Position::Static
         };
         let shape = shape_clip(el.box_model.border_box, &style, position);
+        // A table cell spanning a `visibility: collapse` track clips its content to its border
+        // box, and one left with no visible track paints nothing (css-tables-3 §5.4.1).
+        let b = el.box_model.border_box;
+        let (shape, cell_clip) = match el.cell_clip {
+            Some(CellClip::Whole) => (and(shape, Some(Rect::new(b.x, b.y, 0.0, 0.0))), None),
+            Some(CellClip::Content { .. }) => (shape, Some(b)),
+            None => (shape, None),
+        };
         let own = and(
             match position {
                 Position::Fixed => clips_here.fixed,
@@ -107,7 +116,7 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Rect> {
                 fixed: and(clips_here.fixed, shape),
             }
         };
-        let under = under_with(overflow);
+        let under = under_with(and(overflow, cell_clip));
         // A table's `overflow` clips its grid, not its captions (css-tables-3 §3.6.1). A caption
         // anywhere else, a generated one under a block say, is clipped as usual.
         let table =

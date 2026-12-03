@@ -2940,6 +2940,7 @@ impl TaffyLayouter {
             collapsed_borders: None,
             table_layers: Vec::new(),
             collapsed_slots: Vec::new(),
+            cell_clip: None,
         };
         let layout_element_id = element_node.id;
         layout_tree.arena.insert(layout_element_id, element_node);
@@ -3214,6 +3215,7 @@ impl TaffyLayouter {
                 collapsed_borders: None,
                 table_layers: Vec::new(),
                 collapsed_slots: Vec::new(),
+                cell_clip: None,
             },
         );
         self.dom_to_layout_mapping.insert(dom_node.node_id, id);
@@ -3411,6 +3413,7 @@ impl TaffyLayouter {
             collapsed_borders: None,
             table_layers: Vec::new(),
             collapsed_slots: Vec::new(),
+            cell_clip: None,
         };
 
         // Children are tracked in both the taffy tree and the element_node's children vec.
@@ -5534,6 +5537,7 @@ impl TaffyLayouter {
                 collapsed_borders: None,
                 table_layers: Vec::new(),
                 collapsed_slots: Vec::new(),
+                cell_clip: None,
             },
         );
         layout_tree.popup = Some(id);

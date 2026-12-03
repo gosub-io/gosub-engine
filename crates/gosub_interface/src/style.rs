@@ -469,8 +469,8 @@ pub enum Visibility {
     /// Hides the box and everything inside it: a descendant's `visible` does not bring it back
     /// (css-display-4 §5).
     ForceHidden,
-    /// Hides like `hidden`. On table rows and columns it should also drop the track from layout;
-    /// tables here do not do that yet.
+    /// Hides like `hidden`. On table rows, columns and their groups it also drops the track from
+    /// the table's layout (CSS 2 §17.5.5).
     Collapse,
 }
 

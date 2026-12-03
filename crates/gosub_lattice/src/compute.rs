@@ -11,7 +11,7 @@ use crate::sizing::rows::{
     read_padding_against, SectionRows,
 };
 use crate::types::{
-    BorderCollapse, CellLayer, CellLayout, CollapsedBorders, CssLength, CssProp, EmptySlotPaint, TableSizing,
+    BorderCollapse, CellClip, CellLayer, CellLayout, CollapsedBorders, CssLength, CssProp, EmptySlotPaint, TableSizing,
 };
 use crate::TableTree;
 
@@ -23,6 +23,11 @@ fn specified_length<T: TableTree>(tree: &T, node: T::NodeId, prop: CssProp, basi
         CssLength::Percent(p) => Some(p / 100.0 * basis),
         _ => None,
     }
+}
+
+/// Whether `node` has `visibility: collapse` (Px(1.0) sentinel).
+fn is_collapsed<T: TableTree>(tree: &T, node: T::NodeId) -> bool {
+    tree.css_length(node, CssProp::Visibility) == CssLength::Px(1.0)
 }
 
 /// Entry point for the CSS table layout algorithm.
@@ -276,13 +281,36 @@ pub fn compute_table_layout<T: TableTree>(
         );
     }
 
+    // A column is visible unless it or its column group is `visibility: collapse`. The columns
+    // were sized with every column there; a collapsed one then drops out with its gutter and the
+    // table narrows by as much (CSS 2 §17.5.5, css-tables-3 §3.11).
+    let columns = column_parts(tree, &model, n_cols);
+    let col_visible: Vec<bool> = (0..n_cols)
+        .map(|c| {
+            columns.get(c).is_none_or(|part| {
+                !part.group.is_some_and(|(node, _, _)| is_collapsed(tree, node))
+                    && !part.column.is_some_and(|node| is_collapsed(tree, node))
+            })
+        })
+        .collect();
+    let removed_x: f64 = (0..n_cols)
+        .filter(|&c| !col_visible[c])
+        .map(|c| col_widths[c] + spacing_x)
+        .sum();
+    let table_width = if removed_x > 0.0 {
+        (table_width - removed_x).max(capmin - fit_edges_x).max(0.0)
+    } else {
+        table_width
+    };
+    let placed_widths = visible_sizes(&col_widths, &col_visible);
+
     let table_width = table_width + perimeter.left + perimeter.right;
 
     // Precompute cumulative column x-offsets (relative to the row's left edge).
     // col_x[i] = x of the left edge of column i (within a row). Under collapse
     // the cells sit flush (spacing 0) and conflict resolution (collapse.rs) decides
     // which cell paints each shared border.
-    let mut col_x = col_x_offsets(&col_widths, spacing_x);
+    let mut col_x = track_offsets(&placed_widths, &col_visible, spacing_x, spacing_x);
     for x in &mut col_x {
         *x += perimeter.left;
     }
@@ -419,11 +447,7 @@ pub fn compute_table_layout<T: TableTree>(
     //
     //    Groups and rows span the columns, not the gutters or the perimeter border around them:
     //    their backgrounds are positioned against that box (css-tables-3 §5.3.2).
-    let grid_left = col_x.first().copied().unwrap_or(0.0);
-    let grid_width = match (col_x.last(), col_widths.last()) {
-        (Some(&x), Some(&w)) => x + w - grid_left,
-        _ => 0.0,
-    };
+    let (grid_left, grid_width) = span_extent(&col_x, &placed_widths, &col_visible, 0, n_cols.saturating_sub(1));
 
     // Y offset of the next group, relative to the table. Vertically the table is one
     // flat stack of rows: one gutter above the first row, one between any two adjacent
@@ -431,7 +455,27 @@ pub fn compute_table_layout<T: TableTree>(
     // only the (n_rows - 1) *internal* gutters; the shared boundary gutters live here.
     // Without rows there is nothing to put a gutter around, and a group without rows adds
     // none of its own.
-    let top_gutter = if has_rows { spacing_y } else { 0.0 };
+    //
+    // A row is visible unless it or its group is `visibility: collapse`; like a column, a
+    // collapsed one keeps the height it was sized to for the cells spanning it and then drops
+    // out with its gutter.
+    let row_visible = |group: &RowGroup<T::NodeId>, grid: &SectionGrid<T::NodeId>| -> Vec<bool> {
+        let group_collapsed = group.node.is_some_and(|node| is_collapsed(&*tree, node));
+        grid.row_nodes
+            .iter()
+            .map(|node| !group_collapsed && !node.is_some_and(|node| is_collapsed(&*tree, node)))
+            .collect()
+    };
+    let visible_rows: Vec<Vec<bool>> = model
+        .header_groups
+        .iter()
+        .zip(&header_grids)
+        .chain(model.row_groups.iter().zip(&body_grids))
+        .chain(model.footer_groups.iter().zip(&footer_grids))
+        .map(|(group, grid)| row_visible(group, grid))
+        .collect();
+    let has_visible_rows = visible_rows.iter().flatten().any(|&v| v);
+    let top_gutter = if has_visible_rows { spacing_y } else { 0.0 };
     let mut group_y = if caption_bottom { 0.0 } else { caption_height } + top_gutter + perimeter.top;
     let grid_top = group_y;
     let mut grid_bottom = grid_top;
@@ -447,10 +491,18 @@ pub fn compute_table_layout<T: TableTree>(
         (&model.footer_groups, &footer_grids, &footer_heights),
     ];
 
+    let mut visible_rows = visible_rows.iter();
     for (groups, grids, heights) in section_data {
         for ((group, grid), row_heights) in groups.iter().zip(grids.iter()).zip(heights.iter()) {
-            let row_y = row_y_offsets(row_heights, spacing_y);
-            let group_height = section_height(row_heights, &row_y);
+            let row_visible = visible_rows.next().map_or(&[][..], Vec::as_slice);
+            let placed_heights = visible_sizes(row_heights, row_visible);
+            let row_y = track_offsets(&placed_heights, row_visible, 0.0, spacing_y);
+            let has_rows = row_visible.iter().any(|&v| v);
+            let group_height = if has_rows {
+                span_extent(&row_y, &placed_heights, row_visible, 0, grid.n_rows - 1).1
+            } else {
+                0.0
+            };
             let group_box = (Point::new(grid_left, group_y), Size::new(grid_width, group_height));
 
             if let Some(node) = group.node {
@@ -467,10 +519,15 @@ pub fn compute_table_layout<T: TableTree>(
             }
 
             let placement = Placement {
-                row_heights,
+                row_heights: &placed_heights,
                 row_y: &row_y,
+                row_visible,
+                sized_row_heights: row_heights,
                 col_x: &col_x,
-                col_widths: &col_widths,
+                col_widths: &placed_widths,
+                col_visible: &col_visible,
+                sized_col_widths: &col_widths,
+                spacing: (spacing_x, spacing_y),
                 grid_left,
                 grid_width,
                 group_y,
@@ -489,7 +546,7 @@ pub fn compute_table_layout<T: TableTree>(
                 &mut cell_layers,
             );
 
-            if grid.n_rows > 0 {
+            if has_rows {
                 grid_bottom = group_y + group_height;
                 group_y += group_height + spacing_y;
             }
@@ -497,12 +554,10 @@ pub fn compute_table_layout<T: TableTree>(
     }
 
     // Column groups and columns run from the first row's top to the last row's bottom.
-    let columns = column_parts(tree, &model, n_cols);
     let grid_height = grid_bottom - grid_top;
     let col_box = |first: usize, last: usize| {
-        let x = col_x.get(first).copied().unwrap_or(0.0);
-        let right = col_x.get(last).copied().unwrap_or(0.0) + col_widths.get(last).copied().unwrap_or(0.0);
-        (Point::new(x, grid_top), Size::new(right - x, grid_height))
+        let (x, width) = span_extent(&col_x, &placed_widths, &col_visible, first, last);
+        (Point::new(x, grid_top), Size::new(width, grid_height))
     };
     for (cell, col, row_layers) in cell_layers {
         let mut layers = Vec::with_capacity(row_layers.len() + 2);
@@ -557,11 +612,19 @@ type RowLayers<N> = (N, usize, Vec<CellLayer<N>>);
 
 /// Where one row group's rows and cells go: the table's column geometry and the group's place.
 /// Every position here is relative to the table.
+///
+/// The placed tracks (`row_heights`, `col_widths`) are 0 for a collapsed track; the sized ones
+/// are what the tracks were sized to with every track visible.
 struct Placement<'a> {
     row_heights: &'a [f64],
     row_y: &'a [f64],
+    row_visible: &'a [bool],
+    sized_row_heights: &'a [f64],
     col_x: &'a [f64],
     col_widths: &'a [f64],
+    col_visible: &'a [bool],
+    sized_col_widths: &'a [f64],
+    spacing: (f64, f64),
     grid_left: f64,
     grid_width: f64,
     group_y: f64,
@@ -612,9 +675,11 @@ fn place_rows<T: TableTree>(
                     content_offset_y: 0.0,
                 },
             );
-            if let Some(slots) = empty_slots.get(&node) {
+            // A collapsed row paints nothing, and nor does a slot in a collapsed column.
+            if let Some(slots) = empty_slots.get(&node).filter(|_| at.row_visible[row_idx]) {
                 let paint = slots
                     .iter()
+                    .filter(|(c, _)| at.col_visible.get(*c).copied().unwrap_or(true))
                     .map(|(c, edges)| EmptySlotPaint {
                         x: at.col_x.get(*c).copied().unwrap_or(0.0) - at.grid_left,
                         width: at.col_widths.get(*c).copied().unwrap_or(0.0),
@@ -677,24 +742,44 @@ fn place_cell<T: TableTree>(
     let (row_heights, row_y, col_x, col_widths) = (at.row_heights, at.row_y, at.col_x, at.col_widths);
     // Extents come from the offset tables so gutters (separate borders) and
     // overlaps (collapsed borders) are both handled: a spanning cell runs from
-    // its first column/row's start to its last column/row's end.
+    // its first visible column/row's start to its last visible column/row's end.
     let last_col = (cell.col + cell.colspan - 1).min(col_widths.len().saturating_sub(1));
-    let x = col_x.get(cell.col).copied().unwrap_or(0.0);
-    let cell_width = col_x.get(last_col).copied().unwrap_or(0.0) + col_widths.get(last_col).copied().unwrap_or(0.0) - x;
+    let (x, cell_width) = span_extent(col_x, col_widths, at.col_visible, cell.col, last_col);
 
     let last_row = (cell.row + cell.rowspan - 1).min(row_heights.len().saturating_sub(1));
-    let cell_row_y = row_y.get(cell.row).copied().unwrap_or(0.0);
-    let cell_height =
-        row_y.get(last_row).copied().unwrap_or(0.0) + row_heights.get(last_row).copied().unwrap_or(0.0) - cell_row_y;
+    let (cell_row_y, cell_height) = span_extent(row_y, row_heights, at.row_visible, cell.row, last_row);
     let y = at.group_y + cell_row_y;
+
+    // A cell spanning a collapsed track keeps the size it was laid out at, so its content
+    // neither reflows nor moves; what no longer fits is clipped (css-tables-3 §3.11, §5.4.1).
+    let visible = |mask: &[bool], first: usize, last: usize| {
+        let spanned = mask.get(first..=last).unwrap_or(&[]);
+        (spanned.iter().any(|&v| v), spanned.iter().all(|&v| v))
+    };
+    let (any_col, all_cols) = visible(at.col_visible, cell.col, last_col);
+    let (any_row, all_rows) = visible(at.row_visible, cell.row, last_row);
+    let sized = |sizes: &[f64], first: usize, last: usize, spacing: f64| {
+        let spanned = sizes.get(first..=last).unwrap_or(&[]);
+        spanned.iter().sum::<f64>() + spacing * spanned.len().saturating_sub(1) as f64
+    };
+    let laid_out_width = if all_cols {
+        cell_width
+    } else {
+        sized(at.sized_col_widths, cell.col, last_col, at.spacing.0)
+    };
+    let laid_out_height = if all_rows {
+        cell_height
+    } else {
+        sized(at.sized_row_heights, cell.row, last_row, at.spacing.1)
+    };
 
     let border = effective_border(tree, cell.node, collapsed_borders);
     let padding = read_padding(tree, cell.node);
 
     // vertical-align: shift the cell's children down within the free space
     // between its content and its (row-driven) height.
-    let inner_h = (cell_height - border.vertical() - padding.vertical()).max(0.0);
-    let inner_w = (cell_width - border.horizontal() - padding.horizontal()).max(0.0);
+    let inner_h = (laid_out_height - border.vertical() - padding.vertical()).max(0.0);
+    let inner_w = (laid_out_width - border.horizontal() - padding.horizontal()).max(0.0);
     let content_h = tree
         .layout_cell_at_height(cell.node, inner_w, inner_h)
         .or_else(|| content_heights.get(&cell.node).copied())
@@ -722,6 +807,12 @@ fn place_cell<T: TableTree>(
     if let Some(edges) = collapsed_edges.get(&cell.node) {
         let paint = edges.paint(col_x, col_widths, row_y, row_heights, cell.col, cell.row);
         tree.set_collapsed_cell_paint(cell.node, paint);
+    }
+    if !any_col || !any_row {
+        tree.set_cell_clip(cell.node, CellClip::Whole);
+    } else if !all_cols || !all_rows {
+        let laid_out = Size::new(laid_out_width, laid_out_height);
+        tree.set_cell_clip(cell.node, CellClip::Content { laid_out });
     }
 }
 
@@ -770,41 +861,50 @@ fn column_parts<T: TableTree>(
 
 // Offset helpers
 
-/// `col_x[i]` = x of the left edge of column `i` within a row, in px.
-/// Accounts for the border-spacing gutter to the left of each column
-/// (zero under `border-collapse`, where cells sit flush).
-fn col_x_offsets(col_widths: &[f64], spacing_x: f64) -> Vec<f64> {
-    let mut offsets = Vec::with_capacity(col_widths.len());
-    let mut x = spacing_x;
-    for &w in col_widths {
-        offsets.push(x);
-        x += w + spacing_x;
+/// The start of each track along one axis, in px: columns within a row, starting after the
+/// gutter to their left (zero under `border-collapse`, where cells sit flush), or rows within
+/// their group, starting at 0 - the gutter above the first row belongs to the table (or to the
+/// previous group's bottom boundary), not to this group.
+///
+/// A collapsed track takes no gutter and starts where the next visible one does.
+fn track_offsets(sizes: &[f64], visible: &[bool], start: f64, spacing: f64) -> Vec<f64> {
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut at = start;
+    for (i, &size) in sizes.iter().enumerate() {
+        offsets.push(at);
+        if visible.get(i).copied().unwrap_or(true) {
+            at += size + spacing;
+        }
     }
     offsets
 }
 
-/// `row_y[i]` = y of the top edge of row `i` within its group, in px.
-/// The first row starts at 0 - the gutter above it belongs to the table
-/// (or to the previous group's bottom boundary), not to this group.
-fn row_y_offsets(row_heights: &[f64], spacing_y: f64) -> Vec<f64> {
-    let mut offsets = Vec::with_capacity(row_heights.len());
-    let mut y = 0.0;
-    for &h in row_heights {
-        offsets.push(y);
-        y += h + spacing_y;
-    }
-    offsets
+/// `sizes` with every collapsed track at 0.
+fn visible_sizes(sizes: &[f64], visible: &[bool]) -> Vec<f64> {
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &size)| {
+            if visible.get(i).copied().unwrap_or(true) {
+                size
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
-/// Total height of a section: from the top of the first row to the bottom of
-/// the last (gutters are baked into `row_y`). Boundary gutters (above the
-/// first row / below the last) are added by the caller when stacking groups,
-/// so they are not counted here.
-fn section_height(row_heights: &[f64], row_y: &[f64]) -> f64 {
-    match (row_y.last(), row_heights.last()) {
-        (Some(&y), Some(&h)) => y + h,
-        _ => 0.0,
-    }
+/// Start and size of the tracks `first..=last`: from the first visible one's start to the last
+/// visible one's end, so the gutters between them count and those around collapsed tracks do
+/// not. With no visible track the span is empty, at the place of `first`.
+fn span_extent(offsets: &[f64], sizes: &[f64], visible: &[bool], first: usize, last: usize) -> (f64, f64) {
+    let shown = |&i: &usize| visible.get(i).copied().unwrap_or(true);
+    let (Some(a), Some(b)) = ((first..=last).find(shown), (first..=last).rev().find(shown)) else {
+        return (offsets.get(first).copied().unwrap_or(0.0), 0.0);
+    };
+    let start = offsets.get(a).copied().unwrap_or(0.0);
+    let end = offsets.get(b).copied().unwrap_or(0.0) + sizes.get(b).copied().unwrap_or(0.0);
+    (start, end - start)
 }
 
 /// The widest outer border half on each side of a collapsed table: the halves that

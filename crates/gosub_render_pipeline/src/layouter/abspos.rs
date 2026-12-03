@@ -15,8 +15,9 @@
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Dimension, Rect};
-use crate::layouter::{LayoutElementId, LayoutTree};
+use crate::layouter::{LayoutElementId, LayoutElementNode, LayoutTree};
 use gosub_interface::style::{LengthPercentageAuto, Position, Prop};
+use gosub_lattice::CellClip;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -322,7 +323,20 @@ fn parent_reference(
         return Some(line);
     }
     let parent = layout_tree.arena.get(&id)?.parent?;
-    Some(layout_tree.arena.get(&parent)?.box_model.padding_box)
+    Some(padding_box(layout_tree.arena.get(&parent)?))
+}
+
+/// The padding box an element is a containing block with. A table cell spanning a
+/// `visibility: collapse` track keeps the size it was laid out at, as if every track were
+/// visible, and its top left (css-tables-3 §4.2).
+fn padding_box(el: &LayoutElementNode) -> Rect {
+    let mut padding_box = el.box_model.padding_box;
+    if let Some(CellClip::Content { laid_out }) = el.cell_clip {
+        let border_box = el.box_model.border_box;
+        padding_box.width += laid_out.width - border_box.width;
+        padding_box.height += laid_out.height - border_box.height;
+    }
+    padding_box
 }
 
 /// The containing block of an absolutely positioned box: the padding box of its nearest positioned
@@ -351,7 +365,7 @@ fn containing_block(
             break;
         };
         if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
-            return ancestor.box_model.padding_box;
+            return padding_box(ancestor);
         }
         current = ancestor.parent;
     }
