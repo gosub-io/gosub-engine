@@ -798,3 +798,50 @@ fn percentage_padding_wider_than_the_cell_leaves_an_empty_content_box() {
         assert_eq!((child.x, child.width), (x, 0.0), "{table} / {cell}: child {child:?}");
     }
 }
+
+/// A percentage cell or column of an auto-width table is a share of the table, which widens to
+/// give it that share, not a share of the containing block; in flow and absolutely positioned,
+/// where the room left by an inset caps the table.
+#[test]
+fn a_percentage_column_is_a_share_of_an_auto_table() {
+    let (layers, [in_flow, in_flow_cell, abspos, inset, col, alone, cb, right, capped]) = lay_out(
+        r#"<html><style>
+          body { margin: 0 }
+          table { border-spacing: 0 }
+          td { padding: 0; line-height: 0 }
+          span { display: inline-block; width: 60px; height: 10px }
+          .cb { position: relative; width: 200px; height: 30px; margin-left: 100px }
+          .cb table { position: absolute }
+        </style><body>
+          <div style="width: 200px"><table id="in-flow"><td id="in-flow-cell" style="width: 50%"><span></span></td><td><span></span></td></table></div>
+          <div class="cb"><table id="abspos"><td style="width: 50%"><span></span></td><td><span></span></td></table></div>
+          <div class="cb"><table id="inset" style="left: 100px"><td style="width: 50%"><span></span></td><td><span></span></td></table></div>
+          <div class="cb"><table id="col" style="left: 100px"><col style="width: 50%"><col><td><span></span></td><td><span></span></td></table></div>
+          <div class="cb"><table id="alone" style="left: 50px"><td style="width: 100%"><span></span></td></table></div>
+          <div class="cb" id="cb"><table id="right" style="right: 50px"><td style="width: 100%"><span></span></td></table></div>
+          <div class="cb"><table id="capped" style="left: 50px"><td style="width: 100%"><span></span></td><td><span></span></td></table></div>
+        </body></html>"#,
+        [
+            "in-flow",
+            "in-flow-cell",
+            "abspos",
+            "inset",
+            "col",
+            "alone",
+            "cb",
+            "right",
+            "capped",
+        ],
+    );
+    let width = |id| border_box(&layers, id).width;
+    assert_eq!(width(in_flow), 120.0);
+    assert_eq!(width(in_flow_cell), 60.0);
+    assert_eq!(width(abspos), 120.0);
+    assert_eq!(width(inset), 120.0);
+    assert_eq!(width(col), 120.0);
+    assert_eq!(width(alone), 60.0);
+    let (cb, right) = (border_box(&layers, cb), border_box(&layers, right));
+    assert_eq!((right.x, right.width), (cb.x + 90.0, 60.0), "right {right:?}");
+    // A 100% column beside another one would widen the table without end: the room caps it.
+    assert_eq!(width(capped), 150.0);
+}

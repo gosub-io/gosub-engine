@@ -11,7 +11,7 @@
 #[cfg(test)]
 mod layout_tests {
     use crate::compute::{compute_table_layout, compute_table_layout_within};
-    use crate::mock::{cell, MockTable, MockTree};
+    use crate::mock::{cell, MockCell, MockTable, MockTree};
     use crate::types::{BorderStyle, Side, TableRole};
 
     fn approx(a: f64, b: f64) -> bool {
@@ -1213,7 +1213,8 @@ mod layout_tests {
     }
 
     // Auto layout: a cell's width is its content width; the column gets the border box
-    // (CSS 2 §17.5.2.2). A percentage is already the column's share.
+    // (CSS 2 §17.5.2.2). A percentage is the column's share of the table, which widens so the
+    // other columns fit in the rest: (110 + 80) / 75%.
     #[test]
     fn auto_layout_cell_width_includes_padding_and_border() {
         let (mut tree, root) = MockTable::new(600.0)
@@ -1236,7 +1237,7 @@ mod layout_tests {
         let w = |i: usize| tree.layout(cells[i]).unwrap().size.width;
         assert_approx!(w(0), 110.0, "80 + 2*10 padding + 2*5 border");
         assert_approx!(w(1), 80.0, "border-box already counts the edges");
-        assert_approx!(w(2), 100.0, "25% of 400");
+        assert_approx!(w(2), 190.0 / 0.75 * 0.25, "25% of the widened table");
     }
 
     // Fixed layout: `box-sizing: border-box` on a first-row cell counts its edges once.
@@ -2427,10 +2428,10 @@ mod layout_tests {
         assert_approx!(w, 100.0, "the perimeter halves fit inside the available width");
     }
 
-    /// With a width limit apart from the percentage basis, an auto table shrinks to fit the limit
-    /// while percentages still resolve against the basis.
+    /// With a width limit apart from the percentage basis, an auto table shrinks to fit the limit,
+    /// also when its percentage columns would widen it further.
     #[test]
-    fn an_auto_table_fits_the_limit_and_resolves_percentages_against_the_basis() {
+    fn an_auto_table_fits_the_limit_not_the_percentage_basis() {
         let (mut tree, root) = MockTable::new(400.0)
             .spacing(0.0, 0.0)
             .body_row(vec![cell("a").content_width(500.0).padding(0.0)])
@@ -2440,10 +2441,126 @@ mod layout_tests {
 
         let (mut tree, root) = MockTable::new(400.0)
             .spacing(0.0, 0.0)
-            .body_row(vec![cell("a").width_pct(50.0).content_width(10.0).padding(0.0)])
+            .body_row(vec![
+                cell("a").width_pct(50.0).content_width(10.0).padding(0.0),
+                cell("b").content_width(250.0).padding(0.0),
+            ])
             .into_tree();
         let (w, _) = compute_table_layout_within(&mut tree, root, 400.0, 300.0, None).expect("layout");
-        assert_approx!(w, 200.0, "50% of the 400px basis, inside the 300px limit");
+        assert_approx!(w, 300.0, "widened to 250 / 50% = 500, capped by the 300px limit");
+    }
+
+    /// In an auto table a percentage column is a share of the table, which widens to give it that
+    /// share as browsers do: by the percentage column's own max-content width over its
+    /// percentage, and by the other columns' over what the percentages leave.
+    #[test]
+    fn a_percentage_column_is_a_share_of_the_widened_auto_table() {
+        let layout = |cells: Vec<MockCell>, limit: f64| {
+            let (mut tree, root) = MockTable::new(limit).spacing(0.0, 0.0).body_row(cells).into_tree();
+            let (w, _) = compute_table_layout(&mut tree, root, limit, None).expect("layout");
+            let widths: Vec<f64> = tree
+                .nodes_with_role(TableRole::Cell)
+                .into_iter()
+                .map(|c| tree.layout(c).unwrap().size.width)
+                .collect();
+            (w, widths)
+        };
+        let plain = |label: &str, content: f64| cell(label).content_width(content).padding(0.0);
+        let pct = |label: &str, p: f64, content: f64| cell(label).width_pct(p).content_width(content).padding(0.0);
+
+        let (w, widths) = layout(vec![pct("a", 50.0, 60.0), plain("b", 60.0)], 200.0);
+        assert_approx!(w, 120.0, "60 / 50% either way, not 50% of the containing block");
+        assert_approx!(widths[0], 60.0, "half of the table");
+
+        let (w, widths) = layout(vec![pct("a", 25.0, 10.0), plain("b", 90.0)], 400.0);
+        assert_approx!(w, 120.0, "90 / 75%");
+        assert_approx!(widths[0], 30.0, "a quarter of the table");
+
+        let (w, _) = layout(vec![pct("a", 100.0, 60.0)], 200.0);
+        assert_approx!(w, 60.0, "a lone 100% column wants only its own content");
+
+        let (w, widths) = layout(
+            vec![pct("a", 100.0, 10.0), plain("b", 20.0).min_content_width(20.0)],
+            200.0,
+        );
+        assert_approx!(w, 200.0, "nothing left for the other column: as wide as there is room");
+        assert_approx!(widths[0], 180.0, "the rest");
+        assert_approx!(widths[1], 20.0, "the other column keeps its min-content width");
+    }
+
+    /// The branches of the percentage-column widths: shares past 100% (the later column gets the
+    /// rest), a percentage column beside a fixed one and beside an empty one (the excess of
+    /// css-tables-3 §3.9.3.2), and a lone percentage column.
+    #[test]
+    fn percentage_columns_share_out_the_widened_table() {
+        let layout = |cells: Vec<MockCell>| {
+            let (mut tree, root) = MockTable::new(1000.0).spacing(0.0, 0.0).body_row(cells).into_tree();
+            let (w, _) = compute_table_layout(&mut tree, root, 1000.0, None).expect("layout");
+            let widths: Vec<f64> = tree
+                .nodes_with_role(TableRole::Cell)
+                .into_iter()
+                .map(|c| tree.layout(c).unwrap().size.width)
+                .collect();
+            (w, widths)
+        };
+        let pct = |label: &str, p: f64, content: f64| cell(label).width_pct(p).content_width(content).padding(0.0);
+
+        let (w, widths) = layout(vec![pct("a", 60.0, 60.0), pct("b", 60.0, 60.0)]);
+        assert_approx!(w, 150.0, "the second column gets the 40% left: 60 / 40%");
+        assert_approx!(widths[0], 90.0, "60%");
+        assert_approx!(widths[1], 60.0, "40%");
+
+        let (w, widths) = layout(vec![
+            pct("a", 50.0, 200.0),
+            cell("b").width(100.0).content_width(10.0).padding(0.0),
+        ]);
+        assert_approx!(w, 400.0, "200 / 50%");
+        assert_approx!(widths[1], 200.0, "the fixed column takes the excess");
+
+        let (w, widths) = layout(vec![pct("a", 50.0, 200.0), cell("b").padding(0.0)]);
+        assert_approx!(w, 400.0, "200 / 50%");
+        assert_approx!(widths[1], 200.0, "the empty column takes the excess");
+
+        let (w, _) = layout(vec![pct("a", 30.0, 60.0)]);
+        assert_approx!(w, 200.0, "60 / 30%");
+    }
+
+    /// A spanning cell's percentage, less what its columns already have, goes to the columns
+    /// without one, by their own max-content widths (css-tables-3 §3.8.3).
+    #[test]
+    fn a_spanning_cells_percentage_goes_to_its_columns_by_their_content() {
+        let pct = |label: &str, p: f64, content: f64| cell(label).width_pct(p).content_width(content).padding(0.0);
+        let plain = |label: &str, content: f64| cell(label).content_width(content).padding(0.0);
+        let layout = |rows: Vec<Vec<MockCell>>| {
+            let table = rows
+                .into_iter()
+                .fold(MockTable::new(1000.0).spacing(0.0, 0.0), |table, row| {
+                    table.body_row(row)
+                });
+            let (mut tree, root) = table.into_tree();
+            let (w, _) = compute_table_layout(&mut tree, root, 1000.0, None).expect("layout");
+            let widths: Vec<f64> = tree
+                .nodes_with_role(TableRole::Cell)
+                .into_iter()
+                .map(|c| tree.layout(c).unwrap().size.width)
+                .collect();
+            (w, widths)
+        };
+
+        // 50% over columns of 30 and 90: 12.5% and 37.5%, so each wants 240.
+        let (w, _) = layout(vec![
+            vec![pct("span", 50.0, 10.0).colspan(2), plain("c", 60.0)],
+            vec![plain("a", 30.0), plain("b", 90.0), plain("c2", 60.0)],
+        ]);
+        assert_approx!(w, 240.0, "by max-content, not halved");
+
+        // 80% over a column that already has 50%: the other one gets the 30% left.
+        let (w, widths) = layout(vec![
+            vec![pct("a", 50.0, 60.0), plain("b", 60.0), plain("c", 60.0)],
+            vec![pct("span", 80.0, 10.0).colspan(2), plain("c2", 60.0)],
+        ]);
+        assert_approx!(w, 300.0, "c gets 20%: 60 / 20%");
+        assert_approx!(widths[3], 240.0, "the spanning cell is 80%");
     }
 
     /// A caption belongs to the wrapper around the table box, so under the separated model it

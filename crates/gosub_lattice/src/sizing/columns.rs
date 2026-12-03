@@ -79,34 +79,46 @@ pub fn compute_column_widths<T: TableTree>(
         return (widths, table_width);
     }
 
-    // Percentages resolve against the explicit table width when there is one,
-    // otherwise against the containing block.
+    // Percentages resolve against the explicit table width when there is one. In an auto
+    // table a percentage column is a share of the width the table ends up with
+    // (css-tables-3 §3.9.3), so the shares are kept apart in `percent` until that width is
+    // known; see `percent_widened_max` for how they widen it.
+    let auto_table = explicit_table_width.is_none();
     let percent_basis = explicit_table_width.unwrap_or(available_width);
 
     let mut min = vec![0.0_f64; n_cols];
     let mut max = vec![0.0_f64; n_cols];
     let mut spec: Vec<Option<f64>> = vec![None; n_cols];
+    let mut percent = vec![0.0_f64; n_cols];
 
     for (i, s) in col_specs.iter().take(n_cols).enumerate() {
-        if let Some(px) = s.resolve(percent_basis) {
-            spec[i] = Some(px);
+        match *s {
+            CssLength::Percent(p) if auto_table => percent[i] = p / 100.0,
+            s => {
+                if let Some(px) = s.resolve(percent_basis) {
+                    spec[i] = Some(px);
+                }
+            }
         }
     }
 
     // Single-column cells contribute directly; colspan cells are collected and
     // distributed afterwards, shortest spans first.
-    let mut spanners: Vec<(usize, usize, f64, f64, Option<f64>)> = Vec::new();
+    let mut spanners: Vec<(usize, usize, f64, f64, Option<f64>, f64)> = Vec::new();
     for grid in grids {
         for cell in grid.cells() {
             let (min_c, max_c) = tree.cell_intrinsic_widths(cell.node);
             let max_c = max_c.max(min_c);
             // A length claims the cell's border box; a percentage is the column's share and
             // already is one (css-tables-3 §3.9.2).
-            let w = match tree.css_length(cell.node, CssProp::Width) {
-                CssLength::Percent(p) => Some(p / 100.0 * percent_basis),
-                len => len
-                    .resolve(percent_basis)
-                    .map(|w| cell_border_box_width(tree, cell.node, w, collapsed_borders)),
+            let (w, share) = match tree.css_length(cell.node, CssProp::Width) {
+                CssLength::Percent(p) if auto_table => (None, p / 100.0),
+                CssLength::Percent(p) => (Some(p / 100.0 * percent_basis), 0.0),
+                len => (
+                    len.resolve(percent_basis)
+                        .map(|w| cell_border_box_width(tree, cell.node, w, collapsed_borders)),
+                    0.0,
+                ),
             };
             if cell.colspan == 1 {
                 let c = cell.col;
@@ -115,14 +127,18 @@ pub fn compute_column_widths<T: TableTree>(
                 if let Some(w) = w {
                     spec[c] = Some(spec[c].map_or(w, |prev| prev.max(w)));
                 }
+                percent[c] = percent[c].max(share);
             } else {
-                spanners.push((cell.col, cell.colspan, min_c, max_c, w));
+                spanners.push((cell.col, cell.colspan, min_c, max_c, w, share));
             }
         }
     }
 
+    // What the columns want from their own cells, before spanning cells add to it: a spanning
+    // cell's percentage is shared out by it.
+    let own_max = max.clone();
     spanners.sort_by_key(|s| s.1);
-    for (col, colspan, min_c, max_c, w) in spanners {
+    for (col, colspan, min_c, max_c, w, share) in spanners {
         let range = col..(col + colspan).min(n_cols);
         if range.is_empty() {
             continue;
@@ -142,6 +158,29 @@ pub fn compute_column_widths<T: TableTree>(
                 }
             }
         }
+        // A spanning cell's percentage, less what its columns already have, goes to those of them
+        // that have none, by their own max-content widths, or equally when those are all 0
+        // (css-tables-3 §3.8.3).
+        let rest = share - range.clone().map(|c| percent[c]).sum::<f64>();
+        let open: Vec<usize> = range.filter(|&c| percent[c] == 0.0).collect();
+        if rest > 0.0 && !open.is_empty() {
+            let weight: f64 = open.iter().map(|&c| own_max[c]).sum();
+            for &c in &open {
+                percent[c] = if weight > 0.0 {
+                    rest * own_max[c] / weight
+                } else {
+                    rest / open.len() as f64
+                };
+            }
+        }
+    }
+
+    // The shares of all columns together never pass 100%: a later column gets what the earlier
+    // ones left (css-tables-3 §3.8.3).
+    let mut taken = 0.0;
+    for p in &mut percent {
+        *p = p.min(1.0 - taken).max(0.0);
+        taken += *p;
     }
 
     // A specified width cannot shrink a column below its min-content width; a
@@ -151,7 +190,6 @@ pub fn compute_column_widths<T: TableTree>(
         .map(|c| spec[c].map_or(max[c].max(min[c]), |s| s.max(min[c])))
         .collect();
     let cmin: f64 = contrib_min.iter().sum();
-    let cmax: f64 = contrib_max.iter().sum();
 
     // With no intrinsic information at all shrink-to-fit would collapse the table -
     // fill the available width instead. Only for mock trees using the intrinsics
@@ -165,13 +203,20 @@ pub fn compute_column_widths<T: TableTree>(
         None if !has_intrinsic => fit_width,
         // Shrink-to-fit: as wide as the content wants, capped by the containing
         // block, but never below the min-content total.
-        None => (cmax + spacing_total).min(fit_width).max(cmin + spacing_total),
+        None => (percent_widened_max(&contrib_max, &percent) + spacing_total)
+            .min(fit_width)
+            .max(cmin + spacing_total),
     }
     .max(capmin);
 
     // Distribute the inner width: start every column at its min contribution,
     // grow toward the max contributions, then hand any extra to auto columns.
     let inner = (used_width - spacing_total).max(0.0);
+    if percent.iter().any(|&p| p > 0.0) {
+        let constrained: Vec<bool> = spec.iter().map(Option::is_some).collect();
+        let widths = percent_column_widths(inner, &contrib_min, &contrib_max, &percent, &constrained);
+        return (widths, used_width);
+    }
     let mut widths = contrib_min.clone();
     let mut extra = inner - cmin;
     if extra > 0.0 {
@@ -204,6 +249,83 @@ pub fn compute_column_widths<T: TableTree>(
     }
 
     (widths, used_width)
+}
+
+/// The max-content width of an auto table's columns, widened so its percentage columns can have
+/// their share: as wide as each percentage column's max-content width over its percentage, and
+/// as the other columns' max-content widths over what the percentages leave, without bound when
+/// they leave nothing. This is what browsers do (Blink's `ComputeGridInlineMinMax`);
+/// css-tables-3 §3.9.1 does not widen GRIDMAX, which gives a percentage column no more than its
+/// min-content width whenever the content fits.
+fn percent_widened_max(max: &[f64], percent: &[f64]) -> f64 {
+    let total: f64 = max.iter().sum();
+    let percent_sum: f64 = percent.iter().sum();
+    if percent_sum <= 0.0 {
+        return total;
+    }
+    let from_percent_columns = (0..max.len())
+        .filter(|&c| percent[c] > 0.0)
+        .map(|c| max[c] / percent[c])
+        .fold(0.0, f64::max);
+    let others: f64 = (0..max.len()).filter(|&c| percent[c] == 0.0).map(|c| max[c]).sum();
+    let from_others = match others {
+        o if o <= 0.0 => 0.0,
+        _ if percent_sum >= 1.0 => f64::INFINITY,
+        o => o / (1.0 - percent_sum),
+    };
+    total.max(from_percent_columns).max(from_others)
+}
+
+/// The column widths of an auto table with percentage columns, from the sizing guesses of
+/// css-tables-3 §3.9.3: every column at its min-content width; then each percentage column at
+/// its share of `inner`, never below its min-content width; then the other columns at their
+/// max-content width as well. `inner` is interpolated between the two guesses around it. Past
+/// the last one the excess goes to the columns §3.9.3.2 names, in its order: unconstrained
+/// columns without a percentage, then constrained ones, then the percentage columns.
+fn percent_column_widths(inner: f64, min: &[f64], max: &[f64], percent: &[f64], constrained: &[bool]) -> Vec<f64> {
+    let n_cols = min.len();
+    let share: Vec<f64> = (0..n_cols)
+        .map(|c| {
+            if percent[c] > 0.0 {
+                (percent[c] * inner).max(min[c])
+            } else {
+                min[c]
+            }
+        })
+        .collect();
+    let full: Vec<f64> = (0..n_cols)
+        .map(|c| if percent[c] > 0.0 { share[c] } else { max[c] })
+        .collect();
+    let sum = |v: &[f64]| v.iter().sum::<f64>();
+    if inner <= sum(min) {
+        return min.to_vec();
+    }
+    for (low, high) in [(min, share.as_slice()), (share.as_slice(), full.as_slice())] {
+        let (from, to) = (sum(low), sum(high));
+        if inner <= to {
+            let t = if to > from { (inner - from) / (to - from) } else { 1.0 };
+            return (0..n_cols).map(|c| low[c] + t * (high[c] - low[c])).collect();
+        }
+    }
+
+    let mut widths = full;
+    let excess = inner - sum(&widths);
+    let pick = |f: &dyn Fn(usize) -> bool| -> Vec<usize> { (0..n_cols).filter(|&c| f(c)).collect() };
+    let plain = |c: usize| percent[c] == 0.0;
+    let rules: [(Vec<usize>, Option<&[f64]>); 5] = [
+        (pick(&|c| !constrained[c] && plain(c) && max[c] > 0.0), Some(max)),
+        (pick(&|c| !constrained[c] && plain(c)), None),
+        (pick(&|c| constrained[c] && plain(c) && max[c] > 0.0), Some(max)),
+        (pick(&|c| percent[c] > 0.0), Some(percent)),
+        ((0..n_cols).collect(), None),
+    ];
+    if let Some((targets, weights)) = rules.into_iter().find(|(targets, _)| !targets.is_empty()) {
+        let total = weights.map_or(targets.len() as f64, |w| targets.iter().map(|&c| w[c]).sum());
+        for &c in &targets {
+            widths[c] += excess * weights.map_or(1.0, |w| w[c]) / total;
+        }
+    }
+    widths
 }
 
 /// The border-box width of a cell whose `width` property is `width`: padding and borders (halved
