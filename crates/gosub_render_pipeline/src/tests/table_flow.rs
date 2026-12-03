@@ -219,15 +219,16 @@ fn definite_heights_of_every_kind_hold_when_a_table_grows() {
 
 /// `height` does not apply to an inline box (CSS 2 §10.6.1), so it does not stop the growth. The
 /// values are not the right ones: the first pass sizes this inline box by its `height` all the
-/// same, so the box is 58px and its parent 70px where both should hold the 144px table. They pin
-/// that flow shifts leave the box to the first pass (10px and 22px if they took the `height`),
-/// until the first pass stops sizing an inline box by its `height`.
+/// same, so the box and its parent are 58px where both should hold the 144px table. They pin
+/// that flow shifts leave the box to the first pass (10px if they took the `height`), until the
+/// first pass stops sizing an inline box by its `height`. `font-size: 0` keeps the parent's line
+/// box out of it, which depends on the font.
 #[test]
 fn inline_box_with_a_height_does_not_keep_it() {
     let (layers, [d, c, after]) = lay_out(
         &format!(
             r#"<html><body style="margin: 0">
-              <div id="c"><div id="d" style="display: inline; height: 10px">{GROWING_TABLE}</div></div>
+              <div id="c" style="font-size: 0"><div id="d" style="display: inline; height: 10px">{GROWING_TABLE}</div></div>
               <div id="after" style="height: 10px"></div>
             </body></html>"#
         ),
@@ -238,7 +239,7 @@ fn inline_box_with_a_height_does_not_keep_it() {
         border_box(&layers, c),
         border_box(&layers, after),
     );
-    assert_eq!((d.height, c.height), (58.0, 70.0), "inline {d:?} parent {c:?}");
+    assert_eq!((d.height, c.height), (58.0, 58.0), "inline {d:?} parent {c:?}");
     assert_eq!(after.y, c.y + c.height, "after {after:?} parent {c:?}");
 }
 
