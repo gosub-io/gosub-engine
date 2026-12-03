@@ -2,7 +2,7 @@ use gosub_lattice::{BoxEdges, CellLayer, CellLayout, CssLength, CssProp, Side, T
 
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
-use crate::common::geo::{Coordinate, Rect};
+use crate::common::geo::{Coordinate, Dimension, Rect};
 use crate::layouter::box_model::{BoxModel, Edges};
 use crate::layouter::float::{float_side, position_is_out_of_flow};
 use crate::layouter::taffy::{CellHeight, TaffyLayouter, MAX_LAYOUT_DEPTH};
@@ -858,8 +858,10 @@ fn subtree_min_content_width(
 /// Taffy first pass. Correct positions are written back via `gosub_lattice`.
 /// Needs the layouter itself (not just the mapping) so cells can be re-laid-out
 /// at their final lattice widths via `relayout_cell`.
-/// `viewport_width` is the initial containing block's width, which a root table fits in.
-pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport_width: Option<f64>) {
+/// `viewport` is the initial containing block: a root table fits in its width, and a percentage
+/// height at the root is taken of its height.
+pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport: Option<Dimension>) {
+    let viewport_width = viewport.map(|v| v.width);
     // Clone the mapping so `layouter` can be borrowed mutably per table below.
     let dom_to_layout = layouter.dom_to_layout_mapping().clone();
     // Clone the doc Arc up front so we don't hold a borrow on layout_tree
@@ -926,7 +928,11 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         }
     }
     // Before the overlays below, which copy the table boxes.
-    flow_shifts.apply(layout_tree);
+    let viewport_height = viewport.map(|v| v.height as f32);
+    flow_shifts.apply(layout_tree, |el| {
+        height_applies(&*doc, el.dom_node_id)
+            && layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height)
+    });
 
     // A caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), so the
     // table's border and background go round the grid alone. Until here the table's box has
@@ -1180,7 +1186,8 @@ fn lay_out_one_table(
 /// children that start at or below the old bottom of the child that grew move by that growth,
 /// and the ancestor itself grows by as much as its lowest child bottom moved. So a table in one
 /// column of a flex row moves what is under it in that column, not the column beside it, and
-/// the row grows only if that column was the tallest.
+/// the row grows only if that column was the tallest. An ancestor whose height is definite does
+/// not grow or shrink at all (CSS 2 §10.6.3): what is inside still moves, and overflows it.
 ///
 /// Applying each shift as it happened scanned and moved the whole arena once per table, so a
 /// page of many tables was quadratic. 10,000 sibling tables took 19 s. The shifts are recorded
@@ -1205,7 +1212,8 @@ impl FlowShifts {
             .or_insert((old_bottom, delta));
     }
 
-    fn apply(self, layout_tree: &mut LayoutTree) {
+    /// `keeps_height` tells the ancestors whose height is definite.
+    fn apply(self, layout_tree: &mut LayoutTree, keeps_height: impl Fn(&LayoutElementNode) -> bool) {
         if self.tables.is_empty() {
             return;
         }
@@ -1282,7 +1290,8 @@ impl FlowShifts {
                 new_lowest = new_lowest.max(old_bottom + growth + offset);
             }
 
-            let growth = if old_lowest.is_finite() {
+            let keeps = layout_tree.arena.get(&parent).is_some_and(&keeps_height);
+            let growth = if old_lowest.is_finite() && !keeps {
                 new_lowest - old_lowest
             } else {
                 0.0
@@ -1375,6 +1384,28 @@ fn is_table_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
 fn is_caption_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
     let style = doc.computed_style(id);
     style.has(Prop::Display) && style.box_group.display == Display::TableCaption
+}
+
+/// Whether `height` applies to the box: to every box but a non-replaced inline one (CSS 2
+/// §10.6.1). A box that holds a table is never replaced. An inline element that floats, is
+/// absolutely positioned, or is a flex or grid item is blockified (CSS 2 §9.7, css-flexbox §4,
+/// css-grid §6.1), so its box is not inline.
+fn height_applies(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    let style = doc.computed_style(id);
+    let inline = !style.has(Prop::Display) || style.box_group.display == Display::Inline;
+    let blockified = || {
+        float_side(doc, id).is_some()
+            || position_is_out_of_flow(doc, id)
+            || doc.parent(id).is_some_and(|parent| {
+                let style = doc.computed_style(parent);
+                style.has(Prop::Display)
+                    && matches!(
+                        style.box_group.display,
+                        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                    )
+            })
+    };
+    !inline || blockified()
 }
 
 /// Whether a table collapses its borders. Inherited, so the computed value is the answer
