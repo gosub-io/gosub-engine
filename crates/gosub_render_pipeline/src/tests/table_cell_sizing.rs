@@ -761,3 +761,40 @@ fn caption_content_fills_its_box_inside_the_margins() {
     assert_eq!((caption.x, caption.width), (10.0, 180.0), "caption {caption:?}");
     assert_eq!((child.x, child.width), (10.0, 180.0), "child {child:?}");
 }
+
+/// Percentage padding wider than the cell leaves it no content width: the content box is empty
+/// where the child is, not negative.
+#[test]
+fn percentage_padding_wider_than_the_cell_leaves_an_empty_content_box() {
+    let cases = [
+        (
+            "width: 100px; table-layout: fixed; border-spacing: 0",
+            "padding: 0 60%; border: 0",
+            60.0,
+        ),
+        ("width: 100px; border-spacing: 0", "padding: 0 60%; border: 0", 60.0),
+        (
+            "width: 100px; border-spacing: 0",
+            "padding: 0 60%; border: 5px solid",
+            65.0,
+        ),
+        (
+            "width: 100px; border-collapse: collapse",
+            "padding: 0 60%; border: 5px solid",
+            62.0,
+        ),
+    ];
+    for (table, cell, x) in cases {
+        let (layers, [cell_id, child]) = lay_out(
+            &format!(
+                r#"<html><body style="margin: 0">
+                  <table style="{table}"><tr><td id="c" style="{cell}"><div id="d" style="height: 10px"></div></td></tr></table>
+                </body></html>"#
+            ),
+            ["c", "d"],
+        );
+        let (inner, child) = (content_box(&layers, cell_id), border_box(&layers, child));
+        assert_eq!((inner.x, inner.width), (x, 0.0), "{table} / {cell}: content {inner:?}");
+        assert_eq!((child.x, child.width), (x, 0.0), "{table} / {cell}: child {child:?}");
+    }
+}

@@ -458,7 +458,7 @@ fn translate_box_model(bm: &mut BoxModel, offset: Coordinate) {
 
 fn cell_layout_to_box_model(layout: &CellLayout, abs: Coordinate) -> BoxModel {
     let border_box = Rect::new(abs.x, abs.y, layout.size.width, layout.size.height);
-    BoxModel::new(
+    let mut bm = BoxModel::new(
         border_box,
         Edges {
             top: layout.padding.top,
@@ -478,7 +478,12 @@ fn cell_layout_to_box_model(layout: &CellLayout, abs: Coordinate) -> BoxModel {
             bottom: 0.0,
             left: 0.0,
         },
-    )
+    );
+    // Percentage padding is of the table, so it can be wider than the cell: the content box is
+    // then empty, as the cell's content was measured, not negative.
+    bm.content_box.width = bm.content_box.width.max(0.0);
+    bm.content_box.height = bm.content_box.height.max(0.0);
+    bm
 }
 
 impl TableTree for PipelineTableTree<'_> {
