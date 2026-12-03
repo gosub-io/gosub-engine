@@ -8,7 +8,7 @@ pub mod sizing;
 mod tests;
 pub mod types;
 
-pub use compute::compute_table_layout;
+pub use compute::{compute_table_layout, compute_table_layout_within};
 pub use types::{
     BorderCollapse, BorderOwner, BorderStyle, BoxEdges, CellLayer, CellLayout, CollapsedPaint, CssLength, CssProp,
     EdgeSegment, EmptySlotPaint, Side, TableRole, TableSizing, VerticalAlign,

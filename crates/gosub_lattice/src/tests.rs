@@ -10,7 +10,7 @@
 
 #[cfg(test)]
 mod layout_tests {
-    use crate::compute::compute_table_layout;
+    use crate::compute::{compute_table_layout, compute_table_layout_within};
     use crate::mock::{cell, MockTable, MockTree};
     use crate::types::{BorderStyle, Side, TableRole};
 
@@ -2425,6 +2425,25 @@ mod layout_tests {
         let (w, _) = compute_table_layout(&mut tree, root, 100.0, None).expect("layout");
 
         assert_approx!(w, 100.0, "the perimeter halves fit inside the available width");
+    }
+
+    /// With a width limit apart from the percentage basis, an auto table shrinks to fit the limit
+    /// while percentages still resolve against the basis.
+    #[test]
+    fn an_auto_table_fits_the_limit_and_resolves_percentages_against_the_basis() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 0.0)
+            .body_row(vec![cell("a").content_width(500.0).padding(0.0)])
+            .into_tree();
+        let (w, _) = compute_table_layout_within(&mut tree, root, 400.0, 100.0, None).expect("layout");
+        assert_approx!(w, 100.0, "capped by the limit, not the basis");
+
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 0.0)
+            .body_row(vec![cell("a").width_pct(50.0).content_width(10.0).padding(0.0)])
+            .into_tree();
+        let (w, _) = compute_table_layout_within(&mut tree, root, 400.0, 300.0, None).expect("layout");
+        assert_approx!(w, 200.0, "50% of the 400px basis, inside the 300px limit");
     }
 
     /// A caption belongs to the wrapper around the table box, so under the separated model it

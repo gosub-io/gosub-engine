@@ -38,6 +38,23 @@ pub fn compute_table_layout<T: TableTree>(
     tree: &mut T,
     table_node: T::NodeId,
     available_width: f64,
+    available_height: Option<f64>,
+) -> Result<(f64, f64)> {
+    compute_table_layout_within(tree, table_node, available_width, available_width, available_height)
+}
+
+/// As [`compute_table_layout`], for a table whose percentages and whose room come from
+/// different widths.
+///
+/// Percentages resolve against `available_width`; an `auto` table shrinks to fit within
+/// `width_limit`, its border-box width. An absolutely positioned table needs the two apart:
+/// its percentages are of the containing block, its room is that block less its insets and
+/// margins (CSS 2 §10.3.7).
+pub fn compute_table_layout_within<T: TableTree>(
+    tree: &mut T,
+    table_node: T::NodeId,
+    available_width: f64,
+    width_limit: f64,
     _available_height: Option<f64>,
 ) -> Result<(f64, f64)> {
     let model = build_model(tree, table_node);
@@ -211,15 +228,15 @@ pub fn compute_table_layout<T: TableTree>(
     };
     let explicit_table_width = specified_table_width.map(|w| (w - own_edges_x).max(0.0));
 
-    // An auto table shrinks to fit its containing block with its whole border box, whatever
+    // An auto table shrinks to fit `width_limit` with its whole border box, whatever
     // `box-sizing` says, so the grid is capped at what is left after the table's own edges.
-    // Percentages still resolve against the containing block itself.
+    // Percentages still resolve against `available_width`.
     let fit_edges_x = if collapse {
         perimeter.left + perimeter.right
     } else {
         read_border(tree, table_node).horizontal() + table_padding.horizontal()
     };
-    let fit_width = (available_width - fit_edges_x).max(0.0);
+    let fit_width = (width_limit - fit_edges_x).max(0.0);
 
     // The caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), which
     // is as wide as the table's border box. Positions here are relative to the table's content

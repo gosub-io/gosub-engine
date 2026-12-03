@@ -51,7 +51,7 @@ pub fn compute_column_widths<T: TableTree>(
     explicit_table_width: Option<f64>,
     // The containing block's width, which percentages resolve against.
     available_width: f64,
-    // What an auto table may fill: `available_width` less the table's own edges.
+    // What an auto table may fill: the caller's width limit less the table's own edges.
     fit_width: f64,
     border_spacing_x: f64,
     grids: &[&SectionGrid<T::NodeId>],
