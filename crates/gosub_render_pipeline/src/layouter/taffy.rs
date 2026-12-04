@@ -590,6 +590,9 @@ pub struct TaffyLayouter {
     /// The anonymous line boxes and the non-replaced inline boxes: what a line item's percentage
     /// basis is looked up through, since neither is a containing block.
     inline_level: std::collections::HashSet<TaffyNodeId>,
+    /// The boxes CSS positions absolutely or fixed. A float is absolutely positioned to taffy too
+    /// (see `CssTaffyConverter`), but its percentages are of its containing block's content box.
+    positioned: std::collections::HashSet<TaffyNodeId>,
     /// Inline elements whose content was laid out in their parent's line instead of in a box of
     /// their own (see [`TaffyLayouter::push_flattened_inline`]). Each keeps an arena entry, whose
     /// box is settled from its content once layout is done.
@@ -833,6 +836,7 @@ impl TaffyLayouter {
             baseline_index: None,
             percent_line_items: HashMap::new(),
             inline_level: std::collections::HashSet::new(),
+            positioned: std::collections::HashSet::new(),
             flattened_inlines: Vec::new(),
             text_words: HashMap::new(),
             authored_spaces: HashSet::new(),
@@ -2504,6 +2508,7 @@ impl TaffyLayouter {
         self.baseline_index = None;
         self.percent_line_items.clear();
         self.inline_level.clear();
+        self.positioned.clear();
 
         let mut layout_tree = LayoutTree {
             render_tree,
@@ -3024,6 +3029,84 @@ impl TaffyLayouter {
         Some(node)
     }
 
+    /// The `min-height` and `max-height` of the box `id`, as content heights (CSS 2 §10.7): `edges`
+    /// is its vertical padding and border, which come off under `box-sizing: border-box`. A
+    /// percentage of a containing block whose height is not definite counts as 0 for `min-height`
+    /// and `none` for `max-height` (§10.7), and `none` is infinite.
+    pub(super) fn content_height_limits(
+        &self,
+        id: LayoutElementId,
+        edges: f64,
+        viewport_height: Option<f32>,
+    ) -> (f64, f64) {
+        let Some((node, style)) = self
+            .layout_taffy_mapping
+            .get(&id)
+            .and_then(|&node| self.tree.style(node).ok().map(|style| (node, style)))
+        else {
+            return (0.0, f64::INFINITY);
+        };
+        let resolve = |value: LengthPercentageAuto| -> Option<f64> {
+            let height = match value.expand() {
+                taffy::ExpandedLengthPercentageAuto::Length(px) => px,
+                taffy::ExpandedLengthPercentageAuto::Percent(fraction) => {
+                    let basis = match self.block_around(node) {
+                        Some(outer) => self.definite_content_height(outer, viewport_height, 0)?,
+                        None => viewport_height?,
+                    };
+                    fraction * basis
+                }
+                _ => return None,
+            };
+            let height = f64::from(height);
+            Some(if style.box_sizing == BoxSizing::BorderBox {
+                (height - edges).max(0.0)
+            } else {
+                height
+            })
+        };
+        let min = resolve(style.min_size.height).unwrap_or(0.0);
+        let max = resolve(style.max_size.height).unwrap_or(f64::INFINITY);
+        (min, max)
+    }
+
+    /// The bottom margin of the box `id` as its style gives it, and whether that style lets it
+    /// collapse with its last in-flow child's (CSS 2 §8.3.1), as taffy decides it: a block in a
+    /// block, not absolutely positioned, and not a block formatting context root, which a scroll
+    /// container is and a `flow-root` marks with its `align-content`. Its padding, border, height
+    /// and `min-height` are not looked at. A percentage margin is of `width`, the width of its
+    /// containing block (§8.3).
+    pub(super) fn bottom_margin(&self, id: LayoutElementId, width: f64) -> (f64, bool) {
+        let Some((node, style)) = self
+            .layout_taffy_mapping
+            .get(&id)
+            .and_then(|&node| self.tree.style(node).ok().map(|style| (node, style)))
+        else {
+            return (0.0, false);
+        };
+        let margin = match self.strut_extents.get(&node) {
+            Some(&(css, _)) => f64::from(css),
+            None => match style.margin.bottom.expand() {
+                taffy::ExpandedLengthPercentageAuto::Length(px) => f64::from(px),
+                // In f32, as taffy resolves it.
+                taffy::ExpandedLengthPercentageAuto::Percent(fraction) => f64::from(fraction * width as f32),
+                _ => 0.0,
+            },
+        };
+        let in_block = self
+            .tree
+            .parent(node)
+            .and_then(|parent| self.tree.style(parent).ok())
+            .is_some_and(|parent| parent.display == Display::Block);
+        let collapses = in_block
+            && style.display == Display::Block
+            && style.position != Position::Absolute
+            && style.align_content.is_none()
+            && !style.overflow.x.is_scroll_container()
+            && !style.overflow.y.is_scroll_container();
+        (margin, collapses)
+    }
+
     /// Whether the box `id`, laid out with `content_height`, keeps its height when what is in it
     /// grows or shrinks: the height is definite (CSS 2 §10.5), so what does not fit overflows
     /// (§10.6.3).
@@ -3092,25 +3175,46 @@ impl TaffyLayouter {
             return None;
         }
         let style = self.tree.style(block).ok()?;
-        let percent_of_containing_block = |fraction: f32| -> Option<f32> {
-            let basis = match self.block_around(block) {
-                Some(outer) => self.definite_content_height(outer, viewport_height, depth + 1)?,
-                None => viewport_height?,
-            };
-            Some(fraction * basis)
+        // The content height of the containing block, which its percentages are of. Asked for at
+        // most once: a height and both limits can be percentages, and each level asking three
+        // times made a deep chain of them exponential.
+        let outer_height = std::cell::OnceCell::new();
+        let basis = || -> Option<f32> {
+            *outer_height.get_or_init(|| {
+                let outer = match self.percent_line_items.get(&block) {
+                    Some((line, _)) => Some(self.block_around(*line)?),
+                    None => self.block_around(block),
+                };
+                match outer {
+                    // An absolutely positioned box's percentages are of its containing block's
+                    // padding box (CSS 2 §10.1, §10.5). A percentage padding is of a width not
+                    // known here, and is left out (GOS-635).
+                    Some(outer) if self.positioned.contains(&block) => {
+                        let padding = self.tree.style(outer).ok()?.padding;
+                        let length = |value: LengthPercentage| match value.expand() {
+                            taffy::ExpandedLengthPercentage::Length(px) => px,
+                            _ => 0.0,
+                        };
+                        Some(
+                            self.definite_content_height(outer, viewport_height, depth + 1)?
+                                + length(padding.top)
+                                + length(padding.bottom),
+                        )
+                    }
+                    Some(outer) => self.definite_content_height(outer, viewport_height, depth + 1),
+                    None => viewport_height,
+                }
+            })
         };
         let height = match self.percent_line_items.get(&block) {
-            Some((line, fraction)) => {
-                let outer = self.block_around(*line)?;
-                fraction * self.definite_content_height(outer, viewport_height, depth + 1)?
-            }
+            Some((_, fraction)) => fraction * basis()?,
             None => match style.size.height.expand() {
                 taffy::ExpandedDimension::Length(height) => height,
-                taffy::ExpandedDimension::Percent(fraction) => percent_of_containing_block(fraction)?,
+                taffy::ExpandedDimension::Percent(fraction) => fraction * basis()?,
                 _ => return None,
             },
         };
-        content_box_height(style, height)
+        content_box_height(style, height, basis)
     }
 
     /// Emit one line box as an anonymous flex container holding `items`. When `items` is empty and
@@ -4124,6 +4228,9 @@ impl TaffyLayouter {
             )
         {
             self.inline_level.insert(leaf_id);
+        }
+        if position_is_out_of_flow(&*layout_tree.render_tree.doc, dom_node.node_id) {
+            self.positioned.insert(leaf_id);
         }
 
         let background_media = self.resolve_background_media(layout_tree, dom_node.node_id);
@@ -5703,11 +5810,19 @@ struct PercentHeight {
     scroller: bool,
 }
 
-fn content_box_height(style: &Style, mut height: f32) -> Option<f32> {
-    if let Some(max) = lpa_length(style.max_size.height) {
+/// `height` bounded by the `min-height` and `max-height` of `style`, as a content height. A
+/// percentage limit is of `basis`, the containing block's content height, and is ignored where
+/// that is not definite (CSS 2 §10.7).
+fn content_box_height(style: &Style, mut height: f32, basis: impl Fn() -> Option<f32>) -> Option<f32> {
+    let limit = |value: LengthPercentageAuto| match value.expand() {
+        taffy::ExpandedLengthPercentageAuto::Length(px) => Some(px),
+        taffy::ExpandedLengthPercentageAuto::Percent(fraction) => basis().map(|basis| fraction * basis),
+        _ => None,
+    };
+    if let Some(max) = limit(style.max_size.height) {
         height = height.min(max);
     }
-    if let Some(min) = lpa_length(style.min_size.height) {
+    if let Some(min) = limit(style.min_size.height) {
         height = height.max(min);
     }
     if style.box_sizing == BoxSizing::BorderBox {

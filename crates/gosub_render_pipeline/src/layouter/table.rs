@@ -904,7 +904,6 @@ fn subtree_min_content_width(
 /// `viewport` is the initial containing block: a root table fits in its width, and a percentage
 /// height at the root is taken of its height.
 pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport: Option<Dimension>) {
-    let viewport_width = viewport.map(|v| v.width);
     // Clone the mapping so `layouter` can be borrowed mutably per table below.
     let dom_to_layout = layouter.dom_to_layout_mapping().clone();
     // Clone the doc Arc up front so we don't hold a borrow on layout_tree
@@ -982,7 +981,7 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 table_dom_id,
                 table_layout_id,
                 nested.contains(&table_dom_id),
-                viewport_width,
+                viewport,
                 &mut border_corrected,
                 &mut flow_shifts,
                 &mut collapsed_halves,
@@ -992,10 +991,21 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     }
     // Before the overlays below, which copy the table boxes.
     let viewport_height = viewport.map(|v| v.height as f32);
-    flow_shifts.apply(layout_tree, |el| {
-        height_applies(&*doc, el.dom_node_id)
-            && layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height)
-    });
+    flow_shifts.apply(
+        layout_tree,
+        |el| {
+            if !height_applies(&*doc, el.dom_node_id) {
+                return Some((0.0, f64::INFINITY));
+            }
+            if layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height) {
+                return None;
+            }
+            let bm = &el.box_model;
+            let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
+            Some(layouter.content_height_limits(el.id, edges, viewport_height))
+        },
+        |el, width| layouter.bottom_margin(el.id, width),
+    );
 
     // A caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), so the
     // table's border and background go round the grid alone. Until here the table's box has
@@ -1212,7 +1222,7 @@ fn lay_out_one_table(
     table_dom_id: DomNodeId,
     table_layout_id: LayoutElementId,
     is_nested: bool,
-    viewport_width: Option<f64>,
+    viewport: Option<Dimension>,
     border_corrected: &mut HashSet<DomNodeId>,
     flow_shifts: &mut FlowShifts,
     collapsed_halves: &mut HashMap<LayoutElementId, Edges>,
@@ -1238,6 +1248,7 @@ fn lay_out_one_table(
             .map(|e| e.box_model.content_box.width)
             .unwrap_or(0.0)
     });
+    let viewport_width = viewport.map(|v| v.width);
     let static_offset = layouter.table_static_offset(table_dom_id);
     let abspos_widths = table_is_abs
         .then(|| {
@@ -1279,12 +1290,27 @@ fn lay_out_one_table(
         (width, width)
     };
 
+    let available_height = percent_height_basis(
+        doc,
+        layout_tree,
+        dom_to_layout,
+        table_dom_id,
+        table_is_abs,
+        viewport.map(|v| v.height),
+    );
+
     let old_box = layout_tree.arena.get(&table_layout_id).map(|e| e.box_model.border_box);
 
     let mut tree = PipelineTableTree::new(doc, layouter, layout_tree, dom_to_layout);
     tree.table_width_basis = Some((table_dom_id, available_width));
 
-    match gosub_lattice::compute_table_layout_within(&mut tree, table_dom_id, available_width, width_limit, None) {
+    match gosub_lattice::compute_table_layout_within(
+        &mut tree,
+        table_dom_id,
+        available_width,
+        width_limit,
+        available_height,
+    ) {
         Ok((table_width, table_height)) => {
             tree.apply_positions(table_dom_id, table_width, border_corrected);
             if let Some(halves) = tree.collapsed_table_borders {
@@ -1466,11 +1492,12 @@ pub(crate) fn moved_static_offsets(
 ///
 /// A table that changes height moves what follows it in its flow, and its ancestors grow to
 /// hold it. What follows is decided level by level, from the table up: in each ancestor, the
-/// children that start at or below the old bottom of the child that grew move by that growth,
-/// and the ancestor itself grows by as much as its lowest child bottom moved. So a table in one
-/// column of a flex row moves what is under it in that column, not the column beside it, and
-/// the row grows only if that column was the tallest. An ancestor whose height is definite does
-/// not grow or shrink at all (CSS 2 §10.6.3): what is inside still moves, and overflows it.
+/// children that start at or below the old bottom of the in-flow child that grew move by that
+/// growth, and the ancestor itself grows by as much as its lowest in-flow child bottom moved.
+/// So a table in one column of a flex row moves what is under it in that column, not the
+/// column beside it, and the row grows only if that column was the tallest. An ancestor whose
+/// height is definite does not grow or shrink at all (CSS 2 §10.6.3): what is inside still
+/// moves, and overflows it.
 ///
 /// Applying each shift as it happened scanned and moved the whole arena once per table, so a
 /// page of many tables was quadratic. 10,000 sibling tables took 19 s. The shifts are recorded
@@ -1495,14 +1522,75 @@ impl FlowShifts {
             .or_insert((old_bottom, delta));
     }
 
-    /// `keeps_height` tells the ancestors whose height is definite.
-    fn apply(self, layout_tree: &mut LayoutTree, keeps_height: impl Fn(&LayoutElementNode) -> bool) {
+    /// `height_limits` gives an ancestor's `min-height` and `max-height` as content heights, or
+    /// `None` when its height is definite. `bottom_margin` gives a box's own bottom margin, with a
+    /// percentage of the width it is passed, and whether its style lets that collapse with its last
+    /// child's (CSS 2 §8.3.1); its padding, border and `min-height` are checked here.
+    fn apply(
+        self,
+        layout_tree: &mut LayoutTree,
+        height_limits: impl Fn(&LayoutElementNode) -> Option<(f64, f64)>,
+        bottom_margin: impl Fn(&LayoutElementNode, f64) -> (f64, bool),
+    ) {
         if self.tables.is_empty() {
             return;
         }
         // An element at `y` is below a bottom at `threshold` when `y >= threshold - 0.5`.
         let below = |threshold: f64, y: f64| y >= threshold - 0.5;
         let bottom = |el: &LayoutElementNode| el.box_model.border_box.y + el.box_model.border_box.height;
+        let doc = Arc::clone(&layout_tree.render_tree.doc);
+        let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(&*doc, el.dom_node_id);
+        // The bottom margin of `el` and whether it can collapse with its last child's. A
+        // percentage is of the width of its containing block (§8.3), in block flow its parent's
+        // content box.
+        let own_margin = |tree: &LayoutTree, el: &LayoutElementNode| {
+            let width = el
+                .parent
+                .and_then(|parent| tree.arena.get(&parent))
+                .map_or(0.0, |parent| parent.box_model.content_box.width);
+            bottom_margin(el, width)
+        };
+        // Whether the bottom margin of the last in-flow child of `el` stays inside it, where its
+        // content height ends below it (§10.6.3).
+        let keeps_margin_in = |tree: &LayoutTree, el: &LayoutElementNode| {
+            let bm = &el.box_model;
+            bm.padding.bottom > 0.0 || bm.border.bottom > 0.0 || !own_margin(tree, el).1 || height_limits(el).is_none()
+        };
+        // Whether that margin stops at `el` instead of collapsing on with its own: also where its
+        // `min-height` decides its height. The margin is then below its content, not in it.
+        // `growth` is what the flow shifts add to its height.
+        let stops_margin = |tree: &LayoutTree, el: &LayoutElementNode, growth: f64| {
+            let height = el.box_model.content_box.height + growth;
+            keeps_margin_in(tree, el) || height_limits(el).is_some_and(|(min, _)| min > 0.0 && height <= min + 0.5)
+        };
+        let last_in_flow = |tree: &LayoutTree, el: &LayoutElementNode| {
+            el.children
+                .iter()
+                .rev()
+                .find(|&c| tree.arena.get(c).is_some_and(is_in_flow))
+                .copied()
+        };
+        // The margin below the border box of `id`: its own bottom margin, collapsed with those of
+        // the last children it adjoins (§8.3.1): the largest positive one plus the most negative
+        // one. Before the flow shifts, or after them with the growth in `grown`.
+        let margin_below =
+            |tree: &LayoutTree, id: LayoutElementId, grown: Option<&HashMap<LayoutElementId, (f64, f64)>>| {
+                let (mut positive, mut negative) = (0.0_f64, 0.0_f64);
+                let mut cur = tree.arena.get(&id);
+                while let Some(el) = cur {
+                    let (own, _) = own_margin(tree, el);
+                    positive = positive.max(own);
+                    negative = negative.min(own);
+                    let growth = grown
+                        .and_then(|grown| grown.get(&el.id))
+                        .map_or(0.0, |&(_, growth)| growth);
+                    if stops_margin(tree, el, growth) {
+                        break;
+                    }
+                    cur = last_in_flow(tree, el).and_then(|c| tree.arena.get(&c));
+                }
+                positive + negative
+            };
 
         // Growth and old bottom of every element that grew: the tables, then their ancestors.
         // A table's box already holds its new height, so its old bottom is the recorded one.
@@ -1535,6 +1623,8 @@ impl FlowShifts {
 
         // How far each child moves within its parent.
         let mut moved: HashMap<LayoutElementId, f64> = HashMap::new();
+        // The absolutely positioned ancestors whose height comes from their insets, deepest first.
+        let mut inset_sized: Vec<LayoutElementId> = Vec::new();
         for parent in ancestors {
             let children = layout_tree
                 .arena
@@ -1542,8 +1632,12 @@ impl FlowShifts {
                 .map(|el| el.children.clone())
                 .unwrap_or_default();
 
+            // An absolutely positioned or fixed child is out of the flow: it does not size its
+            // parent (CSS 2 §10.6.3), and its later siblings do not move when it grows or shrinks
+            // (§9.6). It still moves with what is above it.
             let mut shifts: Vec<(f64, f64, LayoutElementId)> = children
                 .iter()
+                .filter(|&c| layout_tree.arena.get(c).is_some_and(is_in_flow))
                 .filter_map(|&c| grown.get(&c).map(|&(old_bottom, growth)| (old_bottom, growth, c)))
                 .collect();
             shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1553,6 +1647,36 @@ impl FlowShifts {
                 prefix.push(prefix[prefix.len() - 1] + growth);
             }
 
+            // The parent's content ends at the margin edge of its last in-flow child where that
+            // margin stays inside it. The layout gives that margin collapsed already; it changes
+            // where a box in the chain moves to or off its `min-height`.
+            let (last, old_margin, new_margin) = match layout_tree.arena.get(&parent) {
+                Some(el) if keeps_margin_in(layout_tree, el) => match last_in_flow(layout_tree, el) {
+                    // An empty last child in block flow, which margins collapse through, already
+                    // sits below the margins before it; its own adds nothing measured from here.
+                    Some(last)
+                        if layout_tree.arena.get(&last).is_some_and(|el| {
+                            let bm = &el.box_model;
+                            bm.border_box.height == 0.0
+                                && bm.padding.top + bm.padding.bottom == 0.0
+                                && own_margin(layout_tree, el).1
+                        }) =>
+                    {
+                        (Some(last), 0.0, 0.0)
+                    }
+                    Some(last) => {
+                        let old = layout_tree
+                            .arena
+                            .get(&last)
+                            .map_or(0.0, |el| el.box_model.margin.bottom);
+                        let change =
+                            margin_below(layout_tree, last, Some(&grown)) - margin_below(layout_tree, last, None);
+                        (Some(last), old, old + change)
+                    }
+                    None => (None, 0.0, 0.0),
+                },
+                _ => (None, 0.0, 0.0),
+            };
             let mut old_lowest = f64::NEG_INFINITY;
             let mut new_lowest = f64::NEG_INFINITY;
             for &child in &children {
@@ -1561,27 +1685,110 @@ impl FlowShifts {
                 };
                 let y = el.box_model.border_box.y;
                 let (old_bottom, growth) = grown.get(&child).copied().unwrap_or((bottom(el), 0.0));
+                let in_flow = is_in_flow(el);
                 let mut offset = prefix[shifts.partition_point(|&(threshold, _, _)| below(threshold, y))];
                 // A child never moves for its own growth, which a zero-height one would.
-                if growth != 0.0 && below(old_bottom, y) {
+                if in_flow && growth != 0.0 && below(old_bottom, y) {
                     offset -= growth;
                 }
                 if offset != 0.0 {
                     moved.insert(child, offset);
                 }
-                old_lowest = old_lowest.max(old_bottom);
-                new_lowest = new_lowest.max(old_bottom + growth + offset);
+                if in_flow {
+                    let (old_margin, new_margin) = if last == Some(child) {
+                        (old_margin, new_margin)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    old_lowest = old_lowest.max(old_bottom + old_margin);
+                    new_lowest = new_lowest.max(old_bottom + new_margin + growth + offset);
+                }
             }
 
-            let keeps = layout_tree.arena.get(&parent).is_some_and(&keeps_height);
-            let growth = if old_lowest.is_finite() && !keeps {
-                new_lowest - old_lowest
-            } else {
-                0.0
-            };
             if let Some(el) = layout_tree.arena.get(&parent) {
+                if sized_by_insets(&*doc, el.dom_node_id) {
+                    // Its containing block decides its height; that block is resolved later.
+                    inset_sized.push(parent);
+                    grown.insert(parent, (bottom(el), 0.0));
+                    continue;
+                }
+                let growth = match height_limits(el) {
+                    Some((min, max)) if old_lowest.is_finite() => {
+                        // The height its content asks for, which `min-height` and `max-height`
+                        // then bound (CSS 2 §10.7). Where the box sat at one of them, its content
+                        // did not decide its height, so that is measured from its lowest child.
+                        let content = &el.box_model.content_box;
+                        let at_limit = content.height <= min + 0.5 || content.height >= max - 0.5;
+                        let asked = if at_limit {
+                            old_lowest - content.y
+                        } else {
+                            content.height
+                        };
+                        let asked = (asked + new_lowest - old_lowest).max(0.0);
+                        asked.min(max).max(min) - content.height
+                    }
+                    _ => 0.0,
+                };
                 grown.insert(parent, (bottom(el), growth));
             }
+        }
+
+        // A box sized by its insets takes its height from its containing block (CSS 2 §10.6.4).
+        // Taffy stretches it between them in its parent, with the insets rebased onto the parent
+        // where that is not the containing block (see `abspos::post_process_abspos`), so it
+        // follows its parent. Outer ones first, as one can be the parent of another.
+        for &id in inset_sized.iter().rev() {
+            let Some(el) = layout_tree.arena.get(&id) else {
+                continue;
+            };
+            let Some((parent, parent_growth)) = el
+                .parent
+                .and_then(|parent| Some((layout_tree.arena.get(&parent)?, grown.get(&parent)?.1)))
+            else {
+                continue;
+            };
+            if parent_growth == 0.0 {
+                continue;
+            }
+            let bm = &el.box_model;
+            let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
+            let style = doc.computed_style(el.dom_node_id);
+            let parent_is_cb = style.box_group.position != Position::Fixed
+                && abspos::positioned_ancestor(layout_tree, &*doc, id) == Some(parent.id);
+            let (content, (min, max)) = if parent_is_cb {
+                // Its border box is the parent's padding box less the insets and margins, which
+                // can be percentages of it. So can its `min-height` and `max-height` (§10.7),
+                // which `height_limits` drops while the parent's height is auto.
+                let cb = abspos::padding_box(parent);
+                let height = cb.height + parent_growth;
+                let inset = |value| gosub_interface::used::length_auto(value, height).unwrap_or(0.0);
+                let margin = |value| gosub_interface::used::length_auto(value, cb.width).unwrap_or(0.0);
+                let limit = |value| {
+                    gosub_interface::used::length_auto(value, height).map(|limit| {
+                        if style.box_group.box_sizing == gosub_interface::style::BoxSizing::BorderBox {
+                            (limit - edges).max(0.0)
+                        } else {
+                            limit
+                        }
+                    })
+                };
+                let content = height
+                    - inset(style.inset.block_start)
+                    - inset(style.inset.block_end)
+                    - margin(style.margin.top)
+                    - margin(style.margin.bottom)
+                    - edges;
+                let limits = (
+                    limit(style.size.min_height).unwrap_or(0.0),
+                    limit(style.size.max_height).unwrap_or(f64::INFINITY),
+                );
+                (content, limits)
+            } else {
+                let limits = height_limits(el).unwrap_or((0.0, f64::INFINITY));
+                (bm.content_box.height + parent_growth, limits)
+            };
+            let growth = content.min(max).max(min).max(0.0) - bm.content_box.height;
+            grown.insert(id, (bottom(el), growth));
         }
 
         // One walk from the root: every element moves with everything above it.
@@ -1658,6 +1865,82 @@ fn collect_tables_preorder(
     }
 }
 
+/// The height a percentage `height`, `min-height` or `max-height` on table `table` is of
+/// (CSS 2 §10.5), or `None` when they count as `auto`. An in-flow table measures from its
+/// containing block's content box, but only when that block's height does not depend on its
+/// content.
+///
+/// A table in a table cell gets `None`: the cell's height is the outer table's to settle, and
+/// whether it is definite is a table rule (css-tables-3 §3.10.6), not this one.
+///
+/// So does an absolutely positioned table, although CSS resolves its percentage against its
+/// containing block whatever that is sized by. That block's height is only final once the flow
+/// shifts of the tables around it are applied, after this pass.
+fn percent_height_basis(
+    doc: &dyn PipelineDocument,
+    layout_tree: &LayoutTree,
+    dom_to_layout: &HashMap<DomNodeId, LayoutElementId>,
+    table: DomNodeId,
+    table_is_abs: bool,
+    viewport_height: Option<f64>,
+) -> Option<f64> {
+    if table_is_abs {
+        return None;
+    }
+    let box_model = |id| {
+        dom_to_layout
+            .get(&id)
+            .and_then(|lid| layout_tree.arena.get(lid))
+            .map(|el| &el.box_model)
+    };
+    if doc.html_node_id() == Some(table) {
+        return viewport_height;
+    }
+    // The containing block is the nearest block container (CSS 2 §10.1). An inline box is not
+    // one, and `height` does not apply to it. A floated or absolutely positioned inline, or one
+    // that is a flex or grid item, is blockified (CSS 2 §9.7, css-display-3 §2.7) and is one.
+    // An element with `display: contents` never shows up here: the document splices it away.
+    let has_no_block_box = |node| {
+        doc.computed_style(node).box_group.display == Display::Inline
+            && float_side(doc, node).is_none()
+            && !position_is_out_of_flow(doc, node)
+            && !doc.parent(node).is_some_and(|parent| {
+                matches!(
+                    doc.computed_style(parent).box_group.display,
+                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                )
+            })
+    };
+    let block_container = |mut node| {
+        while has_no_block_box(node) {
+            node = doc.parent(node)?;
+        }
+        Some(node)
+    };
+    let container = block_container(doc.parent(table)?)?;
+    // Walk up while the height is a percentage: it is definite once a length is reached, or the
+    // root when there is a viewport to take it of. Not at an `auto` height or a table part, nor at
+    // an absolutely positioned box with a percentage height, for the same reason as an absolutely
+    // positioned table.
+    let mut node = container;
+    loop {
+        if table_role(doc, node) != TableRole::Other {
+            return None;
+        }
+        match doc.computed_style(node).size.height {
+            LengthPercentageAuto::Px(_) => break,
+            LengthPercentageAuto::Percent(_) if doc.html_node_id() == Some(node) => {
+                viewport_height?;
+                break;
+            }
+            LengthPercentageAuto::Percent(_) if position_is_out_of_flow(doc, node) => return None,
+            LengthPercentageAuto::Percent(_) => node = block_container(doc.parent(node)?)?,
+            LengthPercentageAuto::Auto | LengthPercentageAuto::Calc { .. } => return None,
+        }
+    }
+    box_model(container).map(|b| b.content_box.height)
+}
+
 /// Whether the element's own cascade made it a table box.
 fn is_table_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
     let style = doc.computed_style(id);
@@ -1689,6 +1972,16 @@ fn height_applies(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
             })
     };
     !inline || blockified()
+}
+
+/// Whether `id` is an absolutely positioned or fixed box with `height: auto` between a `top` and
+/// a `bottom`, whose height then comes from its containing block (CSS 2 §10.6.4).
+fn sized_by_insets(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    let style = doc.computed_style(id);
+    position_is_out_of_flow(doc, id)
+        && style.size.height == LengthPercentageAuto::Auto
+        && style.inset.block_start != LengthPercentageAuto::Auto
+        && style.inset.block_end != LengthPercentageAuto::Auto
 }
 
 /// Whether a table collapses its borders. Inherited, so the computed value is the answer
@@ -1994,7 +2287,7 @@ mod tests {
             table,
             dom_to_layout[&table],
             false,
-            Some(viewport.width),
+            Some(viewport),
             &mut HashSet::new(),
             &mut FlowShifts::default(),
             &mut HashMap::new(),
