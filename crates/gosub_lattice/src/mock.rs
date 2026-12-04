@@ -9,7 +9,7 @@ use crate::compute::compute_table_layout;
 use crate::grid::{build_section_grid, PlacedCell, SectionGrid};
 use crate::model::{build_model, RowGroup};
 use crate::types::{
-    BorderStyle, BoxEdges, CellLayout, CollapsedPaint, CssLength, CssProp, EmptySlotPaint, Side, TableRole,
+    BorderStyle, BoxEdges, CellClip, CellLayout, CollapsedPaint, CssLength, CssProp, EmptySlotPaint, Side, TableRole,
     VerticalAlign,
 };
 use crate::TableTree;
@@ -361,6 +361,8 @@ struct MockNode {
     baseline: Option<f64>,
     border_box: bool,
     margin: f64,
+    /// `visibility: collapse`, reported via the Px(1.0) sentinel.
+    collapsed: bool,
 }
 
 impl MockNode {
@@ -391,6 +393,8 @@ pub struct MockTree {
     pub cell_layers: HashMap<u32, Vec<crate::types::CellLayer<u32>>>,
     /// What `set_collapsed_table_borders` reported, per table.
     pub collapsed_table_borders: HashMap<u32, BoxEdges>,
+    /// What `set_cell_clip` reported, per cell.
+    pub cell_clips: HashMap<u32, CellClip>,
     /// What `set_cell_padding` reported, per cell and caption.
     pub cell_padding: HashMap<u32, BoxEdges>,
     /// The width `layout_cell` was last called with, per cell and caption.
@@ -410,6 +414,7 @@ impl MockTree {
             border_box: false,
             cell_layers: HashMap::new(),
             collapsed_table_borders: HashMap::new(),
+            cell_clips: HashMap::new(),
             cell_padding: HashMap::new(),
             measured_widths: HashMap::new(),
         }
@@ -457,6 +462,7 @@ impl MockTree {
                 baseline: None,
                 border_box: false,
                 margin: 0.0,
+                collapsed: false,
             },
         );
         id
@@ -533,6 +539,13 @@ impl MockTree {
     pub fn set_max_height(&mut self, id: u32, h: CssLength) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.max_height = Some(h);
+        }
+    }
+
+    /// Give a node `visibility: collapse`.
+    pub fn set_collapsed(&mut self, id: u32) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.collapsed = true;
         }
     }
 
@@ -653,6 +666,7 @@ impl TableTree for MockTree {
             CssProp::CaptionSide if node.role == TableRole::Caption && self.caption_bottom => CssLength::Px(1.0),
             CssProp::BoxSizing if node.role == TableRole::Table && self.border_box => CssLength::Px(1.0),
             CssProp::BoxSizing if node.border_box => CssLength::Px(1.0),
+            CssProp::Visibility if node.collapsed => CssLength::Px(1.0),
             _ => CssLength::Auto,
         }
     }
@@ -662,6 +676,8 @@ impl TableTree for MockTree {
         match attr {
             "colspan" => Some(node.colspan),
             "rowspan" => Some(node.rowspan),
+            // A column or column group's `span` is held in `colspan`.
+            "span" if matches!(node.role, TableRole::Column | TableRole::ColumnGroup) => Some(node.colspan),
             _ => None,
         }
     }
@@ -674,6 +690,10 @@ impl TableTree for MockTree {
 
     fn set_cell_layers(&mut self, id: u32, layers: Vec<crate::types::CellLayer<u32>>) {
         self.cell_layers.insert(id, layers);
+    }
+
+    fn set_cell_clip(&mut self, id: u32, clip: CellClip) {
+        self.cell_clips.insert(id, clip);
     }
 
     fn layout_cell(&mut self, id: u32, available_width: f64) -> f64 {

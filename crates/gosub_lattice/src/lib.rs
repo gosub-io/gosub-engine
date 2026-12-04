@@ -10,8 +10,8 @@ pub mod types;
 
 pub use compute::compute_table_layout;
 pub use types::{
-    BorderCollapse, BorderOwner, BorderStyle, BoxEdges, CellLayer, CellLayout, CollapsedPaint, CssLength, CssProp,
-    EdgeSegment, EmptySlotPaint, Side, TableRole, TableSizing, VerticalAlign,
+    BorderCollapse, BorderOwner, BorderStyle, BoxEdges, CellClip, CellLayer, CellLayout, CollapsedPaint, CssLength,
+    CssProp, EdgeSegment, EmptySlotPaint, Side, TableRole, TableSizing, VerticalAlign,
 };
 
 use std::fmt::Debug;
@@ -135,4 +135,8 @@ pub trait TableTree {
     /// The background layers under cell `id`, back to front: the column group, column, row group
     /// and row it originates in, those that have a node (css-tables-3 §5.3.2).
     fn set_cell_layers(&mut self, _id: Self::NodeId, _layers: Vec<types::CellLayer<Self::NodeId>>) {}
+
+    /// Cell `id` spans a `visibility: collapse` row or column, and is clipped as `clip` says.
+    /// Called once the cell is placed, only for such cells.
+    fn set_cell_clip(&mut self, _id: Self::NodeId, _clip: CellClip) {}
 }
