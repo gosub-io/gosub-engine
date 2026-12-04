@@ -29,7 +29,7 @@ use crate::painter::commands::color::Color;
 use crate::painter::commands::gradient::{ColorStop, Gradient, LinearGradient, Tiling};
 use crate::painter::commands::rectangle::{BlendMode, Radius, Rectangle};
 use crate::painter::commands::shadow::{RoundedRect, Shadow};
-use crate::painter::commands::text::{Text, TextShadow};
+use crate::painter::commands::text::{Text, TextDecoration, TextShadow};
 use crate::painter::commands::PaintCommand;
 use crate::painter::shape_cache::ShapeCache;
 use crate::render::backend::TileAnchor;
@@ -308,6 +308,23 @@ impl Painter {
             Brush::Solid(c) => Brush::Solid(Color::from_rgba(c.r(), c.g(), c.b(), c.a() * op)),
             // Gradient/image opacity (true group compositing) is not yet modelled.
             other => other,
+        }
+    }
+
+    /// How the node's text draws its underline and line-through: the decorating box's colour,
+    /// faded by `opacity` as the text is, thickness and underline offset.
+    fn text_decoration(&self, node_id: NodeId) -> TextDecoration {
+        let doc = &self.layer_list.layout_tree.render_tree.doc;
+        let style = doc.computed_style(node_id);
+        let c = style.inherited.text_decoration_color;
+        let color = match self.apply_opacity(node_id, Brush::solid(Color::from_rgba8(c.r, c.g, c.b, c.a))) {
+            Brush::Solid(color) => Some(color),
+            _ => None,
+        };
+        TextDecoration {
+            color,
+            thickness: style.inherited.text_decoration_thickness,
+            underline_offset: style.inherited.text_underline_offset,
         }
     }
 
@@ -813,13 +830,15 @@ impl Painter {
                 let shadows = self.text_shadows(dom_node_id);
                 match cut {
                     text_overflow::Cut::Whole => {
-                        let t = Text::new(r, &ctx.text, &ctx.font_info, brush, avail_w, shaped);
+                        let t = Text::new(r, &ctx.text, &ctx.font_info, brush, avail_w, shaped)
+                            .with_decoration(self.text_decoration(dom_node_id));
                         commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                     text_overflow::Cut::Hidden => {}
                     text_overflow::Cut::Ellipsis(text) => {
                         let shaped = self.shape_text(&text, &ctx.font_info, r.width, avail_w);
-                        let t = Text::new(r, &text, &ctx.font_info, brush, avail_w, shaped);
+                        let t = Text::new(r, &text, &ctx.font_info, brush, avail_w, shaped)
+                            .with_decoration(self.text_decoration(dom_node_id));
                         commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                 }
@@ -941,6 +960,10 @@ impl Painter {
                     let Some(cell) = self.layer_list.layout_tree.get_node_by_id(cell_id) else {
                         continue;
                     };
+                    // A cell with no visible track left paints none of its borders.
+                    if matches!(cell.cell_clip, Some(gosub_lattice::CellClip::Whole { .. })) {
+                        continue;
+                    }
                     let border_box = cell.box_model.border_box;
                     if let Some(ref cb) = cell.collapsed_borders {
                         commands.extend(self.collapsed_cell_border_commands(border_box, cb));
@@ -957,11 +980,11 @@ impl Painter {
         commands.extend(inset_shadows);
 
         // Text runs don't carry an outline; the owning element does. The popup shares the select's
-        // node but isn't the select.
+        // node but isn't the select, and the border overlay shares the table's.
         if !hidden_cell
             && !matches!(
                 layout_element.context,
-                ElementContext::Text(_) | ElementContext::SelectPopup(_)
+                ElementContext::Text(_) | ElementContext::SelectPopup(_) | ElementContext::TableBorderOverlay(_)
             )
         {
             if let Some(cmd) = self.outline_command(layout_element, dom_node_id) {
@@ -993,13 +1016,10 @@ impl Painter {
         let border_box = RoundedRect::new(bb, radii.map(|(x, y)| Radius::new_double(x, y)));
 
         // The padding box's corners are the border box's, less the border on either side of them.
-        let [top, right, bottom, left] = [
-            border.top_width,
-            border.right_width,
-            border.bottom_width,
-            border.left_width,
-        ]
-        .map(f64::from);
+        // The border is the laid-out one: a collapsed table or cell has half the resolved border
+        // on each side, not its own `border-width`.
+        let edges = layout_element.box_model.border;
+        let (top, right, bottom, left) = (edges.top, edges.right, edges.bottom, edges.left);
         let padding_rect = Rect::new(
             bb.x + left,
             bb.y + top,

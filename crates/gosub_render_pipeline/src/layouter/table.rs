@@ -1,8 +1,11 @@
-use gosub_lattice::{BoxEdges, CellLayer, CellLayout, CssLength, CssProp, Side, TableRole, TableTree, VerticalAlign};
+use gosub_lattice::{
+    BoxEdges, CellClip, CellLayer, CellLayout, CssLength, CssProp, Side, TableRole, TableTree, VerticalAlign,
+};
 
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
-use crate::common::geo::{Coordinate, Rect};
+use crate::common::geo::{Coordinate, Dimension, Rect};
+use crate::layouter::abspos;
 use crate::layouter::box_model::{BoxModel, Edges};
 use crate::layouter::float::{float_side, position_is_out_of_flow};
 use crate::layouter::taffy::{CellHeight, TaffyLayouter, MAX_LAYOUT_DEPTH};
@@ -30,6 +33,12 @@ pub struct PipelineTableTree<'a> {
     collapsed_paint: HashMap<DomNodeId, CollapsedCellBorders>,
     /// Rows of a `border-collapse` table with slots no cell covers.
     collapsed_slots: HashMap<DomNodeId, Vec<CollapsedSlot>>,
+    /// Cells spanning a `visibility: collapse` track, and how they are clipped.
+    clips: HashMap<DomNodeId, CellClip>,
+    /// Under `border-collapse`, the border each cell takes up in layout, as lattice reported it:
+    /// half of each resolved edge. The arena keeps the CSS border until the cell is laid out
+    /// again, so this is the one that matches the width lattice hands to `layout_cell`.
+    collapsed_cell_borders: HashMap<DomNodeId, BoxEdges>,
     /// Cells whose subtree was re-laid-out via `relayout_cell` this pass. Only
     /// these get the `content_offset_y` vertical-align shift: their children
     /// are freshly anchored at the cell top, so the shift applies exactly once.
@@ -38,9 +47,15 @@ pub struct PipelineTableTree<'a> {
     layers: HashMap<DomNodeId, Vec<CellLayer<DomNodeId>>>,
     /// Under `border-collapse`, the table's outer border halves, as lattice reported them.
     collapsed_table_borders: Option<BoxEdges>,
+    /// Per cell and caption, its padding as lattice resolved it: percentages are of the table,
+    /// which the cell's own re-layout cannot resolve against.
+    cell_padding: HashMap<DomNodeId, BoxEdges>,
     /// Memo for `subtree_contains_table`: `layout_cell` asks per cell per pass, and each
     /// walk re-materializes anonymous wrappers, so uncached it is superlinear in table size.
     contains_table_cache: RefCell<HashMap<DomNodeId, bool>>,
+    /// The table being laid out and the width lattice takes its percentages of, for a `calc()`
+    /// size of the table's own. `None` until a layout sets it.
+    table_width_basis: Option<(DomNodeId, f64)>,
 }
 
 impl<'a> PipelineTableTree<'a> {
@@ -58,10 +73,14 @@ impl<'a> PipelineTableTree<'a> {
             pending: HashMap::new(),
             collapsed_paint: HashMap::new(),
             collapsed_slots: HashMap::new(),
+            clips: HashMap::new(),
+            collapsed_cell_borders: HashMap::new(),
             relaid: HashSet::new(),
             layers: HashMap::new(),
             collapsed_table_borders: None,
+            cell_padding: HashMap::new(),
             contains_table_cache: RefCell::new(HashMap::new()),
+            table_width_basis: None,
         }
     }
 
@@ -153,6 +172,35 @@ impl<'a> PipelineTableTree<'a> {
         })
     }
 
+    /// The padding of cell or caption `id` as lattice resolved it, which it does before measuring
+    /// it. The padding of the box the first pass laid out stands in only for a node lattice did
+    /// not hand one, which does not happen for a table it lays out.
+    fn cell_padding(&self, id: DomNodeId, bm: &BoxModel) -> BoxEdges {
+        self.cell_padding.get(&id).copied().unwrap_or(BoxEdges {
+            top: bm.padding.top,
+            right: bm.padding.right,
+            bottom: bm.padding.bottom,
+            left: bm.padding.left,
+        })
+    }
+
+    /// The table's own `width`, `min-width` or `max-width` when it is a `calc()`, resolved against
+    /// the width lattice takes the table's percentages of. Lattice has no form for a `calc()`.
+    fn resolved_table_calc_size(&self, id: DomNodeId, prop: CssProp) -> Option<f64> {
+        let (table, basis) = self.table_width_basis.filter(|&(table, _)| table == id)?;
+        let size = &self.doc.computed_style(table).size;
+        let value = match prop {
+            CssProp::Width => size.width,
+            CssProp::MinWidth => size.min_width,
+            CssProp::MaxWidth => size.max_width,
+            _ => return None,
+        };
+        match value {
+            LengthPercentageAuto::Calc { .. } => gosub_interface::used::length_auto(value, basis),
+            _ => None,
+        }
+    }
+
     fn nested_table_height(&self, cell_layout_id: LayoutElementId) -> f32 {
         let Some(el) = self.layout_tree.arena.get(&cell_layout_id) else {
             return 0.0;
@@ -201,8 +249,8 @@ impl<'a> PipelineTableTree<'a> {
                 Coordinate::new(b.x, b.y)
             })
             .unwrap_or(Coordinate::ZERO);
-        // A caption sits in the table wrapper, as wide as the table's border box; the grid's
-        // parts in the grid. Under collapse lattice's width already is the border box.
+        // A caption's containing block is the table wrapper, as wide as the table's border box;
+        // the grid's parts are in the grid. Under collapse lattice's width already is the border box.
         let own_edges_x = table_bm.filter(|_| !collapse).map_or(0.0, |bm| {
             bm.border.left + bm.border.right + bm.padding.left + bm.padding.right
         });
@@ -221,6 +269,7 @@ impl<'a> PipelineTableTree<'a> {
             &pending,
             &self.collapsed_paint,
             &self.collapsed_slots,
+            &self.clips,
             &self.relaid,
             border_corrected,
             self.dom_to_layout,
@@ -302,6 +351,7 @@ fn apply_recursive(
     pending: &HashMap<DomNodeId, CellLayout>,
     collapsed_paint: &HashMap<DomNodeId, CollapsedCellBorders>,
     collapsed_slots: &HashMap<DomNodeId, Vec<CollapsedSlot>>,
+    clips: &HashMap<DomNodeId, CellClip>,
     relaid: &HashSet<DomNodeId>,
     // Cells whose skipped-relayout subtree already received the raw-vs-collapsed border
     // shift; the correction is a one-time conversion, not a per-pass translation.
@@ -342,16 +392,19 @@ fn apply_recursive(
                     );
                     // Read old position before overwriting so we can compute the
                     // translation needed for non-pending children of this cell.
-                    let old_abs = dom_to_layout
+                    let old_box = dom_to_layout
                         .get(&child_id)
                         .and_then(|&lid| arena.get(&lid))
-                        .map(|el| Coordinate::new(el.box_model.border_box.x, el.box_model.border_box.y))
+                        .map(|el| el.box_model);
+                    let old_abs = old_box
+                        .map(|bm| Coordinate::new(bm.border_box.x, bm.border_box.y))
                         .unwrap_or(abs);
                     if let Some(&layout_id) = dom_to_layout.get(&child_id) {
                         if let Some(element) = arena.get_mut(&layout_id) {
                             element.box_model = cell_layout_to_box_model(cell_layout, abs);
                             element.collapsed_borders = collapsed_paint.get(&child_id).cloned();
                             element.collapsed_slots = collapsed_slots.get(&child_id).cloned().unwrap_or_default();
+                            element.cell_clip = clips.get(&child_id).copied();
                         }
                     }
                     // vertical-align: only cells whose subtree was re-anchored at the
@@ -384,9 +437,24 @@ fn apply_recursive(
                     } else {
                         Coordinate::ZERO
                     };
+                    // Likewise the padding: the content of a cell that was not laid out again sits
+                    // inside the padding of the box it replaces, which for a percentage is not
+                    // what lattice resolved against the table.
+                    let padding_delta = match old_box {
+                        Some(bm)
+                            if !relaid.contains(&child_id)
+                                && matches!(table_role(doc, child_id), TableRole::Cell | TableRole::Caption) =>
+                        {
+                            Coordinate::new(
+                                cell_layout.padding.left - bm.padding.left,
+                                cell_layout.padding.top - bm.padding.top,
+                            )
+                        }
+                        _ => Coordinate::ZERO,
+                    };
                     let child_offset = Coordinate::new(
-                        abs.x - old_abs.x + border_delta.x,
-                        abs.y - old_abs.y + valign_shift + border_delta.y,
+                        abs.x - old_abs.x + border_delta.x + padding_delta.x,
+                        abs.y - old_abs.y + valign_shift + border_delta.y + padding_delta.y,
                     );
                     stack.push((child_id, abs, child_offset));
                 }
@@ -420,7 +488,7 @@ fn translate_box_model(bm: &mut BoxModel, offset: Coordinate) {
 
 fn cell_layout_to_box_model(layout: &CellLayout, abs: Coordinate) -> BoxModel {
     let border_box = Rect::new(abs.x, abs.y, layout.size.width, layout.size.height);
-    BoxModel::new(
+    let mut bm = BoxModel::new(
         border_box,
         Edges {
             top: layout.padding.top,
@@ -440,7 +508,12 @@ fn cell_layout_to_box_model(layout: &CellLayout, abs: Coordinate) -> BoxModel {
             bottom: 0.0,
             left: 0.0,
         },
-    )
+    );
+    // Percentage padding is of the table, so it can be wider than the cell: the content box is
+    // then empty, as the cell's content was measured, not negative.
+    bm.content_box.width = bm.content_box.width.max(0.0);
+    bm.content_box.height = bm.content_box.height.max(0.0);
+    bm
 }
 
 impl TableTree for PipelineTableTree<'_> {
@@ -479,11 +552,15 @@ impl TableTree for PipelineTableTree<'_> {
         if let Some(side) = self.resolved_table_padding(id, prop) {
             return CssLength::Px(side);
         }
+        if let Some(size) = self.resolved_table_calc_size(id, prop) {
+            return CssLength::Px(size);
+        }
         let style = self.doc.computed_style(id);
         let (size, border, padding, margin) = (&style.size, &style.border, &style.padding, &style.margin);
         // A `calc()` mixing a length and a percentage is laid out as though it were not declared,
-        // as it is by taffy (see `CssTaffyConverter::lpa`): the lengths read here are paddings,
-        // unset at 0, and sizes, unset at `auto`.
+        // as it is by taffy (see `CssTaffyConverter::lpa`): the lengths read here are paddings and
+        // margins, unset at 0, and sizes, unset at `auto`. The table's own width, min-width and
+        // max-width are the exception, resolved above.
         let length = |value: LengthPercentage| match value {
             LengthPercentage::Px(px) => CssLength::Px(f64::from(px)),
             LengthPercentage::Percent(pct) => CssLength::Percent(f64::from(pct)),
@@ -493,6 +570,10 @@ impl TableTree for PipelineTableTree<'_> {
             LengthPercentageAuto::Px(px) => CssLength::Px(f64::from(px)),
             LengthPercentageAuto::Percent(pct) => CssLength::Percent(f64::from(pct)),
             LengthPercentageAuto::Auto | LengthPercentageAuto::Calc { .. } => CssLength::Auto,
+        };
+        let margin_length = |value: LengthPercentageAuto| match value {
+            LengthPercentageAuto::Calc { .. } => CssLength::Px(0.0),
+            value => length_auto(value),
         };
         match prop {
             CssProp::Width => length_auto(size.width),
@@ -509,10 +590,10 @@ impl TableTree for PipelineTableTree<'_> {
             CssProp::PaddingRight => length(padding.right),
             CssProp::PaddingBottom => length(padding.bottom),
             CssProp::PaddingLeft => length(padding.left),
-            CssProp::MarginTop => length_auto(margin.top),
-            CssProp::MarginRight => length_auto(margin.right),
-            CssProp::MarginBottom => length_auto(margin.bottom),
-            CssProp::MarginLeft => length_auto(margin.left),
+            CssProp::MarginTop => margin_length(margin.top),
+            CssProp::MarginRight => margin_length(margin.right),
+            CssProp::MarginBottom => margin_length(margin.bottom),
+            CssProp::MarginLeft => margin_length(margin.left),
             // border-spacing is inherited, so the computed value carries the cascade down to
             // the user-agent default (`table { border-spacing: 2px }`).
             CssProp::BorderSpacingX => CssLength::Px(f64::from(style.inherited.border_spacing_x)),
@@ -539,6 +620,11 @@ impl TableTree for PipelineTableTree<'_> {
             },
             // Resolved by the dedicated trait method, not css_length.
             CssProp::VerticalAlign => CssLength::Auto,
+            // Px(1.0) = `visibility: collapse`.
+            CssProp::Visibility => match style.inherited.visibility {
+                gosub_interface::style::Visibility::Collapse => CssLength::Px(1.0),
+                _ => CssLength::Auto,
+            },
         }
     }
 
@@ -554,11 +640,16 @@ impl TableTree for PipelineTableTree<'_> {
         self.pending.insert(id, layout);
     }
 
+    fn set_cell_clip(&mut self, id: DomNodeId, clip: CellClip) {
+        self.clips.insert(id, clip);
+    }
+
     fn set_cell_layers(&mut self, id: DomNodeId, layers: Vec<CellLayer<DomNodeId>>) {
         self.layers.insert(id, layers);
     }
 
     fn set_collapsed_cell_borders(&mut self, id: DomNodeId, layout: BoxEdges) {
+        self.collapsed_cell_borders.insert(id, layout);
         if let Some(&layout_id) = self.dom_to_layout.get(&id) {
             self.layouter.set_cell_borders(layout_id, layout);
         }
@@ -566,6 +657,10 @@ impl TableTree for PipelineTableTree<'_> {
 
     fn set_collapsed_table_borders(&mut self, _id: DomNodeId, halves: BoxEdges) {
         self.collapsed_table_borders = Some(halves);
+    }
+
+    fn set_cell_padding(&mut self, id: DomNodeId, padding: BoxEdges) {
+        self.cell_padding.insert(id, padding);
     }
 
     fn set_collapsed_cell_paint(&mut self, id: DomNodeId, paint: CollapsedCellBorders) {
@@ -621,19 +716,15 @@ impl TableTree for PipelineTableTree<'_> {
         // content (wrapping, alignment, stacked blocks) is laid out against the
         // real cell geometry instead of the first pass's equal-share width.
         // `available_width` is the inner (content) width; taffy sizes the cell's
-        // border box, so add the cell's own border and padding back.
-        let extras = self
-            .layout_tree
-            .arena
-            .get(&layout_id)
-            .map(|el| {
-                el.box_model.border.left
-                    + el.box_model.border.right
-                    + el.box_model.padding.left
-                    + el.box_model.padding.right
-            })
-            .unwrap_or(0.0);
-        let is_cell = self.table_role(id) == TableRole::Cell;
+        // border box, so add the cell's own border and padding back. Under
+        // collapse that is the border lattice took off, not the CSS one the
+        // arena may still hold.
+        let Some(bm) = self.layout_tree.arena.get(&layout_id).map(|el| el.box_model) else {
+            return 0.0;
+        };
+        let collapsed = self.collapsed_cell_borders.get(&id).map(|b| b.left + b.right);
+        let padding = self.cell_padding(id, &bm);
+        let extras = collapsed.unwrap_or(bm.border.left + bm.border.right) + padding.left + padding.right;
         let height = CellHeight::Measure {
             specified: self.percent_heights_resolve(id),
         };
@@ -641,7 +732,7 @@ impl TableTree for PipelineTableTree<'_> {
             self.layout_tree,
             layout_id,
             (available_width + extras) as f32,
-            is_cell,
+            padding,
             height,
         ) {
             self.relaid.insert(id);
@@ -675,15 +766,16 @@ impl TableTree for PipelineTableTree<'_> {
             return None;
         }
 
-        let bm = &self.layout_tree.arena.get(&layout_id)?.box_model;
-        let width = inner_width + bm.border.left + bm.border.right + bm.padding.left + bm.padding.right;
-        let height = inner_height + bm.border.top + bm.border.bottom + bm.padding.top + bm.padding.bottom;
+        let bm = self.layout_tree.arena.get(&layout_id)?.box_model;
+        let padding = self.cell_padding(id, &bm);
+        let width = inner_width + bm.border.left + bm.border.right + padding.left + padding.right;
+        let height = inner_height + bm.border.top + bm.border.bottom + padding.top + padding.bottom;
         self.layouter
             .relayout_cell(
                 self.layout_tree,
                 layout_id,
                 width as f32,
-                true,
+                padding,
                 CellHeight::Final {
                     height: height as f32,
                     specified,
@@ -692,10 +784,7 @@ impl TableTree for PipelineTableTree<'_> {
             .map(f64::from)
     }
 
-    /// Resolves `vertical-align` for a cell by walking up to the table: the
-    /// HTML rendering spec puts `vertical-align: inherit` on cells and
-    /// `middle` on rows/sections, so the browser default falls out of the walk.
-    /// `baseline` (and the inline-only keywords) approximate as Top.
+    /// The cell's own `vertical-align`; see the free function of the same name.
     fn vertical_align(&self, id: DomNodeId) -> VerticalAlign {
         vertical_align(self.doc, id)
     }
@@ -718,18 +807,16 @@ impl TableTree for PipelineTableTree<'_> {
         // min-content pass, back when an inline-block was laid out as a non-wrapping flex
         // row, could not break between its items and reported Wikipedia's comma-separated
         // infobox lists as one unbreakable 1100px run. Both are border-box widths, so the walk - which only sees
-        // content - gets the cell's own padding and border added back.
+        // content - gets the cell's own padding and border added back. A percentage padding adds
+        // nothing to an intrinsic width (css-sizing-3 section 5.2.1), as in lattice.
         let max = f64::from(self.layouter.measure_max_content_width(layout_id).unwrap_or(0.0));
+        let padding = self.css_length(id, CssProp::PaddingLeft).px_or(0.0)
+            + self.css_length(id, CssProp::PaddingRight).px_or(0.0);
         let extras = self
             .layout_tree
             .arena
             .get(&layout_id)
-            .map(|el| {
-                el.box_model.border.left
-                    + el.box_model.border.right
-                    + el.box_model.padding.left
-                    + el.box_model.padding.right
-            })
+            .map(|el| el.box_model.border.left + el.box_model.border.right + padding)
             .unwrap_or(0.0);
         let min = f64::from(subtree_min_content_width(
             self.doc,
@@ -814,8 +901,10 @@ fn subtree_min_content_width(
 /// Taffy first pass. Correct positions are written back via `gosub_lattice`.
 /// Needs the layouter itself (not just the mapping) so cells can be re-laid-out
 /// at their final lattice widths via `relayout_cell`.
-/// `viewport_width` is the initial containing block's width, which a root table fits in.
-pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport_width: Option<f64>) {
+/// `viewport` is the initial containing block: a root table fits in its width, and a percentage
+/// height at the root is taken of its height.
+pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut LayoutTree, viewport: Option<Dimension>) {
+    let viewport_width = viewport.map(|v| v.width);
     // Clone the mapping so `layouter` can be borrowed mutably per table below.
     let dom_to_layout = layouter.dom_to_layout_mapping().clone();
     // Clone the doc Arc up front so we don't hold a borrow on layout_tree
@@ -832,6 +921,22 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     }
 
     log::info!("lattice: post_process_tables found {} table node(s)", table_nodes.len());
+
+    // A tree laid out again (`relayout`, or the replay for a static position the floats moved)
+    // still has the border overlays of the last pass. They go, found by what they are rather than
+    // where they hang; this pass adds new ones at the end.
+    let stale: Vec<(LayoutElementId, Option<LayoutElementId>)> = layout_tree
+        .arena
+        .values()
+        .filter(|el| matches!(el.context, ElementContext::TableBorderOverlay(_)))
+        .map(|el| (el.id, el.parent))
+        .collect();
+    for (id, parent) in stale {
+        layout_tree.arena.remove(&id);
+        if let Some(parent_el) = parent.and_then(|p| layout_tree.arena.get_mut(&p)) {
+            parent_el.children.retain(|&child| child != id);
+        }
+    }
 
     // Two passes. Pass 1 is pre-order (outer->inner): it establishes column widths, which flow
     // top-down (a nested table reads its width from its already-sized parent cell). Pass 2 is
@@ -858,6 +963,9 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         false
     };
     let nested: HashSet<DomNodeId> = table_nodes.iter().map(|&(d, _)| d).filter(|&d| is_nested(d)).collect();
+    // Per table, its own content width as the first pass found it, before lattice wrote its
+    // width back (see `lay_out_one_table`).
+    let mut own_widths: HashMap<LayoutElementId, f64> = HashMap::new();
 
     for pass in 0..2 {
         let order: Vec<(DomNodeId, LayoutElementId)> = if pass == 0 {
@@ -878,11 +986,16 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 &mut border_corrected,
                 &mut flow_shifts,
                 &mut collapsed_halves,
+                &mut own_widths,
             );
         }
     }
     // Before the overlays below, which copy the table boxes.
-    flow_shifts.apply(layout_tree);
+    let viewport_height = viewport.map(|v| v.height as f32);
+    flow_shifts.apply(layout_tree, |el| {
+        height_applies(&*doc, el.dom_node_id)
+            && layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height)
+    });
 
     // A caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), so the
     // table's border and background go round the grid alone. Until here the table's box has
@@ -938,8 +1051,9 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     }
 
     // The outer halves of a collapsed table's border are its border: its padding box ends at
-    // the grid lines. Set only now, after both passes, which take an absolutely positioned
-    // table's width from its content box as the first pass left it.
+    // the grid lines. Set only now, after both passes, which read a table's box as the first
+    // pass left it: as a fallback width from its content box, and as the containing block of an
+    // absolutely positioned table, where `abspos_table_widths` takes the halves off itself.
     for (table_layout_id, halves) in collapsed_halves {
         if let Some(el) = layout_tree.arena.get_mut(&table_layout_id) {
             let bm = el.box_model;
@@ -947,10 +1061,12 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         }
     }
 
-    // Collapsed borders paint IN FRONT of all table content (css-tables /
-    // w3c/csswg-drafts#11570): append a synthetic overlay element as each collapsed
-    // table's last child. The paint-order DFS then emits the cells' border strips after
-    // the whole subtree, so descendants (negative margins, abs boxes) cannot cover them.
+    // Collapsed borders paint over the block backgrounds of the table's content and under its
+    // inline content (css-tables collapsed-border-paint-phase-001/002, w3c/csswg-drafts#11570).
+    // A synthetic overlay element paints them, and the layer list moves it into that phase. The
+    // cells render the borders (css-tables-3 §5.3.3.1), so a row group, row or cell in a layer
+    // of its own paints those of the cells under it: they get an overlay as its last child, or
+    // its layer would cover them.
     for (table_dom_id, table_layout_id) in table_nodes {
         let collapse = borders_collapse(&*doc, table_dom_id);
         if !collapse {
@@ -958,34 +1074,112 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         }
         let mut cells: Vec<LayoutElementId> = Vec::new();
         collect_collapsed_cells(layout_tree, table_layout_id, &mut cells);
-        if cells.is_empty() {
-            continue;
+        let mut owners: Vec<(LayoutElementId, Vec<LayoutElementId>)> = Vec::new();
+        let mut owner_index: HashMap<LayoutElementId, usize> = HashMap::new();
+        for cell in cells {
+            let owner = layer_owner(layout_tree, cell, table_layout_id);
+            let index = *owner_index.entry(owner).or_insert_with(|| {
+                owners.push((owner, Vec::new()));
+                owners.len() - 1
+            });
+            owners[index].1.push(cell);
         }
         let Some(table_el) = layout_tree.arena.get(&table_layout_id) else {
             continue;
         };
         let (bm, render_node_id) = (table_el.box_model, table_el.render_node_id);
-        let overlay_id = layout_tree.next_node_id();
-        layout_tree.arena.insert(
-            overlay_id,
-            LayoutElementNode {
-                id: overlay_id,
-                dom_node_id: table_dom_id,
-                render_node_id,
-                parent: Some(table_layout_id),
-                box_model: bm,
-                children: vec![],
-                context: crate::layouter::ElementContext::TableBorderOverlay(cells),
-                background_media: None,
-                collapsed_borders: None,
-                table_layers: Vec::new(),
-                collapsed_slots: Vec::new(),
-            },
-        );
-        if let Some(table_el) = layout_tree.arena.get_mut(&table_layout_id) {
-            table_el.children.push(overlay_id);
+        for (owner, cells) in owners {
+            // The tiler places an element by its box; an overlay under a part covers that part's
+            // strips only, not the whole table, wherever `position: relative` moved the part.
+            let box_model = match strip_bounds(layout_tree, &cells) {
+                Some(bounds) if owner != table_layout_id => {
+                    BoxModel::new(bounds, Edges::ZERO, Edges::ZERO, Edges::ZERO)
+                }
+                _ => bm,
+            };
+            let overlay_id = layout_tree.next_node_id();
+            layout_tree.arena.insert(
+                overlay_id,
+                LayoutElementNode {
+                    id: overlay_id,
+                    dom_node_id: table_dom_id,
+                    render_node_id,
+                    parent: Some(owner),
+                    box_model,
+                    children: vec![],
+                    context: crate::layouter::ElementContext::TableBorderOverlay(cells),
+                    background_media: None,
+                    collapsed_borders: None,
+                    table_layers: Vec::new(),
+                    collapsed_slots: Vec::new(),
+                    cell_clip: None,
+                },
+            );
+            if let Some(owner_el) = layout_tree.arena.get_mut(&owner) {
+                owner_el.children.push(overlay_id);
+            }
         }
     }
+}
+
+/// The box that paints `cell`'s collapsed borders: the nearest of the cell and the boxes between
+/// it and `table` that is positioned or translucent, else `table`. Outside a promoted group
+/// (`LayerList::traverse`) those are the table parts with a layer of their own; inside one they
+/// share the group's layer, and their overlay paints there, after their subtree.
+fn layer_owner(layout_tree: &LayoutTree, cell: LayoutElementId, table: LayoutElementId) -> LayoutElementId {
+    let doc = &*layout_tree.render_tree.doc;
+    let mut id = cell;
+    while id != table {
+        let Some(el) = layout_tree.arena.get(&id) else {
+            break;
+        };
+        let style = doc.computed_style(el.dom_node_id);
+        let positioned = style.has(Prop::Position) && style.box_group.position != Position::Static;
+        let translucent = style.has(Prop::Opacity) && style.box_group.opacity < 1.0;
+        if positioned || translucent {
+            return id;
+        }
+        let Some(parent) = el.parent else {
+            break;
+        };
+        id = parent;
+    }
+    table
+}
+
+/// Where the collapsed-border strips of `cells` can paint: their border boxes, each grown by
+/// the furthest one of its strips or joints reaches out of it, and a pixel for snapping.
+fn strip_bounds(layout_tree: &LayoutTree, cells: &[LayoutElementId]) -> Option<Rect> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut add = |rect: Rect, paint: &CollapsedCellBorders| {
+        let reach = paint
+            .edges
+            .iter()
+            .flatten()
+            .map(|segment| segment.outset)
+            .chain(paint.corner_outsets.iter().flatten().copied())
+            .fold(0.0, f64::max)
+            + 1.0;
+        let (x0, y0) = (rect.x - reach, rect.y - reach);
+        let (x1, y1) = (rect.x + rect.width + reach, rect.y + rect.height + reach);
+        bounds = Some(match bounds {
+            None => (x0, y0, x1, y1),
+            Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+        });
+    };
+    for &id in cells {
+        let Some(el) = layout_tree.arena.get(&id) else {
+            continue;
+        };
+        let bb = el.box_model.border_box;
+        if let Some(paint) = &el.collapsed_borders {
+            add(bb, paint);
+        }
+        for slot in &el.collapsed_slots {
+            add(Rect::new(bb.x + slot.x, bb.y, slot.width, bb.height), &slot.paint);
+        }
+    }
+    bounds.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// DFS-collect (in paint order) the layout elements under `id` that carry collapsed
@@ -1022,6 +1216,7 @@ fn lay_out_one_table(
     border_corrected: &mut HashSet<DomNodeId>,
     flow_shifts: &mut FlowShifts,
     collapsed_halves: &mut HashMap<LayoutElementId, Edges>,
+    own_widths: &mut HashMap<LayoutElementId, f64>,
 ) {
     // Use the parent element's content width as available_width. For nested
     // tables the parent is a table cell whose box model was already updated
@@ -1029,36 +1224,67 @@ fn lay_out_one_table(
     // A root element table fits in the initial containing block, the viewport. Otherwise fall
     // back to the table's own Taffy-computed width.
     //
-    // An absolutely-positioned table is the exception: its width is constrained by its
-    // insets (`left`/`right`), which taffy has already resolved in the first pass - the
-    // parent's content width would ignore them (CSS 2 §10.3.7).
+    // An absolutely-positioned table is the exception: see `abspos_table_widths`.
     let table_style = doc.computed_style(table_dom_id);
     let table_is_abs = table_style.has(Prop::Position)
         && matches!(table_style.box_group.position, Position::Absolute | Position::Fixed);
-    let own_width = || {
+    // The table's own width is the one taffy gave it, on both passes: lattice writes its width
+    // back after the first, and with collapsed columns that is narrower than what it laid the
+    // columns out in, so taking it again would squeeze them.
+    let own = *own_widths.entry(table_layout_id).or_insert_with(|| {
         layout_tree
             .arena
             .get(&table_layout_id)
             .map(|e| e.box_model.content_box.width)
             .unwrap_or(0.0)
-    };
-    let available_width = if table_is_abs {
-        own_width()
-    } else if doc.html_node_id() == Some(table_dom_id) {
-        viewport_width.unwrap_or_else(own_width)
+    });
+    let static_offset = layouter.table_static_offset(table_dom_id);
+    let abspos_widths = table_is_abs
+        .then(|| {
+            abspos_table_widths(
+                doc,
+                layout_tree,
+                table_dom_id,
+                table_layout_id,
+                viewport_width,
+                collapsed_halves,
+                static_offset,
+            )
+        })
+        .flatten();
+    let (available_width, width_limit) = if let Some((available, limit, used_offset)) = abspos_widths {
+        if let Some(offset) = used_offset {
+            layouter.record_table_static_offset(table_dom_id, offset);
+        }
+        (available, limit)
     } else {
-        doc.parent(table_dom_id)
-            .and_then(|p| dom_to_layout.get(&p))
-            .and_then(|&pid| layout_tree.arena.get(&pid))
-            .map(|el| el.box_model.content_box.width)
-            .unwrap_or_else(own_width)
+        let width = if doc.html_node_id() == Some(table_dom_id) {
+            viewport_width.unwrap_or(own)
+        } else {
+            doc.parent(table_dom_id)
+                .and_then(|p| dom_to_layout.get(&p))
+                .and_then(|&pid| layout_tree.arena.get(&pid))
+                .map(|el| match el.cell_clip {
+                    // A cell in or spanning a collapsed track keeps the width it was laid out at,
+                    // so a table in it neither reflows nor moves (css-tables-3 §3.11, §5.4.1).
+                    Some(clip) => {
+                        let bm = &el.box_model;
+                        let edges = bm.padding.left + bm.padding.right + bm.border.left + bm.border.right;
+                        (clip.laid_out().width - edges).max(0.0)
+                    }
+                    None => el.box_model.content_box.width,
+                })
+                .unwrap_or(own)
+        };
+        (width, width)
     };
 
     let old_box = layout_tree.arena.get(&table_layout_id).map(|e| e.box_model.border_box);
 
     let mut tree = PipelineTableTree::new(doc, layouter, layout_tree, dom_to_layout);
+    tree.table_width_basis = Some((table_dom_id, available_width));
 
-    match gosub_lattice::compute_table_layout(&mut tree, table_dom_id, available_width, None) {
+    match gosub_lattice::compute_table_layout_within(&mut tree, table_dom_id, available_width, width_limit, None) {
         Ok((table_width, table_height)) => {
             tree.apply_positions(table_dom_id, table_width, border_corrected);
             if let Some(halves) = tree.collapsed_table_borders {
@@ -1129,6 +1355,113 @@ fn lay_out_one_table(
     }
 }
 
+/// The widths an absolutely positioned table is laid out with: what its percentages resolve
+/// against, its containing block's width, and the border-box width it shrinks to fit in, that
+/// block less its insets and margins (CSS 2 §10.3.7). An `auto` inset counts as 0, or as the
+/// static position when both are `auto`. A table never stretches between its insets. The insets
+/// never leave more room than the containing block has, so a negative inset does not widen it
+/// (css-tables WPT absolute-tables-008 to 011, tentative); the margins come off after that.
+///
+/// The static position is `static_offset` when a pass replays it, else read from the table's
+/// box; the offset used is returned with the widths. The table's own width from the first taffy
+/// pass is no use here: it already has any percentage resolved, and lattice would resolve it
+/// again.
+fn abspos_table_widths(
+    doc: &dyn PipelineDocument,
+    layout_tree: &LayoutTree,
+    table_dom_id: DomNodeId,
+    table_layout_id: LayoutElementId,
+    viewport_width: Option<f64>,
+    collapsed_halves: &HashMap<LayoutElementId, Edges>,
+    static_offset: Option<f64>,
+) -> Option<(f64, f64, Option<f64>)> {
+    let table = layout_tree.arena.get(&table_layout_id)?;
+    let cb = abspos_table_containing_block(
+        doc,
+        layout_tree,
+        table_dom_id,
+        table_layout_id,
+        viewport_width,
+        collapsed_halves,
+    )?;
+    let style = doc.computed_style(table_dom_id);
+    let length = |value| gosub_interface::used::length_auto(value, cb.width);
+    let (left, right) = (length(style.inset.inline_start), length(style.inset.inline_end));
+    let (start, used_offset) = match (left, right) {
+        (Some(left), _) => (left, None),
+        (None, Some(_)) => (0.0, None),
+        (None, None) => {
+            let offset = static_offset.unwrap_or(table.box_model.margin_box.x - cb.x);
+            (offset, Some(offset))
+        }
+    };
+    let end = right.unwrap_or(0.0);
+    let margins = length(style.margin.left).unwrap_or(0.0) + length(style.margin.right).unwrap_or(0.0);
+    let limit = (cb.width - start - end).min(cb.width) - margins;
+    Some((cb.width, limit.max(0.0), used_offset))
+}
+
+/// The containing block of the absolutely positioned or fixed table `table_layout_id`: the padding
+/// box of its nearest positioned ancestor, or the initial containing block, of which only the
+/// width is known here.
+fn abspos_table_containing_block(
+    doc: &dyn PipelineDocument,
+    layout_tree: &LayoutTree,
+    table_dom_id: DomNodeId,
+    table_layout_id: LayoutElementId,
+    viewport_width: Option<f64>,
+    collapsed_halves: &HashMap<LayoutElementId, Edges>,
+) -> Option<Rect> {
+    // `fixed` is measured from the viewport, never from an ancestor.
+    let ancestor = (doc.computed_style(table_dom_id).box_group.position != Position::Fixed)
+        .then(|| abspos::positioned_ancestor(layout_tree, doc, table_layout_id))
+        .flatten();
+    Some(match ancestor {
+        Some(id) => {
+            // A collapsed table's border halves become its border only after both table passes;
+            // until then its padding box still holds them.
+            let pb = abspos::padding_box(layout_tree.arena.get(&id)?);
+            let halves = collapsed_halves.get(&id).copied().unwrap_or(Edges::ZERO);
+            Rect::new(
+                pb.x + halves.left,
+                pb.y,
+                pb.width - halves.left - halves.right,
+                pb.height,
+            )
+        }
+        None => {
+            let width = viewport_width.unwrap_or_else(|| {
+                layout_tree
+                    .arena
+                    .get(&layout_tree.root_id)
+                    .map_or(0.0, |root| root.box_model.margin_box.width)
+            });
+            Rect::new(0.0, 0.0, width, 0.0)
+        }
+    })
+}
+
+/// The tables among `used` whose static offset, now that floats and absolutely positioned boxes
+/// are placed, is not the one the table pass laid them out with, and their settled offsets. The
+/// table pass runs before the float pass, which can still move a table's static position.
+pub(crate) fn moved_static_offsets(
+    layout_tree: &LayoutTree,
+    dom_to_layout: &HashMap<DomNodeId, LayoutElementId>,
+    used: &HashMap<DomNodeId, f64>,
+    viewport_width: Option<f64>,
+) -> HashMap<DomNodeId, f64> {
+    let doc = Arc::clone(&layout_tree.render_tree.doc);
+    used.iter()
+        .filter_map(|(&dom_id, &used)| {
+            let layout_id = *dom_to_layout.get(&dom_id)?;
+            let cb =
+                abspos_table_containing_block(&*doc, layout_tree, dom_id, layout_id, viewport_width, &HashMap::new())?;
+            let settled = layout_tree.arena.get(&layout_id)?.box_model.margin_box.x - cb.x;
+            ((settled - used).abs() > 0.5).then_some((dom_id, settled))
+        })
+        .collect()
+}
+
 /// The flow shifts caused by tables whose real height differs from the first taffy pass.
 ///
 /// A table that changes height moves what follows it in its flow, and its ancestors grow to
@@ -1136,7 +1469,8 @@ fn lay_out_one_table(
 /// children that start at or below the old bottom of the child that grew move by that growth,
 /// and the ancestor itself grows by as much as its lowest child bottom moved. So a table in one
 /// column of a flex row moves what is under it in that column, not the column beside it, and
-/// the row grows only if that column was the tallest.
+/// the row grows only if that column was the tallest. An ancestor whose height is definite does
+/// not grow or shrink at all (CSS 2 §10.6.3): what is inside still moves, and overflows it.
 ///
 /// Applying each shift as it happened scanned and moved the whole arena once per table, so a
 /// page of many tables was quadratic. 10,000 sibling tables took 19 s. The shifts are recorded
@@ -1161,7 +1495,8 @@ impl FlowShifts {
             .or_insert((old_bottom, delta));
     }
 
-    fn apply(self, layout_tree: &mut LayoutTree) {
+    /// `keeps_height` tells the ancestors whose height is definite.
+    fn apply(self, layout_tree: &mut LayoutTree, keeps_height: impl Fn(&LayoutElementNode) -> bool) {
         if self.tables.is_empty() {
             return;
         }
@@ -1238,7 +1573,8 @@ impl FlowShifts {
                 new_lowest = new_lowest.max(old_bottom + growth + offset);
             }
 
-            let growth = if old_lowest.is_finite() {
+            let keeps = layout_tree.arena.get(&parent).is_some_and(&keeps_height);
+            let growth = if old_lowest.is_finite() && !keeps {
                 new_lowest - old_lowest
             } else {
                 0.0
@@ -1333,6 +1669,28 @@ fn is_caption_box(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
     style.has(Prop::Display) && style.box_group.display == Display::TableCaption
 }
 
+/// Whether `height` applies to the box: to every box but a non-replaced inline one (CSS 2
+/// §10.6.1). A box that holds a table is never replaced. An inline element that floats, is
+/// absolutely positioned, or is a flex or grid item is blockified (CSS 2 §9.7, css-flexbox §4,
+/// css-grid §6.1), so its box is not inline.
+fn height_applies(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    let style = doc.computed_style(id);
+    let inline = !style.has(Prop::Display) || style.box_group.display == Display::Inline;
+    let blockified = || {
+        float_side(doc, id).is_some()
+            || position_is_out_of_flow(doc, id)
+            || doc.parent(id).is_some_and(|parent| {
+                let style = doc.computed_style(parent);
+                style.has(Prop::Display)
+                    && matches!(
+                        style.box_group.display,
+                        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                    )
+            })
+    };
+    !inline || blockified()
+}
+
 /// Whether a table collapses its borders. Inherited, so the computed value is the answer
 /// wherever it is asked.
 fn borders_collapse(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
@@ -1399,36 +1757,29 @@ pub(super) fn has_first_baseline(doc: &dyn PipelineDocument, id: DomNodeId) -> b
     })
 }
 
-/// A cell's `vertical-align` as lattice reads it (see `PipelineTableTree::vertical_align`).
+/// A cell's `vertical-align` as lattice reads it: the cell's own computed value, since the
+/// property does not inherit (CSS 2 §10.8.1). An HTML `<td>` gets its row's `middle`: the
+/// user-agent sheet gives it `vertical-align: inherit`, which the cascade resolves.
 fn vertical_align(doc: &dyn PipelineDocument, id: DomNodeId) -> VerticalAlign {
     use gosub_interface::style::VerticalAlign as CssVerticalAlign;
-    let mut cur = Some(id);
-    while let Some(node) = cur {
-        let style = doc.computed_style(node);
-        if style.has(Prop::VerticalAlign) {
-            match style.box_group.vertical_align {
-                CssVerticalAlign::Top => return VerticalAlign::Top,
-                CssVerticalAlign::Middle => return VerticalAlign::Middle,
-                CssVerticalAlign::Bottom => return VerticalAlign::Bottom,
-                // CSS 2 §17.5.3: cell values other than top/middle/bottom behave
-                // as baseline.
-                CssVerticalAlign::Baseline
-                | CssVerticalAlign::TextTop
-                | CssVerticalAlign::TextBottom
-                | CssVerticalAlign::Sub
-                | CssVerticalAlign::Super => return VerticalAlign::Baseline,
-                // The `inherit` the user-agent sheet puts on cells, or a length: keep walking.
-                CssVerticalAlign::Other => {}
-            }
-        }
-        if table_role(doc, node) == TableRole::Table {
-            break;
-        }
-        cur = doc.parent(node);
+    let style = doc.computed_style(id);
+    // Nothing declared, an anonymous cell included: the initial value. A length or a percentage
+    // is not recorded in the style either, and is the baseline too (CSS 2 §17.5.3).
+    if !style.has(Prop::VerticalAlign) {
+        return VerticalAlign::Baseline;
     }
-    // None found: the initial value. An HTML `<td>` inherits `middle` from its row, as the
-    // user-agent sheet says; an anonymous cell, or a `display: table-cell` box, declares nothing.
-    VerticalAlign::Baseline
+    match style.box_group.vertical_align {
+        CssVerticalAlign::Top => VerticalAlign::Top,
+        CssVerticalAlign::Middle => VerticalAlign::Middle,
+        CssVerticalAlign::Bottom => VerticalAlign::Bottom,
+        // CSS 2 §17.5.3: any other value behaves as baseline.
+        CssVerticalAlign::Baseline
+        | CssVerticalAlign::TextTop
+        | CssVerticalAlign::TextBottom
+        | CssVerticalAlign::Sub
+        | CssVerticalAlign::Super
+        | CssVerticalAlign::Other => VerticalAlign::Baseline,
+    }
 }
 
 /// What the first line under a cell starts with, in tree order.
@@ -1604,5 +1955,116 @@ mod tests {
         };
         assert!(matches!(nested(3), Some(FirstLine::Break(_))));
         assert!(matches!(nested(MAX_LAYOUT_DEPTH + 10), Some(FirstLine::Content)));
+    }
+
+    /// The width of `#child` and the content width of `#cell` after one more table pass, with
+    /// `#cell`'s box in the arena given back its CSS border, as the first taffy pass leaves it.
+    fn widths_after_one_table_pass(html: &str) -> (f64, f64) {
+        use crate::layouter::CanLayout as _;
+
+        let mut doc = gosub_html5::html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let table = doc.node_by_named_id("table").expect("the table");
+        let cell = doc.node_by_named_id("cell").expect("the cell");
+        let child = doc.node_by_named_id("child").expect("the child");
+        let adapter: Arc<dyn PipelineDocument> = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
+        let mut render_tree = crate::rendertree_builder::tree::RenderTree::new(Arc::clone(&adapter));
+        render_tree.parse().expect("render tree");
+        let mut layouter = TaffyLayouter::new();
+        let viewport = crate::common::geo::Dimension::new(800.0, 600.0);
+        let mut tree = layouter.layout(render_tree, Some(viewport), 1.0);
+
+        let dom_to_layout = layouter.dom_to_layout_mapping().clone();
+        let border = &adapter.computed_style(cell).border;
+        let raw = Edges {
+            top: f64::from(border.top_width),
+            right: f64::from(border.right_width),
+            bottom: f64::from(border.bottom_width),
+            left: f64::from(border.left_width),
+        };
+        let el = tree.arena.get_mut(&dom_to_layout[&cell]).expect("the cell box");
+        let bm = el.box_model;
+        el.box_model = BoxModel::new(bm.border_box, bm.padding, raw, bm.margin);
+
+        lay_out_one_table(
+            &*adapter,
+            &mut layouter,
+            &mut tree,
+            &dom_to_layout,
+            table,
+            dom_to_layout[&table],
+            false,
+            Some(viewport.width),
+            &mut HashSet::new(),
+            &mut FlowShifts::default(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        );
+        let box_model = |id| tree.arena[&dom_to_layout[&id]].box_model;
+        (box_model(child).border_box.width, box_model(cell).content_box.width)
+    }
+
+    fn assert_child_fills_cell(cell_style: &str, table_style: &str, row: &str) {
+        let html = format!(
+            r#"<table id="table" style="width: 300px; {table_style}"><tr><td id="cell" {cell_style}><div id="child">x</div></td>{row}</tr></table>"#
+        );
+        let (child, content) = widths_after_one_table_pass(&html);
+        assert!(
+            (child - content).abs() < 0.01,
+            "{cell_style} / {table_style}: child {child}, cell content {content}"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_border_box_cell_lays_out_its_content_at_its_content_width() {
+        let collapse = "border-collapse: collapse";
+        assert_child_fills_cell(
+            r#"style="border: 10px solid; box-sizing: border-box""#,
+            collapse,
+            "<td>y</td>",
+        );
+        assert_child_fills_cell(
+            r#"style="border: 10px solid; box-sizing: border-box; padding: 7px""#,
+            collapse,
+            "<td>y</td>",
+        );
+    }
+
+    #[test]
+    fn a_collapsed_content_box_cell_lays_out_its_content_at_its_content_width() {
+        let collapse = "border-collapse: collapse";
+        assert_child_fills_cell(r#"style="border: 10px solid""#, collapse, "<td>y</td>");
+        assert_child_fills_cell(r#"style="border: 10px solid; padding: 7px""#, collapse, "<td>y</td>");
+        // The shared edge goes to the wider border, so the cell's halves are not its own.
+        assert_child_fills_cell(
+            r#"style="border: 10px solid""#,
+            collapse,
+            r#"<td style="border: 40px solid">y</td>"#,
+        );
+        // A table border wider than the cell's wins the outer edges.
+        assert_child_fills_cell(
+            r#"style="border: 4px solid""#,
+            "border-collapse: collapse; border: 20px solid",
+            "<td>y</td>",
+        );
+    }
+
+    #[test]
+    fn a_collapsed_spanning_cell_lays_out_its_content_at_its_content_width() {
+        let html = r#"<table id="table" style="width: 300px; border-collapse: collapse">
+            <tr><td id="cell" colspan="2" style="border: 10px solid; box-sizing: border-box"><div id="child">x</div></td></tr>
+            <tr><td>a</td><td style="border: 30px solid">b</td></tr></table>"#;
+        let (child, content) = widths_after_one_table_pass(html);
+        assert!((child - content).abs() < 0.01, "child {child}, cell content {content}");
+    }
+
+    #[test]
+    fn a_separate_border_cell_lays_out_its_content_at_its_content_width() {
+        assert_child_fills_cell(
+            r#"style="border: 10px solid; box-sizing: border-box; padding: 7px""#,
+            "",
+            "<td>y</td>",
+        );
+        assert_child_fills_cell(r#"style="border: 10px solid; padding: 7px""#, "", "<td>y</td>");
     }
 }

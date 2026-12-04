@@ -8,10 +8,10 @@ pub mod sizing;
 mod tests;
 pub mod types;
 
-pub use compute::compute_table_layout;
+pub use compute::{compute_table_layout, compute_table_layout_within};
 pub use types::{
-    BorderCollapse, BorderOwner, BorderStyle, BoxEdges, CellLayer, CellLayout, CollapsedPaint, CssLength, CssProp,
-    EdgeSegment, EmptySlotPaint, Side, TableRole, TableSizing, VerticalAlign,
+    BorderCollapse, BorderOwner, BorderStyle, BoxEdges, CellClip, CellLayer, CellLayout, CollapsedPaint, CssLength,
+    CssProp, EdgeSegment, EmptySlotPaint, Side, TableRole, TableSizing, VerticalAlign,
 };
 
 use std::fmt::Debug;
@@ -110,6 +110,14 @@ pub trait TableTree {
     /// collapse geometry says.
     fn set_collapsed_cell_borders(&mut self, _id: Self::NodeId, _layout: types::BoxEdges) {}
 
+    /// The padding of cell or caption `id` in px, given before the cell is measured. A cell's
+    /// percentages are of the grid's width (its columns and the gutters between them), a
+    /// caption's of the table's border box. The widths passed to [`TableTree::layout_cell`] and
+    /// [`TableTree::layout_cell_at_height`] are what is left inside it, so an implementor that
+    /// lays the content out with a layout engine uses these edges rather than resolving the
+    /// percentages itself.
+    fn set_cell_padding(&mut self, _id: Self::NodeId, _padding: types::BoxEdges) {}
+
     /// Under `border-collapse`, the widest outer half of the collapsed border on each side of
     /// table `id`: the part of its border box outside the grid lines, where the table's padding
     /// box ends (css-tables-3 §3.6.2). Called once, before any cell is placed.
@@ -127,4 +135,8 @@ pub trait TableTree {
     /// The background layers under cell `id`, back to front: the column group, column, row group
     /// and row it originates in, those that have a node (css-tables-3 §5.3.2).
     fn set_cell_layers(&mut self, _id: Self::NodeId, _layers: Vec<types::CellLayer<Self::NodeId>>) {}
+
+    /// Cell `id` spans a `visibility: collapse` row or column, and is clipped as `clip` says.
+    /// Called once the cell is placed, only for such cells.
+    fn set_cell_clip(&mut self, _id: Self::NodeId, _clip: CellClip) {}
 }
