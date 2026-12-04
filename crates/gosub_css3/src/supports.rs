@@ -38,6 +38,9 @@ const UNIMPLEMENTED: &[(&str, Option<&str>)] = &[
     // Paint features with no display item behind them.
     ("transform-style", None),
     ("perspective", None),
+    // `transform` is honoured, but `perspective()` in it paints as the identity: there is no
+    // 3D rendering to give it depth.
+    ("transform", Some("perspective")),
     ("box-shadow", None),
     ("filter", None),
     ("backdrop-filter", None),
@@ -525,6 +528,15 @@ mod tests {
         assert!(matches("(transform: rotate(45deg))"));
         assert!(matches("(rotate: 45deg)"));
         assert!(matches("(transform-origin: left top)"));
+    }
+
+    /// A site that asks for `perspective()` wants depth, which is painted as nothing at all: it
+    /// should take its flat fallback.
+    #[test]
+    fn a_transform_with_perspective_is_not_supported() {
+        assert!(!matches("(transform: perspective(50px) translateZ(100px))"));
+        assert!(!matches("(transform: rotate(45deg) PERSPECTIVE(50px))"));
+        assert!(matches("(transform: translateZ(100px))"));
     }
 
     #[test]

@@ -244,6 +244,31 @@ fn clips_and_transforms_keep_their_order() {
     assert_eq!(kinds, ["clip", "transform", "clip", "/clip", "/transform", "/clip"]);
 }
 
+/// A clip inside a transform is in the transformed box's coordinates: a 0.4px wide overflow box
+/// scaled up 100 times shows 40px of its child, so its clip must not round to whole pixels first.
+#[test]
+fn a_clip_inside_a_scale_keeps_its_fraction() {
+    let (layers, [child]) = lay_out(
+        r#"<html><body style="margin: 0">
+          <div style="overflow: hidden; width: 0.4px; height: 0.4px; transform: scale(100); transform-origin: 0 0">
+            <div id="child" style="width: 10px; height: 10px; background: red"></div>
+          </div>
+        </body></html>"#,
+        ["child"],
+    );
+    let commands = Painter::new(Arc::clone(&layers), None).paint_element(child, &state());
+    let clip = commands
+        .iter()
+        .find_map(|c| match c {
+            PaintCommand::PushClip(rect) => Some(*rect),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("a clip: {commands:?}"));
+    assert!(close_rect(clip, Rect::new(0.0, 0.0, 0.4, 0.4)), "{clip:?}");
+    let m = transform(&layers, child);
+    assert!(close(m.apply(clip.width, clip.height), (40.0, 40.0)), "{m:?}");
+}
+
 /// A point hits a rotated box where it shows, not where it was laid out.
 #[test]
 fn a_rotated_box_is_hit_where_it_shows() {

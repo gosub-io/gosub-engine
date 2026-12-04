@@ -158,6 +158,12 @@ pub fn transform(style: &BoxGroup, (x, y, width, height): (f64, f64, f64, f64)) 
         let m = transform_function(function, width, height);
         matrix = Some(matrix.map_or(m, |matrix| multiply(&matrix, &m)));
     }
+    let matrix = matrix?;
+    // The origin does not move a pure translation. Going there and back anyway costs the
+    // translation its precision against a far origin: `10 - 1e20 + 1e20` is 0.
+    if is_translation(&matrix) {
+        return Some(flatten(&matrix));
+    }
     let (ox, oy, oz) = style.transform_origin;
     let (ox, oy, oz) = (x + length(ox, width), y + length(oy, height), f64::from(oz));
     let to_origin = |x: f64, y: f64, z: f64| {
@@ -165,8 +171,19 @@ pub fn transform(style: &BoxGroup, (x, y, width, height): (f64, f64, f64, f64)) 
         m[14] = z;
         m
     };
-    let m = multiply(&to_origin(ox, oy, oz), &multiply(&matrix?, &to_origin(-ox, -oy, -oz)));
+    let m = multiply(&to_origin(ox, oy, oz), &multiply(&matrix, &to_origin(-ox, -oy, -oz)));
     Some(flatten(&m))
+}
+
+/// Whether the 4x4 matrix only translates: the identity but for its last column.
+fn is_translation(m: &Matrix4) -> bool {
+    const IDENTITY: Matrix4 = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    m.iter()
+        .zip(IDENTITY)
+        .enumerate()
+        .all(|(i, (value, identity))| matches!(i, 12..=14) || *value == identity)
 }
 
 /// The 4x4 matrix on the plane z = 0, dropping the z it maps to. A positive w that is the same
@@ -232,5 +249,29 @@ mod tests {
         // Radii that fit are left alone.
         let radii = border_radii(&border(LengthPercentage::Px(4.0)), 100.0, 30.0);
         assert_eq!(radii, [(4.0, 4.0); 4]);
+    }
+
+    fn transformed(functions: &[TransformFunction], origin_x: f32) -> BoxGroup {
+        BoxGroup {
+            transform: Some(functions.into()),
+            transform_origin: (LengthPercentage::Px(origin_x), LengthPercentage::ZERO, 0.0),
+            ..(*crate::style::ComputedStyle::default().box_group).clone()
+        }
+    }
+
+    /// A translation does not depend on the origin, so a far one does not round it away.
+    #[test]
+    fn a_translation_survives_a_far_origin() {
+        let translate = TransformFunction::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO);
+        let m = transform(&transformed(&[translate], 1e20), (0.0, 0.0, 100.0, 50.0)).expect("a transform");
+        assert_eq!(m.apply(0.0, 0.0), (10.0, 0.0));
+        // Anything else still turns about the origin.
+        let m = transform(
+            &transformed(&[TransformFunction::Scale(2.0, 2.0)], 50.0),
+            (0.0, 0.0, 100.0, 50.0),
+        )
+        .expect("a transform");
+        assert_eq!(m.apply(50.0, 0.0), (50.0, 0.0));
+        assert_eq!(m.apply(0.0, 0.0), (-50.0, 0.0));
     }
 }

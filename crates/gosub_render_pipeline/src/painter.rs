@@ -216,7 +216,9 @@ impl Painter {
 
         // An ancestor's `overflow`, and its own or an ancestor's `clip`/`clip-path`, clip the element's
         // own paint, and its own and its ancestors' transforms move it; the debug overlays stay
-        // whole and in place. A clip snaps as the boxes it cuts do.
+        // whole and in place. A clip in page coordinates snaps as the boxes it cuts do; one after
+        // a transform is in the transformed box's own coordinates, where a fraction of a pixel can
+        // be many device pixels, so it keeps its exact bounds.
         let placement = self.layer_list.placement(element_id);
         let clipped = |own: Vec<PaintCommand>| match placement {
             None => own,
@@ -226,13 +228,16 @@ impl Painter {
                 let steps = placement.steps.iter().copied().chain(placement.clip.map(Step::Clip));
                 let mut out = Vec::with_capacity(own.len() + 2 * (placement.steps.len() + 1));
                 let mut pops = Vec::new();
+                let mut transformed = false;
                 for step in steps {
                     match step {
                         Step::Clip(rect) => {
-                            out.push(PaintCommand::PushClip(snap_to_pixels(rect)));
+                            let rect = if transformed { rect } else { snap_to_pixels(rect) };
+                            out.push(PaintCommand::PushClip(rect));
                             pops.push(PaintCommand::PopClip);
                         }
                         Step::Transform(transform) => {
+                            transformed = true;
                             out.push(PaintCommand::PushTransform(transform));
                             pops.push(PaintCommand::PopTransform);
                         }

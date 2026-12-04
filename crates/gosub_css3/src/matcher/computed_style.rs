@@ -584,12 +584,17 @@ fn scale_factor(value: &CssValue) -> Option<f32> {
 
 /// `rotate3d(x, y, z, angle)` as its 4x4 matrix (css-transforms-2 §16), or a plain rotation
 /// when the axis is z.
+///
+/// The axis is normalised in f64: squared in f32, a tiny but valid axis such as `1e-30, 0, 0`
+/// underflows to zero and would read as no rotation at all. Only the true zero vector is one.
+#[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
 fn rotate3d(x: f32, y: f32, z: f32, degrees: f32) -> TransformFunction {
+    let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
     let length = (x * x + y * y + z * z).sqrt();
     if length == 0.0 {
         return TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     }
-    let (x, y, z) = (x / length, y / length, z / length);
+    let (x, y, z) = ((x / length) as f32, (y / length) as f32, (z / length) as f32);
     if x == 0.0 && y == 0.0 {
         return TransformFunction::Rotate(degrees * z.signum());
     }
@@ -634,7 +639,17 @@ fn scale3d(x: f32, y: f32, z: f32) -> TransformFunction {
 /// One `<transform-function>`, `None` when it is not one or its arguments do not fit.
 fn transform_function(name: &str, args: &[CssValue], font_size: f32) -> Option<TransformFunction> {
     let args: Vec<&CssValue> = args.iter().filter(|arg| !matches!(arg, CssValue::Comma)).collect();
-    let lp = |value: &CssValue| length_percentage(value, font_size);
+    // A `min()`, `max()` or `clamp()` over a percentage has no value until layout gives the
+    // basis, which the typed style cannot carry. In a translation it is read as zero, as it was
+    // before full transforms, rather than throwing the whole list away; any other argument that
+    // is not a length still makes the list invalid.
+    let lp = |value: &CssValue| {
+        length_percentage(value, font_size).or_else(|| {
+            as_function(value)
+                .filter(|(name, _)| matches!(name.cow_to_ascii_lowercase().as_ref(), "min" | "max" | "clamp"))
+                .map(|_| LengthPercentage::ZERO)
+        })
+    };
     let numbers = || args.iter().map(|arg| as_number(arg)).collect::<Option<Vec<f32>>>();
     let identity = TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let zero = LengthPercentage::ZERO;
@@ -4050,6 +4065,39 @@ mod tests {
         // One function that is not one makes the whole value invalid: it is not set.
         assert_eq!(list("rotate(10deg) bogus(1)"), None);
         assert!(!style_of("transform: rotate(10deg) bogus(1)").has(Prop::Transform));
+    }
+
+    /// An axis whose squared length underflows f32 is still an axis: `rotate3d(1e-30, 0, 0, a)`
+    /// is `rotateX(a)`, not no rotation.
+    #[test]
+    fn a_rotate3d_with_a_tiny_axis_is_a_rotation() {
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(list("rotate3d(1e-30, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        // The zero vector is no axis: no rotation.
+        assert_eq!(
+            list("rotate3d(0, 0, 0, 60deg)").as_deref(),
+            Some(&[TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])][..])
+        );
+    }
+
+    /// A `min()`, `max()` or `clamp()` over a percentage has no value before layout and is read as
+    /// zero in a translation, as before full transforms; the rest of the list stays. Any other
+    /// invalid argument still makes the whole list invalid.
+    #[test]
+    fn an_unresolved_comparison_in_a_translation_keeps_the_list() {
+        use TransformFunction as F;
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(
+            list("translateX(10px) translateY(min(50%, 100px))").as_deref(),
+            Some(
+                &[
+                    F::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO),
+                    F::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO),
+                ][..]
+            )
+        );
+        assert_eq!(list("translateX(10px) translateY(bogus(1px))"), None);
+        assert_eq!(list("rotate(min(50%, 10deg))"), None);
     }
 
     #[test]
