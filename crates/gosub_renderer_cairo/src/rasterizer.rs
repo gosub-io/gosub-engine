@@ -60,6 +60,7 @@ fn paint_tile(cr: &cairo::Context, tile: &Tile, media_store: &MediaStore, dpr: i
                     // `restore` does not clear, and the rest of the tile would paint nothing. What
                     // it wraps is not shown.
                     if m.invert().is_none() {
+                        cr.new_path();
                         cr.rectangle(0.0, 0.0, 0.0, 0.0);
                         cr.clip();
                         continue;
@@ -280,6 +281,22 @@ mod tests {
             PaintCommand::Rectangle(red(Rect::new(100.0, 0.0, 100.0, 100.0))),
         ]);
         assert_eq!(alpha(50, 50), 255);
+    }
+
+    /// What a transform without an inverse wraps stays hidden where an earlier command left a
+    /// path behind: a box without a border leaves its border path unstroked.
+    #[test]
+    fn a_flattening_transform_ignores_a_path_left_by_an_earlier_command() {
+        let alpha = paint(vec![
+            PaintCommand::rectangle(Rectangle::new(Rect::new(150.0, 50.0, 50.0, 50.0))),
+            PaintCommand::PushTransform(Affine::new(1.0, 1.0, 1.0, 1.0, 0.0, 0.0)),
+            PaintCommand::Rectangle(
+                Rectangle::new(Rect::new(100.0, 0.0, 100.0, 100.0)).with_background(Brush::solid(Color::RED)),
+            ),
+            PaintCommand::PopTransform,
+        ]);
+        assert_eq!(alpha(75, 75), 0, "inside the earlier box");
+        assert_eq!(alpha(25, 25), 0);
     }
 
     /// A clip pushed under a transform clips in the transformed coordinates.
