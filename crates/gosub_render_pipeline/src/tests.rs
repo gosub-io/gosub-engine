@@ -4995,20 +4995,25 @@ mod rendertree_from_engine {
     /// Lay `html` out in an 800x600 viewport and return the border box of each element whose
     /// `id` is in `ids`, in that order.
     fn border_boxes(html: &str, ids: &[&str]) -> Vec<crate::common::geo::Rect> {
-        use crate::common::geo::Dimension;
+        let viewport = crate::common::geo::Dimension {
+            width: 800.0,
+            height: 600.0,
+        };
+        border_boxes_in(html, ids, Some(viewport))
+    }
+
+    /// [`border_boxes`] in `viewport`, or without one.
+    fn border_boxes_in(
+        html: &str,
+        ids: &[&str],
+        viewport: Option<crate::common::geo::Dimension>,
+    ) -> Vec<crate::common::geo::Rect> {
         use crate::layouter::taffy::TaffyLayouter;
         use crate::layouter::CanLayout as _;
 
         let rt = parse_to_rendertree(html);
         let doc = rt.doc.clone();
-        let tree = TaffyLayouter::new().layout(
-            rt,
-            Some(Dimension {
-                width: 800.0,
-                height: 600.0,
-            }),
-            1.0,
-        );
+        let tree = TaffyLayouter::new().layout(rt, viewport, 1.0);
         ids.iter()
             .map(|id| {
                 tree.arena
@@ -5475,6 +5480,37 @@ mod rendertree_from_engine {
             unreachable!()
         };
         assert_eq!(full.height, 600.0);
+    }
+
+    /// Without a viewport the initial containing block has no definite height, so a percentage
+    /// height at the root counts as `auto` (CSS 2 §10.5), and so does a table's percentage
+    /// through it. A length on the way still gives a basis.
+    #[test]
+    fn a_tables_percentage_height_is_auto_through_the_root_without_a_viewport() {
+        let html = r#"<html style="height: 100%"><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="height: 100%; margin: 0">
+          <table id="max" style="height: 200px; max-height: 10%"><tr><td><div></div></td></tr></table>
+          <table id="full" style="height: 100%"><tr><td><div></div></td></tr></table>
+          <table id="min" style="min-height: 100%"><tr><td><div></div></td></tr></table>
+          <div style="height: 300px"><table id="px" style="height: 50%"><tr><td><div></div></td></tr></table></div>
+        </body></html>"#;
+        let ids = ["max", "full", "min", "px"];
+        let [max, full, min, px] = border_boxes_in(html, &ids, None)[..] else {
+            unreachable!()
+        };
+        assert_eq!(max.height, 200.0, "max-height is none");
+        assert_eq!(full.height, 20.0, "height is auto: the rows' height");
+        assert_eq!(min.height, 20.0, "min-height is 0");
+        assert_eq!(px.height, 150.0, "50% of a 300px block");
+
+        let root = r#"<html id="root" style="display: table; height: 100%"><body style="margin: 0"><div style="height: 20px; width: 10px"></div></body></html>"#;
+        let [root] = border_boxes_in(root, &["root"], None)[..] else {
+            unreachable!()
+        };
+        assert_eq!(root.height, 20.0, "a root table: auto");
     }
 
     /// A form control made `display: block` keeps its intrinsic width, as a replaced element does

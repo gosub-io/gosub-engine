@@ -1446,9 +1446,10 @@ fn percent_height_basis(
         Some(node)
     };
     let container = block_container(doc.parent(table)?)?;
-    // Walk up while the height is a percentage: it is definite once a length or the root is
-    // reached, and not at an `auto` height or a table part. Nor at an absolutely positioned box
-    // with a percentage height, for the same reason as an absolutely positioned table.
+    // Walk up while the height is a percentage: it is definite once a length is reached, or the
+    // root when there is a viewport to take it of. Not at an `auto` height or a table part, nor at
+    // an absolutely positioned box with a percentage height, for the same reason as an absolutely
+    // positioned table.
     let mut node = container;
     loop {
         if table_role(doc, node) != TableRole::Other {
@@ -1456,7 +1457,10 @@ fn percent_height_basis(
         }
         match doc.computed_style(node).size.height {
             LengthPercentageAuto::Px(_) => break,
-            LengthPercentageAuto::Percent(_) if doc.html_node_id() == Some(node) => break,
+            LengthPercentageAuto::Percent(_) if doc.html_node_id() == Some(node) => {
+                viewport_height?;
+                break;
+            }
             LengthPercentageAuto::Percent(_) if position_is_out_of_flow(doc, node) => return None,
             LengthPercentageAuto::Percent(_) => node = block_container(doc.parent(node)?)?,
             LengthPercentageAuto::Auto | LengthPercentageAuto::Calc { .. } => return None,
