@@ -950,8 +950,15 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     // Before the overlays below, which copy the table boxes.
     let viewport_height = viewport.map(|v| v.height as f32);
     flow_shifts.apply(layout_tree, |el| {
-        height_applies(&*doc, el.dom_node_id)
-            && layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height)
+        if !height_applies(&*doc, el.dom_node_id) {
+            return Some((0.0, f64::INFINITY));
+        }
+        if layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height) {
+            return None;
+        }
+        let bm = &el.box_model;
+        let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
+        Some(layouter.content_height_limits(el.id, edges, viewport_height))
     });
 
     // A caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), so the
@@ -1256,8 +1263,9 @@ impl FlowShifts {
             .or_insert((old_bottom, delta));
     }
 
-    /// `keeps_height` tells the ancestors whose height is definite.
-    fn apply(self, layout_tree: &mut LayoutTree, keeps_height: impl Fn(&LayoutElementNode) -> bool) {
+    /// `height_limits` gives an ancestor's `min-height` and `max-height` as content heights, or
+    /// `None` when its height is definite.
+    fn apply(self, layout_tree: &mut LayoutTree, height_limits: impl Fn(&LayoutElementNode) -> Option<(f64, f64)>) {
         if self.tables.is_empty() {
             return;
         }
@@ -1343,13 +1351,24 @@ impl FlowShifts {
                 }
             }
 
-            let keeps = layout_tree.arena.get(&parent).is_some_and(&keeps_height);
-            let growth = if old_lowest.is_finite() && !keeps {
-                new_lowest - old_lowest
-            } else {
-                0.0
-            };
             if let Some(el) = layout_tree.arena.get(&parent) {
+                let growth = match height_limits(el) {
+                    Some((min, max)) if old_lowest.is_finite() => {
+                        // The height its content asks for, which `min-height` and `max-height`
+                        // then bound (CSS 2 §10.7). Where the box sat at one of them, its content
+                        // did not decide its height, so that is measured from its lowest child.
+                        let content = &el.box_model.content_box;
+                        let at_limit = content.height <= min + 0.5 || content.height >= max - 0.5;
+                        let asked = if at_limit {
+                            old_lowest - content.y
+                        } else {
+                            content.height
+                        };
+                        let asked = (asked + new_lowest - old_lowest).max(0.0);
+                        asked.min(max).max(min) - content.height
+                    }
+                    _ => 0.0,
+                };
                 grown.insert(parent, (bottom(el), growth));
             }
         }

@@ -2978,6 +2978,47 @@ impl TaffyLayouter {
         Some(node)
     }
 
+    /// The `min-height` and `max-height` of the box `id`, as content heights (CSS 2 §10.7): `edges`
+    /// is its vertical padding and border, which come off under `box-sizing: border-box`. A
+    /// percentage of a containing block whose height is not definite counts as 0 for `min-height`
+    /// and `none` for `max-height` (§10.7), and `none` is infinite.
+    pub(super) fn content_height_limits(
+        &self,
+        id: LayoutElementId,
+        edges: f64,
+        viewport_height: Option<f32>,
+    ) -> (f64, f64) {
+        let Some((node, style)) = self
+            .layout_taffy_mapping
+            .get(&id)
+            .and_then(|&node| self.tree.style(node).ok().map(|style| (node, style)))
+        else {
+            return (0.0, f64::INFINITY);
+        };
+        let resolve = |value: LengthPercentageAuto| -> Option<f64> {
+            let height = match value.expand() {
+                taffy::ExpandedLengthPercentageAuto::Length(px) => px,
+                taffy::ExpandedLengthPercentageAuto::Percent(fraction) => {
+                    let basis = match self.block_around(node) {
+                        Some(outer) => self.definite_content_height(outer, viewport_height, 0)?,
+                        None => viewport_height?,
+                    };
+                    fraction * basis
+                }
+                _ => return None,
+            };
+            let height = f64::from(height);
+            Some(if style.box_sizing == BoxSizing::BorderBox {
+                (height - edges).max(0.0)
+            } else {
+                height
+            })
+        };
+        let min = resolve(style.min_size.height).unwrap_or(0.0);
+        let max = resolve(style.max_size.height).unwrap_or(f64::INFINITY);
+        (min, max)
+    }
+
     /// Whether the box `id`, laid out with `content_height`, keeps its height when what is in it
     /// grows or shrinks: the height is definite (CSS 2 §10.5), so what does not fit overflows
     /// (§10.6.3).

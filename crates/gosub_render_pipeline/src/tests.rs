@@ -5460,6 +5460,90 @@ mod rendertree_from_engine {
         );
     }
 
+    /// An ancestor that a table shrinks or grows in keeps to its `min-height` and `max-height`
+    /// (CSS 2 §10.7): it follows its content only between them. The collapsed table here is 88px
+    /// in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_ancestor_a_table_resizes_in_keeps_its_min_and_max_height() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+          </style></head><body style="margin: 0">
+          <div id="abs" style="position: relative; min-height: 200px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="min" style="min-height: 200px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="padded" style="min-height: 200px; padding: 10px 0">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="border_box" style="min-height: 200px; padding: 10px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="between" style="min-height: 84px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="low_min" style="min-height: 50px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="max" style="max-height: 60px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div style="height: 300px">
+            <div id="percent" style="min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div id="free">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="next" style="height: 5px"></div>
+        </body></html>"#;
+        let ids = [
+            "abs",
+            "min",
+            "padded",
+            "border_box",
+            "between",
+            "low_min",
+            "max",
+            "percent",
+            "free",
+            "next",
+        ];
+        let [abs, min, padded, border_box, between, low_min, max, percent, free, next] = border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        eprintln!(
+            "PROBE abs {} min {} padded {} bb {} between {} low {} max {} free {} next-free {}",
+            abs.height,
+            min.height,
+            padded.height,
+            border_box.height,
+            between.height,
+            low_min.height,
+            max.height,
+            free.height,
+            next.y - free.y
+        );
+        assert_eq!(abs.height, 200.0, "min-height, with a taller abspos child");
+        assert_eq!(min.height, 200.0, "min-height");
+        assert_eq!(padded.height, 220.0, "min-height with padding");
+        assert_eq!(border_box.height, 200.0, "min-height, border-box");
+        assert_eq!(between.height, 84.0, "shrinks down to its min-height");
+        assert_eq!(low_min.height, 80.0, "a min-height below its content");
+        assert_eq!(max.height, 60.0, "max-height");
+        assert_eq!(percent.height, 150.0, "a percentage min-height");
+        assert_eq!(free.height, 80.0, "no min or max");
+        assert_eq!(next.y, free.y + 80.0, "what follows moves with the boxes above it");
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {
