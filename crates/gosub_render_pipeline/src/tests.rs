@@ -5888,6 +5888,127 @@ mod rendertree_from_engine {
         );
     }
 
+    /// A percentage `min-height` or `max-height` is of its containing block's used height, which
+    /// that block's own `min-height` and `max-height` bound, percentages included (CSS 2 §10.7).
+    /// The `height: 300px; max-height: 50%` block in a 400px one is 200px tall, so a
+    /// `min-height: 50%` box in it with the shrinking table (88px to 80px) stays at 100px.
+    #[test]
+    fn a_percentage_limit_is_of_the_containing_blocks_bounded_height() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+            .outer { height: 400px; }
+          </style></head><body style="margin: 0">
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="max" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="alone" style="min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; min-height: 80%">
+            <div id="min" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%; padding: 10px 0; box-sizing: border-box">
+            <div id="border_box" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="capped" style="position: relative; max-height: 25%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <span id="inline_block" style="display: inline-block; height: 50%; width: 5px"></span>
+          </div></div>
+          <div style="position: relative; height: 380px; padding: 10px 0">
+            <div style="position: absolute; top: 0; height: 100%; max-height: 50%; width: 100px">
+              <div id="abspos" style="min-height: 50%"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            </div>
+          </div>
+          <div style="position: relative; height: 200px; padding: 50px 0">
+            <div style="position: absolute; top: 0; height: 150px; max-height: 50%; width: 100px">
+              <span id="abspos_line" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+          <div class="outer"><div style="display: flex; flex-direction: column; height: 120px">
+            <div id="column_item" style="height: 100px; max-height: 50%; flex-shrink: 0">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div></div>
+          <div style="height: 200px; padding: 20px 0">
+            <div style="float: left; height: 300px; max-height: 50%; width: 50px">
+              <span id="float_line" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+          <div style="position: relative; height: 200px; padding-top: 0%">
+            <div style="position: absolute; top: 0; height: 50%; width: 50px">
+              <span id="percent_padding" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "max",
+            "alone",
+            "min",
+            "border_box",
+            "capped",
+            "inline_block",
+            "abspos",
+            "abspos_line",
+            "column_item",
+            "float_line",
+            "percent_padding",
+        ];
+        let [max, alone, min, border_box, capped, inline_block, abspos, abspos_line, column_item, float_line, percent_padding] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(max.height, 100.0, "max-height: 50%, with a taller abspos child");
+        assert_eq!(alone.height, 100.0, "max-height: 50%");
+        assert_eq!(min.height, 160.0, "min-height: 80%");
+        assert_eq!(border_box.height, 90.0, "border-box");
+        assert_eq!(capped.height, 50.0, "a percentage max-height of its own");
+        assert_eq!(inline_block.height, 100.0, "a percentage height on a line");
+        assert_eq!(
+            abspos.height, 100.0,
+            "an abspos block's percentages are of the padding box"
+        );
+        assert_eq!(abspos_line.height, 75.0, "the same for its max-height");
+        assert_eq!(column_item.height, 60.0, "a flex column item's definite height");
+        assert_eq!(float_line.height, 50.0, "a float's percentages are of the content box");
+        assert_eq!(percent_padding.height, 50.0, "a 0% padding on the containing block");
+    }
+
+    /// A deep chain of blocks whose height, `min-height` and `max-height` are all percentages
+    /// resolves each containing block once: asking for it per percentage took 3^depth steps.
+    #[test]
+    fn a_deep_chain_of_percentage_limits_resolves_in_linear_time() {
+        let level = r#"<div style="height: 100%; min-height: 100%; max-height: 100%">"#;
+        let html = format!(
+            r#"<html><body style="margin: 0"><div style="height: 400px">{}<span id="x" style="display: inline-block; height: 50%; width: 5px"></span>{}</div></body></html>"#,
+            level.repeat(16),
+            "</div>".repeat(16)
+        );
+        let start = std::time::Instant::now();
+        let [x] = border_boxes(&html, &["x"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(x.height, 200.0);
+        assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {
