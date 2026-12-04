@@ -5544,6 +5544,185 @@ mod rendertree_from_engine {
         assert_eq!(next.y, free.y + 80.0, "what follows moves with the boxes above it");
     }
 
+    /// An absolutely positioned box with `height: auto` between a `top` and a `bottom` takes its
+    /// height from its containing block (CSS 2 §10.6.4), so in a containing block that keeps its
+    /// height it keeps its own when the table in it shrinks from 88px to 80px. One with only a
+    /// `top` shrinks with its table.
+    #[test]
+    fn an_inset_sized_abspos_box_keeps_its_height_when_its_table_resizes() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .cb { position: relative; height: 400px; }
+            .inset { position: absolute; top: 0; bottom: 200px; width: 100px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div class="cb"><div id="tall" class="inset">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+          </div></div>
+          <div class="cb"><div id="alone" class="inset">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div id="after" style="height: 5px"></div>
+          </div></div>
+          <div class="cb"><div id="padded" class="inset" style="padding: 10px 0; border: 5px solid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="border_box" class="inset" style="padding: 10px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="percent" class="inset" style="top: 10%; bottom: 40%">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="max" class="inset" style="max-height: 150px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="nested" class="inset">
+            <div><table class="shrinks"><caption>c</caption><tr><td><div></div></td></tr></table></div>
+          </div></div>
+          <div class="cb"><div id="top_only" class="inset" style="bottom: auto">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+          </div></div>
+          <div id="fixed" style="position: fixed; top: 0; bottom: 400px; width: 100px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "tall",
+            "alone",
+            "after",
+            "padded",
+            "border_box",
+            "percent",
+            "max",
+            "nested",
+            "top_only",
+            "fixed",
+        ];
+        let [tall, alone, after, padded, border_box, percent, max, nested, top_only, fixed] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(tall.height, 200.0, "with a taller abspos child");
+        assert_eq!(alone.height, 200.0, "the table alone");
+        assert_eq!(after.y, alone.y + 80.0, "what follows the table in it moves");
+        assert_eq!(padded.height, 200.0, "padding and border");
+        assert_eq!(border_box.height, 200.0, "border-box");
+        assert_eq!(percent.height, 200.0, "percentage insets");
+        assert_eq!(max.height, 150.0, "max-height");
+        assert_eq!(nested.height, 200.0, "a table with a caption, one level down");
+        assert_eq!(top_only.height, 80.0, "only a top: shrinks to its table");
+        assert_eq!(fixed.height, 200.0, "fixed");
+    }
+
+    /// An absolutely positioned box between a `top` and a `bottom` follows its containing block
+    /// when a table resizes that block (CSS 2 §10.6.4), whatever the table in the box itself does.
+    /// The shrinking table goes from 88px to 80px, the growing one from 96px to 144px; most
+    /// containing blocks hold one of them and a 10px block.
+    #[test]
+    fn an_inset_sized_abspos_box_follows_its_containing_block_when_a_table_resizes_it() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .grows { border-collapse: collapse; }
+            .grows tr { height: 1in; }
+            .grows td { border-top: 1in solid; width: 50px; }
+            .cb { position: relative; }
+            .ten { height: 10px; }
+            .inset { position: absolute; top: 0; bottom: 0; width: 100px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="shrinks" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="tall" class="inset">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="margins" class="inset" style="top: 5px; bottom: 5px; margin: 2px 0; padding: 3px 0">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="percent" class="inset" style="top: 10%; bottom: 10%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="min" class="inset" style="min-height: 95px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb" style="padding-bottom: 10px"><div>
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="grandparent" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div></div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div class="inset"><div id="nested" class="inset" style="bottom: 10px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div></div>
+          </div>
+          <div class="cb"><table class="grows"><tr><td></td></tr></table>
+            <div id="grows" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb" style="min-height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="kept" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="max_percent" class="inset" style="bottom: -20px; max-height: 100%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="max_half" class="inset" style="max-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <table class="shrinks"><tr><td><div></div></td></tr></table>
+          <div id="fixed" style="position: fixed; top: 0; bottom: 400px; width: 100px">
+            <table class="grows"><tr><td></td></tr></table>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "shrinks",
+            "tall",
+            "margins",
+            "percent",
+            "min",
+            "grandparent",
+            "nested",
+            "grows",
+            "kept",
+            "max_percent",
+            "max_half",
+            "fixed",
+        ];
+        let [shrinks, tall, margins, percent, min, grandparent, nested, grows, kept, max_percent, max_half, fixed] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(shrinks.height, 90.0, "the containing block shrinks to 90px");
+        assert_eq!(tall.height, 90.0, "with a taller abspos child");
+        assert_eq!(margins.height, 76.0, "insets and margins come off");
+        assert_eq!(percent.height, 72.0, "percentage insets, of the new height");
+        assert_eq!(min.height, 95.0, "min-height");
+        assert_eq!(grandparent.height, 90.0, "the containing block is not the parent");
+        assert_eq!(nested.height, 70.0, "in another inset-sized box");
+        assert_eq!(grows.height, 144.0, "the containing block grows");
+        assert_eq!(kept.height, 200.0, "the containing block keeps its min-height");
+        assert_eq!(max_percent.height, 80.0, "a percentage max-height, of the new height");
+        assert_eq!(max_half.height, 40.0, "the same, below its insets");
+        assert_eq!(fixed.height, 200.0, "fixed, in a body that shrinks");
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {

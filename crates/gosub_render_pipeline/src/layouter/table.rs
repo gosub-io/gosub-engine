@@ -1448,6 +1448,7 @@ impl FlowShifts {
         // An element at `y` is below a bottom at `threshold` when `y >= threshold - 0.5`.
         let below = |threshold: f64, y: f64| y >= threshold - 0.5;
         let bottom = |el: &LayoutElementNode| el.box_model.border_box.y + el.box_model.border_box.height;
+        let doc = Arc::clone(&layout_tree.render_tree.doc);
 
         // Growth and old bottom of every element that grew: the tables, then their ancestors.
         // A table's box already holds its new height, so its old bottom is the recorded one.
@@ -1480,6 +1481,8 @@ impl FlowShifts {
 
         // How far each child moves within its parent.
         let mut moved: HashMap<LayoutElementId, f64> = HashMap::new();
+        // The absolutely positioned ancestors whose height comes from their insets, deepest first.
+        let mut inset_sized: Vec<LayoutElementId> = Vec::new();
         for parent in ancestors {
             let children = layout_tree
                 .arena
@@ -1490,8 +1493,7 @@ impl FlowShifts {
             // An absolutely positioned or fixed child is out of the flow: it does not size its
             // parent (CSS 2 §10.6.3), and its later siblings do not move when it grows or shrinks
             // (§9.6). It still moves with what is above it.
-            let doc = &*layout_tree.render_tree.doc;
-            let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(doc, el.dom_node_id);
+            let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(&*doc, el.dom_node_id);
             let mut shifts: Vec<(f64, f64, LayoutElementId)> = children
                 .iter()
                 .filter(|&c| layout_tree.arena.get(c).is_some_and(is_in_flow))
@@ -1528,6 +1530,12 @@ impl FlowShifts {
             }
 
             if let Some(el) = layout_tree.arena.get(&parent) {
+                if sized_by_insets(&*doc, el.dom_node_id) {
+                    // Its containing block decides its height; that block is resolved later.
+                    inset_sized.push(parent);
+                    grown.insert(parent, (bottom(el), 0.0));
+                    continue;
+                }
                 let growth = match height_limits(el) {
                     Some((min, max)) if old_lowest.is_finite() => {
                         // The height its content asks for, which `min-height` and `max-height`
@@ -1547,6 +1555,64 @@ impl FlowShifts {
                 };
                 grown.insert(parent, (bottom(el), growth));
             }
+        }
+
+        // A box sized by its insets takes its height from its containing block (CSS 2 §10.6.4).
+        // Taffy stretches it between them in its parent, with the insets rebased onto the parent
+        // where that is not the containing block (see `abspos::post_process_abspos`), so it
+        // follows its parent. Outer ones first, as one can be the parent of another.
+        for &id in inset_sized.iter().rev() {
+            let Some(el) = layout_tree.arena.get(&id) else {
+                continue;
+            };
+            let Some((parent, parent_growth)) = el
+                .parent
+                .and_then(|parent| Some((layout_tree.arena.get(&parent)?, grown.get(&parent)?.1)))
+            else {
+                continue;
+            };
+            if parent_growth == 0.0 {
+                continue;
+            }
+            let bm = &el.box_model;
+            let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
+            let style = doc.computed_style(el.dom_node_id);
+            let parent_is_cb = style.box_group.position != Position::Fixed
+                && abspos::positioned_ancestor(layout_tree, &*doc, id) == Some(parent.id);
+            let (content, (min, max)) = if parent_is_cb {
+                // Its border box is the parent's padding box less the insets and margins, which
+                // can be percentages of it. So can its `min-height` and `max-height` (§10.7),
+                // which `height_limits` drops while the parent's height is auto.
+                let cb = abspos::padding_box(parent);
+                let height = cb.height + parent_growth;
+                let inset = |value| gosub_interface::used::length_auto(value, height).unwrap_or(0.0);
+                let margin = |value| gosub_interface::used::length_auto(value, cb.width).unwrap_or(0.0);
+                let limit = |value| {
+                    gosub_interface::used::length_auto(value, height).map(|limit| {
+                        if style.box_group.box_sizing == gosub_interface::style::BoxSizing::BorderBox {
+                            (limit - edges).max(0.0)
+                        } else {
+                            limit
+                        }
+                    })
+                };
+                let content = height
+                    - inset(style.inset.block_start)
+                    - inset(style.inset.block_end)
+                    - margin(style.margin.top)
+                    - margin(style.margin.bottom)
+                    - edges;
+                let limits = (
+                    limit(style.size.min_height).unwrap_or(0.0),
+                    limit(style.size.max_height).unwrap_or(f64::INFINITY),
+                );
+                (content, limits)
+            } else {
+                let limits = height_limits(el).unwrap_or((0.0, f64::INFINITY));
+                (bm.content_box.height + parent_growth, limits)
+            };
+            let growth = content.min(max).max(min).max(0.0) - bm.content_box.height;
+            grown.insert(id, (bottom(el), growth));
         }
 
         // One walk from the root: every element moves with everything above it.
@@ -1730,6 +1796,16 @@ fn height_applies(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
             })
     };
     !inline || blockified()
+}
+
+/// Whether `id` is an absolutely positioned or fixed box with `height: auto` between a `top` and
+/// a `bottom`, whose height then comes from its containing block (CSS 2 §10.6.4).
+fn sized_by_insets(doc: &dyn PipelineDocument, id: DomNodeId) -> bool {
+    let style = doc.computed_style(id);
+    position_is_out_of_flow(doc, id)
+        && style.size.height == LengthPercentageAuto::Auto
+        && style.inset.block_start != LengthPercentageAuto::Auto
+        && style.inset.block_end != LengthPercentageAuto::Auto
 }
 
 /// Whether a table collapses its borders. Inherited, so the computed value is the answer
