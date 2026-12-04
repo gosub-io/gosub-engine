@@ -525,6 +525,27 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
+/// One `<transform-function>` (css-transforms-1 §9, css-transforms-2 §12). The 2D ones keep their
+/// shape; a 3D one with a z part is a `Translate3d` or a `Matrix3d`, and the list is composed in
+/// 3D and flattened to the plane once, at the end (`used::transform`). `perspective()` changes
+/// nothing on the plane. Lengths stay length-percentages, of the border box, until it is known;
+/// angles are degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransformFunction {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f32, f32),
+    Rotate(f32),
+    Skew(f32, f32),
+    /// `matrix(a, b, c, d, e, f)`, e and f in px.
+    Matrix([f32; 6]),
+    /// A translation with a z part, in px: in 2D it shows only once a rotation about x or y
+    /// turns it into the plane.
+    Translate3d(LengthPercentage, LengthPercentage, f32),
+    /// `matrix3d()` and the 3D functions, column by column as `matrix3d()` lists them. The list
+    /// is composed in 3D and flattened to the plane at the end.
+    Matrix3d([f32; 16]),
+}
+
 /// `vertical-align`, keyword form. `Other` is a keyword this engine does not act on; a table
 /// cell with it is aligned on the baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -745,6 +766,10 @@ declare_props! {
     ObjectPosition,
     VerticalAlign,
     Transform,
+    Translate,
+    Rotate,
+    Scale,
+    TransformOrigin,
     Clip,
     ClipPath,
 
@@ -975,10 +1000,16 @@ pub struct BoxGroup {
     /// Where the replaced content sits in its content box, once `object-fit` has sized it.
     pub object_position: (Anchor, Anchor),
     pub vertical_align: VerticalAlign,
-    /// The translation part of `transform`: every `translate()`, `translateX()` and
-    /// `translateY()` in the list, summed. `None` for `none` and for a list with no translation.
-    /// The other transform functions are not applied, and not carried.
-    pub translate: Option<(LengthPercentage, LengthPercentage)>,
+    /// `transform`, its functions in list order; `None` for `none`.
+    pub transform: Option<Arc<[TransformFunction]>>,
+    /// The `translate`, `rotate` and `scale` properties, each one function; `None` for `none`
+    /// (css-transforms-2 §5).
+    pub translate: Option<TransformFunction>,
+    pub rotate: Option<TransformFunction>,
+    pub scale: Option<TransformFunction>,
+    /// The point the transforms turn and scale about: x and y from the border box's top-left
+    /// corner, and z in px.
+    pub transform_origin: (LengthPercentage, LengthPercentage, f32),
     /// `clip: rect()` as its edges (top, right, bottom, left) in px from the border box's
     /// top-left corner, `None` for an `auto` edge; `None` for `auto`. It clips only an
     /// absolutely positioned box (CSS 2.1 §11.1.2).
@@ -1546,7 +1577,11 @@ impl ComputedStyle {
                 object_fit: ObjectFit::Fill,
                 object_position: (Anchor::CENTER, Anchor::CENTER),
                 vertical_align: VerticalAlign::Baseline,
+                transform: None,
                 translate: None,
+                rotate: None,
+                scale: None,
+                transform_origin: (LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0), 0.0),
                 clip: None,
                 clip_path: None,
             }),

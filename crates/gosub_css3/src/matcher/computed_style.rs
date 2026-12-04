@@ -21,7 +21,7 @@ use gosub_interface::style::{
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
     ListStyleType, ObjectFit, Overflow, OverflowWrap, Paint, Position, Prop, RepeatCount, TabSize, TableLayout,
     TextAlign, TextDecorationLine, TextIndent, TextOverflow, TextShadow, TextTransform, TextWrap, TrackBreadth,
-    TrackList, TrackListItem, TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
+    TrackList, TrackListItem, TrackSize, TransformFunction, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 use crate::colors::resolve::{resolve_color, ColorContext};
@@ -105,8 +105,13 @@ fn keyword_tokens(value: &CssValue) -> Option<&[CssValue]> {
 
 #[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
 fn as_number(value: &CssValue) -> Option<f32> {
+    as_number_f64(value).map(|number| number as f32)
+}
+
+/// As [`as_number`], at the precision the value was parsed at.
+fn as_number_f64(value: &CssValue) -> Option<f64> {
     match value {
-        CssValue::Number(number, _) => Some(*number as f32),
+        CssValue::Number(number, _) => Some(*number),
         // A bare `0` parses to its own variant; it is still the number zero.
         CssValue::Zero => Some(0.0),
         _ => None,
@@ -562,37 +567,238 @@ fn background_layers(map: &CssProperties, current: Color, font_size: f32) -> Opt
     Some(Arc::from(layers))
 }
 
-/// The translation part of a `transform` list: every `translate()`, `translateX()` and
-/// `translateY()` summed. `None` for `none`, and for a list with no translation in it. The other
-/// transform functions are not applied, and are not carried.
-fn translation(value: &CssValue, font_size: f32) -> Option<(LengthPercentage, LengthPercentage)> {
-    let mut total: Option<(LengthPercentage, LengthPercentage)> = None;
-    for function in grid_tokens(value) {
-        let Some((name, args)) = as_function(function) else {
-            continue;
+/// An `<angle>` in degrees. The computed stage has already made every angle `deg`; the others
+/// are for a value that reached here another way. A bare `0` is an angle too.
+fn angle_deg(value: &CssValue) -> Option<f32> {
+    if let Some((value, unit)) = as_unit(value) {
+        return match unit.cow_to_ascii_lowercase().as_ref() {
+            "deg" => Some(value),
+            "grad" => Some(value * 0.9),
+            "rad" => Some(value.to_degrees()),
+            "turn" => Some(value * 360.0),
+            _ => None,
         };
-        let mut lengths = args
-            .split(|token| matches!(token, CssValue::Comma))
-            .map(|arg| match arg {
-                [length] => length_percentage(length, font_size),
-                _ => None,
-            });
-        let mut next = || lengths.next().flatten().unwrap_or(LengthPercentage::ZERO);
-        let (x, y) = match name.cow_to_ascii_lowercase().as_ref() {
-            "translate" => {
-                let x = next();
-                (x, next())
-            }
-            "translatex" => (next(), LengthPercentage::ZERO),
-            "translatey" => (LengthPercentage::ZERO, next()),
-            _ => continue,
-        };
-        total = Some(match total {
-            None => (x, y),
-            Some((tx, ty)) => (tx + x, ty + y),
-        });
     }
-    total
+    matches!(value, CssValue::Zero).then_some(0.0)
+}
+
+/// A `<number>` or `<percentage>` scale factor.
+fn scale_factor(value: &CssValue) -> Option<f32> {
+    as_number(value).or_else(|| as_percentage(value).map(|pct| pct / 100.0))
+}
+
+/// `rotate3d(x, y, z, angle)` as its 4x4 matrix (css-transforms-2 §16), or a plain rotation
+/// when the axis is z.
+///
+/// The axis is taken as parsed, in f64, and normalised before it is narrowed: a tiny but valid
+/// axis such as `1e-50, 0, 0` is zero in f32, or squares to zero, and would read as no rotation
+/// at all. Only the true zero vector is one.
+#[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
+fn rotate3d(x: f64, y: f64, z: f64, degrees: f32) -> TransformFunction {
+    // Scaled to its largest component first, so that squaring it cannot underflow or overflow.
+    let largest = x.abs().max(y.abs()).max(z.abs());
+    if largest == 0.0 {
+        return TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    }
+    let (x, y, z) = (x / largest, y / largest, z / largest);
+    let length = (x * x + y * y + z * z).sqrt();
+    let (x, y, z) = ((x / length) as f32, (y / length) as f32, (z / length) as f32);
+    if x == 0.0 && y == 0.0 {
+        return TransformFunction::Rotate(degrees * z.signum());
+    }
+    let half = degrees.to_radians() / 2.0;
+    let (sc, sq) = (half.sin() * half.cos(), half.sin() * half.sin());
+    TransformFunction::Matrix3d([
+        1.0 - 2.0 * (y * y + z * z) * sq,
+        2.0 * (x * y * sq + z * sc),
+        2.0 * (x * z * sq - y * sc),
+        0.0,
+        2.0 * (x * y * sq - z * sc),
+        1.0 - 2.0 * (x * x + z * z) * sq,
+        2.0 * (y * z * sq + x * sc),
+        0.0,
+        2.0 * (x * z * sq + y * sc),
+        2.0 * (y * z * sq - x * sc),
+        1.0 - 2.0 * (x * x + y * y) * sq,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+}
+
+/// A translation, with a z part only when there is one.
+fn translate3d(x: LengthPercentage, y: LengthPercentage, z: Option<f32>) -> TransformFunction {
+    match z {
+        Some(z) if z != 0.0 => TransformFunction::Translate3d(x, y, z),
+        _ => TransformFunction::Translate(x, y),
+    }
+}
+
+/// A scale, with a z part only when it is not 1.
+fn scale3d(x: f32, y: f32, z: f32) -> TransformFunction {
+    if z == 1.0 {
+        return TransformFunction::Scale(x, y);
+    }
+    TransformFunction::Matrix3d([x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+/// One `<transform-function>`, `None` when it is not one or its arguments do not fit.
+fn transform_function(name: &str, args: &[CssValue], font_size: f32) -> Option<TransformFunction> {
+    let args: Vec<&CssValue> = args.iter().filter(|arg| !matches!(arg, CssValue::Comma)).collect();
+    // A `min()`, `max()` or `clamp()` over a percentage has no value until layout gives the
+    // basis, which the typed style cannot carry. In a translation it is read as zero, as it was
+    // before full transforms, rather than throwing the whole list away; any other argument that
+    // is not a length still makes the list invalid.
+    let lp = |value: &CssValue| {
+        length_percentage(value, font_size).or_else(|| {
+            as_function(value)
+                .filter(|(name, _)| matches!(name.cow_to_ascii_lowercase().as_ref(), "min" | "max" | "clamp"))
+                .map(|_| LengthPercentage::ZERO)
+        })
+    };
+    let numbers = || args.iter().map(|arg| as_number(arg)).collect::<Option<Vec<f32>>>();
+    let identity = TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let zero = LengthPercentage::ZERO;
+    Some(match (name.cow_to_ascii_lowercase().as_ref(), args.as_slice()) {
+        ("translate", [x]) => TransformFunction::Translate(lp(x)?, zero),
+        ("translate", [x, y]) => TransformFunction::Translate(lp(x)?, lp(y)?),
+        ("translate3d", [x, y, z]) => translate3d(lp(x)?, lp(y)?, Some(length_px(z, font_size)?)),
+        ("translatex", [x]) => TransformFunction::Translate(lp(x)?, zero),
+        ("translatey", [y]) => TransformFunction::Translate(zero, lp(y)?),
+        ("translatez", [z]) => translate3d(zero, zero, Some(length_px(z, font_size)?)),
+        // Without 3D rendering a perspective changes nothing on the plane.
+        ("perspective", [_]) => identity,
+        ("scale", [s]) => TransformFunction::Scale(scale_factor(s)?, scale_factor(s)?),
+        ("scale", [x, y]) => TransformFunction::Scale(scale_factor(x)?, scale_factor(y)?),
+        ("scale3d", [x, y, z]) => scale3d(scale_factor(x)?, scale_factor(y)?, scale_factor(z)?),
+        ("scalex", [x]) => TransformFunction::Scale(scale_factor(x)?, 1.0),
+        ("scaley", [y]) => TransformFunction::Scale(1.0, scale_factor(y)?),
+        ("scalez", [z]) => scale3d(1.0, 1.0, scale_factor(z)?),
+        ("rotate" | "rotatez", [a]) => TransformFunction::Rotate(angle_deg(a)?),
+        ("rotatex", [a]) => rotate3d(1.0, 0.0, 0.0, angle_deg(a)?),
+        ("rotatey", [a]) => rotate3d(0.0, 1.0, 0.0, angle_deg(a)?),
+        ("rotate3d", [x, y, z, a]) => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle_deg(a)?),
+        ("skew", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
+        ("skew", [x, y]) => TransformFunction::Skew(angle_deg(x)?, angle_deg(y)?),
+        ("skewx", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
+        ("skewy", [y]) => TransformFunction::Skew(0.0, angle_deg(y)?),
+        ("matrix", [_, _, _, _, _, _]) => {
+            let m = numbers()?;
+            TransformFunction::Matrix([m[0], m[1], m[2], m[3], m[4], m[5]])
+        }
+        ("matrix3d", _) if args.len() == 16 => {
+            let m: [f32; 16] = numbers()?.try_into().ok()?;
+            TransformFunction::Matrix3d(m)
+        }
+        _ => return None,
+    })
+}
+
+/// `transform`: `None` for `none`, and the whole list `None` when one function in it is not one
+/// (an invalid value).
+fn transform_list(value: &CssValue, font_size: f32) -> Option<Option<Arc<[TransformFunction]>>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let functions = grid_tokens(value)
+        .iter()
+        .map(|token| {
+            let (name, args) = as_function(token)?;
+            transform_function(name, args, font_size)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((!functions.is_empty()).then(|| Arc::from(functions)))
+}
+
+/// The `translate` property: `none`, or one to three lengths, the third (z) not shown in 2D.
+fn translate_property(value: &CssValue, font_size: f32) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let lp = |value: &CssValue| length_percentage(value, font_size);
+    Some(Some(match grid_tokens(value) {
+        [x] => TransformFunction::Translate(lp(x)?, LengthPercentage::ZERO),
+        [x, y] => TransformFunction::Translate(lp(x)?, lp(y)?),
+        [x, y, z] => translate3d(lp(x)?, lp(y)?, Some(length_px(z, font_size)?)),
+        _ => return None,
+    }))
+}
+
+/// The `rotate` property: `none`, an angle, or an axis (`x`, `y`, `z` or three numbers) and an
+/// angle.
+fn rotate_property(value: &CssValue) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let tokens = grid_tokens(value);
+    let (angle, axis) = match tokens {
+        // The angle may come first, but a bare `0` there is the axis's x.
+        [first, rest @ ..] if as_unit(first).is_some() && !rest.is_empty() => (angle_deg(first)?, rest),
+        [rest @ .., last] => (angle_deg(last)?, rest),
+        [] => return None,
+    };
+    Some(Some(match axis {
+        [] => TransformFunction::Rotate(angle),
+        [axis] if is_keyword(axis, "x") => rotate3d(1.0, 0.0, 0.0, angle),
+        [axis] if is_keyword(axis, "y") => rotate3d(0.0, 1.0, 0.0, angle),
+        [axis] if is_keyword(axis, "z") => TransformFunction::Rotate(angle),
+        [x, y, z] => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle),
+        _ => return None,
+    }))
+}
+
+/// The `scale` property: `none`, or one to three factors; one scales both axes.
+fn scale_property(value: &CssValue) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    Some(Some(match grid_tokens(value) {
+        [s] => TransformFunction::Scale(scale_factor(s)?, scale_factor(s)?),
+        [x, y] => TransformFunction::Scale(scale_factor(x)?, scale_factor(y)?),
+        [x, y, z] => scale3d(scale_factor(x)?, scale_factor(y)?, scale_factor(z)?),
+        _ => return None,
+    }))
+}
+
+/// `transform-origin`: one or two of a length, a percentage or a keyword, then an optional z
+/// length. A lone vertical keyword, or one written first, is the y.
+fn transform_origin(value: &CssValue, font_size: f32) -> Option<(LengthPercentage, LengthPercentage, f32)> {
+    let keyword = |value: &CssValue| -> Option<(Option<bool>, LengthPercentage)> {
+        let pct = LengthPercentage::Percent;
+        // Whether the keyword is horizontal (`Some(true)`), vertical, or either (`center`).
+        Some(match as_string(value)?.cow_to_ascii_lowercase().as_ref() {
+            "left" => (Some(true), pct(0.0)),
+            "right" => (Some(true), pct(100.0)),
+            "top" => (Some(false), pct(0.0)),
+            "bottom" => (Some(false), pct(100.0)),
+            "center" => (None, pct(50.0)),
+            _ => return None,
+        })
+    };
+    let one = |value: &CssValue| keyword(value).or_else(|| Some((None, length_percentage(value, font_size)?)));
+    let center = LengthPercentage::Percent(50.0);
+    let (first, second, z) = match grid_tokens(value) {
+        [v] => {
+            return match one(v)? {
+                (Some(false), y) => Some((center, y, 0.0)),
+                (_, x) => Some((x, center, 0.0)),
+            };
+        }
+        [first, second] => (first, second, 0.0),
+        [first, second, z] => (first, second, length_px(z, font_size)?),
+        _ => return None,
+    };
+    let (a_axis, a) = one(first)?;
+    let (b_axis, b) = one(second)?;
+    // A keyword pair may come in either order; lengths are always x then y.
+    if a_axis == Some(false) || b_axis == Some(true) {
+        let keywords = keyword(first).is_some() && keyword(second).is_some();
+        (keywords && a_axis != Some(true) && b_axis != Some(false)).then_some((b, a, z))
+    } else {
+        Some((a, b, z))
+    }
 }
 
 /// `rect(top, right, bottom, left)`, commas or not, with `None` for an `auto` edge. `None` for
@@ -1130,6 +1336,10 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::ObjectFit, Prop::ObjectFit, G_BOX),
     (LonghandId::ObjectPosition, Prop::ObjectPosition, G_BOX),
     (LonghandId::Transform, Prop::Transform, G_BOX),
+    (LonghandId::Translate, Prop::Translate, G_BOX),
+    (LonghandId::Rotate, Prop::Rotate, G_BOX),
+    (LonghandId::Scale, Prop::Scale, G_BOX),
+    (LonghandId::TransformOrigin, Prop::TransformOrigin, G_BOX),
     (LonghandId::Clip, Prop::Clip, G_BOX),
     (LonghandId::ClipPath, Prop::ClipPath, G_BOX),
     (LonghandId::VerticalAlign, Prop::VerticalAlign, G_BOX),
@@ -1873,9 +2083,17 @@ fn resolve_box(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
         value, font_size
     ));
 
-    read!(map, style, Transform, box_mut, translate, |value| Some(translation(
+    read!(map, style, Transform, box_mut, transform, |value| transform_list(
         value, font_size
-    )));
+    ));
+    read!(map, style, Translate, box_mut, translate, |value| translate_property(
+        value, font_size
+    ));
+    read!(map, style, Rotate, box_mut, rotate, rotate_property);
+    read!(map, style, Scale, box_mut, scale, scale_property);
+    read!(map, style, TransformOrigin, box_mut, transform_origin, |value| {
+        transform_origin(value, font_size)
+    });
 
     read!(map, style, Clip, box_mut, clip, |value| Some(clip_rect(
         value, font_size
@@ -3809,24 +4027,152 @@ mod tests {
         );
     }
 
-    /// The translations in a `transform` list add up, a length and a percentage into one `calc()`
-    /// rather than the later one winning.
+    /// `transform` keeps every function in order; one with a z part keeps it.
     #[test]
-    fn transform_translations_sum() {
-        assert_eq!(style_of("transform: none").box_group.translate, None);
-        assert_eq!(style_of("transform: rotate(10deg)").box_group.translate, None);
+    fn transform_lists_keep_every_function() {
+        use TransformFunction as F;
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(list("none"), None);
         assert_eq!(
-            style_of("transform: translate(10px, 5%) rotate(10deg) translateX(50%)")
-                .box_group
-                .translate,
-            Some((
-                LengthPercentage::Calc {
-                    px: 10.0,
-                    percent: 50.0
-                },
-                LengthPercentage::Percent(5.0)
+            list("translate(10px, 5%) rotate(0.25turn) scale(2) skewX(10deg) matrix(1, 2, 3, 4, 5, 6)").as_deref(),
+            Some(
+                &[
+                    F::Translate(LengthPercentage::Px(10.0), LengthPercentage::Percent(5.0)),
+                    F::Rotate(90.0),
+                    F::Scale(2.0, 2.0),
+                    F::Skew(10.0, 0.0),
+                    F::Matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                ][..]
+            )
+        );
+        assert_eq!(
+            list("translate3d(1px, 2px, 3px) translateZ(4px) scaleY(50%)").as_deref(),
+            Some(
+                &[
+                    F::Translate3d(LengthPercentage::Px(1.0), LengthPercentage::Px(2.0), 3.0),
+                    F::Translate3d(LengthPercentage::ZERO, LengthPercentage::ZERO, 4.0),
+                    F::Scale(1.0, 0.5),
+                ][..]
+            )
+        );
+        // `rotateX(60deg)` turns y half into z: y keeps cos 60 = 0.5 and gains z sin 60.
+        let rotated = list("rotateX(60deg)");
+        let Some([F::Matrix3d(m)]) = rotated.as_deref() else {
+            panic!("a 3D matrix");
+        };
+        let sin = 60f32.to_radians().sin();
+        let expected = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.5, sin, 0.0, 0.0, -sin, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(m.iter().zip(expected).all(|(m, e)| (m - e).abs() < 1e-6), "{m:?}");
+        assert_eq!(
+            list("scale3d(2, 3, 1)").as_deref(),
+            Some(&[F::Scale(2.0, 3.0)][..]),
+            "no z part, no 3D matrix"
+        );
+        // One function that is not one makes the whole value invalid: it is not set.
+        assert_eq!(list("rotate(10deg) bogus(1)"), None);
+        assert!(!style_of("transform: rotate(10deg) bogus(1)").has(Prop::Transform));
+    }
+
+    /// An axis whose squared length underflows f32 is still an axis: `rotate3d(1e-30, 0, 0, a)`
+    /// is `rotateX(a)`, not no rotation.
+    #[test]
+    fn a_rotate3d_with_a_tiny_axis_is_a_rotation() {
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(list("rotate3d(1e-30, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        // Below what f32 holds, and past what f64 can square.
+        assert_eq!(list("rotate3d(1e-50, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        assert_eq!(list("rotate3d(0, 1e-200, 0, 60deg)"), list("rotateY(60deg)"));
+        assert_eq!(
+            list("rotate3d(1e200, 1e200, 0, 60deg)"),
+            list("rotate3d(1, 1, 0, 60deg)")
+        );
+        let rotate = |css: &str| style_of(&format!("rotate: {css}")).box_group.rotate;
+        assert_eq!(rotate("1e-50 0 0 60deg"), rotate("x 60deg"));
+        // The zero vector is no axis: no rotation.
+        assert_eq!(
+            list("rotate3d(0, 0, 0, 60deg)").as_deref(),
+            Some(&[TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])][..])
+        );
+    }
+
+    /// A `min()`, `max()` or `clamp()` over a percentage has no value before layout and is read as
+    /// zero in a translation, as before full transforms; the rest of the list stays. Any other
+    /// invalid argument still makes the whole list invalid.
+    #[test]
+    fn an_unresolved_comparison_in_a_translation_keeps_the_list() {
+        use TransformFunction as F;
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(
+            list("translateX(10px) translateY(min(50%, 100px))").as_deref(),
+            Some(
+                &[
+                    F::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO),
+                    F::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO),
+                ][..]
+            )
+        );
+        assert_eq!(list("translateX(10px) translateY(bogus(1px))"), None);
+        assert_eq!(list("rotate(min(50%, 10deg))"), None);
+    }
+
+    #[test]
+    fn translate_rotate_and_scale_are_one_function_each() {
+        use TransformFunction as F;
+        let b = |css: &str| style_of(css).box_group;
+        assert_eq!(
+            b("translate: 10px").translate,
+            Some(F::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO))
+        );
+        assert_eq!(
+            b("translate: 10px 50% 3px").translate,
+            Some(F::Translate3d(
+                LengthPercentage::Px(10.0),
+                LengthPercentage::Percent(50.0),
+                3.0
             ))
         );
+        assert_eq!(b("translate: none").translate, None);
+        assert_eq!(b("rotate: 45deg").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: z 45deg").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: 45deg z").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: 0 0 -1 45deg").rotate, Some(F::Rotate(-45.0)));
+        assert!(matches!(b("rotate: x 60deg").rotate, Some(F::Matrix3d(_))));
+        assert_eq!(b("scale: 2").scale, Some(F::Scale(2.0, 2.0)));
+        assert_eq!(b("scale: 2 50%").scale, Some(F::Scale(2.0, 0.5)));
+        assert_eq!(b("scale: 2 3 1").scale, Some(F::Scale(2.0, 3.0)));
+        assert!(matches!(b("scale: 2 3 4").scale, Some(F::Matrix3d(_))));
+        assert_eq!(b("scale: none").scale, None);
+    }
+
+    #[test]
+    fn transform_origin_reads_keywords_in_either_order() {
+        use LengthPercentage::{Percent, Px};
+        let origin = |css: &str| style_of(&format!("transform-origin: {css}")).box_group.transform_origin;
+        assert_eq!(
+            style_of("").box_group.transform_origin,
+            (Percent(50.0), Percent(50.0), 0.0)
+        );
+        assert_eq!(origin("left"), (Percent(0.0), Percent(50.0), 0.0));
+        assert_eq!(origin("top"), (Percent(50.0), Percent(0.0), 0.0));
+        assert_eq!(origin("10px 20%"), (Px(10.0), Percent(20.0), 0.0));
+        assert_eq!(origin("bottom right"), (Percent(100.0), Percent(100.0), 0.0));
+        // A third value is the z offset, a length.
+        assert_eq!(origin("left top 5px"), (Percent(0.0), Percent(0.0), 5.0));
+        assert_eq!(
+            origin("left top bogus"),
+            (Percent(50.0), Percent(50.0), 0.0),
+            "invalid: initial"
+        );
+        assert_eq!(
+            origin("left top 10%"),
+            (Percent(50.0), Percent(50.0), 0.0),
+            "z is no percentage"
+        );
+        assert_eq!(origin("right 10px 5px"), (Percent(100.0), Px(10.0), 5.0));
+        // A length is never the x after a vertical keyword: invalid, so the initial value.
+        assert_eq!(origin("top 10px"), (Percent(50.0), Percent(50.0), 0.0));
     }
 
     /// Pages write the physical `top`/`left`; the pipeline models the insets logically.

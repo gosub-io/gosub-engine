@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::overflow_clip::{lay_out, lay_out_with_layouter, state};
+use super::overflow_clip::{clip, lay_out, lay_out_with_layouter, state};
 use crate::common::geo::Rect;
 use crate::layering::layer::LayerList;
 use crate::layouter::LayoutElementId;
@@ -62,8 +62,8 @@ fn table_overflow_does_not_clip_its_caption() {
         </body></html>"#,
         ["caption", "inner"],
     );
-    assert_eq!(layers.clip(caption), None);
-    assert!(layers.clip(inner).is_some(), "the cells are clipped");
+    assert_eq!(clip(&layers, caption), None);
+    assert!(clip(&layers, inner).is_some(), "the cells are clipped");
 }
 
 /// A generated caption gets no anonymous table, so it sits in the block, and the block's
@@ -79,7 +79,7 @@ fn a_caption_outside_a_table_is_clipped() {
         ["block"],
     );
     let before = layers.layout_tree.get_node_by_id(block).expect("laid out").children[0];
-    assert!(layers.clip(before).is_some());
+    assert!(clip(&layers, before).is_some());
 }
 
 /// A cell's `height` is a minimum: the row grows to the content, with or without `overflow`, and

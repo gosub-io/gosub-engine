@@ -1,6 +1,6 @@
 use crate::common::document::node::NodeId;
 use crate::common::geo::Rect;
-use crate::layering::clip::paint_clips;
+use crate::layering::clip::{paint_clips, Placement};
 use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode, LayoutTree};
 use crate::render::backend::{StickyConstraint, TileAnchor};
 use gosub_interface::style::{ComputedStyle, Display, Float, LengthPercentageAuto, Position, Prop, ZIndex};
@@ -78,8 +78,9 @@ pub struct LayerList {
     /// DOM nodes that must NOT get per-element opacity: their layer is faded once at composite
     /// time, so applying it twice would darken them. See [`LayerList::is_opacity_grouped`].
     opacity_group_nodes: RwLock<HashSet<NodeId>>,
-    /// Where each element may paint, for those something clips. See [`crate::layering::clip`].
-    clips: HashMap<LayoutElementId, Rect>,
+    /// Where each element may paint and how it maps to the page, for those something clips or
+    /// transforms. See [`crate::layering::clip`].
+    clips: HashMap<LayoutElementId, Placement>,
 }
 
 impl std::fmt::Debug for LayerList {
@@ -135,16 +136,7 @@ impl LayerList {
                 continue;
             };
 
-            // Convert the viewport point into this layer's (page-space) coordinate space by
-            // inverting the composite mapping `vp = page - scroll + sticky_offset`.
-            let (x, y) = match layer.anchor {
-                TileAnchor::Fixed => (vp_x, vp_y),
-                TileAnchor::Scroll => (vp_x + scroll_x, vp_y + scroll_y),
-                TileAnchor::Sticky(c) => {
-                    let (dx, dy) = c.offset(scroll_x, scroll_y);
-                    (vp_x + scroll_x - dx, vp_y + scroll_y - dy)
-                }
-            };
+            let (x, y) = viewport_to_page(layer.anchor, vp_x, vp_y, scroll_x, scroll_y);
 
             for element_id in layer.elements.iter().rev() {
                 let Some(layout_element) = self.layout_tree.get_node_by_id(*element_id) else {
@@ -159,20 +151,17 @@ impl LayerList {
                     continue;
                 }
                 let box_model = &layout_element.box_model;
+                // In the element's own coordinates, past its clips and through its transforms.
+                let Some((x, y)) = self.to_local(*element_id, x, y) else {
+                    continue;
+                };
 
                 // @TODO: use rtree for this
-                if x >= box_model.margin_box.x
-                    && x < box_model.margin_box.x + box_model.margin_box.width
-                    && y >= box_model.margin_box.y
-                    && y < box_model.margin_box.y + box_model.margin_box.height
-                {
+                if box_model.margin_box.contains(x, y) {
                     // A hidden box is not a hit target; the point falls through to whatever
                     // is under it (css-ui-4 §5.1 via `visibility`).
                     let doc = &self.layout_tree.render_tree.doc;
                     if !doc.computed_style(layout_element.dom_node_id).is_visible() {
-                        continue;
-                    }
-                    if self.clip(*element_id).is_some_and(|clip| !clip.contains(x, y)) {
                         continue;
                     }
                     return Some(*element_id);
@@ -235,9 +224,56 @@ impl LayerList {
         layer_id
     }
 
-    /// The part of the page `element_id` may paint into, or `None` when nothing clips it.
-    pub fn clip(&self, element_id: LayoutElementId) -> Option<Rect> {
-        self.clips.get(&element_id).copied()
+    /// The clips and transforms between `element_id` and the page, or `None` when there are none.
+    pub fn placement(&self, element_id: LayoutElementId) -> Option<&Placement> {
+        self.clips.get(&element_id)
+    }
+
+    /// Where `rect`, in `element_id`'s layout coordinates, is on the page once its transforms and
+    /// its ancestors' are applied: the bounding box, for a rotated or skewed one. Clips are not
+    /// applied.
+    pub fn to_page(&self, element_id: LayoutElementId, rect: Rect) -> Rect {
+        match self.placement(element_id).and_then(Placement::transform) {
+            Some(transform) => {
+                let (x, y, width, height) = transform.bounds(rect.x, rect.y, rect.width, rect.height);
+                Rect::new(x, y, width, height)
+            }
+            None => rect,
+        }
+    }
+
+    /// A page point in `element_id`'s layout coordinates, or `None` when it is clipped off.
+    pub fn to_local(&self, element_id: LayoutElementId, x: f64, y: f64) -> Option<(f64, f64)> {
+        self.placement(element_id)
+            .map_or(Some((x, y)), |placement| placement.to_local(x, y))
+    }
+
+    /// Viewport point (`vp_x`, `vp_y`) on the page, as the layer `element_id` paints in sees it:
+    /// a fixed layer does not scroll. Then [`Self::to_layout`] or [`Self::to_local`] takes it on.
+    pub fn page_point(
+        &self,
+        element_id: LayoutElementId,
+        vp_x: f64,
+        vp_y: f64,
+        scroll_x: f64,
+        scroll_y: f64,
+    ) -> (f64, f64) {
+        let anchor = self
+            .layers
+            .read()
+            .values()
+            .find(|layer| layer.elements.contains(&element_id))
+            .map_or(TileAnchor::Scroll, |layer| layer.anchor);
+        viewport_to_page(anchor, vp_x, vp_y, scroll_x, scroll_y)
+    }
+
+    /// A page point in `element_id`'s layout coordinates, clipped off or not: for a drag, which
+    /// follows the pointer outside the element. `None` when a transform flattens the plane.
+    pub fn to_layout(&self, element_id: LayoutElementId, x: f64, y: f64) -> Option<(f64, f64)> {
+        match self.placement(element_id).and_then(Placement::transform) {
+            Some(transform) => transform.invert().map(|inverse| inverse.apply(x, y)),
+            None => Some((x, y)),
+        }
     }
 
     /// Group opacity for a layer; 1.0 if the layer is unknown.
@@ -536,4 +572,17 @@ fn read_px(style: &ComputedStyle, prop: Prop, inset: LengthPercentageAuto) -> Op
         return None;
     }
     inset.to_px().map(f64::from)
+}
+
+/// A viewport point in the page coordinates of a layer anchored by `anchor`: the composite
+/// mapping `vp = page - scroll + sticky_offset` inverted.
+fn viewport_to_page(anchor: TileAnchor, vp_x: f64, vp_y: f64, scroll_x: f64, scroll_y: f64) -> (f64, f64) {
+    match anchor {
+        TileAnchor::Fixed => (vp_x, vp_y),
+        TileAnchor::Scroll => (vp_x + scroll_x, vp_y + scroll_y),
+        TileAnchor::Sticky(c) => {
+            let (dx, dy) = c.offset(scroll_x, scroll_y);
+            (vp_x + scroll_x - dx, vp_y + scroll_y - dy)
+        }
+    }
 }

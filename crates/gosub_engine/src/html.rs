@@ -191,7 +191,7 @@ pub(crate) fn collect_fragment_targets<C: RenderConfiguration>(
     let mut targets = Vec::new();
     for node in nodes {
         let dom = node.dom_node_id;
-        let y = node.box_model.border_box.y;
+        let y = layer_list.to_page(node.id, node.box_model.border_box).y;
         if let Some(id) = doc.attribute(dom, "id") {
             targets.push(FragmentTarget {
                 name: id.to_string(),

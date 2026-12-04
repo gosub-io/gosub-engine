@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::overflow_clip::{lay_out, state};
+use super::overflow_clip::{clip, lay_out, state};
 use crate::common::geo::Rect;
 use crate::layering::layer::LayerList;
 use crate::layouter::{ElementContext, LayoutElementId};
@@ -69,12 +69,10 @@ fn a_collapsed_column_drops_out_and_clips_the_cells_in_it() {
 
     let span_box = border_box(&layers, span);
     assert_eq!(span_box.width, 80.0);
-    assert_eq!(layers.clip(span_child), Some(span_box));
-    assert_eq!(layers.clip(after_child), None);
+    assert_eq!(clip(&layers, span_child), Some(span_box));
+    assert_eq!(clip(&layers, after_child), None);
 
-    let clip = layers
-        .clip(collapsed_child)
-        .expect("the collapsed cell's content is clipped");
+    let clip = clip(&layers, collapsed_child).expect("the collapsed cell's content is clipped");
     assert_eq!((clip.width, clip.height), (0.0, 0.0));
     let painter = Painter::new(Arc::clone(&layers), None);
     let paints = painter.paint_element(collapsed, &state());
@@ -155,7 +153,7 @@ fn a_rowspan_into_a_collapsed_row_clips_at_its_border_box() {
     );
     let span_box = border_box(&layers, span);
     assert_eq!(span_box.height, 30.0, "the visible row only");
-    assert_eq!(layers.clip(child), Some(span_box));
+    assert_eq!(clip(&layers, child), Some(span_box));
 }
 
 /// The cells of a collapsed row do not make the page any taller.
@@ -308,7 +306,7 @@ fn a_spanning_cell_is_a_containing_block_as_if_every_column_were_visible() {
     let abs_box = border_box(&layers, abs);
     assert_eq!(abs_box.x, span_box.x + 150.0 - 20.0);
     assert_eq!(abs_box.y, span_box.y + span_box.height - 5.0);
-    assert_eq!(layers.clip(abs), Some(span_box));
+    assert_eq!(clip(&layers, abs), Some(span_box));
 }
 
 /// A spanning cell's padding box as a containing block is the as-if one: its border is not part

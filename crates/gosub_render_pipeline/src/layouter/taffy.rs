@@ -928,7 +928,7 @@ impl CanLayout for TaffyLayouter {
         self.float_insets.clear();
         self.settle_static_tables(&mut layout_tree, viewport);
         // `abspos_insets` stays: it is what the tree was built with, for `relayout` to check.
-        translate_and_measure(&mut layout_tree);
+        measure_page(&mut layout_tree);
         self.settle_flattened_inlines(&mut layout_tree);
         self.attach_select_popup(&mut layout_tree);
         dump_layout_to_json(&layout_tree);
@@ -1042,7 +1042,7 @@ impl TaffyLayouter {
             return;
         }
         self.settle_static_tables(layout_tree, viewport);
-        translate_and_measure(layout_tree);
+        measure_page(layout_tree);
         self.settle_flattened_inlines(layout_tree);
     }
 
@@ -3691,7 +3691,7 @@ impl TaffyLayouter {
     /// is not needed for any of that, so its words join the parent's line instead.
     ///
     /// Anything the box would show or change keeps it: a background, border, padding, margin or
-    /// outline, a position, a vertical-align, an opacity or blend mode, a transform. So does a
+    /// outline, a position, a vertical-align, an opacity or blend mode. So does a
     /// float or positioned child, and an element with no content, whose position would be lost.
     /// Only elements known not to be replaced qualify.
     ///
@@ -3764,8 +3764,7 @@ impl TaffyLayouter {
             && zero_or_auto(style.margin.top)
             && zero_or_auto(style.margin.right)
             && zero_or_auto(style.margin.bottom)
-            && zero_or_auto(style.margin.left)
-            && style.box_group.translate.is_none();
+            && zero_or_auto(style.margin.left);
         if !plain {
             return false;
         }
@@ -5910,6 +5909,30 @@ fn is_in_flow_block(doc: &Arc<dyn crate::common::document::pipeline_doc::Pipelin
         && !matches!(b.position, CssPosition::Absolute | CssPosition::Fixed)
 }
 
+/// Whether an element with tag `tag` is content of its own, laid out as one box whatever is in
+/// it: a replaced element, a form control, `math`, or a `br`.
+pub(crate) fn is_atomic_tag(tag: &str) -> bool {
+    matches!(
+        tag.cow_to_ascii_lowercase().as_ref(),
+        "img"
+            | "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "video"
+            | "audio"
+            | "canvas"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "svg"
+            | "math"
+            | "meter"
+            | "progress"
+            | "br"
+    )
+}
+
 fn follows_collapsible_space(
     doc: &Arc<dyn crate::common::document::pipeline_doc::PipelineDocument>,
     id: gosub_shared::node::NodeId,
@@ -5917,12 +5940,7 @@ fn follows_collapsible_space(
     let inline_level = |n: &Node| n.is_inline_element() || n.is_inline_block_element();
     // An element that is content of its own, not a wrapper around text.
     let atomic = |n: &Node| {
-        n.is_inline_block_element()
-            || matches!(&n.node_type, NodeType::Element(d) if matches!(
-                d.tag_name.cow_to_ascii_lowercase().as_ref(),
-                "img" | "input" | "button" | "select" | "textarea" | "video" | "audio" | "canvas"
-                    | "iframe" | "object" | "embed" | "svg" | "math" | "meter" | "progress" | "br"
-            ))
+        n.is_inline_block_element() || matches!(&n.node_type, NodeType::Element(d) if is_atomic_tag(&d.tag_name))
     };
     let previous = |node: gosub_shared::node::NodeId| {
         let parent = doc.parent(node)?;
@@ -6120,49 +6138,10 @@ pub fn taffy_layout_to_boxmodel(layout: &Layout, offset: Coordinate) -> box_mode
     )
 }
 
-/// The last of layout: move translated boxes, then measure the page, which is what the window
-/// scrolls over - the root's box and everything that overflows it, where the transforms put it
-/// (see `scroll_extent`).
-fn translate_and_measure(layout_tree: &mut LayoutTree) {
-    apply_translations(layout_tree);
+/// The last of layout: measure the page, which is what the window scrolls over - the root's box
+/// and everything that overflows it, where the transforms put it (see `scroll_extent`).
+fn measure_page(layout_tree: &mut LayoutTree) {
     layout_tree.root_dimension = super::scroll_extent::scrollable_extent(layout_tree);
-}
-
-/// CSS `transform: translate*()`: shift the element and its whole subtree after layout. A
-/// translation never affects flow, so moving the boxes is equivalent to a paint-time offset (and
-/// keeps hit-testing right). Percentages are of the element's own border box.
-fn apply_translations(layout_tree: &mut LayoutTree) {
-    let doc = Arc::clone(&layout_tree.render_tree.doc);
-    let ids: Vec<LayoutElementId> = layout_tree.arena.keys().copied().collect();
-    for id in ids {
-        let Some(el) = layout_tree.arena.get(&id) else {
-            continue;
-        };
-        let Some((tx, ty)) = doc.computed_style(el.dom_node_id).box_group.translate else {
-            continue;
-        };
-        let bb = el.box_model.border_box;
-        let (dx, dy) = (used::length(tx, bb.width), used::length(ty, bb.height));
-        if dx == 0.0 && dy == 0.0 {
-            continue;
-        }
-        let mut stack = vec![id];
-        while let Some(cur) = stack.pop() {
-            let Some(el) = layout_tree.arena.get_mut(&cur) else {
-                continue;
-            };
-            for r in [
-                &mut el.box_model.content_box,
-                &mut el.box_model.padding_box,
-                &mut el.box_model.border_box,
-                &mut el.box_model.margin_box,
-            ] {
-                r.x += dx;
-                r.y += dy;
-            }
-            stack.extend(el.children.iter().copied());
-        }
-    }
 }
 
 impl TaffyLayouter {
@@ -6180,7 +6159,12 @@ impl TaffyLayouter {
         let Some(select_el) = layout_tree.get_node_by_id(select_lei) else {
             return;
         };
-        let anchor = select_el.box_model.border_box;
+        // Under the page's transforms the popup hangs off where the select shows.
+        let b = select_el.box_model.border_box;
+        let anchor = crate::layering::clip::page_transform(layout_tree, select_lei).map_or(b, |t| {
+            let (x, y, width, height) = t.bounds(b.x, b.y, b.width, b.height);
+            crate::common::geo::Rect::new(x, y, width, height)
+        });
         let render_node_id = select_el.render_node_id;
         let Some(select_node) = doc.get_node_by_id(select_id) else {
             return;

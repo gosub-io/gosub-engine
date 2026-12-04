@@ -15,6 +15,7 @@ use gosub_interface::font_system::FontSystem;
 use gosub_shared::node::NodeId;
 use parking_lot::Mutex;
 
+use super::overflow_clip::clip;
 use crate::common::browser_state::{BrowserState, WireframeState};
 use crate::common::document::pipeline_doc::GosubDocumentAdapter;
 use crate::common::geo::{Dimension, Rect};
@@ -521,14 +522,14 @@ fn the_borders_a_cell_paints_are_clipped_as_the_table() {
         let (layers, table) = lay_out(&html, "t");
         let table_box = layers.layout_tree.get_node_by_id(table).unwrap().box_model.border_box;
         let overlay = overlay_under(&layers, element(&layers, "c")).expect("the cell paints its borders");
-        let expected = match (layers.clip(table), overflow) {
+        let expected = match (clip(&layers, table), overflow) {
             (clip, "visible") => clip,
             (Some(clip), _) => Some(crate::layering::clip::intersect(clip, table_box)),
             (None, _) => Some(table_box),
         };
-        assert_eq!(layers.clip(overlay), expected, "{clipper} {overflow}");
+        assert_eq!(clip(&layers, overlay), expected, "{clipper} {overflow}");
         assert_eq!(
-            layers.clip(table).is_some(),
+            clip(&layers, table).is_some(),
             clipper.contains("overflow"),
             "{clipper} {overflow}"
         );
@@ -550,7 +551,7 @@ fn a_row_moved_out_of_a_clipping_table_loses_its_borders_with_it() {
     let table_box = tree.get_node_by_id(table).unwrap().box_model.border_box;
     let overlay = overlay_under(&layers, element(&layers, "r")).expect("the row paints its cells' borders");
     let overlay_box = tree.get_node_by_id(overlay).unwrap().box_model.border_box;
-    let clip = layers.clip(overlay).expect("the table clips the row's borders");
+    let clip = clip(&layers, overlay).expect("the table clips the row's borders");
     assert_eq!(clip, table_box);
     let left = crate::layering::clip::intersect(clip, overlay_box);
     assert!(
