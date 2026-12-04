@@ -323,6 +323,17 @@ fn needs_table_parent(child: &Display, parent: Option<&Display>) -> bool {
     }
 }
 
+/// Whether an element with this tag is replaced, for css-display-3 §2.4: its box is drawn by
+/// the element itself, not built from child boxes, so it cannot be a table part. Not `<object>`,
+/// which renders its own children when it has nothing to show, and not `<button>`, which is a
+/// container. Wider than `layouter::abspos::is_replaced`, which only lists the elements whose
+/// size comes from their content when placed between insets.
+fn is_replaced_tag(tag: &str) -> bool {
+    ["img", "video", "audio", "canvas", "iframe", "embed", "input", "svg"]
+        .iter()
+        .any(|replaced| replaced.eq_ignore_ascii_case(tag))
+}
+
 const fn role_is_text(role: u64) -> bool {
     matches!(
         role,
@@ -1453,6 +1464,14 @@ where
             if let Some(display) = self.contents_computes_to(id) {
                 style.box_mut().display = display;
             }
+        }
+        // A replaced element cannot be a table part: a layout-internal display has a used value
+        // of `inline`, and the anonymous table boxes are built around it as such (css-display-3
+        // §2.4). getComputedStyle reads the cascaded map and still reports the declared value.
+        if needs_table_parent(&style.box_group.display, Some(&Display::Block))
+            && self.doc.tag_name(id).is_some_and(is_replaced_tag)
+        {
+            style.box_mut().display = Display::Inline;
         }
         style
     }
