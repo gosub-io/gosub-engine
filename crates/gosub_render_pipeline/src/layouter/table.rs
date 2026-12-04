@@ -1191,11 +1191,12 @@ fn lay_out_one_table(
 ///
 /// A table that changes height moves what follows it in its flow, and its ancestors grow to
 /// hold it. What follows is decided level by level, from the table up: in each ancestor, the
-/// children that start at or below the old bottom of the child that grew move by that growth,
-/// and the ancestor itself grows by as much as its lowest child bottom moved. So a table in one
-/// column of a flex row moves what is under it in that column, not the column beside it, and
-/// the row grows only if that column was the tallest. An ancestor whose height is definite does
-/// not grow or shrink at all (CSS 2 §10.6.3): what is inside still moves, and overflows it.
+/// children that start at or below the old bottom of the in-flow child that grew move by that
+/// growth, and the ancestor itself grows by as much as its lowest in-flow child bottom moved.
+/// So a table in one column of a flex row moves what is under it in that column, not the
+/// column beside it, and the row grows only if that column was the tallest. An ancestor whose
+/// height is definite does not grow or shrink at all (CSS 2 §10.6.3): what is inside still
+/// moves, and overflows it.
 ///
 /// Applying each shift as it happened scanned and moved the whole arena once per table, so a
 /// page of many tables was quadratic. 10,000 sibling tables took 19 s. The shifts are recorded
@@ -1267,8 +1268,14 @@ impl FlowShifts {
                 .map(|el| el.children.clone())
                 .unwrap_or_default();
 
+            // An absolutely positioned or fixed child is out of the flow: it does not size its
+            // parent (CSS 2 §10.6.3), and its later siblings do not move when it grows or shrinks
+            // (§9.6). It still moves with what is above it.
+            let doc = &*layout_tree.render_tree.doc;
+            let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(doc, el.dom_node_id);
             let mut shifts: Vec<(f64, f64, LayoutElementId)> = children
                 .iter()
+                .filter(|&c| layout_tree.arena.get(c).is_some_and(is_in_flow))
                 .filter_map(|&c| grown.get(&c).map(|&(old_bottom, growth)| (old_bottom, growth, c)))
                 .collect();
             shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1286,17 +1293,16 @@ impl FlowShifts {
                 };
                 let y = el.box_model.border_box.y;
                 let (old_bottom, growth) = grown.get(&child).copied().unwrap_or((bottom(el), 0.0));
+                let in_flow = is_in_flow(el);
                 let mut offset = prefix[shifts.partition_point(|&(threshold, _, _)| below(threshold, y))];
                 // A child never moves for its own growth, which a zero-height one would.
-                if growth != 0.0 && below(old_bottom, y) {
+                if in_flow && growth != 0.0 && below(old_bottom, y) {
                     offset -= growth;
                 }
                 if offset != 0.0 {
                     moved.insert(child, offset);
                 }
-                // An absolutely positioned child takes no room in its parent, so its bottom does
-                // not size the parent (CSS 2 §10.6.3).
-                if !position_is_out_of_flow(&*layout_tree.render_tree.doc, el.dom_node_id) {
+                if in_flow {
                     old_lowest = old_lowest.max(old_bottom);
                     new_lowest = new_lowest.max(old_bottom + growth + offset);
                 }

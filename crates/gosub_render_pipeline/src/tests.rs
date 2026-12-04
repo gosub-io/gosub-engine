@@ -5392,6 +5392,69 @@ mod rendertree_from_engine {
         assert_eq!(insets.height, 200.0, "holding an abspos child sized by its insets");
     }
 
+    /// An absolutely positioned or fixed box is out of the flow, so its later siblings stay where
+    /// they are when it grows or shrinks around a table (CSS 2 §9.6). The collapsed table here is
+    /// 88px in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_out_of_flow_box_that_resizes_does_not_move_its_siblings() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+            .abs { position: absolute; top: 0; width: 100px; }
+            .spacer { height: 200px; }
+            .next { height: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="tall" class="p">
+            <div id="wrapper" class="abs">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+              <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+            </div>
+            <div class="spacer"></div><div id="tall_next" class="next"></div>
+          </div>
+          <div id="shrinks" class="p">
+            <div class="abs"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            <div class="spacer"></div><div id="shrinks_next" class="next"></div>
+          </div>
+          <div id="fixed" class="p">
+            <div style="position: fixed; top: 0; width: 100px"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            <div class="spacer"></div><div id="fixed_next" class="next"></div>
+          </div>
+          <div id="static" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="static_abs" style="position: absolute; width: 5px; height: 5px"></div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "tall",
+            "wrapper",
+            "tall_next",
+            "shrinks",
+            "shrinks_next",
+            "fixed",
+            "fixed_next",
+            "static",
+            "static_abs",
+        ];
+        let [tall, wrapper, tall_next, shrinks, shrinks_next, fixed, fixed_next, static_, static_abs] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(wrapper.height, 80.0, "the wrapper shrinks with its table");
+        assert_eq!(tall_next.y - tall.y, 200.0, "a wrapper with a taller abspos child");
+        assert_eq!(shrinks_next.y - shrinks.y, 200.0, "an abspos wrapper");
+        assert_eq!(fixed_next.y - fixed.y, 200.0, "a fixed wrapper");
+        assert_eq!(
+            static_abs.y - static_.y,
+            80.0,
+            "an abspos box still moves with the table above it"
+        );
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {
