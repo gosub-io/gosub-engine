@@ -415,6 +415,8 @@ pub struct LayoutElementNode {
     /// For rows of a `border-collapse` table: the slots no cell covers, whose share of the
     /// table's borders the row paints.
     pub collapsed_slots: Vec<CollapsedSlot>,
+    /// For a table cell spanning a `visibility: collapse` row or column: how it is clipped.
+    pub cell_clip: Option<gosub_lattice::CellClip>,
 }
 
 /// A background a table cell paints under its own: that of the column group, column, row group
