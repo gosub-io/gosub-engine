@@ -922,6 +922,22 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
 
     log::info!("lattice: post_process_tables found {} table node(s)", table_nodes.len());
 
+    // A tree laid out again (`relayout`, or the replay for a static position the floats moved)
+    // still has the border overlays of the last pass. They go, found by what they are rather than
+    // where they hang; this pass adds new ones at the end.
+    let stale: Vec<(LayoutElementId, Option<LayoutElementId>)> = layout_tree
+        .arena
+        .values()
+        .filter(|el| matches!(el.context, ElementContext::TableBorderOverlay(_)))
+        .map(|el| (el.id, el.parent))
+        .collect();
+    for (id, parent) in stale {
+        layout_tree.arena.remove(&id);
+        if let Some(parent_el) = parent.and_then(|p| layout_tree.arena.get_mut(&p)) {
+            parent_el.children.retain(|&child| child != id);
+        }
+    }
+
     // Two passes. Pass 1 is pre-order (outer->inner): it establishes column widths, which flow
     // top-down (a nested table reads its width from its already-sized parent cell). Pass 2 is
     // post-order (inner->outer): each table is re-laid-out *after* the tables nested inside its

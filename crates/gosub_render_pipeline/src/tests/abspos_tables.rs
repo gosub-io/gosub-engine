@@ -6,7 +6,7 @@ use super::overflow_clip::{lay_out, lay_out_with_layouter};
 use crate::common::geo::Dimension;
 use crate::common::geo::Rect;
 use crate::layering::layer::LayerList;
-use crate::layouter::LayoutElementId;
+use crate::layouter::{ElementContext, LayoutElementId, LayoutTree};
 
 fn border_box(layers: &LayerList, id: LayoutElementId) -> Rect {
     layers
@@ -283,5 +283,50 @@ fn a_relayout_measures_a_static_table_from_where_its_float_lands() {
             (cb.width * 0.45, cb.width - cb.width * 0.45),
             "at {width}px: table {table:?} cb {cb:?}"
         );
+    }
+}
+
+/// A collapsed table keeps one border overlay however often it is laid out on the same tree: once
+/// more when floats moved its static position, and again on each relayout. A collapsed table
+/// nested in its cell keeps its own one.
+#[test]
+fn a_collapsed_table_laid_out_again_keeps_one_border_overlay() {
+    let nested =
+        r#"<table style="position: static; border-collapse: collapse"><td style="border: 1px solid">x</td></table>"#;
+    for (inner, tables) in [("", 1), (nested, 2)] {
+        let (mut layouter, mut tree, _) = lay_out_with_layouter(
+            &page(&format!(
+                r#"<div style="position: relative; width: 200px; height: 20px; margin-left: 100px">
+                     <div style="float: left; width: 90px; height: 10px"></div>
+                     <div style="float: left; width: 80px; height: 10px">
+                       <table style="border-collapse: collapse"><td style="border: 1px solid">{WIDE} {WIDE}{inner}</td></table>
+                     </div>
+                   </div>"#
+            )),
+            [],
+        );
+        let overlays = |tree: &LayoutTree| {
+            let overlay = |id: &LayoutElementId| {
+                tree.get_node_by_id(*id)
+                    .is_some_and(|el| matches!(el.context, ElementContext::TableBorderOverlay(_)))
+            };
+            let in_arena = tree.arena.keys().filter(|id| overlay(id)).count();
+            let as_child = tree
+                .arena
+                .values()
+                .flat_map(|el| &el.children)
+                .filter(|id| overlay(id))
+                .count();
+            (in_arena, as_child)
+        };
+        assert_eq!(overlays(&tree), (tables, tables), "{tables} table(s), after layout");
+        for width in [600.0, 800.0] {
+            layouter.relayout(&mut tree, Some(Dimension::new(width, 600.0)));
+            assert_eq!(
+                overlays(&tree),
+                (tables, tables),
+                "{tables} table(s), after a relayout to {width}px"
+            );
+        }
     }
 }
