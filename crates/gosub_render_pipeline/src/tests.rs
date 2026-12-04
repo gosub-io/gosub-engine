@@ -5723,6 +5723,171 @@ mod rendertree_from_engine {
         assert_eq!(fixed.height, 200.0, "fixed, in a body that shrinks");
     }
 
+    /// The content of an ancestor at its `max-height` or `min-height` ends at the margin edge of
+    /// its last in-flow child where that margin stays inside it, and at its border edge where the
+    /// margin collapses through the ancestor (CSS 2 §8.3.1, §10.6.3). After the table shrinks from
+    /// 88px to 80px, a table and a 10px block with a 40px bottom margin need 130px: a
+    /// `max-height: 120px` box stays at 120px. The growing table goes from 96px to 144px.
+    #[test]
+    fn an_ancestor_at_its_limit_keeps_its_last_childs_bottom_margin() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .grows { border-collapse: collapse; }
+            .grows tr { height: 1in; }
+            .grows td { border-top: 1in solid; width: 50px; }
+            .margin { height: 10px; margin-bottom: 40px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="flow_root" style="display: flow-root; position: relative; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div><div class="tall"></div>
+          </div>
+          <div id="flow_root_next" style="height: 5px"></div>
+          <div id="alone" style="display: flow-root; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="collapses" style="max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="collapses_next" style="height: 5px"></div>
+          <div id="padded" style="max-height: 120px; padding-bottom: 5px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="bordered" style="max-height: 120px; border-bottom: 5px solid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="border_box" style="display: flow-root; max-height: 130px; padding: 5px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="overflow" style="overflow: hidden; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="nested" style="display: flow-root; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div><div class="margin"></div></div>
+          </div>
+          <div id="column" style="display: flex; flex-direction: column; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="grows_min" style="min-height: 160px">
+            <table class="grows"><tr><td></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="fold" style="display: flow-root; max-height: 95px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="margin-bottom: 40px"><div style="margin-bottom: -40px"><div style="height: 10px; margin-bottom: 30px"></div></div></div>
+          </div>
+          <div id="child_min" style="display: flow-root; max-height: 120px">
+            <div style="min-height: 95px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div></div>
+          </div>
+          <div id="child_above_min" style="display: flow-root; max-height: 134px">
+            <div style="min-height: 60px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div></div>
+          </div>
+          <div id="close_cap" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="close_cap_nested" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div><div class="margin"></div></div>
+          </div>
+          <div id="close_cap_padded" style="max-height: 134px; padding-bottom: 5px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="empty_last" style="display: flow-root; min-height: 150px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+            <div style="margin-top: 20px; margin-bottom: 30px"></div>
+          </div>
+          <div id="empty_wrapper_last" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+            <div><div style="margin-bottom: 30px"></div></div>
+          </div>
+          <div id="grows_max" style="display: flow-root; max-height: 140px">
+            <table class="grows"><tr><td></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="percent" style="display: flow-root; max-height: 120px; width: 400px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="height: 10px; margin-bottom: 10%"></div>
+          </div>
+          <div id="child_min_percent" style="display: flow-root; max-height: 120px; width: 400px">
+            <div style="min-height: 95px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+              <div style="height: 10px; margin-bottom: 10%"></div>
+            </div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "flow_root",
+            "flow_root_next",
+            "alone",
+            "collapses",
+            "collapses_next",
+            "padded",
+            "bordered",
+            "border_box",
+            "overflow",
+            "nested",
+            "column",
+            "grows_min",
+            "fold",
+            "child_min",
+            "child_above_min",
+            "close_cap",
+            "close_cap_nested",
+            "close_cap_padded",
+            "empty_last",
+            "empty_wrapper_last",
+            "grows_max",
+            "percent",
+            "child_min_percent",
+        ];
+        let [flow_root, flow_root_next, alone, collapses, collapses_next, padded, bordered, border_box, overflow, nested, column, grows_min, fold, child_min, child_above_min, close_cap, close_cap_nested, close_cap_padded, empty_last, empty_wrapper_last, grows_max, percent, child_min_percent] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(flow_root.height, 120.0, "flow-root, with a taller abspos child");
+        assert_eq!(flow_root_next.y, flow_root.y + 120.0, "what follows does not move");
+        assert_eq!(alone.height, 120.0, "flow-root");
+        assert_eq!(collapses.height, 90.0, "the margin collapses through it");
+        assert_eq!(collapses_next.y, collapses.y + 130.0, "and stays below it");
+        assert_eq!(padded.height, 125.0, "bottom padding");
+        assert_eq!(bordered.height, 125.0, "bottom border");
+        assert_eq!(border_box.height, 130.0, "border-box");
+        assert_eq!(overflow.height, 120.0, "overflow: hidden");
+        assert_eq!(nested.height, 120.0, "a margin collapsed through a child");
+        assert_eq!(
+            column.height, 120.0,
+            "a flex column (with a cap closer to its content: GOS-637)"
+        );
+        assert_eq!(
+            grows_min.height, 160.0,
+            "the margin collapses through it, so it stays at its min-height"
+        );
+        assert_eq!(fold.height, 90.0, "margins of 40, -40 and 30 collapse to 0");
+        assert_eq!(
+            child_min.height, 95.0,
+            "a child that comes down to its min-height keeps the margin in"
+        );
+        assert_eq!(child_above_min.height, 130.0, "a child that stays above its min-height");
+        assert_eq!(close_cap.height, 130.0, "a cap between the old and new content height");
+        assert_eq!(
+            close_cap_nested.height, 130.0,
+            "the same, the margin collapsed through a child"
+        );
+        assert_eq!(close_cap_padded.height, 135.0, "the same, with bottom padding");
+        assert_eq!(
+            empty_last.height, 150.0,
+            "an empty last child the margins collapse through"
+        );
+        assert_eq!(empty_wrapper_last.height, 130.0, "the same, one level down");
+        assert_eq!(grows_max.height, 140.0, "grows to its max-height");
+        assert_eq!(percent.height, 120.0, "a percentage margin, of the width");
+        assert_eq!(
+            child_min_percent.height, 95.0,
+            "the same, on a child that comes down to its min-height"
+        );
+    }
+
     /// A root element made a table measures its percentage height from the viewport.
     #[test]
     fn a_root_tables_percentage_height_is_of_the_viewport() {

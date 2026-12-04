@@ -3065,6 +3065,43 @@ impl TaffyLayouter {
         (min, max)
     }
 
+    /// The bottom margin of the box `id` as its style gives it, and whether that style lets it
+    /// collapse with its last in-flow child's (CSS 2 §8.3.1), as taffy decides it: a block in a
+    /// block, not absolutely positioned, and not a block formatting context root, which a scroll
+    /// container is and a `flow-root` marks with its `align-content`. Its padding, border, height
+    /// and `min-height` are not looked at. A percentage margin is of `width`, the width of its
+    /// containing block (§8.3).
+    pub(super) fn bottom_margin(&self, id: LayoutElementId, width: f64) -> (f64, bool) {
+        let Some((node, style)) = self
+            .layout_taffy_mapping
+            .get(&id)
+            .and_then(|&node| self.tree.style(node).ok().map(|style| (node, style)))
+        else {
+            return (0.0, false);
+        };
+        let margin = match self.strut_extents.get(&node) {
+            Some(&(css, _)) => f64::from(css),
+            None => match style.margin.bottom.expand() {
+                taffy::ExpandedLengthPercentageAuto::Length(px) => f64::from(px),
+                // In f32, as taffy resolves it.
+                taffy::ExpandedLengthPercentageAuto::Percent(fraction) => f64::from(fraction * width as f32),
+                _ => 0.0,
+            },
+        };
+        let in_block = self
+            .tree
+            .parent(node)
+            .and_then(|parent| self.tree.style(parent).ok())
+            .is_some_and(|parent| parent.display == Display::Block);
+        let collapses = in_block
+            && style.display == Display::Block
+            && style.position != Position::Absolute
+            && style.align_content.is_none()
+            && !style.overflow.x.is_scroll_container()
+            && !style.overflow.y.is_scroll_container();
+        (margin, collapses)
+    }
+
     /// Whether the box `id`, laid out with `content_height`, keeps its height when what is in it
     /// grows or shrinks: the height is definite (CSS 2 §10.5), so what does not fit overflows
     /// (§10.6.3).

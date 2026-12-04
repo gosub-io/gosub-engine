@@ -991,17 +991,21 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
     }
     // Before the overlays below, which copy the table boxes.
     let viewport_height = viewport.map(|v| v.height as f32);
-    flow_shifts.apply(layout_tree, |el| {
-        if !height_applies(&*doc, el.dom_node_id) {
-            return Some((0.0, f64::INFINITY));
-        }
-        if layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height) {
-            return None;
-        }
-        let bm = &el.box_model;
-        let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
-        Some(layouter.content_height_limits(el.id, edges, viewport_height))
-    });
+    flow_shifts.apply(
+        layout_tree,
+        |el| {
+            if !height_applies(&*doc, el.dom_node_id) {
+                return Some((0.0, f64::INFINITY));
+            }
+            if layouter.keeps_its_height(el.id, el.box_model.content_box.height, viewport_height) {
+                return None;
+            }
+            let bm = &el.box_model;
+            let edges = bm.padding.top + bm.padding.bottom + bm.border.top + bm.border.bottom;
+            Some(layouter.content_height_limits(el.id, edges, viewport_height))
+        },
+        |el, width| layouter.bottom_margin(el.id, width),
+    );
 
     // A caption sits outside the table box, in the wrapper box around it (CSS 2 §17.4), so the
     // table's border and background go round the grid alone. Until here the table's box has
@@ -1440,8 +1444,15 @@ impl FlowShifts {
     }
 
     /// `height_limits` gives an ancestor's `min-height` and `max-height` as content heights, or
-    /// `None` when its height is definite.
-    fn apply(self, layout_tree: &mut LayoutTree, height_limits: impl Fn(&LayoutElementNode) -> Option<(f64, f64)>) {
+    /// `None` when its height is definite. `bottom_margin` gives a box's own bottom margin, with a
+    /// percentage of the width it is passed, and whether its style lets that collapse with its last
+    /// child's (CSS 2 §8.3.1); its padding, border and `min-height` are checked here.
+    fn apply(
+        self,
+        layout_tree: &mut LayoutTree,
+        height_limits: impl Fn(&LayoutElementNode) -> Option<(f64, f64)>,
+        bottom_margin: impl Fn(&LayoutElementNode, f64) -> (f64, bool),
+    ) {
         if self.tables.is_empty() {
             return;
         }
@@ -1449,6 +1460,58 @@ impl FlowShifts {
         let below = |threshold: f64, y: f64| y >= threshold - 0.5;
         let bottom = |el: &LayoutElementNode| el.box_model.border_box.y + el.box_model.border_box.height;
         let doc = Arc::clone(&layout_tree.render_tree.doc);
+        let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(&*doc, el.dom_node_id);
+        // The bottom margin of `el` and whether it can collapse with its last child's. A
+        // percentage is of the width of its containing block (§8.3), in block flow its parent's
+        // content box.
+        let own_margin = |tree: &LayoutTree, el: &LayoutElementNode| {
+            let width = el
+                .parent
+                .and_then(|parent| tree.arena.get(&parent))
+                .map_or(0.0, |parent| parent.box_model.content_box.width);
+            bottom_margin(el, width)
+        };
+        // Whether the bottom margin of the last in-flow child of `el` stays inside it, where its
+        // content height ends below it (§10.6.3).
+        let keeps_margin_in = |tree: &LayoutTree, el: &LayoutElementNode| {
+            let bm = &el.box_model;
+            bm.padding.bottom > 0.0 || bm.border.bottom > 0.0 || !own_margin(tree, el).1 || height_limits(el).is_none()
+        };
+        // Whether that margin stops at `el` instead of collapsing on with its own: also where its
+        // `min-height` decides its height. The margin is then below its content, not in it.
+        // `growth` is what the flow shifts add to its height.
+        let stops_margin = |tree: &LayoutTree, el: &LayoutElementNode, growth: f64| {
+            let height = el.box_model.content_box.height + growth;
+            keeps_margin_in(tree, el) || height_limits(el).is_some_and(|(min, _)| min > 0.0 && height <= min + 0.5)
+        };
+        let last_in_flow = |tree: &LayoutTree, el: &LayoutElementNode| {
+            el.children
+                .iter()
+                .rev()
+                .find(|&c| tree.arena.get(c).is_some_and(is_in_flow))
+                .copied()
+        };
+        // The margin below the border box of `id`: its own bottom margin, collapsed with those of
+        // the last children it adjoins (§8.3.1): the largest positive one plus the most negative
+        // one. Before the flow shifts, or after them with the growth in `grown`.
+        let margin_below =
+            |tree: &LayoutTree, id: LayoutElementId, grown: Option<&HashMap<LayoutElementId, (f64, f64)>>| {
+                let (mut positive, mut negative) = (0.0_f64, 0.0_f64);
+                let mut cur = tree.arena.get(&id);
+                while let Some(el) = cur {
+                    let (own, _) = own_margin(tree, el);
+                    positive = positive.max(own);
+                    negative = negative.min(own);
+                    let growth = grown
+                        .and_then(|grown| grown.get(&el.id))
+                        .map_or(0.0, |&(_, growth)| growth);
+                    if stops_margin(tree, el, growth) {
+                        break;
+                    }
+                    cur = last_in_flow(tree, el).and_then(|c| tree.arena.get(&c));
+                }
+                positive + negative
+            };
 
         // Growth and old bottom of every element that grew: the tables, then their ancestors.
         // A table's box already holds its new height, so its old bottom is the recorded one.
@@ -1493,7 +1556,6 @@ impl FlowShifts {
             // An absolutely positioned or fixed child is out of the flow: it does not size its
             // parent (CSS 2 §10.6.3), and its later siblings do not move when it grows or shrinks
             // (§9.6). It still moves with what is above it.
-            let is_in_flow = |el: &LayoutElementNode| !position_is_out_of_flow(&*doc, el.dom_node_id);
             let mut shifts: Vec<(f64, f64, LayoutElementId)> = children
                 .iter()
                 .filter(|&c| layout_tree.arena.get(c).is_some_and(is_in_flow))
@@ -1506,6 +1568,36 @@ impl FlowShifts {
                 prefix.push(prefix[prefix.len() - 1] + growth);
             }
 
+            // The parent's content ends at the margin edge of its last in-flow child where that
+            // margin stays inside it. The layout gives that margin collapsed already; it changes
+            // where a box in the chain moves to or off its `min-height`.
+            let (last, old_margin, new_margin) = match layout_tree.arena.get(&parent) {
+                Some(el) if keeps_margin_in(layout_tree, el) => match last_in_flow(layout_tree, el) {
+                    // An empty last child in block flow, which margins collapse through, already
+                    // sits below the margins before it; its own adds nothing measured from here.
+                    Some(last)
+                        if layout_tree.arena.get(&last).is_some_and(|el| {
+                            let bm = &el.box_model;
+                            bm.border_box.height == 0.0
+                                && bm.padding.top + bm.padding.bottom == 0.0
+                                && own_margin(layout_tree, el).1
+                        }) =>
+                    {
+                        (Some(last), 0.0, 0.0)
+                    }
+                    Some(last) => {
+                        let old = layout_tree
+                            .arena
+                            .get(&last)
+                            .map_or(0.0, |el| el.box_model.margin.bottom);
+                        let change =
+                            margin_below(layout_tree, last, Some(&grown)) - margin_below(layout_tree, last, None);
+                        (Some(last), old, old + change)
+                    }
+                    None => (None, 0.0, 0.0),
+                },
+                _ => (None, 0.0, 0.0),
+            };
             let mut old_lowest = f64::NEG_INFINITY;
             let mut new_lowest = f64::NEG_INFINITY;
             for &child in &children {
@@ -1524,8 +1616,13 @@ impl FlowShifts {
                     moved.insert(child, offset);
                 }
                 if in_flow {
-                    old_lowest = old_lowest.max(old_bottom);
-                    new_lowest = new_lowest.max(old_bottom + growth + offset);
+                    let (old_margin, new_margin) = if last == Some(child) {
+                        (old_margin, new_margin)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    old_lowest = old_lowest.max(old_bottom + old_margin);
+                    new_lowest = new_lowest.max(old_bottom + new_margin + growth + offset);
                 }
             }
 
