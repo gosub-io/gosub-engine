@@ -134,9 +134,11 @@ pub fn compute_column_widths<T: TableTree>(
         }
     }
 
-    // What the columns want from their own cells, before spanning cells add to it: a spanning
-    // cell's percentage is shared out by it.
-    let own_max = max.clone();
+    // What the columns want from their own cells and `<col>`s, a set width included, before
+    // spanning cells add to it: a spanning cell's percentage is shared out by it.
+    let own_max: Vec<f64> = (0..n_cols)
+        .map(|c| spec[c].map_or(max[c].max(min[c]), |s| s.max(min[c])))
+        .collect();
     spanners.sort_by_key(|s| s.1);
     for (col, colspan, min_c, max_c, w, share) in spanners {
         let range = col..(col + colspan).min(n_cols);

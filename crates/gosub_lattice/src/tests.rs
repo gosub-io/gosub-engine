@@ -2563,6 +2563,62 @@ mod layout_tests {
         assert_approx!(widths[3], 240.0, "the spanning cell is 80%");
     }
 
+    /// A spanning cell's percentage is shared by the columns' widths as their own cells and
+    /// `<col>`s give them, a set width included, not by content alone (css-tables-3 §3.8.3).
+    #[test]
+    fn a_spanning_cells_percentage_goes_to_its_columns_by_their_set_widths() {
+        let span = || {
+            vec![
+                cell("span").width_pct(50.0).content_width(10.0).padding(0.0).colspan(2),
+                cell("c2").content_width(60.0).padding(0.0),
+            ]
+        };
+        let by_cells = MockTable::new(2000.0)
+            .spacing(0.0, 0.0)
+            .body_row(vec![
+                cell("a").width(100.0).content_width(10.0).padding(0.0),
+                cell("b").width(300.0).content_width(10.0).padding(0.0),
+                cell("c").content_width(60.0).padding(0.0),
+            ])
+            .body_row(span());
+        let by_cols = MockTable::new(2000.0)
+            .spacing(0.0, 0.0)
+            .col(Some(100.0))
+            .col(Some(300.0))
+            .col(None)
+            .body_row(vec![
+                cell("a").content_width(10.0).padding(0.0),
+                cell("b").content_width(10.0).padding(0.0),
+                cell("c").content_width(60.0).padding(0.0),
+            ])
+            .body_row(span());
+
+        for (table, how) in [(by_cells, "cells"), (by_cols, "cols")] {
+            let (mut tree, root) = table.into_tree();
+            let (w, _) = compute_table_layout(&mut tree, root, 2000.0, None).expect("layout");
+            let widths: Vec<f64> = tree
+                .nodes_with_role(TableRole::Cell)
+                .into_iter()
+                .map(|c| tree.layout(c).unwrap().size.width)
+                .collect();
+
+            assert!(
+                approx(w, 800.0),
+                "{how}: 12.5% and 37.5%, 100 / 12.5% = 300 / 37.5%, got {w}"
+            );
+            assert!(
+                approx(widths[0], 100.0),
+                "{how}: a keeps its set width, got {}",
+                widths[0]
+            );
+            assert!(
+                approx(widths[1], 300.0),
+                "{how}: b keeps its set width, got {}",
+                widths[1]
+            );
+        }
+    }
+
     /// A caption belongs to the wrapper around the table box, so under the separated model it
     /// is placed out past the table's own border and padding (positions are relative to the
     /// table's content box), and with an auto width it is as wide as the table's border box.
