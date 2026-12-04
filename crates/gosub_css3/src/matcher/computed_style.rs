@@ -105,8 +105,13 @@ fn keyword_tokens(value: &CssValue) -> Option<&[CssValue]> {
 
 #[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
 fn as_number(value: &CssValue) -> Option<f32> {
+    as_number_f64(value).map(|number| number as f32)
+}
+
+/// As [`as_number`], at the precision the value was parsed at.
+fn as_number_f64(value: &CssValue) -> Option<f64> {
     match value {
-        CssValue::Number(number, _) => Some(*number as f32),
+        CssValue::Number(number, _) => Some(*number),
         // A bare `0` parses to its own variant; it is still the number zero.
         CssValue::Zero => Some(0.0),
         _ => None,
@@ -585,15 +590,18 @@ fn scale_factor(value: &CssValue) -> Option<f32> {
 /// `rotate3d(x, y, z, angle)` as its 4x4 matrix (css-transforms-2 §16), or a plain rotation
 /// when the axis is z.
 ///
-/// The axis is normalised in f64: squared in f32, a tiny but valid axis such as `1e-30, 0, 0`
-/// underflows to zero and would read as no rotation at all. Only the true zero vector is one.
+/// The axis is taken as parsed, in f64, and normalised before it is narrowed: a tiny but valid
+/// axis such as `1e-50, 0, 0` is zero in f32, or squares to zero, and would read as no rotation
+/// at all. Only the true zero vector is one.
 #[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
-fn rotate3d(x: f32, y: f32, z: f32, degrees: f32) -> TransformFunction {
-    let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
-    let length = (x * x + y * y + z * z).sqrt();
-    if length == 0.0 {
+fn rotate3d(x: f64, y: f64, z: f64, degrees: f32) -> TransformFunction {
+    // Scaled to its largest component first, so that squaring it cannot underflow or overflow.
+    let largest = x.abs().max(y.abs()).max(z.abs());
+    if largest == 0.0 {
         return TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     }
+    let (x, y, z) = (x / largest, y / largest, z / largest);
+    let length = (x * x + y * y + z * z).sqrt();
     let (x, y, z) = ((x / length) as f32, (y / length) as f32, (z / length) as f32);
     if x == 0.0 && y == 0.0 {
         return TransformFunction::Rotate(degrees * z.signum());
@@ -671,7 +679,7 @@ fn transform_function(name: &str, args: &[CssValue], font_size: f32) -> Option<T
         ("rotate" | "rotatez", [a]) => TransformFunction::Rotate(angle_deg(a)?),
         ("rotatex", [a]) => rotate3d(1.0, 0.0, 0.0, angle_deg(a)?),
         ("rotatey", [a]) => rotate3d(0.0, 1.0, 0.0, angle_deg(a)?),
-        ("rotate3d", [x, y, z, a]) => rotate3d(as_number(x)?, as_number(y)?, as_number(z)?, angle_deg(a)?),
+        ("rotate3d", [x, y, z, a]) => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle_deg(a)?),
         ("skew", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
         ("skew", [x, y]) => TransformFunction::Skew(angle_deg(x)?, angle_deg(y)?),
         ("skewx", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
@@ -736,7 +744,7 @@ fn rotate_property(value: &CssValue) -> Option<Option<TransformFunction>> {
         [axis] if is_keyword(axis, "x") => rotate3d(1.0, 0.0, 0.0, angle),
         [axis] if is_keyword(axis, "y") => rotate3d(0.0, 1.0, 0.0, angle),
         [axis] if is_keyword(axis, "z") => TransformFunction::Rotate(angle),
-        [x, y, z] => rotate3d(as_number(x)?, as_number(y)?, as_number(z)?, angle),
+        [x, y, z] => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle),
         _ => return None,
     }))
 }
@@ -4073,6 +4081,15 @@ mod tests {
     fn a_rotate3d_with_a_tiny_axis_is_a_rotation() {
         let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
         assert_eq!(list("rotate3d(1e-30, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        // Below what f32 holds, and past what f64 can square.
+        assert_eq!(list("rotate3d(1e-50, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        assert_eq!(list("rotate3d(0, 1e-200, 0, 60deg)"), list("rotateY(60deg)"));
+        assert_eq!(
+            list("rotate3d(1e200, 1e200, 0, 60deg)"),
+            list("rotate3d(1, 1, 0, 60deg)")
+        );
+        let rotate = |css: &str| style_of(&format!("rotate: {css}")).box_group.rotate;
+        assert_eq!(rotate("1e-50 0 0 60deg"), rotate("x 60deg"));
         // The zero vector is no axis: no rotation.
         assert_eq!(
             list("rotate3d(0, 0, 0, 60deg)").as_deref(),
