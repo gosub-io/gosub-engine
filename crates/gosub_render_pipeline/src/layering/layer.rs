@@ -1,9 +1,9 @@
 use crate::common::document::node::NodeId;
 use crate::common::geo::Rect;
 use crate::layering::clip::{paint_clips, Placement};
-use crate::layouter::{LayoutElementId, LayoutElementNode, LayoutTree};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode, LayoutTree};
 use crate::render::backend::{StickyConstraint, TileAnchor};
-use gosub_interface::style::{ComputedStyle, Display, LengthPercentageAuto, Position, Prop, ZIndex};
+use gosub_interface::style::{ComputedStyle, Display, Float, LengthPercentageAuto, Position, Prop, ZIndex};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
@@ -385,12 +385,13 @@ impl LayerList {
         // The collapsed-border overlay is a paint phase of its table, not a real element. It
         // shares the table's DOM node, so style-driven promotion (position/opacity/fixed) would
         // re-promote it into a layer of its own - painting it out of order with respect to its
-        // table. It always joins the enclosing layer.
+        // table. It joins the layer of its parent, the table or a row group, row or cell with a
+        // layer of its own.
         if matches!(
             layout_element.context,
             crate::layouter::ElementContext::TableBorderOverlay(_)
         ) {
-            self.add_to_layer(layer_id, layout_element.id);
+            self.add_border_overlay(layer_id, layout_element);
             return;
         }
 
@@ -487,6 +488,73 @@ impl LayerList {
         for &child_id in &layout_element.children {
             self.traverse(layer_id, child_id, in_promoted_group, group_faded, order);
         }
+    }
+
+    /// Adds a collapsed-border overlay in its paint phase. It is its parent's last child, so the
+    /// parent's subtree ends the layer. Of that subtree, the block boxes stay before the overlay
+    /// and paint under the borders, and the floats and inline content move after it and paint
+    /// over them, keeping their order (CSS 2 Appendix E). An inner table's overlay is placed
+    /// first; the outer one keeps the order it leaves.
+    fn add_border_overlay(&self, layer_id: LayerId, overlay: &LayoutElementNode) {
+        let mut layers = self.layers.write();
+        let Some(layer) = layers.get_mut(&layer_id) else {
+            return;
+        };
+        let elements = &mut layer.elements;
+        let start = overlay
+            .parent
+            .and_then(|owner| elements.iter().rposition(|&id| id == owner));
+        let Some(start) = start else {
+            elements.push(overlay.id);
+            return;
+        };
+        let subtree = elements.split_off(start + 1);
+        let mut known = HashMap::with_capacity(subtree.len() + 1);
+        known.insert(elements[start], false);
+        let mut inline = Vec::new();
+        for id in subtree {
+            if self.is_inline_content(id, &mut known) {
+                inline.push(id);
+            } else {
+                elements.push(id);
+            }
+        }
+        elements.push(overlay.id);
+        elements.extend(inline);
+    }
+
+    /// Whether `id` paints with the inline content of the subtree it is in: it is text, replaced
+    /// content or a form control, or it is or sits in an inline-level or floated box. `known`
+    /// holds the answers so far, and `false` for the subtree's root; a box with no `display` of
+    /// its own is inline.
+    fn is_inline_content(&self, id: LayoutElementId, known: &mut HashMap<LayoutElementId, bool>) -> bool {
+        if let Some(&inline) = known.get(&id) {
+            return inline;
+        }
+        let Some(el) = self.layout_tree.get_node_by_id(id) else {
+            return false;
+        };
+        let own = match el.context {
+            ElementContext::None => {
+                let style = self.layout_tree.render_tree.doc.computed_style(el.dom_node_id);
+                let inline_level = matches!(
+                    style.declared_display(),
+                    None | Some(
+                        Display::Inline
+                            | Display::InlineBlock
+                            | Display::InlineFlex
+                            | Display::InlineGrid
+                            | Display::InlineTable
+                    )
+                );
+                inline_level || style.has(Prop::Float) && style.box_group.float != Float::None
+            }
+            ElementContext::TableBorderOverlay(_) => false,
+            _ => true,
+        };
+        let inline = own || el.parent.is_some_and(|parent| self.is_inline_content(parent, known));
+        known.insert(id, inline);
+        inline
     }
 
     fn next_layer_id(&self) -> LayerId {

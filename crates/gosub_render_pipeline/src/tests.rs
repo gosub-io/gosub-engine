@@ -6431,6 +6431,8 @@ mod rendertree_from_engine {
 #[cfg(test)]
 mod abspos_insets;
 #[cfg(test)]
+mod abspos_tables;
+#[cfg(test)]
 mod background_origin_clip;
 #[cfg(test)]
 mod collapsed_borders;
@@ -6454,6 +6456,8 @@ mod table_cell_sizing;
 mod table_cells;
 #[cfg(test)]
 mod table_flow;
+#[cfg(test)]
+mod table_visibility_collapse;
 #[cfg(test)]
 mod text_decoration;
 #[cfg(test)]

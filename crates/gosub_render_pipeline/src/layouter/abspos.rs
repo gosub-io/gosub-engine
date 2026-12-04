@@ -15,8 +15,9 @@
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Dimension, Rect};
-use crate::layouter::{LayoutElementId, LayoutTree};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode, LayoutTree};
 use gosub_interface::style::{LengthPercentageAuto, Position, Prop};
+use gosub_lattice::CellClip;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -176,6 +177,11 @@ pub fn post_process_abspos(
         let Some(el) = layout_tree.arena.get(&id) else {
             continue;
         };
+        // A collapsed-border overlay carries its table's DOM id; read through it, the table's
+        // `position` would place the overlay a second time. It moves with the table's subtree.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            continue;
+        }
         let kind = position_kind(&*doc, el.dom_node_id);
         if !matches!(kind, PositionKind::Absolute | PositionKind::Fixed) {
             continue;
@@ -322,7 +328,38 @@ fn parent_reference(
         return Some(line);
     }
     let parent = layout_tree.arena.get(&id)?.parent?;
-    Some(layout_tree.arena.get(&parent)?.box_model.padding_box)
+    Some(padding_box(layout_tree.arena.get(&parent)?))
+}
+
+/// The padding box an element is a containing block with. A table cell spanning a
+/// `visibility: collapse` track keeps the size it was laid out at, as if every track were
+/// visible, and its top left (css-tables-3 §4.2).
+pub(crate) fn padding_box(el: &LayoutElementNode) -> Rect {
+    let mut padding_box = el.box_model.padding_box;
+    if let Some(CellClip::Content { laid_out }) = el.cell_clip {
+        let border_box = el.box_model.border_box;
+        padding_box.width += laid_out.width - border_box.width;
+        padding_box.height += laid_out.height - border_box.height;
+    }
+    padding_box
+}
+
+/// The nearest positioned ancestor of `id`, whose padding box is the containing block of an
+/// absolutely positioned `id`; `None` when the initial containing block is.
+pub(crate) fn positioned_ancestor(
+    layout_tree: &LayoutTree,
+    doc: &dyn PipelineDocument,
+    id: LayoutElementId,
+) -> Option<LayoutElementId> {
+    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
+    while let Some(ancestor_id) = current {
+        let ancestor = layout_tree.arena.get(&ancestor_id)?;
+        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
+            return Some(ancestor_id);
+        }
+        current = ancestor.parent;
+    }
+    None
 }
 
 /// The containing block of an absolutely positioned box: the padding box of its nearest positioned
@@ -345,18 +382,9 @@ fn containing_block(
         return initial();
     }
 
-    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
-    while let Some(ancestor_id) = current {
-        let Some(ancestor) = layout_tree.arena.get(&ancestor_id) else {
-            break;
-        };
-        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
-            return ancestor.box_model.padding_box;
-        }
-        current = ancestor.parent;
-    }
-
-    initial()
+    positioned_ancestor(layout_tree, doc, id)
+        .and_then(|ancestor| layout_tree.arena.get(&ancestor))
+        .map_or_else(initial, padding_box)
 }
 
 #[cfg(test)]

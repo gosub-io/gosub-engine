@@ -481,6 +481,57 @@ fn a_collapsed_tables_border_overlay_moves_with_the_table() {
     assert_eq!(transform(&layers, overlay), transform(&layers, table));
 }
 
+/// The borders a positioned cell or row paints move as the table does, once, and are clipped as
+/// the table is, by the table's `overflow` in the table's own coordinates.
+#[test]
+fn the_borders_a_positioned_cell_paints_move_with_the_table() {
+    use crate::layering::clip::page_transform;
+    use crate::layouter::ElementContext;
+    let (layers, [outer, table, cell, row]) = lay_out(
+        r#"<html><body style="margin: 0">
+          <div id="outer" style="overflow: hidden; width: 300px; height: 300px">
+            <table id="table" style="border-collapse: collapse; overflow: hidden; transform: rotate(30deg)">
+              <tr><td id="cell" style="position: relative; border: 6px solid blue">a</td></tr>
+              <tr id="row" style="opacity: 0.5"><td style="border: 4px solid">b</td></tr>
+            </table>
+          </div>
+        </body></html>"#,
+        ["outer", "table", "cell", "row"],
+    );
+    let tree = &layers.layout_tree;
+    // The table's DOM node also names its overlays.
+    let dom = tree.get_node_by_id(table).unwrap().dom_node_id;
+    let table = tree
+        .arena
+        .values()
+        .find(|el| el.dom_node_id == dom && !matches!(el.context, ElementContext::TableBorderOverlay(_)))
+        .expect("the table")
+        .id;
+    let t = transform(&layers, table);
+    for owner in [cell, row] {
+        let overlay = tree
+            .get_node_by_id(owner)
+            .unwrap()
+            .children
+            .iter()
+            .copied()
+            .find(|&id| {
+                matches!(
+                    tree.get_node_by_id(id).unwrap().context,
+                    ElementContext::TableBorderOverlay(_)
+                )
+            })
+            .expect("the part paints its cells' borders");
+        let placement = layers.placement(overlay).expect("placed");
+        assert!(
+            matches!(&*placement.steps, [Step::Clip(c), Step::Transform(m)] if close_rect(*c, border_box(&layers, outer)) && *m == t),
+            "{placement:?}"
+        );
+        assert_eq!(placement.clip, Some(border_box(&layers, table)));
+        assert_eq!(page_transform(tree, overlay), Some(t));
+    }
+}
+
 /// A transform that flattens the plane (no inverse) is not displayed: nothing of the box or what
 /// is under it is painted, tiled, hit or counted in the page.
 #[test]

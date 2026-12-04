@@ -356,10 +356,8 @@ fn table_backgrounds_are_placed_in_the_padding_box() {
     );
 }
 
-/// An absolutely positioned table takes its width from its own box between the two table passes.
-/// The outer halves of a collapsed border must not narrow it. By the spec this table is 400px
-/// wide; the 40px it is short of that is an older bug of absolutely positioned tables, the same
-/// with or without the halves.
+/// An absolutely positioned table's percentage width is of its containing block, and the outer
+/// halves of a collapsed border must not narrow it: this table is 400px wide.
 #[test]
 fn a_collapsed_tables_border_halves_do_not_narrow_an_absolute_table() {
     let (layers, [table]) = lay_out(
@@ -372,7 +370,7 @@ fn a_collapsed_tables_border_halves_do_not_narrow_an_absolute_table() {
         </body></html>"#,
         ["table"],
     );
-    assert_eq!(border_box(&layers, table).width, 360.0);
+    assert_eq!(border_box(&layers, table).width, 400.0);
 }
 
 /// The same with an auto width: the table is as wide as without the halves, and its border is

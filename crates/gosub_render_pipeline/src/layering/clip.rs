@@ -15,10 +15,11 @@ use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::Rect;
 use crate::layouter::scroll_extent::{clips, viewport_overflow_node};
 use crate::layouter::taffy::is_atomic_tag;
-use crate::layouter::{LayoutElementId, LayoutElementNode, LayoutTree};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode, LayoutTree};
 use gosub_interface::affine::Affine;
 use gosub_interface::style::{ComputedStyle, Display, Float, Position, Prop};
 use gosub_interface::used::{self, length};
+use gosub_lattice::CellClip;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -229,7 +230,9 @@ pub(crate) fn own_transform(tree: &LayoutTree, el: &LayoutElementNode, style: &C
             style.box_group.display,
             Display::TableColumn | Display::TableColumnGroup
         );
-    if column || parent.is_some_and(|parent| parent.dom_node_id == el.dom_node_id) || is_inline_box(tree, el, style) {
+    let later_part = matches!(el.context, ElementContext::TableBorderOverlay(_))
+        || parent.is_some_and(|parent| parent.dom_node_id == el.dom_node_id);
+    if column || later_part || is_inline_box(tree, el, style) {
         return None;
     }
     let b = reference_box(tree, el);
@@ -314,6 +317,37 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Placement> {
         let Some(el) = tree.get_node_by_id(id) else {
             continue;
         };
+        // A table's collapsed borders are clipped and moved as the table is, also the part a row
+        // or cell with a layer of its own paints. The overlay carries the table's DOM node.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            let mut table = el.parent.and_then(|parent| tree.get_node_by_id(parent));
+            while let Some(parent) = table {
+                if parent.dom_node_id == el.dom_node_id {
+                    break;
+                }
+                table = parent.parent.and_then(|parent| tree.get_node_by_id(parent));
+            }
+            let Some(table) = table else {
+                continue;
+            };
+            let mut placement: Placement = out.get(&table.id).cloned().unwrap_or_default();
+            // A row or cell moved out of a table that clips its overflow is cut off at the table,
+            // its borders with it. The edge is the table's border box: the table's own borders
+            // are its border, not its overflow.
+            if el.parent != Some(table.id) {
+                let (clip_x, clip_y) = clips(doc, table.dom_node_id);
+                if clip_x || clip_y {
+                    let b = table.box_model.border_box;
+                    let (x, width) = if clip_x { (b.x, b.width) } else { (-FAR, 2.0 * FAR) };
+                    let (y, height) = if clip_y { (b.y, b.height) } else { (-FAR, 2.0 * FAR) };
+                    placement = placement.and(Some(Rect::new(x, y, width, height)));
+                }
+            }
+            if !placement.is_page() {
+                out.insert(id, placement);
+            }
+            continue;
+        }
         let style = doc.computed_style(el.dom_node_id);
         let position = if style.has(Prop::Position) {
             style.box_group.position
@@ -321,6 +355,14 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Placement> {
             Position::Static
         };
         let shape = shape_clip(el.box_model.border_box, &style, position);
+        // A table cell spanning a `visibility: collapse` track clips its content to its border
+        // box, and one left with no visible track paints nothing (css-tables-3 §5.4.1).
+        let b = el.box_model.border_box;
+        let (shape, cell_clip) = match el.cell_clip {
+            Some(CellClip::Whole { .. }) => (and(shape, Some(Rect::new(b.x, b.y, 0.0, 0.0))), None),
+            Some(CellClip::Content { .. }) => (shape, Some(b)),
+            None => (shape, None),
+        };
         // The box's own paint and everything under it move with its transform; its own `clip` and
         // `clip-path` and the `overflow` clip move with it.
         let clips_here = match own_transform(tree, el, &style) {
@@ -370,7 +412,7 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Placement> {
                 fixed: clips_here.fixed.and(shape),
             }
         };
-        let under = under_with(overflow);
+        let under = under_with(and(overflow, cell_clip));
         // A table's `overflow` clips its grid, not its captions (css-tables-3 §3.6.1). A caption
         // anywhere else, a generated one under a block say, is clipped as usual.
         let table =
@@ -379,23 +421,12 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Placement> {
 
         for &child_id in &el.children {
             let child = tree.get_node_by_id(child_id);
-            // A box split into several layout elements (a table and its border overlay) is not
-            // clipped by itself.
-            let same_box = child.is_some_and(|child| child.dom_node_id == el.dom_node_id);
             let caption = table
                 && child.is_some_and(|child| {
                     let style = doc.computed_style(child.dom_node_id);
                     style.has(Prop::Display) && style.box_group.display == Display::TableCaption
                 });
-            // The other part of the same box moves with the box's transform, and is not clipped
-            // by the box's own clips.
-            let clips = if same_box {
-                clips_here.clone()
-            } else if caption {
-                under_caption.clone()
-            } else {
-                under.clone()
-            };
+            let clips = if caption { under_caption.clone() } else { under.clone() };
             stack.push((child_id, clips));
         }
     }

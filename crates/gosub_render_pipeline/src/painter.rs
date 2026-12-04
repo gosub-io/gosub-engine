@@ -980,6 +980,10 @@ impl Painter {
                     let Some(cell) = self.layer_list.layout_tree.get_node_by_id(cell_id) else {
                         continue;
                     };
+                    // A cell with no visible track left paints none of its borders.
+                    if matches!(cell.cell_clip, Some(gosub_lattice::CellClip::Whole { .. })) {
+                        continue;
+                    }
                     let border_box = cell.box_model.border_box;
                     if let Some(ref cb) = cell.collapsed_borders {
                         commands.extend(self.collapsed_cell_border_commands(border_box, cb));
@@ -996,11 +1000,11 @@ impl Painter {
         commands.extend(inset_shadows);
 
         // Text runs don't carry an outline; the owning element does. The popup shares the select's
-        // node but isn't the select.
+        // node but isn't the select, and the border overlay shares the table's.
         if !hidden_cell
             && !matches!(
                 layout_element.context,
-                ElementContext::Text(_) | ElementContext::SelectPopup(_)
+                ElementContext::Text(_) | ElementContext::SelectPopup(_) | ElementContext::TableBorderOverlay(_)
             )
         {
             if let Some(cmd) = self.outline_command(layout_element, dom_node_id) {
@@ -1032,13 +1036,10 @@ impl Painter {
         let border_box = RoundedRect::new(bb, radii.map(|(x, y)| Radius::new_double(x, y)));
 
         // The padding box's corners are the border box's, less the border on either side of them.
-        let [top, right, bottom, left] = [
-            border.top_width,
-            border.right_width,
-            border.bottom_width,
-            border.left_width,
-        ]
-        .map(f64::from);
+        // The border is the laid-out one: a collapsed table or cell has half the resolved border
+        // on each side, not its own `border-width`.
+        let edges = layout_element.box_model.border;
+        let (top, right, bottom, left) = (edges.top, edges.right, edges.bottom, edges.left);
         let padding_rect = Rect::new(
             bb.x + left,
             bb.y + top,

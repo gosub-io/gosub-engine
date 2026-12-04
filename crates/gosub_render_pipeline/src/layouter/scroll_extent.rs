@@ -23,7 +23,7 @@ use crate::common::document::node::NodeId as DomNodeId;
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Dimension, Rect};
 use crate::layering::clip::{own_transform, Placement, FAR};
-use crate::layouter::LayoutTree;
+use crate::layouter::{ElementContext, LayoutTree};
 use gosub_interface::style::{Overflow, Position, Prop};
 
 /// `id`'s `overflow` on each axis, as computed: `visible` beside a value that scrolls or hides
@@ -108,6 +108,12 @@ pub fn scrollable_extent(layout_tree: &LayoutTree) -> Dimension {
         if is_fixed(doc, el.dom_node_id) {
             continue;
         }
+        // A collapsed-border overlay adds nothing: its box is padded for snapping and would add a
+        // pixel. What its strips paint lies on its table and cells, except the outer half of
+        // the border of a cell moved off the table, which is ink, not scrollable overflow.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            continue;
+        }
         let placement = match own_transform(layout_tree, el, &doc.computed_style(el.dom_node_id)) {
             Some(own) => above.then(own),
             None => above,
@@ -130,6 +136,11 @@ pub fn scrollable_extent(layout_tree: &LayoutTree) -> Dimension {
             if !window_y && shown.height > 0.0 {
                 bottom = bottom.max(shown.y + shown.height);
             }
+        }
+        // A table cell spanning a `visibility: collapse` track clips what is in it to its border
+        // box, or hides it all (css-tables-3 §5.4.1).
+        if el.cell_clip.is_some() {
+            continue;
         }
         let (clips_x, clips_y) = if Some(el.dom_node_id) == propagated {
             (false, false)
