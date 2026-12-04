@@ -5520,18 +5520,6 @@ mod rendertree_from_engine {
         else {
             unreachable!()
         };
-        eprintln!(
-            "PROBE abs {} min {} padded {} bb {} between {} low {} max {} free {} next-free {}",
-            abs.height,
-            min.height,
-            padded.height,
-            border_box.height,
-            between.height,
-            low_min.height,
-            max.height,
-            free.height,
-            next.y - free.y
-        );
         assert_eq!(abs.height, 200.0, "min-height, with a taller abspos child");
         assert_eq!(min.height, 200.0, "min-height");
         assert_eq!(padded.height, 220.0, "min-height with padding");
