@@ -452,6 +452,42 @@ fn a_restyle_to_contents_rebuilds_the_anonymous_cell() {
     );
 }
 
+/// An anonymous table inherits from its box parent. When the element it was generated in turns
+/// into `display: contents`, its box parent is the element above, and a restyle must give it that
+/// one's inherited values, as a full recompute does.
+#[test]
+fn a_restyle_to_contents_gives_the_anonymous_table_its_new_parents_style() {
+    use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
+
+    let mut doc = html_compile::<Config>(
+        "<style>#root:hover #w { display: contents }</style>\
+         <body><div id=root style=border-spacing:0><div id=w style=border-spacing:10px>\
+         <div style=display:table-cell>a</div></div></div>",
+    );
+    doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+    let a = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+    // The anonymous table among `parent`'s box children, and its horizontal border spacing.
+    let spacing = |a: &GosubDocumentAdapter<Config>, parent: &str| {
+        let table = a
+            .children(by_id(a, parent))
+            .into_iter()
+            .find(|&child| a.tag_name(child).is_none() && a.computed_style(child).box_group.display == Display::Table)
+            .expect("an anonymous table");
+        a.computed_style(table).inherited.border_spacing_x
+    };
+    assert_eq!(spacing(&a, "w"), 10.0);
+
+    let state = InteractionState {
+        hover_leaf: Some(by_id(&a, "root")),
+        ..Default::default()
+    };
+    a.set_interaction(InteractionSnapshot::new::<Config>(&state, &a.doc));
+    a.invalidate_style_for_nodes(&[by_id(&a, "root"), by_id(&a, "w")]);
+    assert_eq!(spacing(&a, "root"), 0.0, "after the restyle");
+    a.clear_style_cache();
+    assert_eq!(spacing(&a, "root"), 0.0, "after a full recompute");
+}
+
 // ── white space in a run ─────────────────────────────────────────────────────
 
 /// css-tables-3 §2.2.1 removes white space only next to table parts: between two inline boxes

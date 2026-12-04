@@ -2272,6 +2272,12 @@ where
         // A display change on any node can reshape the anonymous-wrapper runs around its
         // siblings, so the parent memo is dropped wholesale (it is cheap to rebuild).
         self.parent_cache.lock().clear();
+        // An anonymous box inherits from its box parent, which is not its DOM parent and can be
+        // another element after the change (one that became `display: contents`), so none of
+        // their styles is kept. They are few and have nothing of their own to compute.
+        self.computed_cache
+            .lock()
+            .retain(|id, _| !is_anon_box_id(u64::from(*id)));
         self.box_children_cache.lock().clear();
         self.white_space_cache.lock().clear();
     }
