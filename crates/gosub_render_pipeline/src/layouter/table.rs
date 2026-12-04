@@ -1,4 +1,6 @@
-use gosub_lattice::{BoxEdges, CellLayer, CellLayout, CssLength, CssProp, Side, TableRole, TableTree, VerticalAlign};
+use gosub_lattice::{
+    BoxEdges, CellClip, CellLayer, CellLayout, CssLength, CssProp, Side, TableRole, TableTree, VerticalAlign,
+};
 
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
@@ -30,6 +32,8 @@ pub struct PipelineTableTree<'a> {
     collapsed_paint: HashMap<DomNodeId, CollapsedCellBorders>,
     /// Rows of a `border-collapse` table with slots no cell covers.
     collapsed_slots: HashMap<DomNodeId, Vec<CollapsedSlot>>,
+    /// Cells spanning a `visibility: collapse` track, and how they are clipped.
+    clips: HashMap<DomNodeId, CellClip>,
     /// Under `border-collapse`, the border each cell takes up in layout, as lattice reported it:
     /// half of each resolved edge. The arena keeps the CSS border until the cell is laid out
     /// again, so this is the one that matches the width lattice hands to `layout_cell`.
@@ -65,6 +69,7 @@ impl<'a> PipelineTableTree<'a> {
             pending: HashMap::new(),
             collapsed_paint: HashMap::new(),
             collapsed_slots: HashMap::new(),
+            clips: HashMap::new(),
             collapsed_cell_borders: HashMap::new(),
             relaid: HashSet::new(),
             layers: HashMap::new(),
@@ -242,6 +247,7 @@ impl<'a> PipelineTableTree<'a> {
             &pending,
             &self.collapsed_paint,
             &self.collapsed_slots,
+            &self.clips,
             &self.relaid,
             border_corrected,
             self.dom_to_layout,
@@ -323,6 +329,7 @@ fn apply_recursive(
     pending: &HashMap<DomNodeId, CellLayout>,
     collapsed_paint: &HashMap<DomNodeId, CollapsedCellBorders>,
     collapsed_slots: &HashMap<DomNodeId, Vec<CollapsedSlot>>,
+    clips: &HashMap<DomNodeId, CellClip>,
     relaid: &HashSet<DomNodeId>,
     // Cells whose skipped-relayout subtree already received the raw-vs-collapsed border
     // shift; the correction is a one-time conversion, not a per-pass translation.
@@ -375,6 +382,7 @@ fn apply_recursive(
                             element.box_model = cell_layout_to_box_model(cell_layout, abs);
                             element.collapsed_borders = collapsed_paint.get(&child_id).cloned();
                             element.collapsed_slots = collapsed_slots.get(&child_id).cloned().unwrap_or_default();
+                            element.cell_clip = clips.get(&child_id).copied();
                         }
                     }
                     // vertical-align: only cells whose subtree was re-anchored at the
@@ -586,6 +594,11 @@ impl TableTree for PipelineTableTree<'_> {
             },
             // Resolved by the dedicated trait method, not css_length.
             CssProp::VerticalAlign => CssLength::Auto,
+            // Px(1.0) = `visibility: collapse`.
+            CssProp::Visibility => match style.inherited.visibility {
+                gosub_interface::style::Visibility::Collapse => CssLength::Px(1.0),
+                _ => CssLength::Auto,
+            },
         }
     }
 
@@ -599,6 +612,10 @@ impl TableTree for PipelineTableTree<'_> {
 
     fn set_layout(&mut self, id: DomNodeId, layout: CellLayout) {
         self.pending.insert(id, layout);
+    }
+
+    fn set_cell_clip(&mut self, id: DomNodeId, clip: CellClip) {
+        self.clips.insert(id, clip);
     }
 
     fn set_cell_layers(&mut self, id: DomNodeId, layers: Vec<CellLayer<DomNodeId>>) {
@@ -904,6 +921,9 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         false
     };
     let nested: HashSet<DomNodeId> = table_nodes.iter().map(|&(d, _)| d).filter(|&d| is_nested(d)).collect();
+    // Per table, its own content width as the first pass found it, before lattice wrote its
+    // width back (see `lay_out_one_table`).
+    let mut own_widths: HashMap<LayoutElementId, f64> = HashMap::new();
 
     for pass in 0..2 {
         let order: Vec<(DomNodeId, LayoutElementId)> = if pass == 0 {
@@ -924,6 +944,7 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 &mut border_corrected,
                 &mut flow_shifts,
                 &mut collapsed_halves,
+                &mut own_widths,
             );
         }
     }
@@ -1030,6 +1051,7 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
                 collapsed_borders: None,
                 table_layers: Vec::new(),
                 collapsed_slots: Vec::new(),
+                cell_clip: None,
             },
         );
         if let Some(table_el) = layout_tree.arena.get_mut(&table_layout_id) {
@@ -1072,6 +1094,7 @@ fn lay_out_one_table(
     border_corrected: &mut HashSet<DomNodeId>,
     flow_shifts: &mut FlowShifts,
     collapsed_halves: &mut HashMap<LayoutElementId, Edges>,
+    own_widths: &mut HashMap<LayoutElementId, f64>,
 ) {
     // Use the parent element's content width as available_width. For nested
     // tables the parent is a table cell whose box model was already updated
@@ -1085,23 +1108,35 @@ fn lay_out_one_table(
     let table_style = doc.computed_style(table_dom_id);
     let table_is_abs = table_style.has(Prop::Position)
         && matches!(table_style.box_group.position, Position::Absolute | Position::Fixed);
-    let own_width = || {
+    // The table's own width is the one taffy gave it, on both passes: lattice writes its width
+    // back after the first, and with collapsed columns that is narrower than what it laid the
+    // columns out in, so taking it again would squeeze them.
+    let own = *own_widths.entry(table_layout_id).or_insert_with(|| {
         layout_tree
             .arena
             .get(&table_layout_id)
             .map(|e| e.box_model.content_box.width)
             .unwrap_or(0.0)
-    };
+    });
     let available_width = if table_is_abs {
-        own_width()
+        own
     } else if doc.html_node_id() == Some(table_dom_id) {
-        viewport_width.unwrap_or_else(own_width)
+        viewport_width.unwrap_or(own)
     } else {
         doc.parent(table_dom_id)
             .and_then(|p| dom_to_layout.get(&p))
             .and_then(|&pid| layout_tree.arena.get(&pid))
-            .map(|el| el.box_model.content_box.width)
-            .unwrap_or_else(own_width)
+            .map(|el| match el.cell_clip {
+                // A cell in or spanning a collapsed track keeps the width it was laid out at, so
+                // a table in it neither reflows nor moves (css-tables-3 §3.11, §5.4.1).
+                Some(clip) => {
+                    let bm = &el.box_model;
+                    let edges = bm.padding.left + bm.padding.right + bm.border.left + bm.border.right;
+                    (clip.laid_out().width - edges).max(0.0)
+                }
+                None => el.box_model.content_box.width,
+            })
+            .unwrap_or(own)
     };
 
     let old_box = layout_tree.arena.get(&table_layout_id).map(|e| e.box_model.border_box);
@@ -1714,6 +1749,7 @@ mod tests {
             Some(viewport.width),
             &mut HashSet::new(),
             &mut FlowShifts::default(),
+            &mut HashMap::new(),
             &mut HashMap::new(),
         );
         let box_model = |id| tree.arena[&dom_to_layout[&id]].box_model;

@@ -110,6 +110,11 @@ pub fn scrollable_extent(layout_tree: &LayoutTree) -> Dimension {
                 bottom = bottom.max(border_box.y + border_box.height);
             }
         }
+        // A table cell spanning a `visibility: collapse` track clips what is in it to its border
+        // box, or hides it all (css-tables-3 §5.4.1).
+        if el.cell_clip.is_some() {
+            continue;
+        }
         let (clips_x, clips_y) = if Some(el.dom_node_id) == propagated {
             (false, false)
         } else {

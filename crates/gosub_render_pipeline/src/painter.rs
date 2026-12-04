@@ -960,6 +960,10 @@ impl Painter {
                     let Some(cell) = self.layer_list.layout_tree.get_node_by_id(cell_id) else {
                         continue;
                     };
+                    // A cell with no visible track left paints none of its borders.
+                    if matches!(cell.cell_clip, Some(gosub_lattice::CellClip::Whole { .. })) {
+                        continue;
+                    }
                     let border_box = cell.box_model.border_box;
                     if let Some(ref cb) = cell.collapsed_borders {
                         commands.extend(self.collapsed_cell_border_commands(border_box, cb));

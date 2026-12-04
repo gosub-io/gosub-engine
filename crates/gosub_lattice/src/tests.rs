@@ -2803,3 +2803,396 @@ mod layout_tests {
         assert_approx!(layout.padding.left, 11.4, "10% of the border box");
     }
 }
+
+// `visibility: collapse` on rows, row groups, columns and column groups: the tracks are sized with
+// every track there, then a collapsed one drops out with its gutter (CSS 2 §17.5.5, css-tables-3
+// §3.11), and a cell spanning one is clipped (§5.4.1).
+#[cfg(test)]
+mod visibility_collapse_tests {
+    use crate::compute::compute_table_layout;
+    use crate::mock::{cell, MockCell, MockTable, MockTree};
+    use crate::types::{CellClip, TableRole, VerticalAlign};
+
+    /// The size a cell clipped by a collapsed track was laid out at, if it has one.
+    fn laid_out(tree: &MockTree, id: u32) -> Option<crate::geo::Size> {
+        match tree.cell_clips.get(&id) {
+            Some(CellClip::Content { laid_out }) => Some(*laid_out),
+            _ => None,
+        }
+    }
+
+    /// The size a cell with no visible track left was laid out at, if it is one.
+    fn whole(tree: &MockTree, id: u32) -> Option<crate::geo::Size> {
+        match tree.cell_clips.get(&id) {
+            Some(CellClip::Whole { laid_out }) => Some(*laid_out),
+            _ => None,
+        }
+    }
+
+    fn sized(label: &str, width: f64) -> MockCell {
+        cell(label).padding(0.0).content_width(width).min_content_width(width)
+    }
+
+    fn lay_out(tree: &mut MockTree, root: u32) -> (f64, f64) {
+        compute_table_layout(tree, root, 400.0, None).expect("layout")
+    }
+
+    fn x_and_width(tree: &MockTree, id: u32) -> (f64, f64) {
+        let layout = tree.layout(id).expect("laid out");
+        (tree.position_in_table(id).x, layout.size.width)
+    }
+
+    #[test]
+    fn a_collapsed_row_takes_no_space_and_no_gutter() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 4.0)
+            .body_row(vec![cell("a").padding(0.0).height(10.0)])
+            .body_row(vec![cell("b").padding(0.0).height(20.0)])
+            .body_row(vec![cell("c").padding(0.0).height(30.0)])
+            .into_tree();
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(rows[1]);
+        let (_, h) = lay_out(&mut tree, root);
+
+        assert_eq!(h, 4.0 + 10.0 + 4.0 + 30.0 + 4.0);
+        assert_eq!(tree.layout(rows[1]).expect("row").size.height, 0.0);
+        assert_eq!(tree.position_in_table(rows[2]).y, 18.0, "the next row moves up");
+    }
+
+    #[test]
+    fn collapsed_first_and_last_rows_leave_one_gutter_at_each_end() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 4.0)
+            .body_row(vec![cell("a").padding(0.0).height(10.0)])
+            .body_row(vec![cell("b").padding(0.0).height(20.0)])
+            .body_row(vec![cell("c").padding(0.0).height(30.0)])
+            .into_tree();
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(rows[0]);
+        tree.set_collapsed(rows[2]);
+        let (_, h) = lay_out(&mut tree, root);
+
+        assert_eq!(h, 4.0 + 20.0 + 4.0);
+        assert_eq!(tree.position_in_table(rows[1]).y, 4.0);
+        let group = tree.nodes_with_role(TableRole::RowGroup)[0];
+        let group_layout = tree.layout(group).expect("group");
+        assert_eq!((group_layout.position.y, group_layout.size.height), (4.0, 20.0));
+    }
+
+    // A row in a collapsed group is not a visible track, whatever its own `visibility` says.
+    #[test]
+    fn a_collapsed_row_group_takes_no_space() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 4.0)
+            .header_row(vec![cell("head").padding(0.0).height(10.0)])
+            .body_row(vec![cell("body").padding(0.0).height(20.0)])
+            .into_tree();
+        let header = tree.nodes_with_role(TableRole::HeaderGroup)[0];
+        let body = tree.nodes_with_role(TableRole::RowGroup)[0];
+        tree.set_collapsed(header);
+        let (_, h) = lay_out(&mut tree, root);
+
+        assert_eq!(h, 4.0 + 20.0 + 4.0);
+        assert_eq!(tree.layout(header).expect("header").size.height, 0.0);
+        assert_eq!(tree.layout(body).expect("body").position.y, 4.0);
+    }
+
+    // CSS 2 §17.5.5: the suppression "does not otherwise affect the layout": the collapsed
+    // column's cell still sizes the row.
+    #[test]
+    fn a_collapsed_column_narrows_the_table_but_keeps_its_height() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 0.0)
+            .col(None)
+            .col(None)
+            .col(None)
+            .body_row(vec![
+                sized("a", 30.0).height(10.0),
+                sized("b", 40.0).height(60.0),
+                sized("c", 50.0).height(10.0),
+            ])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        tree.set_collapsed(cols[1]);
+        let (w, h) = lay_out(&mut tree, root);
+
+        assert_eq!(w, 2.0 + 30.0 + 2.0 + 50.0 + 2.0);
+        assert_eq!(h, 60.0);
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        assert_eq!(x_and_width(&tree, cells[2]), (34.0, 50.0));
+    }
+
+    #[test]
+    fn a_collapsed_column_group_collapses_every_column_it_spans() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 0.0)
+            .col(None)
+            .col(None)
+            .body_row(vec![sized("a", 30.0), sized("b", 40.0)])
+            .into_tree();
+        let group = tree.nodes_with_role(TableRole::ColumnGroup)[0];
+        tree.set_collapsed(group);
+        let (w, _) = lay_out(&mut tree, root);
+
+        assert_eq!(w, 2.0, "no column left, one gutter");
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        assert_eq!(whole(&tree, cells[0]).map(|s| s.width), Some(30.0));
+        assert_eq!(whole(&tree, cells[1]).map(|s| s.width), Some(40.0));
+    }
+
+    // A span covers its visible columns and the gutters between them, wherever in the span the
+    // collapsed column is; it is clipped, and a cell left with no column is not painted.
+    #[test]
+    fn a_cell_spanning_a_collapsed_column_covers_the_visible_ones_and_is_clipped() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 0.0)
+            .col(None)
+            .col(None)
+            .col(None)
+            .body_row(vec![cell("all").padding(0.0).colspan(3)])
+            .body_row(vec![sized("a", 30.0), sized("b", 40.0), sized("c", 50.0)])
+            .body_row(vec![sized("d", 30.0), cell("from-collapsed").padding(0.0).colspan(2)])
+            .body_row(vec![cell("to-collapsed").padding(0.0).colspan(2), sized("e", 50.0)])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        tree.set_collapsed(cols[1]);
+        lay_out(&mut tree, root);
+
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        let (all, a, b, c, from, to) = (cells[0], cells[1], cells[2], cells[3], cells[5], cells[6]);
+        assert_eq!(x_and_width(&tree, all), (2.0, 30.0 + 2.0 + 50.0));
+        assert_eq!(x_and_width(&tree, b), (34.0, 0.0));
+        assert_eq!(x_and_width(&tree, c), (34.0, 50.0));
+        assert_eq!(x_and_width(&tree, from), (34.0, 50.0));
+        assert_eq!(x_and_width(&tree, to), (2.0, 30.0));
+
+        assert_eq!(
+            laid_out(&tree, all).map(|s| s.width),
+            Some(30.0 + 2.0 + 40.0 + 2.0 + 50.0)
+        );
+        assert_eq!(laid_out(&tree, from).map(|s| s.width), Some(40.0 + 2.0 + 50.0));
+        assert_eq!(laid_out(&tree, to).map(|s| s.width), Some(30.0 + 2.0 + 40.0));
+        assert_eq!(whole(&tree, b).map(|s| s.width), Some(40.0));
+        assert_eq!(tree.cell_clips.get(&a), None);
+        assert_eq!(tree.cell_clips.get(&c), None);
+    }
+
+    // css-tables-3 border-spacing-002: a cell spanning into a collapsed row loses the gutter too.
+    #[test]
+    fn a_rowspan_into_a_collapsed_row_covers_the_visible_rows_only() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(50.0, 100.0)
+            .body_row(vec![sized("span", 100.0).rowspan(2)])
+            .body_row(vec![])
+            .into_tree();
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(rows[1]);
+        let (w, h) = lay_out(&mut tree, root);
+
+        let span = tree.nodes_with_role(TableRole::Cell)[0];
+        assert_eq!(tree.layout(span).expect("span").size.height, 0.0);
+        assert_eq!((w, h), (200.0, 200.0));
+        // Laid out over both rows and the gutter between them.
+        assert_eq!(laid_out(&tree, span), Some(crate::geo::Size::new(100.0, 100.0)));
+    }
+
+    // The content of a cell spanning a collapsed row stays where it was laid out: it is aligned
+    // in the height the cell had with every row visible.
+    #[test]
+    fn a_spanning_cell_aligns_its_content_as_if_every_row_were_visible() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 6.0)
+            .body_row(vec![
+                cell("span")
+                    .padding(2.0)
+                    .border(1.0)
+                    .rowspan(2)
+                    .content_height(10.0)
+                    .valign(VerticalAlign::Middle),
+                cell("a").padding(0.0).height(30.0),
+            ])
+            .body_row(vec![cell("b").padding(0.0).height(50.0)])
+            .into_tree();
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(rows[1]);
+        lay_out(&mut tree, root);
+
+        let span = tree.layout(tree.nodes_with_role(TableRole::Cell)[0]).expect("span");
+        assert_eq!(span.size.height, 30.0);
+        assert_eq!(span.content_offset_y, (30.0 + 6.0 + 50.0 - 6.0 - 10.0) / 2.0);
+    }
+
+    #[test]
+    fn a_specified_width_and_height_shrink_by_the_collapsed_tracks() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 0.0)
+            .width(200.0)
+            .height(100.0)
+            .col(None)
+            .col(None)
+            .body_row(vec![cell("a").padding(0.0), cell("b").padding(0.0)])
+            .body_row(vec![cell("c").padding(0.0), cell("d").padding(0.0)])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(cols[1]);
+        tree.set_collapsed(rows[0]);
+        let (w, h) = lay_out(&mut tree, root);
+
+        assert_eq!((w, h), (100.0, 50.0));
+    }
+
+    #[test]
+    fn a_percentage_column_is_sized_as_if_every_column_were_visible() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 0.0)
+            .width(200.0)
+            .col(None)
+            .col(None)
+            .col(None)
+            .body_row(vec![
+                cell("a").padding(0.0).width_pct(25.0),
+                cell("b").padding(0.0),
+                cell("c").padding(0.0),
+            ])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        tree.set_collapsed(cols[2]);
+        let (w, _) = lay_out(&mut tree, root);
+
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        assert_eq!(x_and_width(&tree, cells[0]), (0.0, 50.0), "25% of the specified 200");
+        assert_eq!(w, 200.0 - 75.0, "the auto columns share the other 150");
+    }
+
+    #[test]
+    fn fixed_layout_drops_a_collapsed_column() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 0.0)
+            .fixed()
+            .width(150.0)
+            .col(Some(50.0))
+            .col(Some(50.0))
+            .col(Some(50.0))
+            .body_row(vec![
+                cell("a").padding(0.0),
+                cell("b").padding(0.0),
+                cell("c").padding(0.0),
+            ])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        tree.set_collapsed(cols[1]);
+        let (w, _) = lay_out(&mut tree, root);
+
+        assert_eq!(w, 100.0);
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        assert_eq!(x_and_width(&tree, cells[2]), (50.0, 50.0));
+    }
+
+    #[test]
+    fn a_caption_follows_a_grid_whose_rows_are_all_collapsed() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 4.0)
+            .caption(20.0, true)
+            .body_row(vec![cell("a").padding(0.0).height(30.0)])
+            .into_tree();
+        let row = tree.nodes_with_role(TableRole::Row)[0];
+        tree.set_collapsed(row);
+        let (_, h) = lay_out(&mut tree, root);
+
+        assert_eq!(h, 20.0, "no row, no gutter: the caption alone");
+        let caption = tree.nodes_with_role(TableRole::Caption)[0];
+        assert_eq!(tree.layout(caption).expect("caption").position.y, 0.0);
+    }
+
+    // A collapsed column keeps its layer under a cell spanning it, with no width, so nothing of
+    // it shows; the cell covers its visible column.
+    #[test]
+    fn a_collapsed_columns_layer_has_no_width() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 0.0)
+            .col(None)
+            .col(None)
+            .body_row(vec![cell("span").padding(0.0).colspan(2)])
+            .body_row(vec![sized("a", 30.0), sized("b", 40.0)])
+            .into_tree();
+        let cols = tree.nodes_with_role(TableRole::Column);
+        tree.set_collapsed(cols[0]);
+        lay_out(&mut tree, root);
+
+        let span = tree.nodes_with_role(TableRole::Cell)[0];
+        let column = tree.cell_layers[&span]
+            .iter()
+            .find(|layer| layer.node == cols[0])
+            .expect("the collapsed column's layer");
+        assert_eq!((column.position.x, column.size.width), (2.0, 0.0));
+        assert_eq!(x_and_width(&tree, span), (2.0, 40.0));
+    }
+
+    // Under `border-collapse` a collapsed row paints none of its empty slots, and a row paints
+    // no slot in a collapsed column.
+    #[test]
+    fn collapsed_tracks_paint_no_empty_slots() {
+        let layout = |collapse_row: bool| {
+            let (mut tree, root) = MockTable::new(400.0)
+                .spacing(0.0, 0.0)
+                .collapse()
+                .col(None)
+                .col(None)
+                .col(None)
+                .body_row(vec![
+                    sized("a", 10.0).border(2.0),
+                    sized("b", 10.0).border(2.0),
+                    sized("c", 10.0).border(2.0),
+                ])
+                .body_row(vec![sized("d", 10.0).border(2.0)])
+                .into_tree();
+            let cols = tree.nodes_with_role(TableRole::Column);
+            let rows = tree.nodes_with_role(TableRole::Row);
+            tree.set_collapsed(cols[2]);
+            if collapse_row {
+                tree.set_collapsed(rows[1]);
+            }
+            lay_out(&mut tree, root);
+            let slots: Vec<f64> = tree.empty_slots(rows[1]).iter().map(|slot| slot.x).collect();
+            slots
+        };
+        assert_eq!(layout(false).len(), 1, "only the slot in the visible column");
+        assert!(layout(true).is_empty());
+    }
+
+    // A `<colgroup span=2>` without `<col>` children collapses both columns it spans.
+    #[test]
+    fn a_collapsed_column_group_without_columns_collapses_its_span() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(2.0, 0.0)
+            .body_row(vec![sized("a", 30.0), sized("b", 40.0), sized("c", 50.0)])
+            .into_tree();
+        let group = tree.alloc(TableRole::ColumnGroup, None, 2, 1, None, None, 0.0, 0.0);
+        tree.add_child(root, group);
+        tree.set_collapsed(group);
+        let (w, _) = lay_out(&mut tree, root);
+
+        assert_eq!(w, 2.0 + 50.0 + 2.0);
+        let cells = tree.nodes_with_role(TableRole::Cell);
+        assert_eq!(x_and_width(&tree, cells[2]), (2.0, 50.0));
+    }
+
+    #[test]
+    fn a_top_caption_stays_above_a_grid_with_a_collapsed_row() {
+        let (mut tree, root) = MockTable::new(400.0)
+            .spacing(0.0, 4.0)
+            .caption(20.0, false)
+            .body_row(vec![cell("a").padding(0.0).height(10.0)])
+            .body_row(vec![cell("b").padding(0.0).height(30.0)])
+            .into_tree();
+        let rows = tree.nodes_with_role(TableRole::Row);
+        tree.set_collapsed(rows[1]);
+        let (_, h) = lay_out(&mut tree, root);
+
+        assert_eq!(h, 20.0 + 4.0 + 10.0 + 4.0);
+        assert_eq!(tree.position_in_table(rows[0]).y, 24.0);
+        let caption = tree.nodes_with_role(TableRole::Caption)[0];
+        assert_eq!(tree.layout(caption).expect("caption").position.y, 0.0);
+    }
+}
