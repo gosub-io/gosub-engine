@@ -20,8 +20,8 @@ use gosub_interface::style::{
     Display, EmptyCells, FlexDirection, FlexWrap, Float, FontStyle, FontWeight, GradientStop, GridAreas, GridAutoFlow,
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
     ListStyleType, ObjectFit, Overflow, OverflowWrap, Paint, Position, Prop, RepeatCount, TabSize, TableLayout,
-    TextAlign, TextDecorationLine, TextOverflow, TextShadow, TextTransform, TextWrap, TrackBreadth, TrackList,
-    TrackListItem, TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
+    TextAlign, TextDecorationLine, TextIndent, TextOverflow, TextShadow, TextTransform, TextWrap, TrackBreadth,
+    TrackList, TrackListItem, TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 use crate::colors::resolve::{resolve_color, ColorContext};
@@ -1095,6 +1095,7 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::WordBreak, Prop::WordBreak, G_INHERITED),
     (LonghandId::LetterSpacing, Prop::LetterSpacing, G_INHERITED),
     (LonghandId::TabSize, Prop::TabSize, G_INHERITED),
+    (LonghandId::TextIndent, Prop::TextIndent, G_INHERITED),
     (LonghandId::CaptionSide, Prop::CaptionSide, G_INHERITED),
     (LonghandId::EmptyCells, Prop::EmptyCells, G_INHERITED),
     (LonghandId::ListStyleType, Prop::ListStyleType, G_INHERITED),
@@ -1528,7 +1529,7 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
         )
     });
 
-    resolve_text_decoration(map, style);
+    resolve_text_decoration(map, style, font_size);
 
     read!(map, style, WhiteSpace, inherited_mut, white_space, |value| as_string(
         value
@@ -1571,6 +1572,10 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
             None => as_number(value).map(TabSize::Spaces),
         }
     );
+
+    read!(map, style, TextIndent, inherited_mut, text_indent, |value| text_indent(
+        value, font_size
+    ));
 
     read!(map, style, CaptionSide, inherited_mut, caption_side, |value| as_string(
         value
@@ -1654,7 +1659,12 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
 /// A `text-decoration` that names no line resets the longhand to its initial `none`, which is a
 /// declaration like any other: it takes the underline away (`a { text-decoration: red }` is not
 /// underlined).
-fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle) {
+///
+/// The element that sets the lines is the decorating box, and its colour, thickness and underline
+/// offset are the ones the lines are drawn with, in its descendants too (css-text-decor-4 §2.3,
+/// §2.4, §2.8). So they are read here, against its own `color` and font size, and inherited with
+/// the lines.
+fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
     let Some(property) = map.get_id(longhand(LonghandId::TextDecorationLine)) else {
         return;
     };
@@ -1669,9 +1679,46 @@ fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle) {
         CssValue::List(values) => values.iter().filter_map(as_string).for_each(read),
         _ => {}
     }
-    style.inherited_mut().text_decoration_line = line;
+    let current = style.inherited.color;
+    let color = value(map, longhand(LonghandId::TextDecorationColor))
+        .and_then(|value| used_color(value, current))
+        .unwrap_or(current);
+    // A line is never thinner than nothing; a negative length (or `calc()`) would otherwise
+    // move a line-through, which grows from its centre.
+    let thickness = value(map, longhand(LonghandId::TextDecorationThickness))
+        .and_then(|value| decoration_length(value, font_size))
+        .map(|thickness| thickness.max(0.0));
+    let offset = value_or_inherited(map, longhand(LonghandId::TextUnderlineOffset))
+        .and_then(|value| decoration_length(value, font_size));
+
+    let inherited = style.inherited_mut();
+    inherited.text_decoration_line = line;
+    inherited.text_decoration_color = color;
+    inherited.text_decoration_thickness = thickness;
+    inherited.text_underline_offset = offset;
     style.declared.set(Prop::TextDecorationLine);
 }
+
+/// A `text-decoration-thickness` or `text-underline-offset` in px, a percentage being of the font
+/// size. `None` for the keywords (`auto`, `from-font`), which leave it to the font.
+///
+/// A length past [`MAX_DECORATION_PX`] either way is clamped to it (css-values-4 §10.12).
+#[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
+fn decoration_length(value: &CssValue, font_size: f32) -> Option<f32> {
+    if as_string(value).is_some() {
+        return None;
+    }
+    length_percentage(value, font_size)
+        .map(|length| gosub_interface::used::length(length, f64::from(font_size)) as f32)
+        .filter(|px| !px.is_nan())
+        .map(|px| px.clamp(-MAX_DECORATION_PX, MAX_DECORATION_PX))
+}
+
+/// The largest decoration thickness or underline offset, in px. The painters and the tiler add
+/// these to page positions and take them away again; up to here an f32 holds every whole px, so
+/// a line, its shadow and the text keep their places. Far past it a box built around a line came
+/// out empty or infinite, and took the text or its shadow with it.
+const MAX_DECORATION_PX: f32 = 16_777_216.0;
 
 /// `border-spacing` is one declaration feeding two axes: one length applies to both, two are
 /// horizontal then vertical (CSS 2 §17.6.1).
@@ -2142,6 +2189,23 @@ fn resolve_background(map: &CssProperties, style: &mut ComputedStyle, font_size:
     );
 }
 
+/// `text-indent`: one `<length-percentage>` with `hanging` and `each-line` in any order around it.
+fn text_indent(value: &CssValue, font_size: f32) -> Option<TextIndent> {
+    let mut indent = TextIndent::ZERO;
+    let mut length = None;
+    for token in as_list(value).unwrap_or(std::slice::from_ref(value)) {
+        if is_keyword(token, "hanging") {
+            indent.hanging = true;
+        } else if is_keyword(token, "each-line") {
+            indent.each_line = true;
+        } else {
+            length = Some(length_percentage(token, font_size)?);
+        }
+    }
+    indent.length = length?;
+    Some(indent)
+}
+
 /// A `box-shadow` list, or `None` when it is not one. `none` is the empty list.
 ///
 /// The grammar has already checked each shadow, so this only sorts its parts: `inset`, two to
@@ -2472,6 +2536,30 @@ mod tests {
         assert_eq!(ratio("auto"), AspectRatio::Auto);
         assert_eq!(ratio("0 / 1"), AspectRatio::Auto);
         assert_eq!(ratio("auto 1 / 0"), AspectRatio::Auto);
+    }
+
+    /// `text-indent` keeps a percentage for layout, turns `em` into px, and reads the two keywords
+    /// on either side of the length.
+    #[test]
+    fn text_indent_reads_the_length_and_its_keywords() {
+        let indent = |css: &str| style_of(&format!("text-indent: {css}")).inherited.text_indent;
+        let of = |length, hanging, each_line| TextIndent {
+            length,
+            hanging,
+            each_line,
+        };
+        assert_eq!(indent("30px"), of(LengthPercentage::Px(30.0), false, false));
+        assert_eq!(indent("2em"), of(LengthPercentage::Px(32.0), false, false));
+        assert_eq!(indent("-1.5em"), of(LengthPercentage::Px(-24.0), false, false));
+        assert_eq!(indent("10%"), of(LengthPercentage::Percent(10.0), false, false));
+        assert_eq!(indent("0"), TextIndent::ZERO);
+        assert_eq!(indent("5px hanging"), of(LengthPercentage::Px(5.0), true, false));
+        assert_eq!(indent("each-line 5px"), of(LengthPercentage::Px(5.0), false, true));
+        assert_eq!(
+            indent("hanging 5px each-line"),
+            of(LengthPercentage::Px(5.0), true, true)
+        );
+        assert_eq!(style_of("color: red").inherited.text_indent, TextIndent::ZERO);
     }
 
     /// `list-item` gives the box a marker on top of the box the rest of `display` names.
@@ -3416,6 +3504,102 @@ mod tests {
                 .text_decoration_line
                 .line_through
         );
+    }
+
+    #[test]
+    fn text_decoration_color_is_read_with_the_lines() {
+        let color = |css: &str| style_of(css).inherited.text_decoration_color;
+        let red = Color::rgba(255, 0, 0, 255);
+        let blue = Color::rgba(0, 0, 255, 255);
+        let green = Color::rgba(0, 128, 0, 255);
+        assert_eq!(color("text-decoration: underline red"), red);
+        assert_eq!(
+            color("text-decoration-line: underline; text-decoration-color: blue"),
+            blue
+        );
+        // The initial `currentcolor` is the element's own colour, whichever is written first.
+        assert_eq!(color("text-decoration-line: underline; color: green"), green);
+        assert_eq!(color("color: green; text-decoration: underline currentcolor"), green);
+        assert_eq!(
+            color("color: blue; text-decoration: underline color-mix(in srgb, currentcolor, currentcolor)"),
+            blue
+        );
+    }
+
+    /// The colour, thickness and offset are those of the box that sets the lines; a descendant's
+    /// own `color` or decoration properties do not change them (css-text-decor-4 §2.3, §2.4,
+    /// §2.8).
+    #[test]
+    fn a_descendant_draws_the_lines_of_its_decorating_box() {
+        let parent = style_of(
+            "color: green; text-decoration-line: underline; text-decoration-thickness: 3px; \
+             text-underline-offset: 2px",
+        );
+        let child = computed_style(
+            &map_of(
+                "color: blue; text-decoration-color: red; text-decoration-thickness: 9px; \
+                 text-underline-offset: 7px; font-size: 32px",
+            ),
+            Some(&parent),
+        );
+        assert!(child.inherited.text_decoration_line.underline);
+        assert_eq!(child.inherited.text_decoration_color, Color::rgba(0, 128, 0, 255));
+        assert_eq!(child.inherited.text_decoration_thickness, Some(3.0));
+        assert_eq!(child.inherited.text_underline_offset, Some(2.0));
+
+        // A child that sets lines of its own is a decorating box itself.
+        let child = computed_style(
+            &map_of("color: blue; text-decoration-line: line-through"),
+            Some(&parent),
+        );
+        assert_eq!(child.inherited.text_decoration_color, Color::rgba(0, 0, 255, 255));
+        assert_eq!(child.inherited.text_decoration_thickness, None);
+    }
+
+    #[test]
+    fn text_decoration_thickness_is_px_or_the_fonts() {
+        let thickness = |css: &str| {
+            style_of(&format!("text-decoration-line: underline; {css}"))
+                .inherited
+                .text_decoration_thickness
+        };
+        assert_eq!(thickness(""), None);
+        assert_eq!(thickness("text-decoration-thickness: auto"), None);
+        assert_eq!(thickness("text-decoration-thickness: from-font"), None);
+        assert_eq!(thickness("text-decoration-thickness: 3px"), Some(3.0));
+        assert_eq!(thickness("text-decoration-thickness: 0.25em"), Some(4.0));
+        // A percentage is of the font size (css-text-decor-4 §2.4), 16px here.
+        assert_eq!(thickness("text-decoration-thickness: 25%"), Some(4.0));
+        assert_eq!(thickness("font-size: 40px; text-decoration-thickness: 10%"), Some(4.0));
+        // Never negative, written or computed.
+        assert_eq!(thickness("text-decoration-thickness: -4px"), Some(0.0));
+        assert_eq!(thickness("text-decoration-thickness: calc(2px - 6px)"), Some(0.0));
+        // The shorthand resets the thickness to `auto`.
+        assert_eq!(
+            style_of("text-decoration-thickness: 3px; text-decoration: underline")
+                .inherited
+                .text_decoration_thickness,
+            None
+        );
+    }
+
+    #[test]
+    fn text_underline_offset_is_px_or_the_fonts() {
+        let offset = |css: &str| {
+            style_of(&format!("text-decoration-line: underline; {css}"))
+                .inherited
+                .text_underline_offset
+        };
+        assert_eq!(offset(""), None);
+        assert_eq!(offset("text-underline-offset: auto"), None);
+        assert_eq!(offset("text-underline-offset: 5px"), Some(5.0));
+        assert_eq!(offset("text-underline-offset: -3px"), Some(-3.0));
+        assert_eq!(offset("text-underline-offset: 50%"), Some(8.0));
+        assert_eq!(offset("text-underline-offset: calc(50% + 1px)"), Some(9.0));
+        // Clamped, not an infinity or a length too large to add a position to.
+        assert_eq!(offset("text-underline-offset: 1e39px"), Some(16_777_216.0));
+        assert_eq!(offset("text-underline-offset: -1e12px"), Some(-16_777_216.0));
+        assert_eq!(offset("text-underline-offset: 16777215px"), Some(16_777_215.0));
     }
 
     /// The `background` shorthand's colour and `url()` reach the typed style through its

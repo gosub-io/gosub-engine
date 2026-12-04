@@ -629,6 +629,34 @@ pub enum TabSize {
     Length(f32),
 }
 
+/// `text-indent` (css-text-3 §8.1): how far the first line of a block container starts in from
+/// its start edge. A percentage is of the block's own width and is resolved at layout time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextIndent {
+    pub length: LengthPercentage,
+    /// `hanging`: every line but the first is indented instead.
+    pub hanging: bool,
+    /// `each-line`: a line after a forced break is indented as the first one is.
+    pub each_line: bool,
+}
+
+impl TextIndent {
+    pub const ZERO: TextIndent = TextIndent {
+        length: LengthPercentage::Px(0.0),
+        hanging: false,
+        each_line: false,
+    };
+
+    /// Whether the indent moves any line, whatever the block's width.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        match self.length {
+            LengthPercentage::Px(px) | LengthPercentage::Percent(px) => px == 0.0,
+            LengthPercentage::Calc { px, percent } => px == 0.0 && percent == 0.0,
+        }
+    }
+}
+
 /// `text-decoration-line`, as the two lines this engine paints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextDecorationLine {
@@ -683,6 +711,7 @@ declare_props! {
     WordBreak,
     LetterSpacing,
     TabSize,
+    TextIndent,
     CaptionSide,
     EmptyCells,
     ListStyleType,
@@ -857,12 +886,22 @@ pub struct InheritedGroup {
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub text_decoration_line: TextDecorationLine,
+    /// `text-decoration-color` of the box the lines come from, which colours them whatever a
+    /// descendant says (css-text-decor-4 §2.3). `currentcolor` is that box's `color`.
+    pub text_decoration_color: Color,
+    /// `text-decoration-thickness` of that box, in px. `None` for `auto` and `from-font`: the
+    /// font's own thickness.
+    pub text_decoration_thickness: Option<f32>,
+    /// `text-underline-offset` of that box, in px below the alphabetic baseline to the top of the
+    /// underline. `None` for `auto`: the font's own position.
+    pub text_underline_offset: Option<f32>,
     pub white_space: WhiteSpace,
     /// `overflow-wrap`, or `word-wrap` where that was the stronger declaration.
     pub overflow_wrap: OverflowWrap,
     pub word_break: WordBreak,
     pub letter_spacing: LetterSpacing,
     pub tab_size: TabSize,
+    pub text_indent: TextIndent,
     pub caption_side: CaptionSide,
     pub empty_cells: EmptyCells,
     pub list_style_type: ListStyleType,
@@ -1462,11 +1501,15 @@ impl ComputedStyle {
                 text_align: TextAlign::Start,
                 text_transform: TextTransform::None,
                 text_decoration_line: TextDecorationLine::NONE,
+                text_decoration_color: Color::BLACK,
+                text_decoration_thickness: None,
+                text_underline_offset: None,
                 white_space: WhiteSpace::Normal,
                 overflow_wrap: OverflowWrap::Normal,
                 word_break: WordBreak::Normal,
                 letter_spacing: LetterSpacing::Normal,
                 tab_size: TabSize::Spaces(8.0),
+                text_indent: TextIndent::ZERO,
                 caption_side: CaptionSide::Top,
                 empty_cells: EmptyCells::Show,
                 list_style_type: ListStyleType::Disc,

@@ -466,3 +466,190 @@ fn a_nowrap_inline_stays_with_the_text_it_touches() {
     let two = boxes.iter().rev().nth(1).expect("text");
     assert_eq!(two.y.round(), three.y.round(), "`two` and `three` share a line");
 }
+
+#[test]
+fn a_space_at_the_edge_of_a_full_line_adds_no_line() {
+    // The box fills the line all but 2px, so the space after it does not fit and starts the next
+    // row, where it is removed (css-text-3 §4.1.2). The word after it is on the second line.
+    let (tree, _, [full, roomy]) = lay_out(
+        r#"<body style="margin: 0">
+        <p id="full" style="margin: 0; width: 300px; line-height: 20px"><span style="display: inline-block; width: 298px; height: 10px"></span> word</p>
+        <p id="roomy" style="margin: 0; width: 300px; line-height: 20px"><span style="display: inline-block; width: 280px; height: 10px"></span> word word</p>
+        </body>"#,
+        ["full", "roomy"],
+    );
+    let full_box = border_box(&tree, full);
+    let roomy_box = border_box(&tree, roomy);
+    assert!(
+        (full_box.height - roomy_box.height).abs() < 0.5,
+        "two lines either way: {} vs {}",
+        full_box.height,
+        roomy_box.height
+    );
+    let word = text_boxes(&tree, full).last().copied().expect("the word");
+    // Each line is 20px.
+    let line = (word.y - full_box.y) / 20.0;
+    assert!((1.0..2.0).contains(&line), "the word is on the second line: {word:?}");
+}
+
+#[test]
+fn a_space_after_a_broken_word_keeps_no_width() {
+    // The space after the word starts the next line, where it is removed (css-text-3 §4.1.2),
+    // even though a space that may break inside words is given a minimum width.
+    let (tree, _, [block, after]) = lay_out(
+        &format!(
+            r#"<body style="margin: 0"><div id="block" style="width: 100px; overflow-wrap: break-word"><b>x</b>{LONG_WORD} <i id="after">go</i></div></body>"#
+        ),
+        ["block", "after"],
+    );
+    let left = border_box(&tree, block).x;
+    let go = text_boxes(&tree, after)[0];
+    assert!((go.x - left).abs() < 0.5, "go starts its line: {go:?}");
+}
+
+#[test]
+fn the_line_after_a_float_band_starts_at_the_edge() {
+    // The line beside the float ends with a space that does not fit there. It is the break
+    // between the bands, and CSS removes it (css-text-3 §4.1.2): the next line starts at the
+    // block's edge, not one space in. The space between words is drawn as an NBSP. Lines are
+    // 20px and the float is one line tall, so the band does not depend on the font's own line
+    // height.
+    let html = |float: f64| {
+        format!(
+            r#"<body style="margin: 0"><div id="block" style="width: 245px; line-height: 20px"><div style="float: left; width: {float}px; height: 20px"></div><b>one</b> one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty</div></body>"#
+        )
+    };
+    // The words, not the spaces, in reading order.
+    let words = |tree: &LayoutTree, block: NodeId| {
+        let mut words: Vec<Rect> = tree
+            .arena
+            .values()
+            .filter(|el| {
+                matches!(&el.context, ElementContext::Text(t) if !t.text.trim().is_empty())
+                    && within(tree, el.dom_node_id, block)
+            })
+            .map(|el| el.box_model.border_box)
+            .collect();
+        words.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        words
+    };
+    // How wide "one one two three" and a space are in this font, measured with a float that takes
+    // no room. The band is wider than the words by 3/4 of a space: the line is broken on widths a
+    // little wider than the rounded word boxes, and the space after "three" still does not fit.
+    let (tree, _, [block]) = lay_out(&html(0.0), ["block"]);
+    let (three, four) = (words(&tree, block)[3], words(&tree, block)[4]);
+    let space = four.x - (three.x + three.width);
+    let float = 245.0 - (three.x + three.width - border_box(&tree, block).x + 0.75 * space);
+
+    let (tree, _, [block]) = lay_out(&html(float), ["block"]);
+    let block_box = border_box(&tree, block);
+    // Each line: how far below the block's top and how far in it starts, and how many words it has.
+    let mut lines: Vec<(f64, f64, usize)> = Vec::new();
+    for rect in words(&tree, block) {
+        match lines.last_mut() {
+            Some((y, _, count)) if (rect.y - block_box.y - *y).abs() < 1.0 => *count += 1,
+            _ => lines.push((rect.y - block_box.y, rect.x - block_box.x, 1)),
+        }
+    }
+    assert!(lines.len() > 2, "lines below the float ({float}px): {lines:?}");
+    let (y, x, count) = lines[0];
+    assert!(
+        y.abs() < 1.0 && (x - float).abs() < 0.5 && count == 4,
+        "one one two three, beside the float ({float}px): {lines:?}"
+    );
+    assert!(
+        lines[1..].iter().all(|(y, x, _)| *y > 10.0 && x.abs() < 0.5),
+        "the lines below the float start at the edge: {lines:?}"
+    );
+}
+
+#[test]
+fn an_nbsp_after_a_float_band_split_is_kept() {
+    // The band beside the float ends right after "abcdefgh", so the line breaks at the space after
+    // it, which is dropped. The `&nbsp;` after that space is content: it starts the next line, and
+    // "bbb" comes after it and the space that follows (css-text-3 §4.1.2).
+    let html = |float: f64| {
+        format!(
+            r#"<body style="margin: 0"><div id="block" style="width: 200px"><div style="float: left; width: {float}px; height: 30px"></div><b>x</b>abcdefgh &nbsp; <i id="word">bbb</i> ccc ddd eee fff ggg hhh iii jjj kkk</div></body>"#
+        )
+    };
+    // "x", "abcdefgh" and the space after it, the first pieces of text that take room.
+    let head = |tree: &LayoutTree, block: NodeId| {
+        let mut pieces = text_boxes(tree, block).into_iter().filter(|rect| rect.width > 0.0);
+        let x = pieces.next().expect("x");
+        let abc = pieces.next().expect("abcdefgh");
+        (x, abc, pieces.next().expect("the space").width)
+    };
+    // How wide "xabcdefgh" and a space are in this font, measured with a float that takes no
+    // room. The band is wider than the words by 3/4 of a space: the line is broken on widths a
+    // little wider than the rounded word boxes, and the space after "abcdefgh" still does not fit.
+    let (tree, _, [block]) = lay_out(&html(0.0), ["block"]);
+    let (_, abc, space) = head(&tree, block);
+    let float = 200.0 - (abc.x + abc.width - border_box(&tree, block).x + 0.75 * space);
+
+    let (tree, _, [block, word]) = lay_out(&html(float), ["block", "word"]);
+    let left = border_box(&tree, block).x;
+    let (x, abc, _) = head(&tree, block);
+    assert!(
+        (x.x - left - float).abs() < 0.5 && (abc.y - x.y).abs() < 0.5,
+        "xabcdefgh is beside the float ({float}px): {x:?} {abc:?}"
+    );
+    let bbb = text_boxes(&tree, word)[0];
+    assert!(bbb.y > abc.y + 0.5, "bbb is on the second line: {bbb:?}");
+    // One NBSP and one space, each as wide as the space after "bbb".
+    let space = text_boxes(&tree, block)
+        .into_iter()
+        .find(|rect| (rect.y - bbb.y).abs() < 0.5 && rect.x > bbb.x)
+        .expect("the space after bbb")
+        .width;
+    assert!(space > 1.0, "a space has a width: {space}");
+    let offset = bbb.x - left;
+    assert!(
+        (offset - 2.0 * space).abs() < 0.5,
+        "bbb starts after the NBSP and a space ({space} each): {offset}"
+    );
+}
+
+#[test]
+fn an_nbsp_that_starts_a_wrapped_row_is_kept() {
+    // The row ends after "aaaa": the space after it is dropped at the break, and the `&nbsp;` is
+    // content, so it starts the next row and "bbb" comes after it and the space that follows
+    // (css-text-3 §4.1.2). The word splitter cuts both texts into word boxes: the indented one
+    // because of its indent, the other because of the `<b>` beside it.
+    for (style, head) in [("text-indent: 20px", ""), ("", "<b>x</b>")] {
+        let html = |width: f64| {
+            format!(
+                r#"<body style="margin: 0"><div id="block" style="width: {width}px; {style}">{head}aaaa &nbsp; bbb ccc</div></body>"#
+            )
+        };
+        // Where "aaaa" ends and how wide a space is, on one line.
+        let (tree, _, [block]) = lay_out(&html(700.0), ["block"]);
+        let left = border_box(&tree, block).x;
+        let boxes = text_boxes(&tree, block);
+        let aaaa = boxes
+            .iter()
+            .copied()
+            .max_by(|a, b| a.width.total_cmp(&b.width))
+            .expect("aaaa");
+        let space = boxes
+            .iter()
+            .find(|rect| rect.x > aaaa.x)
+            .expect("the space after aaaa")
+            .width;
+        assert!(space > 1.0, "{style}{head}: a space has a width: {space}");
+
+        // Half a space past "aaaa": the `&nbsp;` does not fit after it.
+        let (tree, _, [block]) = lay_out(&html(aaaa.x + aaaa.width - left + 0.5 * space), ["block"]);
+        let left = border_box(&tree, block).x;
+        let first = text_boxes(&tree, block)[0].y;
+        let bbb = text_boxes(&tree, block)
+            .into_iter()
+            .find(|rect| rect.y > first + 0.5 && rect.width > 2.0 * space)
+            .expect("bbb on the second row");
+        let offset = bbb.x - left;
+        assert!(
+            (offset - 2.0 * space).abs() < 0.5,
+            "{style}{head}: bbb starts after the NBSP and a space ({space} each): {offset}"
+        );
+    }
+}
