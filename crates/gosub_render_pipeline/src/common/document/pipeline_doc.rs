@@ -29,10 +29,10 @@ pub trait PipelineDocument: Send + Sync {
     fn node_kind(&self, id: NodeId) -> PipelineNodeKind;
     fn tag_name(&self, id: NodeId) -> Option<String>;
     fn is_display_none(&self, id: NodeId) -> bool;
-    /// Whether `id` generates no box among a table's parts: whitespace that collapses away, a
-    /// comment, a `display: none` element. The anonymous table boxes in [`Self::children`] are
-    /// built around these, so any left among a table's, row group's or row's children sit
-    /// between proper parts and have nothing to lay out.
+    /// Whether `id` generates no box among a table's parts: white space the table fixup removes
+    /// (css-tables-3 §2.2.1), a comment, a `display: none` element. The anonymous table boxes in
+    /// [`Self::children`] are built around these, so any left among a table's, row group's or
+    /// row's children sit between proper parts and have nothing to lay out.
     fn generates_no_table_box(&self, _id: NodeId) -> bool {
         false
     }
@@ -207,8 +207,10 @@ pub fn marker_image_of(id: NodeId) -> NodeId {
     encode_pseudo(decode_pseudo(id).0, ROLE_MARKER_IMAGE)
 }
 
+/// An anonymous table box whose run starts with a pseudo-element carries the pseudo flag too; it
+/// is not a pseudo-element.
 const fn is_pseudo_id(id_val: u64) -> bool {
-    id_val & PSEUDO_FLAG != 0
+    id_val & PSEUDO_FLAG != 0 && id_val & ANON_FLAGS == 0
 }
 
 pub(crate) fn encode_pseudo(owner: NodeId, role: u64) -> NodeId {
@@ -227,7 +229,8 @@ fn decode_pseudo(id: NodeId) -> (NodeId, u64) {
 // anonymous table box. The wrapper is minted like a pseudo-element id: bit 61 flags
 // the id and the payload is the run's FIRST member. Downstream (render tree, taffy,
 // lattice, painter) then sees a regular `display: table` element; lattice's own
-// fixup generates the missing rows/row-groups inside it.
+// fixup generates the missing rows/row-groups inside it. The first member can be a
+// pseudo-element, whose own flag the wrapper id then keeps.
 const ANON_TABLE_FLAG: u64 = 1 << 61;
 /// Anonymous table-ROW wrapper around a run of children that are not proper table/row-group
 /// children. Needed not just for CSS structure: the taffy FIRST pass approximates a row as a
@@ -240,15 +243,15 @@ const ANON_CELL_FLAG: u64 = 1 << 59;
 const ANON_FLAGS: u64 = ANON_TABLE_FLAG | ANON_ROW_FLAG | ANON_CELL_FLAG;
 
 const fn is_anon_table_id(id_val: u64) -> bool {
-    id_val & ANON_FLAGS == ANON_TABLE_FLAG && id_val & PSEUDO_FLAG == 0
+    id_val & ANON_FLAGS == ANON_TABLE_FLAG
 }
 
 const fn is_anon_row_id(id_val: u64) -> bool {
-    id_val & ANON_FLAGS == ANON_ROW_FLAG && id_val & PSEUDO_FLAG == 0
+    id_val & ANON_FLAGS == ANON_ROW_FLAG
 }
 
 const fn is_anon_cell_id(id_val: u64) -> bool {
-    id_val & ANON_FLAGS == ANON_CELL_FLAG && id_val & PSEUDO_FLAG == 0
+    id_val & ANON_FLAGS == ANON_CELL_FLAG
 }
 
 /// Any flavour of synthetic anonymous table box.
@@ -842,6 +845,11 @@ where
     /// list; `get_style` calls it per inherited property, which made style resolution
     /// quadratic in table size. Keyed on the (possibly synthetic) id.
     parent_cache: Mutex<HashMap<NodeId, Option<NodeId>>>,
+    /// [`Self::box_siblings`]: each parent's box children, before anonymous table boxes. Dropped
+    /// with `parent_cache`, for the same reason.
+    box_children_cache: Mutex<HashMap<NodeId, Arc<[NodeId]>>>,
+    /// [`Self::decide_white_space`] per text node: every run walk asks it for every gap.
+    white_space_cache: Mutex<HashMap<NodeId, bool>>,
     /// Flat-tree slot assignment, computed up front and then never touched again.
     slots: SlotAssignment,
 }
@@ -858,7 +866,7 @@ where
         // run's start among the real parent's children.
         if is_anon_cell_id(u64::from(id)) {
             let first = decode_anon_box(id);
-            let real_parent = self.doc.parent(first)?;
+            let real_parent = self.box_parent(first)?;
             if matches!(self.display_of(real_parent), Some(Display::TableRow)) {
                 return Some(real_parent);
             }
@@ -868,7 +876,7 @@ where
         }
         if is_anon_row_id(u64::from(id)) {
             let first = decode_anon_box(id);
-            let real_parent = self.doc.parent(first)?;
+            let real_parent = self.box_parent(first)?;
             let parent_display = self.display_of(real_parent);
             if matches!(
                 parent_display,
@@ -886,31 +894,35 @@ where
             return Some(encode_anon_table(start));
         }
         if is_anon_table_id(u64::from(id)) {
-            return self.doc.parent(decode_anon_box(id));
+            return self.box_parent(decode_anon_box(id));
         }
         // Members of a synthesized run report the wrapper as their parent, so the parent
         // chain matches the child lists children() hands out.
         if let Some(wrapper) = self.synthetic_parent_of(id) {
             return Some(wrapper);
         }
+        self.box_parent(id)
+    }
+
+    /// The box parent of a node, before anonymous table boxes are wrapped around it.
+    ///
+    /// A slot or `display: contents` element spliced out of the box tree is still the style
+    /// parent (`flat_parent`), but the box parent is wherever it was spliced into. The same goes
+    /// for its pseudo-elements. Generated text sits in its pseudo-element.
+    fn box_parent(&self, id: NodeId) -> Option<NodeId> {
         if is_pseudo_id(u64::from(id)) {
             let (owner, role) = decode_pseudo(id);
-            // Text child's parent is its pseudo-element; the pseudo-element's parent is the owner,
-            // or the owner's box parent when the owner is `display: contents`.
-            if !role_is_content(role) && self.is_spliced_away(owner) {
-                return self.parent(owner);
+            if role_is_content(role) {
+                return Some(encode_pseudo(owner, PseudoKind::of_role(role).element_role()));
             }
-            return Some(if role_is_content(role) {
-                encode_pseudo(owner, PseudoKind::of_role(role).element_role())
-            } else {
-                owner
-            });
+            if !self.is_spliced_away(owner) {
+                return Some(owner);
+            }
+            return self.box_parent(owner);
         }
-        let parent = self.flat_parent(id)?;
-        // A slot or `display: contents` element spliced out of the box tree is still the style
-        // parent (`flat_parent`), but the box parent is wherever it was spliced into.
-        if self.is_spliced_away(parent) {
-            return self.parent(parent);
+        let mut parent = self.flat_parent(id)?;
+        while self.is_spliced_away(parent) {
+            parent = self.flat_parent(parent)?;
         }
         Some(parent)
     }
@@ -950,6 +962,8 @@ where
             counters: Mutex::new(None),
             counter_readers: Mutex::new(HashSet::new()),
             parent_cache: Mutex::new(HashMap::new()),
+            box_children_cache: Mutex::new(HashMap::new()),
+            white_space_cache: Mutex::new(HashMap::new()),
             slots,
         }
     }
@@ -1056,39 +1070,13 @@ where
     /// Whether `id` is an element whose `display: contents` this adapter splices away: it
     /// generates no box, and its `::before`, children and `::after` take its place.
     ///
-    /// Not inside a table, a row group or a row, and not when its own children are table parts:
-    /// the anonymous table boxes are built over DOM siblings and DOM parents, which splicing
-    /// would no longer match. There it keeps a block box, as it had before `contents` was read.
     /// A slot is answered by [`slot_generates_a_box`](Self::slot_generates_a_box) instead.
     fn is_spliced_contents(&self, id: NodeId) -> bool {
         let raw = u64::from(id);
         if is_pseudo_id(raw) || is_anon_box_id(raw) || self.doc.node_type(id) != GosubNodeType::ElementNode {
             return false;
         }
-        if self.is_slot(id) || self.display_of(id) != Some(Display::Contents) {
-            return false;
-        }
-        let in_table_part = self.flat_parent(id).is_some_and(|parent| {
-            matches!(
-                self.display_of(parent),
-                Some(
-                    Display::Table
-                        | Display::TableRowGroup
-                        | Display::TableHeaderGroup
-                        | Display::TableFooterGroup
-                        | Display::TableRow
-                )
-            )
-        });
-        let holds_table_parts = self
-            .doc
-            .children(self.doc.shadow_root(id).unwrap_or(id))
-            .iter()
-            .any(|&child| {
-                self.display_of(child)
-                    .is_some_and(|d| needs_table_parent(&d, Some(&Display::Block)))
-            });
-        !in_table_part && !holds_table_parts
+        !self.is_slot(id) && self.display_of(id) == Some(Display::Contents)
     }
 
     /// Whether `id` was spliced out of the box tree: a slot without a box of its own, or a
@@ -1100,6 +1088,9 @@ where
     /// The box children of a real element, before any anonymous table box is wrapped around
     /// them: `::marker`, `::before`, the flat-tree children, `::after`.
     fn box_children(&self, id: NodeId) -> Vec<NodeId> {
+        if is_pseudo_id(u64::from(id)) {
+            return self.generated_children(id);
+        }
         let mut out = Vec::new();
         // The marker comes before `::before` (css-pseudo-4 §3.1), `::after` is the last child.
         for kind in [PseudoKind::Marker, PseudoKind::Before] {
@@ -1110,6 +1101,30 @@ where
         out.extend(self.flat_children(id));
         if self.pseudo_box(id, PseudoKind::After).is_some() {
             out.push(encode_pseudo(id, ROLE_AFTER_ELEM));
+        }
+        out
+    }
+
+    /// The children of a pseudo-element: its generated text, if any. Generated text is a leaf.
+    /// A marker with an image holds both what it shows with the image - the image and a space
+    /// (css-lists-3 §3.2) - and the text it shows without; only the layouter knows whether the
+    /// image has loaded, so it keeps one of the two.
+    fn generated_children(&self, id: NodeId) -> Vec<NodeId> {
+        let (owner, role) = decode_pseudo(id);
+        if role_is_content(role) {
+            return Vec::new();
+        }
+        let kind = PseudoKind::of_role(role);
+        let Some(pb) = self.pseudo_box(owner, kind) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if pb.image.is_some() {
+            out.push(encode_pseudo(owner, ROLE_MARKER_IMAGE));
+            out.push(encode_pseudo(owner, ROLE_MARKER_SPACE));
+        }
+        if pb.text.is_some() {
+            out.push(encode_pseudo(owner, kind.text_role()));
         }
         out
     }
@@ -1422,11 +1437,11 @@ where
         let raw = u64::from(id);
 
         // An anonymous table box IS its display and has nothing else of its own; everything
-        // that inherits comes from the real parent it was generated inside.
+        // that inherits comes from its box parent (css-display-3 §1), which is not a
+        // `display: contents` element it was generated inside.
         if let Some(display) = anon_box_display(raw) {
             let parent = self
-                .doc
-                .parent(decode_anon_box(id))
+                .box_parent(decode_anon_box(id))
                 .map(|parent| self.cached_computed_style(parent));
             let mut style = ComputedStyle::inherit_from(parent.as_deref());
             style.box_mut().display = display;
@@ -1533,50 +1548,159 @@ where
         })
     }
 
-    /// Children skipped silently when collecting anonymous runs: whitespace-only text,
-    /// comments/doctypes, and `display: none` children (none of them generate a box).
+    /// Children skipped silently when collecting anonymous runs: white space the table fixup
+    /// removes (see [`Self::decide_white_space`]), comments/doctypes, and `display: none`
+    /// children (none of them generate a box).
     fn run_skippable(&self, id: NodeId) -> bool {
-        let raw = u64::from(id);
-        if is_pseudo_id(raw) || is_anon_box_id(raw) {
+        if self.generates_no_box(id) {
+            return true;
+        }
+        if !self.is_white_space(id) {
             return false;
         }
-        match self.doc.node_type(id) {
-            GosubNodeType::TextNode => {
-                // Not `trim`: an `&nbsp;` is content, not white space that collapses.
-                if self
-                    .doc
-                    .text_value(id)
-                    .is_some_and(|t| !t.chars().all(|c| c.is_ascii_whitespace()))
-                {
-                    return false;
-                }
-                // Whitespace-only text: skippable only when collapsing would remove it.
-                // Under `white-space: pre`/`pre-wrap` the spaces are content and generate
-                // anonymous boxes (CSS 2.1 §17.2.1 considers only whitespace "that would be
-                // collapsed"). Resolved over the RAW DOM parent chain: `get_style` routes
-                // through `parent()`, whose synthetic-wrapper resolution calls back into
-                // `run_skippable` - a cycle.
-                let mut cur = self.doc.parent(id);
-                while let Some(p) = cur {
-                    let style = self.cached_computed_style(p);
-                    if style.has(Prop::WhiteSpace) {
-                        return !style.inherited.white_space.preserves_spaces();
-                    }
-                    cur = self.doc.parent(p);
-                }
-                true
-            }
-            GosubNodeType::CommentNode | GosubNodeType::DocTypeNode => true,
-            _ => matches!(self.display_of(id), Some(Display::None)),
+        if let Some(&removed) = self.white_space_cache.lock().get(&id) {
+            return removed;
         }
+        // Not cached yet: decide all white space among the same siblings at once.
+        if let Some(parent) = self.box_parent(id) {
+            self.decide_white_space(parent);
+        }
+        self.white_space_cache.lock().get(&id).copied().unwrap_or(true)
+    }
+
+    /// Comments, doctypes and `display: none` elements and pseudo-elements: they generate no box
+    /// anywhere.
+    fn generates_no_box(&self, id: NodeId) -> bool {
+        let raw = u64::from(id);
+        if is_anon_box_id(raw) {
+            return false;
+        }
+        if is_pseudo_id(raw) {
+            return !role_is_content(decode_pseudo(id).1) && matches!(self.display_of(id), Some(Display::None));
+        }
+        match self.doc.node_type(id) {
+            GosubNodeType::CommentNode | GosubNodeType::DocTypeNode => true,
+            GosubNodeType::ElementNode => matches!(self.display_of(id), Some(Display::None)),
+            _ => false,
+        }
+    }
+
+    /// Whether `id` is a text node with nothing but white space in it. Not `trim`: an `&nbsp;`
+    /// is content, not white space.
+    fn is_white_space(&self, id: NodeId) -> bool {
+        let raw = u64::from(id);
+        let all_white = |t: &str| t.chars().all(|c| c.is_ascii_whitespace());
+        if is_anon_box_id(raw) {
+            return false;
+        }
+        if is_pseudo_id(raw) {
+            // Generated text, as a pseudo-element with a table display holds it.
+            let (owner, role) = decode_pseudo(id);
+            let kind = PseudoKind::of_role(role);
+            return role == kind.text_role()
+                && self
+                    .pseudo_box(owner, kind)
+                    .is_some_and(|pb| pb.text.as_deref().is_some_and(all_white));
+        }
+        self.doc.node_type(id) == GosubNodeType::TextNode && self.doc.text_value(id).is_some_and(all_white)
+    }
+
+    /// Decides, for every white space text among the box children of `parent`, whether the table
+    /// fixup removes it (css-tables-3 §2.2.1, "remove irrelevant boxes"), and caches the answer.
+    /// It goes when it sits between two table-internal boxes or captions, or is the first or last
+    /// child of a table, row group or row and its one neighbour is one. Elsewhere it is inline
+    /// content, and in a table part it goes into the anonymous cell with the content next to it.
+    ///
+    /// That holds for `white-space: pre` too (WPT CSS2 table-anonymous-objects-211). Outside a
+    /// table part, white space that collapses is no run member either way: an anonymous table only
+    /// takes table-internal boxes, and a cell's own content is not its business.
+    fn decide_white_space(&self, parent: NodeId) {
+        let siblings = self.box_siblings(parent);
+        let tabular = matches!(
+            self.display_of(parent),
+            Some(
+                Display::Table
+                    | Display::TableRow
+                    | Display::TableRowGroup
+                    | Display::TableHeaderGroup
+                    | Display::TableFooterGroup
+            )
+        );
+        let table_part = |s: NodeId| {
+            self.display_of(s)
+                .is_some_and(|d| needs_table_parent(&d, Some(&Display::Block)))
+        };
+        // The nearest box on either side of each child; other white space and boxless nodes in
+        // between do not count, they are removed or merged into this one.
+        let is_box: Vec<bool> = siblings
+            .iter()
+            .map(|&s| !self.generates_no_box(s) && !self.is_white_space(s))
+            .collect();
+        let mut after = vec![None; siblings.len()];
+        let mut next = None;
+        for i in (0..siblings.len()).rev() {
+            after[i] = next;
+            if is_box[i] {
+                next = Some(siblings[i]);
+            }
+        }
+
+        let mut decided = Vec::new();
+        let mut before = None;
+        for (i, &s) in siblings.iter().enumerate() {
+            if is_box[i] {
+                before = Some(s);
+                continue;
+            }
+            if !self.is_white_space(s) {
+                continue;
+            }
+            let removed = if tabular || self.preserves_white_space(s) {
+                before.is_none_or(table_part)
+                    && after[i].is_none_or(table_part)
+                    && (tabular || (before.is_some() && after[i].is_some()))
+            } else {
+                true
+            };
+            decided.push((s, removed));
+        }
+        self.white_space_cache.lock().extend(decided);
+    }
+
+    /// Whether `white-space` keeps the spaces of this text. Resolved over the RAW DOM parent
+    /// chain: `get_style` routes through `parent()`, whose synthetic-wrapper resolution calls
+    /// back into `run_skippable` - a cycle.
+    fn preserves_white_space(&self, id: NodeId) -> bool {
+        // Generated text takes its style from its pseudo-element, with no `parent()` involved.
+        if is_pseudo_id(u64::from(id)) {
+            return self.cached_computed_style(id).inherited.white_space.preserves_spaces();
+        }
+        let mut cur = self.doc.parent(id);
+        while let Some(p) = cur {
+            let style = self.cached_computed_style(p);
+            if style.has(Prop::WhiteSpace) {
+                return style.inherited.white_space.preserves_spaces();
+            }
+            cur = self.doc.parent(p);
+        }
+        false
+    }
+
+    /// [`Self::box_children`] of `parent`, kept until the next restyle: the run code asks for the
+    /// same list once per child.
+    fn box_siblings(&self, parent: NodeId) -> Arc<[NodeId]> {
+        if let Some(cached) = self.box_children_cache.lock().get(&parent) {
+            return Arc::clone(cached);
+        }
+        let siblings: Arc<[NodeId]> = self.box_children(parent).into();
+        self.box_children_cache.lock().insert(parent, Arc::clone(&siblings));
+        siblings
     }
 
     /// Is `id` an improper child of a row container with display `parent_display`
     /// (a table or row group), i.e. must it be wrapped in an anonymous row?
     fn needy_for_row(&self, id: NodeId, parent_display: &Display) -> bool {
-        // Pseudo ids carry PSEUDO_FLAG; OR-ing an anon flag onto one would decode as a
-        // pseudo of a nonexistent owner, so they never become run members.
-        if is_pseudo_id(u64::from(id)) || self.run_skippable(id) {
+        if self.run_skippable(id) {
             return false;
         }
         let d = self.display_of(id);
@@ -1590,9 +1714,7 @@ where
     /// Is `id` an improper (non-cell) child of a row, i.e. must it be wrapped in an
     /// anonymous cell?
     fn needy_for_cell(&self, id: NodeId) -> bool {
-        !is_pseudo_id(u64::from(id))
-            && !self.run_skippable(id)
-            && !matches!(self.display_of(id), Some(Display::TableCell))
+        !self.run_skippable(id) && !matches!(self.display_of(id), Some(Display::TableCell))
     }
 
     /// Generic run-collapser: replace each run of consecutive `needy` children with one
@@ -1632,14 +1754,14 @@ where
         out
     }
 
-    /// The real members of a synthetic run: the needy siblings starting at `first`
+    /// The real members of a synthetic run: the needy box siblings starting at `first`
     /// (interior skippable children are dropped).
     fn run_members(&self, first: NodeId, needy: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
         let mut members = vec![first];
-        let Some(parent) = self.doc.parent(first) else {
+        let Some(parent) = self.box_parent(first) else {
             return members;
         };
-        let kids = self.doc.children(parent);
+        let kids = self.box_siblings(parent);
         let Some(pos) = kids.iter().position(|&k| k == first) else {
             return members;
         };
@@ -1659,10 +1781,10 @@ where
         members
     }
 
-    /// First member of the run (per `needy`) among `parent`'s children that contains
+    /// First member of the run (per `needy`) among `parent`'s box children that contains
     /// `member`, mirroring `collapse_runs`' grouping.
     fn run_start_containing(&self, parent: NodeId, member: NodeId, needy: impl Fn(NodeId) -> bool) -> Option<NodeId> {
-        let kids = self.doc.children(parent);
+        let kids = self.box_siblings(parent);
         let mut i = 0;
         while i < kids.len() {
             if !needy(kids[i]) {
@@ -1712,10 +1834,8 @@ where
         self.collapse_runs(
             kids,
             |id| {
-                !is_pseudo_id(u64::from(id))
-                    && self
-                        .display_of(id)
-                        .is_some_and(|d| needs_table_parent(&d, parent_display))
+                self.display_of(id)
+                    .is_some_and(|d| needs_table_parent(&d, parent_display))
             },
             encode_anon_table,
         )
@@ -1759,10 +1879,10 @@ where
     /// collapsing, vertical-align resolution) diverge from the tree children() produces.
     fn synthetic_parent_of(&self, id: NodeId) -> Option<NodeId> {
         let raw = u64::from(id);
-        if is_pseudo_id(raw) || is_anon_box_id(raw) {
+        if is_anon_box_id(raw) || (!is_pseudo_id(raw) && self.is_spliced_away(id)) {
             return None;
         }
-        let parent = self.doc.parent(id)?;
+        let parent = self.box_parent(id)?;
         let parent_display = self.display_of(parent);
         let d = self.display_of(id);
 
@@ -1837,7 +1957,7 @@ where
     /// table's own member run - the broad "improper child" predicate must never leak past
     /// the anonymous table and absorb ordinary siblings (`a <cell/><cell/> d`).
     fn row_run_members_for(&self, id: NodeId) -> Vec<NodeId> {
-        let Some(parent) = self.doc.parent(id) else {
+        let Some(parent) = self.box_parent(id) else {
             return vec![id];
         };
         let parent_display = self.display_of(parent);
@@ -1866,7 +1986,7 @@ where
     fn anon_box_members(&self, anon: NodeId) -> Vec<NodeId> {
         let raw = u64::from(anon);
         let first = decode_anon_box(anon);
-        let Some(parent) = self.doc.parent(first) else {
+        let Some(parent) = self.box_parent(first) else {
             return vec![first];
         };
         let parent_display = self.display_of(parent);
@@ -2017,30 +2137,7 @@ where
         if is_anon_cell_id(u64::from(id)) {
             return self.anon_box_members(id);
         }
-        if is_pseudo_id(u64::from(id)) {
-            let (owner, role) = decode_pseudo(id);
-            // A pseudo-element's only child is its generated text (if any); text nodes are leaves.
-            // A marker with an image holds both what it shows with the image - the image and a
-            // space (css-lists-3 §3.2) - and the text it shows without; only the layouter knows
-            // whether the image has loaded, so it keeps one of the two.
-            if role_is_content(role) {
-                return Vec::new();
-            }
-            let kind = PseudoKind::of_role(role);
-            let Some(pb) = self.pseudo_box(owner, kind) else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            if pb.image.is_some() {
-                out.push(encode_pseudo(owner, ROLE_MARKER_IMAGE));
-                out.push(encode_pseudo(owner, ROLE_MARKER_SPACE));
-            }
-            if pb.text.is_some() {
-                out.push(encode_pseudo(owner, kind.text_role()));
-            }
-            return out;
-        }
-
+        // A pseudo-element with a table display gets its anonymous boxes like an element does.
         let out = self.box_children(id);
         let display = self.display_of(id);
         let out = self.wrap_anon_table_runs(display.as_ref(), out);
@@ -2132,6 +2229,8 @@ where
         *self.counters.lock() = None;
         self.counter_readers.lock().clear();
         self.parent_cache.lock().clear();
+        self.box_children_cache.lock().clear();
+        self.white_space_cache.lock().clear();
     }
 
     fn invalidate_style_for_nodes(&self, ids: &[NodeId]) {
@@ -2173,6 +2272,8 @@ where
         // A display change on any node can reshape the anonymous-wrapper runs around its
         // siblings, so the parent memo is dropped wholesale (it is cheap to rebuild).
         self.parent_cache.lock().clear();
+        self.box_children_cache.lock().clear();
+        self.white_space_cache.lock().clear();
     }
 
     fn html_node_id(&self) -> Option<NodeId> {
