@@ -329,10 +329,11 @@ pub enum ElementContext {
     Svg(ElementContextSvg),
     FormControl(ElementContextFormControl),
     SelectPopup(ElementContextSelectPopup),
-    /// Synthetic overlay appended as a collapsed table's LAST child: paints every listed
-    /// cell's collapsed border AFTER the table's content, per the css-tables resolution
-    /// that collapsed borders paint in front of all table descendants
-    /// (w3c/csswg-drafts#11570). Carries the cells (in paint order) whose borders it owns.
+    /// Synthetic overlay that paints the listed cells' collapsed borders, in paint order. It is
+    /// the last child of the collapsed table, or of a row group, row or cell with a layer of its
+    /// own for the cells under that part, and carries the table's DOM id. The layer list paints
+    /// it after the block backgrounds of its parent's subtree and before the inline content
+    /// (w3c/csswg-drafts#11570).
     TableBorderOverlay(Vec<LayoutElementId>),
 }
 
