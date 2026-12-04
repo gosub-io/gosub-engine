@@ -329,7 +329,7 @@ fn parent_reference(
 /// The padding box an element is a containing block with. A table cell spanning a
 /// `visibility: collapse` track keeps the size it was laid out at, as if every track were
 /// visible, and its top left (css-tables-3 §4.2).
-fn padding_box(el: &LayoutElementNode) -> Rect {
+pub(crate) fn padding_box(el: &LayoutElementNode) -> Rect {
     let mut padding_box = el.box_model.padding_box;
     if let Some(CellClip::Content { laid_out }) = el.cell_clip {
         let border_box = el.box_model.border_box;
@@ -337,6 +337,24 @@ fn padding_box(el: &LayoutElementNode) -> Rect {
         padding_box.height += laid_out.height - border_box.height;
     }
     padding_box
+}
+
+/// The nearest positioned ancestor of `id`, whose padding box is the containing block of an
+/// absolutely positioned `id`; `None` when the initial containing block is.
+pub(crate) fn positioned_ancestor(
+    layout_tree: &LayoutTree,
+    doc: &dyn PipelineDocument,
+    id: LayoutElementId,
+) -> Option<LayoutElementId> {
+    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
+    while let Some(ancestor_id) = current {
+        let ancestor = layout_tree.arena.get(&ancestor_id)?;
+        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
+            return Some(ancestor_id);
+        }
+        current = ancestor.parent;
+    }
+    None
 }
 
 /// The containing block of an absolutely positioned box: the padding box of its nearest positioned
@@ -359,18 +377,9 @@ fn containing_block(
         return initial();
     }
 
-    let mut current = layout_tree.arena.get(&id).and_then(|el| el.parent);
-    while let Some(ancestor_id) = current {
-        let Some(ancestor) = layout_tree.arena.get(&ancestor_id) else {
-            break;
-        };
-        if position_kind(doc, ancestor.dom_node_id) != PositionKind::Static {
-            return padding_box(ancestor);
-        }
-        current = ancestor.parent;
-    }
-
-    initial()
+    positioned_ancestor(layout_tree, doc, id)
+        .and_then(|ancestor| layout_tree.arena.get(&ancestor))
+        .map_or_else(initial, padding_box)
 }
 
 #[cfg(test)]
