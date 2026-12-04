@@ -66,7 +66,7 @@ const MAX_MASK_SIDE: f64 = 4096.0;
 /// Mask pixels per CSS pixel for a mask over `area` drawn through `ctm`: as many as the device
 /// has, so a shadow scaled down is not worked out at full size, and never more than
 /// [`MAX_MASK_SIDE`] a side.
-fn mask_scale(ctm: &cairo::Matrix, area: Rect) -> f64 {
+pub(crate) fn mask_scale(ctm: &cairo::Matrix, area: Rect) -> f64 {
     let device = ctm.xx().hypot(ctm.yx()).max(ctm.xy().hypot(ctm.yy()));
     let side = area.width.max(area.height);
     if side * device > MAX_MASK_SIDE {

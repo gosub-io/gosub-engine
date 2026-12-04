@@ -7,7 +7,7 @@
 //! fonts may still fall back to monochrome outlines depending on the cairo version.
 
 use crate::rasterizer::brush::set_brush;
-use crate::rasterizer::shadow::{blur_alpha, intersect};
+use crate::rasterizer::shadow::{blur_alpha, intersect, mask_scale};
 use cairo::{Antialias, Context, Error, FontOptions, Format, Glyph, HintMetrics, HintStyle, ImageSurface};
 use gosub_render_pipeline::common::geo::Rect;
 use gosub_render_pipeline::common::media::MediaStore;
@@ -100,7 +100,7 @@ pub(crate) fn do_paint_text(
     for shadow in cmd.shadows.iter().rev() {
         let c = &shadow.color;
         cr.set_source_rgba(f64::from(c.r()), f64::from(c.g()), f64::from(c.b()), f64::from(c.a()));
-        if let Err(e) = paint_shadow(cr, tile, cmd, shadow, dpr) {
+        if let Err(e) = paint_shadow(cr, tile, cmd, shadow) {
             log::warn!("Failed to paint a text shadow: {:?}", e);
         }
     }
@@ -198,11 +198,16 @@ fn baseline_snap(cr: &Context, y: f64) -> f64 {
 /// One shadow: the text drawn into an alpha mask over the part of the tile it can reach, blurred
 /// with sigma blur / 2 as `box-shadow` is, and the current source painted through it. Through a
 /// mask even unblurred, as a colour glyph (emoji) paints in its own colours whatever the source,
-/// and its shadow is its shape only. `cr` is in page coordinates.
-fn paint_shadow(cr: &Context, tile: &Tile, cmd: &Text, shadow: &TextShadow, dpr: f64) -> Result<(), Error> {
+/// and its shadow is its shape only. `cr` is in page coordinates, under any transform.
+fn paint_shadow(cr: &Context, tile: &Tile, cmd: &Text, shadow: &TextShadow) -> Result<(), Error> {
     let sigma = shadow.blur / 2.0;
     let reach = blur_reach(sigma) + 1.0;
-    let Some(on_tile) = intersect(cmd.shadow_box(shadow), tile.rect) else {
+    // What shows of the tile, in page coordinates: the tile itself, or under a transform the
+    // tile mapped back.
+    let shown = cr
+        .clip_extents()
+        .map_or(tile.rect, |(x1, y1, x2, y2)| Rect::new(x1, y1, x2 - x1, y2 - y1));
+    let Some(on_tile) = intersect(cmd.shadow_box(shadow), shown) else {
         return Ok(());
     };
     // Whole CSS pixels, so the mask lands on the device grid, and the blur's reach round it so
@@ -215,6 +220,8 @@ fn paint_shadow(cr: &Context, tile: &Tile, cmd: &Text, shadow: &TextShadow, dpr:
         (on_tile.x + on_tile.width + reach).ceil() - x,
         (on_tile.y + on_tile.height + reach).ceil() - y,
     );
+    // As many mask pixels as the device has under the transform, capped as a box shadow's are.
+    let dpr = mask_scale(&cr.matrix(), area);
     let width = (area.width * dpr).ceil() as i32;
     let height = (area.height * dpr).ceil() as i32;
     let mut mask = ImageSurface::create(Format::A8, width, height)?;
@@ -425,6 +432,41 @@ mod tests {
         );
         let dark = |px: &&[u8; 4]| px[3] > 200 && px[0] < 60 && px[1] < 60 && px[2] < 60;
         assert!(rows(&pixels, 0, 50).iter().filter(dark).count() > 20, "the text itself");
+    }
+
+    /// Under a transform the shadow is placed where the transform puts the text: here a
+    /// `translateY(300px)` moves text at page y 10 onto a tile at y 300, and its shadow 60px
+    /// below it comes along, though the untransformed shadow is nowhere near the tile.
+    #[test]
+    fn a_shadow_follows_the_transform_onto_the_tile() {
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 200, 120).expect("surface");
+        let cr = Context::new(&surface).expect("context");
+        let tile = Tile {
+            id: gosub_render_pipeline::tiler::TileId::new(0),
+            layer_id: gosub_render_pipeline::layering::layer::LayerId::new(0),
+            elements: Vec::new(),
+            texture_id: None,
+            state: gosub_render_pipeline::tiler::TileState::Dirty,
+            rect: GeoRect::new(0.0, 300.0, 200.0, 120.0),
+            bgcolor: None,
+        };
+        // As `paint_tile` applies a transform: about the tile's origin.
+        cr.translate(-tile.rect.x, -tile.rect.y);
+        cr.transform(cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, 0.0, 300.0));
+        cr.translate(tile.rect.x, tile.rect.y);
+        let cmd = command(&HELLO, vec![shadow(60.0, 0.0, red)]);
+        do_paint_text(&cr, &tile, &cmd, &MediaStore::new(), 1.0).expect("painted");
+        drop(cr);
+        let mut surface = surface;
+        surface.flush();
+        let data = surface.data().expect("data");
+        let pixels = data.as_chunks::<4>().0.to_vec();
+        let is_red = |px: &&[u8; 4]| px[2] > 200 && px[1] < 60 && px[0] < 60;
+        assert!(
+            rows(&pixels, 60, 120).iter().filter(is_red).count() > 20,
+            "the shadow 60px below the moved text"
+        );
     }
 
     /// A blurred shadow spreads past the glyphs and has no fully covered pixel left.
