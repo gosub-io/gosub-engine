@@ -1018,10 +1018,12 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         }
     }
 
-    // Collapsed borders paint IN FRONT of all table content (css-tables /
-    // w3c/csswg-drafts#11570): append a synthetic overlay element as each collapsed
-    // table's last child. The paint-order DFS then emits the cells' border strips after
-    // the whole subtree, so descendants (negative margins, abs boxes) cannot cover them.
+    // Collapsed borders paint over the block backgrounds of the table's content and under its
+    // inline content (css-tables collapsed-border-paint-phase-001/002, w3c/csswg-drafts#11570).
+    // A synthetic overlay element paints them, and the layer list moves it into that phase. The
+    // cells render the borders (css-tables-3 §5.3.3.1), so a row group, row or cell in a layer
+    // of its own paints those of the cells under it: they get an overlay as its last child, or
+    // its layer would cover them.
     for (table_dom_id, table_layout_id) in table_nodes {
         let collapse = borders_collapse(&*doc, table_dom_id);
         if !collapse {
@@ -1029,35 +1031,112 @@ pub fn post_process_tables(layouter: &mut TaffyLayouter, layout_tree: &mut Layou
         }
         let mut cells: Vec<LayoutElementId> = Vec::new();
         collect_collapsed_cells(layout_tree, table_layout_id, &mut cells);
-        if cells.is_empty() {
-            continue;
+        let mut owners: Vec<(LayoutElementId, Vec<LayoutElementId>)> = Vec::new();
+        let mut owner_index: HashMap<LayoutElementId, usize> = HashMap::new();
+        for cell in cells {
+            let owner = layer_owner(layout_tree, cell, table_layout_id);
+            let index = *owner_index.entry(owner).or_insert_with(|| {
+                owners.push((owner, Vec::new()));
+                owners.len() - 1
+            });
+            owners[index].1.push(cell);
         }
         let Some(table_el) = layout_tree.arena.get(&table_layout_id) else {
             continue;
         };
         let (bm, render_node_id) = (table_el.box_model, table_el.render_node_id);
-        let overlay_id = layout_tree.next_node_id();
-        layout_tree.arena.insert(
-            overlay_id,
-            LayoutElementNode {
-                id: overlay_id,
-                dom_node_id: table_dom_id,
-                render_node_id,
-                parent: Some(table_layout_id),
-                box_model: bm,
-                children: vec![],
-                context: crate::layouter::ElementContext::TableBorderOverlay(cells),
-                background_media: None,
-                collapsed_borders: None,
-                table_layers: Vec::new(),
-                collapsed_slots: Vec::new(),
-                cell_clip: None,
-            },
-        );
-        if let Some(table_el) = layout_tree.arena.get_mut(&table_layout_id) {
-            table_el.children.push(overlay_id);
+        for (owner, cells) in owners {
+            // The tiler places an element by its box; an overlay under a part covers that part's
+            // strips only, not the whole table, wherever `position: relative` moved the part.
+            let box_model = match strip_bounds(layout_tree, &cells) {
+                Some(bounds) if owner != table_layout_id => {
+                    BoxModel::new(bounds, Edges::ZERO, Edges::ZERO, Edges::ZERO)
+                }
+                _ => bm,
+            };
+            let overlay_id = layout_tree.next_node_id();
+            layout_tree.arena.insert(
+                overlay_id,
+                LayoutElementNode {
+                    id: overlay_id,
+                    dom_node_id: table_dom_id,
+                    render_node_id,
+                    parent: Some(owner),
+                    box_model,
+                    children: vec![],
+                    context: crate::layouter::ElementContext::TableBorderOverlay(cells),
+                    background_media: None,
+                    collapsed_borders: None,
+                    table_layers: Vec::new(),
+                    collapsed_slots: Vec::new(),
+                    cell_clip: None,
+                },
+            );
+            if let Some(owner_el) = layout_tree.arena.get_mut(&owner) {
+                owner_el.children.push(overlay_id);
+            }
         }
     }
+}
+
+/// The box that paints `cell`'s collapsed borders: the nearest of the cell and the boxes between
+/// it and `table` that is positioned or translucent, else `table`. Outside a promoted group
+/// (`LayerList::traverse`) those are the table parts with a layer of their own; inside one they
+/// share the group's layer, and their overlay paints there, after their subtree.
+fn layer_owner(layout_tree: &LayoutTree, cell: LayoutElementId, table: LayoutElementId) -> LayoutElementId {
+    let doc = &*layout_tree.render_tree.doc;
+    let mut id = cell;
+    while id != table {
+        let Some(el) = layout_tree.arena.get(&id) else {
+            break;
+        };
+        let style = doc.computed_style(el.dom_node_id);
+        let positioned = style.has(Prop::Position) && style.box_group.position != Position::Static;
+        let translucent = style.has(Prop::Opacity) && style.box_group.opacity < 1.0;
+        if positioned || translucent {
+            return id;
+        }
+        let Some(parent) = el.parent else {
+            break;
+        };
+        id = parent;
+    }
+    table
+}
+
+/// Where the collapsed-border strips of `cells` can paint: their border boxes, each grown by
+/// the furthest one of its strips or joints reaches out of it, and a pixel for snapping.
+fn strip_bounds(layout_tree: &LayoutTree, cells: &[LayoutElementId]) -> Option<Rect> {
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut add = |rect: Rect, paint: &CollapsedCellBorders| {
+        let reach = paint
+            .edges
+            .iter()
+            .flatten()
+            .map(|segment| segment.outset)
+            .chain(paint.corner_outsets.iter().flatten().copied())
+            .fold(0.0, f64::max)
+            + 1.0;
+        let (x0, y0) = (rect.x - reach, rect.y - reach);
+        let (x1, y1) = (rect.x + rect.width + reach, rect.y + rect.height + reach);
+        bounds = Some(match bounds {
+            None => (x0, y0, x1, y1),
+            Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+        });
+    };
+    for &id in cells {
+        let Some(el) = layout_tree.arena.get(&id) else {
+            continue;
+        };
+        let bb = el.box_model.border_box;
+        if let Some(paint) = &el.collapsed_borders {
+            add(bb, paint);
+        }
+        for slot in &el.collapsed_slots {
+            add(Rect::new(bb.x + slot.x, bb.y, slot.width, bb.height), &slot.paint);
+        }
+    }
+    bounds.map(|(x0, y0, x1, y1)| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// DFS-collect (in paint order) the layout elements under `id` that carry collapsed

@@ -15,7 +15,7 @@
 use crate::common::document::node::{NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::PipelineDocument;
 use crate::common::geo::{Dimension, Rect};
-use crate::layouter::{LayoutElementId, LayoutElementNode, LayoutTree};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutElementNode, LayoutTree};
 use gosub_interface::style::{LengthPercentageAuto, Position, Prop};
 use gosub_lattice::CellClip;
 use std::collections::HashMap;
@@ -177,6 +177,11 @@ pub fn post_process_abspos(
         let Some(el) = layout_tree.arena.get(&id) else {
             continue;
         };
+        // A collapsed-border overlay carries its table's DOM id; read through it, the table's
+        // `position` would place the overlay a second time. It moves with the table's subtree.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            continue;
+        }
         let kind = position_kind(&*doc, el.dom_node_id);
         if !matches!(kind, PositionKind::Absolute | PositionKind::Fixed) {
             continue;

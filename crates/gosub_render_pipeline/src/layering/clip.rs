@@ -8,7 +8,7 @@
 
 use crate::common::geo::Rect;
 use crate::layouter::scroll_extent::{clips, viewport_overflow_node};
-use crate::layouter::{LayoutElementId, LayoutTree};
+use crate::layouter::{ElementContext, LayoutElementId, LayoutTree};
 use gosub_interface::style::{ComputedStyle, Display, Float, Position, Prop};
 use gosub_interface::used::length;
 use gosub_lattice::CellClip;
@@ -56,6 +56,37 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Rect> {
         let Some(el) = tree.get_node_by_id(id) else {
             continue;
         };
+        // A table's collapsed borders are clipped as the table is, also the part a row or cell
+        // with a layer of its own paints. The overlay carries the table's DOM node.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            let mut table = el.parent.and_then(|parent| tree.get_node_by_id(parent));
+            while let Some(parent) = table {
+                if parent.dom_node_id == el.dom_node_id {
+                    break;
+                }
+                table = parent.parent.and_then(|parent| tree.get_node_by_id(parent));
+            }
+            let Some(table) = table else {
+                continue;
+            };
+            let mut clip = out.get(&table.id).copied();
+            // A row or cell moved out of a table that clips its overflow is cut off at the table,
+            // its borders with it. The edge is the table's border box: the table's own borders
+            // are its border, not its overflow.
+            if el.parent != Some(table.id) {
+                let (clip_x, clip_y) = clips(doc, table.dom_node_id);
+                if clip_x || clip_y {
+                    let b = table.box_model.border_box;
+                    let (x, width) = if clip_x { (b.x, b.width) } else { (-FAR, 2.0 * FAR) };
+                    let (y, height) = if clip_y { (b.y, b.height) } else { (-FAR, 2.0 * FAR) };
+                    clip = and(clip, Some(Rect::new(x, y, width, height)));
+                }
+            }
+            if let Some(rect) = clip {
+                out.insert(id, rect);
+            }
+            continue;
+        }
         let style = doc.computed_style(el.dom_node_id);
         let position = if style.has(Prop::Position) {
             style.box_group.position
@@ -125,21 +156,12 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Rect> {
 
         for &child_id in &el.children {
             let child = tree.get_node_by_id(child_id);
-            // A box split into several layout elements (a table and its border overlay) is not
-            // clipped by itself.
-            let same_box = child.is_some_and(|child| child.dom_node_id == el.dom_node_id);
             let caption = table
                 && child.is_some_and(|child| {
                     let style = doc.computed_style(child.dom_node_id);
                     style.has(Prop::Display) && style.box_group.display == Display::TableCaption
                 });
-            let clips = if same_box {
-                clips_here
-            } else if caption {
-                under_caption
-            } else {
-                under
-            };
+            let clips = if caption { under_caption } else { under };
             stack.push((child_id, clips));
         }
     }
