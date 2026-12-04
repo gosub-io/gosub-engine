@@ -532,6 +532,74 @@ fn the_borders_a_positioned_cell_paints_move_with_the_table() {
     }
 }
 
+/// A transformed cell's collapsed borders move with its background, whether its own part of the
+/// table paints them (positioned) or the table does, and so do those of a cell in a transformed
+/// row. The table's own transform applies once.
+#[test]
+fn the_collapsed_borders_of_a_transformed_cell_move_with_it() {
+    use crate::layouter::ElementContext;
+    let cases = [
+        ("", "", "position: relative; transform: translateX(40px)"),
+        ("", "", "transform: translateX(40px)"),
+        ("", "position: relative; transform: translateY(10px)", ""),
+        ("", "transform: translateY(10px)", ""),
+        (
+            "",
+            "transform: translateY(10px)",
+            "position: relative; transform: rotate(10deg)",
+        ),
+        (
+            "transform: translateX(100px)",
+            "",
+            "position: relative; transform: translateX(40px)",
+        ),
+        ("transform: translateX(100px)", "", "position: relative"),
+        ("transform: translateX(100px)", "", "transform: scale(2)"),
+    ];
+    for (table, tr, cell) in cases {
+        let (layers, [cell_id]) = lay_out(
+            &format!(
+                r#"<html><body style="margin: 0">
+                  <table style="border-collapse: collapse; {table}"><tr style="{tr}">
+                    <td id="cell" style="border: 6px solid blue; {cell}">a</td><td style="border: 4px solid">b</td>
+                  </tr></table>
+                </body></html>"#
+            ),
+            ["cell"],
+        );
+        let overlay = layers
+            .layout_tree
+            .arena
+            .values()
+            .find(|el| matches!(&el.context, ElementContext::TableBorderOverlay(cells) if cells.contains(&cell_id)))
+            .expect("an overlay paints the cell's borders")
+            .id;
+        // The transforms in force where the cell's top border is painted.
+        let commands = Painter::new(Arc::clone(&layers), None).paint_element(overlay, &state());
+        let mut stack: Vec<Affine> = Vec::new();
+        let mut painted = None;
+        for command in &commands {
+            match command {
+                PaintCommand::PushTransform(m) => stack.push(*m),
+                PaintCommand::PopTransform => {
+                    stack.pop();
+                }
+                PaintCommand::Rectangle(r) if r.border().widths()[0] == 6.0 => {
+                    painted = Some(stack.iter().copied().reduce(Affine::then));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let painted = painted.expect("the top border is painted");
+        let fill = layers.placement(cell_id).and_then(|p| p.transform());
+        assert_eq!(
+            painted, fill,
+            "table '{table}', row '{tr}', cell '{cell}': {commands:?}"
+        );
+    }
+}
+
 /// A transform that flattens the plane (no inverse) is not displayed: nothing of the box or what
 /// is under it is painted, tiled, hit or counted in the page.
 #[test]

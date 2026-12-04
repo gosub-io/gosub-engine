@@ -294,10 +294,16 @@ fn reference_box(tree: &LayoutTree, el: &LayoutElementNode) -> Rect {
 /// The transforms of `id` and its ancestors composed: its layout coordinates to the page's. For
 /// layout, which has no [`Placement`]s yet.
 pub(crate) fn page_transform(tree: &LayoutTree, id: LayoutElementId) -> Option<Affine> {
+    transform_below(tree, id, None)
+}
+
+/// The transforms of `id` and its ancestors below `top` composed, `top`'s own left out. Up to
+/// the page when `top` is `None`.
+pub(crate) fn transform_below(tree: &LayoutTree, id: LayoutElementId, top: Option<LayoutElementId>) -> Option<Affine> {
     let doc = tree.render_tree.doc.as_ref();
     let mut transform: Option<Affine> = None;
     let mut current = tree.get_node_by_id(id);
-    while let Some(el) = current {
+    while let Some(el) = current.filter(|el| Some(el.id) != top) {
         if let Some(own) = own_transform(tree, el, &doc.computed_style(el.dom_node_id)) {
             transform = Some(transform.map_or(own, |inner| own.then(inner)));
         }
@@ -342,6 +348,11 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Placement> {
                     let (y, height) = if clip_y { (b.y, b.height) } else { (-FAR, 2.0 * FAR) };
                     placement = placement.and(Some(Rect::new(x, y, width, height)));
                 }
+            }
+            // Inside that clip, the part's borders move with its transform and those of the row
+            // group or row it is in, as its background does.
+            if let Some(transform) = el.parent.and_then(|part| transform_below(tree, part, Some(table.id))) {
+                placement = placement.then(transform);
             }
             if !placement.is_page() {
                 out.insert(id, placement);
