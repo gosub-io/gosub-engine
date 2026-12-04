@@ -82,7 +82,7 @@ fn painted(layers: &Arc<LayerList>, id: LayoutElementId) -> Vec<Painted> {
 }
 
 /// A `width` x `height` opaque PNG as a data URL.
-fn png(width: u32, height: u32) -> String {
+pub(super) fn png(width: u32, height: u32) -> String {
     use base64::Engine;
     use image::ImageEncoder;
     let mut bytes = Vec::new();
