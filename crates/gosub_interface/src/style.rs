@@ -650,6 +650,34 @@ pub enum TabSize {
     Length(f32),
 }
 
+/// `text-indent` (css-text-3 §8.1): how far the first line of a block container starts in from
+/// its start edge. A percentage is of the block's own width and is resolved at layout time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextIndent {
+    pub length: LengthPercentage,
+    /// `hanging`: every line but the first is indented instead.
+    pub hanging: bool,
+    /// `each-line`: a line after a forced break is indented as the first one is.
+    pub each_line: bool,
+}
+
+impl TextIndent {
+    pub const ZERO: TextIndent = TextIndent {
+        length: LengthPercentage::Px(0.0),
+        hanging: false,
+        each_line: false,
+    };
+
+    /// Whether the indent moves any line, whatever the block's width.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        match self.length {
+            LengthPercentage::Px(px) | LengthPercentage::Percent(px) => px == 0.0,
+            LengthPercentage::Calc { px, percent } => px == 0.0 && percent == 0.0,
+        }
+    }
+}
+
 /// `text-decoration-line`, as the two lines this engine paints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextDecorationLine {
@@ -704,6 +732,7 @@ declare_props! {
     WordBreak,
     LetterSpacing,
     TabSize,
+    TextIndent,
     CaptionSide,
     EmptyCells,
     ListStyleType,
@@ -897,6 +926,7 @@ pub struct InheritedGroup {
     pub word_break: WordBreak,
     pub letter_spacing: LetterSpacing,
     pub tab_size: TabSize,
+    pub text_indent: TextIndent,
     pub caption_side: CaptionSide,
     pub empty_cells: EmptyCells,
     pub list_style_type: ListStyleType,
@@ -1510,6 +1540,7 @@ impl ComputedStyle {
                 word_break: WordBreak::Normal,
                 letter_spacing: LetterSpacing::Normal,
                 tab_size: TabSize::Spaces(8.0),
+                text_indent: TextIndent::ZERO,
                 caption_side: CaptionSide::Top,
                 empty_cells: EmptyCells::Show,
                 list_style_type: ListStyleType::Disc,

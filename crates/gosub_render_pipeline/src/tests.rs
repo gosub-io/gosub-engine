@@ -6457,6 +6457,8 @@ mod table_flow;
 #[cfg(test)]
 mod text_decoration;
 #[cfg(test)]
+mod text_indent;
+#[cfg(test)]
 mod text_shadow;
 #[cfg(test)]
 mod text_wrapping;
