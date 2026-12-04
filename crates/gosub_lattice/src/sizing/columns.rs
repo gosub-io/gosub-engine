@@ -140,7 +140,15 @@ pub fn compute_column_widths<T: TableTree>(
         .map(|c| spec[c].map_or(max[c].max(min[c]), |s| s.max(min[c])))
         .collect();
     spanners.sort_by_key(|s| s.1);
+    // The percentages as the shorter spans left them: the cells of one span length each share
+    // theirs out from these, and a column keeps the largest share it is given.
+    let mut shorter = percent.clone();
+    let mut span = 0;
     for (col, colspan, min_c, max_c, w, share) in spanners {
+        if colspan != span {
+            shorter = percent.clone();
+            span = colspan;
+        }
         let range = col..(col + colspan).min(n_cols);
         if range.is_empty() {
             continue;
@@ -163,16 +171,17 @@ pub fn compute_column_widths<T: TableTree>(
         // A spanning cell's percentage, less what its columns already have, goes to those of them
         // that have none, by their own max-content widths, or equally when those are all 0
         // (css-tables-3 §3.8.3).
-        let rest = share - range.clone().map(|c| percent[c]).sum::<f64>();
-        let open: Vec<usize> = range.filter(|&c| percent[c] == 0.0).collect();
+        let rest = share - range.clone().map(|c| shorter[c]).sum::<f64>();
+        let open: Vec<usize> = range.filter(|&c| shorter[c] == 0.0).collect();
         if rest > 0.0 && !open.is_empty() {
             let weight: f64 = open.iter().map(|&c| own_max[c]).sum();
             for &c in &open {
-                percent[c] = if weight > 0.0 {
+                let given = if weight > 0.0 {
                     rest * own_max[c] / weight
                 } else {
                     rest / open.len() as f64
                 };
+                percent[c] = percent[c].max(given);
             }
         }
     }

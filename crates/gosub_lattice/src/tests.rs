@@ -2619,6 +2619,43 @@ mod layout_tests {
         }
     }
 
+    /// Spanning cells of one span length each give their columns a share from what the columns
+    /// had before that length, and a column keeps the largest, so the order of the rows does not
+    /// matter (css-tables-3 §3.8.3).
+    #[test]
+    fn spanning_cells_of_one_length_share_their_percentages_in_any_order() {
+        let pct = |label: &str, p: f64, content: f64| cell(label).width_pct(p).content_width(content).padding(0.0);
+        let plain = |label: &str, content: f64| cell(label).content_width(content).padding(0.0);
+        let layout = |rows: Vec<Vec<MockCell>>| {
+            let table = rows
+                .into_iter()
+                .fold(MockTable::new(1000.0).spacing(0.0, 0.0), |table, row| {
+                    table.body_row(row)
+                });
+            let (mut tree, root) = table.into_tree();
+            let (w, _) = compute_table_layout(&mut tree, root, 1000.0, None).expect("layout");
+            let widths: Vec<f64> = tree
+                .nodes_with_role(TableRole::Cell)
+                .into_iter()
+                .take(3)
+                .map(|c| tree.layout(c).unwrap().size.width)
+                .collect();
+            (w, widths)
+        };
+        let first = || vec![pct("a", 25.0, 60.0), plain("b", 60.0), plain("c", 60.0)];
+        let half = || vec![pct("half", 50.0, 10.0).colspan(2), plain("c2", 60.0)];
+        let most = || vec![pct("most", 75.0, 10.0).colspan(2), plain("c3", 60.0)];
+
+        // b gets 75% - 25% = 50% from the larger spanning cell, whichever row comes first.
+        for rows in [vec![first(), half(), most()], vec![first(), most(), half()]] {
+            let (w, widths) = layout(rows);
+            assert_approx!(w, 240.0, "60 / 25%");
+            assert_approx!(widths[0], 60.0, "25%");
+            assert_approx!(widths[1], 120.0, "50%");
+            assert_approx!(widths[2], 60.0, "the 25% left");
+        }
+    }
+
     /// A caption belongs to the wrapper around the table box, so under the separated model it
     /// is placed out past the table's own border and padding (positions are relative to the
     /// table's content box), and with an auto width it is as wide as the table's border box.
