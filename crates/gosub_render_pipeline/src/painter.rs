@@ -18,6 +18,7 @@ type ColorOf = fn(&ComputedStyle) -> CssColor;
 use crate::common::font::{FontAlignment, FontInfo};
 use crate::common::geo::Rect;
 use crate::common::media::MediaStore;
+use crate::layering::clip::Step;
 use crate::layering::layer::LayerList;
 use crate::layouter::{
     fraction_between, BackgroundMedia, CollapsedCellBorders, ElementContext, ElementContextFormControl,
@@ -214,17 +215,31 @@ impl Painter {
         let visible = doc.computed_style(dom_node_id).is_visible();
 
         // An ancestor's `overflow`, and its own or an ancestor's `clip`/`clip-path`, clip the element's
-        // own paint; the debug overlays stay whole. The clip snaps as the boxes it cuts do.
-        let clip = self.layer_list.clip(element_id).map(snap_to_pixels);
-        let clipped = |own: Vec<PaintCommand>| match clip {
+        // own paint, and its own and its ancestors' transforms move it; the debug overlays stay
+        // whole and in place. A clip snaps as the boxes it cuts do.
+        let placement = self.layer_list.placement(element_id);
+        let clipped = |own: Vec<PaintCommand>| match placement {
             None => own,
             Some(_) if own.is_empty() => own,
-            Some(rect) if rect.width <= 0.0 || rect.height <= 0.0 => Vec::new(),
-            Some(rect) => {
-                let mut out = Vec::with_capacity(own.len() + 2);
-                out.push(PaintCommand::PushClip(rect));
+            Some(placement) if placement.is_empty() => Vec::new(),
+            Some(placement) => {
+                let steps = placement.steps.iter().copied().chain(placement.clip.map(Step::Clip));
+                let mut out = Vec::with_capacity(own.len() + 2 * (placement.steps.len() + 1));
+                let mut pops = Vec::new();
+                for step in steps {
+                    match step {
+                        Step::Clip(rect) => {
+                            out.push(PaintCommand::PushClip(snap_to_pixels(rect)));
+                            pops.push(PaintCommand::PopClip);
+                        }
+                        Step::Transform(transform) => {
+                            out.push(PaintCommand::PushTransform(transform));
+                            pops.push(PaintCommand::PopTransform);
+                        }
+                    }
+                }
                 out.extend(own);
-                out.push(PaintCommand::PopClip);
+                out.extend(pops.into_iter().rev());
                 out
             }
         };

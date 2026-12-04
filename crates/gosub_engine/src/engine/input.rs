@@ -136,8 +136,8 @@ pub(crate) struct PageInput {
     drag_popup_thumb: Option<(f64, usize)>,
     /// Selection being dragged out in a text control.
     drag_select: Option<(NodeId, LayoutElementId)>,
-    /// Textarea scrollbar thumb being dragged: pointer y and scroll row at the press.
-    drag_area_thumb: Option<(NodeId, LayoutElementId, f64, usize)>,
+    /// Textarea scrollbar thumb being dragged: pointer position and scroll row at the press.
+    drag_area_thumb: Option<(NodeId, LayoutElementId, (f64, f64), usize)>,
     /// Last press (time, position, click count) for double/triple-click detection.
     last_press: Option<(std::time::Instant, f64, f64, u8)>,
     /// Clipboard traffic towards the embedder; see `text_ui`.
@@ -172,6 +172,35 @@ pub(crate) fn hit_at(
     })
 }
 
+/// Viewport point `(vp_x, vp_y)` in `lei`'s layout coordinates: on the page as `lei`'s layer
+/// scrolls (a fixed one does not), then through the transforms on the way. `None` when one of
+/// them flattens the plane.
+pub(crate) fn layout_point(
+    layer_list: Option<&LayerList>,
+    lei: LayoutElementId,
+    (scroll_x, scroll_y): (f64, f64),
+    vp_x: f64,
+    vp_y: f64,
+) -> Option<(f64, f64)> {
+    let Some(layer_list) = layer_list else {
+        return Some((vp_x + scroll_x, vp_y + scroll_y));
+    };
+    let (x, y) = layer_list.page_point(lei, vp_x, vp_y, scroll_x, scroll_y);
+    layer_list.to_layout(lei, x, y)
+}
+
+/// A pointer move of (`dx`, `dy`) viewport px in `lei`'s layout coordinates: scaled and turned
+/// back through the transforms on the way.
+pub(crate) fn layout_delta(layer_list: Option<&LayerList>, lei: LayoutElementId, dx: f64, dy: f64) -> (f64, f64) {
+    let Some(layer_list) = layer_list else {
+        return (dx, dy);
+    };
+    match (layer_list.to_layout(lei, dx, dy), layer_list.to_layout(lei, 0.0, 0.0)) {
+        (Some((x1, y1)), Some((x0, y0))) => (x1 - x0, y1 - y0),
+        _ => (dx, dy),
+    }
+}
+
 /// The layout element `node` was laid out into, if it has one.
 pub(crate) fn layout_element_of(layer_list: Option<&LayerList>, node: NodeId) -> Option<LayoutElementId> {
     layer_list?
@@ -197,7 +226,7 @@ fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<(Rect,
         .values()
         .find(|layer| layer.elements.contains(id))
         .map_or(TileAnchor::Scroll, |layer| layer.anchor);
-    Some((el.box_model.border_box, anchor))
+    Some((layer_list.to_page(*id, el.box_model.border_box), anchor))
 }
 
 /// A press inside the bottom-right grip of a resizable textarea starts a resize.
@@ -220,7 +249,7 @@ fn resize_grip_hit(
         return None;
     }
     let bb = el.box_model.border_box;
-    let (x, y) = (vp_x + scroll_x, vp_y + scroll_y);
+    let (x, y) = layout_point(layer_list, lei, (scroll_x, scroll_y), vp_x, vp_y)?;
     const GRIP: f64 = 16.0;
     if x < bb.x + bb.width - GRIP || y < bb.y + bb.height - GRIP {
         return None;
@@ -334,7 +363,7 @@ impl PageInput {
         if leaf == Some(target) && edit::range_params(&doc, target).is_some() {
             if let Some(lei) = lei {
                 self.drag_range = Some((target, lei));
-                return self.drag_to(host, vp_x);
+                return self.drag_to(host, vp_x, vp_y);
             }
         }
         // Pressing a textarea's grip corner starts a resize.
@@ -438,7 +467,7 @@ impl PageInput {
     /// resize (re-layout).
     pub fn drag_move<H: InputHost>(&mut self, host: &mut H, vp_x: f64, vp_y: f64) -> bool {
         if self.drag_range.is_some() {
-            return self.drag_to(host, vp_x);
+            return self.drag_to(host, vp_x, vp_y);
         }
         if let Some((start_y, start_first)) = self.drag_popup_thumb {
             return self.popup_thumb_drag_to(host, start_y, start_first, vp_y);
@@ -447,7 +476,7 @@ impl PageInput {
             return self.drag_select_to(host, vp_x, vp_y);
         }
         if self.drag_area_thumb.is_some() {
-            return self.area_thumb_drag_to(host, vp_y);
+            return self.area_thumb_drag_to(host, vp_x, vp_y);
         }
         let Some(drag) = self.drag_resize else {
             return false;
@@ -455,12 +484,18 @@ impl PageInput {
         if host.document().is_none() {
             return false;
         }
+        let (dx, dy) = {
+            let ll = host.layer_list();
+            layout_element_of(ll.as_deref(), drag.node).map_or((vp_x - drag.start.0, vp_y - drag.start.1), |lei| {
+                layout_delta(ll.as_deref(), lei, vp_x - drag.start.0, vp_y - drag.start.1)
+            })
+        };
         let (mut w, mut h) = drag.size;
         if drag.horizontal {
-            w = (drag.size.0 + vp_x - drag.start.0).max(40.0);
+            w = (drag.size.0 + dx).max(40.0);
         }
         if drag.vertical {
-            h = (drag.size.1 + vp_y - drag.start.1).max(30.0);
+            h = (drag.size.1 + dy).max(30.0);
         }
         if host.interaction_snapshot().control_size(drag.node) == Some((w, h)) {
             return false;
@@ -484,23 +519,27 @@ impl PageInput {
 
     /// Set the dragged slider from a viewport x, mapping the thumb's travel across the content
     /// box the same way the painter does (thumb diameter = min(12, height)).
-    fn drag_to<H: InputHost>(&mut self, host: &mut H, vp_x: f64) -> bool {
+    fn drag_to<H: InputHost>(&mut self, host: &mut H, vp_x: f64, vp_y: f64) -> bool {
         let (Some((node, lei)), Some(doc)) = (self.drag_range, host.document()) else {
             return false;
         };
         let Some((min, max, step)) = edit::range_params(&doc, node) else {
             return false;
         };
-        let Some(cb) = host
-            .layer_list()
+        let ll = host.layer_list();
+        let Some(cb) = ll
+            .as_deref()
             .and_then(|ll| ll.layout_tree.get_node_by_id(lei).map(|el| el.box_model.content_box))
         else {
             return false;
         };
+        let Some((x, _)) = layout_point(ll.as_deref(), lei, host.scroll(), vp_x, vp_y) else {
+            return false;
+        };
+        drop(ll);
         let d = 12.0_f64.min(cb.height);
         let travel = (cb.width - d).max(1.0);
-        let (scroll_x, _) = host.scroll();
-        let fraction = ((vp_x + scroll_x - cb.x - d / 2.0) / travel).clamp(0.0, 1.0);
+        let fraction = ((x - cb.x - d / 2.0) / travel).clamp(0.0, 1.0);
         let value = edit::range_snap(min, max, step, min + fraction * (max - min));
         Self::set_range_value(host, node, value)
     }

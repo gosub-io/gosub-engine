@@ -4298,6 +4298,167 @@ mod rendertree_from_engine {
         assert!((size.height - 3100.0).abs() < 1.0, "page height {}", size.height);
     }
 
+    /// A scaled or rotated box grows the page by where it shows: the bounding box of its corners.
+    #[test]
+    fn a_scaled_or_rotated_box_grows_the_page_where_it_shows() {
+        for (transform, height) in [("scale(10)", 1000.0), ("rotate(90deg)", 800.0)] {
+            let size = page_size(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="width:800px;height:100px;transform-origin:0 0;transform:{transform}"></div>
+                </body></html>"#
+            ));
+            assert!(
+                (size.height - height).abs() < 1.0,
+                "{transform}: page height {}",
+                size.height
+            );
+        }
+    }
+
+    /// A box that clips one axis clips its subtree on that axis in its own coordinates: turned a
+    /// quarter, `overflow-x: clip` cuts what would reach down the page, and `overflow-y: clip`
+    /// lets a wide child reach down it.
+    #[test]
+    fn a_one_axis_clip_turns_with_its_box() {
+        let size = |overflow: &str| {
+            page_size(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="width:100px;height:100px;{overflow};transform:rotate(90deg)">
+                        <div style="width:3000px;height:10px"></div>
+                    </div>
+                </body></html>"#
+            ))
+        };
+        let clip_x = size("overflow-x:clip");
+        assert!((clip_x.height - 100.0).abs() < 1.0, "overflow-x: clip -> {clip_x:?}");
+        let clip_y = size("overflow-y:clip");
+        assert!(clip_y.height > 2000.0, "overflow-y: clip -> {clip_y:?}");
+        let none = size("overflow:visible");
+        assert!(none.height > 2000.0, "no clip -> {none:?}");
+    }
+
+    /// A box wholly past a one-axis clip reaches the clip's edge on that axis and no further, and
+    /// still counts on the other axis; turned or moved with its clip, the same in the clip's
+    /// coordinates.
+    #[test]
+    fn a_box_past_a_one_axis_clip_stops_at_its_edge() {
+        let rows = [
+            (
+                r#"<div style="width:100px;height:100px;overflow-y:clip"><div style="height:5000px"></div><div style="width:10px;height:10px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            (
+                r#"<div style="width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:3000px"></div></div>"#,
+                (800.0, 3000.0),
+            ),
+            (
+                r#"<div style="width:100px;height:50px;overflow-x:clip;position:relative"><div style="position:absolute;left:3000px;top:0;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip"><div style="height:50px;overflow-y:clip"><div style="margin-left:2000px;margin-top:4000px;width:50px;height:50px"></div></div></div>"#,
+                (800.0, 4100.0),
+            ),
+            (
+                r#"<div style="margin-left:1500px;width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (1600.0, 50.0),
+            ),
+            (
+                r#"<div style="width:0;height:10px;overflow-x:clip;position:relative"><div style="position:absolute;top:3000px;width:10px;height:10px"></div></div>"#,
+                (800.0, 3010.0),
+            ),
+            // A clipping box with no area adds nothing itself, nor does its clip's edge.
+            (
+                r#"<div style="margin-left:2000px;width:0;overflow-x:clip"><div style="width:100px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="margin-left:2000px;width:100px;height:0;overflow-x:clip"><div style="margin-left:3000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="position:absolute;left:2000px;top:0;width:0;height:10px;overflow-x:clip"><div style="width:100px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="position:absolute;top:3000px;left:0;width:100px;height:0;overflow-y:clip"><div style="width:50px;height:50px"></div></div>"#,
+                (800.0, 0.0),
+            ),
+            (
+                r#"<div style="position:absolute;left:1000px;top:0;width:0;overflow-x:clip"><div style="width:300px;height:2000px"></div></div>"#,
+                (800.0, 2000.0),
+            ),
+            // What it does not clip off still counts: the child shows at x 2000..2100. Base took
+            // nothing on the clipped axis and gave 800 x 50.
+            (
+                r#"<div style="margin-left:2000px;width:100px;height:0;overflow-x:clip"><div style="height:50px"></div></div>"#,
+                (2100.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip;transform:rotate(90deg)"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip;transform:translateX(10px)"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            // The wide child below the clip reaches along the clip, which the turn stands upright.
+            (
+                r#"<div style="width:100px;height:100px;overflow-y:clip;transform:rotate(90deg)"><div style="height:200px"></div><div style="width:3000px;height:10px"></div></div>"#,
+                (800.0, 3000.0),
+            ),
+        ];
+        for (body, (width, height)) in rows {
+            let size = page_size(&format!(r#"<html><body style="margin:0">{body}</body></html>"#));
+            assert!(
+                (size.width - width).abs() < 1.0 && (size.height - height).abs() < 1.0,
+                "{body}: {size:?}"
+            );
+        }
+    }
+
+    /// The root's own transform moves the page.
+    #[test]
+    fn a_transformed_root_moves_the_page() {
+        let size = page_size(
+            r#"<html style="height:1000px;transform:translateY(300px)"><body style="margin:0;height:100px"></body></html>"#,
+        );
+        assert!((size.height - 1300.0).abs() < 1.0, "page height {}", size.height);
+    }
+
+    /// Two turns that cancel out leave the box where it was: the page is not grown by the
+    /// bounding box of a bounding box.
+    #[test]
+    fn nested_turns_that_cancel_grow_the_page_by_the_box() {
+        // Turned -45deg about (1050, 50), then 45deg about (1050, 0): moved by (-35.36, -14.64).
+        let size = page_size(
+            r#"<html><body style="margin:0">
+                <div style="margin-left:1000px;width:100px;height:0;transform:rotate(45deg)">
+                    <div style="width:100px;height:100px;transform:rotate(-45deg)"></div>
+                </div>
+            </body></html>"#,
+        );
+        assert!((size.width - 1064.64).abs() < 1.0, "page width {}", size.width);
+    }
+
+    /// A collapsed table is one box laid out as two elements (its grid and its border overlay):
+    /// its transform counts once.
+    #[test]
+    fn a_transformed_collapsed_table_grows_the_page_once() {
+        let size = page_size(
+            r#"<html><body style="margin:0">
+                <table style="border-collapse:collapse;transform:scale(2);transform-origin:0 0">
+                    <tr><td style="height:100px;padding:0">x</td></tr>
+                </table>
+            </body></html>"#,
+        );
+        assert!((size.height - 200.0).abs() < 1.0, "page height {}", size.height);
+    }
+
     /// A box that clips on one axis clips only that one: under `overflow-x: clip` a tall child
     /// still makes the page taller, though not wider.
     #[test]
@@ -6299,3 +6460,5 @@ mod text_decoration;
 mod text_shadow;
 #[cfg(test)]
 mod text_wrapping;
+#[cfg(test)]
+mod transforms;

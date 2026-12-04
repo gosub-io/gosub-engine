@@ -36,7 +36,6 @@ const UNIMPLEMENTED: &[(&str, Option<&str>)] = &[
     // `position` is honoured, but `sticky` is not implemented.
     ("position", Some("sticky")),
     // Paint features with no display item behind them.
-    ("transform", None),
     ("transform-style", None),
     ("perspective", None),
     ("box-shadow", None),
@@ -507,7 +506,7 @@ mod tests {
     fn unimplemented_properties_report_false() {
         // Valid CSS the engine parses but never renders.
         assert!(!matches("(float: left)"));
-        assert!(!matches("(transform: translateX(1px))"));
+        assert!(!matches("(transform-style: preserve-3d)"));
         assert!(!matches("(position: sticky)"));
         // ...while the same property in an implemented mode still works.
         assert!(matches("(position: absolute)"));
@@ -519,6 +518,13 @@ mod tests {
     fn text_shadow_is_supported() {
         assert!(matches("(text-shadow: 1px 1px red)"));
         assert!(matches("(text-shadow: none)"));
+    }
+
+    #[test]
+    fn transform_is_supported() {
+        assert!(matches("(transform: rotate(45deg))"));
+        assert!(matches("(rotate: 45deg)"));
+        assert!(matches("(transform-origin: left top)"));
     }
 
     #[test]

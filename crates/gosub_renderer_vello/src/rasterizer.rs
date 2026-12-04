@@ -66,6 +66,8 @@ pub(crate) fn paint_commands_to_scene(
     let mut cur = affine;
     // (transform to restore, whether we pushed an opacity group) for each open PushLayer.
     let mut stack: Vec<(Affine, bool)> = Vec::new();
+    // The transform to restore for each open PushTransform.
+    let mut transforms: Vec<Affine> = Vec::new();
     for command in commands {
         match command {
             PaintCommand::PushLayer { opacity, anchor } => {
@@ -93,6 +95,15 @@ pub(crate) fn paint_commands_to_scene(
                 scene.push_clip_layer(Fill::NonZero, cur, &clip);
             }
             PaintCommand::PopClip => scene.pop_layer(),
+            PaintCommand::PushTransform(m) => {
+                transforms.push(cur);
+                cur *= Affine::new([m.a, m.b, m.c, m.d, m.e, m.f]);
+            }
+            PaintCommand::PopTransform => {
+                if let Some(prev) = transforms.pop() {
+                    cur = prev;
+                }
+            }
             PaintCommand::Svg(command) if !on_surface(command.rect.rect(), cur) => {}
             PaintCommand::Rectangle(command) if !on_surface(command.ink_rect(), cur) => {}
             PaintCommand::Text(command) if !on_surface(command.ink_rect(), cur) => {}

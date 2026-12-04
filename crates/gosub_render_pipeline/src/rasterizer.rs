@@ -234,6 +234,13 @@ pub fn tile_cache_key(tile: &crate::tiler::Tile) -> TileCacheKey {
                     hf64!(rect.height);
                 }
                 PaintCommand::PopClip => fnv!(&[4u8]),
+                PaintCommand::PushTransform(m) => {
+                    fnv!(&[5u8]);
+                    for v in [m.a, m.b, m.c, m.d, m.e, m.f] {
+                        hf64!(v);
+                    }
+                }
+                PaintCommand::PopTransform => fnv!(&[6u8]),
                 PaintCommand::Rectangle(r) => {
                     fnv!(&[0u8]);
                     let rect = r.rect();

@@ -162,10 +162,10 @@ fn focused_id(ctx: &Ctx) -> Option<String> {
 
 // ── layout ────────────────────────────────────────────────────────────────────
 
-/// A `transform: translate` is applied after layout as a post-pass. The geometry-only relayout
-/// that a hover triggers on the scene path used to skip it, so a translated element - the knob
-/// of a CSS toggle switch, say - snapped back to its untranslated place on the first pointer
-/// move after a load.
+/// A translated element - the knob of a CSS toggle switch, say - stays where its translation
+/// puts it through the geometry-only relayout a hover triggers on the scene path. When translate
+/// was a layout post-pass that relayout skipped it, and the knob snapped back on the first
+/// pointer move after a load.
 #[test]
 fn translate_survives_a_geometry_only_relayout() {
     // The toggle-switch idiom: a `::before` knob translated along the pill. The hover rule is
@@ -191,7 +191,7 @@ fn translate_survives_a_geometry_only_relayout() {
             .arena
             .values()
             .find(|el| pseudo_owner(el.dom_node_id) == Some(pill) && el.box_model.border_box.width == 20.0)
-            .map(|el| el.box_model.border_box.x)
+            .map(|el| ll.to_page(el.id, el.box_model.border_box).x)
             .unwrap_or_else(|| panic!("no knob box"))
     };
     let before = knob_x(&ctx);
@@ -503,6 +503,54 @@ fn select_row_click_picks_and_outside_click_closes() {
     assert_eq!(selected(&ctx, "s").as_deref(), Some("o4"), "…without changing");
 }
 
+/// Under a scaled parent the popup hangs below the select where it shows.
+#[test]
+fn a_scaled_selects_popup_hangs_below_it() {
+    let mut ctx = page(&format!(
+        r#"<div style="transform: scale(2); transform-origin: 0 0">{SELECT}</div>"#
+    ));
+    // The parent's top-left corner (20, 20) stays put; everything else is twice as far from it.
+    let shown = |v: f64| 20.0 + 2.0 * (v - 20.0);
+    let s = border_box(&ctx, by_id(&ctx, "s"));
+    let (cx, cy) = center(&ctx, by_id(&ctx, "s"));
+    click_at(&mut ctx, shown(cx), shown(cy));
+    assert!(
+        ix(&ctx).open_select().is_some(),
+        "a click where the select shows opens it"
+    );
+    let popup = {
+        let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!());
+        ll.layout_tree
+            .get_node_by_id(ll.layout_tree.popup.expect("popup exists"))
+            .expect("popup laid out")
+            .box_model
+            .border_box
+    };
+    assert!((popup.x - shown(s.x)).abs() < 1.0, "{popup:?} under {s:?}");
+    // The popup keeps a 2px gap below its select.
+    assert!(
+        (popup.y - (shown(s.y + s.height) + 2.0)).abs() < 1.0,
+        "{popup:?} under {s:?}"
+    );
+}
+
+/// Hovering a scaled link damages the area it shows in, not its layout box.
+#[test]
+fn hovering_a_scaled_link_damages_where_it_shows() {
+    let mut ctx = page(
+        r#"<style>a:hover { color: red }</style>
+           <a id="l" href="/x" style="display: inline-block; width: 100px; height: 50px; transform: scale(2); transform-origin: 0 0">x</a>"#,
+    );
+    let b = border_box(&ctx, by_id(&ctx, "l"));
+    let _ = ctx.update_hover(b.x + 150.0, b.y + 80.0);
+    let shown = ctx
+        .damage
+        .rects()
+        .iter()
+        .any(|r| (r.width - 200.0).abs() < 1.0 && (r.height - 100.0).abs() < 1.0);
+    assert!(shown, "{:?}", ctx.damage.rects());
+}
+
 /// The label a closed `select` shows.
 fn select_label(ctx: &Ctx, select: &str) -> String {
     use gosub_render_pipeline::layouter::FormControl;
@@ -588,6 +636,29 @@ fn range_keys_and_drag() {
     ctx.drag_move(b.x + b.width - 1.0, y);
     ctx.end_drag();
     assert_eq!(value(&ctx, "r"), "100");
+}
+
+/// A fragment scrolls to where its target shows: scaled 3x about its centre, a 100px box at
+/// y 120 starts at y 20.
+#[test]
+fn a_fragment_target_is_where_it_shows() {
+    let ctx = page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
+    let y = ctx.fragment_target_y("t").expect("target");
+    assert!((y - 20.0).abs() < 1.0, "{y}");
+}
+
+/// Turned half round, the slider's left end shows on the right: a press there is the maximum.
+#[test]
+fn a_rotated_range_follows_the_pointer_where_it_shows() {
+    let mut ctx = page(r#"<input id="r" type="range" min="0" max="100" value="50" style="transform: rotate(180deg)">"#);
+    let b = border_box(&ctx, by_id(&ctx, "r"));
+    let y = b.y + b.height / 2.0;
+    ctx.focus_at(b.x + 1.0, y);
+    ctx.activate_at(b.x + 1.0, y);
+    assert_eq!(value(&ctx, "r"), "100", "press jumps the thumb");
+    ctx.drag_move(b.x + b.width - 1.0, y);
+    ctx.end_drag();
+    assert_eq!(value(&ctx, "r"), "0");
 }
 
 #[test]
@@ -785,6 +856,33 @@ fn textarea_grip_drag_resizes() {
     );
 }
 
+/// Scaled up from its top-left corner, the grip shows at twice the offset, and a pointer move
+/// is half as much in the textarea's own px.
+#[test]
+fn a_scaled_textarea_resizes_from_the_grip_where_it_shows() {
+    let mut ctx =
+        page(r#"<textarea id="ta" rows="3" cols="20" style="transform: scale(2); transform-origin: 0 0">x</textarea>"#);
+    let before = border_box(&ctx, by_id(&ctx, "ta"));
+    let (gx, gy) = (
+        before.x + 2.0 * before.width - 4.0,
+        before.y + 2.0 * before.height - 4.0,
+    );
+    ctx.focus_at(gx, gy);
+    ctx.activate_at(gx, gy);
+    ctx.drag_move(gx + 100.0, gy + 60.0);
+    ctx.end_drag();
+    render(&mut ctx);
+    let after = border_box(&ctx, by_id(&ctx, "ta"));
+    assert!(
+        (after.width - (before.width + 50.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+    assert!(
+        (after.height - (before.height + 30.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+}
+
 // ── caret placement ───────────────────────────────────────────────────────────
 
 /// Content box and font of a text control's layout element.
@@ -806,6 +904,117 @@ fn text_box(
         unreachable!()
     };
     (el.box_model.content_box, fc.font_info.clone())
+}
+
+/// Turned half round, a text field shows its text mirrored: a click lands on the letter shown
+/// under it.
+#[test]
+fn a_rotated_text_field_places_the_caret_where_the_text_shows() {
+    use gosub_render_pipeline::painter::text_field;
+    let mut ctx = page(r#"<input id="t" type="text" value="hello world" size="30" style="transform: rotate(180deg)">"#);
+    let node = by_id(&ctx, "t");
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let x_after_hello = {
+        let fs = ctx.font_system();
+        let w = text_field::width(&mut *fs.lock(), "hello", &font);
+        content.x + text_field::inset_x(content.width) + w + 1.0
+    };
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let y = content.y + content.height / 2.0;
+    click_at(&mut ctx, 2.0 * cx - x_after_hello, 2.0 * cy - y);
+    assert_eq!(ix(&ctx).control_edit_state(node).map(|s| s.caret), Some(5));
+}
+
+/// A fixed control does not scroll with the page: after a scroll, a click on a turned fixed text
+/// field lands on the letter shown under it. With the scroll added the point slid along the
+/// turned field.
+#[test]
+fn a_turned_fixed_text_field_takes_clicks_after_a_scroll() {
+    let mut ctx = page(
+        r#"<input id="t" type="text" value="hello world" size="30" style="position: fixed; top: 200px; left: 100px; transform: rotate(90deg)"><div style="height: 3000px"></div>"#,
+    );
+    let node = by_id(&ctx, "t");
+    ctx.set_scroll(0.0, 700.0);
+    render(&mut ctx);
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let x_after_hello = {
+        let fs = ctx.font_system();
+        let w = text_field::width(&mut *fs.lock(), "hello", &font);
+        content.x + text_field::inset_x(content.width) + w + 1.0
+    };
+    // A quarter turn about the centre: (x, y) shows at (cx - (y - cy), cy + (x - cx)).
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let y = content.y + content.height / 2.0;
+    click_at(&mut ctx, cx - (y - cy), cy + (x_after_hello - cx));
+    assert_eq!(ix(&ctx).control_edit_state(node).map(|s| s.caret), Some(5));
+}
+
+/// A fixed textarea's grip is where it shows after a scroll: a drag from halfway down its right
+/// edge does not resize. With the scroll added that point was taken for the grip.
+#[test]
+fn a_fixed_textareas_grip_is_where_it_shows_after_a_scroll() {
+    let mut ctx = page(
+        r#"<textarea id="ta" rows="3" cols="20" style="position: fixed; top: 100px; left: 100px">x</textarea><div style="height: 3000px"></div>"#,
+    );
+    ctx.set_scroll(0.0, 700.0);
+    render(&mut ctx);
+    let drag = |ctx: &mut Ctx, (x, y): (f64, f64)| {
+        ctx.focus_at(x, y);
+        ctx.activate_at(x, y);
+        ctx.drag_move(x + 50.0, y + 30.0);
+        ctx.end_drag();
+        render(ctx);
+        border_box(ctx, by_id(ctx, "ta"))
+    };
+    let before = border_box(&ctx, by_id(&ctx, "ta"));
+    let right_edge = (before.x + before.width - 4.0, before.y + before.height / 2.0);
+    let after = drag(&mut ctx, right_edge);
+    assert_eq!(after, before, "a drag from halfway down the right edge does not resize");
+    let after = drag(
+        &mut ctx,
+        (before.x + before.width - 4.0, before.y + before.height - 4.0),
+    );
+    assert!(
+        (after.width - (before.width + 50.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+}
+
+/// Turned a quarter, a textarea's scrollbar lies across the page: dragging its thumb along it,
+/// sideways on the screen, scrolls the rows.
+#[test]
+fn a_turned_textareas_thumb_follows_the_pointer_along_the_track() {
+    let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+    let text = lines.join("\n");
+    let mut ctx = page(&format!(
+        r#"<textarea id="ta" rows="4" cols="20" style="transform: rotate(90deg)">{text}</textarea>"#
+    ));
+    let node = by_id(&ctx, "ta");
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let area = {
+        let fs = ctx.font_system();
+        let mut fs = fs.lock();
+        text_field::area_layout(&mut *fs, &text, &font, content)
+    };
+    let (Some(track), Some(thumb)) = (area.track, area.thumb(0)) else {
+        panic!("12 rows in 4 have a scrollbar");
+    };
+    // A quarter turn about the centre: (x, y) shows at (cx - (y - cy), cy + (x - cx)).
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let (px, py) = (
+        cx - (thumb.y + thumb.height / 2.0 - cy),
+        cy + (thumb.x + thumb.width / 2.0 - cx),
+    );
+    ctx.focus_at(px, py);
+    ctx.activate_at(px, py);
+    // Down the track is leftwards on the screen.
+    ctx.drag_move(px - track.height, py);
+    ctx.end_drag();
+    let scroll = ix(&ctx).control_edit_state(node).map(|s| s.scroll);
+    assert_eq!(scroll, Some(area.rows.len() - area.rows_fit), "dragged to the end");
 }
 
 #[test]

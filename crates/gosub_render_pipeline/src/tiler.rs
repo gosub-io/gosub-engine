@@ -477,7 +477,8 @@ impl TileList {
                 let mut max_y = f64::MIN;
                 for &eid in &layer.elements {
                     if let Some(el) = self.layer_list.layout_tree.get_node_by_id(eid) {
-                        let m = ink_box(&*self.layer_list.layout_tree.render_tree.doc, el);
+                        // Ink and all: a scaled shadow can reach rows the box does not.
+                        let m = self.layer_list.to_page(eid, ink_box(doc, el));
                         if m.width > 0.0 && m.height > 0.0 {
                             min_x = min_x.min(m.x);
                             min_y = min_y.min(m.y);
@@ -508,12 +509,12 @@ impl TileList {
                     log::warn!("Warning: Element {:?} not found in layout tree!", element_id);
                     continue;
                 };
-                let mut margin_box = ink_box(&*self.layer_list.layout_tree.render_tree.doc, element);
-                // Only the part its clip lets through needs tiles.
-                if let Some(clip) = self.layer_list.clip(element_id) {
-                    margin_box = crate::layering::clip::intersect(margin_box, clip);
-                    if margin_box.width <= 0.0 || margin_box.height <= 0.0 {
-                        continue;
+                let mut margin_box = ink_box(doc, element);
+                // Only the part its clips let through needs tiles, where its transforms put it.
+                if let Some(placement) = self.layer_list.placement(element_id) {
+                    match placement.page_bounds(margin_box) {
+                        Some(shown) if !placement.is_empty() => margin_box = shown,
+                        _ => continue,
                     }
                 }
                 entries.push(GeomWithData::new(
@@ -618,9 +619,9 @@ fn tile_elements(index: &LayerIndex, tile_rect: Rect) -> Vec<TiledLayoutElement>
 /// What an element paints over: its paint extent and the ink past it. An outline and an outer
 /// or text shadow paint outside the margin box; without this they are clipped at the edge of a
 /// tile the element isn't assigned to.
-fn ink_box(doc: &dyn PipelineDocument, element: &LayoutElementNode) -> Rect {
-    let b = paint_extent(element);
-    let ext = ink_extent(doc, element);
+fn ink_box(doc: &dyn PipelineDocument, el: &LayoutElementNode) -> Rect {
+    let b = paint_extent(el);
+    let ext = ink_extent(doc, el);
     if ext > 0.0 {
         Rect::new(b.x - ext, b.y - ext, b.width + ext * 2.0, b.height + ext * 2.0)
     } else {

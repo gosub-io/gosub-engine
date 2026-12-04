@@ -2593,10 +2593,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             .into_iter()
             .flatten()
             .filter_map(|lei| layer_list.layout_tree.get_node_by_id(lei))
-            .map(|el| {
-                let m = el.box_model.margin_box;
-                PipelineRect::new(m.x, m.y, m.width, m.height)
-            })
+            .map(|el| layer_list.to_page(el.id, el.box_model.margin_box))
             .collect();
         for rect in rects {
             self.damage.add_rect(rect);
