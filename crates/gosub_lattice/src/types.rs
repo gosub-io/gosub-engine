@@ -168,7 +168,17 @@ pub enum CellClip {
     /// (css-tables-3 §4.2).
     Content { laid_out: Size },
     /// Every track it spans in one direction is collapsed: nothing of the cell is painted.
-    Whole,
+    /// `laid_out` is as for `Content`.
+    Whole { laid_out: Size },
+}
+
+impl CellClip {
+    /// The border-box size the cell was laid out at, as if every track were visible.
+    pub fn laid_out(self) -> Size {
+        match self {
+            Self::Content { laid_out } | Self::Whole { laid_out } => laid_out,
+        }
+    }
 }
 
 /// `table-layout` property.

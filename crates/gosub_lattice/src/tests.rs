@@ -2821,6 +2821,14 @@ mod visibility_collapse_tests {
         }
     }
 
+    /// The size a cell with no visible track left was laid out at, if it is one.
+    fn whole(tree: &MockTree, id: u32) -> Option<crate::geo::Size> {
+        match tree.cell_clips.get(&id) {
+            Some(CellClip::Whole { laid_out }) => Some(*laid_out),
+            _ => None,
+        }
+    }
+
     fn sized(label: &str, width: f64) -> MockCell {
         cell(label).padding(0.0).content_width(width).min_content_width(width)
     }
@@ -2928,8 +2936,8 @@ mod visibility_collapse_tests {
 
         assert_eq!(w, 2.0, "no column left, one gutter");
         let cells = tree.nodes_with_role(TableRole::Cell);
-        assert_eq!(tree.cell_clips.get(&cells[0]), Some(&CellClip::Whole));
-        assert_eq!(tree.cell_clips.get(&cells[1]), Some(&CellClip::Whole));
+        assert_eq!(whole(&tree, cells[0]).map(|s| s.width), Some(30.0));
+        assert_eq!(whole(&tree, cells[1]).map(|s| s.width), Some(40.0));
     }
 
     // A span covers its visible columns and the gutters between them, wherever in the span the
@@ -2964,7 +2972,7 @@ mod visibility_collapse_tests {
         );
         assert_eq!(laid_out(&tree, from).map(|s| s.width), Some(40.0 + 2.0 + 50.0));
         assert_eq!(laid_out(&tree, to).map(|s| s.width), Some(30.0 + 2.0 + 40.0));
-        assert_eq!(tree.cell_clips.get(&b), Some(&CellClip::Whole));
+        assert_eq!(whole(&tree, b).map(|s| s.width), Some(40.0));
         assert_eq!(tree.cell_clips.get(&a), None);
         assert_eq!(tree.cell_clips.get(&c), None);
     }

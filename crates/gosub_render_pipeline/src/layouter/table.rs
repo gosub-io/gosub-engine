@@ -1126,7 +1126,16 @@ fn lay_out_one_table(
         doc.parent(table_dom_id)
             .and_then(|p| dom_to_layout.get(&p))
             .and_then(|&pid| layout_tree.arena.get(&pid))
-            .map(|el| el.box_model.content_box.width)
+            .map(|el| match el.cell_clip {
+                // A cell in or spanning a collapsed track keeps the width it was laid out at, so
+                // a table in it neither reflows nor moves (css-tables-3 §3.11, §5.4.1).
+                Some(clip) => {
+                    let bm = &el.box_model;
+                    let edges = bm.padding.left + bm.padding.right + bm.border.left + bm.border.right;
+                    (clip.laid_out().width - edges).max(0.0)
+                }
+                None => el.box_model.content_box.width,
+            })
             .unwrap_or(own)
     };
 

@@ -203,6 +203,89 @@ fn a_nested_table_in_a_collapsed_row_takes_no_space() {
     assert_eq!(border_box(&layers, outer).height, 10.0);
 }
 
+/// Three 40px boxes: one 10px line in 120px or more, two or three lines below that.
+const WRAPS_BELOW_120PX: &str = r#"<div style="display: flex; flex-wrap: wrap">
+  <div style="width: 40px; height: 10px"></div><div style="width: 40px; height: 10px"></div>
+  <div style="width: 40px; height: 10px"></div></div>"#;
+
+/// A table in a cell spanning a collapsed column is laid out in the width the cell had with
+/// every column visible, like the rest of the cell's content: it does not reflow, and the outer
+/// table does not grow from it. The same page with nothing collapsed gives the expected boxes.
+#[test]
+fn a_nested_table_in_a_spanning_cell_keeps_the_width_it_had() {
+    // Outer table style, cell style, nested table style, then the nested table's width.
+    for (table_style, cell_style, nested_style, width) in [
+        ("border-spacing: 0", "padding: 0", "width: 100%", 150.0),
+        (
+            "border-spacing: 0",
+            "padding: 5px; border: 3px solid black",
+            "width: 100%",
+            134.0,
+        ),
+        ("border-spacing: 0", "padding: 0", "width: 50%", 75.0),
+        ("border-spacing: 4px", "padding: 0", "width: 100%", 158.0),
+        (
+            "border-collapse: collapse",
+            "padding: 3px; border: 6px solid black",
+            "width: 100%",
+            138.0,
+        ),
+    ] {
+        let page = |visibility: &str| {
+            let html = format!(
+                r#"<html><body style="margin: 0"><table id="t" style="{table_style}">
+                  <col><col style="visibility: {visibility}"><col>
+                  <tr><td style="padding: 0"><div style="width: 50px; height: 10px"></div></td>
+                    <td style="padding: 0"><div style="width: 50px; height: 10px"></div></td>
+                    <td style="padding: 0"><div style="width: 50px; height: 10px"></div></td></tr>
+                  <tr><td id="span" colspan="3" style="{cell_style}">
+                    <table id="n" style="border-spacing: 0; {nested_style}"><tr><td style="padding: 0">{WRAPS_BELOW_120PX}</td></tr></table>
+                  </td></tr>
+                </table></body></html>"#
+            );
+            let (layers, [table, span, nested]) = lay_out(&html, ["t", "span", "n"]);
+            let (span, nested) = (border_box(&layers, span), border_box(&layers, nested));
+            (
+                border_box(&layers, table).height,
+                span.width,
+                nested.x - span.x,
+                nested.width,
+                nested.height,
+            )
+        };
+        let case = format!("{table_style}; {cell_style}; {nested_style}");
+        let (table_h, span_w, x, nested_w, nested_h) = page("collapse");
+        let (visible_table_h, visible_span_w, visible_x, _, visible_nested_h) = page("visible");
+        assert!(span_w < visible_span_w, "{case}");
+        assert_eq!(nested_w, width, "{case}");
+        assert_eq!(
+            (x, nested_h, table_h),
+            (visible_x, visible_nested_h, visible_table_h),
+            "{case}"
+        );
+    }
+}
+
+/// A table in a cell of a collapsed column keeps the column's width, so the row it is in does
+/// not grow from it.
+#[test]
+fn a_nested_table_in_a_collapsed_column_does_not_make_its_row_taller() {
+    let (layers, [table, nested]) = lay_out(
+        &format!(
+            r#"<html><body style="margin: 0"><table id="t" style="border-spacing: 0">
+              <col><col style="visibility: collapse">
+              <tr><td style="padding: 0"><div style="width: 50px; height: 5px"></div></td>
+                <td style="padding: 0"><div style="width: 150px; height: 1px"></div>
+                  <table id="n" style="border-spacing: 0; width: 100%"><tr><td style="padding: 0">{WRAPS_BELOW_120PX}</td></tr></table>
+                </td></tr>
+            </table></body></html>"#
+        ),
+        ["t", "n"],
+    );
+    assert_eq!(border_box(&layers, nested).width, 150.0);
+    assert_eq!(border_box(&layers, table).height, 11.0);
+}
+
 /// A cell spanning a collapsed column is the containing block of its absolutely positioned
 /// children at the size it had with every column visible: `right: 0` puts the box at that
 /// right edge, out past the cell's clip (css-tables-3 §4.2).

@@ -67,7 +67,7 @@ pub fn paint_clips(tree: &LayoutTree) -> HashMap<LayoutElementId, Rect> {
         // box, and one left with no visible track paints nothing (css-tables-3 §5.4.1).
         let b = el.box_model.border_box;
         let (shape, cell_clip) = match el.cell_clip {
-            Some(CellClip::Whole) => (and(shape, Some(Rect::new(b.x, b.y, 0.0, 0.0))), None),
+            Some(CellClip::Whole { .. }) => (and(shape, Some(Rect::new(b.x, b.y, 0.0, 0.0))), None),
             Some(CellClip::Content { .. }) => (shape, Some(b)),
             None => (shape, None),
         };

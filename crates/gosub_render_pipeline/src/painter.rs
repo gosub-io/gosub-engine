@@ -961,7 +961,7 @@ impl Painter {
                         continue;
                     };
                     // A cell with no visible track left paints none of its borders.
-                    if cell.cell_clip == Some(gosub_lattice::CellClip::Whole) {
+                    if matches!(cell.cell_clip, Some(gosub_lattice::CellClip::Whole { .. })) {
                         continue;
                     }
                     let border_box = cell.box_model.border_box;

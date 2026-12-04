@@ -867,10 +867,10 @@ fn place_cell<T: TableTree>(
         let paint = edges.paint(col_x, col_widths, row_y, row_heights, cell.col, cell.row);
         tree.set_collapsed_cell_paint(cell.node, paint);
     }
+    let laid_out = Size::new(laid_out_width, laid_out_height);
     if !any_col || !any_row {
-        tree.set_cell_clip(cell.node, CellClip::Whole);
+        tree.set_cell_clip(cell.node, CellClip::Whole { laid_out });
     } else if !all_cols || !all_rows {
-        let laid_out = Size::new(laid_out_width, laid_out_height);
         tree.set_cell_clip(cell.node, CellClip::Content { laid_out });
     }
 }
