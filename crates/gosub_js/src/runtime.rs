@@ -215,6 +215,9 @@ pub trait Scope<'s, R: Runtime> {
     fn keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
     /// `key in object`.
     fn has(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
+    /// `Object.hasOwn(object, key)`: an own property, enumerable or not. A proxy's traps
+    /// run, so it can throw.
+    fn has_own(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
     /// `delete object[key]`; false when the property could not be deleted.
     fn delete(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
     /// Defines a data property, as `Object.defineProperty` with a value would.

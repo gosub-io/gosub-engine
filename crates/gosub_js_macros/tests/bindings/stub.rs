@@ -350,6 +350,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(false)
     }
 
+    fn has_own(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
+        Ok(false)
+    }
+
     fn delete(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
         Ok(true)
     }

@@ -320,6 +320,17 @@ fn check_objects<R: Runtime>() {
         s.define(object, "hidden", one, hidden).unwrap();
         check!(s, "!Object.keys(obj).includes('hidden') && obj.hidden === 1");
 
+        // has_own: an own property, enumerable or not, and not the prototype's
+        assert!(s.has_own(object, "a").unwrap() && s.has_own(object, "hidden").unwrap());
+        assert!(!s.has_own(object, "toString").unwrap() && !s.has_own(object, "b").unwrap());
+        let trap = eval::<R>(
+            s,
+            "new Proxy({}, { getOwnPropertyDescriptor() { throw new RangeError('trap') } })",
+        );
+        let trap = s.as_object(trap).unwrap();
+        let result = s.try_catch(|s| s.has_own(trap, "a"));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError")));
+
         // delete
         assert!(s.delete(object, "a").unwrap());
         assert!(!s.has(object, "a").unwrap());

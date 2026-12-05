@@ -315,6 +315,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         self.check(has)
     }
 
+    fn has_own(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
+        let key = self.key(key)?;
+        let has = object.has_own_property(&self.0, key.into());
+        self.check(has)
+    }
+
     fn delete(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
         let key = self.key(key)?;
         let deleted = object.delete(&self.0, key.into());

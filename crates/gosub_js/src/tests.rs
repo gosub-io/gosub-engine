@@ -222,6 +222,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn has(&mut self, _: Handle, _: &str) -> JsResult<bool> {
         unused!()
     }
+    fn has_own(&mut self, _: Handle, _: &str) -> JsResult<bool> {
+        unused!()
+    }
     fn delete(&mut self, _: Handle, _: &str) -> JsResult<bool> {
         unused!()
     }
