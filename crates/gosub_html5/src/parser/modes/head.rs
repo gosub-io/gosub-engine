@@ -16,8 +16,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let mut anything_else = false;
 
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
                 return;
             }
@@ -208,8 +212,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 self.pop_check("noscript");
                 self.insertion_mode = InsertionMode::InHead;
             }
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
                 return;
             }
@@ -259,8 +267,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let mut anything_else = false;
 
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
                 return;
             }

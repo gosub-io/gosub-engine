@@ -1,3 +1,4 @@
+pub mod affine;
 pub mod config;
 pub mod css3;
 pub mod document;

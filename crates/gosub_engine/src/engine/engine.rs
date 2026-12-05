@@ -3346,6 +3346,132 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// Serves `head` and the first 300 KiB of a 1 MiB body, holds the rest back, and sends
+    /// the request path when the client lets go of that connection. A tab that shows a page
+    /// also asks for `/favicon.ico`, so a close is only known by its path.
+    async fn serve_held_back(head: &'static str) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\n{head}Content-Length: 1048576\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&b"<r/>".repeat(75 * 1024)).await;
+                    let _ = stream.read(&mut buf).await;
+                    let _ = closed_tx.send(path);
+                });
+            }
+        });
+        (port, closed_rx)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Ending {
+        Page,
+        Download,
+        Failed,
+    }
+
+    /// How a navigation to `url` ends. With `closed`, also waits (with the zone still open,
+    /// so closing it does not end the transfer) until the server sees the connection for
+    /// `url`'s path let go.
+    async fn navigation_ending(
+        engine: &mut GosubEngine,
+        max_document_bytes: usize,
+        url: String,
+        closed: Option<&mut tokio::sync::mpsc::UnboundedReceiver<String>>,
+    ) -> Ending {
+        use crate::events::NavigationEvent;
+        use crate::Setting;
+        let mut events = engine.subscribe_events();
+        engine
+            .settings()
+            .set("net.document.max_bytes", Setting::UInt(max_document_bytes))
+            .expect("set limit");
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let path = url::Url::parse(&url).expect("url").path().to_string();
+        tab.navigate(url).await.expect("navigate");
+        let ending = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        tab_id,
+                        event: NavigationEvent::Finished { .. },
+                    }) if tab_id == tab.tab_id => return Ending::Page,
+                    Ok(EngineEvent::DownloadRequested { tab_id, .. }) if tab_id == tab.tab_id => {
+                        return Ending::Download
+                    }
+                    Ok(EngineEvent::Navigation {
+                        tab_id,
+                        event: NavigationEvent::Failed { .. },
+                    }) if tab_id == tab.tab_id => return Ending::Failed,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the navigation did not end");
+        if let Some(closed) = closed {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while closed.recv().await.is_some_and(|seen| seen != path) {}
+            })
+            .await
+            .expect("the transfer went on past the limit");
+        }
+        engine.close_zone(zone).await;
+        ending
+    }
+
+    /// An XML, JSON or text response larger than `net.document.max_bytes` shows as text, and
+    /// the part past the limit is not fetched: the connection is let go.
+    #[tokio::test]
+    async fn a_text_view_over_the_document_limit_finishes_and_stops_its_transfer() {
+        let mut engine = engine_with_max_zones(1);
+        let _join = tokio::spawn(engine.start().expect("start"));
+        for head in [
+            "Content-Type: application/xml\r\n",
+            "Content-Type: application/rss+xml\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Type: application/json\r\n",
+        ] {
+            let (port, mut closed_rx) = serve_held_back(head).await;
+            let url = format!("http://127.0.0.1:{port}/feed");
+            let ending = navigation_ending(&mut engine, 4096, url, Some(&mut closed_rx)).await;
+            assert_eq!(ending, Ending::Page, "{head}");
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// An XHTML or XML attachment is offered as a download, not shown.
+    #[tokio::test]
+    async fn an_xhtml_or_xml_attachment_is_offered_as_a_download() {
+        let mut engine = engine_with_max_zones(1);
+        let _join = tokio::spawn(engine.start().expect("start"));
+        for head in [
+            "Content-Type: application/xhtml+xml\r\nContent-Disposition: attachment\r\n",
+            "Content-Type: application/xml\r\nContent-Disposition: attachment; filename=\"a.xml\"\r\n",
+        ] {
+            let (port, _closed_rx) = serve_held_back(head).await;
+            let url = format!("http://127.0.0.1:{port}/a");
+            assert_eq!(
+                navigation_ending(&mut engine, 4096, url, None).await,
+                Ending::Download,
+                "{head}"
+            );
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A navigation has no deadline for its whole body: a download that takes longer than
     /// `net.timeout.body_secs` is still offered, as long as it keeps arriving.
     #[tokio::test]
@@ -4829,6 +4955,856 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A server for the source-fetch tests. `/set` sets a `Strict` and a `Lax` cookie, `/given`
+    /// sets a `Lax` one, `/redirect` answers 302 to `/page`, `/slow` the same after 1.5 s,
+    /// `/away?to=<url>` 302 to `<url>`, `/cached` a page fresh for ten minutes,
+    /// `/missing` 404 with a body, `/big` a 4 KiB body, anything else `page`. Records each
+    /// request's path and `Cookie` header.
+    async fn source_site(page: &'static str) -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+        use cow_utils::CowUtils;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).cow_to_ascii_lowercase().into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let cookie = request
+                        .lines()
+                        .find_map(|l| l.strip_prefix("cookie: "))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    log.lock().push((path.clone(), cookie));
+                    if path == "/slow" {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                    let (status, extra, body) = match path.as_str() {
+                        "/redirect" | "/slow" => ("302 Found", "Location: /page\r\n".to_string(), String::new()),
+                        p if p.starts_with("/away?to=") => (
+                            "302 Found",
+                            format!("Location: {}\r\n", &path["/away?to=".len()..]),
+                            String::new(),
+                        ),
+                        "/cached" => (
+                            "200 OK",
+                            "Cache-Control: max-age=600\r\n".to_string(),
+                            "<html><body>cached</body></html>".to_string(),
+                        ),
+                        "/given" => (
+                            "200 OK",
+                            "Set-Cookie: given=1; SameSite=Lax; Path=/\r\n".to_string(),
+                            "<html><body>given</body></html>".to_string(),
+                        ),
+                        "/set" => (
+                            "200 OK",
+                            "Set-Cookie: strict=1; SameSite=Strict; Path=/\r\n\
+                             Set-Cookie: lax=1; SameSite=Lax; Path=/\r\n"
+                                .to_string(),
+                            "<html><body>set</body></html>".to_string(),
+                        ),
+                        "/missing" => (
+                            "404 Not Found",
+                            String::new(),
+                            "<html><body>gone</body></html>".to_string(),
+                        ),
+                        "/big" => ("200 OK", String::new(), "x".repeat(4096)),
+                        _ => ("200 OK", String::new(), page.to_string()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Sends `FetchSource` and waits for its answer. Fails the test on a navigation starting or
+    /// making progress in between, or on download progress: a source fetch must show up as
+    /// neither.
+    async fn fetch_source(
+        tab: &crate::tab::TabHandle,
+        events: &mut broadcast::Receiver<EngineEvent>,
+        url: &str,
+        token: u64,
+    ) -> Result<crate::events::SourceBody, String> {
+        refetch_source(tab, events, url, token, None).await
+    }
+
+    /// [`fetch_source`] with a `reload` mode.
+    async fn refetch_source(
+        tab: &crate::tab::TabHandle,
+        events: &mut broadcast::Receiver<EngineEvent>,
+        url: &str,
+        token: u64,
+        reload: Option<bool>,
+    ) -> Result<crate::events::SourceBody, String> {
+        use crate::events::{SourceToken, TabCommand};
+        tab.send(TabCommand::FetchSource {
+            url: url.to_string(),
+            token: SourceToken(token),
+            reload,
+        })
+        .await
+        .expect("send");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::SourceFetched {
+                        token: SourceToken(t),
+                        result,
+                        ..
+                    }) if t == token => return result,
+                    Ok(
+                        ev @ (EngineEvent::Navigation {
+                            event:
+                                crate::events::NavigationEvent::Started { .. }
+                                | crate::events::NavigationEvent::Progress { .. },
+                            ..
+                        }
+                        | EngineEvent::DownloadProgress { .. }),
+                    ) => panic!("a source fetch showed up as {ev:?}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no SourceFetched")
+    }
+
+    /// The source of a page on another site is fetched as the user's own navigation to it
+    /// would be: both `SameSite` cookies go along, and the HTML comes back although it is of
+    /// another origin than the page the tab shows. The tab stays on that page.
+    #[tokio::test]
+    async fn a_source_fetch_is_the_users_own_request() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>logged in</body></html>").await;
+        let (other_port, _) = source_site("<html><head><title>other</title></head></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{site_port}/set"))
+            .await
+            .expect("set");
+        assert!(wait_for(&mut events, finished).await, "the cookie page never finished");
+        let other = format!("http://localhost:{other_port}/");
+        tab.navigate(other.clone()).await.expect("other");
+        assert!(wait_for(&mut events, finished).await, "the other site never finished");
+        let back = tab.can_go_back();
+        let title = tab.title();
+        let security = tab.security();
+
+        let source = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{site_port}/page"), 1)
+            .await
+            .expect("fetched");
+        assert_eq!(source.status, 200);
+        assert_eq!(&source.body[..], b"<html><body>logged in</body></html>");
+        let cookie = site_seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the page was asked for");
+        assert!(cookie.contains("strict=1"), "no Strict cookie: {cookie:?}");
+        assert!(cookie.contains("lax=1"), "no Lax cookie: {cookie:?}");
+
+        assert_eq!(tab.url().map(|u| u.to_string()), Some(other));
+        assert_eq!(tab.can_go_back(), back);
+        assert_eq!(tab.title(), title);
+        assert!(match (tab.security(), security) {
+            (Some(now), Some(before)) => Arc::ptr_eq(&now, &before),
+            (now, before) => now.is_none() && before.is_none(),
+        });
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Cookies follow a redirect within the site, and a tab that never loaded a page sends them
+    /// too: the source of a page is asked for as typing its URL into a new tab would ask.
+    #[tokio::test]
+    async fn a_source_fetch_on_a_new_tab_follows_a_redirect_with_the_cookies() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("<html><body>after</body></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let setter = zone.tab_builder().create().await.expect("tab");
+        setter
+            .navigate(format!("http://127.0.0.1:{port}/set"))
+            .await
+            .expect("set");
+        assert!(wait_for(&mut events, finished).await, "the cookie page never finished");
+
+        let fresh = zone.tab_builder().create().await.expect("tab");
+        let source = fetch_source(&fresh, &mut events, &format!("http://127.0.0.1:{port}/redirect"), 1)
+            .await
+            .expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>after</body></html>");
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the redirect was followed");
+        assert!(cookie.contains("strict=1") && cookie.contains("lax=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A redirect to another site keeps the `Lax` cookies a navigation keeps (a cross-site
+    /// top-level GET), and drops the `Strict` ones.
+    #[tokio::test]
+    async fn a_source_fetch_redirected_from_another_site_is_judged_as_a_navigation() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>landed</body></html>").await;
+        let (other_port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{site_port}/set"))
+            .await
+            .expect("set");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let url = format!("http://localhost:{other_port}/away?to=http://127.0.0.1:{site_port}/page");
+        let source = fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>landed</body></html>");
+        let cookie = site_seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the redirect was followed");
+        assert!(cookie.contains("lax=1"), "{cookie:?}");
+        assert!(!cookie.contains("strict=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The source of a page the tab just loaded comes from the cache the load filled: a source
+    /// fetch shares the user's navigation's cache partition.
+    #[tokio::test]
+    async fn a_source_fetch_is_served_from_the_navigations_cache() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let url = format!("http://127.0.0.1:{port}/cached");
+        tab.navigate(url.clone()).await.expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let source = fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<html><body>cached</body></html>");
+        let asked = seen.lock().iter().filter(|(p, _)| p == "/cached").count();
+        assert_eq!(asked, 1, "the server was asked again");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A reload of a source view asks the server again, as a reload of the page does, though
+    /// the first look came from the cache.
+    #[tokio::test]
+    async fn a_reloaded_source_fetch_goes_past_the_cache() {
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let url = format!("http://127.0.0.1:{port}/cached");
+        let asked = || seen.lock().iter().filter(|(p, _)| p == "/cached").count();
+
+        fetch_source(&tab, &mut events, &url, 1).await.expect("fetched");
+        fetch_source(&tab, &mut events, &url, 2).await.expect("fetched");
+        assert_eq!(asked(), 1, "a second look is served from the cache");
+        refetch_source(&tab, &mut events, &url, 3, Some(false))
+            .await
+            .expect("reloaded");
+        assert_eq!(asked(), 2, "a reload revalidates");
+        refetch_source(&tab, &mut events, &url, 4, Some(true))
+            .await
+            .expect("reloaded");
+        assert_eq!(asked(), 3, "a reload ignoring the cache fetches again");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A `data:` URL is its own source.
+    #[tokio::test]
+    async fn a_source_fetch_reads_a_data_url() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let source = fetch_source(&tab, &mut events, "data:text/html,%3Cp%3Ehi%3C%2Fp%3E", 1)
+            .await
+            .expect("fetched");
+        assert_eq!(&source.body[..], b"<p>hi</p>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The engine's own protocols build their pages; a source view shows none of them, and
+    /// the server is never asked. (Loopback is out of their reach here anyway, so the error
+    /// says which refusal it was.)
+    #[tokio::test]
+    async fn a_source_fetch_of_another_scheme_is_refused_unasked() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = stream.write_all(b"iA menu line\t\t\t\r\n.\r\n").await;
+            }
+        });
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        for (token, url) in [
+            (1, format!("gopher://127.0.0.1:{port}/")),
+            (2, format!("finger://127.0.0.1:{port}/x")),
+        ] {
+            let refused = fetch_source(&tab, &mut events, &url, token).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with("no source to show")),
+                "{url}: {refused:?}"
+            );
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What a source fetch records for its loads goes with it: a tab's record of its page's
+    /// loads is not crowded out by source views.
+    #[tokio::test]
+    async fn a_source_fetch_leaves_no_record_behind() {
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let context = engine.context.clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        for token in 1..=3 {
+            fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/page"), token)
+                .await
+                .expect("fetched");
+        }
+        let sources = || {
+            context.tab_identities.get(tab.tab_id).map_or(0, |identity| {
+                identity
+                    .documents
+                    .iter()
+                    .filter(|(r, _)| matches!(r, crate::net::req_ref_tracker::RequestReference::Source(_)))
+                    .count()
+            })
+        };
+        for _ in 0..100 {
+            if sources() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sources(), 0);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A cookie the response sets is kept, as a navigation's would be.
+    #[tokio::test]
+    async fn a_source_fetch_keeps_the_cookies_it_is_given() {
+        use crate::events::NavigationEvent;
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/given"), 1)
+            .await
+            .expect("fetched");
+        tab.navigate(format!("http://127.0.0.1:{port}/after"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/after")
+            .map(|(_, c)| c.clone())
+            .expect("asked");
+        assert!(cookie.contains("given=1"), "{cookie:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Under a jar that blocks third-party cookies, a source fetch is judged by its own URL, as
+    /// the user's navigation to it is, not by the page the tab shows: it gets the cookies that
+    /// navigation gets.
+    #[tokio::test]
+    async fn a_source_fetch_is_first_party_to_itself_under_a_third_party_block() {
+        use crate::events::NavigationEvent;
+        let (site_port, site_seen) = source_site("<html><body>logged in</body></html>").await;
+        let (other_port, _) = source_site("<html><body>other</body></html>").await;
+        let finished = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut services = services();
+        services.cookie_jar = Some(
+            crate::cookies::DefaultCookieJar::new()
+                .with_policy(crate::ThirdPartyCookiePolicy::Block)
+                .into(),
+        );
+        let mut zone = engine.zone_builder().services(services).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let other = format!("http://localhost:{other_port}/");
+        for url in [
+            format!("http://127.0.0.1:{site_port}/set"),
+            other.clone(),
+            format!("http://127.0.0.1:{site_port}/navigated"),
+            other,
+        ] {
+            tab.navigate(url).await.expect("navigate");
+            assert!(wait_for(&mut events, finished).await, "a page never finished");
+        }
+
+        fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{site_port}/page"), 1)
+            .await
+            .expect("fetched");
+        let cookie_at = |path: &str| {
+            site_seen
+                .lock()
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, c)| c.clone())
+                .expect("asked")
+        };
+        let navigated = cookie_at("/navigated");
+        assert!(
+            navigated.contains("strict=1"),
+            "the navigation itself got {navigated:?}"
+        );
+        assert_eq!(cookie_at("/page"), navigated);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Tokens are the embedder's and need only be unique per tab: two fetches in flight under
+    /// one token, in two tabs, each keep their own cookies all the way through a redirect.
+    #[tokio::test]
+    async fn source_fetches_under_one_token_in_two_tabs_stay_apart() {
+        use crate::events::{NavigationEvent, SourceToken, TabCommand};
+        let (port, seen) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let first = zone.tab_builder().create().await.expect("tab");
+        let second = zone.tab_builder().create().await.expect("tab");
+        first
+            .navigate(format!("http://127.0.0.1:{port}/set"))
+            .await
+            .expect("set");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let fetch = |path: &str| TabCommand::FetchSource {
+            url: format!("http://127.0.0.1:{port}{path}"),
+            token: SourceToken(7),
+            reload: None,
+        };
+        first.send(fetch("/slow")).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        second.send(fetch("/quick")).await.expect("send");
+        let answered = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut answers = 0;
+            while answers < 2 {
+                if let Ok(EngineEvent::SourceFetched { result, .. }) = events.recv().await {
+                    assert!(result.is_ok(), "{result:?}");
+                    answers += 1;
+                }
+            }
+        })
+        .await;
+        assert!(answered.is_ok(), "both fetches were not answered");
+        let cookie = seen
+            .lock()
+            .iter()
+            .find(|(p, _)| p == "/page")
+            .map(|(_, c)| c.clone())
+            .expect("the slow redirect was followed");
+        assert!(
+            cookie.contains("strict=1"),
+            "the redirected hop lost its cookies: {cookie:?}"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Zoomed in, an invalid control in the layout viewport but off screen is brought on screen:
+    /// the visual viewport moves (the layout viewport with what is left), and the box sent is
+    /// inside the part on screen.
+    #[tokio::test]
+    async fn an_invalid_control_off_screen_when_zoomed_in_is_brought_on_screen() {
+        zoomed_invalid_report_is_on_screen("margin:1870px 0 0 700px", false).await;
+    }
+
+    /// The same for a fixed control: it belongs to the layout viewport, so the visual viewport
+    /// pans to it, and the layout viewport stays where it is, though the control is too near its
+    /// bottom to be brought to the middle.
+    #[tokio::test]
+    async fn a_fixed_invalid_control_off_screen_when_zoomed_in_is_panned_to() {
+        zoomed_invalid_report_is_on_screen("position:fixed;left:700px;top:2080px", true).await;
+    }
+
+    /// Pinch a phone-sized tab to twice its fitting scale about the middle, press Enter in a
+    /// form whose required field is placed by `place`, and check the report is on screen. With
+    /// `unscrolled`, also check the layout viewport did not scroll: a link at page y 1100 to 1200
+    /// is still at layout-viewport y 1150.
+    async fn zoomed_invalid_report_is_on_screen(place: &str, unscrolled: bool) {
+        use crate::events::{Modifiers, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let place = place.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let place = place.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let field = "display:block;box-sizing:border-box;margin:0;width:200px;height:30px";
+                    let body = format!(
+                        "<html><body style='margin:0'><form action='/go'><input name='q' autofocus style='{field}'><input name='r' required style='{field};{place}'><button>go</button></form><a href='/still' style='position:absolute;left:0;top:1100px;width:980px;height:100px'>still</a><div style='height:5000px'></div></body></html>"
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let backend = TileCompositingBackend {
+            inner: NullBackend::new(),
+            views: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        };
+        let settings = EngineConfig::builder().max_zones(1).build().unwrap();
+        let mut engine: GosubEngine<crate::html::DefaultRenderConfig<TileCompositingBackend>> = GosubEngine::new(
+            Some(settings),
+            Arc::new(backend),
+            Arc::new(DefaultCompositor::default()),
+        );
+        engine
+            .settings()
+            .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
+            .expect("the setting is known");
+        let mut event_rx = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 360,
+            height: 780,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::PageScaleChanged { layout_width: 980, .. }
+            ))
+            .await,
+            "no PageScaleChanged for a 980px layout"
+        );
+        // Twice the fitting scale about the middle: a control at (700, 1870) or (700, 2080) is in
+        // the layout viewport (980 x 2123) but not on screen (offset 245, 531, size 490 x 1062).
+        tab.send(TabCommand::PinchZoom {
+            focus_x: 180.0,
+            focus_y: 390.0,
+            factor: 2.0,
+        })
+        .await
+        .expect("pinch");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::VisualViewportChanged { .. }
+            ))
+            .await,
+            "no VisualViewportChanged for the pinch"
+        );
+        let mut visual = None;
+        let mut report = None;
+        for _ in 0..40 {
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            let seen = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    match event_rx.recv().await {
+                        Ok(EngineEvent::VisualViewportChanged {
+                            offset_x,
+                            offset_y,
+                            width,
+                            height,
+                            ..
+                        }) => visual = Some((offset_x, offset_y, width, height)),
+                        Ok(EngineEvent::FormInvalid {
+                            x, y, width, height, ..
+                        }) => return Some((f64::from(x), f64::from(y), f64::from(width), f64::from(height))),
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            if let Ok(Some(seen)) = seen {
+                report = Some(seen);
+                break;
+            }
+        }
+        let (x, y, width, height) = report.expect("no FormInvalid");
+        let (ox, oy, vw, vh) = visual.expect("the visual viewport did not move");
+        assert_eq!((width, height), (200.0, 30.0), "the whole control is on screen");
+        assert!(
+            x >= ox && y >= oy && x + width <= ox + vw && y + height <= oy + vh,
+            "({x}, {y}) is not inside the visual viewport at ({ox}, {oy}), {vw} x {vh}"
+        );
+        if unscrolled {
+            use crate::events::HitTestToken;
+            let scale = 360.0 / vw;
+            tab.send(TabCommand::QueryHitTest {
+                x: ((600.0 - ox) * scale) as f32,
+                y: ((1150.0 - oy) * scale) as f32,
+                token: HitTestToken(7),
+            })
+            .await
+            .expect("hit test");
+            let link = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(EngineEvent::HitTestResult { hit, .. }) = event_rx.recv().await {
+                        return hit.link_url;
+                    }
+                }
+            })
+            .await
+            .expect("no HitTestResult");
+            assert_eq!(
+                link.as_deref(),
+                Some(format!("http://127.0.0.1:{port}/still").as_str()),
+                "the layout viewport scrolled"
+            );
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A 404 still has a source: the status and its body come back, for the embedder to judge.
+    #[tokio::test]
+    async fn a_source_fetch_answers_an_error_status_with_its_body() {
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let source = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/missing"), 2)
+            .await
+            .expect("fetched");
+        assert_eq!(source.status, 404);
+        assert_eq!(&source.body[..], b"<html><body>gone</body></html>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What cannot be fetched is answered, not dropped: an embedder waiting on the token
+    /// would otherwise wait for good.
+    #[tokio::test]
+    async fn a_source_fetch_that_cannot_be_made_is_an_error() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let invalid = fetch_source(&tab, &mut events, "not a url", 3).await;
+        assert!(invalid.is_err_and(|e| e.contains("invalid URL")));
+        let refused = fetch_source(&tab, &mut events, "ftp://127.0.0.1/", 4).await;
+        assert!(refused.is_err(), "ftp came back as {refused:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The body is held to `net.document.max_bytes`, and a larger one is refused rather than
+    /// cut off: a source view that silently ends early would mislead.
+    #[tokio::test]
+    async fn a_source_fetch_over_the_document_limit_is_an_error() {
+        use gosub_config::settings::Setting;
+        let (port, _) = source_site("").await;
+        let mut engine = engine_with_max_zones(1);
+        engine
+            .settings()
+            .set("net.document.max_bytes", Setting::UInt(1024))
+            .expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let big = fetch_source(&tab, &mut events, &format!("http://127.0.0.1:{port}/big"), 5).await;
+        assert!(big.is_err(), "4 KiB came back under a 1 KiB limit");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A local file is read the way a typed `file:` URL is, from any page: save-link-as refuses
+    /// one from an http page, a source fetch does not.
+    #[tokio::test]
+    async fn a_source_fetch_reads_a_local_file() {
+        use crate::events::NavigationEvent;
+        let (port, _) = source_site("<html><body>web</body></html>").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.html");
+        std::fs::write(&path, "<p>local</p>").unwrap();
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut events, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+
+        let url = url::Url::from_file_path(&path).unwrap();
+        let source = fetch_source(&tab, &mut events, url.as_str(), 6).await.expect("fetched");
+        assert_eq!(&source.body[..], b"<p>local</p>");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// With `net.file.enabled` off a local file is refused here too.
+    #[tokio::test]
+    async fn a_source_fetch_of_a_file_follows_the_file_switch() {
+        use gosub_config::settings::Setting;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.html");
+        std::fs::write(&path, "<p>local</p>").unwrap();
+        let mut engine = engine_with_max_zones(1);
+        engine
+            .settings()
+            .set("net.file.enabled", Setting::Bool(false))
+            .expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let url = url::Url::from_file_path(&path).unwrap();
+        let refused = fetch_source(&tab, &mut events, url.as_str(), 7).await;
+        assert!(refused.is_err(), "read with file: off: {refused:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// `SameSite` end to end, judged by who asked: `localhost` and `127.0.0.1`
     /// are different sites. The user's own navigation to the cookie site sends
     /// both cookies; a link on the other site sends `Lax` only; an image the
@@ -5802,6 +6778,1029 @@ mod tests {
         assert!(opened.is_err(), "Enter on a page's gosub: link navigated: {opened:?}");
     }
 
+    /// A server for the history-restore tests: every page is 5000 px tall, `/form` has a POST
+    /// form with an autofocused field, and each request is recorded as "METHOD /path".
+    async fn history_site() -> (u16, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut words = req.split_whitespace();
+                    let (Some(method), Some(path)) = (words.next(), words.next()) else {
+                        return;
+                    };
+                    if path == "/favicon.ico" {
+                        return;
+                    }
+                    seen.lock().push(format!("{method} {path}"));
+                    if path == "/slow" {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                    if path == "/nocontent" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if method == "POST" && path == "/dl" {
+                        let body = "<html><body>a receipt</body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=receipt.html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                        return;
+                    }
+                    if method == "POST" && path == "/sp" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 303 See Other\r\nLocation: /sp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if method == "POST" && path == "/keep" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /kept\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    if method == "POST" && path == "/prg" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 303 See Other\r\nLocation: /thanks\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let form = |action: &str| {
+                        format!("<html><body><form action=\"{action}\" method=\"post\"><input name=\"q\" autofocus></form></body></html>")
+                    };
+                    let body = if path == "/form" {
+                        form("/sent")
+                    } else if path == "/prgform" {
+                        form("/prg")
+                    } else if path == "/selfform" {
+                        form("/selfform")
+                    } else if path == "/sp" {
+                        form("/sp")
+                    } else if path == "/keepform" {
+                        form("/keep")
+                    } else if path == "/dlform" {
+                        form("/dl")
+                    } else {
+                        format!("<html><head><title>{path}</title></head><body style=\"height:5000px\">{path}</body></html>")
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Type into the autofocused field and press Enter until a navigation finishes at `want`.
+    async fn submit_form(
+        tab: &crate::tab::TabHandle,
+        events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+        want: &str,
+    ) {
+        use crate::events::{Modifiers, TabCommand};
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tab.send(TabCommand::TextInput { text: "x".into() })
+                .await
+                .expect("text");
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            if tokio::time::timeout(Duration::from_millis(500), finished_url(events))
+                .await
+                .is_ok_and(|url| url == want)
+            {
+                return;
+            }
+        }
+        panic!("the form was not submitted to {want}");
+    }
+
+    /// A tab that lays out and draws, so scroll offsets are real.
+    async fn drawing_tab(zone: &mut crate::zone::Zone) -> crate::tab::TabHandle {
+        use crate::events::TabCommand;
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab
+    }
+
+    /// Wait for the next finished navigation and return its URL.
+    async fn finished_url(events: &mut broadcast::Receiver<EngineEvent>) -> String {
+        use crate::events::NavigationEvent;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { url, .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return url.to_string();
+                }
+            }
+        })
+        .await
+        .expect("no navigation finished")
+    }
+
+    /// Poll `tab.history()` until the current entry's scroll is `want`.
+    async fn current_scroll_becomes(tab: &crate::tab::TabHandle, want: (i32, i32)) -> (i32, i32) {
+        let mut seen = (0, 0);
+        for _ in 0..200 {
+            let history = tab.history();
+            seen = history.current_entry().map(|e| e.scroll).unwrap_or_default();
+            if seen == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        seen
+    }
+
+    /// A history saved from one tab and restored in another lands on the same entry at its
+    /// scroll offset, and back and forward walk the saved tree. The shown page's offset is
+    /// saved without leaving it.
+    #[tokio::test]
+    async fn a_restored_history_lands_on_its_entry_and_walks_the_saved_tree() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let first = drawing_tab(&mut zone).await;
+        for p in ["a", "b", "c"] {
+            first.navigate(page(p)).await.expect("navigate");
+            assert_eq!(finished_url(&mut events).await, page(p));
+        }
+        first.go_back().await.expect("back");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        first.set_scroll(0, 700).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&first, (0, 700)).await, (0, 700));
+        let saved = first.history();
+
+        let second = drawing_tab(&mut zone).await;
+        seen.lock().clear();
+        second
+            .send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        assert_eq!(current_scroll_becomes(&second, (0, 700)).await, (0, 700));
+        assert!(second.can_go_back() && second.can_go_forward());
+
+        second.go_back().await.expect("back");
+        assert_eq!(finished_url(&mut events).await, page("a"));
+        second.go_forward().await.expect("forward");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        second.go_forward().await.expect("forward");
+        assert_eq!(finished_url(&mut events).await, page("c"));
+        assert_eq!(*seen.lock(), ["GET /b", "GET /a", "GET /b", "GET /c"]);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A POST answered with a redirect (Post/Redirect/Get) ends on a page fetched with GET: it
+    /// is an ordinary entry, and a restored tab goes back to it.
+    #[tokio::test]
+    async fn a_post_redirected_to_a_get_leaves_an_ordinary_entry() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("prgform")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("prgform"));
+        submit_form(&tab, &mut events, &page("thanks")).await;
+        assert!(seen.lock().contains(&"POST /prg".to_string()));
+        let saved = tab.history();
+        assert!(saved.current_entry().is_some_and(|e| !e.post), "{saved:?}");
+
+        let restored = drawing_tab(&mut zone).await;
+        restored
+            .send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("thanks"));
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What marks an entry is the method its document was fetched with, not where the redirects
+    /// went: a POST sent back to its own address with a 303 is a GET of it, a POST a 307 sends
+    /// on is still a POST.
+    #[tokio::test]
+    async fn a_redirect_marks_an_entry_by_the_method_it_leaves() {
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("sp")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("sp"));
+        submit_form(&tab, &mut events, &page("sp")).await;
+        // A copy: assert_eq! would hold the lock while it formats the message, which locks it again.
+        let requests = seen.lock().clone();
+        assert_eq!(requests.iter().filter(|r| *r == "GET /sp").count(), 2, "{requests:?}");
+        let history = tab.history();
+        assert!(history.current_entry().is_some_and(|e| !e.post), "{history:?}");
+
+        tab.navigate(page("keepform")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("keepform"));
+        submit_form(&tab, &mut events, &page("kept")).await;
+        assert!(seen.lock().contains(&"POST /kept".to_string()), "{:?}", seen.lock());
+        let history = tab.history();
+        assert!(history.current_entry().is_some_and(|e| e.post), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// An entry holds what its last fetch got: a form posting to its own address marks the
+    /// entry it replaces, and a GET of that address later clears the mark again.
+    #[tokio::test]
+    async fn an_entry_is_marked_by_the_fetch_that_last_filled_it() {
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let post = |tab: &crate::tab::TabHandle| tab.history().current_entry().map(|e| e.post);
+
+        tab.navigate(page("selfform")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("selfform"));
+        submit_form(&tab, &mut events, &page("selfform")).await;
+        assert!(seen.lock().contains(&"POST /selfform".to_string()));
+        assert_eq!(post(&tab), Some(true));
+        tab.navigate(page("selfform")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("selfform"));
+        assert_eq!(post(&tab), Some(false));
+
+        // A reload of a POST answer fetches it with GET.
+        tab.navigate(page("form")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        submit_form(&tab, &mut events, &page("sent")).await;
+        assert_eq!(post(&tab), Some(true));
+        tab.send(crate::events::TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        assert_eq!(finished_url(&mut events).await, page("sent"));
+        assert_eq!(post(&tab), Some(false));
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// While the next page loads, and before a restored offset is applied, the history keeps
+    /// the offset the entry holds rather than the 0 the tab scrolls to meanwhile.
+    #[tokio::test]
+    async fn a_saved_scroll_offset_is_not_lost_to_a_page_still_loading() {
+        use crate::events::TabCommand;
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        tab.set_scroll(0, 700).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 700)).await, (0, 700));
+        tab.navigate(page("slow")).await.expect("navigate");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let loading = tab.history();
+        assert_eq!(loading.current_entry().map(|e| e.scroll), Some((0, 700)), "{loading:?}");
+
+        // A tab that never draws never applies the restored offset; it keeps it.
+        let blind = zone.tab_builder().create().await.expect("tab");
+        blind
+            .send(TabCommand::RestoreHistory { history: loading })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(blind.history().current_entry().map(|e| e.scroll), Some((0, 700)));
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A load that fails shows an error page, whose offset is no entry's: the page left keeps
+    /// the offset it had, after a failed link and after a failed step back, until the shell
+    /// scrolls it, to the top as well.
+    #[tokio::test]
+    async fn a_failed_load_leaves_the_saved_offset() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let dead = "http://127.0.0.1:1/dead";
+        let failed = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. },
+                    ..
+                }
+            )
+        };
+        let offset_of = |history: &crate::tab::History, path: &str| {
+            (0..history.len())
+                .filter_map(|i| history.entry(crate::tab::HistoryEntryId(i)))
+                .find(|e| e.url.path() == path)
+                .map(|e| e.scroll)
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        tab.set_scroll(0, 700).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 700)).await, (0, 700));
+        tab.navigate(dead).await.expect("navigate");
+        assert!(wait_for(&mut events, failed).await, "the load did not fail");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = tab.history();
+        assert_eq!(offset_of(&history, "/b"), Some((0, 700)), "{history:?}");
+        tab.set_scroll(0, 0).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 0)).await, (0, 0));
+
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(dead).expect("url"), None);
+        saved.push(url::Url::parse(&page("b")).expect("url"), None);
+        let back = drawing_tab(&mut zone).await;
+        back.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        back.set_scroll(0, 700).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&back, (0, 700)).await, (0, 700));
+        back.go_back().await.expect("back");
+        assert!(wait_for(&mut events, failed).await, "the step back did not fail");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = back.history();
+        assert_eq!(offset_of(&history, "/b"), Some((0, 700)), "{history:?}");
+        // The shell's page for the failure stands in for the entry; /b keeps its offset.
+        back.send(TabCommand::LoadHtml {
+            html: "<html><body>offline</body></html>".into(),
+            base_url: dead.into(),
+        })
+        .await
+        .expect("error page");
+        assert_eq!(finished_url(&mut events).await, dead);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = back.history();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(offset_of(&history, "/b"), Some((0, 700)), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The shell's page standing in for `dead#x` is not the document at `dead`: going back to
+    /// `dead` fetches it (and fails again) instead of treating it as a fragment step.
+    #[tokio::test]
+    async fn a_step_from_a_stand_in_to_its_own_document_fetches() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let dead = "http://127.0.0.1:1/dead";
+        let failed = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(dead).expect("url"), None);
+        saved.push(url::Url::parse(&format!("{dead}#x")).expect("url"), None);
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert!(wait_for(&mut events, failed).await, "the restore did not fail");
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><body>offline</body></html>".into(),
+            base_url: format!("{dead}#x"),
+        })
+        .await
+        .expect("error page");
+        assert_eq!(finished_url(&mut events).await, format!("{dead}#x"));
+        tab.go_back().await.expect("back");
+        assert!(wait_for(&mut events, failed).await, "the step back did not fetch");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A history restored while the shell's page stands in for `dead` loads `dead` again: the
+    /// page shown is not the entry's document, and its scroll is not saved as the entry's.
+    #[tokio::test]
+    async fn a_history_restored_over_a_stand_in_fetches_its_entry() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let dead = "http://127.0.0.1:1/dead";
+        let failed = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. },
+                    ..
+                }
+            )
+        };
+        let saved = || {
+            let mut saved = crate::tab::History::default();
+            saved.push(url::Url::parse(dead).expect("url"), None);
+            saved
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(TabCommand::RestoreHistory { history: saved() })
+            .await
+            .expect("restore");
+        assert!(wait_for(&mut events, failed).await, "the restore did not fail");
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><body>offline</body></html>".into(),
+            base_url: dead.into(),
+        })
+        .await
+        .expect("error page");
+        assert_eq!(finished_url(&mut events).await, dead);
+        tab.send(TabCommand::RestoreHistory { history: saved() })
+            .await
+            .expect("restore");
+        assert!(wait_for(&mut events, failed).await, "the second restore did not fetch");
+        tab.set_scroll(0, 400).await.expect("scroll");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = tab.history();
+        assert_eq!(history.current_entry().map(|e| e.scroll), Some((0, 0)), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A stopped load leaves the page up: once the user scrolls it, that offset is the page's
+    /// again, for going back to it and for `history()`.
+    #[tokio::test]
+    async fn a_page_left_up_by_a_stopped_load_saves_its_scroll_again() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        tab.set_scroll(0, 700).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 700)).await, (0, 700));
+        tab.navigate(page("slow")).await.expect("navigate");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tab.send(TabCommand::CancelNavigation).await.expect("stop");
+        let ended = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. } | NavigationEvent::Cancelled { .. },
+                    ..
+                }
+            )
+        };
+        assert!(wait_for(&mut events, ended).await, "the load did not end");
+        tab.set_scroll(0, 300).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 300)).await, (0, 300));
+        assert_eq!(tab.history().current_entry().map(|e| e.scroll), Some((0, 300)));
+
+        tab.navigate(page("a")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("a"));
+        tab.go_back().await.expect("back");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 300)).await, (0, 300));
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment of a POST answer is the same document: its entry is marked too, and a
+    /// restore does not ask for it with GET.
+    #[tokio::test]
+    async fn a_fragment_of_a_post_answer_is_marked_too() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("form")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        submit_form(&tab, &mut events, &page("sent")).await;
+        tab.navigate(page("sent#x")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("sent#x"));
+        let saved = tab.history();
+        assert!(saved.current_entry().is_some_and(|e| e.post), "{saved:?}");
+
+        seen.lock().clear();
+        let restored = drawing_tab(&mut zone).await;
+        restored
+            .send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        assert_eq!(*seen.lock(), ["GET /form"]);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The shell's page for a restored load that failed stands in for the entry: the entry
+    /// keeps its offset and no second entry appears. Reload then asks for the entry again.
+    #[tokio::test]
+    async fn a_failed_restore_keeps_its_entry_under_the_error_page() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let dead = "http://127.0.0.1:1/dead";
+        let failed = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. },
+                    ..
+                }
+            )
+        };
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(&page("a")).expect("url"), None);
+        saved.push(url::Url::parse(dead).expect("url"), Some("Dead".into()));
+        saved.set_current_scroll(0, 700);
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert!(wait_for(&mut events, failed).await, "the restored load did not fail");
+        // What GTK does on every failure.
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
+            base_url: dead.into(),
+        })
+        .await
+        .expect("error page");
+        assert_eq!(finished_url(&mut events).await, dead);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let history = tab.history();
+        assert_eq!(history.len(), 2, "{history:?}");
+        let entry = history.current_entry().expect("an entry");
+        assert_eq!(
+            (entry.url.as_str(), entry.scroll, entry.title.as_deref()),
+            (dead, (0, 700), Some("Dead"))
+        );
+
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        assert!(
+            wait_for(&mut events, failed).await,
+            "the reload did not ask for the entry"
+        );
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.to_string()).as_deref(),
+            Some(dead)
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A stand-in shows the shell's page in the entry's place and leaves the entry's mark: the
+    /// entry still holds a POST answer.
+    #[tokio::test]
+    async fn a_stand_in_keeps_the_entrys_post_mark() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("form")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        submit_form(&tab, &mut events, &page("sent")).await;
+        // A failed reload of the answer, then the shell's page for it at the entry's address.
+        tab.navigate("http://127.0.0.1:1/dead").await.expect("navigate");
+        let failed = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(failed, "the load did not fail");
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><body>offline</body></html>".into(),
+            base_url: page("sent"),
+        })
+        .await
+        .expect("error page");
+        assert_eq!(finished_url(&mut events).await, page("sent"));
+        let history = tab.history();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!(history.current_entry().is_some_and(|e| e.post), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A reload of a page that never loaded asks for its entry, not for about:blank.
+    #[tokio::test]
+    async fn reloading_a_restored_tab_with_no_page_asks_for_its_entry() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let dead = "http://127.0.0.1:1/dead";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(dead).expect("url"), None);
+        let failed_at = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut events = events.resubscribe();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Failed { url, .. },
+                            ..
+                        }) = events.recv().await
+                        {
+                            return url;
+                        }
+                    }
+                })
+                .await
+                .expect("a failure")
+            }
+        };
+        // Listening before the restore: the load can fail before it is waited for.
+        let first = failed_at(&mut events);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(first.await.as_str(), dead);
+        let second = failed_at(&mut events);
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        assert_eq!(second.await.as_str(), dead);
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.to_string()).as_deref(),
+            Some(dead)
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The same with a page still up from before the restore: none of the restored entries
+    /// holds it, so a reload asks for the entry, and the entry keeps its address and title.
+    #[tokio::test]
+    async fn reloading_a_restored_tab_over_an_old_page_asks_for_its_entry() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let dead = "http://127.0.0.1:1/dead";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(dead).expect("url"), Some("Dead".into()));
+        let ended_at = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let mut events = events.resubscribe();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match events.recv().await {
+                            Ok(EngineEvent::Navigation {
+                                event: NavigationEvent::Failed { url, .. } | NavigationEvent::Finished { url, .. },
+                                ..
+                            }) => return url,
+                            _ => continue,
+                        }
+                    }
+                })
+                .await
+                .expect("an end")
+            }
+        };
+        let first = ended_at(&mut events);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(first.await.as_str(), dead);
+        let second = ended_at(&mut events);
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        assert_eq!(second.await.as_str(), dead);
+        let history = tab.history();
+        let entry = history.current_entry();
+        assert_eq!(entry.map(|e| e.url.as_str()), Some(dead), "{history:?}");
+        assert_eq!(entry.and_then(|e| e.title.as_deref()), Some("Dead"), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A restored entry at the address of the page still up is loaded, not taken for that
+    /// page: none of the restored entries holds it.
+    #[tokio::test]
+    async fn a_restored_entry_at_the_shown_address_is_loaded() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let mut saved = crate::tab::History::default();
+        saved.push(url::Url::parse(&page("b")).expect("url"), None);
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        let requests = seen.lock().clone();
+        assert_eq!(requests.iter().filter(|r| *r == "GET /b").count(), 2, "{requests:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A POST answered with a download the shell renders is a POST answer like any other.
+    #[tokio::test]
+    async fn a_rendered_post_download_is_marked() {
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("dlform")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("dlform"));
+        let mut offer = None;
+        for _ in 0..40 {
+            tab.send(crate::events::TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: crate::events::Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            let got = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    if let Ok(EngineEvent::DownloadRequested { offer, .. }) = events.recv().await {
+                        return offer;
+                    }
+                }
+            })
+            .await;
+            if let Ok(got) = got {
+                offer = Some(got);
+                break;
+            }
+        }
+        let offer = offer.unwrap_or_else(|| panic!("no download offered: {:?}", seen.lock()));
+        tab.render_download(offer).await.expect("render");
+        assert_eq!(finished_url(&mut events).await, page("dl"));
+        let history = tab.history();
+        assert!(history.current_entry().is_some_and(|e| e.post), "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A restored load that ends in place (a 204) leaves the cursor where the restore put it:
+    /// the page still shown is in none of the restored entries.
+    #[tokio::test]
+    async fn a_restored_load_that_ends_in_place_keeps_the_restored_cursor() {
+        use crate::events::TabCommand;
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let source = drawing_tab(&mut zone).await;
+        source.navigate(page("a")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("a"));
+        // A 204 makes no entry of its own; add the one a session could hold for it.
+        let mut saved = source.history();
+        saved.push(url::Url::parse(&page("nocontent")).expect("url"), None);
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("x")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("x"));
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let history = tab.history();
+        assert_eq!(
+            history.current_entry().map(|e| e.url.path().to_string()).as_deref(),
+            Some("/nocontent"),
+            "{history:?}"
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A history restored into a tab that already shows a page takes nothing from that page.
+    #[tokio::test]
+    async fn a_history_restored_over_a_page_keeps_its_own_offsets() {
+        use crate::events::TabCommand;
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let source = drawing_tab(&mut zone).await;
+        source.navigate(page("a")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("a"));
+        source.set_scroll(0, 55).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&source, (0, 55)).await, (0, 55));
+        let saved = source.history();
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("x")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("x"));
+        tab.set_scroll(0, 300).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 300)).await, (0, 300));
+        tab.send(TabCommand::RestoreHistory { history: saved })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("a"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 55)).await, (0, 55));
+        let history = tab.history();
+        assert_eq!(history.len(), 1, "{history:?}");
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The answer to a posted form is marked as one. Restored, it cannot be reached again: its
+    /// body is gone, and asking for it with GET is not what the user did. A tab restored on it
+    /// opens on the form instead, and back from a later page passes it by.
+    #[tokio::test]
+    async fn a_restored_post_answer_is_never_asked_for_again() {
+        use crate::events::TabCommand;
+        let (port, seen) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("form")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        submit_form(&tab, &mut events, &page("sent")).await;
+        assert!(seen.lock().contains(&"POST /sent".to_string()));
+        let on_answer = tab.history();
+        assert!(on_answer.current_entry().is_some_and(|e| e.post), "{on_answer:?}");
+        tab.navigate(page("after")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("after"));
+        let after = tab.history();
+
+        seen.lock().clear();
+        let restored = drawing_tab(&mut zone).await;
+        restored
+            .send(TabCommand::RestoreHistory { history: on_answer })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        assert!(!restored.can_go_forward(), "the answer is still reachable");
+
+        let walked = drawing_tab(&mut zone).await;
+        walked
+            .send(TabCommand::RestoreHistory { history: after })
+            .await
+            .expect("restore");
+        assert_eq!(finished_url(&mut events).await, page("after"));
+        walked.go_back().await.expect("back");
+        assert_eq!(finished_url(&mut events).await, page("form"));
+        assert_eq!(*seen.lock(), ["GET /form", "GET /after", "GET /form"]);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// An empty history, or one whose only page is a POST answer, loads nothing.
+    #[tokio::test]
+    async fn a_restored_history_with_nothing_to_show_loads_nothing() {
+        use crate::events::TabCommand;
+        use crate::tab::History;
+        let (port, seen) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let mut only_post = History::default();
+        let entry = only_post.push(url::Url::parse(&format!("http://127.0.0.1:{port}/sent")).unwrap(), None);
+        only_post.set_post(entry, true);
+        for history in [History::default(), only_post] {
+            tab.send(TabCommand::RestoreHistory { history }).await.expect("restore");
+        }
+        // Each restore says it ended, so a shell's spinner stops.
+        for _ in 0..2 {
+            let ended = wait_for(&mut events, |ev| {
+                matches!(
+                    ev,
+                    EngineEvent::Navigation {
+                        event: crate::events::NavigationEvent::Cancelled { .. },
+                        ..
+                    }
+                )
+            })
+            .await;
+            assert!(ended, "a restore with nothing to show did not end");
+        }
+        let loaded = tokio::time::timeout(Duration::from_millis(800), finished_url(&mut events)).await;
+        assert!(loaded.is_err(), "loaded {loaded:?}");
+        assert!(seen.lock().is_empty(), "{:?}", seen.lock());
+        assert_eq!(tab.history().len(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A restore ends the load still running as cancelled, so the shell stops its spinner,
+    /// even when the restored history has nothing to load.
+    #[tokio::test]
+    async fn a_restore_cancels_the_load_in_flight() {
+        use crate::events::{NavigationEvent, TabCommand};
+        let (port, _) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.navigate(format!("http://127.0.0.1:{port}/slow"))
+            .await
+            .expect("navigate");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tab.send(TabCommand::RestoreHistory {
+            history: crate::tab::History::default(),
+        })
+        .await
+        .expect("restore");
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Cancelled { .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(cancelled.is_ok(), "no Cancelled for the load the restore replaced");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     #[tokio::test]
     async fn session_history_back_and_forward() {
         use crate::events::NavigationEvent;
@@ -6350,6 +8349,473 @@ mod tests {
         }
     }
 
+    /// Load `html` in an 800x600 tab, press Enter in its autofocused field, and return the
+    /// `FormInvalid` that comes of it (x, y, width, height, message). A navigation fails the test.
+    async fn invalid_report_for(html: &str) -> (f32, f32, f32, f32, String) {
+        invalid_report_scrolled_to(html, 0).await
+    }
+
+    /// [`invalid_report_for`] with the page scrolled to `scroll_y` before the Enter.
+    async fn invalid_report_scrolled_to(html: &str, scroll_y: i32) -> (f32, f32, f32, f32, String) {
+        invalid_report_and_focus(html, scroll_y).await.0
+    }
+
+    /// The `FormInvalid` an Enter gives and the last `FocusChanged` (focused, editable) before
+    /// it. Nothing may navigate, also for a while after the report.
+    async fn invalid_report_and_focus(
+        html: &str,
+        scroll_y: i32,
+    ) -> ((f32, f32, f32, f32, String), Option<(bool, bool)>) {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        load_html(&tab, &mut events, html).await;
+        if scroll_y != 0 {
+            tab.send(TabCommand::SetScroll { x: 0, y: scroll_y })
+                .await
+                .expect("scroll");
+        }
+        let mut report = None;
+        for _ in 0..40 {
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            let mut focus = None;
+            let seen = tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::FormInvalid {
+                            x,
+                            y,
+                            width,
+                            height,
+                            message,
+                            ..
+                        }) => return Some((x, y, width, height, message)),
+                        Ok(EngineEvent::FocusChanged { focused, editable, .. }) => focus = Some((focused, editable)),
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Started { url, .. },
+                            ..
+                        }) => panic!("the form was submitted to {url}"),
+                        Ok(_) => continue,
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            if let Ok(Some(seen)) = seen {
+                report = Some((seen, focus));
+                break;
+            }
+        }
+        // A submission would come after the report.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) => panic!("the form was submitted to {url}"),
+                    Ok(_) => continue,
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
+        engine.shutdown().await.expect("shutdown");
+        report.expect("no FormInvalid")
+    }
+
+    const FIELD: &str = "display:block;box-sizing:border-box;margin:0;width:200px;height:20px";
+
+    /// Enter in a form whose other field is required and empty: the tab says so with
+    /// `FormInvalid`, at the field, and navigates nowhere.
+    #[tokio::test]
+    async fn an_invalid_form_is_reported_and_not_submitted() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};margin-top:100px;height:30px"><button>go</button></form></body>"#
+        );
+        let report = invalid_report_for(&html).await;
+        assert_eq!(
+            report,
+            (0.0, 120.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// The focus the report moves to the invalid field is told to the shell, before the report:
+    /// it raises the on-screen keyboard for an editable control.
+    #[tokio::test]
+    async fn the_focus_an_invalid_report_moves_is_told() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input type="checkbox" name="c" required><input name="r" required style="{FIELD}"><button>go</button></form></body>"#
+        );
+        let (report, focus) = invalid_report_and_focus(&html, 0).await;
+        assert_eq!(report.4, "Please check this box if you want to proceed.");
+        assert_eq!(focus, Some((true, false)));
+    }
+
+    /// A control below the viewport is scrolled to the middle of it, and the report is where
+    /// it lands: page y 2020, scrolled to 2020 + 15 - 300.
+    #[tokio::test]
+    async fn an_invalid_control_out_of_view_is_scrolled_into_it() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};margin-top:2000px;height:30px"><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let report = invalid_report_for(&html).await;
+        assert_eq!(
+            report,
+            (0.0, 285.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A fixed control is in viewport px whatever the scroll: the page stays where it is and the
+    /// report is where the control is drawn.
+    #[tokio::test]
+    async fn an_invalid_fixed_control_is_reported_where_it_is_drawn() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};position:fixed;top:500px;left:40px;height:30px"><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let report = invalid_report_scrolled_to(&html, 700).await;
+        assert_eq!(
+            report,
+            (40.0, 500.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A sticky control stuck to the top is in view far from its place in the flow: the page
+    /// stays where it is and the report is where the control is drawn.
+    #[tokio::test]
+    async fn an_invalid_sticky_control_is_reported_where_it_is_drawn() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><div style="height:3000px"><input name="r" required style="{FIELD};position:sticky;top:0;height:30px"></div><button>go</button></form></body>"#
+        );
+        let report = invalid_report_scrolled_to(&html, 700).await;
+        assert_eq!(
+            report,
+            (0.0, 0.0, 200.0, 30.0, "Please fill out this field.".to_string())
+        );
+    }
+
+    /// A control taller than the viewport: the report is cut to the viewport.
+    #[tokio::test]
+    async fn an_invalid_report_stays_inside_the_viewport() {
+        let html = format!(
+            r#"<body style="margin:0"><form action="/go"><input name="q" autofocus style="{FIELD}"><textarea name="r" required style="{FIELD};margin-top:1000px;height:1000px"></textarea><button>go</button></form><div style="height:3000px"></div></body>"#
+        );
+        let (x, y, width, height, _) = invalid_report_for(&html).await;
+        assert_eq!((x, y, width, height), (0.0, 0.0, 200.0, 600.0));
+    }
+
+    /// A multipart form reaches the server as `multipart/form-data` with the boundary its
+    /// Content-Type names, one part per entry.
+    #[tokio::test]
+    async fn a_multipart_form_reaches_the_server_as_multipart() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let posted = std::sync::Arc::new(parking_lot::Mutex::new(None::<(String, Vec<u8>)>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = posted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let header = |name: &str| {
+                        head.lines()
+                            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)))
+                            .map(|(_, v)| v.trim().to_string())
+                    };
+                    let page = if head.starts_with("POST /up ") {
+                        let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        while buf.len() < head_end + len {
+                            let Ok(n) = stream.read(&mut chunk).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        *seen.lock() = Some((header("content-type").unwrap_or_default(), buf[head_end..].to_vec()));
+                        "<html><body>sent</body></html>".to_string()
+                    } else {
+                        r#"<html><body><form action="/up" method="post" enctype="multipart/form-data"><input name="q" value="x" autofocus><input type="hidden" name="h" value="a&#10;b"></form></body></html>"#.to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/form"))
+            .await
+            .expect("navigate");
+        let loaded = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(loaded, "the form did not load");
+        // Enter in the autofocused field, until autofocus has landed and the form goes.
+        for _ in 0..40 {
+            if posted.lock().is_some() {
+                break;
+            }
+            tab.send(TabCommand::KeyDown {
+                key: "Enter".into(),
+                code: "Enter".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("enter");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let (content_type, body) = posted.lock().take().expect("nothing was posted");
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap_or_else(|| panic!("content type {content_type}"));
+        assert!(boundary.len() >= 24, "{boundary}");
+        let entries = [
+            ("q".to_string(), "x".to_string()),
+            ("h".to_string(), "a\nb".to_string()),
+        ];
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            String::from_utf8_lossy(&crate::engine::form::multipart_body(&entries, boundary))
+        );
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A setting changes through the real navigation path only from a form on gosub://config:
+    /// a web page's form aimed at it and a typed URL carrying the fields change nothing.
+    #[tokio::test]
+    async fn only_the_config_page_changes_a_setting() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        const KEY: &str = "useragent.tab.default_title";
+
+        let mut engine = engine_with_max_zones(1);
+        let settings = engine.settings().clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let enter = || TabCommand::KeyDown {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            modifiers: Modifiers::empty(),
+        };
+
+        // A web page posting the same fields the config page does.
+        load_html(
+            &tab,
+            &mut events,
+            &format!(
+                r#"<form action="gosub://config" method="post"><input type="hidden" name="token" value="guess"><input type="hidden" name="key" value="{KEY}"><input name="value" value="Owned" autofocus><input type="submit"></form>"#
+            ),
+        )
+        .await;
+        for _ in 0..8 {
+            tab.send(enter()).await.expect("enter");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The address bar, with the fields in the query.
+        tab.navigate(format!("gosub://config?key={KEY}&value=Owned&token=guess"))
+            .await
+            .expect("navigate");
+        assert!(finished_url(&mut events).await.starts_with("gosub://config?"));
+        assert_eq!(settings.get_string(KEY), "New Tab", "changed from outside the page");
+
+        // The page's own form: Tab to the row's text field (the second editable control, after
+        // the search box), type over it and press Enter.
+        tab.navigate(format!("gosub://config?q={KEY}")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, format!("gosub://config?q={KEY}"));
+        let mut editable = 0;
+        for _ in 0..20 {
+            tab.send(TabCommand::KeyDown {
+                key: "Tab".into(),
+                code: "Tab".into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("tab");
+            let text_field = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(EngineEvent::FocusChanged {
+                        focused: true,
+                        editable,
+                        ..
+                    }) = events.recv().await
+                    {
+                        return editable;
+                    }
+                }
+            })
+            .await
+            .expect("Tab moved no focus");
+            if text_field {
+                editable += 1;
+                if editable == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(editable, 2, "no text field for {KEY}");
+        tab.send(TabCommand::TextInput { text: "Typed".into() })
+            .await
+            .expect("text");
+        tab.send(enter()).await.expect("enter");
+        let saved = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(saved, "the form was not submitted");
+        assert_eq!(settings.get_string(KEY), "Typed");
+        assert!(settings.is_overridden(KEY));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Reset works while the row's number field holds a value out of its range: a stored value
+    /// from before a range was added would otherwise block the reset meant to clear it.
+    #[tokio::test]
+    async fn the_config_page_resets_past_an_invalid_number() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        use crate::Setting;
+        const KEY: &str = "renderer.tab.default_fps";
+
+        let mut engine = engine_with_max_zones(1);
+        let settings = engine.settings().clone();
+        settings.set(KEY, Setting::UInt(100)).expect("set");
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let key = |name: &str| TabCommand::KeyDown {
+            key: name.into(),
+            code: name.into(),
+            modifiers: Modifiers::empty(),
+        };
+        let next_focus = |events: &mut broadcast::Receiver<EngineEvent>| {
+            let mut events = events.resubscribe();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Ok(EngineEvent::FocusChanged {
+                            focused: true,
+                            editable,
+                            ..
+                        }) = events.recv().await
+                        {
+                            return editable;
+                        }
+                    }
+                })
+                .await
+                .expect("Tab moved no focus")
+            }
+        };
+
+        tab.navigate(format!("gosub://config?q={KEY}")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, format!("gosub://config?q={KEY}"));
+        // The row's number field is the second editable control, after the search box.
+        let mut editable = 0;
+        for _ in 0..20 {
+            let focus = next_focus(&mut events);
+            tab.send(key("Tab")).await.expect("tab");
+            if focus.await {
+                editable += 1;
+                if editable == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(editable, 2, "no number field for {KEY}");
+        // 100 becomes 100999, past the field's max of 200.
+        tab.send(TabCommand::TextInput { text: "999".into() })
+            .await
+            .expect("text");
+        // Set, then Reset.
+        for _ in 0..2 {
+            let focus = next_focus(&mut events);
+            tab.send(key("Tab")).await.expect("tab");
+            assert!(!focus.await, "expected a button");
+        }
+        tab.send(key("Enter")).await.expect("enter");
+        let reset = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(reset, "the reset was not submitted");
+        assert!(!settings.is_overridden(KEY));
+        assert_eq!(settings.get_uint(KEY), 60);
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     async fn load_html(tab: &crate::tab::TabHandle, events: &mut broadcast::Receiver<EngineEvent>, html: &str) {
         use crate::events::{NavigationEvent, TabCommand};
 
@@ -6439,7 +8905,10 @@ mod tests {
         let (mut engine, mut events, tab) = script_tab(true).await;
         engine
             .settings()
-            .set_transient("scripting.heap_limit_mb", gosub_config::settings::Setting::UInt(32))
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
             .expect("setting");
 
         let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";

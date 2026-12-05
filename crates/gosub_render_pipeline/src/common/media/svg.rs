@@ -1,6 +1,7 @@
 use crate::common::geo::Dimension;
 use crate::common::media::decoder::fit_to_kept_pixels;
 use crate::render::backend::PixelFormat;
+use gosub_interface::media_decoder::NaturalSize;
 use parking_lot::RwLock;
 use resvg::usvg;
 use std::sync::Arc;
@@ -43,14 +44,17 @@ pub fn svg_raster_size(css: Dimension, dpr: u32) -> (u32, u32) {
 #[derive(Clone)]
 pub struct Svg {
     pub tree: usvg::Tree,
+    /// What the document gave of its own size; `tree.size()` fills in the rest with a guess.
+    pub natural: NaturalSize,
     /// Rendered cache - dimension and pixel data kept under one lock for consistency.
     pub rendered: Arc<RwLock<RenderedSvg>>,
 }
 
 impl Svg {
-    pub fn new(tree: usvg::Tree) -> Svg {
+    pub fn new(tree: usvg::Tree, natural: NaturalSize) -> Svg {
         Svg {
             tree,
+            natural,
             rendered: Arc::new(RwLock::new(RenderedSvg {
                 dimension: Dimension::ZERO,
                 data: vec![],

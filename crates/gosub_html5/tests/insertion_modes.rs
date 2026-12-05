@@ -181,3 +181,33 @@ fn a_style_in_template_contents_is_not_a_document_stylesheet() {
         0
     );
 }
+
+/// Text other than whitespace in body sets frameset-ok to "not ok", so a later `<frameset>`
+/// is ignored; whitespace alone leaves it "ok" and the frameset replaces the body
+/// ("in body" insertion mode, character tokens and the "frameset" start tag).
+#[test]
+fn text_in_body_keeps_a_later_frameset_out() {
+    assert_eq!(
+        parse("<!DOCTYPE html><p>a<frameset><frame>").tree,
+        [
+            "| <!DOCTYPE html>",
+            "| <html>",
+            "|   <head>",
+            "|   <body>",
+            "|     <p>",
+            "|       \"a\"",
+        ]
+        .join("\n")
+    );
+    assert_eq!(
+        parse("<!DOCTYPE html><p> <frameset><frame>").tree,
+        [
+            "| <!DOCTYPE html>",
+            "| <html>",
+            "|   <head>",
+            "|   <frameset>",
+            "|     <frame>"
+        ]
+        .join("\n")
+    );
+}

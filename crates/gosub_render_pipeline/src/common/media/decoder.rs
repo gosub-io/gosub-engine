@@ -11,6 +11,7 @@ pub(crate) use raster::MAX_IMAGE_EDGE;
 pub use raster::{fit_to_kept_pixels, RasterDecoder, MAX_KEPT_PIXELS};
 pub use svg::SvgDecoder;
 
+use gosub_interface::media_decoder::NaturalSize;
 use std::fmt;
 
 /// Whether the built-in decoders read the image type `mime` names, parameters and case aside:
@@ -129,14 +130,16 @@ impl fmt::Debug for DecodedImage {
 pub enum DecodedMedia {
     Raster(DecodedImage),
     // Boxed: a `usvg::Tree` is far larger than `DecodedImage`, so boxing keeps the enum small.
-    Vector(Box<resvg::usvg::Tree>),
+    // The tree's size is filled in where the document gave none; the natural size says what it
+    // did give.
+    Vector(Box<resvg::usvg::Tree>, NaturalSize),
 }
 
 impl fmt::Debug for DecodedMedia {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DecodedMedia::Raster(img) => f.debug_tuple("Raster").field(img).finish(),
-            DecodedMedia::Vector(_) => f.write_str("Vector(usvg::Tree)"),
+            DecodedMedia::Vector(..) => f.write_str("Vector(usvg::Tree)"),
         }
     }
 }
@@ -316,10 +319,10 @@ mod tests {
         // via mime
         assert!(matches!(
             registry.decode(Some("image/svg+xml"), SVG),
-            Ok(DecodedMedia::Vector(_))
+            Ok(DecodedMedia::Vector(..))
         ));
         // via magic only
-        assert!(matches!(registry.decode(None, SVG), Ok(DecodedMedia::Vector(_))));
+        assert!(matches!(registry.decode(None, SVG), Ok(DecodedMedia::Vector(..))));
     }
 
     #[test]
@@ -328,7 +331,7 @@ mod tests {
         // fails to decode, and we fall through to the SVG magic sniff.
         let registry = MediaDecoderRegistry::with_defaults();
         let media = registry.decode(Some("image/png"), SVG).expect("fallback to svg");
-        assert!(matches!(media, DecodedMedia::Vector(_)));
+        assert!(matches!(media, DecodedMedia::Vector(..)));
     }
 
     #[test]

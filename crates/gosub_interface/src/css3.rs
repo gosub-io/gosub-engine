@@ -113,6 +113,11 @@ pub trait CssSystem: Clone + Debug + 'static {
     /// which means every sheet applies whatever its attribute says.
     fn set_stylesheet_media(_sheet: &mut Self::Stylesheet, _media: &str) {}
 
+    /// Marks a stylesheet as fetched from the URL it was parsed with (a `<link>`), so a relative
+    /// `url()` in it resolves against that URL rather than the document's. The default does
+    /// nothing, which leaves every `url()` to the document's base URL.
+    fn set_stylesheet_fetched(_sheet: &mut Self::Stylesheet) {}
+
     /// A hash of everything *outside* the DOM that the cascade reads, under the environment
     /// currently in force: which `@media` conditions hold, and the viewport when any sheet
     /// uses viewport-relative units.

@@ -469,8 +469,8 @@ pub enum Visibility {
     /// Hides the box and everything inside it: a descendant's `visible` does not bring it back
     /// (css-display-4 §5).
     ForceHidden,
-    /// Hides like `hidden`. On table rows and columns it should also drop the track from layout;
-    /// tables here do not do that yet.
+    /// Hides like `hidden`. On table rows, columns and their groups it also drops the track from
+    /// the table's layout (CSS 2 §17.5.5).
     Collapse,
 }
 
@@ -525,9 +525,29 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
-/// `vertical-align`, keyword form. `Other` is every value this engine does not act on - a
-/// length, and the `inherit` the user-agent sheet puts on cells - which the cell-alignment
-/// walk treats as "keep looking further up".
+/// One `<transform-function>` (css-transforms-1 §9, css-transforms-2 §12). The 2D ones keep their
+/// shape; a 3D one with a z part is a `Translate3d` or a `Matrix3d`, and the list is composed in
+/// 3D and flattened to the plane once, at the end (`used::transform`). `perspective()` changes
+/// nothing on the plane. Lengths stay length-percentages, of the border box, until it is known;
+/// angles are degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransformFunction {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f32, f32),
+    Rotate(f32),
+    Skew(f32, f32),
+    /// `matrix(a, b, c, d, e, f)`, e and f in px.
+    Matrix([f32; 6]),
+    /// A translation with a z part, in px: in 2D it shows only once a rotation about x or y
+    /// turns it into the plane.
+    Translate3d(LengthPercentage, LengthPercentage, f32),
+    /// `matrix3d()` and the 3D functions, column by column as `matrix3d()` lists them. The list
+    /// is composed in 3D and flattened to the plane at the end.
+    Matrix3d([f32; 16]),
+}
+
+/// `vertical-align`, keyword form. `Other` is a keyword this engine does not act on; a table
+/// cell with it is aligned on the baseline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerticalAlign {
     Baseline,
@@ -630,6 +650,34 @@ pub enum TabSize {
     Length(f32),
 }
 
+/// `text-indent` (css-text-3 §8.1): how far the first line of a block container starts in from
+/// its start edge. A percentage is of the block's own width and is resolved at layout time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextIndent {
+    pub length: LengthPercentage,
+    /// `hanging`: every line but the first is indented instead.
+    pub hanging: bool,
+    /// `each-line`: a line after a forced break is indented as the first one is.
+    pub each_line: bool,
+}
+
+impl TextIndent {
+    pub const ZERO: TextIndent = TextIndent {
+        length: LengthPercentage::Px(0.0),
+        hanging: false,
+        each_line: false,
+    };
+
+    /// Whether the indent moves any line, whatever the block's width.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        match self.length {
+            LengthPercentage::Px(px) | LengthPercentage::Percent(px) => px == 0.0,
+            LengthPercentage::Calc { px, percent } => px == 0.0 && percent == 0.0,
+        }
+    }
+}
+
 /// `text-decoration-line`, as the two lines this engine paints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextDecorationLine {
@@ -654,9 +702,8 @@ macro_rules! declare_props {
         ///
         /// Every field of a `ComputedStyle` always holds a value, so "the author said nothing" is not
         /// visible in the value itself - and a handful of readers need it: an element with no `display`
-        /// of its own falls back to what its tag name means, `z-index: auto` and an undeclared
-        /// `z-index` put the box in different stacking branches, and the cell-alignment walk keeps
-        /// climbing until it finds an ancestor that declared `vertical-align`.
+        /// of its own falls back to what its tag name means, and `z-index: auto` and an undeclared
+        /// `z-index` put the box in different stacking branches.
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Prop {
@@ -685,10 +732,13 @@ declare_props! {
     WordBreak,
     LetterSpacing,
     TabSize,
+    TextIndent,
     CaptionSide,
     EmptyCells,
     ListStyleType,
     ListStylePosition,
+    ListStyleImage,
+    TextShadow,
     BorderSpacingX,
     BorderSpacingY,
     BorderCollapse,
@@ -716,6 +766,10 @@ declare_props! {
     ObjectPosition,
     VerticalAlign,
     Transform,
+    Translate,
+    Rotate,
+    Scale,
+    TransformOrigin,
     Clip,
     ClipPath,
 
@@ -857,16 +911,31 @@ pub struct InheritedGroup {
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub text_decoration_line: TextDecorationLine,
+    /// `text-decoration-color` of the box the lines come from, which colours them whatever a
+    /// descendant says (css-text-decor-4 §2.3). `currentcolor` is that box's `color`.
+    pub text_decoration_color: Color,
+    /// `text-decoration-thickness` of that box, in px. `None` for `auto` and `from-font`: the
+    /// font's own thickness.
+    pub text_decoration_thickness: Option<f32>,
+    /// `text-underline-offset` of that box, in px below the alphabetic baseline to the top of the
+    /// underline. `None` for `auto`: the font's own position.
+    pub text_underline_offset: Option<f32>,
     pub white_space: WhiteSpace,
     /// `overflow-wrap`, or `word-wrap` where that was the stronger declaration.
     pub overflow_wrap: OverflowWrap,
     pub word_break: WordBreak,
     pub letter_spacing: LetterSpacing,
     pub tab_size: TabSize,
+    pub text_indent: TextIndent,
     pub caption_side: CaptionSide,
     pub empty_cells: EmptyCells,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    /// `list-style-image` as its `url()` target, unresolved against the document's base URL.
+    /// `None` for `none`, and for the gradients, which no marker draws yet.
+    pub list_style_image: Option<Arc<str>>,
+    /// `text-shadow`, in the order written: the first is painted on top. Empty for `none`.
+    pub text_shadows: Arc<[TextShadow]>,
     /// Horizontal component of `border-spacing`, in px.
     pub border_spacing_x: f32,
     /// Vertical component of `border-spacing`, in px.
@@ -931,10 +1000,16 @@ pub struct BoxGroup {
     /// Where the replaced content sits in its content box, once `object-fit` has sized it.
     pub object_position: (Anchor, Anchor),
     pub vertical_align: VerticalAlign,
-    /// The translation part of `transform`: every `translate()`, `translateX()` and
-    /// `translateY()` in the list, summed. `None` for `none` and for a list with no translation.
-    /// The other transform functions are not applied, and not carried.
-    pub translate: Option<(LengthPercentage, LengthPercentage)>,
+    /// `transform`, its functions in list order; `None` for `none`.
+    pub transform: Option<Arc<[TransformFunction]>>,
+    /// The `translate`, `rotate` and `scale` properties, each one function; `None` for `none`
+    /// (css-transforms-2 §5).
+    pub translate: Option<TransformFunction>,
+    pub rotate: Option<TransformFunction>,
+    pub scale: Option<TransformFunction>,
+    /// The point the transforms turn and scale about: x and y from the border box's top-left
+    /// corner, and z in px.
+    pub transform_origin: (LengthPercentage, LengthPercentage, f32),
     /// `clip: rect()` as its edges (top, right, bottom, left) in px from the border box's
     /// top-left corner, `None` for an `auto` edge; `None` for `auto`. It clips only an
     /// absolutely positioned box (CSS 2.1 §11.1.2).
@@ -1006,6 +1081,9 @@ pub struct BackgroundGroup {
     /// One per `background-image` layer, in the order written: the first paints on top. Empty
     /// when no image is declared.
     pub layers: Arc<[BackgroundLayer]>,
+    /// The box the colour is clipped to: the bottom layer's `background-clip`
+    /// (css-backgrounds-3 §3.2).
+    pub clip: BackgroundBox,
     /// `box-shadow`, in the order written: the first one paints on top. Empty for `none`, and
     /// a shadow whose colour is fully transparent is left out, since it paints nothing.
     pub shadows: Arc<[BoxShadow]>,
@@ -1104,21 +1182,36 @@ pub enum BackgroundRepeat {
     NoRepeat,
 }
 
+/// One of a box's three edges, as `background-origin` and `background-clip` name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundBox {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
 /// How a background layer's image is sized, placed and tiled: the per-layer
-/// `background-size`, `background-position` and `background-repeat`.
+/// `background-size`, `background-position`, `background-repeat`, `background-origin` and
+/// `background-clip`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackgroundTile {
     pub size: BackgroundSize,
     pub position: (Anchor, Anchor),
     pub repeat: (BackgroundRepeat, BackgroundRepeat),
+    /// The positioning area: the box `size` and `position` are taken against (§3.8).
+    pub origin: BackgroundBox,
+    /// The painting area: the box the layer shows inside (§3.7).
+    pub clip: BackgroundBox,
 }
 
 impl BackgroundTile {
-    /// The initial values: `auto`, `0% 0%`, `repeat`.
+    /// The initial values: `auto`, `0% 0%`, `repeat`, `padding-box`, `border-box`.
     pub const INITIAL: BackgroundTile = BackgroundTile {
         size: BackgroundSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto),
         position: (Anchor::START, Anchor::START),
         repeat: (BackgroundRepeat::Repeat, BackgroundRepeat::Repeat),
+        origin: BackgroundBox::PaddingBox,
+        clip: BackgroundBox::BorderBox,
     };
 }
 
@@ -1139,6 +1232,19 @@ pub struct BoxShadow {
     pub blur: f32,
     pub spread: f32,
     pub color: Color,
+}
+
+/// One `text-shadow`. The lengths are px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Never negative.
+    pub blur: f32,
+    /// `None` is `currentColor`. The property inherits and `currentColor` computes to itself, so
+    /// it stays unresolved here: an element whose `color` differs from the one that declared the
+    /// shadow paints it in its own colour.
+    pub color: Option<Color>,
 }
 
 /// The insets, named logically. The physical `top`/`right`/`bottom`/`left` map onto them
@@ -1426,15 +1532,21 @@ impl ComputedStyle {
                 text_align: TextAlign::Start,
                 text_transform: TextTransform::None,
                 text_decoration_line: TextDecorationLine::NONE,
+                text_decoration_color: Color::BLACK,
+                text_decoration_thickness: None,
+                text_underline_offset: None,
                 white_space: WhiteSpace::Normal,
                 overflow_wrap: OverflowWrap::Normal,
                 word_break: WordBreak::Normal,
                 letter_spacing: LetterSpacing::Normal,
                 tab_size: TabSize::Spaces(8.0),
+                text_indent: TextIndent::ZERO,
                 caption_side: CaptionSide::Top,
                 empty_cells: EmptyCells::Show,
                 list_style_type: ListStyleType::Disc,
                 list_style_position: ListStylePosition::Outside,
+                list_style_image: None,
+                text_shadows: Arc::new([]),
                 border_spacing_x: 0.0,
                 border_spacing_y: 0.0,
                 border_collapse: BorderCollapse::Separate,
@@ -1465,7 +1577,11 @@ impl ComputedStyle {
                 object_fit: ObjectFit::Fill,
                 object_position: (Anchor::CENTER, Anchor::CENTER),
                 vertical_align: VerticalAlign::Baseline,
+                transform: None,
                 translate: None,
+                rotate: None,
+                scale: None,
+                transform_origin: (LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0), 0.0),
                 clip: None,
                 clip_path: None,
             }),
@@ -1520,6 +1636,7 @@ impl ComputedStyle {
             background: Arc::new(BackgroundGroup {
                 color: Color::TRANSPARENT,
                 layers: Arc::new([]),
+                clip: BackgroundBox::BorderBox,
                 shadows: Arc::new([]),
             }),
             inset: Arc::new(InsetGroup {
@@ -1594,6 +1711,9 @@ impl HeapSize for InheritedGroup {
         self.font_family.heap_size(walk);
         if let ListStyleType::String(text) = &self.list_style_type {
             text.heap_size(walk);
+        }
+        if let Some(url) = &self.list_style_image {
+            url.heap_size(walk);
         }
         for paint in [&self.fill, &self.stroke] {
             if let Paint::Url(target) = paint {

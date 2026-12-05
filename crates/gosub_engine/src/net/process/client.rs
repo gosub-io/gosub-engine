@@ -2,6 +2,7 @@
 //! it dies.
 
 use crate::net::emitter::NetObserver;
+use crate::net::fetcher::FetcherSettings;
 use crate::net::process::declared::{self, Declared};
 use crate::net::process::protocol::{
     cut_string, rebuild_headers, CookieScope, FetchOutcome, FromNet, HeaderList, NetEventWire, NetFetch, PinAnswer,
@@ -50,6 +51,10 @@ pub struct Outbound {
     pub zone: Option<String>,
     /// The page that started the navigation; see `NetFetch::from`.
     pub from: Option<String>,
+    /// The request's cache mode; see `NetFetch::cache_mode`.
+    pub cache_mode: Option<crate::net::process::protocol::CacheModeWire>,
+    /// The most body the requester takes; see `NetFetch::max_bytes`.
+    pub max_bytes: Option<usize>,
 }
 
 impl Outbound {
@@ -71,6 +76,8 @@ impl Outbound {
             identity: None,
             zone: None,
             from: None,
+            cache_mode: None,
+            max_bytes: None,
         }
     }
 }
@@ -573,6 +580,8 @@ pub struct NetProcess {
     closed: AtomicBool,
     /// How a respawned process's vault line is handed to the vault.
     relink: Mutex<Option<Relink>>,
+    /// What the fetchers are built from; a respawned process gets the same.
+    settings: FetcherSettings,
 }
 
 /// Audits in flight, by tag: each call waits for its own answer, and a late one
@@ -594,9 +603,10 @@ struct Launched {
     vault_linked: bool,
 }
 
-/// Re-exec this binary as the network process; the link is connected,
-/// nothing sent. With `vault`, the child also inherits its line to the vault.
-fn launch(vault: Option<VaultLine>) -> anyhow::Result<Launched> {
+/// Re-exec this binary as the network process; the link is connected and
+/// `settings` sent, nothing else. With `vault`, the child also inherits its
+/// line to the vault.
+fn launch(vault: Option<VaultLine>, settings: &FetcherSettings) -> anyhow::Result<Launched> {
     // A process that carries a child role but is running broker code got here
     // because the embedder never dispatched, so re-exec put it into its own
     // `main`. Spawning from here would do the same thing again, and again:
@@ -625,7 +635,7 @@ fn launch(vault: Option<VaultLine>) -> anyhow::Result<Launched> {
     #[cfg(not(target_os = "linux"))]
     let extra_fds: Vec<i32> = Vec::new();
 
-    let child = gosub_sandbox::spawn::spawn(
+    let mut child = gosub_sandbox::spawn::spawn(
         &exe,
         &args,
         theirs,
@@ -651,7 +661,13 @@ fn launch(vault: Option<VaultLine>) -> anyhow::Result<Launched> {
     let mut endpoint = Endpoint::from_channel(ours)?;
     // A child that stops reading must not pin blocking-pool threads forever.
     let _ = endpoint.tx.set_write_timeout(Some(REPLY_TIMEOUT));
-    let (tx, rx) = endpoint.split();
+    let (mut tx, rx) = endpoint.split();
+    // First on the link: the child builds its fetchers from it.
+    if let Err(e) = tx.send(&ToNet::Configure(Box::new(settings.clone()))) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
+    }
     Ok(Launched {
         tx,
         rx,
@@ -857,10 +873,11 @@ fn start_reader(
 }
 
 impl NetProcess {
-    /// Re-exec this binary as the network process and connect to it. With
-    /// `vault`, the child also inherits its line to the cookie vault.
-    pub fn spawn(vault: Option<VaultLine>) -> anyhow::Result<Self> {
-        let launched = launch(vault)?;
+    /// Re-exec this binary as the network process and connect to it. Its
+    /// fetchers are built from `settings`. With `vault`, the child also
+    /// inherits its line to the cookie vault.
+    pub fn spawn(vault: Option<VaultLine>, settings: FetcherSettings) -> anyhow::Result<Self> {
+        let launched = launch(vault, &settings)?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let askers: Askers = Arc::new(Mutex::new(HashMap::new()));
         let reported: Reported = Arc::new(Mutex::new(HashMap::new()));
@@ -896,6 +913,7 @@ impl NetProcess {
             respawn: Mutex::new(None),
             closed: AtomicBool::new(false),
             relink: Mutex::new(None),
+            settings,
         };
 
         // Confirm the child really is a network process before returning it as
@@ -975,7 +993,7 @@ impl NetProcess {
         #[cfg(not(target_os = "linux"))]
         let (vault_end, net_line): (Option<gosub_ipc::channel::Channel>, Option<VaultLine>) = (None, None);
 
-        let launched = match launch(net_line) {
+        let launched = match launch(net_line, &self.settings) {
             Ok(launched) => launched,
             Err(e) => {
                 log::error!("the network process could not be respawned ({e}); requests fail");
@@ -1157,6 +1175,8 @@ impl NetProcess {
             identity,
             zone,
             from,
+            cache_mode,
+            max_bytes,
         } = out;
         let permit = tokio::select! {
             _ = cancel.cancelled() => return NetReply::error("cancelled"),
@@ -1208,6 +1228,8 @@ impl NetProcess {
             identity,
             zone,
             from,
+            cache_mode,
+            max_bytes,
         }));
         // The link write can block on a full pipe (bodies can be large), so it
         // runs on a blocking thread rather than a runtime worker.

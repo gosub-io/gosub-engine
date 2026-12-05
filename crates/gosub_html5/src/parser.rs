@@ -14,7 +14,7 @@ use crate::parser::errors::ErrorLogger;
 use crate::parser::helper::{is_html_integration_point, is_mathml_text_integration_point};
 use crate::parser::open_elements::OpenElements;
 use crate::tokenizer::state::State;
-use crate::tokenizer::token::Token;
+use crate::tokenizer::token::{SourceMark, Token};
 use crate::tokenizer::{ParserData, Tokenizer};
 use cow_utils::CowUtils;
 use gosub_interface::config::HasDocument;
@@ -261,8 +261,8 @@ enum Delegate {
 }
 
 /// Returns the location just past `text`, when `text` starts at `location`. Token text is
-/// decoded, so after a character reference or a CRLF in `text` the result no longer matches
-/// the source exactly.
+/// decoded, so where it does not match its source (a text token's `marks`), the result does
+/// not match the source either.
 fn location_after(location: Location, text: &str) -> Location {
     let mut location = location;
     for ch in text.chars() {
@@ -456,6 +456,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
         timing::record(gosub_shared::timing::Timing::DecodeHtml, parse_us, Some(context));
 
         parser.run_deferred_scripts();
+        parser.document.shrink_to_fit();
 
         ret
     }
@@ -539,14 +540,11 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
         }
     }
 
-    /// Pops the last element from the open elements until we reach any of the elements in $arr
+    /// Pops elements off the open elements until it has popped an HTML element named in `arr`
     fn pop_until_any(&mut self, arr: &[&str]) {
-        while !self.open_elements.is_empty() {
-            let Some(node_id) = self.open_elements.pop() else {
-                break;
-            };
+        while let Some(node_id) = self.open_elements.pop() {
             let tag = self.document.tag_name(node_id).unwrap_or_default();
-            if arr.contains(&tag) {
+            if arr.contains(&tag) && node_ns!(self, node_id) == Some(HTML_NAMESPACE) {
                 break;
             }
         }
@@ -604,11 +602,15 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             .add_error(self.current_token.get_location(), message);
     }
 
-    /// One parse error per NUL in `text`, a run of NULs that starts at `location`. The spec sees
-    /// each NUL as its own character token.
-    fn null_parse_errors(&self, text: &str, location: Location, message: &str) {
+    /// One parse error per NUL in `text`, a run of NULs that starts at `location`, with the
+    /// text token's `marks`. The spec sees each NUL as its own character token.
+    fn null_parse_errors(&self, text: &str, location: Location, marks: &[SourceMark], message: &str) {
+        let mut marks = marks.iter().peekable();
         let mut location = location;
-        for _ in text.chars() {
+        for (index, _) in text.char_indices() {
+            while let Some(mark) = marks.next_if(|m| m.index <= index) {
+                location = mark.location;
+            }
             self.error_logger.borrow_mut().add_error(location, message);
             location = location_after(location, "\0");
         }
@@ -670,6 +672,16 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
                 .create_element(name, Some(namespace), attributes, *location);
         }
         self.create_node(token, namespace)
+    }
+
+    /// Like `create_node`, but a text token's text is moved into the node instead of copied.
+    /// The token's text is empty afterwards.
+    fn create_text_node(&mut self, token: &mut Token) -> NodeId {
+        if let Token::Text { text, location, .. } = token {
+            let text = std::mem::take(text);
+            return self.document.create_text(text, *location);
+        }
+        self.create_node(token, HTML_NAMESPACE)
     }
 
     /// This function will pop elements off the stack until it reaches the first element that matches
@@ -923,8 +935,8 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
     /// The idea is that large blobs of javascript for instance will not be split into separate
     /// tokens, but still be seen and parsed as a single `TextToken`.
     ///
-    fn split_mixed_token(&self, text: &str, location: Location) -> Vec<Token> {
-        self.split_token_by_group(text, location, |ch| {
+    fn split_mixed_token(&self, text: &str, location: Location, marks: &[SourceMark]) -> Vec<Token> {
+        self.split_token_by_group(text, location, marks, |ch| {
             if ch == '\0' {
                 '0'
             } else if ch.is_ascii_whitespace() {
@@ -936,40 +948,69 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
     }
 
     /// This will split tokens into \0 groups and non-\0 groups.
-    fn split_mixed_token_null(&self, text: &str, location: Location) -> Vec<Token> {
-        self.split_token_by_group(text, location, |ch| if ch == '\0' { '0' } else { 'r' })
+    fn split_mixed_token_null(&self, text: &str, location: Location, marks: &[SourceMark]) -> Vec<Token> {
+        self.split_token_by_group(text, location, marks, |ch| if ch == '\0' { '0' } else { 'r' })
     }
 
     /// Splits `text` into consecutive runs of characters that map to the same group, emitting
     /// one `Token::Text` per run. `group_of` classifies each character into a group key; a
     /// change in key starts a new token. This lets callers pick which distinctions matter
     /// (e.g. whitespace vs null vs regular) without re-splitting large blobs unnecessarily.
-    /// `location` is where `text` starts; each token gets the location of its first character.
-    fn split_token_by_group(&self, text: &str, location: Location, group_of: impl Fn(char) -> char) -> Vec<Token> {
+    /// `location` and `marks` are those of the text token; each token gets the location of its
+    /// first character and the marks that fall inside it.
+    fn split_token_by_group(
+        &self,
+        text: &str,
+        location: Location,
+        marks: &[SourceMark],
+        group_of: impl Fn(char) -> char,
+    ) -> Vec<Token> {
         let mut tokens = vec![];
         let mut last_group = 'x';
+        let mut marks = marks.iter().peekable();
 
-        let mut found = String::new();
+        // Byte index, location and marks of the token being collected
+        let mut start = 0;
+        let mut start_location = location;
+        let mut start_marks = vec![];
         let mut location = location;
 
-        for ch in text.chars() {
+        for (index, ch) in text.char_indices() {
+            let mut marked = false;
+            while let Some(mark) = marks.next_if(|m| m.index <= index) {
+                location = mark.location;
+                marked = true;
+            }
             let group = group_of(ch);
 
-            if last_group != group && !found.is_empty() {
-                let next_location = location_after(location, &found);
+            if last_group != group && index > start {
                 tokens.push(Token::Text {
-                    text: std::mem::take(&mut found),
-                    location,
+                    text: text[start..index].to_string(),
+                    location: start_location,
+                    marks: std::mem::take(&mut start_marks),
                 });
-                location = next_location;
+                start = index;
             }
 
-            found.push(ch);
+            if index == start {
+                start_location = location;
+            } else if marked {
+                start_marks.push(SourceMark {
+                    index: index - start,
+                    location,
+                });
+            }
+
+            location = location_after(location, ch.encode_utf8(&mut [0; 4]));
             last_group = group;
         }
 
-        if !found.is_empty() {
-            tokens.push(Token::Text { text: found, location });
+        if start < text.len() {
+            tokens.push(Token::Text {
+                text: text[start..].to_string(),
+                location: start_location,
+                marks: start_marks,
+            });
         }
 
         tokens
@@ -1042,7 +1083,7 @@ mod test {
         let piece = |text: &str, line, column, offset| (text.to_string(), line, column, offset);
 
         assert_eq!(
-            locations(parser.split_mixed_token(" \u{e9}\n\0x", Location::new(3, 5, 20))),
+            locations(parser.split_mixed_token(" \u{e9}\n\0x", Location::new(3, 5, 20), &[])),
             vec![
                 piece(" ", 3, 5, 20),
                 piece("\u{e9}", 3, 6, 21),
@@ -1052,8 +1093,49 @@ mod test {
             ]
         );
         assert_eq!(
-            locations(parser.split_mixed_token_null("ab\0\0c", Location::new(1, 4, 3))),
+            locations(parser.split_mixed_token_null("ab\0\0c", Location::new(1, 4, 3), &[])),
             vec![piece("ab", 1, 4, 3), piece("\0\0", 1, 6, 5), piece("c", 1, 8, 7)]
+        );
+    }
+
+    #[test]
+    fn split_pieces_take_their_place_from_the_marks() {
+        let mut stream = ByteStream::new(Encoding::UTF8, None);
+        let mut document = DocumentBuilderImpl::new_document::<Config>(None);
+        let parser = Parser::new_parser(&mut stream, &mut document);
+
+        let mark = |index, column, offset| SourceMark {
+            index,
+            location: Location::new(1, column, offset),
+        };
+        let text = |text: &str, column, offset, marks: Vec<SourceMark>| Token::Text {
+            text: text.to_string(),
+            location: Location::new(1, column, offset),
+            marks,
+        };
+
+        // "a&amp;\0b" at 1:7: a mark on a piece's first character is its location
+        assert_eq!(
+            parser.split_mixed_token_null("a&\0b", Location::new(1, 7, 6), &[mark(2, 13, 12)]),
+            vec![
+                text("a&", 7, 6, vec![]),
+                text("\0", 13, 12, vec![]),
+                text("b", 14, 13, vec![])
+            ]
+        );
+        // " a&amp;b\0" at 1:1: a mark inside a piece stays with it, counted from the piece
+        assert_eq!(
+            parser.split_mixed_token(" a&b\0", Location::new(1, 1, 0), &[mark(3, 8, 7)]),
+            vec![
+                text(" ", 1, 0, vec![]),
+                text("a&b", 2, 1, vec![mark(2, 8, 7)]),
+                text("\0", 9, 8, vec![]),
+            ]
+        );
+        // So a piece split again still finds its characters
+        assert_eq!(
+            parser.split_mixed_token_null("&\0", Location::new(1, 2, 1), &[mark(1, 7, 6)]),
+            vec![text("&", 2, 1, vec![]), text("\0", 7, 6, vec![])]
         );
     }
 
@@ -1390,9 +1472,11 @@ mod test {
     }
 
     impl StylesheetSource for RecordingSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             self.asked.lock().extend(urls.iter().cloned());
-            urls.iter().map(|_| Some(b"p { color: red; }".to_vec())).collect()
+            urls.iter()
+                .map(|url| Some((url.clone(), b"p { color: red; }".to_vec())))
+                .collect()
         }
     }
 
@@ -1421,6 +1505,35 @@ mod test {
             r#"<html><head><link rel="stylesheet" href="/a.css"><script>1</script></head><body></body></html>"#,
         );
         assert_eq!(asked, vec!["http://example.test/a.css".to_string()]);
+    }
+
+    /// A sheet a blocking script waited for was fetched from its URL, so a relative `url()` in
+    /// it resolves against that; a `<style>` sheet is not.
+    #[test]
+    fn a_linked_sheet_is_its_own_url_base() {
+        let options = Html5ParserOptions {
+            stylesheets: Some(Arc::new(RecordingSheets::default())),
+            ..Default::default()
+        };
+        let html = r#"<html><head><style>p { color: blue }</style><link rel="stylesheet" href="/a.css"><script>1</script></head><body></body></html>"#;
+        let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(
+            url::Url::parse("http://example.test/page.html").unwrap(),
+        ));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let fetched: Vec<_> = doc
+            .stylesheets()
+            .iter()
+            .map(|sheet| (sheet.url.to_string(), sheet.fetched))
+            .collect();
+        assert_eq!(
+            fetched,
+            [
+                ("http://example.test/page.html#inline".to_string(), false),
+                ("http://example.test/a.css".to_string(), true),
+            ]
+        );
     }
 
     /// `async` and `defer` say the script is not in the way, so nothing waits for it.
@@ -1774,6 +1887,105 @@ mod text_location_tests {
     #[test]
     fn tokenizer_null_errors_are_unchanged() {
         assert_eq!(errors_at("<body>a\0\0\0b", "unexpected-null-character").len(), 3);
+    }
+
+    #[test]
+    fn nulls_after_a_character_reference_are_at_their_place_in_the_source() {
+        assert_eq!(errors_at("<body>a&amp;\0\0", BODY_NULL), vec![(1, 13), (1, 14)]);
+        assert_eq!(errors_at("<body>&amp;&amp;\0", BODY_NULL), vec![(1, 17)]);
+        assert_eq!(errors_at("<body>&amp\0", BODY_NULL), vec![(1, 11)]);
+        assert_eq!(errors_at("<body>&eacute;\0", BODY_NULL), vec![(1, 15)]);
+        assert_eq!(errors_at("<body>&amp;\n&amp;\0", BODY_NULL), vec![(2, 6)]);
+        assert_eq!(errors_at("<body>a&amp;\r\n\0", BODY_NULL), vec![(2, 1)]);
+        assert_eq!(errors_at("<pre>\n&amp;\0", BODY_NULL), vec![(2, 6)]);
+        assert_eq!(errors_at("<svg>a&amp;\0\0", FOREIGN_NULL), vec![(1, 12), (1, 13)]);
+        assert_eq!(errors_at("<select>&lt;\0\0", SELECT_NULL), vec![(1, 13), (1, 14)]);
+        assert_eq!(errors_at("<table>&amp;\0", TABLE_TEXT_NULL), vec![(1, 13)]);
+        assert_eq!(errors_at("<table>&amp; \0", TABLE_TEXT_NULL), vec![(1, 14)]);
+    }
+
+    #[test]
+    fn nulls_after_a_reference_as_long_as_its_decoded_text_are_at_their_place_in_the_source() {
+        // Each decodes to as many bytes as it takes in the source, but to two characters
+        assert_eq!(errors_at("<body>&nlE;\0", BODY_NULL), vec![(1, 12)]);
+        assert_eq!(errors_at("<body>a&nlE;\0\0", BODY_NULL), vec![(1, 13), (1, 14)]);
+        assert_eq!(errors_at("<svg>&nGg;\0", FOREIGN_NULL), vec![(1, 11)]);
+        assert_eq!(errors_at("<select>&caps;\0", SELECT_NULL), vec![(1, 15)]);
+        assert_eq!(errors_at("<table>&nvle;\0", TABLE_TEXT_NULL), vec![(1, 14)]);
+        // `&#0` is three bytes, and so is the U+FFFD it decodes to
+        assert_eq!(errors_at("<body>&#0\0", BODY_NULL), vec![(1, 10)]);
+        assert_eq!(errors_at("<body>a&#0\0\0", BODY_NULL), vec![(1, 11), (1, 12)]);
+        assert_eq!(errors_at("<svg>&#0\0", FOREIGN_NULL), vec![(1, 9)]);
+        assert_eq!(errors_at("<select>&#0\0", SELECT_NULL), vec![(1, 12)]);
+        assert_eq!(errors_at("<table>&#0\0", TABLE_TEXT_NULL), vec![(1, 11)]);
+    }
+
+    #[test]
+    fn text_after_a_dropped_newline_reference_is_at_its_place_in_the_source() {
+        // The spec drops a newline token after <pre>, also one that comes from a reference
+        assert_eq!(location_of("<pre>&#10;x</pre>", "x"), (1, 11));
+        assert_eq!(errors_at("<pre>&#10;\0", BODY_NULL), vec![(1, 11)]);
+    }
+
+    #[test]
+    fn nulls_after_cdata_markup_are_at_their_place_in_the_source() {
+        assert_eq!(errors_at("<svg>\0<![CDATA[\0]]>", FOREIGN_NULL), vec![(1, 6), (1, 16)]);
+        assert_eq!(errors_at("<svg><![CDATA[\0]]>\0", FOREIGN_NULL), vec![(1, 15), (1, 19)]);
+        assert_eq!(
+            errors_at("<svg><![CDATA[\0]]><![CDATA[\0]]>", FOREIGN_NULL),
+            vec![(1, 15), (1, 28)]
+        );
+        assert_eq!(errors_at("<svg><![CDATA[ab]]>\0", FOREIGN_NULL), vec![(1, 20)]);
+        assert_eq!(errors_at("<svg><![CDATA[a\0", FOREIGN_NULL), vec![(1, 16)]);
+    }
+
+    #[test]
+    fn nulls_after_a_dropped_end_tag_are_at_their_place_in_the_source() {
+        // `</>` gives no token, so the text before and after it is one text token
+        assert_eq!(errors_at("<body>a</>\0", BODY_NULL), vec![(1, 11)]);
+        assert_eq!(errors_at("<svg>a</>\0", FOREIGN_NULL), vec![(1, 10)]);
+    }
+
+    #[test]
+    fn tree_builder_and_tokenizer_put_a_null_at_the_same_place() {
+        let mut stream = ByteStream::from_str("<body>a&amp;\0\0", Encoding::UTF8);
+        let mut doc = crate::document::builder::DocumentBuilderImpl::new_document::<Config>(None);
+        let errors = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, None).unwrap();
+        let at = |message: &str| {
+            errors
+                .iter()
+                .filter(|e| e.message == message)
+                .map(|e| e.location)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(BODY_NULL), at("unexpected-null-character"));
+        assert_eq!(at(BODY_NULL).len(), 2);
+    }
+
+    #[test]
+    fn nulls_after_a_character_reference_in_a_table_fragment() {
+        // The current node is the fragment's html element, so the text is fostered in body
+        use crate::node::HTML_NAMESPACE;
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = crate::document::builder::DocumentBuilderImpl::new_document::<Config>(None);
+        let context = doc.create_element("table", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let mut stream = ByteStream::from_str("&amp;\0", Encoding::UTF8);
+        let errors =
+            Html5Parser::<Config>::parse_fragment(&mut stream, &mut doc, context, None, Location::default()).unwrap();
+        let at = errors
+            .iter()
+            .filter(|e| e.message == BODY_NULL)
+            .map(|e| (e.location.line, e.location.column))
+            .collect::<Vec<_>>();
+        assert_eq!(at, vec![(1, 6)]);
+    }
+
+    #[test]
+    fn split_text_after_a_character_reference_starts_at_its_place_in_the_source() {
+        // The space goes into the head, "x" into the body
+        assert_eq!(location_of("<head>&#32;x", "x"), (1, 12));
     }
 
     #[test]

@@ -263,7 +263,9 @@ pub use net::emitter::{body_capture_limit, capture_body_previews, set_body_captu
 pub use net::emitter::{send_sensitive_headers, set_send_sensitive_headers, REDACTED};
 
 /// The engine's settings store and its value/schema types (see [`GosubEngine::settings`]).
-pub use gosub_config::settings::{Constraint, Setting, SettingInfo};
+pub use gosub_config::settings::{
+    format_size, parse_color, parse_size, Choice, Constraint, Setting, SettingInfo, SettingKind, Special,
+};
 /// Storage adapters an embedder can attach to the settings store to persist overrides.
 pub use gosub_config::storage as config_storage;
 pub use gosub_config::Config;
@@ -297,7 +299,7 @@ pub use crate::engine::cookies::ThirdPartyCookiePolicy;
 pub mod events {
     pub use crate::engine::events::{
         CursorShape, DownloadId, DownloadOfferId, EngineEvent, HitTestResponse, HitTestToken, Modifiers, MouseButton,
-        PendingDownload, PickerKind, TabCommand,
+        PendingDownload, PickerKind, SourceBody, SourceToken, TabCommand,
     };
     pub use crate::engine::events::{NavigationEvent, ResourceEvent, ResourceUpdate};
     pub use crate::engine::types::RequestId;

@@ -696,7 +696,7 @@ mod script_tests {
     struct Sheets(Arc<Mutex<Vec<Call>>>);
 
     impl StylesheetSource for Sheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             self.0.lock().push(Call::Sheets(urls.to_vec()));
             vec![None; urls.len()]
         }
