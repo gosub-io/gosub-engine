@@ -146,9 +146,10 @@ fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResul
 
 /// `value` as `table` shows it: as [`inspect`], but the rows of an array, and the cells of a
 /// row that is an array, are its own enumerable keys, as Node's `console.table` reads them (so
-/// a hole is no row and no cell, and a named property is one). With `columns`, a row (an
-/// entry of `value`) is read only at the keys in `columns` that are its own, enumerable or not,
-/// as Node does: the keys `table` leaves out are not walked at all.
+/// a hole is no row and no cell, and a named property is one). A row that is a built-in or a
+/// function is read by its keys too. With `columns`, a row (an entry of `value`) is read only
+/// at the keys in `columns` that are its own, enumerable or not, as Node does: the keys
+/// `table` leaves out are not walked at all.
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
@@ -192,6 +193,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 };
                 Ok(Inspected::String(self.take(text)))
             }
+            // a row of `table` is read by its keys, a function's too, as Node does
+            ValueKind::Function if self.table && depth == 1 => self.object(s, value, depth),
             ValueKind::Function => {
                 let name = match s.as_object(value) {
                     Some(function) => caught::<R, _>(s, |s| {
@@ -226,8 +229,10 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             return Ok(Inspected::Primitive(String::new()));
         };
         let array = match s.class(object) {
-            ObjectClass::Ordinary => false,
             ObjectClass::Array => true,
+            // a row of `table` is read by its keys, whatever built-in it is, as Node does
+            _ if self.table && depth == 1 => false,
+            ObjectClass::Ordinary => false,
             class => return self.built_in(s, object, class, depth),
         };
         if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {

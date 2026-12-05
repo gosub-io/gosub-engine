@@ -730,6 +730,31 @@ fn check_console_table<R: Runtime>() {
 | 2       |   |        |
 +---------+---+--------+",
             ),
+            // a row that is a built-in or a function is read by its own keys too, as Node does:
+            // it is no value
+            (
+                "console.table([Object.assign(new Error('e'), { a: 7 }), new Date(0), \
+                   Object.assign(new Map([[1, 2]]), { a: 8 }), Object.assign(function f() {}, { a: 9 })])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 7 |
+| 1       |   |
+| 2       | 8 |
+| 3       | 9 |
++---------+---+",
+            ),
+            (
+                "console.table([Object.assign(new Error('e'), { a: 7 }), function f() {}], ['a'])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 7 |
+| 1       |   |
++---------+---+",
+            ),
             (
                 "console.table([Object.assign([1, , 3], { label: 7 }), [[1, 2]]])",
                 "\
