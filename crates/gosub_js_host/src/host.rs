@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn console_dir_dirxml_and_table() {
-        assert_eq!(console("console.dir('item')"), [line(ConsoleLevel::Log, "item")]);
+        assert_eq!(console("console.dir('item')"), [line(ConsoleLevel::Log, "'item'")]);
         assert_eq!(console("console.dirxml('a', 'b')"), [line(ConsoleLevel::Log, "a b")]);
         assert_eq!(console("console.table('rows')"), [line(ConsoleLevel::Log, "rows")]);
         assert_eq!(console("console.dir(); console.table()"), []);

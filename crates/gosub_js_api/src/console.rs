@@ -2,10 +2,13 @@
 mod binding;
 mod buffer;
 mod formatter;
+mod inspect;
 mod writable_printer;
 
 pub use crate::console::binding::{ConsoleObject, CUT, MAX_CALL_TEXT};
 use crate::console::formatter::Formatter;
+pub use crate::console::inspect::Inspected;
+pub(crate) use crate::console::inspect::{DEPTH, MAX_ENTRIES};
 use cow_utils::CowUtils;
 use std::collections::HashMap;
 use std::fmt;
@@ -133,10 +136,17 @@ impl Console {
         self.logger(LogLevel::Log, data);
     }
 
-    /// Emit table if tabular data is supported
-    pub fn table(&mut self, tabular_data: String, _properties: &[&str]) {
-        // TODO: needs implementation
-        self.printer.print(LogLevel::Log, &[&tabular_data], &[]);
+    /// Emit `tabular_data` as a table if it is an array or object, `properties` picking its
+    /// columns when given (see [`Inspected::table`]); log it otherwise.
+    pub fn table(&mut self, tabular_data: &Inspected, properties: Option<&[String]>) {
+        match tabular_data.table(properties) {
+            Some(table) => self.printer.print(LogLevel::Log, &[&table], &[]),
+            None => match tabular_data {
+                // logged as `log` would: a string is not quoted
+                Inspected::String(text) => self.logger(LogLevel::Log, &[text]),
+                _ => self.logger(LogLevel::Log, &[tabular_data]),
+            },
+        }
     }
 
     /// Emit a trace message
@@ -152,8 +162,8 @@ impl Console {
     }
 
     /// Emit a list of properties of the given item
-    pub fn dir(&mut self, item: &dyn fmt::Display, options: &[&str]) {
-        self.printer.print(LogLevel::Dir, &[&item], options);
+    pub fn dir(&mut self, item: &Inspected, options: &[&str]) {
+        self.printer.print(LogLevel::Dir, &[item], options);
     }
 
     /// Displays the data at "dir" level. An interactive XML/HTML tree view is not supported.
@@ -432,6 +442,32 @@ $",
 [assert] Assertion failed 1\n\
 [assert] Assertion failed: a 1 true\n\
 [assert] Assertion failed:  b\n\
+"
+        );
+    }
+
+    #[test]
+    fn a_table_is_printed_and_data_that_is_no_table_is_logged() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+
+        let row = Inspected::Object(vec![("x".to_owned(), Inspected::Primitive("1".to_owned()))], 0);
+        c.table(&Inspected::Array(vec![row], 0), None);
+        c.table(&Inspected::String("text".to_owned()), None);
+        c.table(&Inspected::Primitive("1".to_owned()), Some(&["x".to_owned()]));
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        assert_eq!(
+            out,
+            "\
+[log] +---------+---+
+| (index) | x |
++---------+---+
+| 0       | 1 |
++---------+---+
+[log] text
+[log] 1
 "
         );
     }
