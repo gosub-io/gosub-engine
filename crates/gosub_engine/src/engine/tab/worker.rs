@@ -1979,9 +1979,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     if focused {
                         self.emit_focus_changed();
                     }
-                    if let Some(href) = self.context.hover_link_url.clone() {
+                    if let Some((href, policy)) = self.context.hover_link() {
                         if let Some(url) = self.page_link_target(&href) {
-                            self.follow_link(url.to_string(), self.context.hover_link_policy);
+                            self.follow_link(url.to_string(), policy);
                         }
                         return ControlFlow::Continue;
                     }

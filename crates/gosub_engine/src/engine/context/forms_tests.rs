@@ -56,14 +56,15 @@ fn render(ctx: &mut Ctx) {
 }
 
 fn doc(ctx: &Ctx) -> Arc<EngineDocument<DefaultRenderConfig>> {
-    ctx.document
+    ctx.page()
+        .document
         .clone()
         .unwrap_or_else(|| unreachable!("page() set a document"))
 }
 
 /// The interaction state as the next pass reads it.
 fn ix(ctx: &Ctx) -> InteractionSnapshot {
-    ctx.interaction_snapshot()
+    ctx.page().interaction_snapshot()
 }
 
 fn is_checked(ctx: &Ctx, node: NodeId) -> bool {
@@ -78,7 +79,10 @@ fn by_id(ctx: &Ctx, id: &str) -> NodeId {
 
 /// Centre of the element's border box (viewport px; the test pages don't scroll).
 fn center(ctx: &Ctx, node: NodeId) -> (f64, f64) {
-    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    let ll = ctx
+        .page()
+        .active_layer_list()
+        .unwrap_or_else(|| unreachable!("rendered"));
     let el = ll
         .layout_tree
         .arena
@@ -91,7 +95,10 @@ fn center(ctx: &Ctx, node: NodeId) -> (f64, f64) {
 }
 
 fn border_box(ctx: &Ctx, node: NodeId) -> gosub_render_pipeline::common::geo::Rect {
-    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    let ll = ctx
+        .page()
+        .active_layer_list()
+        .unwrap_or_else(|| unreachable!("rendered"));
     ll.layout_tree
         .arena
         .values()
@@ -181,12 +188,15 @@ fn translate_survives_a_geometry_only_relayout() {
            <span id="pill" class="pill"></span>"#,
     );
     // The GPU shells rebuild the scene for any damage, hover included.
-    ctx.pipeline_cache = None;
+    ctx.page_mut().pipeline_cache = None;
     ctx.invalidate_render();
     ctx.rebuild_scene_cache_if_needed();
     let pill = by_id(&ctx, "pill");
     let knob_x = |ctx: &Ctx| {
-        let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+        let ll = ctx
+            .page()
+            .active_layer_list()
+            .unwrap_or_else(|| unreachable!("rendered"));
         ll.layout_tree
             .arena
             .values()
@@ -202,7 +212,7 @@ fn translate_survives_a_geometry_only_relayout() {
     );
     let (lx, ly) = center(&ctx, by_id(&ctx, "link"));
     ctx.update_hover(lx, ly);
-    assert!(!ctx.damage.is_none(), "hovering the link is damage");
+    assert!(!ctx.page().damage.is_none(), "hovering the link is damage");
     ctx.rebuild_scene_cache_if_needed();
     assert_eq!(knob_x(&ctx), before, "the knob must not move on a hover relayout");
     ctx.update_hover(0.0, 0.0);
@@ -482,7 +492,7 @@ fn select_row_click_picks_and_outside_click_closes() {
     click(&mut ctx, "s");
     // Row 4 ("Date") sits below the popup's top padding at 4 × row_height.
     let (popup_box, row_h) = {
-        let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!());
+        let ll = ctx.page().active_layer_list().unwrap_or_else(|| unreachable!());
         let el = ll
             .layout_tree
             .get_node_by_id(ll.layout_tree.popup.unwrap_or_else(|| unreachable!("popup exists")))
@@ -519,7 +529,7 @@ fn a_scaled_selects_popup_hangs_below_it() {
         "a click where the select shows opens it"
     );
     let popup = {
-        let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!());
+        let ll = ctx.page().active_layer_list().unwrap_or_else(|| unreachable!());
         ll.layout_tree
             .get_node_by_id(ll.layout_tree.popup.expect("popup exists"))
             .expect("popup laid out")
@@ -543,19 +553,22 @@ fn hovering_a_scaled_link_damages_where_it_shows() {
     );
     let b = border_box(&ctx, by_id(&ctx, "l"));
     let _ = ctx.update_hover(b.x + 150.0, b.y + 80.0);
-    let shown = ctx
-        .damage
+    let damage = &ctx.page().damage;
+    let shown = damage
         .rects()
         .iter()
         .any(|r| (r.width - 200.0).abs() < 1.0 && (r.height - 100.0).abs() < 1.0);
-    assert!(shown, "{:?}", ctx.damage.rects());
+    assert!(shown, "{:?}", damage.rects());
 }
 
 /// The label a closed `select` shows.
 fn select_label(ctx: &Ctx, select: &str) -> String {
     use gosub_render_pipeline::layouter::FormControl;
     let node = by_id(ctx, select);
-    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    let ll = ctx
+        .page()
+        .active_layer_list()
+        .unwrap_or_else(|| unreachable!("rendered"));
     ll.layout_tree
         .arena
         .values()
@@ -893,7 +906,10 @@ fn text_box(
     gosub_render_pipeline::common::geo::Rect,
     gosub_render_pipeline::common::font::FontInfo,
 ) {
-    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    let ll = ctx
+        .page()
+        .active_layer_list()
+        .unwrap_or_else(|| unreachable!("rendered"));
     let el = ll
         .layout_tree
         .arena
@@ -916,7 +932,7 @@ fn a_rotated_text_field_places_the_caret_where_the_text_shows() {
     let b = border_box(&ctx, node);
     let (content, font) = text_box(&ctx, node);
     let x_after_hello = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let w = text_field::width(&mut *fs.lock(), "hello", &font);
         content.x + text_field::inset_x(content.width) + w + 1.0
     };
@@ -940,7 +956,7 @@ fn a_turned_fixed_text_field_takes_clicks_after_a_scroll() {
     let b = border_box(&ctx, node);
     let (content, font) = text_box(&ctx, node);
     let x_after_hello = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let w = text_field::width(&mut *fs.lock(), "hello", &font);
         content.x + text_field::inset_x(content.width) + w + 1.0
     };
@@ -995,7 +1011,7 @@ fn a_turned_textareas_thumb_follows_the_pointer_along_the_track() {
     let b = border_box(&ctx, node);
     let (content, font) = text_box(&ctx, node);
     let area = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let mut fs = fs.lock();
         text_field::area_layout(&mut *fs, &text, &font, content)
     };
@@ -1024,7 +1040,7 @@ fn click_places_the_caret_in_a_text_field() {
     let node = by_id(&ctx, "t");
     let (content, font) = text_box(&ctx, node);
     let x_after_hello = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let w = text_field::width(&mut *fs.lock(), "hello", &font);
         content.x + text_field::inset_x(content.width) + w + 1.0
     };
@@ -1075,7 +1091,7 @@ fn click_places_the_caret_on_a_soft_wrapped_row() {
     let (content, font) = text_box(&ctx, node);
     let line_h = font.line_height_px().max(font.size);
     let rows = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let mut fs = fs.lock();
         let width = content.width - 2.0 * text_field::inset_x(content.width);
         text_field::layout_rows(
@@ -1164,7 +1180,7 @@ fn mouse_drag_and_double_click_select() {
     let node = by_id(&ctx, "t");
     let (content, font) = text_box(&ctx, node);
     let x_of = |ctx: &Ctx, chars: usize| {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let mut fs = fs.lock();
         let prefix: String = "alpha beta gamma".chars().take(chars).collect();
         content.x + text_field::inset_x(content.width) + text_field::width(&mut *fs, &prefix, &font)
@@ -1224,7 +1240,7 @@ fn textarea_row_keys_and_scrolling() {
     assert_eq!(ix(&ctx).control_edit_state(node).map(|s| s.scroll), Some(3));
     // The scrollbar is there: the text block is narrower than the content box.
     let area = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let mut fs = fs.lock();
         text_field::area_layout(&mut *fs, &value(&ctx, "ta"), &font, content)
     };
@@ -1239,7 +1255,7 @@ fn shift_up_across_a_soft_wrap_keeps_going() {
     let node = by_id(&ctx, "ta");
     let (content, font) = text_box(&ctx, node);
     let rows = {
-        let fs = ctx.font_system();
+        let fs = ctx.page().font_system();
         let mut fs = fs.lock();
         text_field::area_layout(&mut *fs, text, &font, content).rows
     };
@@ -1274,7 +1290,7 @@ fn caret_after_a_space_sits_past_the_full_space() {
     let ctx = page(r#"<input id="t" size="30" value="hello   world">"#);
     let node = by_id(&ctx, "t");
     let (_, font) = text_box(&ctx, node);
-    let fs = ctx.font_system();
+    let fs = ctx.page().font_system();
     let mut fs = fs.lock();
     let space = text_field::space_advance(&mut *fs, &font);
     assert!(space > font.size * 0.15, "a real space advance, got {space}");
@@ -1379,7 +1395,10 @@ fn autofocus_yields_to_focus_already_moved() {
 
 /// The typed value of `node` in the snapshot the last pass painted with.
 fn painted_value(ctx: &Ctx, node: NodeId) -> Option<String> {
-    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    let ll = ctx
+        .page()
+        .active_layer_list()
+        .unwrap_or_else(|| unreachable!("rendered"));
     ll.layout_tree
         .render_tree
         .doc
@@ -1394,7 +1413,7 @@ fn typing_repaints_without_a_relayout_and_paints_what_was_typed() {
     click(&mut ctx, "t");
     let node = by_id(&ctx, "t");
     ctx.edit_key("c", false, false, false);
-    assert_eq!(ctx.damage.level(), DamageLevel::Paint, "typing is paint-only");
+    assert_eq!(ctx.page().damage.level(), DamageLevel::Paint, "typing is paint-only");
     render(&mut ctx);
     assert_eq!(painted_value(&ctx, node).as_deref(), Some("abc"));
 }
@@ -1402,7 +1421,7 @@ fn typing_repaints_without_a_relayout_and_paints_what_was_typed() {
 #[test]
 fn the_gpu_scene_paints_what_was_typed() {
     let mut ctx = page(r#"<input id="t" value="ab">"#);
-    ctx.pipeline_cache = None;
+    ctx.page_mut().pipeline_cache = None;
     ctx.invalidate_render();
     ctx.rebuild_scene_cache_if_needed();
     let (x, y) = center(&ctx, by_id(&ctx, "t"));
@@ -1421,31 +1440,37 @@ fn a_pass_forgets_the_state_of_a_deleted_control() {
     click(&mut ctx, "t");
     type_text(&mut ctx, "c");
     let (t, c) = (by_id(&ctx, "t"), by_id(&ctx, "c"));
-    assert!(ctx.interaction.edits.contains_key(&t) && ctx.interaction.checked.contains_key(&c));
+    assert!(ctx.page().interaction.edits.contains_key(&t) && ctx.page().interaction.checked.contains_key(&c));
 
     // Nothing else may hold the document while it is edited in place.
-    ctx.document_adapter = None;
-    ctx.pipeline_cache = None;
-    ctx.scene_cache = None;
-    ctx.retained_layout = None;
-    let doc = ctx.document.as_mut().and_then(Arc::get_mut).expect("sole owner");
+    ctx.page_mut().document_adapter = None;
+    ctx.page_mut().pipeline_cache = None;
+    ctx.page_mut().scene_cache = None;
+    ctx.page_mut().retained_layout = None;
+    let doc = ctx
+        .page_mut()
+        .document
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .expect("sole owner");
     doc.delete_node_by_id(t);
     doc.delete_node_by_id(c);
     ctx.invalidate_render();
     render(&mut ctx);
 
-    assert_eq!(ctx.interaction.focus, None, "focus goes with its node");
-    assert!(ctx.interaction.edits.is_empty());
-    assert!(ctx.interaction.checked.is_empty());
+    assert_eq!(ctx.page().interaction.focus, None, "focus goes with its node");
+    assert!(ctx.page().interaction.edits.is_empty());
+    assert!(ctx.page().interaction.checked.is_empty());
 }
 
 /// Edit the document in place, as script will; nothing else may hold it meanwhile.
 fn edit_document(ctx: &mut Ctx, edit: impl FnOnce(&mut EngineDocument<DefaultRenderConfig>)) {
-    ctx.document_adapter = None;
-    ctx.pipeline_cache = None;
-    ctx.scene_cache = None;
-    ctx.retained_layout = None;
-    edit(ctx.document.as_mut().and_then(Arc::get_mut).expect("sole owner"));
+    let page = ctx.page_mut();
+    page.document_adapter = None;
+    page.pipeline_cache = None;
+    page.scene_cache = None;
+    page.retained_layout = None;
+    edit(page.document.as_mut().and_then(Arc::get_mut).expect("sole owner"));
     ctx.invalidate_render();
 }
 
@@ -1464,7 +1489,7 @@ fn detaching_an_ancestor_of_the_focused_control_leaves_nothing_focused() {
 
     assert_eq!(ctx.focused_node(), None, "already before the next pass");
     key(&mut ctx, "d");
-    assert_eq!(ctx.interaction.focus, None);
+    assert_eq!(ctx.page().interaction.focus, None);
     assert_eq!(ix(&ctx).control_edit_state(t).map(|s| s.value.as_str()), Some("abc"));
 
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
@@ -1483,7 +1508,7 @@ fn deleting_an_ancestor_of_the_focused_control_leaves_nothing_focused() {
     render(&mut ctx);
 
     assert!(doc(&ctx).contains(t), "the input outlives its ancestor");
-    assert_eq!(ctx.interaction.focus, None);
+    assert_eq!(ctx.page().interaction.focus, None);
     assert_eq!(ctx.focused_node(), None);
 }
 
@@ -1510,7 +1535,7 @@ fn a_window_blur_while_the_open_select_is_out_of_the_document_sticks() {
     let body = doc(&ctx).parent(w).expect("in the body");
 
     edit_document(&mut ctx, |doc| doc.detach(w));
-    ctx.with_input(|input, host| input.blur(host));
+    ctx.page_mut().with_input(|input, host| input.blur(host));
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
 
     assert!(ix(&ctx).open_select().is_none());
@@ -1528,7 +1553,7 @@ fn detaching_the_open_select_closes_its_dropdown() {
 
     assert!(ix(&ctx).open_select().is_none());
     render(&mut ctx);
-    assert!(ctx.interaction.open_select.is_none());
+    assert!(ctx.page().interaction.open_select.is_none());
 }
 
 // ── constraint validation ─────────────────────────────────────────────────────

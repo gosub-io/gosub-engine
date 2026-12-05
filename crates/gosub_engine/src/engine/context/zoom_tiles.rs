@@ -47,7 +47,7 @@ pub(crate) struct ZoomTiles {
     scale: f64,
     /// The side of a tile, CSS px.
     side: f64,
-    /// The page content these were painted from; see `BrowsingContext::content_generation`.
+    /// The page content these were painted from; see `DocumentState::content_generation`.
     generation: u64,
     /// `None` where nothing paints.
     tiles: HashMap<Key, Option<TilePixels>>,
