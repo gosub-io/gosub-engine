@@ -80,6 +80,11 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
     }
 }
 
+/// Whether `values` starts with a string: the console formats only that (spec section 2.1).
+fn first_is_string<'s, R: Runtime>(s: &mut R::Scope<'s>, values: &[R::Value<'s>]) -> bool {
+    values.first().is_some_and(|&first| s.kind(first) == ValueKind::String)
+}
+
 /// The text of `values`, up to [`MAX_CALL_TEXT`] in all.
 fn texts<'s, R: Runtime>(s: &mut R::Scope<'s>, values: &[R::Value<'s>]) -> JsResult<Vec<String>> {
     bounded(values, |&value| text::<R>(s, value))
@@ -121,6 +126,19 @@ fn truncate(text: &mut String, len: usize) {
     text.truncate(end);
 }
 
+/// Cuts `text` to at most `len` bytes, on a character boundary and in front of a [`CUT`] the
+/// cut would split: formatting can move the mark of a cut argument to where this cut falls.
+fn truncate_before_mark(text: &mut String, len: usize) {
+    let from = (len + 1).saturating_sub(CUT.len());
+    let to = (len + CUT.len() - 1).min(text.len());
+    let len = text
+        .as_bytes()
+        .get(from..to)
+        .and_then(|bytes| bytes.windows(CUT.len()).position(|w| w == CUT.as_bytes()))
+        .map_or(len, |at| from + at);
+    truncate(text, len);
+}
+
 /// Ends `texts` with [`CUT`], taking text off the end so that, joined with spaces, they
 /// stay within [`MAX_CALL_TEXT`].
 fn mark_cut(texts: &mut Vec<String>) {
@@ -128,7 +146,7 @@ fn mark_cut(texts: &mut Vec<String>) {
     while let Some(last) = texts.last_mut() {
         let over = (len + CUT.len()).saturating_sub(MAX_CALL_TEXT);
         if over <= last.len() {
-            truncate(last, last.len() - over);
+            truncate_before_mark(last, last.len() - over);
             last.push_str(CUT);
             return;
         }
@@ -198,7 +216,7 @@ impl ConsoleObject {
         if condition {
             return Ok(());
         }
-        let first_is_string = data.first().is_some_and(|&first| s.kind(first) == ValueKind::String);
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
         self.with(|c| c.assert(condition, &displays(&data), first_is_string));
         Ok(())
@@ -211,29 +229,33 @@ impl ConsoleObject {
 
     #[operation]
     fn debug<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.debug(&displays(&data)));
+        self.with(|c| c.debug(&displays(&data), first_is_string));
         Ok(())
     }
 
     #[operation]
     fn error<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.error(&displays(&data)));
+        self.with(|c| c.error(&displays(&data), first_is_string));
         Ok(())
     }
 
     #[operation]
     fn info<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.info(&displays(&data)));
+        self.with(|c| c.info(&displays(&data), first_is_string));
         Ok(())
     }
 
     #[operation]
     fn log<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.log(&displays(&data)));
+        self.with(|c| c.log(&displays(&data), first_is_string));
         Ok(())
     }
 
@@ -250,15 +272,17 @@ impl ConsoleObject {
 
     #[operation]
     fn trace<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.trace(&displays(&data)));
+        self.with(|c| c.trace(&displays(&data), first_is_string));
         Ok(())
     }
 
     #[operation]
     fn warn<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.warn(&displays(&data)));
+        self.with(|c| c.warn(&displays(&data), first_is_string));
         Ok(())
     }
 
@@ -291,8 +315,9 @@ impl ConsoleObject {
 
     #[operation]
     fn group<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, #[variadic] data: Vec<R::Value<'s>>) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.group(&displays(&data)));
+        self.with(|c| c.group(&displays(&data), first_is_string));
         Ok(())
     }
 
@@ -302,8 +327,9 @@ impl ConsoleObject {
         s: &mut R::Scope<'s>,
         #[variadic] data: Vec<R::Value<'s>>,
     ) -> JsResult<()> {
+        let first_is_string = first_is_string::<R>(s, &data);
         let data = texts::<R>(s, &data)?;
-        self.with(|c| c.group_collapsed(&displays(&data)));
+        self.with(|c| c.group_collapsed(&displays(&data), first_is_string));
         Ok(())
     }
 

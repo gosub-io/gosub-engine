@@ -330,6 +330,39 @@ fn check_console<R: Runtime>() {
     });
 }
 
+fn check_console_format<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+
+        check!(
+            s,
+            "console.log('%s!', 'x'), console.log('%d|%i|%f', 4.7, '42px', '1.5e3x'), true",
+            "console.log('a%cb', 'color: red'), console.log('%o %O', {}, [1, 2]), true",
+            "console.log('%d %f %s', Symbol('x'), Symbol('y'), Symbol('z')), true",
+            "console.log('%s %s', 'a'), console.log('%s', '%s', 'x'), true",
+            "console.assert(false, '%s', 'x'), console.group('%s', 'g'), true",
+            // only a string is formatted
+            "console.log(new String('%s'), 'x'), console.log({ toString() { return '%s' } }, 'x'), true",
+        );
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "[log] x!",
+                "[log] 4|42|1500",
+                "[log] ab",
+                "[log] [object Object] 1,2",
+                "[log] NaN NaN Symbol(z)",
+                "[log] a %s",
+                "[log] %s x",
+                "[assert] Assertion failed: x",
+                "[group] g",
+                "[log] %s x",
+                "[log] %s x",
+            ]
+        );
+    });
+}
+
 fn check_console_detached<R: Runtime>() {
     realm::<R>().enter(|s| {
         let lines = console::<R>(s);
@@ -529,4 +562,9 @@ fn v8_console_data_is_per_realm() {
 #[test]
 fn v8_console_time_log_takes_the_timer_before_the_data() {
     check_console_time_log::<V8>();
+}
+
+#[test]
+fn v8_console_format() {
+    check_console_format::<V8>();
 }

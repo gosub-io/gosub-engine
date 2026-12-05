@@ -98,12 +98,12 @@ impl Console {
                 let concat = format!("{message}: {first}");
                 let mut args: Vec<&dyn fmt::Display> = vec![&concat];
                 args.extend_from_slice(rest);
-                self.logger(LogLevel::Assert, &args);
+                self.logger(LogLevel::Assert, &args, true);
             }
             _ => {
                 let mut args: Vec<&dyn fmt::Display> = vec![&message];
                 args.extend_from_slice(data);
-                self.logger(LogLevel::Assert, &args);
+                self.logger(LogLevel::Assert, &args, true);
             }
         }
     }
@@ -114,23 +114,23 @@ impl Console {
     }
 
     /// Emit debug message
-    pub fn debug(&mut self, data: &[&dyn fmt::Display]) {
-        self.logger(LogLevel::Debug, data);
+    pub fn debug(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        self.logger(LogLevel::Debug, data, first_is_string);
     }
 
     /// Emit error message
-    pub fn error(&mut self, data: &[&dyn fmt::Display]) {
-        self.logger(LogLevel::Error, data);
+    pub fn error(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        self.logger(LogLevel::Error, data, first_is_string);
     }
 
     /// Emit info message
-    pub fn info(&mut self, data: &[&dyn fmt::Display]) {
-        self.logger(LogLevel::Info, data);
+    pub fn info(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        self.logger(LogLevel::Info, data, first_is_string);
     }
 
     /// Emit log message
-    pub fn log(&mut self, data: &[&dyn fmt::Display]) {
-        self.logger(LogLevel::Log, data);
+    pub fn log(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        self.logger(LogLevel::Log, data, first_is_string);
     }
 
     /// Emit table if tabular data is supported
@@ -140,15 +140,15 @@ impl Console {
     }
 
     /// Emit a trace message
-    pub fn trace(&mut self, data: &[&dyn fmt::Display]) {
-        let formatted_data = self.formatter.format(data);
+    pub fn trace(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        let formatted_data = self.formatter.format(data, first_is_string);
 
         self.printer.print(LogLevel::Trace, &[&formatted_data], &[]);
     }
 
     /// Emit a warning
-    pub fn warn(&mut self, data: &[&dyn fmt::Display]) {
-        self.logger(LogLevel::Warn, data);
+    pub fn warn(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
+        self.logger(LogLevel::Warn, data, first_is_string);
     }
 
     /// Emit a list of properties of the given item
@@ -167,13 +167,13 @@ impl Console {
         self.count_map.insert(label.to_owned(), cnt);
 
         let concat = format!("{}: {}", label.to_owned(), cnt);
-        self.logger(LogLevel::Count, &[&concat]);
+        self.logger(LogLevel::Count, &[&concat], true);
     }
 
     /// Reset count of the given label to 0
     pub fn count_reset(&mut self, label: &str) {
         if !self.count_map.contains_key(label) {
-            self.logger(LogLevel::CountReset, &[&"label does not exist"]);
+            self.logger(LogLevel::CountReset, &[&"label does not exist"], true);
             return;
         }
 
@@ -181,11 +181,11 @@ impl Console {
     }
 
     /// Create an group that will be displayed as expanded
-    pub fn group(&mut self, data: &[&dyn fmt::Display]) {
+    pub fn group(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
         let group_label = if data.is_empty() {
             format!("console.group.{}", Uuid::new_v4())
         } else {
-            self.formatter.format(data).to_string()
+            self.formatter.format(data, first_is_string).to_string()
         };
 
         let group = Group {
@@ -199,11 +199,11 @@ impl Console {
     }
 
     /// Create a group that will be displayed as collapsed
-    pub fn group_collapsed(&mut self, data: &[&dyn fmt::Display]) {
+    pub fn group_collapsed(&mut self, data: &[&dyn fmt::Display], first_is_string: bool) {
         let group_label = if data.is_empty() {
             format!("console.group.{}", Uuid::new_v4())
         } else {
-            self.formatter.format(data).to_string()
+            self.formatter.format(data, first_is_string).to_string()
         };
 
         let group = Group {
@@ -225,7 +225,7 @@ impl Console {
     pub fn time(&mut self, label: &str) {
         if self.timer_map.contains_key(label) {
             let warning = format!("Timer '{label}' already started");
-            self.logger(LogLevel::Warn, &[&warning]);
+            self.logger(LogLevel::Warn, &[&warning], true);
             return;
         }
 
@@ -297,7 +297,9 @@ impl Console {
         self.printer.print(LogLevel::TimeEnd, &[&concat], &[]);
     }
 
-    fn logger(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display]) {
+    /// Logger (spec section 2.1). `first_is_string` says whether `args[0]` was a string: only
+    /// a string is formatted.
+    fn logger(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display], first_is_string: bool) {
         if args.is_empty() {
             return;
         }
@@ -309,7 +311,8 @@ impl Console {
             return;
         }
 
-        self.printer.print(log_level, &[&self.formatter.format(args)], &[]);
+        self.printer
+            .print(log_level, &[&self.formatter.format(args, first_is_string)], &[]);
     }
 }
 
@@ -337,8 +340,8 @@ mod tests {
         let printer = WritablePrinter::new(Rc::clone(&buffer));
         let mut c = Console::new(Box::new(printer));
 
-        c.log(&[&"some", &"data", &12i32]);
-        c.warn(&[&"Hello", &"World"]);
+        c.log(&[&"some", &"data", &12i32], true);
+        c.warn(&[&"Hello", &"World"], true);
 
         let out = buffer.borrow().try_to_string().unwrap();
         assert_eq!(
@@ -358,19 +361,19 @@ mod tests {
 
         c.clear();
         c.time("foo");
-        c.group(&[&"foo"]);
-        c.warn(&[&"Hello", &"World"]);
-        c.group(&[&"bar"]);
-        c.warn(&[&"Hello", &"World"]);
+        c.group(&[&"foo"], true);
+        c.warn(&[&"Hello", &"World"], true);
+        c.group(&[&"bar"], true);
+        c.warn(&[&"Hello", &"World"], true);
         c.group_end();
-        c.warn(&[&"Hello", &"World"]);
+        c.warn(&[&"Hello", &"World"], true);
         c.clear();
         c.group_end();
         sleep(std::time::Duration::from_millis(123));
         c.time_end("foo");
         c.group_end();
         c.group_end();
-        c.warn(&[&"Back", &"To root"]);
+        c.warn(&[&"Back", &"To root"], true);
 
         let out = buffer.borrow().try_to_string().unwrap();
         let re = Regex::new(
@@ -434,5 +437,94 @@ $",
 [assert] Assertion failed:  b\n\
 "
         );
+    }
+
+    /// Prints each call as one line: `[level] text`, at every level.
+    struct Lines(Rc<RefCell<Vec<String>>>);
+
+    impl Printer for Lines {
+        fn print(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display], _options: &[&str]) {
+            let text: Vec<String> = args.iter().map(ToString::to_string).collect();
+            self.0.borrow_mut().push(format!("[{log_level}] {}", text.join(" ")));
+        }
+
+        fn clear(&mut self) {}
+
+        fn end_group(&mut self) {}
+    }
+
+    fn lines() -> (Console, Rc<RefCell<Vec<String>>>) {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        (Console::new(Box::new(Lines(Rc::clone(&lines)))), lines)
+    }
+
+    #[test]
+    fn data_is_formatted_by_every_method_that_logs_it() {
+        let (mut c, lines) = lines();
+
+        c.log(&[&"%s!", &"x"], true);
+        c.info(&[&"%d", &4.7], true);
+        c.warn(&[&"a%cb", &"color: red"], true);
+        c.error(&[&"%f", &"1e21"], true);
+        c.debug(&[&"%s", &"a", &"b"], true);
+        c.trace(&[&"%s!", &"x"], true);
+        c.group(&[&"%s", &"g"], true);
+        c.group_collapsed(&[&"%s", &"h"], true);
+        c.assert(false, &[&"%s", &"x"], true);
+        c.assert(false, &[&1, &"%s"], false);
+
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "[log] x!",
+                "[info] 4",
+                "[warn] ab",
+                "[error] 1e+21",
+                "[debug] a b",
+                "[trace] x!",
+                "[group] g",
+                "[groupcollapsed] h",
+                "[assert] Assertion failed: x",
+                "[assert] Assertion failed 1 %s",
+            ]
+        );
+    }
+
+    #[test]
+    fn data_that_does_not_start_with_a_string_is_not_formatted() {
+        let (mut c, lines) = lines();
+
+        c.log(&[&"%s", &"x"], true);
+        c.log(&[&"%s", &"x"], false);
+        c.trace(&[&"%s", &"x"], false);
+        c.group(&[&"%s", &"g"], false);
+        c.log(&[&"%s"], true);
+
+        assert_eq!(
+            *lines.borrow(),
+            ["[log] x", "[log] %s x", "[trace] %s x", "[group] %s g", "[log] %s"]
+        );
+    }
+
+    #[test]
+    fn data_keeps_its_whitespace() {
+        let (mut c, lines) = lines();
+
+        c.log(&[&"a", &"b  "], true);
+        c.warn(&[&"%s ", &"x"], true);
+        c.group(&[&"g", &""], true);
+
+        assert_eq!(*lines.borrow(), ["[log] a b  ", "[warn] x ", "[group] g "]);
+    }
+
+    #[test]
+    fn time_log_and_dirxml_do_not_format_what_log_formats() {
+        let (mut c, lines) = lines();
+
+        c.log(&[&"%s", &"x"], true);
+        c.time_log_elapsed("t", Some(1), &[&"%s", &"x"]);
+        c.dirxml(&[&"%s", &"x"]);
+
+        assert_eq!(*lines.borrow(), ["[log] x", "[timelog] t: 1ms %s x", "[dir] %s x"]);
     }
 }

@@ -22,7 +22,8 @@ struct Arg {
     /// As `String(value)` gives it.
     text: String,
     truthy: bool,
-    /// A string, not a String object: `console.assert` prefixes its message to one.
+    /// A string, not a String object: `console.assert` prefixes its message to one, and
+    /// only a string first argument is formatted.
     string: bool,
 }
 
@@ -77,21 +78,32 @@ const METHODS: &[(&str, Method)] = &[
     ("assert", |console, args| {
         let condition = args.first().is_some_and(|arg| arg.truthy);
         let data = args.get(1..).unwrap_or_default();
-        let first_is_string = data.first().is_some_and(|arg| arg.string);
-        console.assert(condition, &displays(data), first_is_string);
+        console.assert(condition, &displays(data), first_is_string(data));
     }),
     ("clear", |console, _| console.clear()),
-    ("debug", |console, args| console.debug(&displays(args))),
-    ("error", |console, args| console.error(&displays(args))),
-    ("info", |console, args| console.info(&displays(args))),
-    ("log", |console, args| console.log(&displays(args))),
+    ("debug", |console, args| {
+        console.debug(&displays(args), first_is_string(args))
+    }),
+    ("error", |console, args| {
+        console.error(&displays(args), first_is_string(args))
+    }),
+    ("info", |console, args| {
+        console.info(&displays(args), first_is_string(args))
+    }),
+    ("log", |console, args| {
+        console.log(&displays(args), first_is_string(args))
+    }),
     ("table", |console, args| {
         if let Some(data) = args.first() {
             console.table(data.text.clone(), &[]);
         }
     }),
-    ("trace", |console, args| console.trace(&displays(args))),
-    ("warn", |console, args| console.warn(&displays(args))),
+    ("trace", |console, args| {
+        console.trace(&displays(args), first_is_string(args))
+    }),
+    ("warn", |console, args| {
+        console.warn(&displays(args), first_is_string(args))
+    }),
     ("dir", |console, args| {
         if let Some(item) = args.first() {
             console.dir(&item.text, &[]);
@@ -100,9 +112,11 @@ const METHODS: &[(&str, Method)] = &[
     ("dirxml", |console, args| console.dirxml(&displays(args))),
     ("count", |console, args| console.count(label(args))),
     ("countReset", |console, args| console.count_reset(label(args))),
-    ("group", |console, args| console.group(&displays(args))),
+    ("group", |console, args| {
+        console.group(&displays(args), first_is_string(args))
+    }),
     ("groupCollapsed", |console, args| {
-        console.group_collapsed(&displays(args))
+        console.group_collapsed(&displays(args), first_is_string(args))
     }),
     ("groupEnd", |console, _| {
         console.group_end();
@@ -116,6 +130,11 @@ const METHODS: &[(&str, Method)] = &[
 
 fn displays(args: &[Arg]) -> Vec<&dyn fmt::Display> {
     args.iter().map(|arg| &arg.text as &dyn fmt::Display).collect()
+}
+
+/// Whether the first argument is a string: the console formats only that (spec section 2.1).
+fn first_is_string(args: &[Arg]) -> bool {
+    args.first().is_some_and(|arg| arg.string)
 }
 
 /// The first argument as a label; `default` when there is none, as the console spec has it.
@@ -150,6 +169,27 @@ pub(super) fn install<RT: WebRuntime>(mut context: RT::Context, sink: ConsoleSin
     Ok(())
 }
 
+/// Cuts `text`, which is longer than [`MAX_CALL_TEXT`], to that and marks it. The cut is on a
+/// character boundary, and in front of a mark it would split: formatting can move the mark
+/// of a cut argument to where this cut falls.
+fn cut(text: &mut String) {
+    let mut end = MAX_CALL_TEXT;
+    let from = end + 1 - CUT.len();
+    let to = (end + CUT.len() - 1).min(text.len());
+    if let Some(at) = text
+        .as_bytes()
+        .get(from..to)
+        .and_then(|bytes| bytes.windows(CUT.len()).position(|w| w == CUT.as_bytes()))
+    {
+        end = from + at;
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(CUT);
+}
+
 /// Hands what the console prints to the sink, one message per call, indented by group.
 struct SinkPrinter {
     sink: ConsoleSink,
@@ -158,7 +198,12 @@ struct SinkPrinter {
 
 impl Printer for SinkPrinter {
     fn print(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display], _options: &[&str]) {
-        let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+        let mut text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+        // the data is bounded before it is formatted, and a specifier can write more than it
+        // takes (`%f` of `1e20`)
+        if text.len() > MAX_CALL_TEXT + CUT.len() {
+            cut(&mut text);
+        }
         let text = format!("{}{text}", "  ".repeat(self.depth));
 
         let level = match log_level {
