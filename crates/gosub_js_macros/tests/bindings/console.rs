@@ -141,7 +141,8 @@ fn data_whose_to_string_throws_prints_as_empty_text() {
     assert!(call(&mut s, console, "assert", &[Val::Bool(false), bad]));
     assert!(call(&mut s, console, "table", &[bad]));
     assert_eq!(s.error_message(), None);
-    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed", "[log] "]);
+    // the message and the empty text, separated by a space
+    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed ", "[log] "]);
 }
 
 #[test]
@@ -284,6 +285,110 @@ fn a_label_is_printed_within_the_bound() {
             format!("[timeend] {cut}"),
         ]
     );
+}
+
+#[test]
+fn a_string_first_argument_is_formatted() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let target = s.str("%s!");
+    let x = s.str("x");
+    let number = s.str("%d|%f");
+    let css = s.str("a%cb");
+    let red = s.str("color: red");
+    let specifier = s.str("%s");
+    let empty = s.str("");
+    for level in [
+        "log",
+        "warn",
+        "error",
+        "info",
+        "debug",
+        "trace",
+        "group",
+        "groupCollapsed",
+    ] {
+        assert!(call(&mut s, console, level, &[target, x]));
+    }
+    assert!(call(&mut s, console, "log", &[number, Val::Num(4.7), Val::Num(4.7)]));
+    assert!(call(&mut s, console, "log", &[css, red]));
+    assert!(call(&mut s, console, "log", &[specifier, x, x]));
+    assert!(call(&mut s, console, "assert", &[Val::Bool(false), specifier, x]));
+    // no string first: printed as it is
+    assert!(call(&mut s, console, "log", &[Val::Num(1.0), specifier]));
+    assert!(call(
+        &mut s,
+        console,
+        "assert",
+        &[Val::Bool(false), Val::Num(1.0), specifier]
+    ));
+    assert!(call(&mut s, console, "log", &[empty, specifier]));
+    assert_eq!(
+        *lines.borrow(),
+        [
+            "[log] x!",
+            "[warn] x!",
+            "[error] x!",
+            "[info] x!",
+            "[debug] x!",
+            "[trace] x!",
+            "[group] x!",
+            "[groupcollapsed] x!",
+            "[log] 4|4.7",
+            "[log] ab",
+            "[log] x x",
+            "[assert] Assertion failed: x",
+            "[log] 1 %s",
+            "[assert] Assertion failed 1 %s",
+            "[log]  %s",
+        ]
+    );
+}
+
+#[test]
+fn a_formatted_call_passes_on_a_bounded_amount_of_text() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    // 65534 bytes of data, each `%f` of `1e20` writes 21
+    let target = s.str(&"%f".repeat(9362));
+    let big = s.str("1e20");
+    let mut args = vec![target];
+    args.extend(vec![big; 9362]);
+    assert!(call(&mut s, console, "log", &args));
+    let lines = lines.borrow();
+    let text = lines[0].strip_prefix("[log] ").unwrap_or_default();
+    assert!(text.ends_with(CUT), "{}", &text[text.len() - 20..]);
+    assert_eq!(text.len(), MAX_CALL_TEXT);
+    assert!(text.starts_with("100000000000000000000100000000000000000000"));
+}
+
+#[test]
+fn a_formatted_call_is_not_cut_inside_a_mark() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    // the second cut falls inside the mark of the cut `a`s: it is cut in front of it
+    let target = s.str(&format!("%f%s{}", "X".repeat(15)));
+    let big = s.str("1e20");
+    let long = s.str(&"a".repeat(100_000));
+    assert!(call(&mut s, console, "log", &[target, big, long]));
+    let lines = lines.borrow();
+    let text = lines[0].strip_prefix("[log] ").unwrap_or_default();
+    assert!(text.len() <= MAX_CALL_TEXT, "{}", text.len());
+    assert!(text.starts_with("100000000000000000000aaa"));
+    assert!(text.ends_with(&format!("a{CUT}")), "{}", &text[text.len() - 20..]);
+    assert_eq!(text.matches(CUT).count(), 1);
+}
+
+#[test]
+fn console_data_keeps_its_whitespace() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let a = s.str("a");
+    let b = s.str("b  ");
+    let target = s.str("%s\n");
+    assert!(call(&mut s, console, "log", &[a, b]));
+    assert!(call(&mut s, console, "log", &[target, a]));
+    assert_eq!(*lines.borrow(), ["[log] a b  ", "[log] a\n"]);
 }
 
 #[test]
