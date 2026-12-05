@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gosub_js::{
     class_info, Args, Caught, Class, Constant, Constructor, Ended, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult,
-    Member, MemberFlags, NamedProps, Namespace, NativeFn, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope,
-    ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
+    Member, MemberFlags, NamedProps, Namespace, NativeFn, ProcessOptions, Realm, RealmOptions, ResolverRoot, Root,
+    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -2511,6 +2511,64 @@ fn check_roots<R: Runtime + Collect>() {
     drop(orphan);
 }
 
+/// A pending promise whose resolver is rooted, and whose outcome script writes to
+/// `globalThis[name]` once it settles. Nothing else holds the promise.
+fn rooted_pending<R: Runtime>(s: &mut R::Scope<'_>, name: &str) -> ResolverRoot<R> {
+    s.nested(|s| {
+        let resolver = s.new_promise().unwrap();
+        let promise = s.promise(resolver);
+        let watch = eval::<R>(
+            s,
+            &format!(
+                "globalThis.{name} = 'pending';
+                 p => {{ p.then(v => {{ {name} = 'got ' + v }}, e => {{ {name} = 'refused ' + e }}) }}"
+            ),
+        );
+        let watch = s.as_function(watch).unwrap();
+        let undefined = s.undefined();
+        s.call(watch, undefined, &[promise.into()]).unwrap();
+        s.root_resolver(resolver)
+    })
+}
+
+fn check_resolver_roots<R: Runtime + Collect>() {
+    let mut first = realm::<R>();
+
+    // settled from a later task: a later `enter`, as the host's task for a fetch or a timer
+    let (fulfil, refuse) = first.enter(|s| {
+        let roots = (rooted_pending::<R>(s, "a"), rooted_pending::<R>(s, "b"));
+        R::collect(s);
+        roots
+    });
+    first.enter(|s| {
+        R::collect(s);
+        let resolver = s.rooted_resolver(&fulfil).expect("a root of this realm");
+        let value = s.number(5.0);
+        s.resolve(resolver, value).unwrap();
+        check!(s, "a === 'pending'");
+        s.run_jobs().unwrap();
+        check!(s, "a === 'got 5'", "b === 'pending'");
+    });
+    first.enter(|s| {
+        let resolver = s.rooted_resolver(&refuse).unwrap();
+        let reason = s.string("offline").unwrap();
+        s.reject(resolver, reason.into()).unwrap();
+        s.run_jobs().unwrap();
+        check!(s, "b === 'refused offline'");
+    });
+
+    // another realm does not get it
+    let mut second = realm::<R>();
+    second.enter(|s| assert!(s.rooted_resolver(&fulfil).is_none()));
+    drop((fulfil, refuse));
+
+    // a root outlives its realm, and is dropped after it
+    let mut third = realm::<R>();
+    let orphan = third.enter(|s| rooted_pending::<R>(s, "c"));
+    drop(third);
+    drop(orphan);
+}
+
 fn check_jobs<R: Runtime>() {
     realm::<R>().enter(|s| {
         // jobs wait for the checkpoint
@@ -2955,6 +3013,11 @@ fn traced_slots_in_maps() {
 #[test]
 fn roots() {
     check_roots::<V8>();
+}
+
+#[test]
+fn resolver_roots() {
+    check_resolver_roots::<V8>();
 }
 
 #[test]

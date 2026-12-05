@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, Position, PropertyFlags, Root, Scope as _,
-    ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, Position, PropertyFlags, ResolverRoot, Root,
+    Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
 };
 use v8::Local;
 
@@ -464,6 +464,18 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     fn rooted(&mut self, root: &Root<V8>) -> Option<Local<'s, v8::Value>> {
         let slot = root.slot();
         (slot.realm == self.state().id).then(|| Local::new(&self.0, &slot.value))
+    }
+
+    fn root_resolver(&mut self, resolver: Local<'s, v8::PromiseResolver>) -> ResolverRoot<V8> {
+        let root = self.root(resolver.into());
+        // SAFETY: the root holds a resolver
+        unsafe { ResolverRoot::from_root(root) }
+    }
+
+    fn rooted_resolver(&mut self, root: &ResolverRoot<V8>) -> Option<Local<'s, v8::PromiseResolver>> {
+        let value = self.rooted(root.root())?;
+        // SAFETY: only `root_resolver` makes a `ResolverRoot`, from a resolver
+        Some(unsafe { Local::cast_unchecked(value) })
     }
 
     fn enqueue_job(&mut self, f: Local<'s, v8::Function>) {

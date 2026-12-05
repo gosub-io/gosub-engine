@@ -9,8 +9,8 @@ use std::pin::Pin;
 
 use gosub_js::{
     class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, Position,
-    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator,
-    Thrown, Traced, Tracer, ValueKind,
+    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin,
+    Terminator, Thrown, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -468,6 +468,15 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn rooted(&mut self, root: &Root<Stub>) -> Option<Val> {
         Some(*root.slot())
+    }
+
+    fn root_resolver(&mut self, resolver: Val) -> ResolverRoot<Stub> {
+        // SAFETY: the root holds a resolver
+        unsafe { ResolverRoot::from_root(self.root(resolver)) }
+    }
+
+    fn rooted_resolver(&mut self, root: &ResolverRoot<Stub>) -> Option<Val> {
+        self.rooted(root.root())
     }
 
     fn enqueue_job(&mut self, _f: Val) {}

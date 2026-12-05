@@ -3,7 +3,8 @@ use std::pin::Pin;
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
     Caught, Class, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ProcessOptions, PropertyFlags, RawArgs,
-    Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
+    Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer,
+    ValueKind,
 };
 use crate::{FromJs, IntoJs};
 
@@ -285,6 +286,12 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn rooted(&mut self, _: &Root<Mock>) -> Option<Handle> {
+        unused!()
+    }
+    fn root_resolver(&mut self, _: Handle) -> ResolverRoot<Mock> {
+        unused!()
+    }
+    fn rooted_resolver(&mut self, _: &ResolverRoot<Mock>) -> Option<Handle> {
         unused!()
     }
     fn enqueue_job(&mut self, _: Handle) {
