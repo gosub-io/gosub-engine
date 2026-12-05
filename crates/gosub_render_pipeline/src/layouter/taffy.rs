@@ -2,7 +2,8 @@ use cow_utils::CowUtils;
 
 use crate::common::document::node::{Node, NodeId as DomNodeId, NodeType};
 use crate::common::document::pipeline_doc::{
-    is_marker_box, is_marker_image, is_marker_space, is_marker_text, marker_image_of, pseudo_owner, PipelineDocument,
+    is_marker_box, is_marker_image, is_marker_space, is_marker_text, is_replaced_tag, marker_image_of, pseudo_owner,
+    PipelineDocument,
 };
 use crate::common::font::{FontAlignment, FontInfo};
 use crate::common::geo;
@@ -4140,7 +4141,7 @@ impl TaffyLayouter {
             .doc
             .get_node_by_id(DomNodeId::from(render_node.node_id))?;
 
-        let (taffy_context, taffy_style) = self.extract_taffy_data(layout_tree, &dom_node)?;
+        let (taffy_context, mut taffy_style) = self.extract_taffy_data(layout_tree, &dom_node)?;
 
         // `text-align` inherits, so this is the block's computed value; the line boxes below are
         // anonymous and have no style of their own to read.
@@ -4212,6 +4213,42 @@ impl TaffyLayouter {
             Some(ref ctx) => to_element_context(Some(ctx)),
             None => to_element_context(None),
         };
+
+        // `height`, `min-height` and `max-height` do not apply to a non-replaced inline box (CSS 2
+        // §10.6.1): it is as tall as its lines. One that floats or is absolutely positioned
+        // (absolute in taffy, both) or is a flex or grid item is blockified, and not inline, and so
+        // is the root element (css-display-3 §2.7). A widget is an atomic inline box under
+        // `display: inline` as well (HTML §15.5).
+        let doc = &layout_tree.render_tree.doc;
+        let is_widget = |tag: &str| {
+            ["button", "select", "textarea", "progress", "meter"]
+                .iter()
+                .any(|widget| widget.eq_ignore_ascii_case(tag))
+        };
+        let in_flex_or_grid = || {
+            doc.parent(dom_node.node_id).is_some_and(|parent| {
+                matches!(
+                    doc.computed_style(parent).declared_display(),
+                    Some(CssDisplay::Flex | CssDisplay::InlineFlex | CssDisplay::Grid | CssDisplay::InlineGrid)
+                )
+            })
+        };
+        if is_inline_container
+            && taffy_style.position != Position::Absolute
+            && doc.root() != Some(dom_node.node_id)
+            && !matches!(
+                element_context,
+                ElementContext::Image(_) | ElementContext::Svg(_) | ElementContext::FormControl(_)
+            )
+            && !doc
+                .tag_name(dom_node.node_id)
+                .is_some_and(|tag| is_replaced_tag(&tag) || is_widget(&tag))
+            && !in_flex_or_grid()
+        {
+            taffy_style.size.height = Dimension::auto();
+            taffy_style.min_size.height = LengthPercentageAuto::auto();
+            taffy_style.max_size.height = LengthPercentageAuto::auto();
+        }
 
         let result = match taffy_context {
             Some(ctx) => self.tree.new_leaf_with_context(taffy_style.to_owned(), ctx),
