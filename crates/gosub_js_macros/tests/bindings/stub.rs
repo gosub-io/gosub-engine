@@ -10,7 +10,7 @@ use std::pin::Pin;
 use gosub_js::{
     class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
     ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope,
-    ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
+    ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -83,8 +83,13 @@ impl Terminator for StubTerminator {
 
 pub struct StubTracer;
 
+/// The stub has no collector: the tracer only marks, in `new_instance` and `new_namespace`.
 impl Tracer<Stub> for StubTracer {
-    fn trace(&mut self, _slot: &Traced<Stub>) {}
+    fn trace(&mut self, slot: &Traced<Stub>) {
+        // SAFETY: only `instance` and `new_namespace` trace, the data they leak for the rest of
+        // the process
+        unsafe { slot.mark() };
+    }
 }
 
 impl Runtime for Stub {
@@ -185,6 +190,7 @@ impl StubScope {
 
     /// An instance of `C`, as `new_instance` makes it.
     pub fn instance<C: Class<Stub>>(&mut self, data: C::Data) -> Val {
+        data.trace(&mut StubTracer);
         let data: &'static C::Data = Box::leak(Box::new(data));
         self.push(Object {
             class: Some(class_info::<Stub, C>),
@@ -457,6 +463,7 @@ impl<'s> Scope<'s, Stub> for StubScope {
         if self.namespaces.contains_key(&TypeId::of::<N>()) {
             return Err(self.throw_error(ErrorKind::TypeError, "namespace already set up"));
         }
+        data.trace(&mut StubTracer);
         let data: &'static N::Data = Box::leak(Box::new(data));
         self.namespaces.insert(TypeId::of::<N>(), data);
         Ok(self.push(Object::default()))
@@ -467,6 +474,9 @@ impl<'s> Scope<'s, Stub> for StubScope {
     }
 
     fn store(&mut self, slot: Pin<&Traced<Stub>>, value: Option<Val>) {
+        if !slot.is_marked() {
+            return;
+        }
         slot.get_ref().slot().set(value);
     }
 

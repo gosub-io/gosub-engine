@@ -22,7 +22,7 @@ gosub_js_api = { path = "../gosub_js_api" }
 gosub_js_v8 = { version = "0.1.2", registry = "gosub", path = "../gosub_js_v8" }
 
 # Mirrors the workspace lints, except unsafe_code: deny, not forbid, so that the tests can
-# allow it to make `Traced` slots, which is unsafe (see `gosub_js::gc`).
+# allow it: their stub runtime marks `Traced` slots, which is unsafe (see `gosub_js::gc`).
 [lints.rust]
 unsafe_code = "deny"
 

@@ -38,7 +38,7 @@ pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Termin
 pub use convert::{FromJs, IntoJs};
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
-pub use gc::{Root, Trace, Traced, Tracer};
+pub use gc::{Root, Trace, Traced, TracedList, TracedMap, Tracer};
 pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};
 pub use runtime::{ObjectClass, PropertyFlags, Realm, Runtime, Scope, ValueKind};

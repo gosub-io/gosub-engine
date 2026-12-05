@@ -9,12 +9,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gosub_js::{
     class_info, Args, Caught, Class, Constant, Constructor, Ended, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult,
     Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions, Root,
-    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
+    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, TracedList, TracedMap, ValueKind,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -2021,10 +2022,15 @@ fn targets_dropped() -> usize {
 /// The data of an event target: its listeners, which JS does not see otherwise.
 #[derive(Trace)]
 struct Listeners<R: Runtime> {
-    list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+    list: TracedList<R>,
+    #[trace(skip)]
+    _dropped: CountDrop,
 }
 
-impl<R: Runtime> Drop for Listeners<R> {
+/// Counts the targets dropped; a type that derives `Trace` has no `Drop` of its own.
+struct CountDrop;
+
+impl Drop for CountDrop {
     fn drop(&mut self) {
         // a thread-local: a drop on another thread would not count
         TARGETS_DROPPED.with(|dropped| dropped.set(dropped.get() + 1));
@@ -2040,7 +2046,8 @@ impl<R: Runtime> Class<R> for Target {
 
 fn make_target<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = s.new_instance::<Target>(Listeners {
-        list: RefCell::new(Vec::new()),
+        list: TracedList::new(),
+        _dropped: CountDrop,
     })?;
     Ok(target.into())
 }
@@ -2057,13 +2064,7 @@ fn add_listener<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsR
     if s.as_function(args.get(1)).is_none() {
         return Err(s.throw_error(ErrorKind::TypeError, "not a function"));
     }
-    // SAFETY: the slot is in the target's list before it is stored to, the list is reported
-    // by `Listeners::trace`, and a slot leaves it only to be dropped
-    target.list.borrow_mut().push(unsafe { Traced::boxed() });
-    let list = target.list.borrow();
-    if let Some(slot) = list.last() {
-        s.store(slot.as_ref(), Some(args.get(1)));
-    }
+    target.list.push(s, args.get(1));
     Ok(s.undefined())
 }
 
@@ -2071,12 +2072,8 @@ fn add_listener<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsR
 fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = target_of::<R>(s, args.get(0))?;
     let mut sum = 0.0;
-    let count = target.list.borrow().len();
-    for i in 0..count {
-        let listener = {
-            let list = target.list.borrow();
-            s.load(list[i].as_ref())
-        };
+    for i in 0..target.list.len() {
+        let listener = target.list.load(s, i);
         let Some(listener) = listener.and_then(|value| s.as_function(value)) else {
             continue;
         };
@@ -2090,10 +2087,9 @@ fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R:
 /// Empties every slot of a target.
 fn clear<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = target_of::<R>(s, args.get(0))?;
-    let list = target.list.borrow();
-    for slot in list.iter() {
-        s.store(slot.as_ref(), None);
-        assert!(s.load(slot.as_ref()).is_none());
+    for i in 0..target.list.len() {
+        target.list.set(s, i, None);
+        assert!(target.list.load(s, i).is_none());
     }
     Ok(s.undefined())
 }
@@ -2101,16 +2097,14 @@ fn clear<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R
 /// Drops a target's first slot, with what it holds.
 fn remove_first<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = target_of::<R>(s, args.get(0))?;
-    let removed = target.list.borrow_mut().remove(0);
-    drop(removed);
+    target.list.remove(0);
     Ok(s.undefined())
 }
 
 /// Stores over a target's first slot.
 fn replace_first<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = target_of::<R>(s, args.get(0))?;
-    let list = target.list.borrow();
-    s.store(list[0].as_ref(), Some(args.get(1)));
+    target.list.set(s, 0, Some(args.get(1)));
     Ok(s.undefined())
 }
 
@@ -2185,24 +2179,15 @@ fn bus<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<&'s Listeners<R>> {
 
 fn bus_listen<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let bus = bus::<R>(s)?;
-    // SAFETY: as in `add_listener`
-    bus.list.borrow_mut().push(unsafe { Traced::boxed() });
-    let list = bus.list.borrow();
-    if let Some(slot) = list.last() {
-        s.store(slot.as_ref(), Some(args.get(0)));
-    }
+    bus.list.push(s, args.get(0));
     Ok(s.undefined())
 }
 
 fn bus_fire<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let bus = bus::<R>(s)?;
     let mut sum = 0.0;
-    let count = bus.list.borrow().len();
-    for i in 0..count {
-        let listener = {
-            let list = bus.list.borrow();
-            s.load(list[i].as_ref())
-        };
+    for i in 0..bus.list.len() {
+        let listener = bus.list.load(s, i);
         let Some(listener) = listener.and_then(|value| s.as_function(value)) else {
             continue;
         };
@@ -2245,7 +2230,8 @@ fn check_namespaces<R: Runtime + Collect>() {
         assert!(s.namespace::<Bus>().is_none());
         let bus = s
             .new_namespace::<Bus>(Listeners {
-                list: RefCell::new(Vec::new()),
+                list: TracedList::new(),
+                _dropped: CountDrop,
             })
             .unwrap();
         assert!(s.namespace::<Bus>().is_some());
@@ -2272,7 +2258,8 @@ fn check_namespaces<R: Runtime + Collect>() {
         // once per realm: the second data is dropped, the first stays
         let again = s.try_catch(|s| {
             s.new_namespace::<Bus>(Listeners {
-                list: RefCell::new(Vec::new()),
+                list: TracedList::new(),
+                _dropped: CountDrop,
             })
         });
         match again {
@@ -2310,11 +2297,13 @@ fn check_namespaces<R: Runtime + Collect>() {
 #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Key(u32);
 
-/// Wrappers by key, as a document keeps them for its nodes.
+/// Wrappers by key, as a document keeps them for its nodes: added later, and in plain maps
+/// filled before the data is handed over.
 #[derive(Trace)]
 struct Wrappers<R: Runtime> {
-    by_hash: RefCell<HashMap<Key, Pin<Box<Traced<R>>>>>,
-    by_order: RefCell<BTreeMap<Key, Pin<Box<Traced<R>>>>>,
+    later: TracedMap<Key, R>,
+    by_hash: HashMap<Key, Pin<Box<Traced<R>>>>,
+    by_order: BTreeMap<Key, Pin<Box<Traced<R>>>>,
 }
 
 struct Document;
@@ -2328,32 +2317,57 @@ fn check_traced_maps<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
         let document = s
             .new_instance::<Document>(Wrappers {
-                by_hash: RefCell::new(HashMap::new()),
-                by_order: RefCell::new(BTreeMap::new()),
+                later: TracedMap::new(),
+                by_hash: HashMap::from([(Key(1), Traced::boxed())]),
+                by_order: BTreeMap::from([(Key(2), Traced::boxed())]),
             })
             .unwrap();
         put::<R>(s, "doc", document.into());
         let wrappers = s.unwrap::<Document>(document).unwrap();
         s.nested(|s| {
-            // SAFETY: each slot goes into a map of the document's data before it is stored
-            // to, the maps are reported by `Wrappers::trace`, and no slot leaves them
-            wrappers.by_hash.borrow_mut().insert(Key(1), unsafe { Traced::boxed() });
-            wrappers
-                .by_order
-                .borrow_mut()
-                .insert(Key(2), unsafe { Traced::boxed() });
             let one = eval::<R>(s, "({ node: 1 })");
             let two = eval::<R>(s, "({ node: 2 })");
-            s.store(wrappers.by_hash.borrow()[&Key(1)].as_ref(), Some(one));
-            s.store(wrappers.by_order.borrow()[&Key(2)].as_ref(), Some(two));
+            let three = eval::<R>(s, "({ node: 3 })");
+            let four = eval::<R>(s, "({ node: 4 })");
+            s.store(wrappers.by_hash[&Key(1)].as_ref(), Some(one));
+            s.store(wrappers.by_order[&Key(2)].as_ref(), Some(two));
+            wrappers.later.insert(s, Key(3), three);
+            wrappers.later.insert(s, Key(4), four);
         });
         R::collect(s);
         R::collect(s);
-        let one = s.load(wrappers.by_hash.borrow()[&Key(1)].as_ref()).unwrap();
-        let two = s.load(wrappers.by_order.borrow()[&Key(2)].as_ref()).unwrap();
-        put::<R>(s, "one", one);
-        put::<R>(s, "two", two);
-        check!(s, "one.node === 1 && two.node === 2");
+        // in a child scope: a handle left in this one would keep its value alive
+        s.nested(|s| {
+            let one = s.load(wrappers.by_hash[&Key(1)].as_ref()).unwrap();
+            let two = s.load(wrappers.by_order[&Key(2)].as_ref()).unwrap();
+            let three = wrappers.later.load(s, &Key(3)).unwrap();
+            put::<R>(s, "one", one);
+            put::<R>(s, "two", two);
+            put::<R>(s, "three", three);
+            check!(s, "one.node === 1 && two.node === 2 && three.node === 3");
+        });
+
+        // an insert over a key stores over its slot; a removed key lets its value go
+        s.nested(|s| {
+            eval::<R>(s, "globalThis.weakThree = new WeakRef(three); three = undefined");
+            let five = eval::<R>(s, "({ node: 5 })");
+            wrappers.later.insert(s, Key(3), five);
+            let four = wrappers.later.load(s, &Key(4)).unwrap();
+            put::<R>(s, "weakFour", four);
+            eval::<R>(s, "weakFour = new WeakRef(weakFour)");
+        });
+        wrappers.later.remove(&Key(4));
+        assert_eq!(wrappers.later.len(), 1);
+        assert!(wrappers.later.load(s, &Key(4)).is_none());
+        s.run_jobs().unwrap();
+        R::collect(s);
+        R::collect(s);
+        let five = wrappers.later.load(s, &Key(3)).unwrap();
+        put::<R>(s, "five", five);
+        check!(
+            s,
+            "five.node === 5 && weakThree.deref() === undefined && weakFour.deref() === undefined"
+        );
     });
 }
 
@@ -2372,7 +2386,7 @@ struct Everywhere<R: Runtime> {
     #[trace(skip)]
     _between: Opaque,
     generic: Holder<Pin<Box<Traced<R>>>>,
-    list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+    list: Vec<Pin<Box<Traced<R>>>>,
 }
 
 #[derive(Trace)]
@@ -2403,13 +2417,12 @@ fn _named_is_trace<R: Runtime>(slot: Pin<Box<Traced<R>>>) -> impl Trace<R> {
 impl<R: Runtime> Everywhere<R> {
     /// Calls `f` with each slot and its number.
     fn each_slot(&self, mut f: impl FnMut(usize, Pin<&Traced<R>>)) {
-        let list = self.list.borrow();
         let mut slots = vec![self.field.as_ref(), self.pair.0.as_ref(), self.pair.1.as_ref()];
         if let Choice::Full { slot } = &self.choice {
             slots.push(slot.as_ref());
         }
         slots.push(self.generic.0.as_ref());
-        slots.extend(list.iter().map(|slot| slot.as_ref()));
+        slots.extend(self.list.iter().map(|slot| slot.as_ref()));
         assert_eq!(slots.len(), 7);
         for (i, slot) in slots.into_iter().enumerate() {
             f(i, slot);
@@ -2428,18 +2441,14 @@ impl<R: Runtime> Class<R> for Spread {
 /// every slot. One it left out would let its value go (and loading it is undefined).
 fn check_derived_trace<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
-        // SAFETY: every slot is in the data handed to `new_instance` below before it is
-        // stored to, the derive reports each, and none leaves the data
-        let data = unsafe {
-            Everywhere {
-                _before: Opaque,
-                field: Traced::boxed(),
-                pair: Pair(Traced::boxed(), Traced::boxed()),
-                choice: Choice::Full { slot: Traced::boxed() },
-                _between: Opaque,
-                generic: Holder(Traced::boxed()),
-                list: RefCell::new(vec![Traced::boxed(), Traced::boxed()]),
-            }
+        let data = Everywhere {
+            _before: Opaque,
+            field: Traced::boxed(),
+            pair: Pair(Traced::boxed(), Traced::boxed()),
+            choice: Choice::Full { slot: Traced::boxed() },
+            _between: Opaque,
+            generic: Holder(Traced::boxed()),
+            list: vec![Traced::boxed(), Traced::boxed()],
         };
         let object = s.new_instance::<Spread>(data).unwrap();
         put::<R>(s, "spread", object.into());
@@ -2550,22 +2559,22 @@ fn check_roots<R: Runtime + Collect>() {
 
     // a traced slot is loaded only in the realm that stored it: one in a rooted target's
     // data, so that it is traced
-    let (kept, slot) = first.enter(|s| {
+    let (kept, list) = first.enter(|s| {
         install::<R>(s, "addListener", 2, add_listener::<R>);
         let target = eval::<R>(s, "{ const t = makeTarget(); addListener(t, () => 1); t }");
         let data = target_of::<R>(s, target).unwrap();
-        let slot: *const Traced<R> = &*data.list.borrow()[0];
-        (s.root(target), slot)
+        let list: *const TracedList<R> = &data.list;
+        (s.root(target), list)
     });
-    // SAFETY: the slot is boxed in the data of the target, which the root keeps alive until
-    // it is dropped below, and nothing removes it from the target's list
-    let slot = unsafe { Pin::new_unchecked(&*slot) };
-    second.enter(|s| assert!(s.load(slot).is_none()));
+    // SAFETY: the list is in the data of the target, which the root keeps alive until it is
+    // dropped below
+    let list = unsafe { &*list };
+    second.enter(|s| assert!(list.load(s, 0).is_none()));
     first.enter(|s| {
-        assert!(s.load(slot).and_then(|value| s.as_function(value)).is_some());
-        s.store(slot, None);
+        assert!(list.load(s, 0).and_then(|value| s.as_function(value)).is_some());
+        list.set(s, 0, None);
     });
-    second.enter(|s| assert!(s.load(slot).is_none()));
+    second.enter(|s| assert!(list.load(s, 0).is_none()));
     drop(kept);
 
     // a root outlives its realm, and is dropped after it
@@ -2854,7 +2863,8 @@ struct Unreported<R: Runtime> {
     slot: Pin<Box<Traced<R>>>,
 }
 
-// SAFETY: none, on purpose: `slot` is not reported, which is what this impl is for
+// SAFETY: `slot` is never reported, so it is never marked, never holds a value, and the
+// collector has nothing to keep up to date in it
 unsafe impl<R: Runtime> Trace<R> for Unreported<R> {
     fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 }
@@ -2866,62 +2876,254 @@ impl<R: Runtime> Class<R> for Forgetful {
     const NAME: &'static str = "Forgetful";
 }
 
-/// Loading a slot that `trace` left out, after collections, kills the process: why `Trace`
-/// and `Traced::new` are unsafe. Run in a child process (see
-/// `an_unreported_slot_crashes_on_load`).
-fn check_unreported_slot<R: Runtime + Collect>() {
+/// A slot in a field the derive skips.
+#[derive(Trace)]
+struct Skipped<R: Runtime> {
+    reported: Pin<Box<Traced<R>>>,
+    #[trace(skip)]
+    skipped: Pin<Box<Traced<R>>>,
+    #[trace(skip)]
+    list: TracedList<R>,
+    #[trace(skip)]
+    map: TracedMap<u32, R>,
+}
+
+struct Skipping;
+
+impl<R: Runtime> Class<R> for Skipping {
+    type Data = Skipped<R>;
+    const NAME: &'static str = "Skipping";
+}
+
+/// Stores `value` in `slot`, collects, and checks the slot took nothing, before and after:
+/// a slot the collector does not know of is never written, so never read after it went.
+fn check_inert<R: Runtime + Collect>(s: &mut R::Scope<'_>, slot: Pin<&Traced<R>>) {
+    s.nested(|s| {
+        let value = eval::<R>(s, "({ lost: 1 })");
+        s.store(slot, Some(value));
+        assert!(s.load(slot).is_none(), "an inert slot took a value");
+    });
+    R::collect(s);
+    R::collect(s);
+    // what a load of a freed handle would find: allocate over it first
+    eval::<R>(s, "{ const a = []; for (let i = 0; i < 100000; i++) a.push({ i }) }");
+    R::collect(s);
+    assert!(s.load(slot).is_none(), "an inert slot holds a value after collections");
+}
+
+/// A slot that no `trace` reports takes no value, so nothing is left to read once a
+/// collection has gone by: one its data's `trace` leaves out, one in a skipped field, one
+/// in no data at all, and one stored to before its data was handed over.
+fn check_unreported_slots<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
         let object = s
-            .new_instance::<Forgetful>(Unreported {
-                // SAFETY: none; see `Unreported`
-                slot: unsafe { Traced::boxed() },
-            })
+            .new_instance::<Forgetful>(Unreported { slot: Traced::boxed() })
             .unwrap();
         put::<R>(s, "forgetful", object.into());
         let data = s.unwrap::<Forgetful>(object).unwrap();
+        check_inert::<R>(s, data.slot.as_ref());
+
+        let object = s
+            .new_instance::<Skipping>(Skipped {
+                reported: Traced::boxed(),
+                skipped: Traced::boxed(),
+                list: TracedList::new(),
+                map: TracedMap::new(),
+            })
+            .unwrap();
+        put::<R>(s, "skipping", object.into());
+        let data = s.unwrap::<Skipping>(object).unwrap();
+        check_inert::<R>(s, data.skipped.as_ref());
+        // the reported one next to it takes values
         s.nested(|s| {
-            let value = eval::<R>(s, "({ lost: 1 })");
-            s.store(data.slot.as_ref(), Some(value));
+            let value = eval::<R>(s, "({ kept: 1 })");
+            s.store(data.reported.as_ref(), Some(value));
         });
         R::collect(s);
-        R::collect(s);
-        // right after the collections the freed memory still holds the value, and a load
-        // seems to work: allocate over it first
-        eval::<R>(s, "{ const a = []; for (let i = 0; i < 100000; i++) a.push({ i }) }");
-        R::collect(s);
-        eprintln!("{LOADING}");
-        if let Some(value) = s.load(data.slot.as_ref()) {
-            put::<R>(s, "lost", value);
-            eprintln!("loaded: {}", text::<R>(s, "JSON.stringify(lost)"));
-        }
+        let kept = s.load(data.reported.as_ref()).unwrap();
+        put::<R>(s, "kept", kept);
+        check!(s, "kept.kept === 1");
+
+        let alone = Traced::<R>::boxed();
+        check_inert::<R>(s, alone.as_ref());
+
+        let early = Traced::boxed();
+        let value = eval::<R>(s, "({ early: 1 })");
+        s.store(early.as_ref(), Some(value));
+        let early = Skipped {
+            reported: early,
+            skipped: Traced::boxed(),
+            list: TracedList::new(),
+            map: TracedMap::new(),
+        };
+        let object = s.new_instance::<Skipping>(early).unwrap();
+        let data = s.unwrap::<Skipping>(object).unwrap();
+        assert!(
+            s.load(data.reported.as_ref()).is_none(),
+            "a store before new_instance was kept"
+        );
     });
 }
 
-/// What the child prints right before the load.
-const LOADING: &str = "loading the unreported slot";
+/// A list or map that no `trace` reports takes no slot: one alone, and one in a skipped field.
+fn check_unreported_lists<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        let list = TracedList::<R>::new();
+        let map = TracedMap::<u32, R>::new();
+        let value = eval::<R>(s, "({ lost: 1 })");
+        list.push(s, value);
+        map.insert(s, 1, value);
+        assert!(list.is_empty() && list.load(s, 0).is_none());
+        assert!(map.is_empty() && map.load(s, &1).is_none());
+
+        let object = s
+            .new_instance::<Skipping>(Skipped {
+                reported: Traced::boxed(),
+                skipped: Traced::boxed(),
+                list: TracedList::new(),
+                map: TracedMap::new(),
+            })
+            .unwrap();
+        let data = s.unwrap::<Skipping>(object).unwrap();
+        data.list.push(s, value);
+        data.map.insert(s, 1, value);
+        assert!(data.list.is_empty() && data.map.is_empty());
+    });
+}
+
+/// Data with no slot, under `RefCell`s and an `Rc`, reported by the derive.
+#[derive(Trace)]
+struct Busy {
+    text: RefCell<String>,
+    shared: Rc<RefCell<Vec<u32>>>,
+    maybe: Option<RefCell<u32>>,
+}
+
+struct Worker;
+
+impl<R: Runtime> Class<R> for Worker {
+    type Data = Busy;
+    const NAME: &'static str = "Worker";
+}
+
+/// `whileBorrowed(worker, f)`: calls `f` while holding a mutable borrow of each `RefCell`
+/// of the worker's data.
+fn while_borrowed<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let Some(busy) = s.as_object(args.get(0)).and_then(|object| s.unwrap::<Worker>(object)) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "not a Worker"));
+    };
+    let Some(f) = s.as_function(args.get(1)) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "not a function"));
+    };
+    let mut text = busy.text.borrow_mut();
+    let mut shared = busy.shared.borrow_mut();
+    let mut maybe = busy.maybe.as_ref().map(RefCell::borrow_mut);
+    let this = s.undefined();
+    let result = s.call(f, this, &[])?;
+    text.push('x');
+    shared.push(1);
+    if let Some(maybe) = maybe.as_mut() {
+        **maybe += 1;
+    }
+    Ok(result)
+}
+
+/// A tree with no slot, which contains itself.
+#[derive(Trace)]
+#[trace(no_slots)]
+struct Tree {
+    name: String,
+    children: Vec<Tree>,
+}
+
+/// A recursive type with no slot goes under a `RefCell`, and is not borrowed by a collection.
+fn check_recursive_without_slots<R: Runtime + Collect>() {
+    #[derive(Trace)]
+    struct Forest {
+        tree: RefCell<Tree>,
+    }
+
+    struct Woods;
+
+    impl<R: Runtime> Class<R> for Woods {
+        type Data = Forest;
+        const NAME: &'static str = "Woods";
+    }
+
+    realm::<R>().enter(|s| {
+        let object = s
+            .new_instance::<Woods>(Forest {
+                tree: RefCell::new(Tree {
+                    name: "root".to_owned(),
+                    children: Vec::new(),
+                }),
+            })
+            .unwrap();
+        let forest = s.unwrap::<Woods>(object).unwrap();
+        {
+            let mut tree = forest.tree.borrow_mut();
+            R::collect(s);
+            tree.children.push(Tree {
+                name: "leaf".to_owned(),
+                children: Vec::new(),
+            });
+        }
+        let tree = forest.tree.borrow();
+        assert_eq!(tree.name, "root");
+        assert_eq!(tree.children[0].name, "leaf");
+    });
+}
+
+/// A collection while a native holds a mutable borrow of data with no slot does not abort:
+/// that data's `trace` borrows nothing.
+fn check_collect_while_borrowed<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        install::<R>(s, "whileBorrowed", 2, while_borrowed::<R>);
+        let worker = s
+            .new_instance::<Worker>(Busy {
+                text: RefCell::new(String::new()),
+                shared: Rc::new(RefCell::new(Vec::new())),
+                maybe: Some(RefCell::new(0)),
+            })
+            .unwrap();
+        put::<R>(s, "worker", worker.into());
+        let busy = s.unwrap::<Worker>(worker).unwrap();
+
+        // collected by the host, from inside the native's scope
+        {
+            let _text = busy.text.borrow_mut();
+            let _shared = busy.shared.borrow_mut();
+            R::collect(s);
+        }
+        // collected by script, called by the native while it holds the borrows
+        check!(s, "whileBorrowed(worker, () => { gc(); return 1 }) === 1");
+        assert_eq!(*busy.text.borrow(), "x");
+        assert_eq!(*busy.shared.borrow(), [1]);
+        assert_eq!(busy.maybe.as_ref().map(|maybe| *maybe.borrow()), Some(1));
+    });
+}
 
 /// A slot stays with the realm that first stored to it, also once emptied: its data is
 /// traced by that realm's collector only. A store from another realm aborts the process.
 /// Run in a child process (see `storing_from_another_realm_aborts`).
 fn check_store_from_another_realm<R: Runtime>() {
     let mut first = realm::<R>();
-    let (_kept, slot) = first.enter(|s| {
+    let (_kept, list) = first.enter(|s| {
         install::<R>(s, "makeTarget", 0, make_target::<R>);
         install::<R>(s, "addListener", 2, add_listener::<R>);
         let target = eval::<R>(s, "{ const t = makeTarget(); addListener(t, () => 1); t }");
         let data = target_of::<R>(s, target).unwrap();
-        let slot: *const Traced<R> = &*data.list.borrow()[0];
-        (s.root(target), slot)
+        let list: *const TracedList<R> = &data.list;
+        (s.root(target), list)
     });
-    // SAFETY: the slot is boxed in the data of the target, which the root keeps alive, and
-    // nothing removes it from the target's list
-    let slot = unsafe { Pin::new_unchecked(&*slot) };
-    first.enter(|s| s.store(slot, None));
+    // SAFETY: the list is in the data of the target, which the root keeps alive
+    let list = unsafe { &*list };
+    first.enter(|s| list.set(s, 0, None));
     let mut second = realm::<R>();
     second.enter(|s| {
         let value = eval::<R>(s, "() => 2");
         eprintln!("{STORING}");
-        s.store(slot, Some(value));
+        list.set(s, 0, Some(value));
     });
 }
 
@@ -3058,42 +3260,26 @@ fn realms() {
 }
 
 const ABORT_PROBE: &str = "GOSUB_JS_ENTER_PROBE";
-const UNREPORTED_PROBE: &str = "GOSUB_JS_UNREPORTED_PROBE";
 const STORE_PROBE: &str = "GOSUB_JS_STORE_PROBE";
 
-/// Why `Trace` and `Traced::new` are unsafe: a slot no `trace` reports is gone after a
-/// collection. Ignored by default, since what a load of freed memory does is up to the
-/// allocator: it crashes here, but nothing guarantees it does. Run it by hand with
-/// `--ignored`.
 #[test]
-#[ignore = "undefined behaviour on purpose: the crash is likely, not certain"]
-fn an_unreported_slot_crashes_on_load() {
-    if std::env::var_os(UNREPORTED_PROBE).is_some() {
-        check_unreported_slot::<V8>();
-        // reached only when the load did not crash
-        std::process::exit(0);
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "an_unreported_slot_crashes_on_load",
-            "--include-ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(UNREPORTED_PROBE, "1")
-        .output()
-        .unwrap();
-    let status = output.status;
-    // it got as far as the load, and no further
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(LOADING), "{stderr}");
-    assert!(!status.success(), "{stderr}");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert!(status.signal().is_some(), "{status:?}: {stderr}");
-    }
+fn a_slot_no_trace_reports_takes_no_value() {
+    check_unreported_slots::<V8>();
+}
+
+#[test]
+fn a_list_or_map_no_trace_reports_takes_no_value() {
+    check_unreported_lists::<V8>();
+}
+
+#[test]
+fn a_recursive_type_without_slots_goes_under_a_refcell() {
+    check_recursive_without_slots::<V8>();
+}
+
+#[test]
+fn a_collection_while_data_without_slots_is_borrowed_does_not_abort() {
+    check_collect_while_borrowed::<V8>();
 }
 
 #[test]

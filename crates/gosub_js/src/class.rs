@@ -15,6 +15,8 @@
 //!
 //! // SAFETY: holds no `Traced`
 //! unsafe impl<R: Runtime> Trace<R> for CounterData {
+//!     const SLOTS: bool = false;
+//!
 //!     fn trace(&self, _tracer: &mut R::Tracer<'_>) {}
 //! }
 //!
