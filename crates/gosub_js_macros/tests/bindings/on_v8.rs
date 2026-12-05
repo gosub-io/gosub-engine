@@ -692,18 +692,53 @@ fn check_console_table<R: Runtime>() {
 | 0       | 120  |
 +---------+------+",
             ),
-            // a row that is an array, also a sparse one of the longest length (a hole reads as
-            // undefined, as without properties)
+            // a row that is an array, also a sparse one of the longest length: its cells are its
+            // own enumerable keys, as Node reads them, so a hole is an empty cell
             (
                 "(() => { const a = []; a.length = 2 ** 32 - 1; a[200] = 7; \
                    console.table([a, [1, 2, 3]], ['2', '200', '02']) })()",
                 "\
-+---------+-----------+-----+----+
-| (index) | 2         | 200 | 02 |
-+---------+-----------+-----+----+
-| 0       | undefined | 7   |    |
-| 1       | 3         |     |    |
-+---------+-----------+-----+----+",
++---------+---+-----+----+
+| (index) | 2 | 200 | 02 |
++---------+---+-----+----+
+| 0       |   | 7   |    |
+| 1       | 3 |     |    |
++---------+---+-----+----+",
+            ),
+            // ... and a named property of it is a cell too, selected or not
+            (
+                "console.table([Object.assign([1], { label: 7 })], ['label'])",
+                "\
++---------+-------+
+| (index) | label |
++---------+-------+
+| 0       | 7     |
++---------+-------+",
+            ),
+            // with properties a row is read only at the keys it names that are its own, as
+            // Node's hasOwnProperty: its keys are not listed, a key that is not enumerable is
+            // a cell, one of its prototype is not
+            (
+                "console.table([new Proxy({ a: 1 }, { ownKeys() { throw new Error('keys') } }), \
+                   [1, 2], Object.create({ a: 3 })], ['a', 'length', 'a'])",
+                "\
++---------+---+--------+
+| (index) | a | length |
++---------+---+--------+
+| 0       | 1 |        |
+| 1       |   | 2      |
+| 2       |   |        |
++---------+---+--------+",
+            ),
+            (
+                "console.table([Object.assign([1, , 3], { label: 7 }), [[1, 2]]])",
+                "\
++---------+----------+---+-------+
+| (index) | 0        | 2 | label |
++---------+----------+---+-------+
+| 0       | 1        | 3 | 7     |
+| 1       | [ 1, 2 ] |   |       |
++---------+----------+---+-------+",
             ),
             // properties that are an object but no array are taken as none, until the
             // iterator protocol can be followed

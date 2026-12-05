@@ -144,10 +144,11 @@ fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResul
     walk.value(s, value, 0)
 }
 
-/// `value` as `table` shows it: as [`inspect`], but the rows of an array are its own
-/// enumerable keys, as Node's `console.table` reads them (so a hole is no row), and a row (an
-/// entry of `value`) shows only the keys in `columns`, when given: the ones `table` leaves out
-/// take no part of the limits.
+/// `value` as `table` shows it: as [`inspect`], but the rows of an array, and the cells of a
+/// row that is an array, are its own enumerable keys, as Node's `console.table` reads them (so
+/// a hole is no row and no cell, and a named property is one). With `columns`, a row (an
+/// entry of `value`) is read only at the keys in `columns` that are its own, enumerable or not,
+/// as Node does: the keys `table` leaves out are not walked at all.
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
@@ -157,7 +158,14 @@ fn inspect_only<'s, R: Runtime>(
         ancestors: Vec::new(),
         left: MAX_CALL_TEXT,
         table: true,
-        columns: columns.map(|columns| columns.iter().map(String::as_str).collect()),
+        columns: columns.map(|columns| {
+            let mut seen = HashSet::new();
+            columns
+                .iter()
+                .map(String::as_str)
+                .filter(|&column| seen.insert(column))
+                .collect()
+        }),
     };
     walk.value(s, value, 0)
 }
@@ -167,10 +175,11 @@ struct Walk<'c, 's, R: Runtime> {
     ancestors: Vec<R::Value<'s>>,
     /// The text that may still be taken, in bytes.
     left: usize,
-    /// Whether the value is walked for `table`: the rows of an array are then its keys.
+    /// Whether the value is walked for `table`: the rows of an array, and the cells of a row
+    /// that is an array, are then its keys.
     table: bool,
-    /// The only keys a row shows, for `table` with `properties`.
-    columns: Option<HashSet<&'c str>>,
+    /// The only keys a row shows, for `table` with `properties`, each once.
+    columns: Option<Vec<&'c str>>,
 }
 
 impl<'s, R: Runtime> Walk<'_, 's, R> {
@@ -229,7 +238,9 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         }
 
         self.ancestors.push(value);
-        let inspected = if array && !(self.table && depth == 0) {
+        let inspected = if depth == 1 && self.columns.is_some() {
+            self.selected(s, object, depth)
+        } else if array && !(self.table && depth <= 1) {
             self.elements(s, object, depth)
         } else {
             self.properties(s, object, depth)
@@ -296,16 +307,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         Ok(Inspected::Primitive(self.take(text)))
     }
 
-    /// Whether `key` of a row is left out, as `table`'s `properties` does not name it.
-    fn skipped(&self, key: &str, depth: usize) -> bool {
-        depth == 1 && self.columns.as_ref().is_some_and(|columns| !columns.contains(key))
-    }
-
     fn elements(&mut self, s: &mut R::Scope<'s>, array: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
         let len = length::<R>(s, array)?;
-        if depth == 1 && self.columns.is_some() {
-            return self.selected_elements(s, array, len, depth);
-        }
         let mut items = Vec::new();
         for index in 0..len {
             if items.len() == MAX_ENTRIES || self.left == 0 {
@@ -323,45 +326,12 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         Ok(Inspected::Array(items, more))
     }
 
-    /// A row that is an array, with only the elements `table`'s `properties` names, keyed
-    /// by their index.
-    fn selected_elements(
-        &mut self,
-        s: &mut R::Scope<'s>,
-        array: R::Object<'s>,
-        len: u32,
-        depth: usize,
-    ) -> JsResult<Inspected> {
-        let mut indexes: Vec<u32> = self
-            .columns
-            .iter()
-            .flatten()
-            .filter_map(|column| column.parse().ok().filter(|index: &u32| index.to_string() == *column))
-            .filter(|&index| index < len)
-            .collect();
-        indexes.sort_unstable();
-        let mut entries = Vec::new();
-        for index in indexes {
-            if self.left == 0 {
-                break;
-            }
-            self.left = self.left.saturating_sub(2);
-            let item = match caught::<R, _>(s, |s| s.get_index(array, index))? {
-                Some(item) => self.value(s, item, depth + 1)?,
-                None => Inspected::Primitive(String::new()),
-            };
-            entries.push((index.to_string(), item));
-        }
-        Ok(Inspected::Object(entries, 0))
-    }
-
     fn properties(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
         let Some(keys) = caught::<R, _>(s, |s| s.keys(object))? else {
             return Ok(Inspected::Object(Vec::new(), 0));
         };
         let len = length::<R>(s, keys)?;
         let mut entries = Vec::new();
-        let mut skipped = 0;
         for index in 0..len {
             if entries.len() == MAX_ENTRIES || self.left == 0 {
                 break;
@@ -372,10 +342,6 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 s.to_string(key)
             })?
             .unwrap_or_default();
-            if self.skipped(&key, depth) {
-                skipped += 1;
-                continue;
-            }
             let value = caught::<R, _>(s, |s| s.get(object, &key))?;
             // the ", " before it and the ": " after the key
             self.left = self.left.saturating_sub(4);
@@ -386,8 +352,33 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             };
             entries.push((key, value));
         }
-        let more = (len as usize).saturating_sub(entries.len() + skipped);
+        let more = (len as usize).saturating_sub(entries.len());
         Ok(Inspected::Object(entries, more))
+    }
+
+    /// A row of `table` with `properties`: the keys in `columns` that are its own. Only those
+    /// are read, so a row costs what is selected, not what it holds.
+    fn selected(&mut self, s: &mut R::Scope<'s>, row: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
+        let columns = self.columns.clone().unwrap_or_default();
+        let mut entries = Vec::new();
+        for column in columns {
+            if self.left == 0 {
+                break;
+            }
+            if !caught::<R, _>(s, |s| s.has_own(row, column))?.unwrap_or(false) {
+                continue;
+            }
+            let value = caught::<R, _>(s, |s| s.get(row, column))?;
+            // the ", " before it and the ": " after the key
+            self.left = self.left.saturating_sub(4);
+            let key = self.take(column.to_owned());
+            let value = match value {
+                Some(value) => self.value(s, value, depth + 1)?,
+                None => Inspected::Primitive(String::new()),
+            };
+            entries.push((key, value));
+        }
+        Ok(Inspected::Object(entries, 0))
     }
 
     /// `text`, cut and marked where it is longer than what is left.
