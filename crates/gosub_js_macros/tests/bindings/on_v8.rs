@@ -755,6 +755,22 @@ fn check_console_table<R: Runtime>() {
 | 1       |   |
 +---------+---+",
             ),
+            // a key of a row is read only while it is still its own: a getter before it can
+            // delete it, and the prototype's is not shown
+            (
+                "(() => { const proto = { label: 9 }; \
+                   const rows = [Object.create(proto), Object.setPrototypeOf([], proto)].map(row => { \
+                     Object.defineProperty(row, '0', { enumerable: true, get() { delete row.label; return 'g' } }); \
+                     row.label = 7; return row }); \
+                   console.table(rows) })()",
+                "\
++---------+-----+-------+
+| (index) | 0   | label |
++---------+-----+-------+
+| 0       | 'g' |       |
+| 1       | 'g' |       |
++---------+-----+-------+",
+            ),
             (
                 "console.table([Object.assign([1, , 3], { label: 7 }), [[1, 2]]])",
                 "\

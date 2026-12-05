@@ -347,7 +347,14 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 s.to_string(key)
             })?
             .unwrap_or_default();
-            let value = caught::<R, _>(s, |s| s.get(object, &key))?;
+            // a row of `table` is read at a key only while the key is still its own, as Node
+            // does: a getter read before it can have deleted it
+            let own = !(self.table && depth == 1) || caught::<R, _>(s, |s| s.has_own(object, &key))?.unwrap_or(false);
+            let value = if own {
+                caught::<R, _>(s, |s| s.get(object, &key))?
+            } else {
+                None
+            };
             // the ", " before it and the ": " after the key
             self.left = self.left.saturating_sub(4);
             let key = self.take(key);
