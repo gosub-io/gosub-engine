@@ -120,6 +120,7 @@ where
                 "Character" => Token::Text {
                     text: values[1].as_str().unwrap().to_owned(),
                     location: Location::default(),
+                    marks: Vec::new(),
                 },
                 "Comment" => Token::Comment {
                     comment: values[1].as_str().unwrap().to_owned(),
@@ -231,8 +232,12 @@ impl TestSpec {
             for expected in &self.output {
                 let mut actual = tokenizer.next_token(ParserData::default()).unwrap();
 
-                // Even though the tokenizer sets the location, we don't care about it in the tests
+                // Even though the tokenizer sets the location and source marks, we don't care
+                // about them in the tests
                 actual.set_location(Location::default());
+                if let Token::Text { marks, .. } = &mut actual {
+                    marks.clear();
+                }
                 assert_eq!(
                     self.escape(&actual),
                     self.escape(expected),
@@ -339,9 +344,12 @@ impl TestSpec {
                 location: *location,
             },
 
-            Token::Text { text: value, location } => Token::Text {
+            Token::Text {
+                text: value, location, ..
+            } => Token::Text {
                 text: escape(value),
                 location: *location,
+                marks: Vec::new(),
             },
         }
     }

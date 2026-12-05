@@ -20,11 +20,24 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Process a token in HTML content
     pub(crate) fn process_html_content(&mut self) {
         if self.ignore_lf {
-            if let Token::Text { text: value, location } = &mut self.current_token {
+            if let Token::Text {
+                text: value,
+                location,
+                marks,
+            } = &mut self.current_token
+            {
                 if value.starts_with('\n') {
                     // We don't need to skip 1 char, but we can skip 1 byte, as we just checked for \n
                     value.remove(0);
                     *location = location_after(*location, "\n");
+                    // A mark never sits at index 0, so each one moves down a byte. One that
+                    // lands on 0 is where the text now starts, as in `<pre>&#10;x`.
+                    for mark in marks.iter_mut() {
+                        mark.index = mark.index.saturating_sub(1);
+                    }
+                    if marks.first().is_some_and(|m| m.index == 0) {
+                        *location = marks.remove(0).location;
+                    }
                 }
             }
             self.ignore_lf = false;

@@ -1,3 +1,4 @@
+use compact_str::CompactString;
 use core::fmt::Debug;
 use cow_utils::CowUtils;
 use std::cmp::Ordering;
@@ -358,7 +359,7 @@ impl Drop for LangMemoScope {
 /// the `lang` attribute of the element or its nearest ancestor that has one (HTML §3.2.6.2);
 /// with none it is unknown, which only the empty range `:lang("")` matches (Selectors L4 §7.2) -
 /// the document-level fallbacks (`Content-Language`, `<meta http-equiv>`) are not consulted.
-fn matches_lang<C: HasDocument>(doc: &C::Document, node: NodeId, ranges: &[String]) -> bool {
+fn matches_lang<C: HasDocument>(doc: &C::Document, node: NodeId, ranges: &[CompactString]) -> bool {
     let test = |lang: Option<&str>| {
         let lang = lang.unwrap_or("");
         ranges.iter().any(|r| language_range_matches(r, lang))
@@ -863,6 +864,11 @@ pub struct DeclarationProperty {
     /// clone the sheet's URL, which on a page of a few thousand elements is a few hundred
     /// thousand string allocations that nothing ever reads apart from a debugger.
     pub location: Arc<str>,
+    /// Whether a relative `url()` in [`Self::value`] resolves against [`Self::location`]: true
+    /// when that is the URL the sheet was fetched from; see [`CssStylesheet::fetched`].
+    ///
+    /// [`CssStylesheet::fetched`]: crate::stylesheet::CssStylesheet::fetched
+    pub url_base: bool,
     /// The specificity of the selector that declared this property
     pub specificity: Specificity,
     /// How many shadow boundaries deep the declaring stylesheet sits: 0 for the document,
@@ -1210,6 +1216,10 @@ const FONT_SIZE: PropertyId = PropertyId::Longhand(LonghandId::FontSize);
 const FONT: PropertyId = PropertyId::Shorthand(ShorthandId::Font);
 /// `color` is the one property on which `currentcolor` means the inherited colour.
 const COLOR: PropertyId = PropertyId::Longhand(LonghandId::Color);
+/// The image properties whose `url()` resolves against the sheet it was declared in; see
+/// [`CssProperty::absolute_urls`].
+const LIST_STYLE_IMAGE: PropertyId = PropertyId::Longhand(LonghandId::ListStyleImage);
+const BACKGROUND_IMAGE: PropertyId = PropertyId::Longhand(LonghandId::BackgroundImage);
 
 impl CssProperty {
     #[must_use]
@@ -1267,9 +1277,48 @@ impl CssProperty {
         // every element - 96 bytes each before whatever they own on the heap - to hold values
         // only this function and the style dump ever read. They are threaded through as locals,
         // and [`Self::cascaded_value`] and [`Self::specified_value`] recompute them for the dump.
-        let cascaded = self.find_cascaded_value();
+        let cascaded = self.find_cascaded().map(|winner| self.absolute_urls(winner));
         let specified = self.find_specified_value(cascaded.as_deref());
         self.computed = self.find_computed_value(specified);
+    }
+
+    /// `winner`'s value, with each relative `url()` in an image property made absolute against
+    /// the sheet it was declared in, which is what a `url()` computes to (css-values-4 §4.5.1).
+    /// One declared in the page is left as written: it resolves against the document's base
+    /// URL, which layout has and this does not.
+    fn absolute_urls(&self, winner: &DeclarationProperty) -> Arc<CssValue> {
+        fn resolve(value: &mut CssValue, base: &url::Url) {
+            match value {
+                CssValue::Function(name, args) if name.eq_ignore_ascii_case("url") => {
+                    for arg in args {
+                        // An empty URL stays empty: it is no image, not the sheet itself. One
+                        // that is only a fragment points into the document (css-values-4
+                        // §4.5.1.1).
+                        if let CssValue::String(target) = arg {
+                            if target.is_empty() || target.starts_with('#') {
+                                continue;
+                            }
+                            if let Ok(absolute) = base.join(target) {
+                                *target = absolute.into();
+                            }
+                        }
+                    }
+                }
+                CssValue::Function(_, items) | CssValue::List(items) => {
+                    items.iter_mut().for_each(|item| resolve(item, base));
+                }
+                _ => {}
+            }
+        }
+        if !winner.url_base || !matches!(self.id, Some(LIST_STYLE_IMAGE | BACKGROUND_IMAGE)) {
+            return Arc::clone(&winner.value);
+        }
+        let Ok(base) = url::Url::parse(&winner.location) else {
+            return Arc::clone(&winner.value);
+        };
+        let mut value = (*winner.value).clone();
+        resolve(&mut value, &base);
+        Arc::new(value)
     }
 
     /// The cascaded value: the winner among the declarations that reached this property.
@@ -1278,7 +1327,7 @@ impl CssProperty {
     /// per run, where storing it cost every element on every page.
     #[must_use]
     pub fn cascaded_value(&self) -> Option<Arc<CssValue>> {
-        self.find_cascaded_value()
+        self.find_cascaded().map(|winner| Arc::clone(&winner.value))
     }
 
     /// The specified value: the cascaded value, or what the property falls back to.
@@ -1286,10 +1335,11 @@ impl CssProperty {
     /// Recomputed, for the same reason as [`Self::cascaded_value`].
     #[must_use]
     pub fn specified_value(&self) -> CssValue {
-        self.find_specified_value(self.find_cascaded_value().as_deref())
+        self.find_specified_value(self.find_cascaded().map(|winner| &*winner.value))
     }
 
-    fn find_cascaded_value(&self) -> Option<Arc<CssValue>> {
+    /// The declaration whose value is the cascaded value.
+    fn find_cascaded(&self) -> Option<&DeclarationProperty> {
         let winner = self.declared.iter().max()?;
         // `revert` is not a value: it says to take the value this property would have had if
         // the origin the winning declaration came from had said nothing at all (css-cascade-5
@@ -1302,7 +1352,6 @@ impl CssProperty {
                     .iter()
                     .filter(|declaration| declaration.origin != origin)
                     .max()
-                    .map(|declaration| Arc::clone(&declaration.value))
             }
             Some(CssWide::RevertLayer) => {
                 let (origin, layer) = (winner.origin, winner.layer);
@@ -1310,9 +1359,8 @@ impl CssProperty {
                     .iter()
                     .filter(|declaration| declaration.origin != origin || declaration.layer != layer)
                     .max()
-                    .map(|declaration| Arc::clone(&declaration.value))
             }
-            _ => Some(Arc::clone(&winner.value)),
+            _ => Some(winner),
         }
     }
 
@@ -1622,6 +1670,7 @@ impl From<CssValue> for CssProperty {
 
         this.declared = vec![DeclarationProperty {
             location: no_location(),
+            url_base: false,
             important: false,
             value: Arc::new(value),
             origin: CssOrigin::Author,
@@ -1649,6 +1698,7 @@ impl From<CssValue> for DeclarationProperty {
     fn from(value: CssValue) -> Self {
         Self {
             location: no_location(),
+            url_base: false,
             important: false,
             value: Arc::new(value),
             origin: CssOrigin::Author,
@@ -2344,6 +2394,7 @@ mod tests {
             origin: CssOrigin::Author,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2374,6 +2425,7 @@ mod tests {
             origin: CssOrigin::Author,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2413,6 +2465,7 @@ mod tests {
                 origin: CssOrigin::Author,
                 important: false,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(1, 0, 0),
                 shadow_depth: 0,
                 order: 0,
@@ -2451,6 +2504,7 @@ mod tests {
             origin: CssOrigin::Author,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2560,6 +2614,7 @@ mod tests {
                 origin: CssOrigin::Author,
                 important: false,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(1, 0, 0),
                 shadow_depth: 0,
                 order: 0,
@@ -2593,6 +2648,7 @@ mod tests {
                 origin: CssOrigin::Author,
                 important: false,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(1, 0, 0),
                 shadow_depth: 0,
                 order: 0,
@@ -2782,6 +2838,7 @@ mod tests {
             origin: CssOrigin::Author,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2793,6 +2850,7 @@ mod tests {
             origin: CssOrigin::UserAgent,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2804,6 +2862,7 @@ mod tests {
             origin: CssOrigin::User,
             important: false,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2815,6 +2874,7 @@ mod tests {
             origin: CssOrigin::Author,
             important: true,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2826,6 +2886,7 @@ mod tests {
             origin: CssOrigin::UserAgent,
             important: true,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,
@@ -2837,6 +2898,7 @@ mod tests {
             origin: CssOrigin::User,
             important: true,
             location: no_location(),
+            url_base: false,
             specificity: Specificity::new(1, 0, 0),
             shadow_depth: 0,
             order: 0,

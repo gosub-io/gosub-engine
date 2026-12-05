@@ -20,7 +20,7 @@ pub use options::TabStorageScope;
 
 pub use sink::TabSink;
 
-pub use history::{HistoryEntryId, HistoryEntrySummary, HistorySnapshot};
+pub use history::{History, HistoryEntryId, HistoryEntrySummary, HistorySnapshot};
 
 /// Whether a page at `from` may take its tab to `to` - by a link, a form, or a
 /// navigation its renderer asks for: to the web, from a file page to another file,

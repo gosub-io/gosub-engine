@@ -3,6 +3,7 @@
     {
       "key": "default_page",
       "type": "s",
+      "label": "Default page",
       "default": "s:about:blank",
       "description": "This setting sets the default page to load when Gosub starts or when a new tab is opened."
     }
@@ -11,6 +12,7 @@
     {
       "key": "close_button",
       "type": "m",
+      "label": "Close button side",
       "values": "left,right",
       "default": "m:right",
       "description": "Defines where the close button on tabs is located"
@@ -18,13 +20,18 @@
     {
       "key": "max_opened",
       "type": "i",
+      "label": "Maximum tabs",
       "values": "-1,0-9999",
       "default": "i:-1",
+      "special": {
+        "-1": "unlimited"
+      },
       "description": "Defines how many tabs may be opened inside a window. -1 means unlimited."
     },
     {
       "key": "default_title",
       "type": "s",
+      "label": "Default tab title",
       "default": "s:New Tab",
       "description": "Title shown for a newly created tab before a page loads."
     }
@@ -33,18 +40,27 @@
     {
       "key": "default",
       "type": "f",
+      "label": "Default zoom",
+      "unit": "x",
+      "values": "0.25-5",
       "default": "f:1.0",
       "description": "Default page zoom factor (1.0 = 100%). Range 0.25 to 5.0."
     },
     {
       "key": "min",
       "type": "f",
+      "label": "Minimum zoom",
+      "unit": "x",
+      "values": "0.1-1",
       "default": "f:0.25",
       "description": "Minimum allowed page zoom factor."
     },
     {
       "key": "max",
       "type": "f",
+      "label": "Maximum zoom",
+      "unit": "x",
+      "values": "1-10",
       "default": "f:5.0",
       "description": "Maximum allowed page zoom factor."
     }
@@ -53,6 +69,7 @@
     {
       "key": "mobile",
       "type": "b",
+      "label": "Mobile viewport",
       "default": "b:false",
       "description": "Lay pages out as a mobile browser does: at the width their viewport <meta> asks for, or 980px without one, scaled to fit the screen. Set by an embedder on a small touch screen, for its run only."
     }
@@ -61,48 +78,65 @@
     {
       "key": "default_size",
       "type": "u",
+      "label": "Default size",
+      "unit": "px",
+      "values": "6-72",
       "default": "u:16",
       "description": "Default font size in CSS pixels."
     },
     {
       "key": "minimum_size",
       "type": "u",
+      "label": "Minimum size",
+      "unit": "px",
+      "values": "0-72",
       "default": "u:0",
+      "special": {
+        "0": "off"
+      },
       "description": "Minimum enforced font size in CSS pixels. 0 disables the minimum."
     },
     {
       "key": "scale",
       "type": "f",
+      "label": "Scale",
+      "unit": "x",
+      "values": "0.25-10",
       "default": "f:1.0",
       "description": "Text scale factor applied on top of font sizes. Range 0.25 to 10.0."
     },
     {
       "key": "family.standard",
       "type": "s",
+      "label": "Standard font",
       "default": "s:sans-serif",
       "description": "Default font family used when a page specifies none."
     },
     {
       "key": "family.serif",
       "type": "s",
+      "label": "Serif font",
       "default": "s:serif",
       "description": "Font family bound to the generic 'serif' family."
     },
     {
       "key": "family.sans_serif",
       "type": "s",
+      "label": "Sans-serif font",
       "default": "s:sans-serif",
       "description": "Font family bound to the generic 'sans-serif' family."
     },
     {
       "key": "family.monospace",
       "type": "s",
+      "label": "Monospace font",
       "default": "s:monospace",
       "description": "Font family bound to the generic 'monospace' family."
     },
     {
       "key": "fallback_list",
       "type": "m",
+      "label": "Fallback fonts",
       "default": "m:Inter,Noto Sans",
       "description": "Ordered list of fallback font families used when a requested font is unavailable."
     }
@@ -111,18 +145,21 @@
     {
       "key": "javascript_enabled",
       "type": "b",
+      "label": "JavaScript",
       "default": "b:true",
       "description": "Execute JavaScript on pages."
     },
     {
       "key": "images_enabled",
       "type": "b",
+      "label": "Load images",
       "default": "b:true",
       "description": "Load and display images."
     },
     {
       "key": "plugins_enabled",
       "type": "b",
+      "label": "Plugins",
       "default": "b:false",
       "description": "Enable browser plugins."
     }
@@ -131,18 +168,21 @@
     {
       "key": "do_not_track",
       "type": "b",
+      "label": "Do Not Track",
       "default": "b:false",
       "description": "Send the 'DNT: 1' header with requests."
     },
     {
       "key": "accept_languages",
       "type": "s",
+      "label": "Accepted languages",
       "default": "s:en-US,en",
       "description": "Value of the Accept-Language header sent with requests."
     },
     {
       "key": "third_party_cookies",
       "type": "s",
+      "label": "Third-party cookies",
       "values": "allow,block,samesite_none_only",
       "default": "s:allow",
       "description": "How third-party cookies are handled."
@@ -152,6 +192,7 @@
     {
       "key": "local_file_access",
       "type": "b",
+      "label": "Local file access",
       "default": "b:false",
       "description": "Allow pages to access file:// URLs."
     }
@@ -160,36 +201,51 @@
     {
       "key": "wheel.multiplier",
       "type": "f",
+      "label": "Wheel speed",
+      "unit": "px",
+      "values": "0.5-200",
       "default": "f:12.5",
       "description": "CSS pixels scrolled per raw mouse-wheel unit (sensitivity)."
     },
     {
       "key": "smooth.enabled",
       "type": "b",
+      "label": "Smooth scrolling",
       "default": "b:true",
       "description": "Animate scrolling smoothly instead of jumping instantly."
     },
     {
       "key": "subpixel.threshold",
       "type": "f",
+      "label": "Subpixel threshold",
+      "unit": "px",
+      "values": "0-10",
       "default": "f:0.5",
       "description": "Minimum scroll delta (CSS px) before a repaint is triggered."
     },
     {
       "key": "kinetic.friction",
       "type": "f",
+      "label": "Kinetic friction",
+      "values": "0.5-0.999",
       "default": "f:0.93",
       "description": "Per-frame velocity decay for momentum scrolling (closer to 1.0 = longer glide)."
     },
     {
       "key": "kinetic.min_velocity",
       "type": "f",
+      "label": "Kinetic stop velocity",
+      "unit": "px/frame",
+      "values": "0.1-50",
       "default": "f:2.0",
       "description": "Velocity (px/frame) below which momentum scrolling stops."
     },
     {
       "key": "kinetic.interval_ms",
       "type": "u",
+      "label": "Kinetic tick",
+      "unit": "ms",
+      "values": "4-100",
       "default": "u:16",
       "description": "Tick interval (milliseconds) of the momentum-scroll loop."
     }
@@ -198,9 +254,24 @@
     {
       "key": "details",
       "type": "s",
+      "label": "Colour picker detail",
       "values": "full,nocss,packed",
       "default": "s:full",
-      "description": "How much of the colour picker a shell shows for <input type=color>: 'full' is the plane, sliders, fields, swatches and the searchable list of CSS named colours; 'nocss' drops the list; 'packed' is the plane and the hue slider alone, without sidebar or fields."
+      "description": "How much of the colour picker a shell shows for <input type=color>.",
+      "choices": {
+        "full": {
+          "label": "Full",
+          "description": "The colour plane, sliders, fields, swatches and the searchable list of CSS named colours."
+        },
+        "nocss": {
+          "label": "No CSS list",
+          "description": "Everything but the list of CSS named colours."
+        },
+        "packed": {
+          "label": "Packed",
+          "description": "The colour plane and the hue slider alone, without sidebar or fields."
+        }
+      }
     }
   ]
 }

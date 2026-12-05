@@ -18,13 +18,13 @@
 //! See also: RFC 6265bis (HTTP State Management Mechanism).
 //!
 use crate::engine::cookies::Cookie;
-use chrono::Utc;
 use cow_utils::CowUtils;
 use http::HeaderMap;
 use psl::Psl as _;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
+use time::{Date, Month, OffsetDateTime};
 use url::Url;
 
 /// Returns `true` if `request_host` may set a cookie scoped to `domain`.
@@ -116,8 +116,10 @@ fn parse_cookie_date(s: &str) -> Option<i64> {
         return None;
     }
     // `None` for a day the month does not have, such as 31 April.
-    let date = chrono::NaiveDate::from_ymd_opt(year as i32, month?, day)?;
-    Some(date.and_hms_opt(hour, minute, second)?.and_utc().timestamp())
+    let month = Month::try_from(month? as u8).ok()?;
+    let date = Date::from_calendar_date(year as i32, month, day as u8).ok()?;
+    let at = date.with_hms(hour as u8, minute as u8, second as u8).ok()?;
+    Some(at.assume_utc().unix_timestamp())
 }
 
 /// A token starting with `min` to `max` digits, followed by nothing or by a non-digit: the
@@ -435,7 +437,7 @@ impl DefaultCookieJar {
     /// An expiry past the 400-day cap is brought down to it: no `Set-Cookie`
     /// this jar took can expire later than that.
     pub(crate) fn enforce_limits(&mut self) {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let latest_expiry = now + MAX_COOKIE_LIFETIME_SECS;
         let keep =
             |c: &Cookie| c.expires.is_none_or(|exp| exp > now) && c.name.len() + c.value.len() <= MAX_COOKIE_BYTES;
@@ -759,7 +761,7 @@ impl CookieJar for DefaultCookieJar {
             }
 
             // Resolve expiry: Max-Age takes precedence over Expires (RFC 6265 §5.2).
-            let now = Utc::now().timestamp();
+            let now = OffsetDateTime::now_utc().unix_timestamp();
             cookie.expires = if let Some(ma) = max_age {
                 // Max-Age=0 (or negative) expires at the earliest representable time
                 // (RFC 6265bis §5.6.2).
@@ -814,7 +816,7 @@ impl CookieJar for DefaultCookieJar {
                     };
                     bucket.remove(oldest);
                 }
-                cookie.created_at = Utc::now().timestamp_millis();
+                cookie.created_at = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
                 bucket.push(cookie);
             }
         }
@@ -822,7 +824,7 @@ impl CookieJar for DefaultCookieJar {
         if self.entries.get(&origin).is_some_and(Vec::is_empty) {
             self.entries.remove(&origin);
         }
-        self.enforce_total_cap(Utc::now().timestamp(), &origin);
+        self.enforce_total_cap(OffsetDateTime::now_utc().unix_timestamp(), &origin);
     }
 
     fn get_request_cookies(&self, url: &Url, top_level: Option<&Url>, samesite: SameSiteContext) -> Option<String> {
@@ -847,7 +849,7 @@ impl CookieJar for DefaultCookieJar {
         let path = url.path();
         let is_https = url.scheme() == "https";
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
 
         // Scan ALL origin buckets:
         // - Domain cookies (Some(domain)): send if request host matches the domain attribute,
@@ -962,7 +964,7 @@ impl CookieJar for DefaultCookieJar {
     }
 
     fn purge_expired(&mut self) {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         for cookies in self.entries.values_mut() {
             cookies.retain(|c| c.expires.is_none_or(|exp| exp > now));
         }
@@ -1673,12 +1675,16 @@ mod tests {
             "69 is 2069"
         );
         assert_eq!(parse_cookie_date("01 Jan 70 00:00:00 GMT"), Some(0), "70 is 1970");
+        assert_eq!(parse_cookie_date("Sat, 29 Feb 2020 00:00:00 GMT"), Some(1_582_934_400));
+        assert_eq!(parse_cookie_date("Tue, 29 Feb 2000 00:00:00 GMT"), Some(951_782_400));
 
         for date in [
             "not-a-date",
             "Thu, 01 Jan 1970",
             "Thu, 00 Jan 1970 00:00:00 GMT",
             "Thu, 31 Apr 2025 00:00:00 GMT",
+            "Sat, 29 Feb 2025 00:00:00 GMT",
+            "Wed, 29 Feb 2100 00:00:00 GMT",
             "Thu, 01 Foo 1970 00:00:00 GMT",
             "Thu, 01 Jan 1600 00:00:00 GMT",
             "Thu, 01 Jan 123 00:00:00 GMT",
@@ -1804,7 +1810,7 @@ mod tests {
             None,
         );
 
-        let limit = Utc::now().timestamp() + MAX_COOKIE_LIFETIME_SECS;
+        let limit = OffsetDateTime::now_utc().unix_timestamp() + MAX_COOKIE_LIFETIME_SECS;
         let cookies = &jar.entries["https://example.com"];
         assert_eq!(cookies.len(), 2);
         for cookie in cookies {
@@ -1841,7 +1847,7 @@ mod tests {
         let req = url("https://example.com/");
         jar.store_response_cookies(&req, &headers(&["big=1; Max-Age=99999999999999999999"]), None);
 
-        let limit = Utc::now().timestamp() + MAX_COOKIE_LIFETIME_SECS;
+        let limit = OffsetDateTime::now_utc().unix_timestamp() + MAX_COOKIE_LIFETIME_SECS;
         let expires = jar.entries["https://example.com"][0]
             .expires
             .expect("a persistent cookie, not a session one");
@@ -1937,7 +1943,7 @@ mod tests {
                 .cloned()
         };
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let expires = cookie(&jar, "a").and_then(|c| c.expires).expect("a keeps Max-Age=3600");
         assert!(
             (now + 3540..=now + 3600).contains(&expires),
@@ -2040,7 +2046,7 @@ mod tests {
     #[test]
     fn a_restored_cookie_lives_at_most_400_days() {
         let mut jar = DefaultCookieJar::new();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut far = stored("far", "v", 0);
         far.expires = Some(4_102_444_800); // 2100-01-01
         let mut near = stored("near", "v", 1);
@@ -2050,7 +2056,7 @@ mod tests {
 
         jar.enforce_limits();
 
-        let limit = Utc::now().timestamp() + MAX_COOKIE_LIFETIME_SECS;
+        let limit = OffsetDateTime::now_utc().unix_timestamp() + MAX_COOKIE_LIFETIME_SECS;
         let expires: HashMap<&str, Option<i64>> = jar.entries["https://example.com"]
             .iter()
             .map(|c| (c.name.as_str(), c.expires))

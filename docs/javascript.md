@@ -82,7 +82,7 @@ those.
 | `ZoneConfig::javascript_enabled` | Off: nothing runs in the zone, and its documents parse with scripting disabled: `<noscript>` content is markup and is shown, and `@media (scripting)` is false. |
 | `scripting.javascript_enabled` | The same switch, engine-wide. Both have to be on. |
 | `scripting.max_run_ms` | A script still running after this long is terminated. Its promise jobs count toward the same limit. |
-| `scripting.heap_limit_mb` | Heap size per page at which a script is ended. |
+| `scripting.heap_limit_bytes` | Heap size per page at which a script is ended. |
 
 `console` is on the global object: `gosub_js_api`'s console, bound with
 `gosub_js_macros` as a WebIDL namespace and put there by `gosub_js_host`, so

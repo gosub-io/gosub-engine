@@ -2,18 +2,33 @@
 //!
 //! DOM keeps attributes as an ordered list: a new attribute is appended, a changed value stays
 //! where it is, and removing one keeps the order of the rest. Serialization and enumeration
-//! (`element.attributes`, `getAttributeNames()`) follow that order. Lookups are hashed: a tag
-//! can carry any number of attributes, and the tokenizer looks each one up as it reads it.
+//! (`element.attributes`, `getAttributeNames()`) follow that order.
+//!
+//! Almost every element has a handful of attributes, so the list is a plain `Vec` and a lookup
+//! scans it. A tag can carry any number of attributes though, and the tokenizer looks each one
+//! up as it reads it, so past `INDEX_FROM` entries the list also keeps a name index and a
+//! lookup is hashed.
 //!
 //! Equality ignores order: "the same attributes" in DOM (`isEqualNode`) and in the parser's
 //! list of active formatting elements compares them as a set.
 
 use crate::memory::{HeapSize, Walk};
-use indexmap::IndexMap;
+use crate::position_index::{PositionIndex, INDEX_FROM};
+use std::fmt;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Attributes {
-    entries: IndexMap<String, String>,
+    entries: Vec<(String, String)>,
+    /// Only there once the list has grown past `INDEX_FROM`.
+    index: Option<Box<PositionIndex>>,
+}
+
+fn pair(entry: &(String, String)) -> (&String, &String) {
+    (&entry.0, &entry.1)
+}
+
+fn name_of(entry: &(String, String)) -> &str {
+    &entry.0
 }
 
 impl Attributes {
@@ -32,55 +47,119 @@ impl Attributes {
         self.entries.is_empty()
     }
 
+    fn position(&self, name: &str) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.find(&self.entries, name, name_of),
+            None => self.entries.iter().position(|(n, _)| n == name),
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = (self.entries.len() > INDEX_FROM).then(|| Box::new(PositionIndex::new(&self.entries, name_of)));
+    }
+
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&String> {
-        self.entries.get(name)
+        self.position(name).map(|pos| &self.entries[pos].1)
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut String> {
-        self.entries.get_mut(name)
+        self.position(name).map(|pos| &mut self.entries[pos].1)
     }
 
     #[must_use]
     pub fn contains_key(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        self.position(name).is_some()
     }
 
     /// Appends a new attribute, or replaces the value of an existing one in place. Returns the
     /// old value.
     pub fn insert(&mut self, name: String, value: String) -> Option<String> {
-        self.entries.insert(name, value)
+        let found = match &mut self.index {
+            Some(index) => index.find_or_reserve(&self.entries, &name, name_of),
+            None => self.entries.iter().position(|(n, _)| *n == name),
+        };
+        if let Some(pos) = found {
+            return Some(std::mem::replace(&mut self.entries[pos].1, value));
+        }
+        self.entries.push((name, value));
+        if self.index.is_none() && self.entries.len() > INDEX_FROM {
+            self.rebuild_index();
+        }
+        None
     }
 
     /// Removes an attribute, keeping the order of the rest. Returns its value.
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        self.entries.shift_remove(name)
+        let pos = self.position(name)?;
+        if let Some(index) = &mut self.index {
+            index.remove(name, pos);
+        }
+        Some(self.entries.remove(pos).1)
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.index = None;
+    }
+
+    /// Moves the attributes out into a list sized to fit, and leaves this one empty with its
+    /// buffer kept. The tokenizer collects every tag's attributes in one such buffer, so the
+    /// list an element keeps has no spare room and the buffer does not regrow for each tag.
+    #[must_use]
+    pub fn take_exact(&mut self) -> Self {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        entries.append(&mut self.entries);
+        Self {
+            entries,
+            index: self.index.take(),
+        }
     }
 
     /// Attributes in list order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &String)> {
-        self.entries.iter()
+        self.entries.iter().map(pair)
     }
 
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &String> {
-        self.entries.keys()
+        self.entries.iter().map(|(name, _)| name)
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &String> {
-        self.entries.values()
+        self.entries.iter().map(|(_, value)| value)
     }
 
     pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut String> {
-        self.entries.values_mut()
+        self.entries.iter_mut().map(|(_, value)| value)
     }
 
     /// Keeps the attributes for which `keep` returns true, in order.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut String) -> bool) {
-        self.entries.retain(|n, v| keep(n, v));
+        let before = self.entries.len();
+        self.entries.retain_mut(|(name, value)| keep(name, value));
+        if self.entries.len() != before && self.index.is_some() {
+            self.rebuild_index();
+        }
+    }
+}
+
+impl PartialEq for Attributes {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|(name, value)| other.get(name) == Some(value))
+    }
+}
+
+impl Eq for Attributes {}
+
+impl fmt::Debug for Attributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Entries<'a>(&'a Attributes);
+        impl fmt::Debug for Entries<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map().entries(self.0.iter()).finish()
+            }
+        }
+        f.debug_struct("Attributes").field("entries", &Entries(self)).finish()
     }
 }
 
@@ -94,7 +173,11 @@ impl Extend<(String, String)> for Attributes {
 
 impl FromIterator<(String, String)> for Attributes {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
-        let mut attributes = Self::new();
+        let iter = iter.into_iter();
+        let mut attributes = Self {
+            entries: Vec::with_capacity(iter.size_hint().0),
+            index: None,
+        };
         attributes.extend(iter);
         attributes
     }
@@ -108,7 +191,7 @@ impl<const N: usize> From<[(String, String); N]> for Attributes {
 
 impl IntoIterator for Attributes {
     type Item = (String, String);
-    type IntoIter = indexmap::map::IntoIter<String, String>;
+    type IntoIter = std::vec::IntoIter<(String, String)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.into_iter()
@@ -117,20 +200,22 @@ impl IntoIterator for Attributes {
 
 impl<'a> IntoIterator for &'a Attributes {
     type Item = (&'a String, &'a String);
-    type IntoIter = indexmap::map::Iter<'a, String, String>;
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, String)>, fn(&'a (String, String)) -> Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter()
+        self.entries.iter().map(pair)
     }
 }
 
 impl HeapSize for Attributes {
     fn heap_size(&self, walk: &mut Walk) {
-        // Each entry also keeps its hash, and the table an index for it.
-        walk.bytes(self.entries.capacity() * (size_of::<(String, String)>() + 2 * size_of::<usize>()));
+        walk.bytes(self.entries.capacity() * size_of::<(String, String)>());
         for (name, value) in &self.entries {
             name.heap_size(walk);
             value.heap_size(walk);
+        }
+        if let Some(index) = &self.index {
+            index.heap_size(walk);
         }
     }
 }
@@ -175,5 +260,109 @@ mod tests {
         assert_eq!(a, attrs(&[("b", "2"), ("a", "1")]));
         assert_ne!(a, attrs(&[("a", "1"), ("b", "3")]));
         assert_ne!(a, attrs(&[("a", "1")]));
+    }
+
+    fn many(n: usize) -> Attributes {
+        (0..n).map(|i| (format!("a{i}"), i.to_string())).collect()
+    }
+
+    fn heap(a: &Attributes) -> usize {
+        let mut walk = Walk::new();
+        a.heap_size(&mut walk);
+        walk.owned()
+    }
+
+    #[test]
+    fn a_short_list_costs_one_entry_per_attribute() {
+        let a = attrs(&[("id", "t")]).take_exact();
+        assert_eq!(heap(&a), size_of::<(String, String)>() + "id".len() + "t".len());
+    }
+
+    #[test]
+    fn a_collected_list_is_sized_to_fit() {
+        let a: Attributes = [("viewBox".to_string(), "0 0 1 1".to_string())].into_iter().collect();
+        assert_eq!(
+            heap(&a),
+            size_of::<(String, String)>() + "viewBox".len() + "0 0 1 1".len()
+        );
+    }
+
+    /// The index box is counted once, by the walk of the box.
+    #[test]
+    fn a_long_list_counts_its_index_once() {
+        let a = many(INDEX_FROM + 1);
+        let index = a.index.as_deref().expect("indexed");
+        let mut walk = Walk::new();
+        index.heap_size(&mut walk);
+        let strings: usize = a.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
+        let expected =
+            a.entries.capacity() * size_of::<(String, String)>() + strings + size_of::<PositionIndex>() + walk.owned();
+        assert_eq!(heap(&a), expected);
+    }
+
+    #[test]
+    fn take_exact_leaves_an_empty_list() {
+        let mut a = many(20);
+        let taken = a.take_exact();
+        assert!(a.is_empty());
+        assert!(!a.contains_key("a3"));
+        a.insert("x".into(), "1".into());
+        assert_eq!(names(&a), ["x"]);
+        assert_eq!(taken.len(), 20);
+        assert_eq!(taken.get("a19").map(String::as_str), Some("19"));
+    }
+
+    /// Past `INDEX_FROM` lookups go through the name index; it has to follow every change.
+    #[test]
+    fn a_long_list_finds_its_attributes() {
+        let mut a = many(INDEX_FROM + 1);
+        assert!(a.index.is_some());
+        assert_eq!(a.insert("a3".into(), "x".into()), Some("3".into()));
+        assert_eq!(a.get("a3").map(String::as_str), Some("x"));
+        assert_eq!(a.remove("a0"), Some("0".into()));
+        assert_eq!(a.remove("a0"), None);
+        assert_eq!(names(&a)[..2], ["a1", "a2"]);
+        for i in (1..=INDEX_FROM).filter(|&i| i != 3) {
+            assert_eq!(a.get(&format!("a{i}")), Some(&i.to_string()));
+        }
+        a.insert("new".into(), "n".into());
+        assert_eq!(a.get("new").map(String::as_str), Some("n"));
+        assert_eq!(a.keys().last().map(String::as_str), Some("new"));
+
+        a.retain(|name, _| name != "a5" && name != "new");
+        assert!(!a.contains_key("a5"));
+        assert!(!a.contains_key("new"));
+        assert_eq!(a.get("a6").map(String::as_str), Some("6"));
+        assert_eq!(a.get_mut("a16").map(|v| v.as_str()), Some("16"));
+
+        a.clear();
+        assert!(a.is_empty() && !a.contains_key("a6"));
+    }
+
+    #[test]
+    fn a_list_that_shrinks_below_the_threshold_still_finds_its_attributes() {
+        let mut a = many(INDEX_FROM + 1);
+        a.retain(|name, _| name == "a2" || name == "a9");
+        assert_eq!(names(&a), ["a2", "a9"]);
+        assert_eq!(a.get("a9").map(String::as_str), Some("9"));
+        assert!(!a.contains_key("a1"));
+    }
+
+    #[test]
+    fn equality_ignores_order_in_a_long_list() {
+        let a = many(40);
+        let mut reversed: Vec<_> = a.clone().into_iter().collect();
+        reversed.reverse();
+        let b: Attributes = reversed.into_iter().collect();
+        assert_eq!(a, b);
+        let mut c = b.clone();
+        c.insert("a7".into(), "changed".into());
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn debug_shows_the_entries_in_order() {
+        let a = attrs(&[("b", "2"), ("a", "1")]);
+        assert_eq!(format!("{a:?}"), r#"Attributes { entries: {"b": "2", "a": "1"} }"#);
     }
 }

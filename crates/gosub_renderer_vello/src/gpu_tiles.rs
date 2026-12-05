@@ -339,7 +339,7 @@ pub(crate) fn create_tile_texture(device: &wgpu::Device, width: u32, height: u32
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use parking_lot::Mutex;
     use vello::kurbo::{Affine, Rect};
@@ -598,7 +598,13 @@ mod tests {
         );
     }
 
-    fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32) -> Vec<u8> {
+    pub(crate) fn read_back(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
         let unpadded = w * 4;
         let padded = (unpadded + 255) & !255;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {

@@ -17,7 +17,8 @@ use url::Url;
 const KEPT_NAVIGATIONS: usize = 8;
 
 /// How many of a tab's request references keep the document their loads are
-/// for: the shown page's, a loading one's, and a renderer's brokered loaders.
+/// for: the shown page's, a loading one's, a renderer's brokered loaders, and a source fetch's
+/// while it runs.
 const KEPT_DOCUMENTS: usize = 32;
 
 /// The per-tab facts the I/O side needs to complete a request on its own.
@@ -104,15 +105,20 @@ impl TabIdentity {
 
     /// The top-level document a request with `reference` is made in, for the
     /// jar's third-party checks and as what a load is judged against: a
-    /// navigation's own target (`top_level`); a load's `document`, the one the
-    /// engine stamped on it, when the caller has the request; else the one
-    /// recorded for its reference; else the tab's. Never the target of a
-    /// navigation the page that asked is being left for.
+    /// navigation's own target (`top_level`); a source fetch's own URL; a load's
+    /// `document`, the one the engine stamped on it, when the caller has the
+    /// request; else the one recorded for its reference; else the tab's. Never
+    /// the target of a navigation the page that asked is being left for.
     pub(crate) fn cookie_document<'a>(
         &'a self,
         reference: Option<RequestReference>,
         document: Option<&'a Url>,
     ) -> Option<&'a Url> {
+        // A source fetch's top level is its own URL, recorded when it was submitted; the
+        // tab's stays the page it shows.
+        if let Some(source @ RequestReference::Source(_)) = reference {
+            return document.or_else(|| self.document_of(source));
+        }
         if self.navigating_reference(reference).is_some() {
             return self.top_level.as_ref();
         }
@@ -133,9 +139,12 @@ impl TabIdentity {
         }
     }
 
+    /// Who started the navigation `reference` is a hop of, if it is one. A source fetch is
+    /// the user's own: it gets the cookies typing its URL would.
     fn navigating_reference(&self, reference: Option<RequestReference>) -> Option<Option<&Url>> {
         match reference {
             Some(RequestReference::Navigation(id)) => self.navigating(id),
+            Some(RequestReference::Source(_)) => Some(None),
             _ => None,
         }
     }
@@ -261,6 +270,13 @@ impl TabIdentityRegistry {
         entry.documents.push_back((reference, document));
         while entry.documents.len() > KEPT_DOCUMENTS {
             entry.documents.pop_front();
+        }
+    }
+
+    /// Drop the document recorded for `reference`, whose loads are over.
+    pub fn forget_document(&self, tab_id: TabId, reference: RequestReference) {
+        if let Some(mut entry) = self.tabs.get_mut(&tab_id) {
+            entry.documents.retain(|(r, _)| *r != reference);
         }
     }
 
