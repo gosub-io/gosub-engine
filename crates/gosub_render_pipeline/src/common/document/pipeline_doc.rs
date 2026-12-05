@@ -331,7 +331,7 @@ fn needs_table_parent(child: &Display, parent: Option<&Display>) -> bool {
 /// which renders its own children when it has nothing to show, and not `<button>`, which is a
 /// container. Wider than `layouter::abspos::is_replaced`, which only lists the elements whose
 /// size comes from their content when placed between insets.
-fn is_replaced_tag(tag: &str) -> bool {
+pub(crate) fn is_replaced_tag(tag: &str) -> bool {
     ["img", "video", "audio", "canvas", "iframe", "embed", "input", "svg"]
         .iter()
         .any(|replaced| replaced.eq_ignore_ascii_case(tag))
