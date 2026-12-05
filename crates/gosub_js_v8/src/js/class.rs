@@ -6,8 +6,8 @@ use std::ffi::{c_void, CStr};
 use std::rc::Rc;
 
 use gosub_js::{
-    class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, JsResult, Member, NamedProps, Scope,
-    Trace,
+    class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, JsResult, Member, NamedProps,
+    Namespace, Scope, Trace,
 };
 use v8::cppgc::{GarbageCollected, Visitor};
 use v8::{Local, PropertyAttribute};
@@ -346,11 +346,19 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     // made from the instance template: the constructor (which may be illegal) does not run
     let object = template.instance_template(s.pin()).new_instance(s.pin());
     let object = s.check(object)?;
+    wrap(s, object, &*entry.chain, data);
 
+    take_new_target_prototype(s, object, entry.chain.last().copied())?;
+    Ok(object)
+}
+
+/// Puts `data` in the realm's cppgc heap and wraps it into `object`. `chain` lives as long
+/// as the realm.
+fn wrap<T: Trace<V8> + 'static>(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, chain: *const [TypeId], data: T) {
     let gc = Gc {
         head: Head {
-            chain: &*entry.chain,
-            data: TypeId::of::<C::Data>(),
+            chain,
+            data: TypeId::of::<T>(),
         },
         data,
     };
@@ -361,10 +369,7 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     // reached through it
     let member = unsafe { v8::cppgc::make_garbage_collected(heap, gc) };
     // SAFETY: `TAG` is this crate's, and nothing else in the realm's heap wraps
-    unsafe { v8::Object::wrap::<TAG, Gc<C::Data>>(s.pin(), object, &member) };
-
-    take_new_target_prototype(s, object, entry.chain.last().copied())?;
-    Ok(object)
+    unsafe { v8::Object::wrap::<TAG, Gc<T>>(s.pin(), object, &member) };
 }
 
 /// Made by the class's own constructor native for a JS subclass (`class B extends A`,
@@ -459,7 +464,7 @@ fn gc_of(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>) -> Option<*const Gc
     // SAFETY: an API wrapper; one that holds no cppgc object under `TAG` gives `None`. The
     // pointer is used by the caller while `object` keeps it alive.
     let gc = unsafe { v8::Object::unwrap::<TAG, Gc<()>>(s.pin(), object) }?;
-    // SAFETY: every object wrapped under `TAG` holds a `Gc<_>` (`new_instance`), whose head
+    // SAFETY: every object wrapped under `TAG` holds a `Gc<_>` (`wrap`), whose head
     // is at the same offset whatever its data
     Some(unsafe { gc.as_ref() })
 }
@@ -490,4 +495,91 @@ pub(crate) fn constructor<'s, C: Class<V8>>(s: &mut V8Scope<'s>) -> JsResult<Loc
     let template = Local::new(s.pin(), &entry.template);
     let function = template.get_function(s.pin());
     s.check(function)
+}
+
+/// The chain of a namespace object: it is an instance of no class, so `unwrap` never
+/// matches it.
+const NO_CLASS: &[TypeId] = &[];
+
+/// WebIDL's "create a namespace object": an ordinary object with the members as own
+/// properties and the namespace's name as its tag, wrapping `data`. The realm keeps it.
+pub(crate) fn new_namespace<'s, N: Namespace<V8>>(
+    s: &mut V8Scope<'s>,
+    data: N::Data,
+) -> JsResult<Local<'s, v8::Object>> {
+    // as for an instance: the head is where `namespace` looks for it
+    const {
+        assert!(
+            std::mem::align_of::<N::Data>() <= 16,
+            "native data aligned to more than 16"
+        )
+    };
+    let state = s.state();
+    if state.namespaces.borrow().contains_key(&TypeId::of::<N>()) {
+        let message = format!("namespace {} is already set up in this realm", N::NAME);
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
+    }
+
+    // an instance template's objects are API wrappers, which a plain `ObjectTemplate`'s are not
+    let template = v8::FunctionTemplate::builder(native::illegal_constructor)
+        .build(s.pin())
+        .instance_template(s.pin());
+    let name = s.key(N::NAME)?;
+    // WebIDL: the class string of a namespace object is its identifier
+    let tag = v8::Symbol::get_to_string_tag(s.pin());
+    template.set_with_attr(
+        tag.into(),
+        name.into(),
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+    );
+    for member in N::MEMBERS {
+        let refused = match member {
+            Member::Operation { flags, .. } => flags.unforgeable,
+            Member::Attribute { set, flags, .. } => set.is_some() || flags.unforgeable,
+            Member::Constant { .. } => false,
+        };
+        if refused {
+            let message = format!(
+                "namespace {}: {} is unforgeable or has a setter, which a namespace does not support",
+                N::NAME,
+                member.name()
+            );
+            return Err(s.throw_error(ErrorKind::TypeError, &message));
+        }
+        define(s, member, Target::Object(template), Target::Object(template), None)?;
+    }
+
+    let object = template.new_instance(s.pin());
+    let object = s.check(object)?;
+    // WebIDL: the namespace object's prototype is %Object.prototype%, not the template's
+    let object_prototype = Local::new(s.pin(), &state.object_prototype);
+    let prototype = if N::EMPTY_PROTOTYPE {
+        // made from the realm's own `Object`, so its prototype is %Object.prototype%
+        v8::Object::new(s.pin()).into()
+    } else {
+        object_prototype
+    };
+    let set = object.set_prototype(s.pin(), prototype);
+    s.check(set)?;
+    wrap(s, object, NO_CLASS, data);
+    let global = v8::Global::new(s.pin(), object);
+    state.namespaces.borrow_mut().insert(TypeId::of::<N>(), global);
+
+    Ok(object)
+}
+
+pub(crate) fn namespace<'s, N: Namespace<V8>>(s: &mut V8Scope<'s>) -> Option<&'s N::Data> {
+    let state = s.state();
+    let object = {
+        let namespaces = state.namespaces.borrow();
+        Local::new(s.pin(), namespaces.get(&TypeId::of::<N>())?)
+    };
+    let gc = gc_of(s, object)?;
+    // SAFETY: a `Gc<_>` alive while `object` is; only the head is read
+    if unsafe { (*gc).head.data } != TypeId::of::<N::Data>() {
+        return None;
+    }
+    // SAFETY: the head says `N::Data`. The realm holds the object until it is dropped, and
+    // cppgc does not move what it allocated, so the data stays where it is for `'s`.
+    Some(unsafe { &(*gc.cast::<Gc<N::Data>>()).data })
 }

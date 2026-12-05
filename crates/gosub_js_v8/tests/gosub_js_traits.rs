@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gosub_js::{
     class_info, Args, Caught, Class, Constant, Constructor, Ended, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult,
-    Member, MemberFlags, NamedProps, NativeFn, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin,
-    Terminator, Thrown, Trace, Traced, ValueKind,
+    Member, MemberFlags, NamedProps, Namespace, NativeFn, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope,
+    ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -2094,6 +2094,148 @@ fn check_traced<R: Runtime + Collect>() {
     });
 }
 
+/// A namespace whose listeners are the realm's: its operations have no receiver.
+struct Bus;
+
+impl<R: Runtime> Namespace<R> for Bus {
+    type Data = Listeners<R>;
+    const NAME: &'static str = "bus";
+    const MEMBERS: &'static [Member<R>] = &[
+        Member::operation("listen", 1, bus_listen::<R>),
+        Member::operation("fire", 0, bus_fire::<R>),
+    ];
+}
+
+fn bus<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<&'s Listeners<R>> {
+    match s.namespace::<Bus>() {
+        Some(bus) => Ok(bus),
+        None => Err(s.throw_error(ErrorKind::TypeError, "no bus in this realm")),
+    }
+}
+
+fn bus_listen<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let bus = bus::<R>(s)?;
+    // SAFETY: as in `add_listener`
+    bus.list.borrow_mut().push(unsafe { Traced::boxed() });
+    let list = bus.list.borrow();
+    if let Some(slot) = list.last() {
+        s.store(slot.as_ref(), Some(args.get(0)));
+    }
+    Ok(s.undefined())
+}
+
+fn bus_fire<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let bus = bus::<R>(s)?;
+    let mut sum = 0.0;
+    let count = bus.list.borrow().len();
+    for i in 0..count {
+        let listener = {
+            let list = bus.list.borrow();
+            s.load(list[i].as_ref())
+        };
+        let Some(listener) = listener.and_then(|value| s.as_function(value)) else {
+            continue;
+        };
+        let this = s.undefined();
+        let result = s.call(listener, this, &[])?;
+        sum += s.to_number(result)?;
+    }
+    Ok(s.number(sum))
+}
+
+/// A namespace attribute with a setter, which WebIDL does not have.
+struct Writable;
+
+impl<R: Runtime> Namespace<R> for Writable {
+    type Data = ();
+    const NAME: &'static str = "writable";
+    const MEMBERS: &'static [Member<R>] = &[Member::attribute("x", fail::<R>, fail::<R>)];
+}
+
+/// A `[LegacyUnforgeable]` namespace operation, which WebIDL does not have.
+struct Unforgeable;
+
+impl<R: Runtime> Namespace<R> for Unforgeable {
+    type Data = ();
+    const NAME: &'static str = "unforgeable";
+    const MEMBERS: &'static [Member<R>] = &[Member::Operation {
+        name: "f",
+        length: 0,
+        call: fail::<R>,
+        flags: MemberFlags {
+            unforgeable: true,
+            hidden: false,
+        },
+        fast: None,
+    }];
+}
+
+fn check_namespaces<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        assert!(s.namespace::<Bus>().is_none());
+        let bus = s
+            .new_namespace::<Bus>(Listeners {
+                list: RefCell::new(Vec::new()),
+            })
+            .unwrap();
+        assert!(s.namespace::<Bus>().is_some());
+        // no instance of a class
+        assert!(s.unwrap::<Target>(bus).is_none());
+        put::<R>(s, "bus", bus.into());
+        check!(
+            s,
+            "Object.getPrototypeOf(bus) === Object.prototype",
+            "Object.prototype.toString.call(bus) === '[object bus]'",
+            "bus.listen.length === 1 && bus.fire.name === 'fire'",
+            "(() => { const listen = bus.listen; listen(() => 40); listen.call(7, () => 2); return true })()",
+            "bus.fire() === 42",
+        );
+
+        // the realm keeps the data, and what it traces, when no script reaches the object
+        eval::<R>(s, "globalThis.fire = bus.fire; delete globalThis.bus");
+        let before = targets_dropped();
+        R::collect(s);
+        R::collect(s);
+        check!(s, "fire() === 42");
+        assert_eq!(targets_dropped(), before, "the namespace data was dropped");
+
+        // once per realm: the second data is dropped, the first stays
+        let again = s.try_catch(|s| {
+            s.new_namespace::<Bus>(Listeners {
+                list: RefCell::new(Vec::new()),
+            })
+        });
+        match again {
+            Err(Caught::Exception { message, .. }) => {
+                assert_eq!(
+                    message,
+                    "Uncaught TypeError: namespace bus is already set up in this realm"
+                );
+            }
+            _ => panic!("a second bus was made"),
+        }
+        assert_eq!(targets_dropped(), before + 1, "the refused data was not dropped");
+        check!(s, "fire() === 42");
+
+        for made in [
+            s.try_catch(|s| s.new_namespace::<Writable>(()).map(|_| ())),
+            s.try_catch(|s| s.new_namespace::<Unforgeable>(()).map(|_| ())),
+        ] {
+            match made {
+                Err(Caught::Exception { message, .. }) => {
+                    assert!(message.contains("unforgeable or has a setter"), "{message}");
+                }
+                _ => panic!("a namespace member WebIDL does not have was defined"),
+            }
+        }
+    });
+
+    // another realm has its own
+    realm::<R>().enter(|s| {
+        assert!(s.namespace::<Bus>().is_none());
+    });
+}
+
 /// A key from somewhere else, with no `Trace` impl: a wrapper map's `NodeId`.
 #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Key(u32);
@@ -2823,6 +2965,11 @@ fn jobs_and_promises() {
 #[test]
 fn termination() {
     check_termination::<V8>();
+}
+
+#[test]
+fn namespaces() {
+    check_namespaces::<V8>();
 }
 
 #[test]

@@ -2,8 +2,8 @@ use std::pin::Pin;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
-    Caught, Class, Ended, ErrorKind, InitError, JsResult, NativeFn, ProcessOptions, PropertyFlags, RawArgs, Realm,
-    RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
+    Caught, Class, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ProcessOptions, PropertyFlags, RawArgs,
+    Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
 };
 use crate::{FromJs, IntoJs};
 
@@ -267,6 +267,12 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn constructor<C: Class<Mock>>(&mut self) -> JsResult<Handle> {
+        unused!()
+    }
+    fn new_namespace<N: Namespace<Mock>>(&mut self, _: N::Data) -> JsResult<Handle> {
+        unused!()
+    }
+    fn namespace<N: Namespace<Mock>>(&mut self) -> Option<&'s N::Data> {
         unused!()
     }
     fn store(&mut self, _: Pin<&Traced<Mock>>, _: Option<Handle>) {
