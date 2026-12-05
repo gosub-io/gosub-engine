@@ -11,11 +11,12 @@
 //! DOMStrings, converted as WebIDL says, so those do throw. An assertion that holds returns
 //! before it looks at its data, as the spec says.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, ValueKind};
+use gosub_js::{Caught, JsResult, Root, Runtime, Scope, Thrown, ValueKind};
 use gosub_js_macros::{namespace, Trace};
 
 use super::{Console, LogLevel, Printer};
@@ -35,6 +36,10 @@ pub struct ConsoleObject {
     /// Holds no JS value.
     #[trace(skip)]
     console: RefCell<Console>,
+    /// `String` as the realm started with it, a `Root<R>` of the console's runtime. A root
+    /// is safe here: the realm keeps namespace data for as long as it lives anyway.
+    #[trace(skip)]
+    string: Option<Box<dyn Any>>,
 }
 
 impl ConsoleObject {
@@ -42,7 +47,17 @@ impl ConsoleObject {
     pub fn new(printer: Box<dyn Printer>) -> Self {
         Self {
             console: RefCell::new(Console::new(Box::new(Bounded(printer)))),
+            string: None,
         }
+    }
+
+    /// Prints a symbol through `string`, the realm's original `String`, instead of the
+    /// global one a page can replace. A root of another runtime than the one the console
+    /// runs on is not found, and the global `String` is used.
+    #[must_use]
+    pub fn with_string<R: Runtime>(mut self, string: Root<R>) -> Self {
+        self.string = Some(Box::new(string));
+        self
     }
 
     /// Runs `f` on the console. The arguments are converted before, so no script runs while
@@ -62,11 +77,20 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
             return s.to_string(value);
         }
         // ToString throws on a symbol, `String(symbol)` gives its description. The spec's
-        // formatter calls %String%; `gosub_js` reaches neither that nor the description, so
-        // this is the global `String`, which a page can replace. Open.
-        let global = s.global();
-        let string = s.get(global, "String")?;
-        let Some(string) = s.as_function(string) else {
+        // formatter calls %String%: the one the host gave, or else the global `String`,
+        // which a page can replace.
+        let original = s
+            .namespace::<ConsoleObject>()
+            .and_then(|console| console.string.as_ref())
+            .and_then(|string| string.downcast_ref::<Root<R>>());
+        let string = match original {
+            Some(root) => s.rooted(root),
+            None => {
+                let global = s.global();
+                Some(s.get(global, "String")?)
+            }
+        };
+        let Some(string) = string.and_then(|string| s.as_function(string)) else {
             return Ok(String::new());
         };
         let undefined = s.undefined();
