@@ -162,6 +162,18 @@ fn mark_cut(texts: &mut Vec<String>) {
     texts.push(CUT.to_owned());
 }
 
+/// `label` cut to [`MAX_CALL_TEXT`] and marked, as the data of a call is: the console keeps
+/// labels as keys, and a page should not make it keep text of any size. Labels that differ
+/// only after that are the same label.
+fn label(mut label: String) -> String {
+    if label.len() > MAX_CALL_TEXT {
+        truncate(&mut label, MAX_CALL_TEXT - CUT.len());
+        label.push_str(CUT);
+        label.shrink_to_fit();
+    }
+    label
+}
+
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {
     data.iter().map(|text| text as &dyn fmt::Display).collect()
 }
@@ -305,11 +317,13 @@ impl ConsoleObject {
 
     #[operation]
     fn count(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.count(&label));
     }
 
     #[operation]
     fn count_reset(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.count_reset(&label));
     }
 
@@ -340,6 +354,7 @@ impl ConsoleObject {
 
     #[operation]
     fn time(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.time(&label));
     }
 
@@ -350,6 +365,7 @@ impl ConsoleObject {
         #[optional(default = String::from("default"))] label: String,
         #[variadic] data: Vec<R::Value<'s>>,
     ) -> JsResult<()> {
+        let label = self::label(label);
         // the timer is looked up before the data turns into text, as the spec says: that
         // runs script, which can start the timer or take time
         let Ok(elapsed) = self.console.try_borrow().map(|c| c.elapsed(&label)) else {
@@ -362,6 +378,7 @@ impl ConsoleObject {
 
     #[operation]
     fn time_end(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.time_end(&label));
     }
 }
