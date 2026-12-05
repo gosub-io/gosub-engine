@@ -2859,6 +2859,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     vec!["from a command", r#"value: {"a":[1,"x"],"b":null}"#],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
+                ("2n ** 100n", vec![r#"value: "1267650600228229401496703205376""#]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
             for (source, expected) in &exchanges {

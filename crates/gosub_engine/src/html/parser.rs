@@ -62,7 +62,7 @@ pub enum DocumentError {
 }
 
 /// The parse of a document, given the host that runs the document's scripts.
-pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
+pub use gosub_js_host::DocumentParse;
 
 /// Where a document whose scripts run is parsed: on the thread its scripts run on.
 pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {

@@ -345,6 +345,7 @@ pub trait Scope<'s, R: Runtime> {
     fn load(&mut self, slot: Pin<&Traced<R>>) -> Option<R::Value<'s>>;
     /// Keeps `value` alive until the root is dropped. For the host only: a root in native
     /// data keeps that data's object alive through itself, and leaks every cycle through it.
+    /// Namespace data, which the realm keeps for its whole life, may hold one.
     fn root(&mut self, value: R::Value<'s>) -> Root<R>;
     /// The rooted value; `None` for a root another realm made.
     ///

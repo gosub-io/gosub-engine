@@ -416,6 +416,53 @@ fn check_console_per_realm<R: Runtime>() {
     assert_eq!(*two.borrow(), ["[log] two"]);
 }
 
+fn check_console_long_labels<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        // a label is kept cut, as the data of a call is printed: two that differ only past
+        // the cut are one counter and one timer
+        check!(
+            s,
+            "globalThis.long = 'a'.repeat(64 * 1024), true",
+            "console.count(long + '1'), console.countReset(long + '2'), true",
+            "console.time(long + '1'), console.timeLog(long + '2'), console.timeEnd(long + '3'), true",
+            // short labels are kept whole
+            "console.time('x1'), console.timeEnd('x2'), true",
+        );
+        let levels: Vec<String> = lines
+            .borrow()
+            .iter()
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(levels, ["[count]", "[timelog]", "[timeend]", "[warn]"]);
+    });
+}
+
+fn check_console_string_of_another_realm<R: Runtime>() {
+    let mut first = realm::<R>();
+    let string = first.enter(|s| {
+        let global = s.global();
+        let Ok(string) = s.get(global, "String") else {
+            panic!("no String");
+        };
+        s.root(string)
+    });
+
+    // the root is no use in this realm: a symbol prints through the global `String`
+    let mut second = realm::<R>();
+    let lines = second.enter(|s| {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let console = ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))).with_string(string);
+        let Ok(console) = s.new_namespace::<ConsoleObject>(console) else {
+            panic!("no console");
+        };
+        put::<R>(s, "console", console.into());
+        check!(s, "console.log(Symbol('x')), true");
+        lines
+    });
+    assert_eq!(*lines.borrow(), ["[log] Symbol(x)"]);
+}
+
 fn check_namespace_members<R: Runtime>() {
     realm::<R>().enter(|s| {
         let Ok(tally) = s.new_namespace::<Tally>(tally_data()) else {
@@ -892,6 +939,16 @@ fn v8_console_is_a_namespace_object() {
 #[test]
 fn v8_console_data_is_per_realm() {
     check_console_per_realm::<V8>();
+}
+
+#[test]
+fn v8_console_labels_are_kept_cut() {
+    check_console_long_labels::<V8>();
+}
+
+#[test]
+fn v8_console_string_of_another_realm_falls_back_to_the_global() {
+    check_console_string_of_another_realm::<V8>();
 }
 
 #[test]
