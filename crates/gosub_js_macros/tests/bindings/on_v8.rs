@@ -415,6 +415,31 @@ fn check_console_per_realm<R: Runtime>() {
     assert_eq!(*two.borrow(), ["[log] two"]);
 }
 
+fn check_console_string_of_another_realm<R: Runtime>() {
+    let mut first = realm::<R>();
+    let string = first.enter(|s| {
+        let global = s.global();
+        let Ok(string) = s.get(global, "String") else {
+            panic!("no String");
+        };
+        s.root(string)
+    });
+
+    // the root is no use in this realm: a symbol prints through the global `String`
+    let mut second = realm::<R>();
+    let lines = second.enter(|s| {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let console = ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))).with_string(string);
+        let Ok(console) = s.new_namespace::<ConsoleObject>(console) else {
+            panic!("no console");
+        };
+        put::<R>(s, "console", console.into());
+        check!(s, "console.log(Symbol('x')), true");
+        lines
+    });
+    assert_eq!(*lines.borrow(), ["[log] Symbol(x)"]);
+}
+
 fn check_namespace_members<R: Runtime>() {
     realm::<R>().enter(|s| {
         let Ok(tally) = s.new_namespace::<Tally>(tally_data()) else {
@@ -524,6 +549,11 @@ fn v8_console_is_a_namespace_object() {
 #[test]
 fn v8_console_data_is_per_realm() {
     check_console_per_realm::<V8>();
+}
+
+#[test]
+fn v8_console_string_of_another_realm_falls_back_to_the_global() {
+    check_console_string_of_another_realm::<V8>();
 }
 
 #[test]

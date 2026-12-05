@@ -52,8 +52,8 @@ impl ConsoleObject {
     }
 
     /// Prints a symbol through `string`, the realm's original `String`, instead of the
-    /// global one a page can replace. A root of another runtime than the one the console
-    /// runs on is not found, and the global `String` is used.
+    /// global one a page can replace. A root of another runtime or another realm than the
+    /// one the console runs in is not used, and the global `String` is.
     #[must_use]
     pub fn with_string<R: Runtime>(mut self, string: Root<R>) -> Self {
         self.string = Some(Box::new(string));
@@ -83,8 +83,8 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
             .namespace::<ConsoleObject>()
             .and_then(|console| console.string.as_ref())
             .and_then(|string| string.downcast_ref::<Root<R>>());
-        let string = match original {
-            Some(root) => s.rooted(root),
+        let string = match original.and_then(|root| s.rooted(root)) {
+            Some(string) => Some(string),
             None => {
                 let global = s.global();
                 Some(s.get(global, "String")?)
