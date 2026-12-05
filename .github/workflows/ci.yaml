@@ -72,6 +72,18 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
+      # v8's build script puts librusty_v8.a in a gn_out dir under target/debug, which
+      # rust-cache does not keep. A cached v8 rlib carries the lib, but when a dependency bump
+      # recompiles it while the build script stays fresh, the link fails on the
+      # missing gn_out. Then clean v8, so its build script downloads the lib again.
+      - name: Build tests
+        shell: bash
+        run: |
+          if ! cargo nextest run --locked --all --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            grep -q 'could not find native static library `rusty_v8`' "$RUNNER_TEMP/build.log" || exit 1
+            cargo clean -p v8
+            cargo nextest run --locked --all --no-run
+          fi
       - name: Build and test
         run: cargo nextest run --locked --all --no-fail-fast
       - name: Doctests
@@ -237,6 +249,18 @@ jobs:
           if [ -n "$missing" ]; then echo "missing child_process::dispatch():"; echo "$missing"; exit 1; fi
       - name: Clippy with all features
         run: cargo clippy --locked --all --all-targets --all-features -- -D warnings
+      # v8's build script puts librusty_v8.a in a gn_out dir under target/debug, which
+      # rust-cache does not keep. A cached v8 rlib carries the lib, but when a dependency bump
+      # recompiles it while the build script stays fresh, the link fails on the
+      # missing gn_out. Then clean v8, so its build script downloads the lib again.
+      - name: Build tests
+        shell: bash
+        run: |
+          if ! cargo nextest run --locked --all --all-features --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            grep -q 'could not find native static library `rusty_v8`' "$RUNNER_TEMP/build.log" || exit 1
+            cargo clean -p v8
+            cargo nextest run --locked --all --all-features --no-run
+          fi
       - name: Test with all features
         run: cargo nextest run --locked --all --all-features --no-fail-fast
 
