@@ -161,7 +161,7 @@ impl V8Realm {
         };
 
         // installed once nothing can fail, so the state that owns it outlives the callback
-        let heap = options.heap_limit.map(|_| HeapLimit::install_shared(&mut isolate));
+        let heap = options.heap_limit.map(|_| HeapLimit::install(&mut isolate));
         let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
         isolate.set_slot(Rc::new(RealmState {
             id,

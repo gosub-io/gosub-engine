@@ -8859,6 +8859,11 @@ mod tests {
             script_value(script_answer(&tab, &mut events, "undefined").await),
             json!(null)
         );
+        // JSON has no BigInt: its decimal text, exact
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "2n ** 100n").await),
+            json!("1267650600228229401496703205376")
+        );
 
         engine.shutdown().await.expect("shutdown");
     }
