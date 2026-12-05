@@ -388,9 +388,10 @@ impl<C: RenderConfiguration> Zone<C> {
             .tabs_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        tab_handle
-            .set_title(initial.title.as_deref().unwrap_or("New Tab"))
-            .await?;
+        let title = initial
+            .title
+            .unwrap_or_else(|| self.context.config_store.get_string("useragent.tab.default_title"));
+        tab_handle.set_title(title).await?;
         tab_handle.set_viewport(initial.viewport.unwrap_or_default()).await?;
 
         if let Some(url) = initial.url.as_ref() {
@@ -515,7 +516,7 @@ impl<C: RenderConfiguration> TabBuilder<'_, C> {
         self
     }
 
-    /// Title until the document supplies one.
+    /// Title until the document supplies one. Defaults to `useragent.tab.default_title`.
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.init.title = Some(title.into());
         self
