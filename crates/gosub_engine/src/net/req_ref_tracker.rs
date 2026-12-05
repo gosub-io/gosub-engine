@@ -33,6 +33,10 @@ pub enum RequestReference {
     Prefetch(PrefetchId),
     /// A user-initiated download (the inner value is the embedder-minted `DownloadId`)
     Download(u64),
+    /// A page fetched for the user to read as source. The inner value is minted by the tab
+    /// worker, not the embedder's `SourceToken`, which need not be unique across tabs.
+    /// Judged as the user's own navigation to its URL.
+    Source(u64),
     /// Misc/system
     Background(TaskId),
 }
@@ -45,6 +49,7 @@ impl Display for RequestReference {
             RequestReference::Prefetch(id) => write!(f, "Prefetch({})", id),
             RequestReference::Background(id) => write!(f, "BG({})", id),
             RequestReference::Download(id) => write!(f, "DL({})", id),
+            RequestReference::Source(id) => write!(f, "Src({})", id),
         }
     }
 }

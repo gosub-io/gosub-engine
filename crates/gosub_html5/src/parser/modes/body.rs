@@ -17,23 +17,37 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_body`"
     pub(crate) fn handle_in_body(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed_null() => {
-                let tokens = self.split_mixed_token_null(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed_null() => {
+                let tokens = self.split_mixed_token_null(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
-            Token::Text { text: value, location } if token.is_null() => {
-                self.null_parse_errors(value, *location, "null character not allowed in in body insertion mode");
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_null() => {
+                self.null_parse_errors(
+                    value,
+                    *location,
+                    marks,
+                    "null character not allowed in in body insertion mode",
+                );
                 // ignore token
             }
             Token::Text { .. } => {
                 self.reconstruct_formatting();
 
-                self.insert_text_element(token);
-
-                // If this mixed token does not have whitespace chars, set frameset_ok to false
+                // If this mixed token does not have whitespace chars, set frameset_ok to false.
+                // Checked first: inserting moves the text out of the token.
                 if !token.is_empty_or_white() {
                     self.frameset_ok = false;
                 }
+
+                self.insert_text_element(token);
             }
             Token::Comment { .. } => {
                 self.insert_comment_element(token, None);
@@ -293,7 +307,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                         self.generate_implied_end_tags(Some(&tag), false);
 
                         if node_tag!(self, current_node_id!(self)) != tag.as_str() {
-                            self.parse_error("{tag} tag not at top of stack");
+                            self.parse_error(&format!("{tag} tag not at top of stack"));
                         }
 
                         self.pop_until_named(&tag);

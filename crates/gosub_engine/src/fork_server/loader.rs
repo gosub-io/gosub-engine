@@ -71,19 +71,25 @@ impl ForkedResourceLoader {
                 status,
                 content_type,
                 body,
+                final_url,
             } => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(body),
+                // The broker is trusted to name it; one that does not parse is the URL asked for.
+                final_url: final_url.and_then(|url| Url::parse(&url).ok()),
             }),
             ResourceReply::Shared {
                 status,
                 content_type,
                 len,
+                final_url,
             } => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(receive_shared_body(&mut link, len)?),
+                // The broker is trusted to name it; one that does not parse is the URL asked for.
+                final_url: final_url.and_then(|url| Url::parse(&url).ok()),
             }),
             ResourceReply::Failed(reason) => Err(LoadError::Failed(reason)),
             ResourceReply::Pending => Err(LoadError::Pending),

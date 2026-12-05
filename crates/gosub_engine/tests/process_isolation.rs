@@ -71,6 +71,47 @@ fn a_navigation_through_the_network_process_reports_its_requests() {
     );
 }
 
+/// The network process builds its fetchers from the engine's `net.*`
+/// settings, not from sonar's defaults: `variant` picks which one is checked.
+#[cfg(target_os = "linux")]
+fn expect_net_settings(variant: &str) {
+    let out = run_with_backend("engine-net-settings", variant);
+    assert!(
+        out.status.success(),
+        "the net.* settings did not reach the network process ({variant}):\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Nothing set: requests leave with the computed compat UA, not
+/// `gosub-sonar/<version>`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_compat_user_agent() {
+    expect_net_settings("default");
+}
+
+/// `net.user_agent` set to "" is the same as unset.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_compat_user_agent_for_an_empty_setting() {
+    expect_net_settings("empty");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_sends_the_user_agent_from_the_settings() {
+    expect_net_settings("custom");
+}
+
+/// A setting other than the UA: `net.timeout.request_secs` ends a request
+/// the server never answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_keeps_the_request_timeout_from_the_settings() {
+    expect_net_settings("timeout");
+}
+
 /// A gopher navigation is served from the network process, not the broker, a link falls
 /// back on its menu's mirror there, and `net.gopher.enabled` off refuses it before it
 /// reaches the server.
@@ -369,6 +410,19 @@ fn spawned_children_get_a_restricted_token() {
     assert!(
         !stderr.contains("using inherited token"),
         "a child fell back to the inherited token - restricted_token() failed:\n{stderr}"
+    );
+}
+
+/// A reload asks past the cache and a body limit holds in the network process too: the
+/// request's cache mode and `max_bytes` cross the link.
+#[test]
+fn a_cache_mode_and_a_body_limit_cross_the_network_process() {
+    let out = run("engine-cache-mode");
+    assert!(
+        out.status.success(),
+        "cache mode / body limit scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -843,6 +897,24 @@ fn a_remote_page_titles_its_history_entry() {
     assert!(
         out.status.success(),
         "remote history title failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The shell's error page standing in for a restored entry, rendered remotely, leaves the
+/// entry's title alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_stand_in_keeps_its_entrys_title() {
+    let out = run("engine-remote-stand-in-title");
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "remote stand-in title failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

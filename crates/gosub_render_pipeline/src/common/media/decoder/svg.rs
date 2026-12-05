@@ -1,4 +1,5 @@
 use super::{DecodedMedia, ImageDecodeError, MediaDecoder};
+use gosub_interface::media_decoder::NaturalSize;
 use gosub_shared::svg_limits::{
     xml_exceeds_limits, XmlLimit, MAX_NESTED_SVG_DOCUMENTS, MAX_NESTED_SVG_LEVELS, MAX_SVG_INFLATED_BYTES,
     MAX_SVG_NESTING_DEPTH, SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE,
@@ -140,17 +141,24 @@ impl MediaDecoder for SvgDecoder {
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<DecodedMedia, ImageDecodeError> {
-        Ok(DecodedMedia::Vector(Box::new(parse_svg(bytes, self)?)))
+        let (tree, natural) = parse_svg_within(bytes, self, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES)))?;
+        Ok(DecodedMedia::Vector(Box::new(tree), natural))
     }
 }
 
 /// Parse SVG bytes into a `usvg::Tree`, bounding nesting depth, stack and amplification.
+#[cfg(test)]
 fn parse_svg(bytes: &[u8], decoder: &SvgDecoder) -> Result<usvg::Tree, ImageDecodeError> {
-    parse_svg_within(bytes, decoder, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES)))
+    parse_svg_within(bytes, decoder, Arc::new(Budget::new(MAX_SVG_INFLATED_BYTES))).map(|(tree, _)| tree)
 }
 
-/// [`parse_svg`] against a given budget, so tests can lower the byte limit.
-fn parse_svg_within(bytes: &[u8], decoder: &SvgDecoder, budget: Arc<Budget>) -> Result<usvg::Tree, ImageDecodeError> {
+/// Parse SVG bytes against `budget` (tests lower its byte limit), with what the document gave
+/// of its own size.
+fn parse_svg_within(
+    bytes: &[u8],
+    decoder: &SvgDecoder,
+    budget: Arc<Budget>,
+) -> Result<(usvg::Tree, NaturalSize), ImageDecodeError> {
     let options = decoder.options(&budget);
     // The outer document's own bytes arrived over the wire and are bounded there; only what
     // inflating them adds is charged.
@@ -163,16 +171,256 @@ fn parse_svg_within(bytes: &[u8], decoder: &SvgDecoder, budget: Arc<Budget>) -> 
     // recursive layout walk on a tokio worker, where the headroom left is anyone's guess. Only
     // allocates when the remaining stack is under `SVG_PARSE_STACK_NEEDED`, so the common case
     // - a shallow document with plenty of stack - is a pointer comparison.
-    let tree = stacker::maybe_grow(SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE, || {
-        usvg::Tree::from_str(text, &options).map_err(|e| ImageDecodeError::Decode(e.to_string()))
+    // What `usvg::Tree::from_str` does, in two steps so the root's own attributes can be read.
+    let (tree, natural) = stacker::maybe_grow(SVG_PARSE_STACK_NEEDED, SVG_PARSE_STACK_SIZE, || {
+        let xml = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let doc = usvg::roxmltree::Document::parse_with_options(text, xml)
+            .map_err(|e| ImageDecodeError::Decode(usvg::Error::ParsingFailed(e).to_string()))?;
+        let tree = usvg::Tree::from_xmltree(&doc, &options).map_err(|e| ImageDecodeError::Decode(e.to_string()))?;
+        let natural = natural_size(doc.root_element());
+        Ok::<_, ImageDecodeError>((tree, natural))
     })?;
 
     // usvg drops an image its resolver returns nothing for and carries on, so a nested document
     // that broke a limit only shows up here.
     match budget.refused.get() {
         Some(reason) => Err(ImageDecodeError::Decode(reason.clone())),
-        None => Ok(tree),
+        None => Ok((tree, natural)),
     }
+}
+
+/// What the root `<svg>` gives of its own size (css-images-3 §4.1, SVG 2 §8.2): a `width` or
+/// `height` that is a length, and the ratio of the two lengths, else of its `viewBox`. A
+/// percentage, `auto` or no attribute gives no natural dimension, though usvg makes one up.
+/// `width`, `height` and `font-size` set by the document's `<style>` sheets or the root's `style`
+/// win over its attributes.
+fn natural_size(root: usvg::roxmltree::Node<'_, '_>) -> NaturalSize {
+    let declarations = root_declarations(root);
+    // `em` is the root's own font size, against the initial 16px.
+    let keyword = |value: &str| {
+        FONT_SIZE_KEYWORDS
+            .iter()
+            .find(|(keyword, _)| keyword.eq_ignore_ascii_case(value))
+            .map(|(_, px)| *px)
+    };
+    // A `font` shorthand sets the size where it stands among the longhands, as usvg expands it;
+    // one usvg cannot read, it skips. Its name is matched as usvg matches it: in lowercase only.
+    let sized: Vec<_> = declarations
+        .iter()
+        .map(|declaration| match declaration.name {
+            "font" => svgtypes::FontShorthand::from_str(declaration.value)
+                .map(|font| simplecss::Declaration {
+                    name: "font-size",
+                    value: font.font_size,
+                    important: declaration.important,
+                })
+                .unwrap_or(*declaration),
+            _ => *declaration,
+        })
+        .collect();
+    let em = root_property(root, &sized, "font-size", |value| {
+        percentage(value).is_some() || is_length(value) || keyword(value).is_some()
+    })
+    .and_then(|value| match percentage(value) {
+        Some(percent) => Some(percent * 16.0 / 100.0),
+        None => keyword(value).or_else(|| absolute_length(value, 16.0)),
+    })
+    .filter(|em| em.is_finite() && *em > 0.0)
+    .unwrap_or(16.0);
+    let size = |name| {
+        root_property(root, &declarations, name, |value| {
+            is_length(value) || percentage(value).is_some() || value.eq_ignore_ascii_case("auto")
+        })
+        .and_then(|value| absolute_length(value, em))
+    };
+    let (width, height) = (size("width"), size("height"));
+    let view_box = root.attribute("viewBox").and_then(|value| {
+        let numbers: Vec<f32> = value
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|part| !part.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        // Rust reads `inf` and `nan`, and rounds 1e39 to infinity; an SVG number is none of them.
+        match numbers[..] {
+            [x, y, w, h] if [x, y, w, h].iter().all(|n| n.is_finite()) && w > 0.0 && h > 0.0 => {
+                Some(w / h).filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            }
+            _ => None,
+        }
+    });
+    let ratio = width.zip(height).map(|(w, h)| w / h).or(view_box);
+    NaturalSize { width, height, ratio }
+}
+
+/// The `font-size` keywords and what each computes to against the initial 16px: the cascade's
+/// sizes (`absolute_font_size` in gosub_css3), the relative ones a step of 1.2 from 16px.
+const FONT_SIZE_KEYWORDS: [(&str, f32); 11] = [
+    ("xx-small", 9.0),
+    ("x-small", 10.0),
+    ("small", 13.0),
+    ("medium", 16.0),
+    ("large", 18.0),
+    ("x-large", 24.0),
+    ("xx-large", 32.0),
+    ("xxx-large", 48.0),
+    ("larger", 16.0 * 1.2),
+    ("smaller", 16.0 / 1.2),
+    ("math", 16.0),
+];
+
+/// The CSS-wide keywords, valid for every property. The root of an image has no parent, so each
+/// gives the initial value: `auto` for `width` and `height`, `medium` (16px) for `font-size`.
+const CSS_WIDE_KEYWORDS: [&str; 5] = ["initial", "inherit", "unset", "revert", "revert-layer"];
+
+/// The declarations that apply to the root, in cascade order: those of the `<style>` rules that
+/// match it, by specificity and then source order, and then its `style` attribute. Read with
+/// simplecss, as usvg reads them when it renders the image, so both see the same CSS.
+fn root_declarations<'a>(root: usvg::roxmltree::Node<'a, '_>) -> Vec<simplecss::Declaration<'a>> {
+    let mut sheet = simplecss::StyleSheet::new();
+    // The sheets usvg applies: `<style>` without a type, or of type text/css.
+    for style in root.document().descendants().filter(|node| node.has_tag_name("style")) {
+        if style.attribute("type").is_none_or(|kind| kind == "text/css") {
+            if let Some(text) = style.text() {
+                sheet.parse_more(text);
+            }
+        }
+    }
+    let element = XmlElement(root);
+    let mut declarations: Vec<_> = sheet
+        .rules
+        .iter()
+        .filter(|rule| rule.selector.matches(&element))
+        .flat_map(|rule| rule.declarations.iter().copied())
+        .collect();
+    declarations.extend(simplecss::DeclarationTokenizer::from(
+        root.attribute("style").unwrap_or(""),
+    ));
+    declarations
+}
+
+/// An element of the SVG document as simplecss matches selectors against it; the same as usvg's.
+struct XmlElement<'a, 'input>(usvg::roxmltree::Node<'a, 'input>);
+
+impl simplecss::Element for XmlElement<'_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        self.0.parent_element().map(XmlElement)
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        self.0.prev_sibling_element().map(XmlElement)
+    }
+
+    fn has_local_name(&self, name: &str) -> bool {
+        self.0.tag_name().name() == name
+    }
+
+    fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
+        self.0
+            .attribute(local_name)
+            .is_some_and(|value| operator.matches(value))
+    }
+
+    fn pseudo_class_matches(&self, class: simplecss::PseudoClass<'_>) -> bool {
+        // A static image: of the pseudo-classes only `:first-child` can match.
+        matches!(class, simplecss::PseudoClass::FirstChild) && self.prev_sibling_element().is_none()
+    }
+}
+
+/// The root's `name` property, as the cascade picks it out of `declarations` (css-cascade-4
+/// §6.4): an `!important` declaration over a normal one, then the last normal one, but the
+/// first important one, as usvg does. A declaration whose
+/// value is neither `valid` nor a CSS-wide keyword is dropped, as a parser drops it. Without one,
+/// the presentation attribute. Names match in lowercase only, as usvg reads them, so the size
+/// agrees with what usvg draws.
+fn root_property<'a>(
+    root: usvg::roxmltree::Node<'a, '_>,
+    declarations: &[simplecss::Declaration<'a>],
+    name: &str,
+    valid: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    let (mut normal, mut important) = (None, None);
+    for declaration in declarations {
+        let value = declaration.value;
+        if declaration.name != name
+            || (!valid(value) && !CSS_WIDE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(value)))
+        {
+            continue;
+        }
+        if declaration.important {
+            // usvg keeps the first, where the cascade would take the last; what it draws is
+            // what this sizes.
+            important.get_or_insert(value);
+        } else {
+            normal = Some(value);
+        }
+    }
+    important.or(normal).or_else(|| root.attribute(name))
+}
+
+/// The number of a non-negative `<percentage>`, such as `150%`.
+fn percentage(value: &str) -> Option<f32> {
+    value
+        .strip_suffix('%')?
+        .trim_end()
+        .parse::<f32>()
+        .ok()
+        .filter(|p| p.is_finite() && *p >= 0.0)
+}
+
+/// Whether `value` is a valid non-negative length for the cascade: a number with a length unit,
+/// or a bare zero. Only an absolute one above zero gives a natural size ([`absolute_length`]);
+/// a `vw` or a `0px` is valid all the same, and wins over an earlier declaration.
+fn is_length(value: &str) -> bool {
+    let value = value.trim();
+    let (number, unit) = value.split_at(value.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len());
+    let Ok(number) = number.parse::<f32>() else {
+        return false;
+    };
+    number.is_finite()
+        && number >= 0.0
+        && match unit {
+            "" => number == 0.0,
+            unit => LENGTH_UNITS.iter().any(|known| known.eq_ignore_ascii_case(unit)),
+        }
+}
+
+/// The units of `<length>` (css-values-4 §6).
+const LENGTH_UNITS: [&str; 49] = [
+    "px", "cm", "mm", "q", "in", "pt", "pc", "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh",
+    "rlh", "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi",
+    "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin",
+    "cqmax",
+];
+
+/// A positive length in px, as the root's `width`, `height` or `font-size` gives it, with `em`
+/// px to the em (an ex is taken as half of it). Percentages and `auto` are not lengths.
+fn absolute_length(value: &str, em: f32) -> Option<f32> {
+    let units: [(&str, f32); 9] = [
+        ("px", 1.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("em", em),
+        ("ex", em / 2.0),
+    ];
+    let value = value.trim();
+    let (number, px_per_unit) = units
+        .iter()
+        .find_map(|(unit, px)| {
+            let split = value.len().checked_sub(unit.len())?;
+            let (number, suffix) = (value.get(..split)?, value.get(split..)?);
+            suffix.eq_ignore_ascii_case(unit).then_some((number, *px))
+        })
+        .unwrap_or((value, 1.0));
+    let length = number.trim_end().parse::<f32>().ok()? * px_per_unit;
+    (length.is_finite() && length > 0.0).then_some(length)
 }
 
 /// Why a document's bytes were not handed to the parser.
@@ -370,6 +618,284 @@ fn nested_svg(data: &[u8], options: &usvg::Options, budget: &Budget) -> Option<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the root gave of its size, decoded the way the store decodes.
+    fn natural(svg: &str) -> NaturalSize {
+        match SvgDecoder::without_system_fonts().decode(svg.as_bytes()) {
+            Ok(DecodedMedia::Vector(_, natural)) => natural,
+            other => panic!("{svg}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_natural_size_is_what_the_root_gives() {
+        let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
+        let size = |width, height, ratio| NaturalSize { width, height, ratio };
+        let cases = [
+            (
+                format!(r#"<svg {ns} width="14" height="8"/>"#),
+                size(Some(14.0), Some(8.0), Some(1.75)),
+            ),
+            (
+                format!(r#"<svg {ns} width="14px" height="8px" viewBox="0 0 2 1"/>"#),
+                size(Some(14.0), Some(8.0), Some(1.75)),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 24 12"/>"#),
+                size(None, None, Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0,0,24,24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="100%" height="100%" viewBox="0 0 24 24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="auto" viewBox="0 0 24 24"/>"#),
+                size(None, None, Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="48" viewBox="0 0 24 12"/>"#),
+                size(Some(48.0), None, Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="20"><rect width="5" height="5"/></svg>"#),
+                size(Some(20.0), None, None),
+            ),
+            (
+                format!(r#"<svg {ns}><rect width="24" height="24"/></svg>"#),
+                size(None, None, None),
+            ),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 0 10" width="5" height="5"/>"#),
+                size(Some(5.0), Some(5.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="1in" height="2em"/>"#),
+                size(Some(96.0), Some(32.0), Some(3.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="1e1" height="10PX"/>"#),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10vw" viewBox="0 0 2 1"/>"#),
+                size(None, None, Some(2.0)),
+            ),
+            (format!(r#"<svg {ns} viewBox="0 0 inf inf"/>"#), size(None, None, None)),
+            (format!(r#"<svg {ns} viewBox="0 0 nan 1"/>"#), size(None, None, None)),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 1e39 1e39"/>"#),
+                size(None, None, None),
+            ),
+            (format!(r#"<svg {ns} viewBox="0 0 1e39 1"/>"#), size(None, None, None)),
+            (format!(r#"<svg {ns} viewBox="inf 0 2 1"/>"#), size(None, None, None)),
+            (
+                format!(r#"<svg {ns} viewBox="0 0 1e-30 1e30"/>"#),
+                size(None, None, None),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" font-size="30"/>"#),
+                size(Some(60.0), Some(30.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="2ex" style="font-size: 150%"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; height:20px !important"/>"#),
+                size(Some(40.0), Some(20.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: auto" viewBox="0 0 3 1"/>"#),
+                size(None, Some(10.0), Some(3.0)),
+            ),
+            // the cascade inside `style`: an invalid declaration is dropped, `!important` wins
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: bogus"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px !important; width: 20px"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px ! IMPORTANT; width: 20px"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 50%"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: huge"/>"#),
+                size(Some(60.0), Some(30.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: large"/>"#),
+                size(Some(36.0), Some(18.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: x-large"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: XX-Small"/>"#),
+                size(Some(18.0), Some(9.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: larger"/>"#),
+                size(Some(38.4), Some(19.2), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: MEDIUM"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // of two important declarations usvg keeps the first, the reverse of the cascade
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font-size: 12px !important; font-size: 24px !important"/>"#
+                ),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font-size: 12px !important; font: 24px serif !important"/>"#
+                ),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            // a property name in another case is not one to usvg, so it does not size what usvg draws
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="WIDTH: 40px; Font-Size: 30px"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+            // the `font` shorthand sets the size as usvg reads it, in its place among the longhands
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 12px; font: 24px serif"/>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font: 24px serif; font-size: 12px"/>"#),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="2em" height="1em" style="font: bold 24px serif !important; font-size: 12px"/>"#
+                ),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em"><style>svg {{ font: italic 20px serif }}</style></svg>"#),
+                size(Some(40.0), Some(20.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 12px; font: serif"/>"#),
+                size(Some(24.0), Some(12.0), Some(2.0)),
+            ),
+            // comments are not part of a declaration
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width:40px; /*note*/ width:20px"/>"#),
+                size(Some(20.0), Some(10.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="10" height="10" style="width:/* a */20px /* b */ !important; width:30px"/>"#
+                ),
+                size(Some(20.0), Some(10.0), Some(2.0)),
+            ),
+            // the document's sheets apply, by specificity, below the `style` attribute
+            (
+                format!(r#"<svg {ns}><style>svg {{ width: 48px; height: 24px }}</style></svg>"#),
+                size(Some(48.0), Some(24.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10"><style>svg {{ width: 48px }}</style></svg>"#),
+                size(Some(48.0), Some(10.0), Some(4.8)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} id="r" class="c"><style>#r {{ width: 30px }} .c {{ width: 20px }} svg {{ width: 10px; height: 10px }}</style></svg>"#
+                ),
+                size(Some(30.0), Some(10.0), Some(3.0)),
+            ),
+            (
+                format!(r#"<svg {ns} style="width: 12px"><style>svg {{ width: 48px; height: 6px }}</style></svg>"#),
+                size(Some(12.0), Some(6.0), Some(2.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} style="width: 12px"><style>svg {{ width: 48px !important; height: 6px }}</style></svg>"#
+                ),
+                size(Some(48.0), Some(6.0), Some(8.0)),
+            ),
+            (
+                format!(r#"<svg {ns}><style>svg {{ width: 2em; height: 1em; font-size: 20px }}</style></svg>"#),
+                size(Some(40.0), Some(20.0), Some(2.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10"><style>rect {{ width: 48px }}</style><rect/></svg>"#),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            (
+                format!(
+                    r#"<svg {ns} width="10" height="10"><style type="text/less">svg {{ width: 48px }}</style></svg>"#
+                ),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            // a zero needs a length unit or none; a valid length without a natural size still wins
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0bogus"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 0PX"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 10vw"/>"#),
+                size(None, Some(10.0), None),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: 40px; width: 10"/>"#),
+                size(Some(40.0), Some(10.0), Some(4.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" style="width: -5px; height: -1%"/>"#),
+                size(Some(10.0), Some(10.0), Some(1.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="10" height="10" viewBox="0 0 3 1" style="width: initial"/>"#),
+                size(None, Some(10.0), Some(3.0)),
+            ),
+            (
+                format!(r#"<svg {ns} width="2em" height="1em" style="font-size: 30px; font-size: Inherit"/>"#),
+                size(Some(32.0), Some(16.0), Some(2.0)),
+            ),
+        ];
+        for (svg, expected) in cases {
+            assert_eq!(natural(&svg), expected, "{svg}");
+        }
+    }
+
+    /// An invalid value is dropped before the cascade picks one, so it cannot win by being
+    /// `!important`. usvg refuses such a document as a whole, so this reads the root directly.
+    #[test]
+    fn an_invalid_important_declaration_does_not_win() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2em" height="1em" style="font-size: -50% !important; font-size: 30px"/>"#;
+        let doc = usvg::roxmltree::Document::parse(svg).unwrap();
+        let expected = NaturalSize {
+            width: Some(60.0),
+            height: Some(30.0),
+            ratio: Some(2.0),
+        };
+        assert_eq!(natural_size(doc.root_element()), expected);
+    }
 
     fn has_image_node(tree: &usvg::Tree) -> bool {
         fn walk(group: &usvg::Group) -> bool {

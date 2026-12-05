@@ -6,7 +6,7 @@ pub mod text_overflow;
 use crate::common::browser_state::{BrowserState, WireframeState};
 use crate::common::document::node::NodeId;
 use gosub_interface::style::{
-    Anchor, BackgroundImage, BackgroundRepeat, BackgroundSize, BackgroundTile, BorderCollapse,
+    Anchor, BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, BackgroundTile, BorderCollapse,
     BorderStyle as CssBorderStyle, Color as CssColor, ComputedStyle, Display, EmptyCells,
     LinearGradient as CssLinearGradient, ObjectFit, OverflowWrap, Position, Prop, WordBreak,
 };
@@ -18,6 +18,7 @@ type ColorOf = fn(&ComputedStyle) -> CssColor;
 use crate::common::font::{FontAlignment, FontInfo};
 use crate::common::geo::Rect;
 use crate::common::media::MediaStore;
+use crate::layering::clip::{self, Step};
 use crate::layering::layer::LayerList;
 use crate::layouter::{
     fraction_between, BackgroundMedia, CollapsedCellBorders, ElementContext, ElementContextFormControl,
@@ -29,7 +30,7 @@ use crate::painter::commands::color::Color;
 use crate::painter::commands::gradient::{ColorStop, Gradient, LinearGradient, Tiling};
 use crate::painter::commands::rectangle::{BlendMode, Radius, Rectangle};
 use crate::painter::commands::shadow::{RoundedRect, Shadow};
-use crate::painter::commands::text::Text;
+use crate::painter::commands::text::{Text, TextDecoration, TextShadow};
 use crate::painter::commands::PaintCommand;
 use crate::painter::shape_cache::ShapeCache;
 use crate::render::backend::TileAnchor;
@@ -214,17 +215,36 @@ impl Painter {
         let visible = doc.computed_style(dom_node_id).is_visible();
 
         // An ancestor's `overflow`, and its own or an ancestor's `clip`/`clip-path`, clip the element's
-        // own paint; the debug overlays stay whole. The clip snaps as the boxes it cuts do.
-        let clip = self.layer_list.clip(element_id).map(snap_to_pixels);
-        let clipped = |own: Vec<PaintCommand>| match clip {
+        // own paint, and its own and its ancestors' transforms move it; the debug overlays stay
+        // whole and in place. A clip in page coordinates snaps as the boxes it cuts do; one after
+        // a transform is in the transformed box's own coordinates, where a fraction of a pixel can
+        // be many device pixels, so it keeps its exact bounds.
+        let placement = self.layer_list.placement(element_id);
+        let clipped = |own: Vec<PaintCommand>| match placement {
             None => own,
             Some(_) if own.is_empty() => own,
-            Some(rect) if rect.width <= 0.0 || rect.height <= 0.0 => Vec::new(),
-            Some(rect) => {
-                let mut out = Vec::with_capacity(own.len() + 2);
-                out.push(PaintCommand::PushClip(rect));
+            Some(placement) if placement.is_empty() => Vec::new(),
+            Some(placement) => {
+                let steps = placement.steps.iter().copied().chain(placement.clip.map(Step::Clip));
+                let mut out = Vec::with_capacity(own.len() + 2 * (placement.steps.len() + 1));
+                let mut pops = Vec::new();
+                let mut transformed = false;
+                for step in steps {
+                    match step {
+                        Step::Clip(rect) => {
+                            let rect = if transformed { rect } else { snap_to_pixels(rect) };
+                            out.push(PaintCommand::PushClip(rect));
+                            pops.push(PaintCommand::PopClip);
+                        }
+                        Step::Transform(transform) => {
+                            transformed = true;
+                            out.push(PaintCommand::PushTransform(transform));
+                            pops.push(PaintCommand::PopTransform);
+                        }
+                    }
+                }
                 out.extend(own);
-                out.push(PaintCommand::PopClip);
+                out.extend(pops.into_iter().rev());
                 out
             }
         };
@@ -260,6 +280,35 @@ impl Painter {
         self.apply_opacity(node_id, brush)
     }
 
+    /// The node's `text-shadow`s with their colours settled: `currentColor` is its `color`, and
+    /// its `opacity` fades them as it fades the text.
+    fn text_shadows(&self, node_id: NodeId) -> Arc<[TextShadow]> {
+        let doc = &self.layer_list.layout_tree.render_tree.doc;
+        let style = doc.computed_style(node_id);
+        if style.inherited.text_shadows.is_empty() {
+            return Arc::new([]);
+        }
+        let current = style.inherited.color;
+        style
+            .inherited
+            .text_shadows
+            .iter()
+            .filter_map(|shadow| {
+                let c = shadow.color.unwrap_or(current);
+                let brush = self.apply_opacity(node_id, Brush::solid(Color::from_rgba8(c.r, c.g, c.b, c.a)));
+                let Brush::Solid(color) = brush else {
+                    return None;
+                };
+                (color.a() > 0.0).then_some(TextShadow {
+                    offset_x: f64::from(shadow.offset_x),
+                    offset_y: f64::from(shadow.offset_y),
+                    blur: f64::from(shadow.blur),
+                    color,
+                })
+            })
+            .collect()
+    }
+
     /// Scales a brush's alpha by the element's `opacity`. Per-element approximation - no group
     /// compositing with descendants; exact for leaf boxes, approximate otherwise.
     fn apply_opacity(&self, node_id: NodeId, brush: Brush) -> Brush {
@@ -282,6 +331,23 @@ impl Painter {
         }
     }
 
+    /// How the node's text draws its underline and line-through: the decorating box's colour,
+    /// faded by `opacity` as the text is, thickness and underline offset.
+    fn text_decoration(&self, node_id: NodeId) -> TextDecoration {
+        let doc = &self.layer_list.layout_tree.render_tree.doc;
+        let style = doc.computed_style(node_id);
+        let c = style.inherited.text_decoration_color;
+        let color = match self.apply_opacity(node_id, Brush::solid(Color::from_rgba8(c.r, c.g, c.b, c.a))) {
+            Brush::Solid(color) => Some(color),
+            _ => None,
+        };
+        TextDecoration {
+            color,
+            thickness: style.inherited.text_decoration_thickness,
+            underline_offset: style.inherited.text_underline_offset,
+        }
+    }
+
     /// The element's CSS `mix-blend-mode`. Blends against whatever is already painted beneath it
     /// (tile content for canvas backends, the scene for Vello) - stacking-context isolation is
     /// not modelled.
@@ -291,18 +357,35 @@ impl Painter {
     }
 
     /// Base fill plus overlay `background-image` gradient layers to paint on top, back-to-front.
+    /// The base fill paints over the colour's clip box, each overlay over its own.
     ///
-    /// A lone non-tiled gradient becomes the base brush directly, so border/radius decorate the
-    /// same rect. Multiple or tiled layers instead stack as separate rects over `background-color`.
-    fn background_fill(&self, node_id: NodeId, box_size: (f32, f32)) -> (Brush, Vec<Gradient>) {
+    /// A lone gradient that is one tile over the colour's clip box, and under any image, becomes
+    /// the base brush directly, so border/radius decorate the same rect. Multiple or tiled layers
+    /// instead stack as separate rects over `background-color`.
+    fn background_fill(&self, node_id: NodeId, areas: &BackgroundAreas) -> (Brush, Vec<GradientLayer>) {
         let doc = &self.layer_list.layout_tree.render_tree.doc;
         let style = doc.computed_style(node_id);
-        let layers: Vec<Gradient> = style
+        let url_index = style
             .background
             .layers
             .iter()
-            .filter_map(|layer| match &layer.image {
-                BackgroundImage::Linear(gradient) => gradient_layer(gradient, &layer.tile, box_size),
+            .position(|layer| matches!(layer.image, BackgroundImage::Url(_)));
+        let layers: Vec<GradientLayer> = style
+            .background
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, layer)| match &layer.image {
+                BackgroundImage::Linear(gradient) => {
+                    let area = areas.clip(layer.tile.clip);
+                    let gradient = gradient_layer(gradient, &layer.tile, areas.origin(layer.tile.origin), area)?;
+                    let above_image = url_index.is_some_and(|url| index < url);
+                    Some(GradientLayer {
+                        area,
+                        gradient,
+                        above_image,
+                    })
+                }
                 BackgroundImage::None | BackgroundImage::Url(_) | BackgroundImage::Other => None,
             })
             .collect();
@@ -311,10 +394,134 @@ impl Painter {
             |style| style.background.color,
             Brush::solid(Color::TRANSPARENT),
         );
+        let color_area = areas.clip(style.background.clip);
         match layers.as_slice() {
             [] => (color, Vec::new()),
-            [Gradient::Linear(g)] if g.tiling.is_none() => (Brush::gradient(Gradient::Linear(g.clone())), Vec::new()),
+            [GradientLayer {
+                area,
+                gradient: Gradient::Linear(g),
+                above_image: false,
+            }] if g.tiling.is_none() && *area == color_area && style.background.color.a == 0 => {
+                (Brush::gradient(Gradient::Linear(g.clone())), Vec::new())
+            }
             _ => (color, layers),
+        }
+    }
+
+    /// An element's backgrounds back to front: the colour, then the layers, the first listed on
+    /// top - the gradients listed after the `url()` image, `media` (that image), then those listed
+    /// before it - and, with `with_border`, the border once over them all. Without it a
+    /// transparent colour paints nothing. A collapsed cell paints no border: the table's border
+    /// overlay paints it, after all table content.
+    fn background_commands(
+        &self,
+        layout_element: &LayoutElementNode,
+        dom_node_id: NodeId,
+        media: Option<BackgroundMedia>,
+        with_border: bool,
+    ) -> Vec<PaintCommand> {
+        let areas = BackgroundAreas::of(layout_element);
+        let (brush, layers) = self.background_fill(dom_node_id, &areas);
+        let collapsed = layout_element.collapsed_borders.is_some();
+        let layered = media.is_some() || !layers.is_empty();
+        let mut commands = Vec::new();
+        if with_border || !matches!(&brush, Brush::Solid(c) if c.a() == 0.0) {
+            // With layers over the colour, the border waits until they are painted.
+            commands.extend(self.background_color_commands(
+                dom_node_id,
+                &areas,
+                brush,
+                collapsed,
+                with_border && !layered,
+            ));
+        }
+        let blend = self.mix_blend_mode(dom_node_id);
+        let (above, below): (Vec<_>, Vec<_>) = layers.into_iter().partition(|layer| layer.above_image);
+        let gradients = |layers: Vec<GradientLayer>| {
+            layers.into_iter().rev().map(|layer| {
+                let r = Rectangle::new(layer.area)
+                    .with_background(Brush::gradient(layer.gradient))
+                    .with_blend_mode(blend);
+                PaintCommand::rectangle(self.round_background_layer(dom_node_id, r, &areas, collapsed))
+            })
+        };
+        commands.extend(gradients(below));
+        if let Some(bg) = media {
+            commands.extend(self.background_media_commands(bg, layout_element, dom_node_id));
+        }
+        commands.extend(gradients(above));
+        if with_border && layered {
+            commands.extend(self.border_commands(dom_node_id, &areas, collapsed));
+        }
+        commands
+    }
+
+    /// The background colour (or the brush that stands in for it) over the colour's clip box,
+    /// and, with `with_border`, the element's border over it. Clipped to the border box, one rect
+    /// carries both; clipped inside it, the colour follows the inner radii and the border comes
+    /// on a rect of its own. A collapsed cell gets no border here: the table's border overlay
+    /// paints it.
+    fn background_color_commands(
+        &self,
+        node_id: NodeId,
+        areas: &BackgroundAreas,
+        brush: Brush,
+        collapsed: bool,
+        with_border: bool,
+    ) -> Vec<PaintCommand> {
+        let clip = self
+            .layer_list
+            .layout_tree
+            .render_tree
+            .doc
+            .computed_style(node_id)
+            .background
+            .clip;
+        let r = Rectangle::new(areas.clip(clip))
+            .with_background(brush)
+            .with_blend_mode(self.mix_blend_mode(node_id));
+        if with_border && clip == BackgroundBox::BorderBox && !collapsed {
+            return vec![PaintCommand::rectangle(
+                self.decorate_with_border_and_radius(node_id, r),
+            )];
+        }
+        let mut commands = vec![PaintCommand::rectangle(
+            self.round_background_layer(node_id, r, areas, collapsed),
+        )];
+        if with_border {
+            commands.extend(self.border_commands(node_id, areas, collapsed));
+        }
+        commands
+    }
+
+    /// The element's border alone, over its backgrounds. None for a collapsed cell or table part,
+    /// whose border the table's cells and border overlay paint.
+    fn border_commands(&self, node_id: NodeId, areas: &BackgroundAreas, collapsed: bool) -> Option<PaintCommand> {
+        let painted_here = !collapsed && !self.is_collapsed_table_part(node_id);
+        (painted_here && self.has_border(node_id)).then(|| {
+            PaintCommand::rectangle(self.decorate_with_border_and_radius(node_id, Rectangle::new(areas.border)))
+        })
+    }
+
+    /// A background layer's rect, rounded as the box it is clipped to: the border box's radii, or
+    /// inside it the inner radii (css-backgrounds-3 §5.3). It carries no border; that is painted
+    /// once, over every layer.
+    fn round_background_layer(
+        &self,
+        node_id: NodeId,
+        r: Rectangle,
+        areas: &BackgroundAreas,
+        collapsed: bool,
+    ) -> Rectangle {
+        if collapsed || self.is_collapsed_table_part(node_id) {
+            return r;
+        }
+        let style = self.layer_list.layout_tree.render_tree.doc.computed_style(node_id);
+        let [tl, tr, br, bl] = inner_radii(&style.border, areas.border, r.rect());
+        if [tl, tr, br, bl].iter().any(|radius| radius.x > 0.0 || radius.y > 0.0) {
+            r.with_radius_tlrb(tl, tr, br, bl)
+        } else {
+            r
         }
     }
 
@@ -436,7 +643,8 @@ impl Painter {
         vec![PaintCommand::rectangle(r)]
     }
 
-    /// Paint commands for an element's CSS `background-image`, filling the border box.
+    /// Paint commands for an element's CSS `background-image`, sized and placed in its
+    /// `background-origin` box and shown in its `background-clip` box.
     /// Raster images are blitted via `Brush::image`; SVGs go through the SVG paint path
     /// (e.g. HN's `triangle.svg` votearrow), which `Brush::image` cannot render.
     fn background_media_commands(
@@ -445,19 +653,37 @@ impl Painter {
         layout_element: &LayoutElementNode,
         dom_node_id: NodeId,
     ) -> Vec<PaintCommand> {
-        match self.background_media_at(bg, snap_to_pixels(layout_element.box_model.border_box), dom_node_id) {
-            // Collapsed cells get their border from the TableBorderOverlay.
-            PaintCommand::Rectangle(r) if layout_element.collapsed_borders.is_none() => {
-                vec![PaintCommand::rectangle(
-                    self.decorate_with_border_and_radius(dom_node_id, r),
-                )]
+        let areas = BackgroundAreas::of(layout_element);
+        // An SVG that could not be rasterized has no tile to place, and is stretched over the
+        // border box.
+        let (origin, clip) = match bg {
+            BackgroundMedia::Image { layout, .. } => (layout.origin, layout.clip),
+            BackgroundMedia::Svg(_) => (BackgroundBox::BorderBox, BackgroundBox::BorderBox),
+        };
+        match self.background_media_at(bg, areas.origin(origin), areas.clip(clip), dom_node_id) {
+            None => Vec::new(),
+            Some(PaintCommand::Rectangle(r)) => {
+                let collapsed = layout_element.collapsed_borders.is_some();
+                vec![PaintCommand::rectangle(self.round_background_layer(
+                    dom_node_id,
+                    r,
+                    &areas,
+                    collapsed,
+                ))]
             }
-            command => vec![command],
+            Some(command) => vec![command],
         }
     }
 
-    /// `dom_node_id`'s `background-image` laid out over `area`, without its border.
-    fn background_media_at(&self, bg: BackgroundMedia, area: Rect, dom_node_id: NodeId) -> PaintCommand {
+    /// `dom_node_id`'s `background-image` laid out over `origin` and shown in `clip`, without
+    /// its border.
+    fn background_media_at(
+        &self,
+        bg: BackgroundMedia,
+        origin: Rect,
+        clip: Rect,
+        dom_node_id: NodeId,
+    ) -> Option<PaintCommand> {
         match bg {
             BackgroundMedia::Image {
                 media_id,
@@ -465,13 +691,17 @@ impl Painter {
                 layout,
             } => {
                 // Finalize the tile geometry now that the box is known (cover/contain need it).
-                let tiling = compute_bg_tiling(natural, &layout, area.width as f32, area.height as f32);
-                let r = Rectangle::new(area)
+                let tiling = match compute_bg_tiling(natural, &layout, origin, clip) {
+                    Some(None) => return None,
+                    Some(tiling) => tiling,
+                    None => None,
+                };
+                let r = Rectangle::new(clip)
                     .with_background(Brush::image_tiled(media_id, tiling))
                     .with_blend_mode(self.mix_blend_mode(dom_node_id));
-                PaintCommand::rectangle(r)
+                Some(PaintCommand::rectangle(r))
             }
-            BackgroundMedia::Svg(media_id) => PaintCommand::svg(media_id, Rectangle::new(area)),
+            BackgroundMedia::Svg(media_id) => Some(PaintCommand::svg(media_id, Rectangle::new(clip))),
         }
     }
 
@@ -489,8 +719,9 @@ impl Painter {
                 layer.rect.width,
                 layer.rect.height,
             ));
-            let (brush, mut overlays) =
-                self.background_fill(layer.dom_node_id, (area.width as f32, area.height as f32));
+            // A part paints as if it had no border or padding: its layers are placed over its box.
+            let (brush, overlays) = self.background_fill(layer.dom_node_id, &BackgroundAreas::uniform(area));
+            let mut overlays: Vec<Gradient> = overlays.into_iter().map(|layer| layer.gradient).collect();
             // A lone gradient comes back as the base brush, in place of the colour; here the
             // gradient covers the part and the colour the cell, so they are painted apart.
             let color = match brush {
@@ -517,7 +748,7 @@ impl Painter {
                 ));
             }
             if let Some(bg) = media {
-                commands.push(self.background_media_at(bg, area, layer.dom_node_id));
+                commands.extend(self.background_media_at(bg, area, area, layer.dom_node_id));
             }
             for gradient in overlays.into_iter().rev() {
                 commands.push(PaintCommand::rectangle(
@@ -616,16 +847,19 @@ impl Painter {
                     .map_or(text_overflow::Cut::Whole, |edge| {
                         text_overflow::cut(&ctx.text, r.x, r.width, edge, |text| self.advance(text, &ctx.font_info))
                     });
+                let shadows = self.text_shadows(dom_node_id);
                 match cut {
                     text_overflow::Cut::Whole => {
-                        let t = Text::new(r, &ctx.text, &ctx.font_info, brush, avail_w, shaped);
-                        commands.push(PaintCommand::text(t));
+                        let t = Text::new(r, &ctx.text, &ctx.font_info, brush, avail_w, shaped)
+                            .with_decoration(self.text_decoration(dom_node_id));
+                        commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                     text_overflow::Cut::Hidden => {}
                     text_overflow::Cut::Ellipsis(text) => {
                         let shaped = self.shape_text(&text, &ctx.font_info, r.width, avail_w);
-                        let t = Text::new(r, &text, &ctx.font_info, brush, avail_w, shaped);
-                        commands.push(PaintCommand::text(t));
+                        let t = Text::new(r, &text, &ctx.font_info, brush, avail_w, shaped)
+                            .with_decoration(self.text_decoration(dom_node_id));
+                        commands.push(PaintCommand::text(t.with_shadows(shadows)));
                     }
                 }
             }
@@ -647,16 +881,8 @@ impl Painter {
 
                 // CSS paints background-color behind the (possibly transparent) replaced content,
                 // e.g. a transparent PNG on `<img style="background:#3a7">` shows green through.
-                let (bg_brush, _) =
-                    self.background_fill(dom_node_id, (border_box.width as f32, border_box.height as f32));
-                if !matches!(&bg_brush, Brush::Solid(c) if c.a() == 0.0) {
-                    let bg_r = Rectangle::new(border_box)
-                        .with_background(bg_brush)
-                        .with_blend_mode(blend);
-                    commands.push(PaintCommand::rectangle(
-                        self.decorate_with_border_and_radius(dom_node_id, bg_r),
-                    ));
-                }
+                // The image paints its own border, over the image.
+                commands.extend(self.background_commands(layout_element, dom_node_id, None, false));
 
                 // An inset shadow sits over the background and under the image.
                 commands.extend(inset_shadows.take());
@@ -732,10 +958,9 @@ impl Painter {
             ElementContext::FormControl(fc) => {
                 // The control's chrome - its background and border - comes first; an inset shadow
                 // goes over that and under the value, the caret and the icons.
-                let mut control = self.form_control_commands(fc, layout_element, dom_node_id).into_iter();
-                commands.extend(control.next());
+                commands.extend(self.background_commands(layout_element, dom_node_id, None, true));
                 commands.extend(inset_shadows.take());
-                commands.extend(control);
+                commands.extend(self.form_control_commands(fc, layout_element, dom_node_id));
             }
             ElementContext::SelectPopup(popup) => {
                 commands.extend(self.select_popup_commands(popup, layout_element));
@@ -746,36 +971,7 @@ impl Painter {
             ElementContext::None if hidden_cell => {}
             ElementContext::None => {
                 commands.extend(self.table_layer_commands(layout_element));
-                let border_box = snap_to_pixels(layout_element.box_model.border_box);
-                let (brush, overlay_layers) =
-                    self.background_fill(dom_node_id, (border_box.width as f32, border_box.height as f32));
-                let r = Rectangle::new(border_box)
-                    .with_background(brush)
-                    .with_blend_mode(self.mix_blend_mode(dom_node_id));
-                // A collapsed cell paints only its background here; its border strips are
-                // painted by the table's TableBorderOverlay AFTER all table content.
-                let r = if layout_element.collapsed_borders.is_some() {
-                    r
-                } else {
-                    self.decorate_with_border_and_radius(dom_node_id, r)
-                };
-                commands.push(PaintCommand::rectangle(r));
-
-                // background-image paints on top of the background-color.
-                if let Some(bg) = bg_media {
-                    commands.extend(self.background_media_commands(bg, layout_element, dom_node_id));
-                }
-
-                // Stacked gradient layers (multi-layer / tiled backgrounds, e.g. a CSS
-                // checkerboard). CSS paints the first-listed layer on top, so emit them
-                // back-to-front over the base fill.
-                let blend = self.mix_blend_mode(dom_node_id);
-                for layer in overlay_layers.into_iter().rev() {
-                    let r = Rectangle::new(border_box)
-                        .with_background(Brush::gradient(layer))
-                        .with_blend_mode(blend);
-                    commands.push(PaintCommand::rectangle(r));
-                }
+                commands.extend(self.background_commands(layout_element, dom_node_id, bg_media, true));
             }
             // Collapsed borders of a whole table, painted in front of its content, in cell
             // paint order.
@@ -784,7 +980,17 @@ impl Painter {
                     let Some(cell) = self.layer_list.layout_tree.get_node_by_id(cell_id) else {
                         continue;
                     };
+                    // A cell with no visible track left paints none of its borders.
+                    if matches!(cell.cell_clip, Some(gosub_lattice::CellClip::Whole { .. })) {
+                        continue;
+                    }
                     let border_box = cell.box_model.border_box;
+                    // A transformed cell, or one in a transformed row group or row, takes its
+                    // borders with it; the overlay is placed as the part it paints for.
+                    let transform = clip::transform_below(&self.layer_list.layout_tree, cell_id, layout_element.parent);
+                    if let Some(transform) = transform {
+                        commands.push(PaintCommand::PushTransform(transform));
+                    }
                     if let Some(ref cb) = cell.collapsed_borders {
                         commands.extend(self.collapsed_cell_border_commands(border_box, cb));
                     }
@@ -793,6 +999,9 @@ impl Painter {
                         let slot_box = Rect::new(border_box.x + slot.x, border_box.y, slot.width, border_box.height);
                         commands.extend(self.collapsed_cell_border_commands(slot_box, &slot.paint));
                     }
+                    if transform.is_some() {
+                        commands.push(PaintCommand::PopTransform);
+                    }
                 }
             }
         }
@@ -800,11 +1009,11 @@ impl Painter {
         commands.extend(inset_shadows);
 
         // Text runs don't carry an outline; the owning element does. The popup shares the select's
-        // node but isn't the select.
+        // node but isn't the select, and the border overlay shares the table's.
         if !hidden_cell
             && !matches!(
                 layout_element.context,
-                ElementContext::Text(_) | ElementContext::SelectPopup(_)
+                ElementContext::Text(_) | ElementContext::SelectPopup(_) | ElementContext::TableBorderOverlay(_)
             )
         {
             if let Some(cmd) = self.outline_command(layout_element, dom_node_id) {
@@ -836,13 +1045,10 @@ impl Painter {
         let border_box = RoundedRect::new(bb, radii.map(|(x, y)| Radius::new_double(x, y)));
 
         // The padding box's corners are the border box's, less the border on either side of them.
-        let [top, right, bottom, left] = [
-            border.top_width,
-            border.right_width,
-            border.bottom_width,
-            border.left_width,
-        ]
-        .map(f64::from);
+        // The border is the laid-out one: a collapsed table or cell has half the resolved border
+        // on each side, not its own `border-width`.
+        let edges = layout_element.box_model.border;
+        let (top, right, bottom, left) = (edges.top, edges.right, edges.bottom, edges.left);
         let padding_rect = Rect::new(
             bb.x + left,
             bb.y + top,
@@ -1055,25 +1261,17 @@ impl Painter {
         commands
     }
 
-    /// A native form control: the CSS chrome (background + border) with the widget's state on top,
-    /// composed from rectangles and shaped text.
+    /// A native form control's widget state, over its CSS chrome, composed from rectangles and
+    /// shaped text.
     fn form_control_commands(
         &self,
         fc: &ElementContextFormControl,
         layout_element: &LayoutElementNode,
         dom_node_id: NodeId,
     ) -> Vec<PaintCommand> {
-        let border_box = snap_to_pixels(layout_element.box_model.border_box);
         let content_box = layout_element.box_model.content_box;
         let blend = self.mix_blend_mode(dom_node_id);
         let mut commands = Vec::new();
-
-        let (bg_brush, _) = self.background_fill(dom_node_id, (border_box.width as f32, border_box.height as f32));
-        let chrome = Rectangle::new(border_box)
-            .with_background(bg_brush)
-            .with_blend_mode(blend);
-        let chrome = self.decorate_with_border_and_radius(dom_node_id, chrome);
-        commands.push(PaintCommand::rectangle(chrome));
 
         // Solid fill respecting the element's opacity.
         let fill = |c: Color| self.apply_opacity(dom_node_id, Brush::solid(c));
@@ -1627,16 +1825,12 @@ impl Painter {
         commands
     }
 
-    /// Apply the element's computed CSS border and border-radius to `r`. Shared by block,
-    /// image and SVG elements so replaced elements (`<img>`) get their borders too.
-    fn decorate_with_border_and_radius(&self, dom_node_id: NodeId, mut r: Rectangle) -> Rectangle {
-        let doc = &self.layer_list.layout_tree.render_tree.doc;
-
-        // Under collapse the cells paint every border of the table, whoever's border won
-        // each segment: the table, its rows, row groups and columns paint none of their own.
-        let element_style = doc.computed_style(dom_node_id);
-        if matches!(
-            element_style.declared_display(),
+    /// Under collapse the cells paint every border of the table, whoever's border won each
+    /// segment: the table, its rows, row groups and columns paint none of their own.
+    fn is_collapsed_table_part(&self, dom_node_id: NodeId) -> bool {
+        let style = self.layer_list.layout_tree.render_tree.doc.computed_style(dom_node_id);
+        matches!(
+            style.declared_display(),
             Some(
                 Display::Table
                     | Display::InlineTable
@@ -1647,10 +1841,18 @@ impl Painter {
                     | Display::TableColumn
                     | Display::TableColumnGroup
             )
-        ) && element_style.inherited.border_collapse == BorderCollapse::Collapse
-        {
+        ) && style.inherited.border_collapse == BorderCollapse::Collapse
+    }
+
+    /// Apply the element's computed CSS border and border-radius to `r`. Shared by block,
+    /// image and SVG elements so replaced elements (`<img>`) get their borders too.
+    fn decorate_with_border_and_radius(&self, dom_node_id: NodeId, mut r: Rectangle) -> Rectangle {
+        let doc = &self.layer_list.layout_tree.render_tree.doc;
+
+        if self.is_collapsed_table_part(dom_node_id) {
             return r;
         }
+        let element_style = doc.computed_style(dom_node_id);
 
         let css_border = &element_style.border;
         let border_top_width = css_border.top_width;
@@ -1834,35 +2036,130 @@ fn tiling(tile: &BackgroundTile, tile_size: (f32, f32), area: (f32, f32)) -> Til
     }
 }
 
-/// Resolves a raster background layer into a [`Tiling`], now that the border box is known.
-/// `space` and `round` tile like `repeat`.
-fn compute_bg_tiling(natural: (f32, f32), tile: &BackgroundTile, box_w: f32, box_h: f32) -> Option<Tiling> {
-    let (nw, nh) = natural;
-    if nw <= 0.0 || nh <= 0.0 || box_w <= 0.0 || box_h <= 0.0 {
-        return None;
-    }
-    let (tw, th) = used_bg_size(tile.size, Some(natural), (box_w, box_h));
-    if tw <= 0.0 || th <= 0.0 {
-        return None;
-    }
-    Some(tiling(tile, (tw, th), (box_w, box_h)))
+/// `tiling`, placed in `origin`, as an offset from the start of `clip`, the rect it is painted in.
+#[expect(clippy::cast_possible_truncation, reason = "paint geometry is f32")]
+fn tiling_in(mut tiling: Tiling, origin: Rect, clip: Rect) -> Tiling {
+    tiling.position.0 += (origin.x - clip.x) as f32;
+    tiling.position.1 += (origin.y - clip.y) as f32;
+    tiling
 }
 
-/// A gradient layer as the painter draws it: its stops placed along the line, and a tiling unless
-/// one tile would be the whole box anyway.
-fn gradient_layer(gradient: &CssLinearGradient, tile: &BackgroundTile, area: (f32, f32)) -> Option<Gradient> {
+/// Resolves a raster background layer into a [`Tiling`], now that the box is known: sized and
+/// placed in `origin`, painted in `clip`. `space` and `round` tile like `repeat`. `None` when
+/// the image has no natural size, so it is stretched over `clip`; `Some(None)` when its tile is
+/// empty, so nothing is painted. An empty `origin` still places a tile: a `height: 0` box with a
+/// border shows its image in the border (css-backgrounds-3 §3.9).
+#[expect(clippy::cast_possible_truncation, reason = "paint geometry is f32")]
+fn compute_bg_tiling(natural: (f32, f32), tile: &BackgroundTile, origin: Rect, clip: Rect) -> Option<Option<Tiling>> {
+    let (nw, nh) = natural;
+    if nw <= 0.0 || nh <= 0.0 {
+        return None;
+    }
+    let (box_w, box_h) = (origin.width as f32, origin.height as f32);
+    let (tw, th) = used_bg_size(tile.size, Some(natural), (box_w, box_h));
+    if tw <= 0.0 || th <= 0.0 {
+        return Some(None);
+    }
+    Some(Some(tiling_in(tiling(tile, (tw, th), (box_w, box_h)), origin, clip)))
+}
+
+/// A gradient layer as the painter draws it: its stops placed along the line, and a tiling, sized
+/// and placed in `origin` and painted in `clip`, unless one tile would be the whole of `clip`
+/// anyway.
+#[expect(clippy::cast_possible_truncation, reason = "paint geometry is f32")]
+fn gradient_layer(gradient: &CssLinearGradient, tile: &BackgroundTile, origin: Rect, clip: Rect) -> Option<Gradient> {
     let stops = gradient_stops(gradient);
     if stops.len() < 2 {
         return None;
     }
+    let area = (origin.width as f32, origin.height as f32);
     let (tw, th) = used_bg_size(tile.size, None, area);
-    let placed = (tw > 0.0 && th > 0.0).then(|| tiling(tile, (tw, th), area));
-    let fills_the_box = |t: &Tiling| t.tile_size == area && t.position == (0.0, 0.0);
+    let placed = (tw > 0.0 && th > 0.0).then(|| tiling_in(tiling(tile, (tw, th), area), origin, clip));
+    let clip_size = (clip.width as f32, clip.height as f32);
+    let fills_the_box = |t: &Tiling| t.tile_size == clip_size && t.position == (0.0, 0.0);
     Some(Gradient::Linear(LinearGradient {
         angle_deg: gradient.angle_deg,
         stops,
         tiling: placed.filter(|t| !fills_the_box(t)),
     }))
+}
+
+/// A gradient `background-image` layer, ready to paint over `area`, its clip box.
+struct GradientLayer {
+    area: Rect,
+    gradient: Gradient,
+    /// Listed before the `url()` layer, so painted over its image (css-backgrounds-3 §2.1).
+    above_image: bool,
+}
+
+/// The three boxes `background-origin` and `background-clip` choose from. As clip areas they are
+/// snapped to device pixels edge by edge, as the boxes painted beside them are. As positioning
+/// areas they are the snapped border box less the unsnapped border and padding, so an image
+/// placed against the border edge from inside lands on it.
+#[derive(Clone, Copy)]
+struct BackgroundAreas {
+    border: Rect,
+    padding: Rect,
+    content: Rect,
+    padding_origin: Rect,
+    content_origin: Rect,
+}
+
+impl BackgroundAreas {
+    /// An element's boxes. A collapsed cell's border is its half of each collapsed border, and a
+    /// collapsed table's the outer half of its own, so their padding boxes are inside those.
+    fn of(element: &LayoutElementNode) -> Self {
+        let bm = &element.box_model;
+        let border = snap_to_pixels(bm.border_box);
+        let from_border = |inner: Rect| {
+            let left = inner.x - bm.border_box.x;
+            let top = inner.y - bm.border_box.y;
+            let right = (bm.border_box.x + bm.border_box.width) - (inner.x + inner.width);
+            let bottom = (bm.border_box.y + bm.border_box.height) - (inner.y + inner.height);
+            Rect::new(
+                border.x + left,
+                border.y + top,
+                (border.width - left - right).max(0.0),
+                (border.height - top - bottom).max(0.0),
+            )
+        };
+        Self {
+            border,
+            padding: snap_to_pixels(bm.padding_box),
+            content: snap_to_pixels(bm.content_box),
+            padding_origin: from_border(bm.padding_box),
+            content_origin: from_border(bm.content_box),
+        }
+    }
+
+    /// One rect for all three, for a box that has no border or padding to place by.
+    fn uniform(area: Rect) -> Self {
+        Self {
+            border: area,
+            padding: area,
+            content: area,
+            padding_origin: area,
+            content_origin: area,
+        }
+    }
+
+    /// The painting area `which` names.
+    fn clip(&self, which: BackgroundBox) -> Rect {
+        match which {
+            BackgroundBox::BorderBox => self.border,
+            BackgroundBox::PaddingBox => self.padding,
+            BackgroundBox::ContentBox => self.content,
+        }
+    }
+
+    /// The positioning area `which` names.
+    fn origin(&self, which: BackgroundBox) -> Rect {
+        match which {
+            BackgroundBox::BorderBox => self.border,
+            BackgroundBox::PaddingBox => self.padding_origin,
+            BackgroundBox::ContentBox => self.content_origin,
+        }
+    }
 }
 
 /// A gradient's stops with every position settled (css-images-3 §3.5.3): the first at 0 and the
