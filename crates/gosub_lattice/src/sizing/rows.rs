@@ -23,6 +23,8 @@ use crate::TableTree;
 ///
 /// Every measured content height is recorded in `content_heights`, keyed by
 /// cell node - `place_cell` uses it to resolve `vertical-align`.
+///
+/// `cell_padding` holds each cell's padding, percentages resolved.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_row_heights<T: TableTree>(
     tree: &mut T,
@@ -30,6 +32,7 @@ pub fn compute_row_heights<T: TableTree>(
     col_widths: &[f64],
     spacing_x: f64,
     spacing_y: f64,
+    cell_padding: &HashMap<T::NodeId, BoxEdges>,
     content_heights: &mut HashMap<T::NodeId, f64>,
     collapsed_borders: &HashMap<T::NodeId, CollapsedBorders>,
     baseline_shifts: &mut HashMap<T::NodeId, f64>,
@@ -55,7 +58,7 @@ pub fn compute_row_heights<T: TableTree>(
             continue;
         }
 
-        let (content_h, cell_h) = measure_cell(tree, cell, col_widths, spacing_x, collapsed_borders);
+        let (content_h, cell_h) = measure_cell(tree, cell, col_widths, spacing_x, cell_padding, collapsed_borders);
         content_heights.insert(cell.node, content_h);
         measured.push((cell, cell_h));
 
@@ -86,7 +89,7 @@ pub fn compute_row_heights<T: TableTree>(
     spanning.sort_by_key(|c| c.rowspan);
 
     for cell in spanning {
-        let (content_h, cell_h) = measure_cell(tree, cell, col_widths, spacing_x, collapsed_borders);
+        let (content_h, cell_h) = measure_cell(tree, cell, col_widths, spacing_x, cell_padding, collapsed_borders);
         content_heights.insert(cell.node, content_h);
 
         let span = cell.row..(cell.row + cell.rowspan).min(heights.len());
@@ -114,10 +117,11 @@ fn measure_cell<T: TableTree>(
     cell: &PlacedCell<T::NodeId>,
     col_widths: &[f64],
     spacing_x: f64,
+    cell_padding: &HashMap<T::NodeId, BoxEdges>,
     collapsed_borders: &HashMap<T::NodeId, CollapsedBorders>,
 ) -> (f64, f64) {
     let border = effective_border(tree, cell.node, collapsed_borders);
-    let padding = read_padding(tree, cell.node);
+    let padding = cell_padding.get(&cell.node).copied().unwrap_or_default();
 
     // Inner width available to the cell's children: the spanned columns plus
     // the gutters a colspan cell runs across, minus the cell's own edges.
@@ -189,6 +193,8 @@ pub(crate) fn read_margin_against<T: TableTree>(tree: &T, node: T::NodeId, basis
     }
 }
 
+/// The padding of `node` with percentages as zero, as they are in an intrinsic width: the width
+/// they would resolve against depends on it (css-sizing-3 section 5.2.1).
 pub(crate) fn read_padding<T: TableTree>(tree: &T, node: T::NodeId) -> BoxEdges {
     BoxEdges {
         top: tree.css_length(node, CssProp::PaddingTop).px_or(0.0),

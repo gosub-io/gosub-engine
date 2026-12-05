@@ -148,6 +148,13 @@ impl<T: HeapSize> HeapSize for Vec<T> {
     }
 }
 
+impl<T: HeapSize> HeapSize for Box<T> {
+    fn heap_size(&self, walk: &mut Walk) {
+        walk.bytes(size_of::<T>());
+        (**self).heap_size(walk);
+    }
+}
+
 impl<T: HeapSize> HeapSize for Box<[T]> {
     fn heap_size(&self, walk: &mut Walk) {
         walk.bytes(self.len() * size_of::<T>());
@@ -483,5 +490,15 @@ mod tests {
         let mut walk = Walk::new();
         text.heap_size(&mut walk);
         assert_eq!(walk.owned(), 64);
+    }
+
+    #[test]
+    fn a_box_counts_its_own_allocation_and_what_it_owns() {
+        let group = Box::new(Group {
+            values: Vec::with_capacity(10),
+        });
+        let mut walk = Walk::new();
+        group.heap_size(&mut walk);
+        assert_eq!(walk.owned(), size_of::<Group>() + 10 * size_of::<u32>());
     }
 }

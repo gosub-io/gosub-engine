@@ -56,7 +56,8 @@ impl PageInput {
         let chosen = host.interaction_snapshot().selected_option::<H::Config>(&doc, select);
         let chosen_row = rows.iter().find(|(n, _)| Some(*n) == chosen).map(|(_, row)| *row);
         let total_rows = rows.last().map_or(0, |(_, r)| r + 1);
-        let anchor = control_anchor(host.layer_list().as_deref(), select).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let anchor =
+            control_anchor(host.layer_list().as_deref(), select).map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |(r, _)| r);
         let (_, visible) = popup_placement(anchor, viewport, total_rows);
         let first_row = chosen_row.map_or(0, |r| {
             r.saturating_sub(visible / 2).min(total_rows.saturating_sub(visible))

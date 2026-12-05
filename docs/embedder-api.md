@@ -68,6 +68,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `Reload { ignore_cache }` | Always refetches, fragment or not. |
 | `CancelNavigation` | |
 | `GoBack` / `GoForward { entry }` / `GoToHistoryEntry { entry }` | History is a tree rather than a stack. `GoForward { None }` takes the most recently visited child. Entry ids come from `NavigationEvent::HistoryChanged`. |
+| `RestoreHistory { history }` | Replace the tab's history with one saved from `tab.history()` and load its current entry at its saved scroll offset. Entries that answer a POST stay in the tree but are not loaded again; back and forward pass them by. |
 | `RenderDownload { offer }` | Load a pending `DownloadRequested` offer as the page instead of saving it - the override for a misclassified response. Wrapped by `tab.render_download(offer)`. |
 | `StartDownload { id, url, target_path, offer }` | `id` is minted by you. With `offer` set, the already-captured body is moved into place and the URL is never re-requested; an offer no longer pending fails rather than fetching. With `offer: None` (save-link-as), `url` is fetched. |
 | `CloseTab` | |
@@ -83,6 +84,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `MouseScroll { delta_x, delta_y, precise }` | A delta; the engine decides where it lands. A `precise` delta (trackpad, pixel-exact) lands at once; a wheel notch animates. |
 | `KeyDown` / `KeyUp { key, code, modifiers }` | `key` is a `String`; see [Rough edges](#rough-edges). |
 | `QueryHitTest { x, y, token }` | `token` is minted by you and echoed back in `HitTestResult`. The input for a native context menu. |
+| `FetchSource { url, token, reload }` | Fetch `url` for a source view, as the user's own navigation to it would be (cookies, cache), without touching the tab's page or history. `token` is minted by you, unique per tab, and echoed back in `SourceFetched`; subscribe to events before sending. `reload` is `None` for a first look, `Some(ignore_cache)` as for `Reload`. http(s), `file:` and `data:` only. |
 | `TextInput { text }` | Committed text for the focused control: IME output, or the clipboard contents in answer to `PasteRequested`. The only text-input path; there is no per-character command. |
 | `PickerChanged { value }` / `PickerClosed` | Answer `PickerRequested`: the platform picker's value as it moves (sanitised to the control's own form on arrival), and its close. |
 | **Not yet implemented** | |
@@ -114,7 +116,9 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `TitleChanged { title }` | `<title>` parsed, or a renderer process reported one. `tab.title()` mirrors it. |
 | `ClipboardWrite { text }` / `PasteRequested` | A text control copied or cut `text`: put it on the clipboard. A paste wants the clipboard back as `TextInput`. |
 | `PickerRequested { kind, x, y, width, height, value, min, max, step }` | A colour, date, time, `datetime-local`, month or week input was activated. The engine draws no picker: open the platform's over the control's box (the page's CSS px, like pointer input; see [mobile viewport](#mobile-viewport) for scaling it to the screen) and answer with `PickerChanged` / `PickerClosed`. |
+| `FormInvalid { x, y, width, height, message }` | A submit was stopped: a control fails its constraints (`required`, `pattern`, `min`/`max`/`step`, lengths, email/URL syntax). Nothing is navigated and the control has the focus (`FocusChanged` comes first). A control off screen is brought on screen first: scrolled to, or zoomed in, panned to (`VisualViewportChanged`). Show `message` in a bubble at the box, which is the part of the control's border box on screen, not the whole box (same space as `PickerRequested`'s). When no invalid control is rendered and visible (`display: none`, `visibility: hidden`), the submit is stopped without this event and without `FocusChanged`. |
 | `HitTestResult { token, hit }` | Answers `QueryHitTest` with the same token. |
+| `SourceFetched { token, result }` | Answers `FetchSource` with the same token: the status and decoded body of the final response (an error status too), or `Err` for an address that cannot be fetched, an http(s) body over `net.document.max_bytes`, another scheme, a refused `file:` or a failed request. |
 | `FavIconChanged { favicon }` | Raw bytes as served (ICO/PNG/SVG); decode them yourself. Emitted once per committed navigation, and not at all when there is no reachable icon, so keep your placeholder. |
 | `PageScaleChanged { layout_width, layout_height, scale, min_scale, max_scale, user_scalable }` | The page is laid out at another size than the screen you set, and shown at `scale`. Only with [mobile viewport](#mobile-viewport) handling on. |
 | `VisualViewportChanged { scale, offset_x, offset_y, width, height }` | A pinch zoom or a pan while zoomed in moved the part of the page on screen. See [mobile viewport](#mobile-viewport). |
@@ -260,7 +264,7 @@ On a phone, a page written for a desktop window would be squeezed into the scree
 
 -   Draw the frame scaled into your screen rect. It covers the layout viewport, or, on backends that composite GPU tiles, the screen at the scale from `SetDisplayScale`, which you then show pixel for pixel.
 -   Send pointer and touch positions and scroll deltas in screen CSS px, as without mobile handling. The tab maps them into the page itself.
--   Positions the tab reports, such as `PickerRequested`'s box, are layout-viewport CSS px. Unzoomed they are on screen at `scale` times that; zoomed in, see below.
+-   Positions the tab reports, such as `PickerRequested`'s and `FormInvalid`'s boxes, are layout-viewport CSS px. Unzoomed they are on screen at `scale` times that; zoomed in, see below.
 -   Set `DEVICE_PIXEL_RATIO` to `ceil(display scale × scale)`, or the tab rasterizes far more pixels than the screen shows, then send `ResumeDrawing` so it redraws at the new ratio.
 
 A page starts at the scale that fits its width to the screen. On backends that composite GPU tiles the user can then zoom in, between that scale and `max_scale`, unless the page says `user-scalable=no`. Send `PinchZoom` once per frame of a two-finger gesture, with the fingers' midpoint and how much their distance changed since the last step. The tab zooms about that point and answers with `VisualViewportChanged`: the visual viewport, the part of the layout viewport now on screen, at `scale` screen px per page px and at `offset_x`, `offset_y` inside the layout viewport. A position the tab reports is then on screen at `(x - offset_x) × scale`, `(y - offset_y) × scale`. Zoomed in, a swipe moves the visual viewport first, and scrolls the layout viewport only once it reaches its edge, so `position: fixed` content stays with the layout viewport, as in other mobile browsers. While the scale moves, the frame shows the page stretched; once a pinch has held still for a moment the tab draws it again at the new scale, sharp, with no further command. A navigation, a rotation or a new layout viewport starts over unzoomed.
@@ -278,6 +282,7 @@ tab.url()             // Option<Url>, None before the first commit
 tab.title()           // String, empty until the document supplies one
 tab.can_go_back()     // bool
 tab.can_go_forward()  // bool
+tab.history()         // History, with the shown page's scroll offset as it is now
 ```
 
 Every tab-scoped event - `Navigation`, `Redraw`, the input feedback and download events, `TabCreated`/`TabClosed`/`TabCrashed` - carries a `TabId`; `zone.tab(id)` turns one back into a `TabHandle`, so a shell does not need its own id-to-handle map. `EngineStarted` and the zone events do not.

@@ -950,6 +950,48 @@ mod rendertree_from_engine {
         assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
     }
 
+    /// A box in a layer of its own (positioned) gets the tiles its shadow reaches too: the layer
+    /// is tiled over what its elements paint, not only over their boxes.
+    #[test]
+    fn a_positioned_boxs_shadow_reaches_its_tiles() {
+        use crate::common::geo::Dimension;
+        use crate::layering::layer::LayerList;
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout;
+        use crate::tiler::TileList;
+
+        let html = r#"<html><body style="margin: 0">
+          <div id="card" style="position: absolute; top: 100px; width: 100px; height: 100px; box-shadow: 0 80px red"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
+        let card_node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), "card").expect("card");
+        let mut render_tree = RenderTree::new(adapter);
+        render_tree.parse().expect("render tree");
+        let layout_tree = TaffyLayouter::new().layout(render_tree, Some(Dimension::new(800.0, 600.0)), 1.0);
+        let card = layout_tree
+            .arena
+            .values()
+            .find(|el| el.dom_node_id == card_node)
+            .map(|el| el.id)
+            .expect("the card is laid out");
+
+        // The box ends at 200px, in the first 256px row; its shadow reaches 280px.
+        let mut tile_list = TileList::from_arc(
+            Arc::new(LayerList::new(Arc::new(layout_tree))),
+            Dimension::new(256.0, 256.0),
+        );
+        tile_list.generate();
+        let rows: std::collections::BTreeSet<_> = tile_list
+            .get_tiles_for_element(card)
+            .into_iter()
+            .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
+            .collect();
+        assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
+    }
+
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on
     /// `<html>` reaches every element and a nested one overrides it.
     #[test]
@@ -1167,7 +1209,30 @@ mod rendertree_from_engine {
             .expect("laid out")
             .box_model
             .border_box;
-        assert_eq!((root.width, root.height), (300.0, 320.0), "both blocks on one line");
+        // One line: 300px of blocks on the baseline, the strut's descent below them (CSS 2
+        // §10.8.1), and the border. The descent is what an empty inline-block on its baseline
+        // leaves of a line.
+        let (layers, [line, mark]) = crate::tests::overflow_clip::lay_out(
+            r#"<html><body style="margin: 0"><div id="line"><span id="mark" style="display: inline-block"></span></div></body></html>"#,
+            ["line", "mark"],
+        );
+        let border_box = |id| {
+            layers
+                .layout_tree
+                .get_node_by_id(id)
+                .expect("laid out")
+                .box_model
+                .border_box
+        };
+        let descent = border_box(line).height - border_box(mark).y;
+        assert!(descent > 0.0, "the strut has a descent, got {descent}");
+        assert_eq!(root.width, 300.0);
+        assert!(
+            (root.height - (320.0 + descent)).abs() < 0.5,
+            "both blocks on one line, {} tall, got {}",
+            320.0 + descent,
+            root.height
+        );
     }
 
     /// `position: relative` moves a caption, a row (with its cells) and a cell (with its content)
@@ -2334,13 +2399,14 @@ mod rendertree_from_engine {
     struct DiskSheets;
 
     impl gosub_html5::parser::StylesheetSource for DiskSheets {
-        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+        fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
             urls.iter()
                 .map(|url| {
                     url::Url::parse(url)
                         .ok()
                         .and_then(|url| url.to_file_path().ok())
                         .and_then(|path| std::fs::read(path).ok())
+                        .map(|bytes| (url.clone(), bytes))
                 })
                 .collect()
         }
@@ -4232,6 +4298,167 @@ mod rendertree_from_engine {
         assert!((size.height - 3100.0).abs() < 1.0, "page height {}", size.height);
     }
 
+    /// A scaled or rotated box grows the page by where it shows: the bounding box of its corners.
+    #[test]
+    fn a_scaled_or_rotated_box_grows_the_page_where_it_shows() {
+        for (transform, height) in [("scale(10)", 1000.0), ("rotate(90deg)", 800.0)] {
+            let size = page_size(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="width:800px;height:100px;transform-origin:0 0;transform:{transform}"></div>
+                </body></html>"#
+            ));
+            assert!(
+                (size.height - height).abs() < 1.0,
+                "{transform}: page height {}",
+                size.height
+            );
+        }
+    }
+
+    /// A box that clips one axis clips its subtree on that axis in its own coordinates: turned a
+    /// quarter, `overflow-x: clip` cuts what would reach down the page, and `overflow-y: clip`
+    /// lets a wide child reach down it.
+    #[test]
+    fn a_one_axis_clip_turns_with_its_box() {
+        let size = |overflow: &str| {
+            page_size(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="width:100px;height:100px;{overflow};transform:rotate(90deg)">
+                        <div style="width:3000px;height:10px"></div>
+                    </div>
+                </body></html>"#
+            ))
+        };
+        let clip_x = size("overflow-x:clip");
+        assert!((clip_x.height - 100.0).abs() < 1.0, "overflow-x: clip -> {clip_x:?}");
+        let clip_y = size("overflow-y:clip");
+        assert!(clip_y.height > 2000.0, "overflow-y: clip -> {clip_y:?}");
+        let none = size("overflow:visible");
+        assert!(none.height > 2000.0, "no clip -> {none:?}");
+    }
+
+    /// A box wholly past a one-axis clip reaches the clip's edge on that axis and no further, and
+    /// still counts on the other axis; turned or moved with its clip, the same in the clip's
+    /// coordinates.
+    #[test]
+    fn a_box_past_a_one_axis_clip_stops_at_its_edge() {
+        let rows = [
+            (
+                r#"<div style="width:100px;height:100px;overflow-y:clip"><div style="height:5000px"></div><div style="width:10px;height:10px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            (
+                r#"<div style="width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:3000px"></div></div>"#,
+                (800.0, 3000.0),
+            ),
+            (
+                r#"<div style="width:100px;height:50px;overflow-x:clip;position:relative"><div style="position:absolute;left:3000px;top:0;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip"><div style="height:50px;overflow-y:clip"><div style="margin-left:2000px;margin-top:4000px;width:50px;height:50px"></div></div></div>"#,
+                (800.0, 4100.0),
+            ),
+            (
+                r#"<div style="margin-left:1500px;width:100px;overflow-x:clip"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (1600.0, 50.0),
+            ),
+            (
+                r#"<div style="width:0;height:10px;overflow-x:clip;position:relative"><div style="position:absolute;top:3000px;width:10px;height:10px"></div></div>"#,
+                (800.0, 3010.0),
+            ),
+            // A clipping box with no area adds nothing itself, nor does its clip's edge.
+            (
+                r#"<div style="margin-left:2000px;width:0;overflow-x:clip"><div style="width:100px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="margin-left:2000px;width:100px;height:0;overflow-x:clip"><div style="margin-left:3000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="position:absolute;left:2000px;top:0;width:0;height:10px;overflow-x:clip"><div style="width:100px;height:50px"></div></div>"#,
+                (800.0, 50.0),
+            ),
+            (
+                r#"<div style="position:absolute;top:3000px;left:0;width:100px;height:0;overflow-y:clip"><div style="width:50px;height:50px"></div></div>"#,
+                (800.0, 0.0),
+            ),
+            (
+                r#"<div style="position:absolute;left:1000px;top:0;width:0;overflow-x:clip"><div style="width:300px;height:2000px"></div></div>"#,
+                (800.0, 2000.0),
+            ),
+            // What it does not clip off still counts: the child shows at x 2000..2100. Base took
+            // nothing on the clipped axis and gave 800 x 50.
+            (
+                r#"<div style="margin-left:2000px;width:100px;height:0;overflow-x:clip"><div style="height:50px"></div></div>"#,
+                (2100.0, 50.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip;transform:rotate(90deg)"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            (
+                r#"<div style="width:100px;height:100px;overflow-x:clip;transform:translateX(10px)"><div style="margin-left:2000px;width:50px;height:50px"></div></div>"#,
+                (800.0, 100.0),
+            ),
+            // The wide child below the clip reaches along the clip, which the turn stands upright.
+            (
+                r#"<div style="width:100px;height:100px;overflow-y:clip;transform:rotate(90deg)"><div style="height:200px"></div><div style="width:3000px;height:10px"></div></div>"#,
+                (800.0, 3000.0),
+            ),
+        ];
+        for (body, (width, height)) in rows {
+            let size = page_size(&format!(r#"<html><body style="margin:0">{body}</body></html>"#));
+            assert!(
+                (size.width - width).abs() < 1.0 && (size.height - height).abs() < 1.0,
+                "{body}: {size:?}"
+            );
+        }
+    }
+
+    /// The root's own transform moves the page.
+    #[test]
+    fn a_transformed_root_moves_the_page() {
+        let size = page_size(
+            r#"<html style="height:1000px;transform:translateY(300px)"><body style="margin:0;height:100px"></body></html>"#,
+        );
+        assert!((size.height - 1300.0).abs() < 1.0, "page height {}", size.height);
+    }
+
+    /// Two turns that cancel out leave the box where it was: the page is not grown by the
+    /// bounding box of a bounding box.
+    #[test]
+    fn nested_turns_that_cancel_grow_the_page_by_the_box() {
+        // Turned -45deg about (1050, 50), then 45deg about (1050, 0): moved by (-35.36, -14.64).
+        let size = page_size(
+            r#"<html><body style="margin:0">
+                <div style="margin-left:1000px;width:100px;height:0;transform:rotate(45deg)">
+                    <div style="width:100px;height:100px;transform:rotate(-45deg)"></div>
+                </div>
+            </body></html>"#,
+        );
+        assert!((size.width - 1064.64).abs() < 1.0, "page width {}", size.width);
+    }
+
+    /// A collapsed table is one box laid out as two elements (its grid and its border overlay):
+    /// its transform counts once.
+    #[test]
+    fn a_transformed_collapsed_table_grows_the_page_once() {
+        let size = page_size(
+            r#"<html><body style="margin:0">
+                <table style="border-collapse:collapse;transform:scale(2);transform-origin:0 0">
+                    <tr><td style="height:100px;padding:0">x</td></tr>
+                </table>
+            </body></html>"#,
+        );
+        assert!((size.height - 200.0).abs() < 1.0, "page height {}", size.height);
+    }
+
     /// A box that clips on one axis clips only that one: under `overflow-x: clip` a tall child
     /// still makes the page taller, though not wider.
     #[test]
@@ -4929,20 +5156,25 @@ mod rendertree_from_engine {
     /// Lay `html` out in an 800x600 viewport and return the border box of each element whose
     /// `id` is in `ids`, in that order.
     fn border_boxes(html: &str, ids: &[&str]) -> Vec<crate::common::geo::Rect> {
-        use crate::common::geo::Dimension;
+        let viewport = crate::common::geo::Dimension {
+            width: 800.0,
+            height: 600.0,
+        };
+        border_boxes_in(html, ids, Some(viewport))
+    }
+
+    /// [`border_boxes`] in `viewport`, or without one.
+    fn border_boxes_in(
+        html: &str,
+        ids: &[&str],
+        viewport: Option<crate::common::geo::Dimension>,
+    ) -> Vec<crate::common::geo::Rect> {
         use crate::layouter::taffy::TaffyLayouter;
         use crate::layouter::CanLayout as _;
 
         let rt = parse_to_rendertree(html);
         let doc = rt.doc.clone();
-        let tree = TaffyLayouter::new().layout(
-            rt,
-            Some(Dimension {
-                width: 800.0,
-                height: 600.0,
-            }),
-            1.0,
-        );
+        let tree = TaffyLayouter::new().layout(rt, viewport, 1.0);
         ids.iter()
             .map(|id| {
                 tree.arena
@@ -5043,6 +5275,940 @@ mod rendertree_from_engine {
             "content wider than max-width keeps it, got {content:?}"
         );
         assert_eq!(empty.width, 100.0, "min-width floors a table with no rows too");
+    }
+
+    /// `min-height` floors a table's height and `max-height` caps its specified height, never
+    /// below the rows; the minimum wins over the maximum (CSS 2 §10.7, css-tables-3 §3.10.1). The
+    /// user-agent sheet makes a table `border-box`, so its border and padding are inside them.
+    #[test]
+    fn min_and_max_height_clamp_a_table() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; border: 1px solid; padding: 5px; }
+            td { padding: 0; }
+            td div { width: 10px; height: 5px; }
+          </style></head><body style="margin: 0">
+          <table id="min" style="min-height: 312px"><tr><td><div></div></td></tr></table>
+          <table id="cap" style="height: 200px; max-height: 100px"><tr><td><div></div></td></tr></table>
+          <table id="content" style="max-height: 0"><tr><td><div></div></td></tr></table>
+          <table id="wins" style="min-height: 80px; max-height: 40px"><tr><td><div></div></td></tr></table>
+          <table id="contentbox" style="box-sizing: content-box; min-height: 50px"><tr><td><div></div></td></tr></table>
+          <table id="collapse" style="border-collapse: collapse; padding: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          <table id="caption" style="min-height: 100px"><caption id="text">x</caption><tr><td><div></div></td></tr></table>
+          <table id="empty" style="min-height: 40px"></table>
+        </body></html>"#;
+        let ids = [
+            "min",
+            "cap",
+            "content",
+            "wins",
+            "contentbox",
+            "collapse",
+            "caption",
+            "text",
+            "empty",
+        ];
+        let [min, cap, content, wins, contentbox, collapse, caption, text, empty] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(min.height, 312.0, "min-height grows the table");
+        assert_eq!(cap.height, 100.0, "max-height caps a larger height");
+        assert_eq!(content.height, 17.0, "max-height cannot shrink the rows");
+        assert_eq!(wins.height, 80.0, "min-height wins over max-height");
+        assert_eq!(
+            contentbox.height, 62.0,
+            "content-box: 50px of grid inside 12px of edges"
+        );
+        assert_eq!(collapse.height, 100.0, "collapsed: the border halves are inside it");
+        assert_eq!(caption.height, 100.0, "the caption is outside the table box");
+        assert!(text.height > 0.0, "the caption keeps its own height, got {text:?}");
+        assert_eq!(empty.height, 40.0, "min-height floors a table with no rows too");
+    }
+
+    /// A percentage `height`, `min-height` or `max-height` on a table is of its containing block's
+    /// height when that does not depend on content, and counts as `auto` (`min-height` as 0,
+    /// `max-height` as `none`) when it does (CSS 2 §10.5, §10.7).
+    #[test]
+    fn a_tables_percentage_height_resolves_against_a_definite_containing_block() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 100px"><table id="empty" style="width: 100px; height: 100%; padding-bottom: 35px"></table></div>
+          <div style="height: 65px"><div id="div" style="display: table; width: 100px; height: 100%; padding-bottom: 35px"></div></div>
+          <div style="height: 200px"><table id="rows" style="height: 50%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 624px"><table id="min" style="min-height: 50%; max-height: 40px"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 300px"><div style="height: 50%"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></div></div>
+          <div><table id="auto" style="height: 100%; min-height: 50%"><tr><td><div></div></td></tr></table></div>
+          <div><table id="max" style="height: 200px; max-height: 50%"><tr><td><div></div></td></tr></table></div>
+        </body></html>"#;
+        let ids = ["empty", "div", "rows", "min", "chain", "auto", "max"];
+        let [empty, div, rows, min, chain, auto, max] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(empty.height, 100.0, "border-box: 100% of 100px, padding inside");
+        assert_eq!(div.height, 100.0, "content-box: 100% of 65px, padding outside");
+        assert_eq!(rows.height, 100.0, "50% of 200px");
+        assert_eq!(min.height, 312.0, "min-height 50% of 624px, over max-height");
+        assert_eq!(chain.height, 150.0, "through a percentage parent");
+        assert_eq!(auto.height, 20.0, "auto-height parent: the rows' height");
+        assert_eq!(max.height, 200.0, "max-height of an auto-height parent is none");
+    }
+
+    /// The box a table's percentage height is of: its parent's content box, after that parent's own
+    /// `box-sizing` and `max-height`.
+    #[test]
+    fn a_tables_percentage_height_is_of_its_containing_blocks_box() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 100px; padding: 20px; border: 5px solid"><table id="content" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="box-sizing: border-box; height: 100px; padding: 20px"><table id="sizing" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 100px; max-height: 50px"><table id="clamped" style="height: 100%"><tr><td><div></div></td></tr></table></div>
+          <div style="height: 300px"><div style="height: 50%; padding: 10px"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></div></div>
+        </body></html>"#;
+        let ids = ["content", "sizing", "clamped", "chain"];
+        let [content, sizing, clamped, chain] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            content.height, 100.0,
+            "the parent's content box, not its padding or border box"
+        );
+        assert_eq!(sizing.height, 60.0, "a border-box parent's content box");
+        assert_eq!(clamped.height, 50.0, "the parent's height after its max-height");
+        assert_eq!(chain.height, 150.0, "a padded percentage parent's content box");
+    }
+
+    /// An inline box around a table is not its containing block, and `height` does not apply to
+    /// it (CSS 2 §10.1, §10.5): the percentage is of the block around the inline.
+    #[test]
+    fn a_tables_percentage_height_skips_an_inline_parent() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 200px"><span><table id="block" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="height: 100px"><table id="inline" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="height: 100px"><div id="div" style="height: 50%"><table id="nested" style="height: 500%"><tr><td><div></div></td></tr></table></div></span></div>
+        </body></html>"#;
+        let [block, inline, div, nested] = border_boxes(html, &["block", "inline", "div", "nested"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(block.height, 100.0, "50% of the div around the span");
+        assert_eq!(inline.height, 20.0, "the span's height does not apply: auto");
+        assert_eq!(div.height, 20.0, "auto, as the block is");
+        assert_eq!(nested.height, 20.0, "auto, through the span");
+    }
+
+    /// An element with `display: contents` has no box to measure from, so the block around it
+    /// counts. A floated or absolutely positioned span, or one that is a flex or grid item, is a
+    /// block container whose own `height` the table's percentage is of (CSS 2 §9.7,
+    /// css-display-3 §2.7).
+    #[test]
+    fn a_tables_percentage_height_is_of_a_blockified_inline_parent() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div style="height: 200px"><div style="display: contents"><table id="contents" style="height: 50%"><tr><td><div></div></td></tr></table></div></div>
+          <div style="height: 200px"><span style="float: left; height: 100px"><table id="float" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div><span style="float: left; height: 100px"><table id="auto" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="height: 300px"><span style="float: left; height: 50%"><table id="chain" style="height: 100%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="position: relative; height: 200px"><span style="position: absolute; height: 100px"><table id="abs" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="display: flex; height: 200px"><span style="height: 100px"><table id="flex" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+          <div style="display: grid; height: 200px"><span style="height: 100px"><table id="grid" style="height: 50%"><tr><td><div></div></td></tr></table></span></div>
+        </body></html>"#;
+        let ids = ["contents", "float", "auto", "chain", "abs", "flex", "grid"];
+        let [contents, float, auto, chain, abs, flex, grid] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(contents.height, 100.0, "display: contents: 50% of the div around it");
+        assert_eq!(float.height, 50.0, "a floated span");
+        assert_eq!(auto.height, 50.0, "a floated span in an auto-height block");
+        assert_eq!(chain.height, 150.0, "a floated span's own percentage");
+        assert_eq!(abs.height, 50.0, "an absolutely positioned span");
+        assert_eq!(flex.height, 50.0, "a flex item");
+        assert_eq!(grid.height, 50.0, "a grid item");
+    }
+
+    /// An absolutely positioned table with a percentage height leaves its positioned ancestor as
+    /// tall as its in-flow content. Its percentage is not resolved in the table pass: the
+    /// ancestor's height there is still the one from before a sibling table was resized (here
+    /// 88 in the first pass, 80 once lattice collapses the borders).
+    #[test]
+    fn an_absolutely_positioned_percentage_table_leaves_its_ancestor_alone() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="margin: 0">
+          <div id="ancestor" style="position: relative">
+            <table style="border-collapse: collapse; border: 4px solid"><tr><td style="border: 30px solid"><div></div></td></tr></table>
+            <table style="position: absolute; top: 0; height: 100%"><tr><td><div></div></td></tr></table>
+          </div>
+        </body></html>"#;
+        let [ancestor] = border_boxes(html, &["ancestor"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(ancestor.height, 80.0);
+    }
+
+    /// After a table changes height, the block around it is as tall as its in-flow content: an
+    /// absolutely positioned or fixed child takes no room in it (CSS 2 §10.6.3). The collapsed
+    /// table here is 88px in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_out_of_flow_child_does_not_hold_up_a_block_after_a_table_resizes() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+          </style></head><body style="margin: 0">
+          <div id="min" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table id="t" style="position: absolute; top: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="height" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table style="position: absolute; top: 0; height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="div" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 100px; width: 10px"></div>
+          </div>
+          <div id="fixed" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <table style="position: fixed; top: 0; min-height: 100px"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="after" style="height: 5px"></div>
+          <div id="grows" class="p">
+            <table style="height: 100px"><caption><p style="margin: 0; height: 22px"></p></caption><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="flex" class="p" style="display: flex">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="grid" class="p" style="display: grid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="bottom" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="pinned" style="position: absolute; bottom: 0; height: 10px; width: 5px"></div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "min", "t", "height", "div", "fixed", "after", "grows", "flex", "grid", "bottom", "pinned",
+        ];
+        let [min, t, height, div, fixed, after, grows, flex, grid, bottom, pinned] = border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(t.height, 100.0, "the min-height table itself");
+        assert_eq!(min.height, 80.0, "beside an abspos min-height table");
+        assert_eq!(height.height, 80.0, "beside an abspos table with a height");
+        assert_eq!(div.height, 80.0, "beside an abspos div");
+        assert_eq!(fixed.height, 80.0, "beside a fixed table");
+        assert_eq!(after.y, 320.0, "what follows moves up with them");
+        assert_eq!(
+            grows.height, 122.0,
+            "a growing table is not hidden by a taller abspos child"
+        );
+        assert_eq!(flex.height, 80.0, "a flex container");
+        assert_eq!(grid.height, 80.0, "a grid container");
+        assert_eq!(pinned.y - bottom.y, 70.0, "a bottom: 0 child sits at the new bottom");
+    }
+
+    /// A block with a definite height keeps it when a table in it shrinks, also when a taller
+    /// absolutely positioned child no longer counts as its lowest child (CSS 2 §10.6.3, §10.5):
+    /// a fixed height, a percentage of one, an absolutely positioned box with a height, and one
+    /// holding an abspos child sized by its insets.
+    #[test]
+    fn a_definite_height_block_keeps_its_height_beside_an_out_of_flow_child() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="fixed" class="p" style="height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div>
+          <div id="outer" style="height: 400px"><div id="percent" class="p" style="height: 50%"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div></div>
+          <div class="p" style="height: 250px"><div id="abs" style="position: absolute; top: 0; height: 200px; width: 100px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div></div></div>
+          <div id="insets" class="p" style="height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table><div style="position: absolute; top: 0; bottom: 0; width: 5px"></div></div>
+        </body></html>"#;
+        let ids = ["fixed", "outer", "percent", "abs", "insets"];
+        let [fixed, outer, percent, abs, insets] = border_boxes(html, &ids)[..] else {
+            unreachable!()
+        };
+        assert_eq!(fixed.height, 200.0, "a fixed height");
+        assert_eq!(percent.height, 200.0, "a percentage of a fixed height");
+        assert_eq!(outer.height, 400.0, "and the block around it");
+        assert_eq!(abs.height, 200.0, "an absolutely positioned box with a height");
+        assert_eq!(insets.height, 200.0, "holding an abspos child sized by its insets");
+    }
+
+    /// An absolutely positioned or fixed box is out of the flow, so its later siblings stay where
+    /// they are when it grows or shrinks around a table (CSS 2 §9.6). The collapsed table here is
+    /// 88px in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_out_of_flow_box_that_resizes_does_not_move_its_siblings() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .p { position: relative; }
+            .abs { position: absolute; top: 0; width: 100px; }
+            .spacer { height: 200px; }
+            .next { height: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="tall" class="p">
+            <div id="wrapper" class="abs">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+              <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+            </div>
+            <div class="spacer"></div><div id="tall_next" class="next"></div>
+          </div>
+          <div id="shrinks" class="p">
+            <div class="abs"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            <div class="spacer"></div><div id="shrinks_next" class="next"></div>
+          </div>
+          <div id="fixed" class="p">
+            <div style="position: fixed; top: 0; width: 100px"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            <div class="spacer"></div><div id="fixed_next" class="next"></div>
+          </div>
+          <div id="static" class="p">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="static_abs" style="position: absolute; width: 5px; height: 5px"></div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "tall",
+            "wrapper",
+            "tall_next",
+            "shrinks",
+            "shrinks_next",
+            "fixed",
+            "fixed_next",
+            "static",
+            "static_abs",
+        ];
+        let [tall, wrapper, tall_next, shrinks, shrinks_next, fixed, fixed_next, static_, static_abs] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(wrapper.height, 80.0, "the wrapper shrinks with its table");
+        assert_eq!(tall_next.y - tall.y, 200.0, "a wrapper with a taller abspos child");
+        assert_eq!(shrinks_next.y - shrinks.y, 200.0, "an abspos wrapper");
+        assert_eq!(fixed_next.y - fixed.y, 200.0, "a fixed wrapper");
+        assert_eq!(
+            static_abs.y - static_.y,
+            80.0,
+            "an abspos box still moves with the table above it"
+        );
+    }
+
+    /// An ancestor that a table shrinks or grows in keeps to its `min-height` and `max-height`
+    /// (CSS 2 §10.7): it follows its content only between them. The collapsed table here is 88px
+    /// in the first pass and 80px once lattice collapses its borders.
+    #[test]
+    fn an_ancestor_a_table_resizes_in_keeps_its_min_and_max_height() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+          </style></head><body style="margin: 0">
+          <div id="abs" style="position: relative; min-height: 200px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="position: absolute; top: 0; height: 300px; width: 5px"></div>
+          </div>
+          <div id="min" style="min-height: 200px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="padded" style="min-height: 200px; padding: 10px 0">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="border_box" style="min-height: 200px; padding: 10px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="between" style="min-height: 84px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="low_min" style="min-height: 50px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="max" style="max-height: 60px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div style="height: 300px">
+            <div id="percent" style="min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div id="free">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+          <div id="next" style="height: 5px"></div>
+        </body></html>"#;
+        let ids = [
+            "abs",
+            "min",
+            "padded",
+            "border_box",
+            "between",
+            "low_min",
+            "max",
+            "percent",
+            "free",
+            "next",
+        ];
+        let [abs, min, padded, border_box, between, low_min, max, percent, free, next] = border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(abs.height, 200.0, "min-height, with a taller abspos child");
+        assert_eq!(min.height, 200.0, "min-height");
+        assert_eq!(padded.height, 220.0, "min-height with padding");
+        assert_eq!(border_box.height, 200.0, "min-height, border-box");
+        assert_eq!(between.height, 84.0, "shrinks down to its min-height");
+        assert_eq!(low_min.height, 80.0, "a min-height below its content");
+        assert_eq!(max.height, 60.0, "max-height");
+        assert_eq!(percent.height, 150.0, "a percentage min-height");
+        assert_eq!(free.height, 80.0, "no min or max");
+        assert_eq!(next.y, free.y + 80.0, "what follows moves with the boxes above it");
+    }
+
+    /// An absolutely positioned box with `height: auto` between a `top` and a `bottom` takes its
+    /// height from its containing block (CSS 2 §10.6.4), so in a containing block that keeps its
+    /// height it keeps its own when the table in it shrinks from 88px to 80px. One with only a
+    /// `top` shrinks with its table.
+    #[test]
+    fn an_inset_sized_abspos_box_keeps_its_height_when_its_table_resizes() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .cb { position: relative; height: 400px; }
+            .inset { position: absolute; top: 0; bottom: 200px; width: 100px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div class="cb"><div id="tall" class="inset">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+          </div></div>
+          <div class="cb"><div id="alone" class="inset">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div id="after" style="height: 5px"></div>
+          </div></div>
+          <div class="cb"><div id="padded" class="inset" style="padding: 10px 0; border: 5px solid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="border_box" class="inset" style="padding: 10px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="percent" class="inset" style="top: 10%; bottom: 40%">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="max" class="inset" style="max-height: 150px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div></div>
+          <div class="cb"><div id="nested" class="inset">
+            <div><table class="shrinks"><caption>c</caption><tr><td><div></div></td></tr></table></div>
+          </div></div>
+          <div class="cb"><div id="top_only" class="inset" style="bottom: auto">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+          </div></div>
+          <div id="fixed" style="position: fixed; top: 0; bottom: 400px; width: 100px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "tall",
+            "alone",
+            "after",
+            "padded",
+            "border_box",
+            "percent",
+            "max",
+            "nested",
+            "top_only",
+            "fixed",
+        ];
+        let [tall, alone, after, padded, border_box, percent, max, nested, top_only, fixed] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(tall.height, 200.0, "with a taller abspos child");
+        assert_eq!(alone.height, 200.0, "the table alone");
+        assert_eq!(after.y, alone.y + 80.0, "what follows the table in it moves");
+        assert_eq!(padded.height, 200.0, "padding and border");
+        assert_eq!(border_box.height, 200.0, "border-box");
+        assert_eq!(percent.height, 200.0, "percentage insets");
+        assert_eq!(max.height, 150.0, "max-height");
+        assert_eq!(nested.height, 200.0, "a table with a caption, one level down");
+        assert_eq!(top_only.height, 80.0, "only a top: shrinks to its table");
+        assert_eq!(fixed.height, 200.0, "fixed");
+    }
+
+    /// An absolutely positioned box between a `top` and a `bottom` follows its containing block
+    /// when a table resizes that block (CSS 2 §10.6.4), whatever the table in the box itself does.
+    /// The shrinking table goes from 88px to 80px, the growing one from 96px to 144px; most
+    /// containing blocks hold one of them and a 10px block.
+    #[test]
+    fn an_inset_sized_abspos_box_follows_its_containing_block_when_a_table_resizes_it() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .grows { border-collapse: collapse; }
+            .grows tr { height: 1in; }
+            .grows td { border-top: 1in solid; width: 50px; }
+            .cb { position: relative; }
+            .ten { height: 10px; }
+            .inset { position: absolute; top: 0; bottom: 0; width: 100px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="shrinks" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="tall" class="inset">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="margins" class="inset" style="top: 5px; bottom: 5px; margin: 2px 0; padding: 3px 0">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="percent" class="inset" style="top: 10%; bottom: 10%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="ten"></div>
+            <div id="min" class="inset" style="min-height: 95px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb" style="padding-bottom: 10px"><div>
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="grandparent" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div></div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div class="inset"><div id="nested" class="inset" style="bottom: 10px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div></div>
+          </div>
+          <div class="cb"><table class="grows"><tr><td></td></tr></table>
+            <div id="grows" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb" style="min-height: 200px"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="kept" class="inset"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="max_percent" class="inset" style="bottom: -20px; max-height: 100%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <div class="cb"><table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div id="max_half" class="inset" style="max-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div>
+          <table class="shrinks"><tr><td><div></div></td></tr></table>
+          <div id="fixed" style="position: fixed; top: 0; bottom: 400px; width: 100px">
+            <table class="grows"><tr><td></td></tr></table>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "shrinks",
+            "tall",
+            "margins",
+            "percent",
+            "min",
+            "grandparent",
+            "nested",
+            "grows",
+            "kept",
+            "max_percent",
+            "max_half",
+            "fixed",
+        ];
+        let [shrinks, tall, margins, percent, min, grandparent, nested, grows, kept, max_percent, max_half, fixed] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(shrinks.height, 90.0, "the containing block shrinks to 90px");
+        assert_eq!(tall.height, 90.0, "with a taller abspos child");
+        assert_eq!(margins.height, 76.0, "insets and margins come off");
+        assert_eq!(percent.height, 72.0, "percentage insets, of the new height");
+        assert_eq!(min.height, 95.0, "min-height");
+        assert_eq!(grandparent.height, 90.0, "the containing block is not the parent");
+        assert_eq!(nested.height, 70.0, "in another inset-sized box");
+        assert_eq!(grows.height, 144.0, "the containing block grows");
+        assert_eq!(kept.height, 200.0, "the containing block keeps its min-height");
+        assert_eq!(max_percent.height, 80.0, "a percentage max-height, of the new height");
+        assert_eq!(max_half.height, 40.0, "the same, below its insets");
+        assert_eq!(fixed.height, 200.0, "fixed, in a body that shrinks");
+    }
+
+    /// The content of an ancestor at its `max-height` or `min-height` ends at the margin edge of
+    /// its last in-flow child where that margin stays inside it, and at its border edge where the
+    /// margin collapses through the ancestor (CSS 2 §8.3.1, §10.6.3). After the table shrinks from
+    /// 88px to 80px, a table and a 10px block with a 40px bottom margin need 130px: a
+    /// `max-height: 120px` box stays at 120px. The growing table goes from 96px to 144px.
+    #[test]
+    fn an_ancestor_at_its_limit_keeps_its_last_childs_bottom_margin() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .grows { border-collapse: collapse; }
+            .grows tr { height: 1in; }
+            .grows td { border-top: 1in solid; width: 50px; }
+            .margin { height: 10px; margin-bottom: 40px; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+          </style></head><body style="margin: 0">
+          <div id="flow_root" style="display: flow-root; position: relative; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div><div class="tall"></div>
+          </div>
+          <div id="flow_root_next" style="height: 5px"></div>
+          <div id="alone" style="display: flow-root; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="collapses" style="max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="collapses_next" style="height: 5px"></div>
+          <div id="padded" style="max-height: 120px; padding-bottom: 5px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="bordered" style="max-height: 120px; border-bottom: 5px solid">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="border_box" style="display: flow-root; max-height: 130px; padding: 5px 0; box-sizing: border-box">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="overflow" style="overflow: hidden; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="nested" style="display: flow-root; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div><div class="margin"></div></div>
+          </div>
+          <div id="column" style="display: flex; flex-direction: column; max-height: 120px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="grows_min" style="min-height: 160px">
+            <table class="grows"><tr><td></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="fold" style="display: flow-root; max-height: 95px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="margin-bottom: 40px"><div style="margin-bottom: -40px"><div style="height: 10px; margin-bottom: 30px"></div></div></div>
+          </div>
+          <div id="child_min" style="display: flow-root; max-height: 120px">
+            <div style="min-height: 95px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div></div>
+          </div>
+          <div id="child_above_min" style="display: flow-root; max-height: 134px">
+            <div style="min-height: 60px"><table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div></div>
+          </div>
+          <div id="close_cap" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="close_cap_nested" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div><div class="margin"></div></div>
+          </div>
+          <div id="close_cap_padded" style="max-height: 134px; padding-bottom: 5px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="empty_last" style="display: flow-root; min-height: 150px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+            <div style="margin-top: 20px; margin-bottom: 30px"></div>
+          </div>
+          <div id="empty_wrapper_last" style="display: flow-root; max-height: 134px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table><div class="margin"></div>
+            <div><div style="margin-bottom: 30px"></div></div>
+          </div>
+          <div id="grows_max" style="display: flow-root; max-height: 140px">
+            <table class="grows"><tr><td></td></tr></table><div class="margin"></div>
+          </div>
+          <div id="percent" style="display: flow-root; max-height: 120px; width: 400px">
+            <table class="shrinks"><tr><td><div></div></td></tr></table>
+            <div style="height: 10px; margin-bottom: 10%"></div>
+          </div>
+          <div id="child_min_percent" style="display: flow-root; max-height: 120px; width: 400px">
+            <div style="min-height: 95px">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+              <div style="height: 10px; margin-bottom: 10%"></div>
+            </div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "flow_root",
+            "flow_root_next",
+            "alone",
+            "collapses",
+            "collapses_next",
+            "padded",
+            "bordered",
+            "border_box",
+            "overflow",
+            "nested",
+            "column",
+            "grows_min",
+            "fold",
+            "child_min",
+            "child_above_min",
+            "close_cap",
+            "close_cap_nested",
+            "close_cap_padded",
+            "empty_last",
+            "empty_wrapper_last",
+            "grows_max",
+            "percent",
+            "child_min_percent",
+        ];
+        let [flow_root, flow_root_next, alone, collapses, collapses_next, padded, bordered, border_box, overflow, nested, column, grows_min, fold, child_min, child_above_min, close_cap, close_cap_nested, close_cap_padded, empty_last, empty_wrapper_last, grows_max, percent, child_min_percent] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(flow_root.height, 120.0, "flow-root, with a taller abspos child");
+        assert_eq!(flow_root_next.y, flow_root.y + 120.0, "what follows does not move");
+        assert_eq!(alone.height, 120.0, "flow-root");
+        assert_eq!(collapses.height, 90.0, "the margin collapses through it");
+        assert_eq!(collapses_next.y, collapses.y + 130.0, "and stays below it");
+        assert_eq!(padded.height, 125.0, "bottom padding");
+        assert_eq!(bordered.height, 125.0, "bottom border");
+        assert_eq!(border_box.height, 130.0, "border-box");
+        assert_eq!(overflow.height, 120.0, "overflow: hidden");
+        assert_eq!(nested.height, 120.0, "a margin collapsed through a child");
+        assert_eq!(
+            column.height, 120.0,
+            "a flex column (with a cap closer to its content: GOS-637)"
+        );
+        assert_eq!(
+            grows_min.height, 160.0,
+            "the margin collapses through it, so it stays at its min-height"
+        );
+        assert_eq!(fold.height, 90.0, "margins of 40, -40 and 30 collapse to 0");
+        assert_eq!(
+            child_min.height, 95.0,
+            "a child that comes down to its min-height keeps the margin in"
+        );
+        assert_eq!(child_above_min.height, 130.0, "a child that stays above its min-height");
+        assert_eq!(close_cap.height, 130.0, "a cap between the old and new content height");
+        assert_eq!(
+            close_cap_nested.height, 130.0,
+            "the same, the margin collapsed through a child"
+        );
+        assert_eq!(close_cap_padded.height, 135.0, "the same, with bottom padding");
+        assert_eq!(
+            empty_last.height, 150.0,
+            "an empty last child the margins collapse through"
+        );
+        assert_eq!(empty_wrapper_last.height, 130.0, "the same, one level down");
+        assert_eq!(grows_max.height, 140.0, "grows to its max-height");
+        assert_eq!(percent.height, 120.0, "a percentage margin, of the width");
+        assert_eq!(
+            child_min_percent.height, 95.0,
+            "the same, on a child that comes down to its min-height"
+        );
+    }
+
+    /// A percentage `min-height` or `max-height` is of its containing block's used height, which
+    /// that block's own `min-height` and `max-height` bound, percentages included (CSS 2 §10.7).
+    /// The `height: 300px; max-height: 50%` block in a 400px one is 200px tall, so a
+    /// `min-height: 50%` box in it with the shrinking table (88px to 80px) stays at 100px.
+    #[test]
+    fn a_percentage_limit_is_of_the_containing_blocks_bounded_height() {
+        let html = r#"<html><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+            .shrinks { border-collapse: collapse; border: 4px solid; }
+            .shrinks td { border: 30px solid; }
+            .tall { position: absolute; top: 0; height: 300px; width: 5px; }
+            .outer { height: 400px; }
+          </style></head><body style="margin: 0">
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="max" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="alone" style="min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; min-height: 80%">
+            <div id="min" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%; padding: 10px 0; box-sizing: border-box">
+            <div id="border_box" style="position: relative; min-height: 50%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <div id="capped" style="position: relative; max-height: 25%">
+              <table class="shrinks"><tr><td><div></div></td></tr></table><div class="tall"></div>
+            </div>
+          </div></div>
+          <div class="outer"><div style="height: 300px; max-height: 50%">
+            <span id="inline_block" style="display: inline-block; height: 50%; width: 5px"></span>
+          </div></div>
+          <div style="position: relative; height: 380px; padding: 10px 0">
+            <div style="position: absolute; top: 0; height: 100%; max-height: 50%; width: 100px">
+              <div id="abspos" style="min-height: 50%"><table class="shrinks"><tr><td><div></div></td></tr></table></div>
+            </div>
+          </div>
+          <div style="position: relative; height: 200px; padding: 50px 0">
+            <div style="position: absolute; top: 0; height: 150px; max-height: 50%; width: 100px">
+              <span id="abspos_line" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+          <div class="outer"><div style="display: flex; flex-direction: column; height: 120px">
+            <div id="column_item" style="height: 100px; max-height: 50%; flex-shrink: 0">
+              <table class="shrinks"><tr><td><div></div></td></tr></table>
+            </div>
+          </div></div>
+          <div style="height: 200px; padding: 20px 0">
+            <div style="float: left; height: 300px; max-height: 50%; width: 50px">
+              <span id="float_line" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+          <div style="position: relative; height: 200px; padding-top: 0%">
+            <div style="position: absolute; top: 0; height: 50%; width: 50px">
+              <span id="percent_padding" style="display: inline-block; height: 50%; width: 5px"></span>
+            </div>
+          </div>
+        </body></html>"#;
+        let ids = [
+            "max",
+            "alone",
+            "min",
+            "border_box",
+            "capped",
+            "inline_block",
+            "abspos",
+            "abspos_line",
+            "column_item",
+            "float_line",
+            "percent_padding",
+        ];
+        let [max, alone, min, border_box, capped, inline_block, abspos, abspos_line, column_item, float_line, percent_padding] =
+            border_boxes(html, &ids)[..]
+        else {
+            unreachable!()
+        };
+        assert_eq!(max.height, 100.0, "max-height: 50%, with a taller abspos child");
+        assert_eq!(alone.height, 100.0, "max-height: 50%");
+        assert_eq!(min.height, 160.0, "min-height: 80%");
+        assert_eq!(border_box.height, 90.0, "border-box");
+        assert_eq!(capped.height, 50.0, "a percentage max-height of its own");
+        assert_eq!(inline_block.height, 100.0, "a percentage height on a line");
+        assert_eq!(
+            abspos.height, 100.0,
+            "an abspos block's percentages are of the padding box"
+        );
+        assert_eq!(abspos_line.height, 75.0, "the same for its max-height");
+        assert_eq!(column_item.height, 60.0, "a flex column item's definite height");
+        assert_eq!(float_line.height, 50.0, "a float's percentages are of the content box");
+        assert_eq!(percent_padding.height, 50.0, "a 0% padding on the containing block");
+    }
+
+    /// A deep chain of blocks whose height, `min-height` and `max-height` are all percentages
+    /// resolves each containing block once: asking for it per percentage took 3^depth steps.
+    #[test]
+    fn a_deep_chain_of_percentage_limits_resolves_in_linear_time() {
+        let level = r#"<div style="height: 100%; min-height: 100%; max-height: 100%">"#;
+        let html = format!(
+            r#"<html><body style="margin: 0"><div style="height: 400px">{}<span id="x" style="display: inline-block; height: 50%; width: 5px"></span>{}</div></body></html>"#,
+            level.repeat(16),
+            "</div>".repeat(16)
+        );
+        let start = std::time::Instant::now();
+        let [x] = border_boxes(&html, &["x"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(x.height, 200.0);
+        assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+    }
+
+    /// A root element made a table measures its percentage height from the viewport.
+    #[test]
+    fn a_root_tables_percentage_height_is_of_the_viewport() {
+        let html = r#"<html id="root" style="display: table; height: 100%"><body>x</body></html>"#;
+        let [root] = border_boxes(html, &["root"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(root.height, 600.0);
+    }
+
+    /// `html, body { height: 100% }` hands a table's percentage the viewport's height.
+    #[test]
+    fn a_tables_percentage_height_reaches_the_viewport_through_the_root() {
+        let html = r#"<html style="height: 100%"><body style="height: 100%; margin: 0">
+          <table id="full" style="height: 100%"><tr><td>x</td></tr></table>
+        </body></html>"#;
+        let [full] = border_boxes(html, &["full"])[..] else {
+            unreachable!()
+        };
+        assert_eq!(full.height, 600.0);
+    }
+
+    /// Without a viewport the initial containing block has no definite height, so a percentage
+    /// height at the root counts as `auto` (CSS 2 §10.5), and so does a table's percentage
+    /// through it. A length on the way still gives a basis.
+    #[test]
+    fn a_tables_percentage_height_is_auto_through_the_root_without_a_viewport() {
+        let html = r#"<html style="height: 100%"><head><style>
+            table { border-spacing: 0; }
+            td { padding: 0; }
+            td div { width: 10px; height: 20px; }
+          </style></head><body style="height: 100%; margin: 0">
+          <table id="max" style="height: 200px; max-height: 10%"><tr><td><div></div></td></tr></table>
+          <table id="full" style="height: 100%"><tr><td><div></div></td></tr></table>
+          <table id="min" style="min-height: 100%"><tr><td><div></div></td></tr></table>
+          <div style="height: 300px"><table id="px" style="height: 50%"><tr><td><div></div></td></tr></table></div>
+        </body></html>"#;
+        let ids = ["max", "full", "min", "px"];
+        let [max, full, min, px] = border_boxes_in(html, &ids, None)[..] else {
+            unreachable!()
+        };
+        assert_eq!(max.height, 200.0, "max-height is none");
+        assert_eq!(full.height, 20.0, "height is auto: the rows' height");
+        assert_eq!(min.height, 20.0, "min-height is 0");
+        assert_eq!(px.height, 150.0, "50% of a 300px block");
+
+        let root = r#"<html id="root" style="display: table; height: 100%"><body style="margin: 0"><div style="height: 20px; width: 10px"></div></body></html>"#;
+        let [root] = border_boxes_in(root, &["root"], None)[..] else {
+            unreachable!()
+        };
+        assert_eq!(root.height, 20.0, "a root table: auto");
     }
 
     /// A form control made `display: block` keeps its intrinsic width, as a replaced element does
@@ -5734,10 +6900,324 @@ mod rendertree_from_engine {
             site.y > title.y + 1.0,
             "the site wraps onto a line of its own, got {site:?} after {title:?}"
         );
+        // Its line starts where the title's ends: the site sits as far into it as it does on a
+        // line that starts after a `<br>`, below the top by what the strut's ascent has over its own.
+        let broken = r#"<html><body style="margin: 0; font-family: Verdana, sans-serif">
+          <table><tr><td style="width: 360px; font-size: 11pt; line-height: 14pt"><a id="title" href="/x">The tilde</a><br><span style="font-size: 8pt"><span id="site">disconnect3d.pl</span></span></td></tr></table>
+        </body></html>"#;
+        let [line_top, own] = border_boxes(broken, &["title", "site"])[..] else {
+            unreachable!()
+        };
+        let into_line = own.y - (line_top.y + line_top.height);
         assert!(
-            (site.y - (title.y + title.height)).abs() < 0.5,
-            "the site's line starts where the title's ends, got {site:?} after {title:?}"
+            (site.y - (title.y + title.height) - into_line).abs() < 0.5,
+            "the site's line starts where the title's ends, got {site:?} after {title:?}, {into_line} into it"
         );
+    }
+
+    /// Every line box starts with a strut in its block's font (CSS 2 §10.8.1). So text in that
+    /// font adds nothing to a line's height or baseline: a line of boxes alone is as tall as the
+    /// same line with a letter in it, and its boxes sit where they do there.
+    #[test]
+    fn a_line_without_text_is_as_tall_as_its_strut() {
+        let boxes = [
+            (
+                "small",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span>"#,
+            ),
+            (
+                "tall",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 40px"></span>"#,
+            ),
+            (
+                "with margin",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; margin: 3px 0 5px"></span>"#,
+            ),
+            (
+                "top",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: top"></span>"#,
+            ),
+            (
+                "bottom",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: bottom"></span>"#,
+            ),
+            (
+                "middle",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px; vertical-align: middle"></span>"#,
+            ),
+            ("small text", r#"<span id="b" style="font-size: 10px">small</span>"#),
+            (
+                "two",
+                r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span><span style="display: inline-block; width: 12px; height: 30px"></span>"#,
+            ),
+        ];
+        let blocks = [
+            ("16px", "font-size: 16px"),
+            ("40px", "font-size: 40px"),
+            ("line-height 1.5", "font-size: 16px; line-height: 1.5"),
+            ("line-height 30px", "font-size: 16px; line-height: 30px"),
+            ("line-height 8px", "font-size: 16px; line-height: 8px"),
+            ("padding, border", "font-size: 16px; padding: 4px; border: 3px solid"),
+        ];
+        for (what, inline) in boxes {
+            for (block_name, block) in blocks {
+                for cell in [false, true] {
+                    let html = |extra: &str| {
+                        let p = format!(r#"<div id="p" style="{block}">{inline}{extra}</div>"#);
+                        let p = if cell {
+                            format!("<table><tr><td>{p}</td></tr></table>")
+                        } else {
+                            p
+                        };
+                        format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#)
+                    };
+                    let [alone_p, alone_b] = border_boxes(&html(""), &["p", "b"])[..] else {
+                        unreachable!()
+                    };
+                    let [text_p, text_b] = border_boxes(&html("x"), &["p", "b"])[..] else {
+                        unreachable!()
+                    };
+                    let case = format!("{what} in {block_name}{}", if cell { " in a cell" } else { "" });
+                    assert!(
+                        (alone_p.height - text_p.height).abs() < 0.5,
+                        "{case}: as tall as with text, got {} and {}",
+                        alone_p.height,
+                        text_p.height
+                    );
+                    assert!(
+                        (alone_b.y - text_b.y).abs() < 0.5,
+                        "{case}: where it is with text, got {alone_b:?} and {text_b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A line of only empty inline boxes and collapsed spaces is zero-height, strut and all
+    /// (CSS 2 §9.4.2). An inline box with padding, a replaced box or an inline-block still
+    /// makes a line.
+    #[test]
+    fn a_line_of_nothing_has_no_height() {
+        const LINE: f64 = -1.0;
+        let cases = [
+            ("empty anchor", r#"<div id="p"><a name="x"></a></div>"#, 0.0),
+            ("empty span", r#"<div id="p"><span></span></div>"#, 0.0),
+            ("spaces around", r#"<div id="p"> <span> </span> </div>"#, 0.0),
+            ("nested", r#"<div id="p"><b><i></i></b></div>"#, 0.0),
+            ("comment", r#"<div id="p"><span><!-- c --></span></div>"#, 0.0),
+            (
+                "in an item",
+                r#"<ul style="margin: 0; padding: 0"><li id="p"><span></span></li></ul>"#,
+                0.0,
+            ),
+            (
+                "next to a float",
+                r#"<div id="p"><span style="float: left; width: 5px; height: 5px"></span><span></span></div>"#,
+                0.0,
+            ),
+            (
+                "next to an abspos box",
+                r#"<div id="p"><span style="position: absolute"></span><span></span></div>"#,
+                0.0,
+            ),
+            (
+                "before a block",
+                r#"<div id="p"><span></span><p style="margin: 0">x</p></div>"#,
+                LINE,
+            ),
+            (
+                "after a block",
+                r#"<div id="p"><p style="margin: 0">x</p><span></span></div>"#,
+                LINE,
+            ),
+            ("after a break", r#"<div id="p">x<br><span></span></div>"#, LINE),
+            (
+                "span with padding",
+                r#"<div id="p"><span style="padding-left: 1px"></span></div>"#,
+                LINE,
+            ),
+            (
+                "span with a border",
+                r#"<div id="p"><span style="border-left: 1px solid"></span></div>"#,
+                LINE,
+            ),
+            (
+                "span with 0% padding",
+                r#"<div id="p"><span style="padding-left: 0%"></span></div>"#,
+                0.0,
+            ),
+            (
+                "span with 0% margin",
+                r#"<div id="p"><span style="margin-right: 0%"></span></div>"#,
+                0.0,
+            ),
+            (
+                "span with 10% padding",
+                r#"<div id="p"><span style="padding-left: 10%"></span></div>"#,
+                LINE,
+            ),
+            (
+                "empty inline-block",
+                r#"<div id="p"><span style="display: inline-block"></span></div>"#,
+                LINE,
+            ),
+            (
+                "preserved space",
+                r#"<div id="p" style="white-space: pre"><span> </span></div>"#,
+                LINE,
+            ),
+            ("a letter", r#"<div id="p"><span>x</span></div>"#, LINE),
+        ];
+        // One line of the block's font, whatever font `sans-serif` is here.
+        let html = |p: &str| format!(r#"<html><body style="margin: 0; font-family: sans-serif">{p}</body></html>"#);
+        let [line] = border_boxes(&html(r#"<div id="p">x</div>"#), &["p"])[..] else {
+            unreachable!()
+        };
+        assert!(line.height > 0.0);
+        for (what, p, expected) in cases {
+            let expected = if expected == LINE { line.height } else { expected };
+            let [p] = border_boxes(&html(p), &["p"])[..] else {
+                unreachable!()
+            };
+            assert!(
+                (p.height - expected).abs() < 0.5,
+                "{what}: {expected} tall, got {}",
+                p.height
+            );
+        }
+        // In a cell: the cell's own 1px padding on each side, and nothing in between.
+        let html = r#"<html><body style="margin: 0; font-family: sans-serif"><table><tr><td id="p"><span></span></td></tr></table></body></html>"#;
+        let [cell] = border_boxes(html, &["p"])[..] else {
+            unreachable!()
+        };
+        assert!(
+            (cell.height - 2.0).abs() < 0.5,
+            "an empty span in a cell: 2 tall, got {}",
+            cell.height
+        );
+    }
+
+    /// A row reaches the strut's descent whatever order its items come in: the short one first
+    /// must not leave the line as tall as the tall one.
+    #[test]
+    fn a_line_reaches_the_strut_whatever_its_order() {
+        let short =
+            r#"<span id="s" style="display: inline-block; width: 4px; height: 1px; vertical-align: top"></span>"#;
+        let tall =
+            r#"<span id="t" style="display: inline-block; width: 4px; height: 25px; vertical-align: top"></span>"#;
+        let height = |inner: String| {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 16px; line-height: 40px">{inner}</div></body></html>"#
+            );
+            border_boxes(&html, &["p"])[0].height
+        };
+        for (what, inner) in [
+            ("short first", format!("{short}{tall}")),
+            ("tall first", format!("{tall}{short}")),
+            ("short alone", short.to_string()),
+        ] {
+            let got = height(inner);
+            assert!((got - 40.0).abs() < 0.5, "{what}: 40 tall, got {got}");
+        }
+    }
+
+    /// The strut's descent reaches below a box on the baseline, but it is the line's: the box's
+    /// margin box (what a hit region covers) ends at its own CSS margin.
+    #[test]
+    fn the_strut_leaves_a_box_its_own_margin() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        for (what, inline, margins) in [
+            (
+                "inline-block",
+                r#"<span id="b" style="display: inline-block; width: 10px; height: 10px; margin: 3px"></span>"#,
+                6.0,
+            ),
+            (
+                "checkbox",
+                r#"<input id="b" type="checkbox" style="margin: 2px 0 5px">"#,
+                7.0,
+            ),
+        ] {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 40px">{inline}</div></body></html>"#
+            );
+            let rt = parse_to_rendertree(&html);
+            let doc = rt.doc.clone();
+            let tree = TaffyLayouter::new().layout(
+                rt,
+                Some(crate::common::geo::Dimension {
+                    width: 800.0,
+                    height: 600.0,
+                }),
+                1.0,
+            );
+            let boxes = |id: &str| {
+                let el = tree
+                    .arena
+                    .values()
+                    .find(|el| {
+                        doc.get_node_by_id(el.dom_node_id).is_some_and(|n| match n.node_type {
+                            crate::common::document::node::NodeType::Element(ref d) => {
+                                d.attributes.get("id").is_some_and(|v| v == id)
+                            }
+                            _ => false,
+                        })
+                    })
+                    .expect("laid out");
+                (el.box_model.border_box, el.box_model.margin_box)
+            };
+            let ((line, _), (border, margin)) = (boxes("p"), boxes("b"));
+            assert!(
+                line.height > border.height + margins + 5.0,
+                "{what}: the strut reaches below it, line {} tall",
+                line.height
+            );
+            assert!(
+                (margin.height - (border.height + margins)).abs() < 0.5,
+                "{what}: margin box {} tall, got {margin:?} around {border:?}",
+                border.height + margins
+            );
+        }
+    }
+
+    /// The strut's ascent and descent are centred in the line height (CSS 2 §10.8.1), so a line
+    /// height below the font's own pulls the strut in: under `line-height: 0` a box alone on a
+    /// line is all there is, the usual way to lose the gap under an image.
+    #[test]
+    fn a_small_line_height_shrinks_the_strut() {
+        let ib = r#"<span id="b" style="display: inline-block; width: 12px; height: 10px"></span>"#;
+        let cases = [
+            ("line-height 0", "line-height: 0", 10.0, 0.0),
+            ("line-height 8px", "line-height: 8px", 10.0, 0.0),
+        ];
+        for (what, block, height, y) in cases {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="{block}">{ib}</div></body></html>"#
+            );
+            let [p, b] = border_boxes(&html, &["p", "b"])[..] else {
+                unreachable!()
+            };
+            assert!(
+                (p.height - height).abs() < 0.5,
+                "{what}: {height} tall, got {}",
+                p.height
+            );
+            assert!((b.y - y).abs() < 0.5, "{what}: the box at {y}, got {}", b.y);
+        }
+        // A line height of 1: the line is 16px whether it holds a letter or only the box.
+        let line = |inner: &str| {
+            let html = format!(
+                r#"<html><body style="margin: 0; font-family: sans-serif"><div id="p" style="font-size: 16px; line-height: 1">{inner}</div></body></html>"#
+            );
+            border_boxes(&html, &["p"])[0].height
+        };
+        assert!(
+            (line("x") - 16.0).abs() < 0.5,
+            "text under line-height 1: {}",
+            line("x")
+        );
+        assert!((line(ib) - 16.0).abs() < 0.5, "a box under line-height 1: {}", line(ib));
     }
 
     /// A space right after another collapses into it, across the edges of inline elements and
@@ -5890,6 +7370,12 @@ mod rendertree_from_engine {
 #[cfg(test)]
 mod abspos_insets;
 #[cfg(test)]
+mod abspos_tables;
+#[cfg(test)]
+mod anonymous_table_boxes;
+#[cfg(test)]
+mod background_origin_clip;
+#[cfg(test)]
 mod collapsed_borders;
 #[cfg(test)]
 mod counters;
@@ -5910,4 +7396,16 @@ mod table_cell_sizing;
 #[cfg(test)]
 mod table_cells;
 #[cfg(test)]
+mod table_flow;
+#[cfg(test)]
+mod table_visibility_collapse;
+#[cfg(test)]
+mod text_decoration;
+#[cfg(test)]
+mod text_indent;
+#[cfg(test)]
+mod text_shadow;
+#[cfg(test)]
 mod text_wrapping;
+#[cfg(test)]
+mod transforms;

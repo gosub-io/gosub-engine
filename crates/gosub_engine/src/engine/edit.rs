@@ -20,9 +20,26 @@ pub fn text_entry_kind<C: RenderConfiguration>(doc: &EngineDocument<C>, id: Node
             let ty = doc
                 .attribute(id, "type")
                 .map(|t| t.cow_to_ascii_lowercase().into_owned());
-            let typed = matches!(
+            // An unknown type is a text field (HTML 4.10.5); the others take no typing.
+            let typed = !matches!(
                 ty.as_deref(),
-                None | Some("text" | "password" | "search" | "email" | "url" | "tel" | "number")
+                Some(
+                    "hidden"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "submit"
+                        | "image"
+                        | "reset"
+                        | "button"
+                        | "range"
+                        | "color"
+                        | "date"
+                        | "time"
+                        | "datetime-local"
+                        | "month"
+                        | "week"
+                )
             );
             typed.then_some(false)
         }
@@ -177,7 +194,12 @@ fn valid_time(s: &str) -> Option<String> {
             if parts.next().is_some() {
                 return None;
             }
-            let (whole, frac) = sec.split_once('.').unwrap_or((sec, ""));
+            // A `.` needs a digit after it.
+            let (whole, frac) = match sec.split_once('.') {
+                Some((_, "")) => return None,
+                Some(parts) => parts,
+                None => (sec, ""),
+            };
             let second = digits(whole, 2)?;
             if second > 59 || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -249,6 +271,7 @@ mod picker_value_tests {
         assert_eq!(sanitize_picker_value(PickerKind::Time, "24:00"), "");
         assert_eq!(sanitize_picker_value(PickerKind::Time, "9:05"), "");
         assert_eq!(sanitize_picker_value(PickerKind::Time, "10:35 AM"), "");
+        assert_eq!(sanitize_picker_value(PickerKind::Time, "10:35:07."), "");
     }
 
     #[test]

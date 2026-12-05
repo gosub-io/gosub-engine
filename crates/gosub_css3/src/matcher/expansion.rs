@@ -200,6 +200,7 @@ fn placeholder_info() -> FixListInfo {
         CssOrigin::Author,
         false,
         no_location(),
+        false,
         Specificity::new(0, 0, 0),
         0,
         0,

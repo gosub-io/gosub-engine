@@ -3,9 +3,11 @@
 //! pipeline in-process; coordinates come from the layout tree, never from pixels.
 
 use super::*;
+use crate::engine::form::FormBody;
 use crate::engine::settings_store;
 use crate::html::DefaultRenderConfig;
 use gosub_css3::system::Css3System;
+use gosub_interface::render::backend::TileAnchor;
 use gosub_render_pipeline::common::media::MediaStore;
 use gosub_render_pipeline::common::texture::TextureId;
 use gosub_render_pipeline::common::texture_store::TextureStore;
@@ -160,10 +162,10 @@ fn focused_id(ctx: &Ctx) -> Option<String> {
 
 // ── layout ────────────────────────────────────────────────────────────────────
 
-/// A `transform: translate` is applied after layout as a post-pass. The geometry-only relayout
-/// that a hover triggers on the scene path used to skip it, so a translated element - the knob
-/// of a CSS toggle switch, say - snapped back to its untranslated place on the first pointer
-/// move after a load.
+/// A translated element - the knob of a CSS toggle switch, say - stays where its translation
+/// puts it through the geometry-only relayout a hover triggers on the scene path. When translate
+/// was a layout post-pass that relayout skipped it, and the knob snapped back on the first
+/// pointer move after a load.
 #[test]
 fn translate_survives_a_geometry_only_relayout() {
     // The toggle-switch idiom: a `::before` knob translated along the pill. The hover rule is
@@ -189,7 +191,7 @@ fn translate_survives_a_geometry_only_relayout() {
             .arena
             .values()
             .find(|el| pseudo_owner(el.dom_node_id) == Some(pill) && el.box_model.border_box.width == 20.0)
-            .map(|el| el.box_model.border_box.x)
+            .map(|el| ll.to_page(el.id, el.box_model.border_box).x)
             .unwrap_or_else(|| panic!("no knob box"))
     };
     let before = knob_x(&ctx);
@@ -501,6 +503,117 @@ fn select_row_click_picks_and_outside_click_closes() {
     assert_eq!(selected(&ctx, "s").as_deref(), Some("o4"), "…without changing");
 }
 
+/// Under a scaled parent the popup hangs below the select where it shows.
+#[test]
+fn a_scaled_selects_popup_hangs_below_it() {
+    let mut ctx = page(&format!(
+        r#"<div style="transform: scale(2); transform-origin: 0 0">{SELECT}</div>"#
+    ));
+    // The parent's top-left corner (20, 20) stays put; everything else is twice as far from it.
+    let shown = |v: f64| 20.0 + 2.0 * (v - 20.0);
+    let s = border_box(&ctx, by_id(&ctx, "s"));
+    let (cx, cy) = center(&ctx, by_id(&ctx, "s"));
+    click_at(&mut ctx, shown(cx), shown(cy));
+    assert!(
+        ix(&ctx).open_select().is_some(),
+        "a click where the select shows opens it"
+    );
+    let popup = {
+        let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!());
+        ll.layout_tree
+            .get_node_by_id(ll.layout_tree.popup.expect("popup exists"))
+            .expect("popup laid out")
+            .box_model
+            .border_box
+    };
+    assert!((popup.x - shown(s.x)).abs() < 1.0, "{popup:?} under {s:?}");
+    // The popup keeps a 2px gap below its select.
+    assert!(
+        (popup.y - (shown(s.y + s.height) + 2.0)).abs() < 1.0,
+        "{popup:?} under {s:?}"
+    );
+}
+
+/// Hovering a scaled link damages the area it shows in, not its layout box.
+#[test]
+fn hovering_a_scaled_link_damages_where_it_shows() {
+    let mut ctx = page(
+        r#"<style>a:hover { color: red }</style>
+           <a id="l" href="/x" style="display: inline-block; width: 100px; height: 50px; transform: scale(2); transform-origin: 0 0">x</a>"#,
+    );
+    let b = border_box(&ctx, by_id(&ctx, "l"));
+    let _ = ctx.update_hover(b.x + 150.0, b.y + 80.0);
+    let shown = ctx
+        .damage
+        .rects()
+        .iter()
+        .any(|r| (r.width - 200.0).abs() < 1.0 && (r.height - 100.0).abs() < 1.0);
+    assert!(shown, "{:?}", ctx.damage.rects());
+}
+
+/// The label a closed `select` shows.
+fn select_label(ctx: &Ctx, select: &str) -> String {
+    use gosub_render_pipeline::layouter::FormControl;
+    let node = by_id(ctx, select);
+    let ll = ctx.active_layer_list().unwrap_or_else(|| unreachable!("rendered"));
+    ll.layout_tree
+        .arena
+        .values()
+        .find_map(|el| match &el.context {
+            ElementContext::FormControl(fc) if el.dom_node_id == node => match &fc.control {
+                FormControl::Select { label, .. } => Some(label.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{select} is not a select"))
+}
+
+/// Last `selected` wins; with none, the first option that is not disabled (also through a
+/// disabled optgroup).
+const DEFAULTS: &str = r#"<form action="/echo" method="post">
+    <select id="last" name="last"><option id="l1" selected>One</option><option id="l2" selected>Two</option><option id="l3">Three</option></select>
+    <select id="enabled" name="enabled"><option id="e1" disabled>One</option><optgroup disabled><option id="e2">Two</option></optgroup><option id="e3">Three</option><option id="e4">Four</option></select>
+    <select id="none" name="none"><option id="n1" disabled>One</option></select>
+    <button id="go">Go</button>
+</form>"#;
+
+#[test]
+fn select_default_is_the_last_selected_else_the_first_enabled_option() {
+    let mut ctx = page(DEFAULTS);
+    assert_eq!(selected(&ctx, "last").as_deref(), Some("l2"));
+    assert_eq!(selected(&ctx, "enabled").as_deref(), Some("e3"));
+    assert_eq!(selected(&ctx, "none"), None, "every option is disabled");
+    assert!(is_checked(&ctx, by_id(&ctx, "l2")));
+    assert!(!is_checked(&ctx, by_id(&ctx, "l1")));
+    assert!(is_checked(&ctx, by_id(&ctx, "e3")));
+
+    assert_eq!(select_label(&ctx, "last"), "Two");
+    assert_eq!(select_label(&ctx, "enabled"), "Three");
+
+    click(&mut ctx, "go");
+    let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
+    assert_eq!(sub.body, Some(FormBody::UrlEncoded("last=Two&enabled=Three".into())));
+}
+
+#[test]
+fn select_keys_and_popup_start_from_the_default_option() {
+    let mut ctx = page(DEFAULTS);
+    click(&mut ctx, "last");
+    // Rows: One(0) Two(1) Three(2).
+    assert_eq!(ix(&ctx).open_select().and_then(|o| o.active), Some(1));
+    key(&mut ctx, "Escape");
+    key(&mut ctx, "ArrowDown");
+    assert_eq!(selected(&ctx, "last").as_deref(), Some("l3"));
+
+    click(&mut ctx, "enabled");
+    // Rows: One(0) group(1) Two(2) Three(3) Four(4).
+    assert_eq!(ix(&ctx).open_select().and_then(|o| o.active), Some(3));
+    key(&mut ctx, "Escape");
+    key(&mut ctx, "ArrowDown");
+    assert_eq!(selected(&ctx, "enabled").as_deref(), Some("e4"));
+}
+
 // ── range ─────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -523,6 +636,29 @@ fn range_keys_and_drag() {
     ctx.drag_move(b.x + b.width - 1.0, y);
     ctx.end_drag();
     assert_eq!(value(&ctx, "r"), "100");
+}
+
+/// A fragment scrolls to where its target shows: scaled 3x about its centre, a 100px box at
+/// y 120 starts at y 20.
+#[test]
+fn a_fragment_target_is_where_it_shows() {
+    let ctx = page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
+    let y = ctx.fragment_target_y("t").expect("target");
+    assert!((y - 20.0).abs() < 1.0, "{y}");
+}
+
+/// Turned half round, the slider's left end shows on the right: a press there is the maximum.
+#[test]
+fn a_rotated_range_follows_the_pointer_where_it_shows() {
+    let mut ctx = page(r#"<input id="r" type="range" min="0" max="100" value="50" style="transform: rotate(180deg)">"#);
+    let b = border_box(&ctx, by_id(&ctx, "r"));
+    let y = b.y + b.height / 2.0;
+    ctx.focus_at(b.x + 1.0, y);
+    ctx.activate_at(b.x + 1.0, y);
+    assert_eq!(value(&ctx, "r"), "100", "press jumps the thumb");
+    ctx.drag_move(b.x + b.width - 1.0, y);
+    ctx.end_drag();
+    assert_eq!(value(&ctx, "r"), "0");
 }
 
 #[test]
@@ -676,7 +812,10 @@ fn submit_encodes_live_state_and_reset_restores_it() {
     let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
     assert!(sub.post);
     assert_eq!(sub.url.as_str(), "http://test.local/echo");
-    assert_eq!(sub.body.as_deref(), Some("t=a+bc&r=2&s=y&h=h%26v&btn=go"));
+    assert_eq!(
+        sub.body,
+        Some(FormBody::UrlEncoded("t=a+bc&r=2&s=y&h=h%26v&btn=go".into()))
+    );
 
     click(&mut ctx, "reset");
     assert_eq!(value(&ctx, "t"), "a b");
@@ -717,6 +856,33 @@ fn textarea_grip_drag_resizes() {
     );
 }
 
+/// Scaled up from its top-left corner, the grip shows at twice the offset, and a pointer move
+/// is half as much in the textarea's own px.
+#[test]
+fn a_scaled_textarea_resizes_from_the_grip_where_it_shows() {
+    let mut ctx =
+        page(r#"<textarea id="ta" rows="3" cols="20" style="transform: scale(2); transform-origin: 0 0">x</textarea>"#);
+    let before = border_box(&ctx, by_id(&ctx, "ta"));
+    let (gx, gy) = (
+        before.x + 2.0 * before.width - 4.0,
+        before.y + 2.0 * before.height - 4.0,
+    );
+    ctx.focus_at(gx, gy);
+    ctx.activate_at(gx, gy);
+    ctx.drag_move(gx + 100.0, gy + 60.0);
+    ctx.end_drag();
+    render(&mut ctx);
+    let after = border_box(&ctx, by_id(&ctx, "ta"));
+    assert!(
+        (after.width - (before.width + 50.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+    assert!(
+        (after.height - (before.height + 30.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+}
+
 // ── caret placement ───────────────────────────────────────────────────────────
 
 /// Content box and font of a text control's layout element.
@@ -738,6 +904,117 @@ fn text_box(
         unreachable!()
     };
     (el.box_model.content_box, fc.font_info.clone())
+}
+
+/// Turned half round, a text field shows its text mirrored: a click lands on the letter shown
+/// under it.
+#[test]
+fn a_rotated_text_field_places_the_caret_where_the_text_shows() {
+    use gosub_render_pipeline::painter::text_field;
+    let mut ctx = page(r#"<input id="t" type="text" value="hello world" size="30" style="transform: rotate(180deg)">"#);
+    let node = by_id(&ctx, "t");
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let x_after_hello = {
+        let fs = ctx.font_system();
+        let w = text_field::width(&mut *fs.lock(), "hello", &font);
+        content.x + text_field::inset_x(content.width) + w + 1.0
+    };
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let y = content.y + content.height / 2.0;
+    click_at(&mut ctx, 2.0 * cx - x_after_hello, 2.0 * cy - y);
+    assert_eq!(ix(&ctx).control_edit_state(node).map(|s| s.caret), Some(5));
+}
+
+/// A fixed control does not scroll with the page: after a scroll, a click on a turned fixed text
+/// field lands on the letter shown under it. With the scroll added the point slid along the
+/// turned field.
+#[test]
+fn a_turned_fixed_text_field_takes_clicks_after_a_scroll() {
+    let mut ctx = page(
+        r#"<input id="t" type="text" value="hello world" size="30" style="position: fixed; top: 200px; left: 100px; transform: rotate(90deg)"><div style="height: 3000px"></div>"#,
+    );
+    let node = by_id(&ctx, "t");
+    ctx.set_scroll(0.0, 700.0);
+    render(&mut ctx);
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let x_after_hello = {
+        let fs = ctx.font_system();
+        let w = text_field::width(&mut *fs.lock(), "hello", &font);
+        content.x + text_field::inset_x(content.width) + w + 1.0
+    };
+    // A quarter turn about the centre: (x, y) shows at (cx - (y - cy), cy + (x - cx)).
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let y = content.y + content.height / 2.0;
+    click_at(&mut ctx, cx - (y - cy), cy + (x_after_hello - cx));
+    assert_eq!(ix(&ctx).control_edit_state(node).map(|s| s.caret), Some(5));
+}
+
+/// A fixed textarea's grip is where it shows after a scroll: a drag from halfway down its right
+/// edge does not resize. With the scroll added that point was taken for the grip.
+#[test]
+fn a_fixed_textareas_grip_is_where_it_shows_after_a_scroll() {
+    let mut ctx = page(
+        r#"<textarea id="ta" rows="3" cols="20" style="position: fixed; top: 100px; left: 100px">x</textarea><div style="height: 3000px"></div>"#,
+    );
+    ctx.set_scroll(0.0, 700.0);
+    render(&mut ctx);
+    let drag = |ctx: &mut Ctx, (x, y): (f64, f64)| {
+        ctx.focus_at(x, y);
+        ctx.activate_at(x, y);
+        ctx.drag_move(x + 50.0, y + 30.0);
+        ctx.end_drag();
+        render(ctx);
+        border_box(ctx, by_id(ctx, "ta"))
+    };
+    let before = border_box(&ctx, by_id(&ctx, "ta"));
+    let right_edge = (before.x + before.width - 4.0, before.y + before.height / 2.0);
+    let after = drag(&mut ctx, right_edge);
+    assert_eq!(after, before, "a drag from halfway down the right edge does not resize");
+    let after = drag(
+        &mut ctx,
+        (before.x + before.width - 4.0, before.y + before.height - 4.0),
+    );
+    assert!(
+        (after.width - (before.width + 50.0)).abs() < 1.0,
+        "{before:?} -> {after:?}"
+    );
+}
+
+/// Turned a quarter, a textarea's scrollbar lies across the page: dragging its thumb along it,
+/// sideways on the screen, scrolls the rows.
+#[test]
+fn a_turned_textareas_thumb_follows_the_pointer_along_the_track() {
+    let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+    let text = lines.join("\n");
+    let mut ctx = page(&format!(
+        r#"<textarea id="ta" rows="4" cols="20" style="transform: rotate(90deg)">{text}</textarea>"#
+    ));
+    let node = by_id(&ctx, "ta");
+    let b = border_box(&ctx, node);
+    let (content, font) = text_box(&ctx, node);
+    let area = {
+        let fs = ctx.font_system();
+        let mut fs = fs.lock();
+        text_field::area_layout(&mut *fs, &text, &font, content)
+    };
+    let (Some(track), Some(thumb)) = (area.track, area.thumb(0)) else {
+        panic!("12 rows in 4 have a scrollbar");
+    };
+    // A quarter turn about the centre: (x, y) shows at (cx - (y - cy), cy + (x - cx)).
+    let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+    let (px, py) = (
+        cx - (thumb.y + thumb.height / 2.0 - cy),
+        cy + (thumb.x + thumb.width / 2.0 - cx),
+    );
+    ctx.focus_at(px, py);
+    ctx.activate_at(px, py);
+    // Down the track is leftwards on the screen.
+    ctx.drag_move(px - track.height, py);
+    ctx.end_drag();
+    let scroll = ix(&ctx).control_edit_state(node).map(|s| s.scroll);
+    assert_eq!(scroll, Some(area.rows.len() - area.rows_fit), "dragged to the end");
 }
 
 #[test]
@@ -1160,4 +1437,1045 @@ fn a_pass_forgets_the_state_of_a_deleted_control() {
     assert_eq!(ctx.interaction.focus, None, "focus goes with its node");
     assert!(ctx.interaction.edits.is_empty());
     assert!(ctx.interaction.checked.is_empty());
+}
+
+/// Edit the document in place, as script will; nothing else may hold it meanwhile.
+fn edit_document(ctx: &mut Ctx, edit: impl FnOnce(&mut EngineDocument<DefaultRenderConfig>)) {
+    ctx.document_adapter = None;
+    ctx.pipeline_cache = None;
+    ctx.scene_cache = None;
+    ctx.retained_layout = None;
+    edit(ctx.document.as_mut().and_then(Arc::get_mut).expect("sole owner"));
+    ctx.invalidate_render();
+}
+
+/// The HTML removing steps move focus to the viewport when the focused element, or an ancestor
+/// of it, leaves the document: keys reach no control, and putting it back does not focus it.
+#[test]
+fn detaching_an_ancestor_of_the_focused_control_leaves_nothing_focused() {
+    let mut ctx = page(r#"<div id="w"><p><input id="t" value="ab"></p></div>"#);
+    click(&mut ctx, "t");
+    type_text(&mut ctx, "c");
+    let (w, t) = (by_id(&ctx, "w"), by_id(&ctx, "t"));
+    let body = doc(&ctx).parent(w).expect("in the body");
+    assert_eq!(focused_id(&ctx).as_deref(), Some("t"));
+
+    edit_document(&mut ctx, |doc| doc.detach(w));
+
+    assert_eq!(ctx.focused_node(), None, "already before the next pass");
+    key(&mut ctx, "d");
+    assert_eq!(ctx.interaction.focus, None);
+    assert_eq!(ix(&ctx).control_edit_state(t).map(|s| s.value.as_str()), Some("abc"));
+
+    edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
+    render(&mut ctx);
+    assert_eq!(focused_id(&ctx), None);
+    assert!(!ix(&ctx).is_focus_within(body));
+}
+
+#[test]
+fn deleting_an_ancestor_of_the_focused_control_leaves_nothing_focused() {
+    let mut ctx = page(r#"<div id="w"><p><input id="t" value="ab"></p></div>"#);
+    click(&mut ctx, "t");
+    let (w, t) = (by_id(&ctx, "w"), by_id(&ctx, "t"));
+
+    edit_document(&mut ctx, |doc| doc.remove(w));
+    render(&mut ctx);
+
+    assert!(doc(&ctx).contains(t), "the input outlives its ancestor");
+    assert_eq!(ctx.interaction.focus, None);
+    assert_eq!(ctx.focused_node(), None);
+}
+
+#[test]
+fn a_blur_while_the_focused_control_is_out_of_the_document_sticks() {
+    let mut ctx = page(r#"<div id="w"><input id="t"></div>"#);
+    click(&mut ctx, "t");
+    let w = by_id(&ctx, "w");
+    let body = doc(&ctx).parent(w).expect("in the body");
+
+    edit_document(&mut ctx, |doc| doc.detach(w));
+    ctx.set_focus(None, false);
+    edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
+
+    assert_eq!(focused_id(&ctx), None);
+}
+
+#[test]
+fn a_window_blur_while_the_open_select_is_out_of_the_document_sticks() {
+    let mut ctx = page(r#"<div id="w"><select id="s"><option>a</option><option>b</option></select></div>"#);
+    click(&mut ctx, "s");
+    assert!(ix(&ctx).open_select().is_some(), "the click opened it");
+    let w = by_id(&ctx, "w");
+    let body = doc(&ctx).parent(w).expect("in the body");
+
+    edit_document(&mut ctx, |doc| doc.detach(w));
+    ctx.with_input(|input, host| input.blur(host));
+    edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
+
+    assert!(ix(&ctx).open_select().is_none());
+    assert_eq!(focused_id(&ctx), None);
+}
+
+#[test]
+fn detaching_the_open_select_closes_its_dropdown() {
+    let mut ctx = page(r#"<div id="w"><select id="s"><option>a</option><option>b</option></select></div>"#);
+    click(&mut ctx, "s");
+    assert!(ix(&ctx).open_select().is_some(), "the click opened it");
+    let w = by_id(&ctx, "w");
+
+    edit_document(&mut ctx, |doc| doc.detach(w));
+
+    assert!(ix(&ctx).open_select().is_none());
+    render(&mut ctx);
+    assert!(ctx.interaction.open_select.is_none());
+}
+
+// ── constraint validation ─────────────────────────────────────────────────────
+
+/// Activate `button` and return what came of it: the URL submitted to, or the id of the control
+/// validation stopped at with its message.
+fn submit_via(ctx: &mut Ctx, button: &str) -> Result<String, (String, String)> {
+    click(ctx, button);
+    outcome(ctx)
+}
+
+fn outcome(ctx: &mut Ctx) -> Result<String, (String, String)> {
+    let report = ctx.take_invalid_report();
+    let sub = ctx.take_submission();
+    match (report, sub) {
+        (Some(r), None) => {
+            let id = doc(ctx).attribute(r.node, "id").unwrap_or_default().to_string();
+            Err((id, r.message))
+        }
+        (None, Some(sub)) => Ok(sub.url.to_string()),
+        (r, s) => panic!("expected a report or a submission, got {r:?} and {s:?}"),
+    }
+}
+
+/// `field_html` (with `id="f"`) in a form with a submit button: what submitting it gives.
+fn validate(field_html: &str) -> Result<String, (String, String)> {
+    let mut ctx = page(&format!(
+        r#"<form action="/go">{field_html}<button id="go">go</button></form>"#
+    ));
+    submit_via(&mut ctx, "go")
+}
+
+fn invalid(message: &str) -> Result<String, (String, String)> {
+    Err(("f".to_string(), message.to_string()))
+}
+
+#[test]
+fn a_required_field_stops_the_submit_and_takes_the_focus() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="a" name="a"><input id="f" name="f" required><button id="go">go</button></form>"#,
+    );
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+    // Filled in, the same click submits.
+    type_text(&mut ctx, "x");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        Ok("http://test.local/go?a=&f=x".to_string())
+    );
+}
+
+/// The report holds the control's box on the page, whatever the scroll: the worker scrolls it
+/// into view and turns it into viewport px.
+#[test]
+fn the_report_points_at_the_control_on_the_page() {
+    let mut ctx = page(
+        r#"<div style="height:300px"></div><form action="/go"><input id="f" required><button id="go">go</button></form><div style="height:2000px"></div>"#,
+    );
+    let field = border_box(&ctx, by_id(&ctx, "f"));
+    click(&mut ctx, "go");
+    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
+    ctx.set_scroll(0.0, 100.0);
+    render(&mut ctx);
+    let (x, y) = center(&ctx, by_id(&ctx, "go"));
+    click_at(&mut ctx, x, y - 100.0);
+    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
+}
+
+/// A fixed control's box is in viewport px whatever the scroll, and says so.
+#[test]
+fn a_fixed_controls_report_is_in_viewport_px() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" required style="position:fixed;top:500px;left:20px"><button id="go">go</button></form><div style="height:3000px"></div>"#,
+    );
+    let field = border_box(&ctx, by_id(&ctx, "f"));
+    ctx.set_scroll(0.0, 700.0);
+    render(&mut ctx);
+    // Its box is its place in the viewport, so a click there reaches it.
+    let (x, y) = center(&ctx, by_id(&ctx, "f"));
+    click_at(&mut ctx, x, y);
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+    key(&mut ctx, "Enter");
+    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    assert_eq!(report.anchor, Some((field, TileAnchor::Fixed)));
+    assert_eq!((field.x, field.y), (20.0, 500.0));
+}
+
+/// A control that is not rendered still stops the submit; there is no box to point at and
+/// nothing takes the focus, so keys do not go to a control no one can see.
+#[test]
+fn an_unrendered_invalid_control_stops_the_submit_without_a_box() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="q"><input id="f" required style="display:none"><button id="go">go</button></form>"#,
+    );
+    click(&mut ctx, "q");
+    key(&mut ctx, "Enter");
+    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    assert_eq!(report.anchor, None);
+    assert!(ctx.take_submission().is_none());
+    assert_eq!(focused_id(&ctx).as_deref(), Some("q"));
+}
+
+/// An unrendered invalid control before a rendered one: the report and the focus go to the
+/// one the user can see.
+#[test]
+fn the_report_skips_an_invalid_control_that_is_not_rendered() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="h" required style="display:none"><input id="f" type="email" value="x"><button id="go">go</button></form>"#,
+    );
+    let field = border_box(&ctx, by_id(&ctx, "f"));
+    click(&mut ctx, "go");
+    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
+    assert_eq!(report.message, "Please enter an email address.");
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+}
+
+#[test]
+fn enter_in_another_field_is_held_to_the_constraints_too() {
+    let mut ctx =
+        page(r#"<form action="/go"><input id="q" name="q"><input id="f" required><button>go</button></form>"#);
+    click(&mut ctx, "q");
+    key(&mut ctx, "Enter");
+    assert_eq!(outcome(&mut ctx), invalid("Please fill out this field."));
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+}
+
+#[test]
+fn each_kind_of_missing_value_has_its_message() {
+    assert_eq!(
+        validate(r#"<textarea id="f" required></textarea>"#),
+        invalid("Please fill out this field.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" type="checkbox" required>"#),
+        invalid("Please check this box if you want to proceed.")
+    );
+    assert!(validate(r#"<input id="f" type="checkbox" required checked>"#).is_ok());
+    assert_eq!(
+        validate(r#"<select id="f" required><option value="">Pick one</option><option>a</option></select>"#),
+        invalid("Please select an item in the list.")
+    );
+    assert!(validate(
+        r#"<select id="f" required><option value="">Pick one</option><option selected>a</option></select>"#
+    )
+    .is_ok());
+    // An empty first option inside an optgroup, or in a multi-row list, is no placeholder.
+    assert!(validate(r#"<select id="f" required size="3"><option value="" selected>-</option></select>"#).is_ok());
+    // A list box selects nothing by itself.
+    assert_eq!(
+        validate(r#"<select id="f" required size="3"><option>a</option></select>"#),
+        invalid("Please select an item in the list.")
+    );
+    assert!(
+        validate(r#"<select id="f" required><optgroup label="g"><option value="">-</option></optgroup></select>"#)
+            .is_ok()
+    );
+    // The placeholder is the first option in the list, which here is in the optgroup: the
+    // empty option after it is a choice like any other.
+    assert!(validate(
+        r#"<select id="f" required><optgroup label="g"><option value="">-</option></optgroup><option value="" selected>none</option></select>"#
+    )
+    .is_ok());
+    // size="0" is a display size of 0, not 1 (HTML 4.10.7): nothing is selected by default and
+    // there is no placeholder, so a picked empty option counts. A size the rules read as 1 is 1.
+    assert_eq!(
+        validate(r#"<select id="f" required size="0"><option value="">-</option><option>a</option></select>"#),
+        invalid("Please select an item in the list.")
+    );
+    assert!(validate(
+        r#"<select id="f" required size="0"><option value="" selected>-</option><option>a</option></select>"#
+    )
+    .is_ok());
+    assert_eq!(
+        validate(r#"<select id="f" required size=" 1px"><option value="">-</option><option>a</option></select>"#),
+        invalid("Please select an item in the list.")
+    );
+    // A size past any integer type is still a size, and a large one: a list, so no placeholder.
+    assert!(validate(
+        r#"<select id="f" required size="99999999999999999999"><option value="" selected>-</option><option>a</option></select>"#
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_radio_group_is_missing_until_one_of_it_is_checked() {
+    let mut ctx = page(
+        r#"<form action="/go"><input type="radio" name="r" id="f" value="1"><input type="radio" name="r" id="b" value="2" required><input type="radio" name="other" id="c"><button id="go">go</button></form>"#,
+    );
+    // `required` on any member makes the group required; the first member is reported.
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please select one of these options.")
+    );
+    click(&mut ctx, "b");
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go?r=2".to_string()));
+    // Any member checked will do, the first as well.
+    click(&mut ctx, "f");
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go?r=1".to_string()));
+}
+
+#[test]
+fn email_and_url_values_are_checked_for_their_syntax() {
+    let cases = [
+        (r#"<input id="f" type="email" value="a@b">"#, true),
+        (r#"<input id="f" type="email" value=" a@b.example ">"#, true),
+        (r#"<input id="f" type="email" value="ab">"#, false),
+        (r#"<input id="f" type="email" value="a@-b">"#, false),
+        (r#"<input id="f" type="email" multiple value="a@b, c@d">"#, true),
+        (r#"<input id="f" type="email" multiple value="a@b, cd">"#, false),
+        (r#"<input id="f" type="email" value="">"#, true),
+        (r#"<input id="f" type="url" value="https://x.example/">"#, true),
+        (r#"<input id="f" type="url" value="x.example">"#, false),
+    ];
+    for (html, ok) in cases {
+        let got = validate(html);
+        assert_eq!(got.is_ok(), ok, "{html}: {got:?}");
+    }
+    assert_eq!(
+        validate(r#"<input id="f" type="email" value="ab">"#),
+        invalid("Please enter an email address.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" type="url" value="x">"#),
+        invalid("Please enter a URL.")
+    );
+}
+
+#[test]
+fn a_pattern_must_match_the_whole_value() {
+    assert!(validate(r#"<input id="f" pattern="[0-9]{3}" value="123">"#).is_ok());
+    assert_eq!(
+        validate(r#"<input id="f" pattern="[0-9]{3}" value="1234">"#),
+        invalid("Please match the requested format.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" pattern="[0-9]{3}" value="12a" title="Three digits">"#),
+        invalid("Please match the requested format: Three digits")
+    );
+    // An empty value never mismatches; a pattern that does not compile is no constraint.
+    assert!(validate(r#"<input id="f" pattern="[0-9]{3}">"#).is_ok());
+    assert!(validate(r#"<input id="f" pattern="(" value="x">"#).is_ok());
+    // Compiled on its own first: `a)|(b` only compiles inside the anchors.
+    assert!(validate(r#"<input id="f" pattern="a)|(b" value="x">"#).is_ok());
+    // As in JavaScript, \d and \w are ASCII, also inside brackets.
+    for (pattern, value) in [
+        (r"\d{3}", "\u{663}\u{664}\u{665}"),
+        (r"[\w]+", "\u{e9}"),
+        (r"\w+", "\u{e9}"),
+    ] {
+        assert_eq!(
+            validate(&format!(r#"<input id="f" pattern="{pattern}" value="{value}">"#)),
+            invalid("Please match the requested format."),
+            "{pattern}"
+        );
+    }
+    assert!(validate(r#"<input id="f" pattern="\D\W\d" value="a 1">"#).is_ok());
+    assert!(validate(r#"<input id="f" pattern="\\d" value="\d">"#).is_ok());
+    // `pattern` does not apply to a textarea.
+    assert!(validate(r#"<textarea id="f" pattern="x">y</textarea>"#).is_ok());
+}
+
+#[test]
+fn lengths_count_only_once_the_user_edited_the_value() {
+    // The page's own value is not held to the lengths.
+    assert!(validate(r#"<input id="f" minlength="3" value="ab">"#).is_ok());
+    assert!(validate(r#"<input id="f" maxlength="1" value="ab">"#).is_ok());
+    let mut ctx =
+        page(r#"<form action="/go"><input id="f" minlength="3" maxlength="5"><button id="go">go</button></form>"#);
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "ab");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please use at least 3 characters (you are currently using 2 characters).")
+    );
+    type_text(&mut ctx, "cdef");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please use no more than 5 characters (you are currently using 6 characters).")
+    );
+}
+
+/// The lengths are parsed as non-negative integers (HTML 2.3.4.2): leading whitespace and `+`
+/// are skipped and the digits end at the first non-digit.
+#[test]
+fn lengths_are_parsed_as_non_negative_integers() {
+    let mut ctx =
+        page(r#"<form action="/go"><input id="f" minlength=" +3" maxlength="5px"><button id="go">go</button></form>"#);
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "ab");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please use at least 3 characters (you are currently using 2 characters).")
+    );
+    type_text(&mut ctx, "cdef");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please use no more than 5 characters (you are currently using 6 characters).")
+    );
+}
+
+/// Only ASCII whitespace is trimmed from an e-mail address; a no-break space is part of it.
+#[test]
+fn an_email_is_trimmed_of_ascii_whitespace_only() {
+    assert!(validate("<input id=\"f\" type=\"email\" value=\" a@b.c\t\">").is_ok());
+    assert_eq!(
+        validate("<input id=\"f\" type=\"email\" value=\"\u{a0}a@b.c\">"),
+        invalid("Please enter an email address.")
+    );
+}
+
+/// Clicking into a field places the caret; it does not make the page's value the user's.
+/// Typing does, even when the result is the page's value again.
+#[test]
+fn a_click_alone_is_no_edit() {
+    for field in [
+        r#"<input id="f" minlength="5" value="ab">"#,
+        r#"<input id="f" maxlength="1" value="abc">"#,
+        r#"<input id="f" type="number" value="abc">"#,
+    ] {
+        let mut ctx = page(&format!(
+            r#"<form action="/go">{field}<button id="go">go</button></form>"#
+        ));
+        click(&mut ctx, "f");
+        assert!(submit_via(&mut ctx, "go").is_ok(), "{field}");
+    }
+    let mut ctx =
+        page(r#"<form action="/go"><input id="f" minlength="5" value="ab"><button id="go">go</button></form>"#);
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "c");
+    key(&mut ctx, "Backspace");
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        invalid("Please use at least 5 characters (you are currently using 2 characters).")
+    );
+}
+
+#[test]
+fn a_number_is_held_to_its_bounds_and_step() {
+    let cases = [
+        (
+            r#"<input id="f" type="number" min="2" value="1">"#,
+            Some("Value must be greater than or equal to 2."),
+        ),
+        (
+            r#"<input id="f" type="number" max="2.5" value="3">"#,
+            Some("Value must be less than or equal to 2.5."),
+        ),
+        (
+            r#"<input id="f" type="number" min="0" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        // Without `min`, the step counts from the markup value.
+        (r#"<input id="f" type="number" value="1.5">"#, None),
+        (r#"<input id="f" type="number" step="any" value="1.5">"#, None),
+        (r#"<input id="f" type="number" step="ANY" value="1.5">"#, None),
+        // Only the bare keyword is "any"; " any" is a step that does not parse, so 1.
+        (
+            r#"<input id="f" type="number" min="0" step=" any" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        (r#"<input id="f" type="number" step="0.5" value="1.5">"#, None),
+        // The step counts from `min`.
+        (
+            r#"<input id="f" type="number" min="1" step="2" value="4">"#,
+            Some("Please enter a valid value. The two nearest valid values are 3 and 5."),
+        ),
+        (
+            r#"<input id="f" type="number" min="1" max="4" step="2" value="4">"#,
+            Some("Please enter a valid value. The nearest valid value is 3."),
+        ),
+        (r#"<input id="f" type="number" step="0.1" value="0.3">"#, None),
+        (
+            r#"<input id="f" type="number" required>"#,
+            Some("Please fill out this field."),
+        ),
+        // A page's bad value sanitises to empty, and so does one too large for a double.
+        (r#"<input id="f" type="number" value="1e">"#, None),
+        (r#"<input id="f" type="number" value="1e999" max="1">"#, None),
+        // Attributes are read leniently: whitespace, a `+`, trailing junk.
+        (
+            r#"<input id="f" type="number" min=" +2" value="1">"#,
+            Some("Value must be greater than or equal to 2."),
+        ),
+        (
+            r#"<input id="f" type="number" max="5px" value="6">"#,
+            Some("Value must be less than or equal to 5."),
+        ),
+        (r#"<input id="f" type="number" step=" 0.5" value="1.5">"#, None),
+        // Small steps keep their digits; large values stay on their step.
+        (
+            r#"<input id="f" type="number" step="0.0000001" min="0" value="0.00000015">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0.0000001 and 0.0000002."),
+        ),
+        (
+            r#"<input id="f" type="number" step="0.1" min="0" value="0.35">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0.3 and 0.4."),
+        ),
+        (
+            r#"<input id="f" type="number" step="0.01" min="0" value="10000000.03">"#,
+            None,
+        ),
+        // Far from the base, half a step is still off it.
+        (
+            r#"<input id="f" type="number" min="0" value="1000000000000000.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1000000000000000 and 1000000000000001."),
+        ),
+        // A quarter step too, while a whole step at that size is on it.
+        (
+            r#"<input id="f" type="number" min="0" value="1000000000000000.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1000000000000000 and 1000000000000001."),
+        ),
+        (r#"<input id="f" type="number" min="0" value="1000000000000001">"#, None),
+        // A decimal step at that size: the count comes out a quarter off, by rounding alone.
+        (
+            r#"<input id="f" type="number" min="0" step="0.1" value="200000000000000.2">"#,
+            None,
+        ),
+        // The difference to 1 is 2^53 + 1, which a double rounds to 2^53: still a whole step.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="0">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="0.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0 and 1."),
+        ),
+        // Ten million steps of a 0.1 that is no double: its rounding adds up to more than the
+        // value's own.
+        (
+            r#"<input id="f" type="number" min="-1000000" step="0.1" value="0.1">"#,
+            None,
+        ),
+        // A quarter past a step value, there too: both operands are their decimals exactly, so
+        // no rounding covers it.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        // Here it rounds up past the value, to 2^53 + 2: the neighbours are still the ones
+        // around it.
+        (
+            r#"<input id="f" type="number" min="-9007199254740992" step="1" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        // A base so large that its own rounding is half a step: 0.25 is still off the step
+        // values 0 and 0.5.
+        (
+            r#"<input id="f" type="number" min="-1125899906842624" step="0.5" value="0.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 0 and 0.5."),
+        ),
+        // A bound with a `.` straight before its exponent (HTML 2.3.4.3).
+        (r#"<input id="f" type="number" max="1.e1" value="5">"#, None),
+        (
+            r#"<input id="f" type="number" min="5.e3" value="10">"#,
+            Some("Value must be greater than or equal to 5000."),
+        ),
+        // Shown values are ones that pass: a bound as it is, a step value rounded only while it
+        // stays the same step.
+        (
+            r#"<input id="f" type="number" min="1.0000000000004" step="any" value="1">"#,
+            Some("Value must be greater than or equal to 1.0000000000004."),
+        ),
+        (
+            r#"<input id="f" type="number" min="1" step="0.0000000000001" value="1.00000000000005">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 1.0000000000001."),
+        ),
+        // Off by less than a billionth of a step is still off.
+        (
+            r#"<input id="f" type="number" min="0" value="1.0000000001">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1 and 2."),
+        ),
+        // Rounded, the bound itself would be below the bound.
+        (
+            r#"<input id="f" type="number" min="1.0000000000000002" value="1.5">"#,
+            Some("Please enter a valid value. The two nearest valid values are 1.0000000000000002 and 2."),
+        ),
+        // A step count too large for a double is no mismatch.
+        (
+            r#"<input id="f" type="number" min="-1e308" step="1e308" value="1e308">"#,
+            None,
+        ),
+        (r#"<input id="f" type="number" min="0" step="1e-320" value="5">"#, None),
+    ];
+    for (html, want) in cases {
+        let got = validate(html);
+        assert_eq!(
+            got,
+            want.map_or_else(|| Ok("http://test.local/go".to_string()), invalid),
+            "{html}"
+        );
+    }
+}
+
+/// The difference overflows, the count does not: 1.9 steps, between 0 and 1e308.
+#[test]
+fn a_step_mismatch_near_the_largest_double_names_both_neighbours() {
+    assert_eq!(
+        validate(r#"<input id="f" type="number" min="-1e308" step="1e308" value="9e307">"#),
+        invalid(&format!(
+            "Please enter a valid value. The two nearest valid values are 0 and {}.",
+            1e308_f64
+        ))
+    );
+}
+
+#[test]
+fn a_number_the_user_mistyped_is_bad_input() {
+    let mut ctx = page(r#"<form action="/go"><input id="f" type="number" required><button id="go">go</button></form>"#);
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "1e");
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please enter a number."));
+    let mut ctx = page(r#"<form action="/go"><input id="f" type="number"><button id="go">go</button></form>"#);
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "1e999");
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please enter a number."));
+}
+
+#[test]
+fn dates_are_held_to_their_bounds() {
+    assert_eq!(
+        validate(r#"<input id="f" type="date" min="2024-02-01" value="2024-01-31">"#),
+        invalid("Value must be 2024-02-01 or later.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" type="month" max="2024-02" value="2024-03">"#),
+        invalid("Value must be 2024-02 or earlier.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" type="time" min="09:00" value="08:59">"#),
+        invalid("Value must be 09:00 or later.")
+    );
+    assert!(validate(r#"<input id="f" type="date" min="2024-02-01" value="2024-02-01">"#).is_ok());
+    assert_eq!(
+        validate(r#"<input id="f" type="date" required>"#),
+        invalid("Please fill out this field.")
+    );
+    // A bound that is not a date is no bound.
+    assert!(validate(r#"<input id="f" type="date" min="soon" value="2024-01-01">"#).is_ok());
+    // Moments, not strings: seconds or none, and years past 9999.
+    for ok in [
+        r#"<input id="f" type="time" min="09:00:00" value="09:00">"#,
+        r#"<input id="f" type="time" max="09:00" value="09:00:00">"#,
+        r#"<input id="f" type="datetime-local" min="2024-01-01T10:00:00" value="2024-01-01T10:00">"#,
+        r#"<input id="f" type="date" min="2024-01-01" value="10000-01-01">"#,
+        // A night shift: the range runs past midnight.
+        r#"<input id="f" type="time" min="22:00" max="06:00" value="23:00">"#,
+        r#"<input id="f" type="time" min="22:00" max="06:00" value="05:00">"#,
+    ] {
+        assert!(validate(ok).is_ok(), "{ok}");
+    }
+    assert_eq!(
+        validate(r#"<input id="f" type="time" min="22:00" max="06:00" value="12:00">"#),
+        invalid("Value must be 22:00 or later, or 06:00 or earlier.")
+    );
+    assert_eq!(
+        validate(r#"<input id="f" type="time" min="09:00:30" value="09:00">"#),
+        invalid("Value must be 09:00:30 or later.")
+    );
+}
+
+#[test]
+fn novalidate_and_formnovalidate_skip_the_constraints() {
+    let mut ctx = page(r#"<form action="/go" novalidate><input id="f" required><button id="go">go</button></form>"#);
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go".to_string()));
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" required><button id="go">go</button><button id="draft" formnovalidate>save</button></form>"#,
+    );
+    assert_eq!(submit_via(&mut ctx, "draft"), Ok("http://test.local/go".to_string()));
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+}
+
+#[test]
+fn barred_controls_are_not_validated() {
+    for html in [
+        r#"<input id="f" required disabled>"#,
+        r#"<input id="f" required readonly>"#,
+        r#"<input id="f" type="hidden" required>"#,
+        r#"<textarea id="f" required readonly></textarea>"#,
+        r#"<datalist><input id="f" required></datalist>"#,
+        r#"<input id="f" type="range" required>"#,
+        r#"<template><input id="f" required></template>"#,
+        r#"<fieldset disabled><div><input id="f" required></div></fieldset>"#,
+        r#"<fieldset disabled><legend>a</legend><legend><input id="f" required></legend></fieldset>"#,
+    ] {
+        assert!(validate(html).is_ok(), "{html}");
+    }
+    // The first legend of a disabled fieldset is not disabled by it.
+    assert_eq!(
+        validate(r#"<fieldset disabled><legend><input id="f" required></legend></fieldset>"#),
+        invalid("Please fill out this field.")
+    );
+}
+
+/// A form validates the controls it owns: one inside it that names another form is that
+/// form's, and one outside it that names it is its own.
+#[test]
+fn a_form_validates_the_controls_it_owns() {
+    let mut ctx = page(
+        r#"<form id="o"></form><form id="fm" action="/go"><input id="f" form="o" required><button id="go">go</button></form>"#,
+    );
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go".to_string()));
+    let mut ctx =
+        page(r#"<input id="f" form="fm" required><form id="fm" action="/go"><button id="go">go</button></form>"#);
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+}
+
+#[test]
+fn the_first_invalid_control_in_tree_order_is_reported() {
+    let mut ctx = page(
+        r#"<form action="/go"><div><input id="first" type="email" value="x"></div><input id="second" required><button id="go">go</button></form>"#,
+    );
+    assert_eq!(
+        submit_via(&mut ctx, "go"),
+        Err(("first".to_string(), "Please enter an email address.".to_string()))
+    );
+}
+
+/// An `<input type="textarea">` is a text field of an unknown type, held to its `pattern`, and
+/// the user can type into it to put that right.
+#[test]
+fn an_input_of_type_textarea_is_a_text_field() {
+    assert_eq!(
+        validate(r#"<input id="f" type="textarea" pattern="[0-9]+" value="x">"#),
+        invalid("Please match the requested format.")
+    );
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" name="f" type="textarea" pattern="[0-9]+"><button id="go">go</button></form>"#,
+    );
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "12");
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go?f=12".to_string()));
+}
+
+#[test]
+fn dates_are_held_to_their_step() {
+    let cases = [
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="2" value="2024-01-02">"#,
+            Some("Please enter a valid value. The two nearest valid values are 2024-01-01 and 2024-01-03."),
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="2" value="2024-01-03">"#,
+            None,
+        ),
+        // Without `min`, the step counts from the markup value.
+        (r#"<input id="f" type="date" step="2" value="2024-01-02">"#, None),
+        // A step that overflows in milliseconds: the base is still on it, the next day is not.
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="1e308" value="2024-01-01">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="1e308" value="2024-01-02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-01-01."),
+        ),
+        // A time steps a minute by default; `step` is in seconds.
+        (
+            r#"<input id="f" type="time" min="10:00" value="10:35:07">"#,
+            Some("Please enter a valid value. The two nearest valid values are 10:35 and 10:36."),
+        ),
+        (
+            r#"<input id="f" type="time" min="10:00" step="1" value="10:35:07">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="time" min="10:00" step="any" value="10:35:07.5">"#,
+            None,
+        ),
+        (
+            r#"<input id="f" type="time" min="10:00" step="0.5" value="10:35:07.25">"#,
+            Some("Please enter a valid value. The two nearest valid values are 10:35:07 and 10:35:07.500."),
+        ),
+        (
+            r#"<input id="f" type="month" min="2024-01" step="3" value="2024-03">"#,
+            Some("Please enter a valid value. The two nearest valid values are 2024-01 and 2024-04."),
+        ),
+        (
+            r#"<input id="f" type="month" min="2024-11" step="2" value="2025-02">"#,
+            Some("Please enter a valid value. The two nearest valid values are 2025-01 and 2025-03."),
+        ),
+        // 2020 has a week 53.
+        (
+            r#"<input id="f" type="week" min="2020-W53" step="2" value="2021-W01">"#,
+            Some("Please enter a valid value. The two nearest valid values are 2020-W53 and 2021-W02."),
+        ),
+        (
+            r#"<input id="f" type="week" min="2026-W01" max="2026-W02" step="2" value="2026-W02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2026-W01."),
+        ),
+        (
+            r#"<input id="f" type="datetime-local" min="2024-02-28T00:00" step="3600" value="2024-02-29T10:30">"#,
+            Some("Please enter a valid value. The two nearest valid values are 2024-02-29T10:00 and 2024-02-29T11:00."),
+        ),
+        // Only values the control can hold are named: no 24:00, nothing between days, weeks or
+        // months.
+        (
+            r#"<input id="f" type="time" min="22:00" step="3600" value="23:30">"#,
+            Some("Please enter a valid value. The nearest valid value is 23:00."),
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="1.5" value="2024-01-02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-01-01."),
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="2.5" value="2024-01-03">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-01-01."),
+        ),
+        (
+            r#"<input id="f" type="week" min="2024-W01" step="1.5" value="2024-W02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-W01."),
+        ),
+        (
+            r#"<input id="f" type="month" min="2024-01" step="1.5" value="2024-02">"#,
+            Some("Please enter a valid value. The nearest valid value is 2024-01."),
+        ),
+        (
+            r#"<input id="f" type="date" min="2024-01-01" step="0.4" value="2024-01-02">"#,
+            Some("Please enter a valid value."),
+        ),
+        // A range past midnight still has its step.
+        (
+            r#"<input id="f" type="time" min="22:00" max="02:00" step="3600" value="23:30">"#,
+            Some("Please enter a valid value. The nearest valid value is 23:00."),
+        ),
+        (
+            r#"<input id="f" type="time" min="22:00" max="02:00" step="3600" value="01:00">"#,
+            None,
+        ),
+    ];
+    for (html, want) in cases {
+        let got = validate(html);
+        assert_eq!(
+            got,
+            want.map_or_else(|| Ok("http://test.local/go".to_string()), invalid),
+            "{html}"
+        );
+    }
+}
+
+/// A bound has to be a valid date string as written: unlike a value, it is not trimmed.
+#[test]
+fn a_date_bound_with_whitespace_is_no_bound() {
+    assert!(validate(r#"<input id="f" type="date" min=" 2024-02-01" value="2024-01-31">"#).is_ok());
+    assert!(validate(r#"<input id="f" type="time" max="09:00 " value="10:00">"#).is_ok());
+    // Nor is a time with a `.` and no fraction a bound.
+    assert!(validate(r#"<input id="f" type="time" min="09:00:30." value="09:00">"#).is_ok());
+}
+
+/// Only the latest submit counts: one that validation stopped leaves no submission behind, and
+/// one that goes leaves no report.
+#[test]
+fn a_submit_replaces_what_an_earlier_one_left() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" name="f" required><button id="go">go</button><button id="draft" formnovalidate>save</button></form>"#,
+    );
+    click(&mut ctx, "go");
+    click(&mut ctx, "f");
+    type_text(&mut ctx, "x");
+    assert_eq!(submit_via(&mut ctx, "go"), Ok("http://test.local/go?f=x".to_string()));
+    let mut ctx = page(
+        r#"<form action="/go"><input id="f" name="f" required><button id="go">go</button><button id="draft" formnovalidate>save</button></form>"#,
+    );
+    click(&mut ctx, "draft");
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+}
+
+/// Enter submits through the form's first submit button in tree order, also one outside it that
+/// names it with `form=`; one inside it that names another form is not its.
+#[test]
+fn enter_submits_through_a_button_the_form_owns() {
+    let mut ctx = page(
+        r#"<form id="fm" action="/go"><input id="f" name="f" required></form><button id="out" form="fm" formnovalidate formaction="/draft">save</button>"#,
+    );
+    click(&mut ctx, "f");
+    key(&mut ctx, "Enter");
+    assert_eq!(outcome(&mut ctx), Ok("http://test.local/draft?f=".to_string()));
+    let mut ctx = page(
+        r#"<form id="o"></form><form id="fm" action="/go"><input id="f" name="f" required><button id="other" form="o" formnovalidate>save</button></form>"#,
+    );
+    click(&mut ctx, "f");
+    key(&mut ctx, "Enter");
+    assert_eq!(outcome(&mut ctx), invalid("Please fill out this field."));
+}
+
+/// With no `min` and no markup value, a date steps from 1970-01-01 and a week from 1970-W01.
+#[test]
+fn a_picked_date_steps_from_the_default_base() {
+    for (ty, picked, want) in [
+        ("date", "1970-01-02", Some("1970-01-01 and 1970-01-03")),
+        ("date", "1970-01-03", None),
+        ("week", "1970-W02", Some("1970-W01 and 1970-W03")),
+        ("week", "1970-W03", None),
+    ] {
+        let mut ctx = page(&format!(
+            r#"<form action="/go"><input id="f" type="{ty}" step="2"><button id="go">go</button></form>"#
+        ));
+        click(&mut ctx, "f");
+        assert!(ctx.set_picker_value(picked));
+        ctx.end_picker();
+        let want = want.map_or_else(
+            || Ok("http://test.local/go".to_string()),
+            |values| {
+                invalid(&format!(
+                    "Please enter a valid value. The two nearest valid values are {values}."
+                ))
+            },
+        );
+        assert_eq!(submit_via(&mut ctx, "go"), want, "{ty} {picked}");
+    }
+}
+
+/// The default button is the form's first submit button even when it is disabled, and then
+/// Enter does nothing: neither a later button nor a disabled outside one submits.
+#[test]
+fn a_disabled_default_button_stops_enter() {
+    for html in [
+        r#"<form id="fm" action="/go"><input id="f" name="f"><input type="text" name="g"><button disabled formaction="/a">a</button><button formaction="/b">b</button></form>"#,
+        r#"<fieldset disabled><button form="fm" formnovalidate formaction="/draft">save</button></fieldset><form id="fm" action="/go"><input id="f" name="f" required></form>"#,
+    ] {
+        let mut ctx = page(html);
+        click(&mut ctx, "f");
+        key(&mut ctx, "Enter");
+        assert!(ctx.take_submission().is_none(), "{html}");
+        assert!(ctx.take_invalid_report().is_none(), "{html}");
+    }
+}
+
+/// A `visibility: hidden` control has a box but takes no focus: the report goes to the next
+/// invalid control the user can see.
+#[test]
+fn the_report_skips_an_invalid_control_that_is_hidden() {
+    let mut ctx = page(
+        r#"<form action="/go"><input id="h" required style="visibility:hidden"><input id="f" required><button id="go">go</button></form>"#,
+    );
+    assert_eq!(submit_via(&mut ctx, "go"), invalid("Please fill out this field."));
+    assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
+}
+
+/// A report not read before the document is replaced is dropped with it: its node belongs to
+/// the page that is gone.
+#[test]
+fn a_new_document_drops_an_unread_report() {
+    let mut ctx = page(r#"<form action="/go"><input id="f" required><button id="go">go</button></form>"#);
+    click(&mut ctx, "go");
+    let mut next = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
+    next.url = Some(url::Url::parse("http://test.local/next.html").unwrap_or_else(|_| unreachable!()));
+    ctx.set_document(Arc::new(next), None);
+    assert!(ctx.take_invalid_report().is_none());
+}
+
+/// Submit the form in `html` through the button with id `go` and return the request body.
+fn posted_body(html: &str) -> Option<FormBody> {
+    let mut ctx = page(html);
+    click(&mut ctx, "go");
+    ctx.take_submission().unwrap_or_else(|| panic!("no submission")).body
+}
+
+fn entries(pairs: &[(&str, &str)]) -> Option<FormBody> {
+    Some(FormBody::Multipart(
+        pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
+    ))
+}
+
+/// `enctype="multipart/form-data"` keeps the data set as entries, in tree order, for the sender
+/// to encode; a file input is still left out.
+#[test]
+fn a_multipart_form_posts_its_entries() {
+    let body = posted_body(
+        r#"<form action="/up" method="post" enctype="multipart/form-data">
+             <input name="t" value="a b">
+             <input name="c" type="checkbox" checked>
+             <select name="s"><option>x</option><option selected>y</option></select>
+             <textarea name="ta">line</textarea>
+             <input name="f" type="file">
+             <button id="go" name="btn" value="go">Go</button>
+           </form>"#,
+    );
+    assert_eq!(
+        body,
+        entries(&[("t", "a b"), ("c", "on"), ("s", "y"), ("ta", "line"), ("btn", "go")])
+    );
+}
+
+/// The enctype keyword is matched ASCII case-insensitively; a value that is no keyword is
+/// urlencoded, and so is a form without one.
+#[test]
+fn the_enctype_picks_the_encoding() {
+    let form = |enctype: &str| {
+        posted_body(&format!(
+            r#"<form action="/up" method="post" {enctype}><input name="a" value="1"><button id="go">go</button></form>"#
+        ))
+    };
+    assert_eq!(form(r#"enctype="MULTIPART/Form-Data""#), entries(&[("a", "1")]));
+    for urlencoded in [
+        "",
+        r#"enctype="multipart/mixed""#,
+        r#"enctype="application/x-www-form-urlencoded""#,
+    ] {
+        assert_eq!(
+            form(urlencoded),
+            Some(FormBody::UrlEncoded("a=1".into())),
+            "{urlencoded}"
+        );
+    }
+}
+
+/// The submitter's `formenctype` wins over the form's `enctype`, either way.
+#[test]
+fn formenctype_overrides_the_forms_enctype() {
+    assert_eq!(
+        posted_body(
+            r#"<form action="/up" method="post"><input name="a" value="1"><button id="go" formenctype="multipart/form-data">go</button></form>"#
+        ),
+        entries(&[("a", "1")])
+    );
+    assert_eq!(
+        posted_body(
+            r#"<form action="/up" method="post" enctype="multipart/form-data"><input name="a" value="1"><button id="go" formenctype="application/x-www-form-urlencoded">go</button></form>"#
+        ),
+        Some(FormBody::UrlEncoded("a=1".into()))
+    );
+    // A formenctype that is there but names no encoding is urlencoded, not the form's.
+    for value in ["bogus", ""] {
+        assert_eq!(
+            posted_body(&format!(
+                r#"<form action="/up" method="post" enctype="multipart/form-data"><input name="a" value="1"><button id="go" formenctype="{value}">go</button></form>"#
+            )),
+            Some(FormBody::UrlEncoded("a=1".into())),
+            "formenctype={value:?}"
+        );
+    }
+}
+
+/// A GET puts the data in the URL whatever the enctype.
+#[test]
+fn a_get_ignores_the_enctype() {
+    let mut ctx = page(
+        r#"<form action="/s" enctype="multipart/form-data"><input name="q" value="x y"><button id="go">go</button></form>"#,
+    );
+    click(&mut ctx, "go");
+    let sub = ctx.take_submission().unwrap_or_else(|| panic!("no submission"));
+    assert_eq!((sub.url.as_str(), sub.body), ("http://test.local/s?q=x+y", None));
 }

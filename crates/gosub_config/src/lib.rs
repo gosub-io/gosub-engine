@@ -322,9 +322,10 @@ impl ConfigStore {
 
         // Find all keys, and add them to the configuration store
         if let Ok(all_settings) = self.storage.all() {
-            for (key, value) in all_settings {
-                self.settings.lock().insert(key, value);
+            for (key, value) in &all_settings {
+                self.settings.lock().insert(key.clone(), value.clone());
             }
+            self.migrate_replaced(&all_settings);
         }
     }
 
@@ -430,7 +431,55 @@ impl ConfigStore {
             }
         }
 
+        if let Some(kind) = info.kind {
+            if !kind.allows(value) {
+                warn!("config: Setting {key} value {value} is not a valid {}", kind.name());
+                return Err(Error::Config(format!(
+                    "Setting {key} value is not a valid {}",
+                    kind.name()
+                )));
+            }
+        }
+
         Ok(())
+    }
+
+    /// Moves values stored under a key that a setting replaces (`SettingInfo::replaces`) to
+    /// that setting, once. A value already stored under the new key wins; the old key is
+    /// dropped either way. A converted value the new key refuses stays where it is, with a
+    /// warning, so nothing the user chose is lost.
+    fn migrate_replaced(&self, stored: &HashMap<String, Setting>) {
+        for info in self.settings_info.values() {
+            let Some(replaces) = &info.replaces else { continue };
+            let Some(old) = stored.get(&replaces.key) else { continue };
+
+            if !stored.contains_key(&info.key) {
+                let new = match old {
+                    Setting::UInt(v) => match v.checked_mul(replaces.scale) {
+                        Some(v) => Setting::UInt(v),
+                        None => {
+                            warn!("config: cannot move {} to {}: {v} overflows", replaces.key, info.key);
+                            continue;
+                        }
+                    },
+                    other => other.clone(),
+                };
+                if let Err(err) = self.validate(&info.key, &new) {
+                    warn!("config: cannot move {} to {}: {err}", replaces.key, info.key);
+                    continue;
+                }
+                if let Err(err) = self.storage.set(&info.key, new.clone()) {
+                    warn!("config: cannot move {} to {}: {err}", replaces.key, info.key);
+                    continue;
+                }
+                self.settings.lock().insert(info.key.clone(), new);
+            }
+
+            if let Err(err) = self.storage.remove(&replaces.key) {
+                warn!("config: cannot remove replaced setting {}: {err}", replaces.key);
+            }
+            self.settings.lock().remove(&replaces.key);
+        }
     }
 
     /// Install an already validated value; `Some(value)` when it differs from what was there.
@@ -455,6 +504,11 @@ impl ConfigStore {
             return Err(Error::Config(format!("Setting {key} is not known")));
         };
 
+        // A key this one replaced goes too, first: one left behind would be moved here again
+        // on the next load and bring the override back.
+        if let Some(replaces) = &info.replaces {
+            self.storage.remove(&replaces.key)?;
+        }
         self.storage.remove(key)?;
 
         // Revert the in-memory value back to the default so subsequent reads return the default.
@@ -540,6 +594,11 @@ impl ConfigStore {
             }
 
             info.key = key.clone();
+            if let Some(replaces) = info.replaces.as_mut() {
+                if !namespace.is_empty() {
+                    replaces.key = format!("{namespace}.{}", replaces.key);
+                }
+            }
             self.settings.lock().insert(key.clone(), value);
             self.setting_keys.push(key.clone());
             self.settings_info.insert(key, info);
@@ -553,7 +612,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::settings::Constraint;
+    use crate::settings::{Constraint, Replaces, SettingKind};
     use parking_lot::Mutex;
     use std::str::FromStr;
     use std::sync::Arc;
@@ -561,11 +620,10 @@ mod test {
     /// Builds a `SettingInfo` from a key, a wire-format default (e.g. `b:true`), and an optional
     /// constraint spec (e.g. `left,right`).
     fn info(key: &str, default: &str, values: Option<&str>) -> SettingInfo {
+        let default = Setting::from_str(default).unwrap();
         SettingInfo {
-            key: key.to_string(),
-            description: String::new(),
-            default: Setting::from_str(default).unwrap(),
-            constraint: values.and_then(Constraint::parse),
+            constraint: values.and_then(|v| Constraint::parse_for(v, &default)),
+            ..SettingInfo::new(key, "", default)
         }
     }
 
@@ -961,6 +1019,180 @@ mod test {
         assert!(cfg.set("useragent.tab.max_opened", Setting::SInt(-1)).is_ok());
         assert!(cfg.set("useragent.tab.max_opened", Setting::SInt(10_000)).is_err());
         assert!(cfg.set("useragent.tab.max_opened", Setting::SInt(-5)).is_err());
+    }
+
+    #[test]
+    fn a_color_setting_takes_only_hex_colors() {
+        let cfg = Config::new([SettingInfo {
+            kind: Some(SettingKind::Color),
+            ..SettingInfo::new("renderer.clear_color", "", Setting::String("#ffffffff".into()))
+        }]);
+        assert!(cfg
+            .set("renderer.clear_color", Setting::String("#00ff00".into()))
+            .is_ok());
+        assert!(cfg
+            .set("renderer.clear_color", Setting::String("#00ff0080".into()))
+            .is_ok());
+        assert!(cfg
+            .set("renderer.clear_color", Setting::String("00ff00".into()))
+            .is_err());
+        assert!(cfg.set("renderer.clear_color", Setting::String("red".into())).is_err());
+        assert_eq!(cfg.get_string("renderer.clear_color"), "#00ff0080");
+    }
+
+    #[test]
+    fn a_size_setting_takes_bytes_within_its_range() {
+        let cfg = Config::new([SettingInfo {
+            kind: Some(SettingKind::Size),
+            constraint: Constraint::parse("1024-4294967295"),
+            ..SettingInfo::new("net.cache.memory_bytes", "", Setting::UInt(134_217_728))
+        }]);
+        assert!(cfg.set("net.cache.memory_bytes", Setting::UInt(4_294_967_295)).is_ok());
+        assert!(cfg.set("net.cache.memory_bytes", Setting::UInt(1023)).is_err());
+    }
+
+    /// A schema with `new_bytes` replacing `old_mb` (MiB), over `storage`.
+    fn renamed(storage: Arc<MemoryStorageAdapter>) -> Config {
+        Config::with_storage(
+            [SettingInfo {
+                constraint: Constraint::parse("0-4294967295"),
+                replaces: Some(Replaces {
+                    key: "tile.old_mb".into(),
+                    scale: 1024 * 1024,
+                }),
+                ..SettingInfo::new("tile.new_bytes", "", Setting::UInt(128 * 1024 * 1024))
+            }],
+            Box::new(SharedStorage(storage)),
+        )
+    }
+
+    #[test]
+    fn a_stored_old_key_moves_to_its_replacement() {
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        storage.set("tile.old_mb", Setting::UInt(64)).unwrap();
+
+        let cfg = renamed(storage.clone());
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 64 * 1024 * 1024);
+        assert!(
+            cfg.is_overridden("tile.new_bytes"),
+            "the user's value is persisted under the new key"
+        );
+        assert!(
+            storage.get("tile.old_mb").unwrap().is_none(),
+            "the old key is gone from storage"
+        );
+        assert!(!cfg.has("tile.old_mb"));
+    }
+
+    #[test]
+    fn a_value_under_the_new_key_wins_over_the_old_one() {
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        storage.set("tile.old_mb", Setting::UInt(64)).unwrap();
+        storage.set("tile.new_bytes", Setting::UInt(1000)).unwrap();
+
+        let cfg = renamed(storage.clone());
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 1000);
+        assert!(storage.get("tile.old_mb").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_old_value_the_new_key_refuses_stays_stored() {
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        // 8192 MiB is past the new key's range: keep it rather than drop the user's choice.
+        storage.set("tile.old_mb", Setting::UInt(8192)).unwrap();
+
+        let cfg = renamed(storage.clone());
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 128 * 1024 * 1024);
+        assert_eq!(storage.get("tile.old_mb").unwrap(), Some(Setting::UInt(8192)));
+    }
+
+    /// Like `SharedStorage`, but refuses every remove while `refuse` is set.
+    struct NoRemove(Arc<MemoryStorageAdapter>, Arc<std::sync::atomic::AtomicBool>);
+    impl StorageAdapter for NoRemove {
+        fn get(&self, key: &str) -> Result<Option<Setting>> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: Setting) -> Result<()> {
+            self.0.set(key, value)
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Config("remove refused".into()));
+            }
+            self.0.remove(key)
+        }
+        fn all(&self) -> Result<HashMap<String, Setting>> {
+            self.0.all()
+        }
+    }
+
+    #[test]
+    fn a_reset_also_drops_the_replaced_key() {
+        // The old key outlives the move when its removal fails; a reset must not let the
+        // next load move it back.
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        storage.set("tile.old_mb", Setting::UInt(64)).unwrap();
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let info = || {
+            [SettingInfo {
+                replaces: Some(Replaces {
+                    key: "tile.old_mb".into(),
+                    scale: 1024 * 1024,
+                }),
+                ..SettingInfo::new("tile.new_bytes", "", Setting::UInt(128))
+            }]
+        };
+
+        let cfg = Config::with_storage(info(), Box::new(NoRemove(storage.clone(), refuse.clone())));
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 64 * 1024 * 1024);
+        assert!(cfg.remove("tile.new_bytes").is_err(), "a failed cleanup is reported");
+        assert_eq!(
+            storage.get("tile.new_bytes").unwrap(),
+            Some(Setting::UInt(64 * 1024 * 1024))
+        );
+
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        cfg.remove("tile.new_bytes").unwrap();
+        assert!(storage.get("tile.old_mb").unwrap().is_none());
+
+        let cfg = Config::with_storage(info(), Box::new(SharedStorage(storage)));
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 128);
+    }
+
+    #[test]
+    fn an_old_value_that_overflows_stays_stored() {
+        // Saturating would store the largest value, which a setting without a range accepts.
+        let storage = Arc::new(MemoryStorageAdapter::new());
+        storage.set("tile.old_mb", Setting::UInt(usize::MAX / 2)).unwrap();
+
+        let cfg = Config::with_storage(
+            [SettingInfo {
+                replaces: Some(Replaces {
+                    key: "tile.old_mb".into(),
+                    scale: 1024 * 1024,
+                }),
+                ..SettingInfo::new("tile.new_bytes", "", Setting::UInt(128))
+            }],
+            Box::new(SharedStorage(storage.clone())),
+        );
+        assert_eq!(cfg.get_uint("tile.new_bytes"), 128);
+        assert_eq!(storage.get("tile.old_mb").unwrap(), Some(Setting::UInt(usize::MAX / 2)));
+    }
+
+    #[test]
+    fn merge_namespaces_the_replaced_key() {
+        let engine = test_config();
+        let ua = Config::new([SettingInfo {
+            replaces: Some(Replaces {
+                key: "old.flag".into(),
+                scale: 1,
+            }),
+            ..SettingInfo::new("new.flag", "", Setting::Bool(true))
+        }]);
+        engine.merge(&ua, "useragent");
+
+        let replaces = engine.get_info("useragent.new.flag").unwrap().replaces.unwrap();
+        assert_eq!(replaces.key, "useragent.old.flag");
     }
 
     #[test]

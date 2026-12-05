@@ -19,6 +19,7 @@ use crate::html::{is_text_input, EngineDocument, RenderConfiguration};
 use gosub_interface::document::Document as _;
 use gosub_interface::font_system::FontSystem;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
+use gosub_interface::render::backend::TileAnchor;
 use gosub_render_pipeline::common::document::pipeline_doc::pseudo_owner;
 use gosub_render_pipeline::common::geo::Rect;
 use gosub_render_pipeline::layering::layer::LayerList;
@@ -96,6 +97,17 @@ pub struct PickerRequest {
     pub step: Option<String>,
 }
 
+/// A submit that constraint validation stopped: the control to fix and what is wrong with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidReport {
+    pub node: NodeId,
+    /// The control's border box in its layer's px and how that layer moves with the scroll
+    /// (page px for a control in the flow, viewport px for a fixed one); `None` when no
+    /// invalid control is rendered, which stops the submit with nothing to point at.
+    pub anchor: Option<(Rect, TileAnchor)>,
+    pub message: String,
+}
+
 /// A textarea resize in progress: where the pointer started and the border-box size then.
 #[derive(Debug, Clone, Copy)]
 struct ResizeDrag {
@@ -114,6 +126,8 @@ struct ResizeDrag {
 pub(crate) struct PageInput {
     /// A form submit triggered by the last click/key, for the tab worker to navigate.
     pending_submission: Option<Submission>,
+    /// A submit the form's constraints stopped, for the tab worker to tell the embedder.
+    invalid_report: Option<InvalidReport>,
     /// Range slider being dragged: the input and its layout element (for track geometry).
     drag_range: Option<(NodeId, LayoutElementId)>,
     /// Textarea corner being dragged.
@@ -122,8 +136,8 @@ pub(crate) struct PageInput {
     drag_popup_thumb: Option<(f64, usize)>,
     /// Selection being dragged out in a text control.
     drag_select: Option<(NodeId, LayoutElementId)>,
-    /// Textarea scrollbar thumb being dragged: pointer y and scroll row at the press.
-    drag_area_thumb: Option<(NodeId, LayoutElementId, f64, usize)>,
+    /// Textarea scrollbar thumb being dragged: pointer position and scroll row at the press.
+    drag_area_thumb: Option<(NodeId, LayoutElementId, (f64, f64), usize)>,
     /// Last press (time, position, click count) for double/triple-click detection.
     last_press: Option<(std::time::Instant, f64, f64, u8)>,
     /// Clipboard traffic towards the embedder; see `text_ui`.
@@ -158,6 +172,35 @@ pub(crate) fn hit_at(
     })
 }
 
+/// Viewport point `(vp_x, vp_y)` in `lei`'s layout coordinates: on the page as `lei`'s layer
+/// scrolls (a fixed one does not), then through the transforms on the way. `None` when one of
+/// them flattens the plane.
+pub(crate) fn layout_point(
+    layer_list: Option<&LayerList>,
+    lei: LayoutElementId,
+    (scroll_x, scroll_y): (f64, f64),
+    vp_x: f64,
+    vp_y: f64,
+) -> Option<(f64, f64)> {
+    let Some(layer_list) = layer_list else {
+        return Some((vp_x + scroll_x, vp_y + scroll_y));
+    };
+    let (x, y) = layer_list.page_point(lei, vp_x, vp_y, scroll_x, scroll_y);
+    layer_list.to_layout(lei, x, y)
+}
+
+/// A pointer move of (`dx`, `dy`) viewport px in `lei`'s layout coordinates: scaled and turned
+/// back through the transforms on the way.
+pub(crate) fn layout_delta(layer_list: Option<&LayerList>, lei: LayoutElementId, dx: f64, dy: f64) -> (f64, f64) {
+    let Some(layer_list) = layer_list else {
+        return (dx, dy);
+    };
+    match (layer_list.to_layout(lei, dx, dy), layer_list.to_layout(lei, 0.0, 0.0)) {
+        (Some((x1, y1)), Some((x0, y0))) => (x1 - x0, y1 - y0),
+        _ => (dx, dy),
+    }
+}
+
 /// The layout element `node` was laid out into, if it has one.
 pub(crate) fn layout_element_of(layer_list: Option<&LayerList>, node: NodeId) -> Option<LayoutElementId> {
     layer_list?
@@ -168,14 +211,22 @@ pub(crate) fn layout_element_of(layer_list: Option<&LayerList>, node: NodeId) ->
         .map(|(id, _)| *id)
 }
 
-/// The border box of `node`'s form control, in document coordinates.
-fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<Rect> {
-    layer_list?
+/// The border box of `node`'s form control in its layer's coordinates, and that layer's anchor:
+/// what turns the box into viewport px for a scroll offset ([`anchored_tile_pos`]).
+fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<(Rect, TileAnchor)> {
+    let layer_list = layer_list?;
+    let (id, el) = layer_list
         .layout_tree
         .arena
+        .iter()
+        .find(|(_, el)| el.dom_node_id == node && matches!(el.context, ElementContext::FormControl(_)))?;
+    let anchor = layer_list
+        .layers
+        .read()
         .values()
-        .find(|el| el.dom_node_id == node && matches!(el.context, ElementContext::FormControl(_)))
-        .map(|el| el.box_model.border_box)
+        .find(|layer| layer.elements.contains(id))
+        .map_or(TileAnchor::Scroll, |layer| layer.anchor);
+    Some((layer_list.to_page(*id, el.box_model.border_box), anchor))
 }
 
 /// A press inside the bottom-right grip of a resizable textarea starts a resize.
@@ -198,7 +249,7 @@ fn resize_grip_hit(
         return None;
     }
     let bb = el.box_model.border_box;
-    let (x, y) = (vp_x + scroll_x, vp_y + scroll_y);
+    let (x, y) = layout_point(layer_list, lei, (scroll_x, scroll_y), vp_x, vp_y)?;
     const GRIP: f64 = 16.0;
     if x < bb.x + bb.width - GRIP || y < bb.y + bb.height - GRIP {
         return None;
@@ -250,10 +301,15 @@ impl PageInput {
         let ix = host.interaction_snapshot();
         let previous = ix.focused_node();
         let unchanged = previous == node && node.is_none_or(|n| ix.is_focus_visible(n) == visible);
+        let state = host.interaction_mut();
         if unchanged {
+            // Focus whose node left the document reads as none, but stays in the state until a
+            // pass prunes it. A blur clears it, or it would come back with its node.
+            if node.is_none() {
+                state.focus = None;
+            }
             return false;
         }
-        let state = host.interaction_mut();
         state.focus = node;
         state.focus_visible = visible;
         let nodes: Vec<NodeId> = [previous, node].into_iter().flatten().collect();
@@ -307,7 +363,7 @@ impl PageInput {
         if leaf == Some(target) && edit::range_params(&doc, target).is_some() {
             if let Some(lei) = lei {
                 self.drag_range = Some((target, lei));
-                return self.drag_to(host, vp_x);
+                return self.drag_to(host, vp_x, vp_y);
             }
         }
         // Pressing a textarea's grip corner starts a resize.
@@ -345,7 +401,8 @@ impl PageInput {
         let Some(doc) = host.document() else {
             return false;
         };
-        let anchor = control_anchor(host.layer_list().as_deref(), node).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let anchor =
+            control_anchor(host.layer_list().as_deref(), node).map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |(r, _)| r);
         // Viewport coordinates, like the pointer events the shell sends: it is placing a
         // window over the control, not over the document.
         let (scroll_x, scroll_y) = host.scroll();
@@ -383,8 +440,13 @@ impl PageInput {
         if edit::picker_value(&doc, &ix, node, kind) == next && ix.control_edit_state(node).is_some() {
             return false;
         }
-        host.interaction_mut()
-            .set_edit(node, Some(gosub_interface::document::ControlEditState::new(next, 0)));
+        host.interaction_mut().set_edit(
+            node,
+            Some(gosub_interface::document::ControlEditState {
+                dirty: true,
+                ..gosub_interface::document::ControlEditState::new(next, 0)
+            }),
+        );
         Self::request_repaint(host, node);
         true
     }
@@ -405,7 +467,7 @@ impl PageInput {
     /// resize (re-layout).
     pub fn drag_move<H: InputHost>(&mut self, host: &mut H, vp_x: f64, vp_y: f64) -> bool {
         if self.drag_range.is_some() {
-            return self.drag_to(host, vp_x);
+            return self.drag_to(host, vp_x, vp_y);
         }
         if let Some((start_y, start_first)) = self.drag_popup_thumb {
             return self.popup_thumb_drag_to(host, start_y, start_first, vp_y);
@@ -414,7 +476,7 @@ impl PageInput {
             return self.drag_select_to(host, vp_x, vp_y);
         }
         if self.drag_area_thumb.is_some() {
-            return self.area_thumb_drag_to(host, vp_y);
+            return self.area_thumb_drag_to(host, vp_x, vp_y);
         }
         let Some(drag) = self.drag_resize else {
             return false;
@@ -422,12 +484,18 @@ impl PageInput {
         if host.document().is_none() {
             return false;
         }
+        let (dx, dy) = {
+            let ll = host.layer_list();
+            layout_element_of(ll.as_deref(), drag.node).map_or((vp_x - drag.start.0, vp_y - drag.start.1), |lei| {
+                layout_delta(ll.as_deref(), lei, vp_x - drag.start.0, vp_y - drag.start.1)
+            })
+        };
         let (mut w, mut h) = drag.size;
         if drag.horizontal {
-            w = (drag.size.0 + vp_x - drag.start.0).max(40.0);
+            w = (drag.size.0 + dx).max(40.0);
         }
         if drag.vertical {
-            h = (drag.size.1 + vp_y - drag.start.1).max(30.0);
+            h = (drag.size.1 + dy).max(30.0);
         }
         if host.interaction_snapshot().control_size(drag.node) == Some((w, h)) {
             return false;
@@ -451,23 +519,27 @@ impl PageInput {
 
     /// Set the dragged slider from a viewport x, mapping the thumb's travel across the content
     /// box the same way the painter does (thumb diameter = min(12, height)).
-    fn drag_to<H: InputHost>(&mut self, host: &mut H, vp_x: f64) -> bool {
+    fn drag_to<H: InputHost>(&mut self, host: &mut H, vp_x: f64, vp_y: f64) -> bool {
         let (Some((node, lei)), Some(doc)) = (self.drag_range, host.document()) else {
             return false;
         };
         let Some((min, max, step)) = edit::range_params(&doc, node) else {
             return false;
         };
-        let Some(cb) = host
-            .layer_list()
+        let ll = host.layer_list();
+        let Some(cb) = ll
+            .as_deref()
             .and_then(|ll| ll.layout_tree.get_node_by_id(lei).map(|el| el.box_model.content_box))
         else {
             return false;
         };
+        let Some((x, _)) = layout_point(ll.as_deref(), lei, host.scroll(), vp_x, vp_y) else {
+            return false;
+        };
+        drop(ll);
         let d = 12.0_f64.min(cb.height);
         let travel = (cb.width - d).max(1.0);
-        let (scroll_x, _) = host.scroll();
-        let fraction = ((vp_x + scroll_x - cb.x - d / 2.0) / travel).clamp(0.0, 1.0);
+        let fraction = ((x - cb.x - d / 2.0) / travel).clamp(0.0, 1.0);
         let value = edit::range_snap(min, max, step, min + fraction * (max - min));
         Self::set_range_value(host, node, value)
     }
@@ -483,10 +555,10 @@ impl PageInput {
         }
         host.interaction_mut().set_edit(
             node,
-            Some(gosub_interface::document::ControlEditState::new(
-                edit::format_number(value),
-                0,
-            )),
+            Some(gosub_interface::document::ControlEditState {
+                dirty: true,
+                ..gosub_interface::document::ControlEditState::new(edit::format_number(value), 0)
+            }),
         );
         Self::request_repaint(host, node);
         true
@@ -520,8 +592,15 @@ impl PageInput {
         self.pending_submission.take()
     }
 
+    /// The submit constraint validation stopped since the last call (consumed).
+    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
+        self.invalid_report.take()
+    }
+
     /// Submit the form owning `control` (a submit button, or a text field on Enter). Nothing
-    /// happens outside a form or without a document URL to resolve against.
+    /// happens outside a form or without a document URL to resolve against. Unless the form
+    /// has `novalidate` or the submitter `formnovalidate`, a control that fails its
+    /// constraints stops the submit: it gets the focus, and the report waits for the worker.
     fn submit<H: InputHost>(&mut self, host: &mut H, control: NodeId, submitter: Option<NodeId>) -> bool {
         let Some(doc) = host.document() else {
             return false;
@@ -532,6 +611,44 @@ impl PageInput {
         let Some(base) = doc.url() else {
             return false;
         };
+        let validate = doc.attribute(form, "novalidate").is_none()
+            && submitter.is_none_or(|s| doc.attribute(s, "formnovalidate").is_none());
+        if validate {
+            let invalid = form::validity::invalid_controls(&doc, &host.interaction_snapshot(), form);
+            if !invalid.is_empty() {
+                // The first one the user can see and focus is the one to fix; one that is not
+                // rendered, or is `visibility: hidden`, can take no focus (HTML 6.6.3,
+                // focusable area), so with none shown the submit stops with nothing focused.
+                let layer_list = host.layer_list();
+                let shown = invalid.iter().find_map(|(node, message)| {
+                    let anchor = control_anchor(layer_list.as_deref(), *node)?;
+                    let visible = layer_list
+                        .as_deref()
+                        .is_some_and(|ll| ll.layout_tree.render_tree.doc.computed_style(*node).is_visible());
+                    visible.then_some((*node, message, anchor))
+                });
+                let report = match shown {
+                    Some((node, message, anchor)) => {
+                        self.set_focus(host, Some(node), true);
+                        InvalidReport {
+                            node,
+                            anchor: Some(anchor),
+                            message: message.clone(),
+                        }
+                    }
+                    None => InvalidReport {
+                        node: invalid[0].0,
+                        anchor: None,
+                        message: invalid[0].1.clone(),
+                    },
+                };
+                // The latest attempt is the one that counts.
+                self.pending_submission = None;
+                self.invalid_report = Some(report);
+                return true;
+            }
+        }
+        self.invalid_report = None;
         self.pending_submission = form::submission(&doc, &host.interaction_snapshot(), form, submitter, &base);
         self.pending_submission.is_some()
     }
@@ -764,6 +881,10 @@ impl PageInput {
         if host.interaction_snapshot().open_select().is_some() {
             Self::close_select_popup(host);
             changed = true;
+        } else {
+            // As for focus in `set_focus`: a dropdown whose select left the document reads as
+            // closed but is still in the state.
+            host.interaction_mut().open_select = None;
         }
         changed |= self.set_focus(host, None, false);
         self.end_drag();

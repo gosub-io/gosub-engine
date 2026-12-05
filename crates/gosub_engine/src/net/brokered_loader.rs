@@ -112,7 +112,7 @@ impl ResourceLoader for BrokeredLoader {
         let started = std::time::Instant::now();
         let result = self.load_inner(url, kind);
         crate::telemetry::net_load(url.as_str(), self.tab_id, started, result.as_ref().ok());
-        result.and_then(into_loaded)
+        result.and_then(|result| into_loaded(result, url))
     }
 
     fn for_document(
@@ -252,12 +252,15 @@ impl BrokeredLoader {
     }
 }
 
-fn into_loaded(result: FetchResult) -> Result<LoadedResource, LoadError> {
+pub(crate) fn into_loaded(result: FetchResult, requested: &Url) -> Result<LoadedResource, LoadError> {
     match result {
         FetchResult::Buffered { meta, body } => Ok(LoadedResource {
             status: meta.status,
             content_type: meta.content_type,
             body,
+            // Only a redirect names one: a `data:` URL is as large as its body, and would go
+            // to the renderer twice.
+            final_url: (meta.final_url != *requested).then_some(meta.final_url),
         }),
         // Brokered loads are submitted buffered, so a stream here means the
         // request was rewritten somewhere in between.
@@ -293,6 +296,30 @@ fn warn_if_current_thread_runtime() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A load the network redirected names where it came from, for the stylesheet parsed from it;
+    /// one that was not names nothing.
+    #[test]
+    fn a_load_keeps_the_url_it_was_redirected_to() {
+        let load = |requested: &str, from: &str| {
+            let meta = crate::net::types::FetchResultMeta::synthetic(Url::parse(from).unwrap());
+            let result = FetchResult::Buffered {
+                meta,
+                body: bytes::Bytes::from_static(b"p {}"),
+            };
+            into_loaded(result, &Url::parse(requested).unwrap())
+                .expect("loaded")
+                .final_url
+        };
+        assert_eq!(
+            load("https://site.test/a.css", "https://cdn.test/a.css")
+                .map(String::from)
+                .as_deref(),
+            Some("https://cdn.test/a.css")
+        );
+        assert_eq!(load("https://site.test/a.css", "https://site.test/a.css"), None);
+        assert_eq!(load("data:text/css,p%7B%7D", "data:text/css,p%7B%7D"), None);
+    }
 
     /// A renderer's stylesheet or web font can be a `data:` URL; the loader
     /// hands it to the I/O runtime like any fetch. `file:` is still refused.

@@ -59,7 +59,7 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         location: Location,
     ) -> NodeId;
 
-    fn create_text(&mut self, value: &str, location: Location) -> NodeId;
+    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId;
     fn create_comment(&mut self, value: &str, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,
@@ -109,6 +109,14 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn attributes(&self, id: NodeId) -> Option<&Attributes>;
     fn set_attribute(&mut self, id: NodeId, name: &str, value: &str);
     fn remove_attribute(&mut self, id: NodeId, name: &str);
+
+    /// Whether the `<option>` `id` is selected: its selectedness, which starts as its `selected`
+    /// attribute and then follows the changes the spec names. False for anything else.
+    fn is_option_selected(&self, id: NodeId) -> bool;
+    /// The `<select>` whose list of options `option` is in.
+    fn option_select(&self, option: NodeId) -> Option<NodeId>;
+    /// The first option in `select`'s list of options that is selected, in tree order.
+    fn first_selected_option(&self, select: NodeId) -> Option<NodeId>;
 
     fn add_class(&mut self, id: NodeId, class: &str);
     fn has_class(&self, id: NodeId, name: &str) -> bool;
@@ -208,6 +216,10 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn node_count(&self) -> usize;
     fn peek_next_id(&self) -> NodeId;
 
+    /// Give back the room the document grew into while it was being built. The parser calls
+    /// this once it is done; a document that keeps no spare capacity leaves it as is.
+    fn shrink_to_fit(&mut self) {}
+
     // CSS stylesheets
 
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet];
@@ -289,6 +301,9 @@ pub struct ControlEditState {
     pub anchor: Option<usize>,
     /// First visual row a `<textarea>` shows (the engine keeps the caret inside the view).
     pub scroll: usize,
+    /// The user changed the value (HTML's dirty value flag). Placing the caret does not count;
+    /// only then do the length and bad-input constraints apply to it.
+    pub dirty: bool,
 }
 
 impl ControlEditState {
@@ -298,6 +313,7 @@ impl ControlEditState {
             caret,
             anchor: None,
             scroll: 0,
+            dirty: false,
         }
     }
 

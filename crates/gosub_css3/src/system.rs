@@ -209,6 +209,10 @@ impl CssSystem for Css3System {
         sheet.set_owner_media(media);
     }
 
+    fn set_stylesheet_fetched(sheet: &mut Self::Stylesheet) {
+        sheet.fetched = true;
+    }
+
     fn style_environment_fingerprint(sheets: &[Self::Stylesheet]) -> Option<u64> {
         Some(style_environment_fingerprint_impl(sheets))
     }
@@ -280,7 +284,7 @@ fn style_environment_fingerprint_impl(sheets: &[CssStylesheet]) -> u64 {
             let Some(conditions) = media else {
                 continue;
             };
-            for list in conditions {
+            for list in conditions.iter() {
                 // Hash each distinct condition once, in first-seen (rule) order, so the
                 // result is deterministic across runs.
                 if seen.insert(Arc::as_ptr(list) as usize) {
@@ -422,18 +426,9 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
             let filter = rule
                 .asks_about_ancestors()
                 .then(|| &**ancestors.get_or_insert_with(|| ancestor_filter::<C>(doc, id, known)));
-            // A rule applies with the highest specificity among its matching selectors.
-            let best = rule
-                .selectors()
-                .iter()
-                .filter_map(
-                    |selector| match match_selector::<C>(doc, ix, id, selector, pseudo, scope, filter) {
-                        (true, specificity) => Some(specificity),
-                        (false, _) => None,
-                    },
-                )
-                .max();
-            if let Some(specificity) = best {
+            // A rule applies with the highest specificity among the matching selectors in its list.
+            let (matches, specificity) = match_selector::<C>(doc, ix, id, rule.selector(), pseudo, scope, filter);
+            if matches {
                 matched.push(MatchedRule {
                     sheet,
                     rule,
@@ -687,6 +682,7 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                             *id,
                             value,
                             sheet,
+                            rule.source,
                             *important,
                             specificity,
                             depth,
@@ -717,10 +713,12 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                     // Tag the expanded longhands with this declaration's cascade origin
                     // and specificity, so e.g. an author `margin: 0` outranks the UA
                     // `body { margin: 8px }` instead of losing to it on processing order.
+                    let (location, url_base) = sheet.source_url(rule.source);
                     fix_list.set_info(FixListInfo::new(
                         sheet.origin,
                         declaration.important,
-                        Arc::clone(&sheet.url),
+                        Arc::clone(location),
+                        url_base,
                         specificity,
                         depth,
                         order,
@@ -769,6 +767,7 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
                         // here and gets its own allocation; it is then shared with the map.
                         &Arc::new(single_value(value)),
                         sheet,
+                        rule.source,
                         declaration.important,
                         specificity,
                         depth,
@@ -979,13 +978,11 @@ fn hover_fingerprints_impl(sheets: &[CssStylesheet]) -> HoverFingerprints {
 
     for sheet in sheets {
         for rule in &sheet.rules {
-            for selector in &rule.selectors {
-                for part_list in selector.complexes() {
-                    if !fingerprint_complex(part_list, &[], &mut fp) {
-                        // A `:hover` with nothing to narrow it - every node is sensitive.
-                        fp.has_universal = true;
-                        return fp;
-                    }
+            for part_list in rule.selector.complexes() {
+                if !fingerprint_complex(part_list, &[], &mut fp) {
+                    // A `:hover` with nothing to narrow it - every node is sensitive.
+                    fp.has_universal = true;
+                    return fp;
                 }
             }
         }
@@ -1055,15 +1052,15 @@ fn record_hover_compound<'a>(
     for part in compound {
         match part {
             CssSelectorPart::Type(t) => {
-                fp.types.insert(t.clone());
+                fp.types.insert(t.as_str().into());
                 specific = true;
             }
             CssSelectorPart::Class(c) => {
-                fp.classes.insert(c.clone());
+                fp.classes.insert(c.as_str().into());
                 specific = true;
             }
             CssSelectorPart::Id(id) => {
-                fp.ids.insert(id.clone());
+                fp.ids.insert(id.as_str().into());
                 specific = true;
             }
             _ => {}
@@ -1102,6 +1099,7 @@ pub fn add_property_to_map(
         id,
         &declaration.value,
         sheet,
+        0,
         declaration.important,
         specificity,
         shadow_depth,
@@ -1121,6 +1119,7 @@ fn push_declaration(
     id: PropertyId,
     value: &Arc<CssValue>,
     sheet: &crate::stylesheet::CssStylesheet,
+    source: u32,
     important: bool,
     specificity: Specificity,
     shadow_depth: u16,
@@ -1128,13 +1127,15 @@ fn push_declaration(
     layer: Option<u32>,
     attached: bool,
 ) {
+    let (location, url_base) = sheet.source_url(source);
     let declaration = DeclarationProperty {
         // Shared with the rule this came from: a refcount bump per element rather than a
         // deep copy of the value into every map the rule reaches.
         value: Arc::clone(value),
         origin: sheet.origin,
         important,
-        location: Arc::clone(&sheet.url),
+        location: Arc::clone(location),
+        url_base,
         specificity,
         shadow_depth,
         order,

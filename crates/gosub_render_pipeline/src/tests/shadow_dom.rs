@@ -374,16 +374,14 @@ fn contents_on_the_root_or_a_replaced_element_has_nothing_to_splice() {
 }
 
 #[test]
-fn contents_among_table_parts_keeps_its_box() {
-    // The anonymous table boxes are built over DOM parents and siblings, so a `contents` inside
-    // a table part, or holding table parts, is not spliced: it keeps the block box it had, and
-    // stays the box parent of its children.
+fn contents_among_table_parts_is_spliced_too() {
+    // The anonymous table boxes are built over box parents and box siblings, so a `contents`
+    // inside a table part, or holding table parts, is spliced like any other.
     let a = adapter(
-        "<body><table><tbody id=tb style=display:contents><tr id=tr><td>x</td></tr></tbody></table>\
+        "<body><table id=table><tbody id=tb style=display:contents><tr id=tr><td>x</td></tr></tbody></table>\
          <div><div id=cells style=display:contents><span id=cell style=display:table-cell>y</span></div></div>",
     );
-    // Anonymous table boxes may sit in between, as they do around a `display: block` tbody.
     let box_ancestors = |id| std::iter::successors(a.parent(id), |&p| a.parent(p)).collect::<Vec<_>>();
-    assert!(box_ancestors(by_id(&a, "tr")).contains(&by_id(&a, "tb")));
-    assert!(box_ancestors(by_id(&a, "cell")).contains(&by_id(&a, "cells")));
+    assert_eq!(a.parent(by_id(&a, "tr")), Some(by_id(&a, "table")));
+    assert!(!box_ancestors(by_id(&a, "cell")).contains(&by_id(&a, "cells")));
 }
