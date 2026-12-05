@@ -26,6 +26,7 @@
 pub mod class;
 pub mod control;
 pub mod convert;
+pub mod dom_string;
 pub mod error;
 pub mod fast;
 pub mod gc;
@@ -36,6 +37,7 @@ pub mod runtime;
 pub use class::{class_info, Class, ClassInfo, Constant, Constructor, IndexedProps, Member, MemberFlags, NamedProps};
 pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Terminator};
 pub use convert::{FromJs, IntoJs};
+pub use dom_string::DomString;
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
 pub use gc::{Root, Trace, Traced, Tracer};
