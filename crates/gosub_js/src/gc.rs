@@ -10,7 +10,10 @@
 //!   load): a [`Root`]. It lives until the root is dropped. A promise's resolver, for a
 //!   promise the host settles later, goes into a [`ResolverRoot`].
 //! - **A root inside native data is a bug**: the data's object would keep itself alive
-//!   through it, and every cycle through it leaks until the realm goes.
+//!   through it, and every cycle through it leaks until the realm goes. Namespace data is
+//!   the exception: the realm keeps it until it goes anyway, so a root there (`console`'s
+//!   original `String`) adds no cycle. It still keeps its value alive: drop a root that is
+//!   no longer needed.
 //!
 //! The collector runs on the realm's thread, at any engine call. So `trace` must not
 //! allocate or call into JS, and a binding never holds a mutable `RefCell` borrow of its
@@ -94,7 +97,8 @@ impl<R: Runtime> Traced<R> {
 }
 
 /// A JS value kept alive by the host until the root is dropped. Made with
-/// [`Scope::root`](crate::Scope::root). Not for native data: see the module docs.
+/// [`Scope::root`](crate::Scope::root). Not for native data other than a namespace's: see
+/// the module docs.
 ///
 /// Engines: a root may be dropped after its realm is gone, and that must be safe (V8's
 /// `Global` checks its isolate handle on drop).

@@ -8,6 +8,7 @@
 //! rather than a tab.
 
 use crate::html::{EngineDocument, RenderConfiguration};
+use crate::net::resource_loader::Fetched;
 use gosub_interface::css3::CssStylesheet as _;
 use gosub_interface::document::Document as _;
 use gosub_interface::font_system::FontSystem as _;
@@ -371,7 +372,7 @@ async fn fetch_font(
             Some(url.to_string()),
         ),
     }
-    body.map(|(_, bytes)| bytes)
+    body.map(|fetched| fetched.bytes)
 }
 
 /// The faces of `all` that are not in `applying`: what a document declares under media
@@ -410,7 +411,7 @@ where
 
 /// A blocking fetch: the bytes and their content type, or nothing.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-type FetchBlocking<'a> = &'a dyn Fn(&str) -> Option<(Option<String>, Vec<u8>)>;
+type FetchBlocking<'a> = &'a dyn Fn(&str) -> Option<Fetched>;
 
 /// Hands a fetched face to the font system: `(bytes, css_family)`.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -433,7 +434,7 @@ pub(crate) fn load_web_fonts_blocking<C: RenderConfiguration>(
         // Each source in turn until one fetches, decodes and registers, as `load_web_fonts`.
         for url in &face.sources {
             let bytes = match fetch(url.as_str()) {
-                Some((_, bytes)) if !bytes.is_empty() => bytes,
+                Some(Fetched { bytes, .. }) if !bytes.is_empty() => bytes,
                 _ => {
                     log::warn!("Web font fetch {url} produced nothing");
                     continue;
@@ -458,7 +459,7 @@ pub(crate) fn load_web_fonts_blocking<C: RenderConfiguration>(
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
 fn load_face_blocking(face: &Face, fetch: FetchBlocking<'_>) -> Option<(Url, Vec<u8>)> {
     face.sources.iter().find_map(|url| match fetch(url.as_str()) {
-        Some((_, bytes)) if !bytes.is_empty() => decode_web_font(bytes, url).map(|font| (url.clone(), font)),
+        Some(Fetched { bytes, .. }) if !bytes.is_empty() => decode_web_font(bytes, url).map(|font| (url.clone(), font)),
         _ => {
             log::warn!("Web font fetch {url} produced nothing");
             None
@@ -1217,7 +1218,11 @@ mod tests {
         let fetched = std::cell::RefCell::new(Vec::new());
         let fetch = |url: &str| {
             fetched.borrow_mut().push(url.to_string());
-            Some((None, gosub_shared::ROBOTO_FONT.to_vec()))
+            Some(Fetched {
+                url: url.to_string(),
+                content_type: None,
+                bytes: gosub_shared::ROBOTO_FONT.to_vec(),
+            })
         };
         let mut registered = Vec::new();
         let mut register = |_: Vec<u8>, family: &str| {

@@ -172,19 +172,30 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_table_text`"
     pub(crate) fn handle_in_table_text(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
-            Token::Text { text: value, location } if token.is_null() => {
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_null() => {
                 self.null_parse_errors(
                     value,
                     *location,
+                    marks,
                     "null character not allowed in in table text insertion mode",
                 );
                 // ignore token
             }
-            Token::Text { text: value, location } => {
+            Token::Text {
+                text: value, location, ..
+            } => {
                 if self.pending_table_character_tokens.is_empty() {
                     self.pending_table_character_location = *location;
                 }
@@ -207,7 +218,9 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     let tmp = token.clone();
                     self.foster_parenting = true;
 
-                    let tokens = self.split_mixed_token(&pending_chars, self.pending_table_character_location);
+                    // No NULs get here, and the pieces end up in one text node at the first
+                    // piece's location, so the pending text keeps no marks
+                    let tokens = self.split_mixed_token(&pending_chars, self.pending_table_character_location, &[]);
                     for mut token in tokens {
                         self.current_token = token.clone();
                         self.handle_in_body(&mut token);
@@ -216,9 +229,10 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                     self.foster_parenting = false;
                     self.current_token = tmp;
                 } else {
-                    self.insert_text_element(&Token::Text {
+                    self.insert_text_element(&mut Token::Text {
                         text: pending_chars,
                         location: self.pending_table_character_location,
+                        marks: Vec::new(),
                     });
                 }
 
@@ -294,8 +308,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// Handle insertion mode "`in_column_group`"
     pub(crate) fn handle_in_column_group(&mut self, token: &mut Token) {
         match &*token {
-            Token::Text { text: value, location } if token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
             }
             Token::Text { .. } if token.is_empty_or_white() => {
@@ -596,9 +614,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     pub(crate) fn close_cell(&mut self) {
         self.generate_implied_end_tags(None, false);
 
-        let cn_id = current_node_id!(self);
-        let tag = node_tag!(self, cn_id);
-
+        let tag = self.html_tag_name(current_node_id!(self));
         if tag != "td" && tag != "th" {
             self.parse_error("current node should be td or th");
         }
@@ -611,29 +627,24 @@ impl<C: HasDocument> Html5Parser<'_, C> {
 
     /// Pop all elements back to a table context
     pub(crate) fn clear_stack_back_to_table_context(&mut self) {
-        while !self.open_elements.is_empty() {
-            if ["table", "template", "html"].contains(&node_tag!(self, current_node_id!(self))) {
-                return;
-            }
-            self.open_elements.pop();
-        }
+        self.clear_stack_back_to(&["table", "template", "html"]);
     }
 
-    /// Pop all elements back to a table context
+    /// Pop all elements back to a table body context
     pub(crate) fn clear_stack_back_to_table_body_context(&mut self) {
-        while !self.open_elements.is_empty() {
-            if ["tbody", "tfoot", "thead", "template", "html"].contains(&node_tag!(self, current_node_id!(self))) {
-                return;
-            }
-            self.open_elements.pop();
-        }
+        self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
     }
 
     /// Pop all elements back to a table row context
     pub(crate) fn clear_stack_back_to_table_row_context(&mut self) {
-        while !self.open_elements.is_empty() {
-            let cn_id = current_node_id!(self);
-            if ["tr", "template", "html"].contains(&node_tag!(self, cn_id)) {
+        self.clear_stack_back_to(&["tr", "template", "html"]);
+    }
+
+    /// Pops elements until the current node is an HTML element named in `names`. A foreign
+    /// element with one of those names does not stop it.
+    fn clear_stack_back_to(&mut self, names: &[&str]) {
+        while let Some(&cn_id) = self.open_elements.last() {
+            if names.contains(&self.html_tag_name(cn_id)) {
                 return;
             }
             self.open_elements.pop();

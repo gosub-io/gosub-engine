@@ -133,6 +133,8 @@ pub struct FixListInfo {
     origin: CssOrigin,
     important: bool,
     location: Arc<str>,
+    /// See [`DeclarationProperty::url_base`].
+    url_base: bool,
     specificity: Specificity,
     /// Shadow depth of the declaring sheet, carried through shorthand expansion so the
     /// longhands it produces keep the cross-tree half of the cascade.
@@ -154,6 +156,7 @@ impl FixListInfo {
         origin: CssOrigin,
         important: bool,
         location: Arc<str>,
+        url_base: bool,
         specificity: Specificity,
         shadow_depth: u16,
         order: u32,
@@ -164,6 +167,7 @@ impl FixListInfo {
             origin,
             important,
             location,
+            url_base,
             specificity,
             shadow_depth,
             order,
@@ -652,6 +656,7 @@ impl FixList {
                 important: info.important,
                 specificity: info.specificity,
                 location: Arc::clone(&info.location),
+                url_base: info.url_base,
                 shadow_depth: info.shadow_depth,
                 order: info.order,
                 layer: info.layer,
@@ -664,6 +669,7 @@ impl FixList {
                 important: false,
                 specificity: Specificity::new(0, 0, 0),
                 location: no_location(),
+                url_base: false,
                 // A declaration with no info is a synthesized default, not something an
                 // author wrote, and it carries no tree of its own. Depth 0 would read as
                 // "from the document" - the *winning* end of the cross-tree comparison for
@@ -786,6 +792,7 @@ impl FixList {
                 decl.origin,
                 decl.important,
                 Arc::clone(&decl.location),
+                decl.url_base,
                 decl.specificity,
                 decl.shadow_depth,
                 decl.order,
@@ -1026,6 +1033,7 @@ pub fn expand_shorthand(property: &str, value: &CssValue) -> Option<Vec<(String,
         CssOrigin::Author,
         false,
         no_location(),
+        false,
         Specificity::new(0, 0, 0),
         0,
         0,
@@ -2104,6 +2112,7 @@ mod tests {
             CssOrigin::Author,
             false,
             no_location(),
+            false,
             Specificity::new(0, 0, 0),
             0,
             1,

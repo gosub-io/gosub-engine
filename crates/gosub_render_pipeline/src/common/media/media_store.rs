@@ -5,7 +5,7 @@ use crate::common::media::{
     MediaType, Svg,
 };
 use bytes::Bytes;
-use gosub_interface::media_decoder::{BrokeredDecode, ImageDecoder};
+use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, ImageDecoder, NaturalSize};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,11 +131,17 @@ pub struct MediaStore {
     /// go of under [`decoded_budget`](Self::set_decoded_budget) and decoded
     /// again when next drawn - what bounds a page of photographs.
     encoded: RwLock<HashMap<MediaId, EncodedSource>>,
+    /// Failed decodes per media id. Checked before decoding again, so a broken image is not
+    /// decoded each time it is drawn or laid out; see [`DECODE_TRIES`].
+    failed_decodes: RwLock<HashMap<MediaId, u8>>,
     /// Most recent use per media id, for choosing what to let go of.
     recent: parking_lot::Mutex<Recency>,
     /// Decoded raster bytes to keep resident; 0 (the default) keeps everything.
     decoded_budget: AtomicU64,
 }
+
+/// Decodes of one image, its bytes kept, that may fail before it is not decoded again.
+const DECODE_TRIES: u8 = 3;
 
 /// What a raster image can be decoded from again.
 struct EncodedSource {
@@ -144,6 +150,8 @@ struct EncodedSource {
     bytes: Bytes,
     /// Its size for layout, so asking is never a reason to decode.
     intrinsic: (u32, u32),
+    /// What it gave of its own size (see [`MediaImage::natural`]), kept for the same reason.
+    natural: NaturalSize,
 }
 
 #[derive(Default)]
@@ -173,7 +181,9 @@ impl MediaStore {
         let decoders = MediaDecoderRegistry::with_defaults();
 
         let default_svg = match decoders.decode(Some("image/svg+xml"), DEFAULT_SVG_DATA) {
-            Ok(DecodedMedia::Vector(tree)) => Some(Arc::new(Media::svg("gosub://default/svg", Svg::new(*tree)))),
+            Ok(DecodedMedia::Vector(tree, natural)) => {
+                Some(Arc::new(Media::svg("gosub://default/svg", Svg::new(*tree, natural))))
+            }
             Ok(DecodedMedia::Raster(_)) => {
                 log::error!("the built-in placeholder SVG decoded as a raster image; there will be no SVG placeholder");
                 None
@@ -186,7 +196,7 @@ impl MediaStore {
 
         let default_image = match decoders.decode(None, DEFAULT_IMAGE_DATA) {
             Ok(DecodedMedia::Raster(img)) => Some(Arc::new(Media::image("gosub://default/image", img))),
-            Ok(DecodedMedia::Vector(_)) => {
+            Ok(DecodedMedia::Vector(..)) => {
                 log::error!("the built-in placeholder image decoded as an SVG; there will be no image placeholder");
                 None
             }
@@ -220,6 +230,7 @@ impl MediaStore {
             decoders,
             decoder,
             encoded: RwLock::new(HashMap::new()),
+            failed_decodes: RwLock::new(HashMap::new()),
             recent: parking_lot::Mutex::new(Recency::default()),
             decoded_budget: AtomicU64::new(0),
         }
@@ -392,6 +403,9 @@ impl MediaStore {
 
     /// Decode an image whose pixels were let go of, from the bytes kept for it.
     fn revive(&self, media_id: MediaId) -> Option<Arc<Media>> {
+        if self.failed_decodes.read().get(&media_id) >= Some(&DECODE_TRIES) {
+            return None;
+        }
         let (src, mime, bytes) = {
             let encoded = self.encoded.read();
             let source = encoded.get(&media_id)?;
@@ -401,6 +415,15 @@ impl MediaStore {
             Ok(media) => Arc::new(media),
             Err(e) => {
                 log::warn!("could not decode '{src}' again: {e}");
+                // The same bytes in the same decoder fail the same way. A decoder process that
+                // failed may also have been one that could not be started or reached, so that
+                // gets a few tries.
+                let mut failed = self.failed_decodes.write();
+                let tries = failed.entry(media_id).or_default();
+                *tries = match e.downcast_ref::<DecodeError>() {
+                    Some(DecodeError::Failed(_)) => *tries + 1,
+                    _ => DECODE_TRIES,
+                };
                 return None;
             }
         };
@@ -435,6 +458,7 @@ impl MediaStore {
         entries.retain(|id, _| *id == DEFAULT_SVG_ID || *id == DEFAULT_IMAGE_ID);
         cache.clear();
         self.encoded.write().clear();
+        self.failed_decodes.write().clear();
         *self.recent.lock() = Recency::default();
     }
 
@@ -463,9 +487,9 @@ impl MediaStore {
                         // The decoder may have kept fewer pixels than the image has; it
                         // still lays out at its real size (bounded by the client).
                         .with_intrinsic(raster.intrinsic_width, raster.intrinsic_height);
-                    Ok(Media::image(src, image))
+                    Ok(Media::image_with_natural(src, image, raster.natural))
                 }
-                Err(e) => Err(anyhow::anyhow!("brokered decode of '{}' failed: {}", src, e)),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("brokered decode of '{src}' failed"))),
             };
         }
 
@@ -476,7 +500,7 @@ impl MediaStore {
     fn decode_locally(&self, src: &str, mime: Option<&str>, data: &[u8]) -> anyhow::Result<Media> {
         match self.decoders.decode(mime, data) {
             Ok(DecodedMedia::Raster(img)) => Ok(Media::image(src, img)),
-            Ok(DecodedMedia::Vector(tree)) => Ok(Media::svg(src, Svg::new(*tree))),
+            Ok(DecodedMedia::Vector(tree, natural)) => Ok(Media::svg(src, Svg::new(*tree, natural))),
             Err(e) => Err(anyhow::anyhow!("Failed to decode media from '{}': {}", src, e)),
         }
     }
@@ -605,6 +629,8 @@ impl MediaStore {
                         mime,
                         bytes,
                         intrinsic,
+                        // Only a raster has its size in a header, and a raster has all of it.
+                        natural: NaturalSize::of(intrinsic.0 as f32, intrinsic.1 as f32),
                     },
                 );
                 return Ok(media_id);
@@ -615,11 +641,14 @@ impl MediaStore {
 
         let media_id = self.allocate_media_id();
         let intrinsic = match &media {
-            Media::Image(image) => Some((image.image.intrinsic_width(), image.image.intrinsic_height())),
+            Media::Image(image) => Some((
+                (image.image.intrinsic_width(), image.image.intrinsic_height()),
+                image.natural(),
+            )),
             Media::Svg(_) => None,
         };
         self.entries.write().insert(media_id, Arc::new(media));
-        if let Some(intrinsic) = intrinsic {
+        if let Some((intrinsic, natural)) = intrinsic {
             // Kept so the pixels can be given up and brought back (see `set_decoded_budget`).
             self.encoded.write().insert(
                 media_id,
@@ -628,6 +657,7 @@ impl MediaStore {
                     mime,
                     bytes,
                     intrinsic,
+                    natural,
                 },
             );
             self.touch(media_id);
@@ -663,6 +693,12 @@ impl MediaStore {
         }
     }
 
+    /// Whether `media_id`'s pixels are there or decode now. A synchronous load reads only a
+    /// raster's header (see `load_media_from_source`), so its pixels can still be broken.
+    pub fn decodes(&self, media_id: MediaId) -> bool {
+        self.entries.read().contains_key(&media_id) || self.revive(media_id).is_some()
+    }
+
     /// True for the built-in fallback placeholders, so callers can avoid propagating a
     /// placeholder's intrinsic pixel dimensions into layout.
     pub fn is_placeholder(&self, media_id: MediaId) -> bool {
@@ -683,6 +719,19 @@ impl MediaStore {
         match self.entries.read().get(&media_id).map(|m| &**m) {
             Some(Media::Image(image)) => Some((image.image.intrinsic_width(), image.image.intrinsic_height())),
             _ => None,
+        }
+    }
+
+    /// What the image gave of its own size (css-images-3 §4.1), without decoding it: what an
+    /// image without a specified size is sized from. `None` for an unknown id.
+    pub fn natural_size(&self, media_id: MediaId) -> Option<NaturalSize> {
+        if let Some(source) = self.encoded.read().get(&media_id) {
+            return Some(source.natural);
+        }
+        match self.entries.read().get(&media_id).map(|m| &**m) {
+            Some(Media::Image(image)) => Some(image.natural()),
+            Some(Media::Svg(svg)) => Some(svg.svg.natural),
+            None => None,
         }
     }
 
@@ -862,6 +911,7 @@ mod brokered_decoder_tests {
                 height: 1,
                 intrinsic_width: 4000,
                 intrinsic_height: 2000,
+                natural: None,
                 rgba: bytes::Bytes::from(vec![255u8; 2 * 4]),
             }))
         }
@@ -883,6 +933,107 @@ mod brokered_decoder_tests {
             (image.image.intrinsic_width(), image.image.intrinsic_height()),
             (4000, 2000)
         );
+    }
+
+    /// Answers like the decoder process does for an SVG with only a `viewBox`.
+    #[derive(Debug)]
+    struct Sizeless;
+
+    impl ImageDecoder for Sizeless {
+        fn decode(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<BrokeredDecode, DecodeError> {
+            Ok(BrokeredDecode::Raster(RasterImage {
+                width: 2,
+                height: 1,
+                intrinsic_width: 24,
+                intrinsic_height: 12,
+                natural: Some(NaturalSize {
+                    width: None,
+                    height: None,
+                    ratio: Some(2.0),
+                }),
+                rgba: bytes::Bytes::from(vec![255u8; 2 * 4]),
+            }))
+        }
+
+        fn dimensions(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
+            Err(DecodeError::Unsupported("no header".into()))
+        }
+    }
+
+    /// Reads every header and fails every decode with `error`, counting the decodes.
+    #[derive(Debug)]
+    struct Broken {
+        error: DecodeError,
+        decodes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ImageDecoder for Broken {
+        fn decode(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<BrokeredDecode, DecodeError> {
+            self.decodes.fetch_add(1, Ordering::Relaxed);
+            Err(self.error.clone())
+        }
+
+        fn dimensions(&self, _mime: Option<&str>, _bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
+            Ok((12, 10))
+        }
+    }
+
+    /// Pixels that did not decode are not decoded again each time they are asked for. A decoder
+    /// process that failed, which may not have been the bytes' fault, gets a few tries.
+    #[test]
+    fn a_failed_decode_is_tried_once_unless_it_may_work_next_time() {
+        for (error, tries) in [
+            (DecodeError::Unsupported("corrupt".into()), 1),
+            (DecodeError::TimedOut, 1),
+            (
+                DecodeError::Failed("the decoder stopped responding".into()),
+                DECODE_TRIES as usize,
+            ),
+        ] {
+            let decoder = Arc::new(Broken {
+                error: error.clone(),
+                decodes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let store = Arc::new(MediaStore::with_decoder(Some(decoder.clone())));
+            store.set_synchronous_fetch(true);
+            let MediaRequest::Ready(id) = store.request_media("data:image/png;base64,AAAA", MediaInitiator::Plain)
+            else {
+                panic!("synchronous load should be ready");
+            };
+            for _ in 0..5 {
+                assert!(!store.decodes(id), "{error}");
+            }
+            assert!(store.get(id, MediaType::Image).is_some(), "{error}: the placeholder");
+            assert_eq!(decoder.decodes.load(Ordering::Relaxed), tries, "{error}");
+        }
+    }
+
+    /// The size an SVG gave survives being decoded elsewhere; a raster's is its intrinsic one.
+    #[test]
+    fn a_brokered_image_keeps_its_natural_size() {
+        let store = Arc::new(MediaStore::with_decoder(Some(Arc::new(Sizeless))));
+        store.set_synchronous_fetch(true);
+        let load = |src: &str| match store.request_media(src, MediaInitiator::Plain) {
+            MediaRequest::Ready(id) => id,
+            MediaRequest::Pending => panic!("synchronous load should be ready"),
+        };
+        let id = load("data:image/svg+xml,%3Csvg%3E%3C/svg%3E");
+        let sizeless = NaturalSize {
+            width: None,
+            height: None,
+            ratio: Some(2.0),
+        };
+        assert_eq!(store.natural_size(id), Some(sizeless));
+
+        // And once its pixels are given up under the budget: asking is no reason to decode.
+        store.set_decoded_budget(1);
+        let other = load("data:image/svg+xml,%3Csvg%20%3E%3C/svg%3E");
+        assert!(!store.entries.read().contains_key(&id) && store.entries.read().contains_key(&other));
+        assert_eq!(store.natural_size(id), Some(sizeless));
+
+        let store = MediaStore::with_decoder(Some(Arc::new(Downscaling)));
+        let id = store.load_media_from_data(MediaType::Image, b"any").expect("decodes");
+        assert_eq!(store.natural_size(id), Some(NaturalSize::of(4000.0, 2000.0)));
     }
 
     #[test]

@@ -9,8 +9,8 @@
 use crate::engine::damage::{Damage, DamageLevel};
 use crate::engine::events::{CursorShape, HitTestResponse};
 pub use crate::engine::form::Submission;
-pub use crate::engine::input::PickerRequest;
 use crate::engine::input::{self, InputHost, PageInput};
+pub use crate::engine::input::{InvalidReport, PickerRequest};
 
 /// How long a landed image waits for the next before the page re-renders.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -282,7 +282,7 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     config_store: Config,
 
     /// LRU bookkeeping + eviction for the tile caches, bounded by the
-    /// `renderer.tile.cache_budget_mb` setting.
+    /// `renderer.tile.cache_budget_bytes` setting.
     tile_budget: TileBudget,
     /// The loader subresources go through - kept beside the media store (which
     /// also holds it) because an out-of-process render needs it directly: the
@@ -815,6 +815,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // Node ids belong to the document that is gone; an answer for the old picker must not
         // land on whatever node the new document gave the same id to.
         self.input.forget_picker();
+        // So would a stopped submit's report, read after the switch.
+        let _ = self.input.take_invalid_report();
     }
 
     /// Drop cached raster output when the device-pixel ratio has moved since it was produced.
@@ -1448,7 +1450,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.tile_budget.note_rastered_window(self.page_view(), page);
     }
 
-    /// Apply the `renderer.tile.cache_budget_mb` budget to the current pipeline cache, evicting
+    /// Apply the `renderer.tile.cache_budget_bytes` budget to the current pipeline cache, evicting
     /// LRU tiles outside the raster window. `full_raster` marks that every tile in the window was
     /// just re-rasterized, so previously evicted regions are live again.
     fn enforce_tile_budget(&mut self, full_raster: bool) {
@@ -1459,13 +1461,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let Some(cache) = self.pipeline_cache.as_mut() else {
             return;
         };
-        let budget_mb = self.config_store.get_uint("renderer.tile.cache_budget_mb");
-        let report = self.tile_budget.enforce(
-            &mut cache.tiles,
-            &mut cache.tile_pixel_cache,
-            view,
-            budget_mb.saturating_mul(1024 * 1024),
-        );
+        let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
+        let report = self
+            .tile_budget
+            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget);
         if report.evicted_tiles > 0 {
             // The compositor tile list must not keep evicted pixels alive; rebuild it.
             cache.cached_tiles = Arc::new(cpu_cached_tiles(&cache.tiles));
@@ -2594,10 +2593,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             .into_iter()
             .flatten()
             .filter_map(|lei| layer_list.layout_tree.get_node_by_id(lei))
-            .map(|el| {
-                let m = el.box_model.margin_box;
-                PipelineRect::new(m.x, m.y, m.width, m.height)
-            })
+            .map(|el| layer_list.to_page(el.id, el.box_model.margin_box))
             .collect();
         for rect in rects {
             self.damage.add_rect(rect);
@@ -2795,6 +2791,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// The submission the last click/Enter asked for, if any (consumed).
     pub fn take_submission(&mut self) -> Option<Submission> {
         self.input.take_submission()
+    }
+
+    /// The submit constraint validation stopped since the last call, if any (consumed).
+    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
+        self.input.take_invalid_report()
     }
 
     /// Key press for the focused control: text editing, or Space toggling a checkbox/radio.
@@ -5714,7 +5715,10 @@ mod tests {
         fn page_context(budget_mb: usize, html: &str) -> (BrowsingContext<DefaultRenderConfig>, Arc<AtomicUsize>) {
             let config = settings_store::default_config();
             assert!(config
-                .set("renderer.tile.cache_budget_mb", Setting::UInt(budget_mb))
+                .set(
+                    "renderer.tile.cache_budget_bytes",
+                    Setting::UInt(budget_mb * 1024 * 1024)
+                )
                 .is_ok());
 
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(config);

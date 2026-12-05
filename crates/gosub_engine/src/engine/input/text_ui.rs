@@ -3,7 +3,7 @@
 //! Geometry comes from [`text_field`], the same code the painter draws with.
 
 use super::select_ui::popup_lei;
-use super::{hit_at, layout_element_of, resize_grip_hit, InputHost, PageInput};
+use super::{hit_at, layout_delta, layout_element_of, layout_point, resize_grip_hit, InputHost, PageInput};
 use crate::engine::edit::{self, EditAction, Motion};
 use crate::engine::events::CursorShape;
 use gosub_interface::document::{ControlEditState, Document as _};
@@ -78,6 +78,9 @@ impl PageInput {
         if host.document().is_none() {
             return;
         }
+        if state.value != Self::edit_state(host, node).value {
+            state.dirty = true;
+        }
         let ll = host.layer_list();
         if let Some(geo) = layout_element_of(ll.as_deref(), node).and_then(|lei| text_geometry(ll.as_deref(), lei)) {
             if geo.multiline {
@@ -108,8 +111,7 @@ impl PageInput {
             return Some(0);
         }
         let shown = shown_text(&state, geo.masked);
-        let (scroll_x, scroll_y) = host.scroll();
-        let (px, py) = (vp_x + scroll_x, vp_y + scroll_y);
+        let (px, py) = layout_point(host.layer_list().as_deref(), lei, host.scroll(), vp_x, vp_y)?;
         let fs = host.font_system();
         let mut fs = fs.lock();
         if geo.multiline {
@@ -237,8 +239,9 @@ impl PageInput {
             return false;
         }
         let state = Self::edit_state(host, node);
-        let (scroll_x, scroll_y) = host.scroll();
-        let (px, py) = (vp_x + scroll_x, vp_y + scroll_y);
+        let Some((px, py)) = layout_point(host.layer_list().as_deref(), lei, host.scroll(), vp_x, vp_y) else {
+            return false;
+        };
         let area = {
             let fs = host.font_system();
             let mut fs = fs.lock();
@@ -252,7 +255,7 @@ impl PageInput {
             return false;
         };
         if thumb.contains(px, py) {
-            self.drag_area_thumb = Some((node, lei, vp_y, first));
+            self.drag_area_thumb = Some((node, lei, (vp_x, vp_y), first));
             return true;
         }
         let _ = track;
@@ -302,9 +305,10 @@ impl PageInput {
         true
     }
 
-    /// Textarea scrollbar thumb being dragged: `start_y`/`start_first` from the press.
-    pub(super) fn area_thumb_drag_to<H: InputHost>(&mut self, host: &mut H, vp_y: f64) -> bool {
-        let Some((node, lei, start_y, start_first)) = self.drag_area_thumb else {
+    /// Textarea scrollbar thumb being dragged: `start`/`start_first` from the press. The pointer
+    /// moves in viewport px; under a rotation the track runs across them.
+    pub(super) fn area_thumb_drag_to<H: InputHost>(&mut self, host: &mut H, vp_x: f64, vp_y: f64) -> bool {
+        let Some((node, lei, (start_x, start_y), start_first)) = self.drag_area_thumb else {
             return false;
         };
         let Some(geo) = text_geometry(host.layer_list().as_deref(), lei) else {
@@ -316,7 +320,8 @@ impl PageInput {
             let mut fs = fs.lock();
             text_field::area_layout(&mut *fs, &shown_text(&state, geo.masked), &geo.font_info, geo.content)
         };
-        let first = area.first_for_thumb_drag(start_first, vp_y - start_y);
+        let (_, dy) = layout_delta(host.layer_list().as_deref(), lei, vp_x - start_x, vp_y - start_y);
+        let first = area.first_for_thumb_drag(start_first, dy);
         Self::set_area_scroll(host, node, first)
     }
 

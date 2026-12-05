@@ -536,8 +536,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
             if !matches {
                 continue;
             }
-            let m = &element.box_model.margin_box;
-            let r = Rect::new(m.x, m.y, m.width, m.height);
+            let r = self.layer_list.to_page(element.id, element.box_model.margin_box);
             repaint = Some(match repaint {
                 None => r,
                 Some(u) => union(u, r),
@@ -668,6 +667,17 @@ impl<C: RenderConfiguration> RetainedPage<C> {
                 editable: PageInput::focused_editable(self),
                 bounds: focus_after.and_then(|node| self.control_bounds(node)),
             });
+        }
+        // After the focus it moved, as the embedder is told in that order.
+        if let Some(report) = self.input.take_invalid_report() {
+            match report.anchor {
+                Some((bounds, anchor)) => effects.push(Effect::Invalid {
+                    bounds: wire_rect(bounds),
+                    anchor: anchor.into(),
+                    message: report.message,
+                }),
+                None => log::warn!("an invalid form control that is not rendered stopped a submit"),
+            }
         }
         let capture = self.holds_pointer();
         if capture != capture_before {
@@ -891,6 +901,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     fn control_bounds(&self, node: NodeId) -> Option<WireRect> {
         let lei = crate::engine::input::layout_element_of(Some(&self.layer_list), node)?;
         let bb = self.layer_list.layout_tree.get_node_by_id(lei)?.box_model.border_box;
+        let bb = self.layer_list.to_page(lei, bb);
         Some(WireRect {
             x: bb.x - self.scroll_x,
             y: bb.y - self.scroll_y,
@@ -1219,8 +1230,7 @@ impl<C: RenderConfiguration> InputHost for RetainedPage<C> {
             let Some(element) = self.layer_list.layout_tree.get_node_by_id(*lei) else {
                 continue;
             };
-            let m = &element.box_model.margin_box;
-            let r = Rect::new(m.x, m.y, m.width, m.height);
+            let r = self.layer_list.to_page(*lei, element.box_model.margin_box);
             self.dirty = match std::mem::replace(&mut self.dirty, Dirty::None) {
                 Dirty::Paint(u) => Dirty::Paint(union(u, r)),
                 _ => Dirty::Paint(r),
@@ -1361,7 +1371,8 @@ fn collect_hit_regions<C: RenderConfiguration>(
                 );
                 break 'outer;
             }
-            let margin = &element.box_model.margin_box;
+            // A rotated or skewed box hit-tests as its bounding box here.
+            let margin = layer_list.to_page(*element_id, element.box_model.margin_box);
             let (mut link, mut image, cursor, editable, link_referrer_policy) =
                 describe_hit::<C>(doc, element.dom_node_id, base_url);
             // Past the page's text budget the region still hit-tests and
@@ -1509,6 +1520,68 @@ mod tests {
         let mut page = build("https://example.test/#p");
         assert!(page.flush_autofocus().is_none());
         assert_eq!(page.interaction_snapshot().focused_node(), None);
+    }
+
+    /// A retained page runs the HTML removing steps the browsing context does: when an ancestor
+    /// of the focused control leaves the document, focus goes to the viewport, keys reach no
+    /// control, and a pass forgets the focus.
+    #[test]
+    fn a_retained_page_drops_focus_that_left_the_document() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<!DOCTYPE html><div id=\"w\"><p><input id=\"i\" value=\"ab\" autofocus></p></div>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        assert!(page.flush_autofocus().is_some());
+        let w = page.doc.node_by_named_id("w").expect("the wrapper");
+        let input = page.doc.node_by_named_id("i").expect("the field");
+        assert_eq!(page.interaction_snapshot().focused_node(), Some(input));
+
+        // Edit the document in place, as script will. The adapter and the layout built from it
+        // hold the document, so both let go of it meanwhile.
+        let placeholder = Arc::new(GosubDocumentAdapter::new(Arc::new(gosub_html5::html_compile::<
+            DefaultRenderConfig,
+        >("<!DOCTYPE html>"))));
+        (page.layer_list, ..) =
+            lay_out::<DefaultRenderConfig>(&placeholder, &page.fonts, &page.media_store, 800.0, 600.0);
+        page.adapter = placeholder;
+        Arc::get_mut(&mut page.doc).expect("sole owner").detach(w);
+        page.adapter = Arc::new(GosubDocumentAdapter::new(Arc::clone(&page.doc)));
+
+        assert_eq!(
+            page.interaction_snapshot().focused_node(),
+            None,
+            "already before the next pass"
+        );
+        page.input(
+            (0.0, 0.0),
+            &known,
+            InputEvent::KeyDown {
+                key: "c".into(),
+                modifiers: 0,
+            },
+        );
+        assert_eq!(
+            page.interaction_snapshot().control_edit_state(input),
+            None,
+            "the key went nowhere"
+        );
+        page.lay_out_again(Relayout::Full);
+        assert_eq!(page.interaction.focus, None);
     }
 
     /// Moving focus restyles both controls with the new focus: `:focus` leaves the one that lost
@@ -1740,6 +1813,59 @@ mod tests {
         assert!((bounds.x - 100.0).abs() < 1.0, "{bounds:?}");
     }
 
+    /// A scaled control is hit, and reports its bounds and hit region, where it shows.
+    #[test]
+    fn a_scaled_control_is_where_it_shows() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html:
+                    "<!DOCTYPE html><body style=\"margin:0\">\
+<input id=\"i\" style=\"box-sizing:border-box;width:100px;height:40px;transform:scale(2);transform-origin:0 0\"></body>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        page.render(Some((0.0, 0.0)), &known);
+        let input = page.doc.node_by_named_id("i");
+
+        let region = page
+            .hit_regions
+            .iter()
+            .find(|r| Some(NodeId::from(r.node_id)) == input)
+            .expect("a hit region for the input");
+        assert!((region.width - 200.0).abs() < 1.0, "{region:?}");
+        assert!((region.height - 80.0).abs() < 1.0, "{region:?}");
+
+        let out = page.input(
+            (0.0, 0.0),
+            &known,
+            InputEvent::PointerDown {
+                x: 180.0,
+                y: 70.0,
+                button: MouseButton::Left,
+            },
+        );
+        assert_eq!(page.interaction_snapshot().focused_node(), input);
+        let bounds = out.effects.iter().find_map(|effect| match effect {
+            Effect::Focus { bounds, .. } => *bounds,
+            _ => None,
+        });
+        let bounds = bounds.expect("a focus effect with bounds");
+        assert!((bounds.width - 200.0).abs() < 1.0, "{bounds:?}");
+    }
+
     /// A key typed into a laid-out field repaints it with the new value, without a re-layout.
     #[test]
     fn a_retained_page_paints_what_was_typed() {
@@ -1793,6 +1919,71 @@ style=\"width:100px;height:40px\"></body>",
         assert_eq!(painted.control_edit_state(node).map(|s| s.value.as_str()), Some("abc"));
     }
 
+    /// A submit the form's constraints stop is reported to the broker, not navigated, and the
+    /// control it stopped at has the focus.
+    #[test]
+    fn a_retained_page_reports_an_invalid_form() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<!DOCTYPE html><body style=\"margin:0\"><form action=\"/go\">\
+<input id=\"f\" required style=\"display:block;box-sizing:border-box;width:100px;height:40px\">\
+<button style=\"display:block;width:100px;height:40px\">go</button></form></body>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        page.render(Some((0.0, 0.0)), &known);
+        let mut effects = Vec::new();
+        for event in [
+            InputEvent::PointerDown {
+                x: 50.0,
+                y: 60.0,
+                button: MouseButton::Left,
+            },
+            InputEvent::PointerUp {
+                x: 50.0,
+                y: 60.0,
+                button: MouseButton::Left,
+            },
+        ] {
+            effects.extend(page.input((0.0, 0.0), &known, event).effects);
+        }
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Navigate { .. })),
+            "{effects:?}"
+        );
+        let invalid: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Invalid { bounds, message, .. } => Some((bounds.y, bounds.height, message.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invalid, vec![(0.0, 40.0, "Please fill out this field.")]);
+        // The focus the report moved comes first.
+        let focus = effects
+            .iter()
+            .rposition(|e| matches!(e, Effect::Focus { editable: true, .. }));
+        let report = effects.iter().position(|e| matches!(e, Effect::Invalid { .. }));
+        assert!(focus.is_some_and(|focus| Some(focus) < report), "{effects:?}");
+        assert_eq!(
+            page.interaction_snapshot().focused_node(),
+            page.doc.node_by_named_id("f")
+        );
+    }
+
     /// The broker's deferred loader for one image: "not yet" until it has landed.
     #[derive(Debug)]
     struct Landing {
@@ -1813,6 +2004,7 @@ style=\"width:100px;height:40px\"></body>",
                 status: 200,
                 content_type: Some("image/png".into()),
                 body: self.png.clone().into(),
+                final_url: None,
             })
         }
     }
@@ -1900,10 +2092,18 @@ style=\"width:100px;height:40px\"></body>",
             b,
             "the focus went back to the autofocus field"
         );
+        // It takes the room it would have had from the start: the same page with the image's
+        // size fixed in its attributes.
+        let (mut fixed, _) = page_waiting_for_an_image(
+            "<!DOCTYPE html><body style=\"margin:0\"><input id=\"a\" autofocus><input id=\"b\"><br>\
+<img src=\"https://example.test/tall.png\" width=\"10\" height=\"400\"></body>",
+        );
+        fixed.render(Some((0.0, 0.0)), &known);
         assert!(
-            page.page_height >= before + 400.0,
-            "the image took no room: {before} -> {}",
-            page.page_height
+            page.page_height > before && (page.page_height - fixed.page_height).abs() < 0.5,
+            "the image took no room: {before} -> {}, where {}",
+            page.page_height,
+            fixed.page_height
         );
     }
 

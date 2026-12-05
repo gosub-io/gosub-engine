@@ -11,10 +11,16 @@ use gosub_render_pipeline::tiler::Tile;
 use std::f64::consts::PI;
 
 /// Paints the outer or the inset ones of `shadows`, last to first so the first listed ends up on
-/// top. `cr` is the tile's context, in page CSS pixels scaled by `dpr`.
-pub(crate) fn paint_shadows(cr: &Context, tile: &Tile, shadows: &[Shadow], inset: bool, dpr: f64) {
+/// top. `cr` is the tile's context, in page CSS pixels scaled to device pixels, under any
+/// transform.
+pub(crate) fn paint_shadows(cr: &Context, tile: &Tile, shadows: &[Shadow], inset: bool) {
+    // What shows of the tile, in the coordinates the shadows are in: the tile itself, or under a
+    // transform the tile mapped back.
+    let shown = cr
+        .clip_extents()
+        .map_or(tile.rect, |(x1, y1, x2, y2)| Rect::new(x1, y1, x2 - x1, y2 - y1));
     for shadow in shadows.iter().rev().filter(|shadow| shadow.inset == inset) {
-        let Some(on_tile) = intersect(shadow.ink_rect(), tile.rect) else {
+        let Some(on_tile) = intersect(shadow.ink_rect(), shown) else {
             continue;
         };
         let reach = if shadow.sigma > 0.0 {
@@ -31,7 +37,7 @@ pub(crate) fn paint_shadows(cr: &Context, tile: &Tile, shadows: &[Shadow], inset
             (on_tile.x + on_tile.width + reach).ceil() - x,
             (on_tile.y + on_tile.height + reach).ceil() - y,
         );
-        let Some(mask) = shadow_mask(shadow, area, dpr) else {
+        let Some(mask) = shadow_mask(shadow, area, mask_scale(&cr.matrix(), area)) else {
             continue;
         };
 
@@ -53,7 +59,24 @@ pub(crate) fn paint_shadows(cr: &Context, tile: &Tile, shadows: &[Shadow], inset
     }
 }
 
-/// The shadow's coverage over `area` (CSS pixels), blurred, at `dpr` device pixels per CSS pixel.
+/// The longest side of a shadow mask, in mask pixels: what one tile can need at the device
+/// pixel ratios there are, with room for a skew.
+const MAX_MASK_SIDE: f64 = 4096.0;
+
+/// Mask pixels per CSS pixel for a mask over `area` drawn through `ctm`: as many as the device
+/// has, so a shadow scaled down is not worked out at full size, and never more than
+/// [`MAX_MASK_SIDE`] a side.
+pub(crate) fn mask_scale(ctm: &cairo::Matrix, area: Rect) -> f64 {
+    let device = ctm.xx().hypot(ctm.yx()).max(ctm.xy().hypot(ctm.yy()));
+    let side = area.width.max(area.height);
+    if side * device > MAX_MASK_SIDE {
+        MAX_MASK_SIDE / side
+    } else {
+        device
+    }
+}
+
+/// The shadow's coverage over `area` (CSS pixels), blurred, at `dpr` mask pixels per CSS pixel.
 fn shadow_mask(shadow: &Shadow, area: Rect, dpr: f64) -> Option<ImageSurface> {
     let width = (area.width * dpr).ceil() as i32;
     let height = (area.height * dpr).ceil() as i32;
@@ -81,7 +104,7 @@ fn shadow_mask(shadow: &Shadow, area: Rect, dpr: f64) -> Option<ImageSurface> {
     Some(mask)
 }
 
-fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     let x2 = (a.x + a.width).min(b.x + b.width);
@@ -108,7 +131,7 @@ fn rounded_path(cr: &Context, rounded: &RoundedRect) {
 
 /// A Gaussian blur of an 8-bit alpha plane, as three box blurs in each direction - within a few
 /// percent of the real thing, and linear in the image whatever the radius.
-fn blur_alpha(data: &mut [u8], width: usize, height: usize, stride: usize, sigma: f64) {
+pub(crate) fn blur_alpha(data: &mut [u8], width: usize, height: usize, stride: usize, sigma: f64) {
     let mut line = Vec::new();
     for radius in box_radii(sigma) {
         for y in 0..height {
@@ -164,6 +187,20 @@ fn box_radii(sigma: f64) -> [usize; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mask takes the device's resolution: dpr x the transform's scale. Scaled down a
+    /// hundredfold, a 25600px area is a 256px mask, not 25600px; and no mask passes the cap.
+    #[test]
+    fn a_mask_is_as_fine_as_the_device() {
+        let area = |side| Rect::new(0.0, 0.0, side, side);
+        let scale = |s| cairo::Matrix::new(s, 0.0, 0.0, s, 0.0, 0.0);
+        assert_eq!(mask_scale(&scale(2.0), area(300.0)), 2.0);
+        assert!((mask_scale(&scale(0.01), area(25600.0)) * 25600.0 - 256.0).abs() < 1e-6);
+        // A quarter turn swaps the axes; the scale is the same.
+        let turned = cairo::Matrix::new(0.0, 2.0, -2.0, 0.0, 0.0, 0.0);
+        assert_eq!(mask_scale(&turned, area(300.0)), 2.0);
+        assert!(mask_scale(&scale(1.0), area(1e6)) * 1e6 <= MAX_MASK_SIDE + 1e-6);
+    }
 
     /// Three box passes spread a single bright pixel like a Gaussian: its variance is the sum
     /// of the boxes', which is sigma squared.

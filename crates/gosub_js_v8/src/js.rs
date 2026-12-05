@@ -1,9 +1,8 @@
 //! `gosub_js` on V8: the runtime that engine-neutral bindings are monomorphised over.
 //!
-//! A realm is an isolate with one context, as [`V8Context`](crate::V8Context) is, and with a
-//! cppgc heap of its own that marks and sweeps atomically. The collector then only runs on
-//! the realm's thread, inside an engine call, so `Trace` and `Drop` of native data may use
-//! `Rc` and `RefCell`.
+//! A realm is an isolate with one context, and with a cppgc heap of its own that marks and
+//! sweeps atomically. The collector then only runs on the realm's thread, inside an engine
+//! call, so `Trace` and `Drop` of native data may use `Rc` and `RefCell`.
 
 use gosub_js::{ProcessOptions, Runtime, Terminator};
 

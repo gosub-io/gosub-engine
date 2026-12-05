@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::overflow_clip::{lay_out, lay_out_with_layouter, state};
+use super::overflow_clip::{clip, lay_out, lay_out_with_layouter, state};
 use crate::common::geo::Rect;
 use crate::layering::layer::LayerList;
 use crate::layouter::LayoutElementId;
@@ -62,8 +62,8 @@ fn table_overflow_does_not_clip_its_caption() {
         </body></html>"#,
         ["caption", "inner"],
     );
-    assert_eq!(layers.clip(caption), None);
-    assert!(layers.clip(inner).is_some(), "the cells are clipped");
+    assert_eq!(clip(&layers, caption), None);
+    assert!(clip(&layers, inner).is_some(), "the cells are clipped");
 }
 
 /// A generated caption gets no anonymous table, so it sits in the block, and the block's
@@ -79,7 +79,7 @@ fn a_caption_outside_a_table_is_clipped() {
         ["block"],
     );
     let before = layers.layout_tree.get_node_by_id(block).expect("laid out").children[0];
-    assert!(layers.clip(before).is_some());
+    assert!(clip(&layers, before).is_some());
 }
 
 /// A cell's `height` is a minimum: the row grows to the content, with or without `overflow`, and
@@ -314,6 +314,153 @@ fn a_baseline_shift_outlives_the_cell_passes() {
         [],
     );
     assert_eq!(layouter.stale_baseline_shifts(), []);
+}
+
+/// A cell that declares no `vertical-align` is on the baseline, its initial value: the first
+/// lines of the row's cells line up. An HTML `<td>` inherits `middle` from its row, as the
+/// user-agent sheet says, and a declared `top` keeps the cells' tops together.
+#[test]
+fn a_cell_without_vertical_align_is_on_the_baseline() {
+    let row = |cell: &str| {
+        format!(
+            r#"<div style="display: table; border-spacing: 0; line-height: 1"><div style="display: table-row">
+              <div id="small" style="display: table-cell; font-size: 10px; {cell}">x</div>
+              <div id="big" style="display: table-cell; font-size: 30px; {cell}">x</div>
+            </div></div>"#
+        )
+    };
+    let text_top = |layers: &LayerList, id: LayoutElementId| {
+        let el = layers.layout_tree.get_node_by_id(id).expect("laid out");
+        border_box(layers, el.children[0]).y
+    };
+    for (cell, baseline) in [
+        ("", true),
+        ("vertical-align: baseline", true),
+        ("vertical-align: top", false),
+    ] {
+        let (layers, [small, big]) = lay_out(&format!("<html><body>{}</body></html>", row(cell)), ["small", "big"]);
+        let (small, big) = (text_top(&layers, small), text_top(&layers, big));
+        if baseline {
+            // 1em lines: the 10px text sits about 20px * its ascent ratio lower
+            assert!(small > big + 10.0, "{cell:?}: small text at {small}, big at {big}");
+        } else {
+            assert_eq!(small, big, "{cell:?}");
+        }
+    }
+}
+
+/// `vertical-align` does not inherit (CSS 2 §10.8.1): a cell is aligned by its own value, and a
+/// row's, section's or table's aligns only the cells that take it with `inherit`, as an HTML
+/// `<td>` does through the user-agent sheet. A value other than top, middle or bottom, a length
+/// or a percentage too, is the baseline (§17.5.3). An anonymous cell, or a pseudo-element one,
+/// declares nothing and is on the baseline as well.
+#[test]
+fn a_cell_is_aligned_by_its_own_vertical_align() {
+    let boxes = |table: &str, row: &str, cell: &str| {
+        format!(
+            r#"<div id="table" style="display: table; height: 100px; border-spacing: 0; line-height: 1; {table}"><div style="display: table-row; {row}">
+              <div id="small" style="display: table-cell; font-size: 10px; {cell}">x</div>
+              <div id="big" style="display: table-cell; font-size: 30px; {cell}">x</div>
+            </div></div>"#
+        )
+    };
+    let html = |table: &str, section: &str, row: &str, cell: &str| {
+        format!(
+            r#"<table id="table" style="height: 100px; border-spacing: 0; line-height: 1; {table}"><tbody style="{section}"><tr style="{row}">
+              <td id="small" style="padding: 0; font-size: 10px; {cell}">x</td>
+              <td id="big" style="padding: 0; font-size: 30px; {cell}">x</td>
+            </tr></tbody></table>"#
+        )
+    };
+    let cases = [
+        (boxes("display: inline-table; vertical-align: top", "", ""), "baseline"),
+        (boxes("", "vertical-align: middle", ""), "baseline"),
+        (boxes("vertical-align: bottom", "", ""), "baseline"),
+        (html("", "", "", "vertical-align: 5px"), "baseline"),
+        (html("", "", "", "vertical-align: 10%"), "baseline"),
+        (html("", "", "", ""), "middle"),
+        (html("", "", "vertical-align: top", ""), "top"),
+        (html("", "vertical-align: bottom", "", ""), "bottom"),
+        (html("vertical-align: top", "", "", ""), "middle"),
+        (boxes("", "vertical-align: middle", "vertical-align: inherit"), "middle"),
+        (
+            boxes("vertical-align: top", "vertical-align: 5px", "vertical-align: inherit"),
+            "baseline",
+        ),
+        (html("", "", "", "vertical-align: sub"), "baseline"),
+        // the length the `<td>` inherits is the baseline as well
+        (html("", "", "vertical-align: 5px", ""), "baseline"),
+        (boxes("", "vertical-align: middle", "vertical-align: unset"), "baseline"),
+        (boxes("", "vertical-align: middle", "vertical-align: initial"), "baseline"),
+        // an anonymous cell, alone on its row's baseline: at the top
+        (
+            r#"<div id="table" style="display: table; height: 100px; line-height: 1; font-size: 10px; vertical-align: bottom"><span id="small">x</span></div>"#.to_string(),
+            "top",
+        ),
+        (
+            r#"<div id="table" style="display: table; height: 100px; line-height: 1; font-size: 10px"><div style="display: table-row; vertical-align: bottom"><span id="small">x</span></div></div>"#.to_string(),
+            "top",
+        ),
+        // a 30px pseudo-element cell on the baseline moves the 10px text down to its baseline
+        (
+            r#"<style>.row::before { content: "x"; display: table-cell; font-size: 30px }</style>
+            <div id="table" style="display: table; height: 100px; border-spacing: 0; line-height: 1"><div class="row" style="display: table-row; vertical-align: bottom">
+              <div id="small" style="display: table-cell; font-size: 10px; vertical-align: baseline">x</div>
+            </div></div>"#.to_string(),
+            "baseline",
+        ),
+    ];
+    for (table, expected) in cases {
+        let (layers, [table_id, small]) = lay_out(&format!("<html><body>{table}</body></html>"), ["table", "small"]);
+        let el = layers.layout_tree.get_node_by_id(small).expect("laid out");
+        // how far the 10px text sits below the top of the 100px table
+        let offset = border_box(&layers, el.children[0]).y - border_box(&layers, table_id).y;
+        let aligned = match offset {
+            o if o < 1.0 => "top",
+            // the 30px text's ascent less the 10px text's
+            o if (5.0..30.0).contains(&o) => "baseline",
+            o if (40.0..50.0).contains(&o) => "middle",
+            o if o > 85.0 => "bottom",
+            _ => "unknown",
+        };
+        assert_eq!(aligned, expected, "{table}: text {offset}px down");
+    }
+}
+
+/// A row's own `vertical-align` does not put its cells off the baseline, so the cells still
+/// size the row by their baselines: the small text drops to the big text's baseline, and the
+/// block under it with it. A length on a cell is the baseline as well.
+#[test]
+fn a_cell_without_its_own_vertical_align_sizes_the_row_by_its_baseline() {
+    let height = |html: &str| {
+        let (layers, [row]) = lay_out(&format!("<html><body>{html}</body></html>"), ["row"]);
+        border_box(&layers, row).height
+    };
+    let boxes = |row: &str| {
+        format!(
+            r#"<div style="display: table; border-spacing: 0; line-height: 1"><div id="row" style="display: table-row; {row}">
+              <div style="display: table-cell; font-size: 30px">x</div>
+              <div style="display: table-cell; font-size: 10px">x<div style="height: 50px"></div></div>
+            </div></div>"#
+        )
+    };
+    let html = |cell: &str| {
+        format!(
+            r#"<table style="border-spacing: 0; line-height: 1"><tr id="row">
+              <td style="padding: 0; font-size: 30px; {cell}">x</td>
+              <td style="padding: 0; font-size: 10px; {cell}">x<div style="height: 50px"></div></td>
+            </tr></table>"#
+        )
+    };
+    // 10px of text and 50px of block, moved down to the 30px text's baseline
+    let on_baseline = height(&boxes(""));
+    assert!(on_baseline > 65.0, "{on_baseline}");
+    assert_eq!(height(&boxes("vertical-align: middle")), on_baseline);
+    assert_eq!(
+        height(&html("vertical-align: 5px")),
+        height(&html("vertical-align: baseline"))
+    );
+    assert!(height(&html("")) < 65.0, "a <td> is in the middle");
 }
 
 /// A float takes up room in the cell when it is aligned: the cell is its block formatting context.

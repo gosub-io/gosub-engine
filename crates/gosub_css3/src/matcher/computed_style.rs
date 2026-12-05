@@ -15,13 +15,13 @@ use std::sync::{Arc, LazyLock};
 
 use cow_utils::CowUtils;
 use gosub_interface::style::{
-    AlignValue, Anchor, AspectRatio, BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize,
+    AlignValue, Anchor, AspectRatio, BackgroundBox, BackgroundImage, BackgroundLayer, BackgroundRepeat, BackgroundSize,
     BackgroundTile, BorderCollapse, BorderStyle, BoxShadow, BoxSizing, CaptionSide, Clear, Color, ComputedStyle,
     Display, EmptyCells, FlexDirection, FlexWrap, Float, FontStyle, FontWeight, GradientStop, GridAreas, GridAutoFlow,
     GridLine, LengthPercentage, LengthPercentageAuto, LetterSpacing, LineHeight, LinearGradient, ListStylePosition,
     ListStyleType, ObjectFit, Overflow, OverflowWrap, Paint, Position, Prop, RepeatCount, TabSize, TableLayout,
-    TextAlign, TextDecorationLine, TextOverflow, TextTransform, TextWrap, TrackBreadth, TrackList, TrackListItem,
-    TrackSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
+    TextAlign, TextDecorationLine, TextIndent, TextOverflow, TextShadow, TextTransform, TextWrap, TrackBreadth,
+    TrackList, TrackListItem, TrackSize, TransformFunction, VerticalAlign, Visibility, WhiteSpace, WordBreak, ZIndex,
 };
 
 use crate::colors::resolve::{resolve_color, ColorContext};
@@ -105,8 +105,13 @@ fn keyword_tokens(value: &CssValue) -> Option<&[CssValue]> {
 
 #[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
 fn as_number(value: &CssValue) -> Option<f32> {
+    as_number_f64(value).map(|number| number as f32)
+}
+
+/// As [`as_number`], at the precision the value was parsed at.
+fn as_number_f64(value: &CssValue) -> Option<f64> {
     match value {
-        CssValue::Number(number, _) => Some(*number as f32),
+        CssValue::Number(number, _) => Some(*number),
         // A bare `0` parses to its own variant; it is still the number zero.
         CssValue::Zero => Some(0.0),
         _ => None,
@@ -306,8 +311,9 @@ fn paint(value: &CssValue) -> Option<Paint> {
 fn first_url(value: &CssValue) -> Option<&str> {
     if let Some((name, args)) = as_function(value) {
         if name.eq_ignore_ascii_case("url") {
+            // The parser has taken the quotes off already; a quote left is part of the URL.
             if let Some(target) = args.iter().find_map(as_string) {
-                return Some(target.trim_matches(['"', '\'']));
+                return Some(target);
             }
         }
     }
@@ -481,23 +487,55 @@ fn background_repeat(group: &[CssValue]) -> Option<(BackgroundRepeat, Background
     }
 }
 
-/// The background layers: one per `background-image` layer, each taking the size, position and
-/// repeat at its index, the lists repeated as often as they need to be (css-backgrounds-3
-/// §2.1). A list longer than the images has its extra entries ignored.
+/// One layer of `background-origin` or `background-clip`. `text` (css-backgrounds-4) is not
+/// painted, so it is read as `border-box`.
+fn background_box(group: &[CssValue]) -> Option<BackgroundBox> {
+    match group {
+        [only] => Some(match as_string(only)?.cow_to_ascii_lowercase().as_ref() {
+            "border-box" | "text" => BackgroundBox::BorderBox,
+            "padding-box" => BackgroundBox::PaddingBox,
+            "content-box" => BackgroundBox::ContentBox,
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// A comma-separated background longhand, one group of tokens per layer. Empty when it is not
+/// declared.
+fn background_list(map: &CssProperties, id: LonghandId) -> Vec<&[CssValue]> {
+    value(map, longhand(id))
+        .map(|value| comma_groups(value).collect())
+        .unwrap_or_default()
+}
+
+/// The entry of a background list at layer `index`, the list repeated as often as it needs to
+/// be (css-backgrounds-3 §2.1).
+fn cycled<'a>(groups: &[&'a [CssValue]], index: usize) -> Option<&'a [CssValue]> {
+    groups.get(index % groups.len().max(1)).copied()
+}
+
+/// The box the background colour is clipped to: the `background-clip` of the bottom layer, the
+/// last `background-image` layer, or of the only one when no image is declared (§3.2).
+fn background_color_clip(map: &CssProperties) -> BackgroundBox {
+    let layers = background_list(map, LonghandId::BackgroundImage).len().max(1);
+    cycled(&background_list(map, LonghandId::BackgroundClip), layers - 1)
+        .and_then(background_box)
+        .unwrap_or(BackgroundTile::INITIAL.clip)
+}
+
+/// The background layers: one per `background-image` layer, each taking the size, position,
+/// repeat, origin and clip at its index, the lists repeated as often as they need to be
+/// (css-backgrounds-3 §2.1). A list longer than the images has its extra entries ignored.
 fn background_layers(map: &CssProperties, current: Color, font_size: f32) -> Option<Arc<[BackgroundLayer]>> {
     let images = value(map, longhand(LonghandId::BackgroundImage))?;
-    let list = |id| -> Vec<&[CssValue]> {
-        value(map, longhand(id))
-            .map(|value| comma_groups(value).collect())
-            .unwrap_or_default()
-    };
+    let list = |id| background_list(map, id);
     let sizes = list(LonghandId::BackgroundSize);
     let xs = list(LonghandId::BackgroundPositionX);
     let ys = list(LonghandId::BackgroundPositionY);
     let repeats = list(LonghandId::BackgroundRepeat);
-    fn cycled<'a>(groups: &[&'a [CssValue]], index: usize) -> Option<&'a [CssValue]> {
-        groups.get(index % groups.len().max(1)).copied()
-    }
+    let origins = list(LonghandId::BackgroundOrigin);
+    let clips = list(LonghandId::BackgroundClip);
 
     let initial = BackgroundTile::INITIAL;
     let layers: Vec<BackgroundLayer> = comma_groups(images)
@@ -519,43 +557,248 @@ fn background_layers(map: &CssProperties, current: Color, font_size: f32) -> Opt
                 repeat: cycled(&repeats, index)
                     .and_then(background_repeat)
                     .unwrap_or(initial.repeat),
+                origin: cycled(&origins, index)
+                    .and_then(background_box)
+                    .unwrap_or(initial.origin),
+                clip: cycled(&clips, index).and_then(background_box).unwrap_or(initial.clip),
             },
         })
         .collect();
     Some(Arc::from(layers))
 }
 
-/// The translation part of a `transform` list: every `translate()`, `translateX()` and
-/// `translateY()` summed. `None` for `none`, and for a list with no translation in it. The other
-/// transform functions are not applied, and are not carried.
-fn translation(value: &CssValue, font_size: f32) -> Option<(LengthPercentage, LengthPercentage)> {
-    let mut total: Option<(LengthPercentage, LengthPercentage)> = None;
-    for function in grid_tokens(value) {
-        let Some((name, args)) = as_function(function) else {
-            continue;
+/// An `<angle>` in degrees. The computed stage has already made every angle `deg`; the others
+/// are for a value that reached here another way. A bare `0` is an angle too.
+fn angle_deg(value: &CssValue) -> Option<f32> {
+    if let Some((value, unit)) = as_unit(value) {
+        return match unit.cow_to_ascii_lowercase().as_ref() {
+            "deg" => Some(value),
+            "grad" => Some(value * 0.9),
+            "rad" => Some(value.to_degrees()),
+            "turn" => Some(value * 360.0),
+            _ => None,
         };
-        let mut lengths = args
-            .split(|token| matches!(token, CssValue::Comma))
-            .map(|arg| match arg {
-                [length] => length_percentage(length, font_size),
-                _ => None,
-            });
-        let mut next = || lengths.next().flatten().unwrap_or(LengthPercentage::ZERO);
-        let (x, y) = match name.cow_to_ascii_lowercase().as_ref() {
-            "translate" => {
-                let x = next();
-                (x, next())
-            }
-            "translatex" => (next(), LengthPercentage::ZERO),
-            "translatey" => (LengthPercentage::ZERO, next()),
-            _ => continue,
-        };
-        total = Some(match total {
-            None => (x, y),
-            Some((tx, ty)) => (tx + x, ty + y),
-        });
     }
-    total
+    matches!(value, CssValue::Zero).then_some(0.0)
+}
+
+/// A `<number>` or `<percentage>` scale factor.
+fn scale_factor(value: &CssValue) -> Option<f32> {
+    as_number(value).or_else(|| as_percentage(value).map(|pct| pct / 100.0))
+}
+
+/// `rotate3d(x, y, z, angle)` as its 4x4 matrix (css-transforms-2 §16), or a plain rotation
+/// when the axis is z.
+///
+/// The axis is taken as parsed, in f64, and normalised before it is narrowed: a tiny but valid
+/// axis such as `1e-50, 0, 0` is zero in f32, or squares to zero, and would read as no rotation
+/// at all. Only the true zero vector is one.
+#[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
+fn rotate3d(x: f64, y: f64, z: f64, degrees: f32) -> TransformFunction {
+    // Scaled to its largest component first, so that squaring it cannot underflow or overflow.
+    let largest = x.abs().max(y.abs()).max(z.abs());
+    if largest == 0.0 {
+        return TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    }
+    let (x, y, z) = (x / largest, y / largest, z / largest);
+    let length = (x * x + y * y + z * z).sqrt();
+    let (x, y, z) = ((x / length) as f32, (y / length) as f32, (z / length) as f32);
+    if x == 0.0 && y == 0.0 {
+        return TransformFunction::Rotate(degrees * z.signum());
+    }
+    let half = degrees.to_radians() / 2.0;
+    let (sc, sq) = (half.sin() * half.cos(), half.sin() * half.sin());
+    TransformFunction::Matrix3d([
+        1.0 - 2.0 * (y * y + z * z) * sq,
+        2.0 * (x * y * sq + z * sc),
+        2.0 * (x * z * sq - y * sc),
+        0.0,
+        2.0 * (x * y * sq - z * sc),
+        1.0 - 2.0 * (x * x + z * z) * sq,
+        2.0 * (y * z * sq + x * sc),
+        0.0,
+        2.0 * (x * z * sq + y * sc),
+        2.0 * (y * z * sq - x * sc),
+        1.0 - 2.0 * (x * x + y * y) * sq,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+}
+
+/// A translation, with a z part only when there is one.
+fn translate3d(x: LengthPercentage, y: LengthPercentage, z: Option<f32>) -> TransformFunction {
+    match z {
+        Some(z) if z != 0.0 => TransformFunction::Translate3d(x, y, z),
+        _ => TransformFunction::Translate(x, y),
+    }
+}
+
+/// A scale, with a z part only when it is not 1.
+fn scale3d(x: f32, y: f32, z: f32) -> TransformFunction {
+    if z == 1.0 {
+        return TransformFunction::Scale(x, y);
+    }
+    TransformFunction::Matrix3d([x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
+
+/// One `<transform-function>`, `None` when it is not one or its arguments do not fit.
+fn transform_function(name: &str, args: &[CssValue], font_size: f32) -> Option<TransformFunction> {
+    let args: Vec<&CssValue> = args.iter().filter(|arg| !matches!(arg, CssValue::Comma)).collect();
+    // A `min()`, `max()` or `clamp()` over a percentage has no value until layout gives the
+    // basis, which the typed style cannot carry. In a translation it is read as zero, as it was
+    // before full transforms, rather than throwing the whole list away; any other argument that
+    // is not a length still makes the list invalid.
+    let lp = |value: &CssValue| {
+        length_percentage(value, font_size).or_else(|| {
+            as_function(value)
+                .filter(|(name, _)| matches!(name.cow_to_ascii_lowercase().as_ref(), "min" | "max" | "clamp"))
+                .map(|_| LengthPercentage::ZERO)
+        })
+    };
+    let numbers = || args.iter().map(|arg| as_number(arg)).collect::<Option<Vec<f32>>>();
+    let identity = TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let zero = LengthPercentage::ZERO;
+    Some(match (name.cow_to_ascii_lowercase().as_ref(), args.as_slice()) {
+        ("translate", [x]) => TransformFunction::Translate(lp(x)?, zero),
+        ("translate", [x, y]) => TransformFunction::Translate(lp(x)?, lp(y)?),
+        ("translate3d", [x, y, z]) => translate3d(lp(x)?, lp(y)?, Some(length_px(z, font_size)?)),
+        ("translatex", [x]) => TransformFunction::Translate(lp(x)?, zero),
+        ("translatey", [y]) => TransformFunction::Translate(zero, lp(y)?),
+        ("translatez", [z]) => translate3d(zero, zero, Some(length_px(z, font_size)?)),
+        // Without 3D rendering a perspective changes nothing on the plane.
+        ("perspective", [_]) => identity,
+        ("scale", [s]) => TransformFunction::Scale(scale_factor(s)?, scale_factor(s)?),
+        ("scale", [x, y]) => TransformFunction::Scale(scale_factor(x)?, scale_factor(y)?),
+        ("scale3d", [x, y, z]) => scale3d(scale_factor(x)?, scale_factor(y)?, scale_factor(z)?),
+        ("scalex", [x]) => TransformFunction::Scale(scale_factor(x)?, 1.0),
+        ("scaley", [y]) => TransformFunction::Scale(1.0, scale_factor(y)?),
+        ("scalez", [z]) => scale3d(1.0, 1.0, scale_factor(z)?),
+        ("rotate" | "rotatez", [a]) => TransformFunction::Rotate(angle_deg(a)?),
+        ("rotatex", [a]) => rotate3d(1.0, 0.0, 0.0, angle_deg(a)?),
+        ("rotatey", [a]) => rotate3d(0.0, 1.0, 0.0, angle_deg(a)?),
+        ("rotate3d", [x, y, z, a]) => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle_deg(a)?),
+        ("skew", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
+        ("skew", [x, y]) => TransformFunction::Skew(angle_deg(x)?, angle_deg(y)?),
+        ("skewx", [x]) => TransformFunction::Skew(angle_deg(x)?, 0.0),
+        ("skewy", [y]) => TransformFunction::Skew(0.0, angle_deg(y)?),
+        ("matrix", [_, _, _, _, _, _]) => {
+            let m = numbers()?;
+            TransformFunction::Matrix([m[0], m[1], m[2], m[3], m[4], m[5]])
+        }
+        ("matrix3d", _) if args.len() == 16 => {
+            let m: [f32; 16] = numbers()?.try_into().ok()?;
+            TransformFunction::Matrix3d(m)
+        }
+        _ => return None,
+    })
+}
+
+/// `transform`: `None` for `none`, and the whole list `None` when one function in it is not one
+/// (an invalid value).
+fn transform_list(value: &CssValue, font_size: f32) -> Option<Option<Arc<[TransformFunction]>>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let functions = grid_tokens(value)
+        .iter()
+        .map(|token| {
+            let (name, args) = as_function(token)?;
+            transform_function(name, args, font_size)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((!functions.is_empty()).then(|| Arc::from(functions)))
+}
+
+/// The `translate` property: `none`, or one to three lengths, the third (z) not shown in 2D.
+fn translate_property(value: &CssValue, font_size: f32) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let lp = |value: &CssValue| length_percentage(value, font_size);
+    Some(Some(match grid_tokens(value) {
+        [x] => TransformFunction::Translate(lp(x)?, LengthPercentage::ZERO),
+        [x, y] => TransformFunction::Translate(lp(x)?, lp(y)?),
+        [x, y, z] => translate3d(lp(x)?, lp(y)?, Some(length_px(z, font_size)?)),
+        _ => return None,
+    }))
+}
+
+/// The `rotate` property: `none`, an angle, or an axis (`x`, `y`, `z` or three numbers) and an
+/// angle.
+fn rotate_property(value: &CssValue) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    let tokens = grid_tokens(value);
+    let (angle, axis) = match tokens {
+        // The angle may come first, but a bare `0` there is the axis's x.
+        [first, rest @ ..] if as_unit(first).is_some() && !rest.is_empty() => (angle_deg(first)?, rest),
+        [rest @ .., last] => (angle_deg(last)?, rest),
+        [] => return None,
+    };
+    Some(Some(match axis {
+        [] => TransformFunction::Rotate(angle),
+        [axis] if is_keyword(axis, "x") => rotate3d(1.0, 0.0, 0.0, angle),
+        [axis] if is_keyword(axis, "y") => rotate3d(0.0, 1.0, 0.0, angle),
+        [axis] if is_keyword(axis, "z") => TransformFunction::Rotate(angle),
+        [x, y, z] => rotate3d(as_number_f64(x)?, as_number_f64(y)?, as_number_f64(z)?, angle),
+        _ => return None,
+    }))
+}
+
+/// The `scale` property: `none`, or one to three factors; one scales both axes.
+fn scale_property(value: &CssValue) -> Option<Option<TransformFunction>> {
+    if is_keyword(value, "none") {
+        return Some(None);
+    }
+    Some(Some(match grid_tokens(value) {
+        [s] => TransformFunction::Scale(scale_factor(s)?, scale_factor(s)?),
+        [x, y] => TransformFunction::Scale(scale_factor(x)?, scale_factor(y)?),
+        [x, y, z] => scale3d(scale_factor(x)?, scale_factor(y)?, scale_factor(z)?),
+        _ => return None,
+    }))
+}
+
+/// `transform-origin`: one or two of a length, a percentage or a keyword, then an optional z
+/// length. A lone vertical keyword, or one written first, is the y.
+fn transform_origin(value: &CssValue, font_size: f32) -> Option<(LengthPercentage, LengthPercentage, f32)> {
+    let keyword = |value: &CssValue| -> Option<(Option<bool>, LengthPercentage)> {
+        let pct = LengthPercentage::Percent;
+        // Whether the keyword is horizontal (`Some(true)`), vertical, or either (`center`).
+        Some(match as_string(value)?.cow_to_ascii_lowercase().as_ref() {
+            "left" => (Some(true), pct(0.0)),
+            "right" => (Some(true), pct(100.0)),
+            "top" => (Some(false), pct(0.0)),
+            "bottom" => (Some(false), pct(100.0)),
+            "center" => (None, pct(50.0)),
+            _ => return None,
+        })
+    };
+    let one = |value: &CssValue| keyword(value).or_else(|| Some((None, length_percentage(value, font_size)?)));
+    let center = LengthPercentage::Percent(50.0);
+    let (first, second, z) = match grid_tokens(value) {
+        [v] => {
+            return match one(v)? {
+                (Some(false), y) => Some((center, y, 0.0)),
+                (_, x) => Some((x, center, 0.0)),
+            };
+        }
+        [first, second] => (first, second, 0.0),
+        [first, second, z] => (first, second, length_px(z, font_size)?),
+        _ => return None,
+    };
+    let (a_axis, a) = one(first)?;
+    let (b_axis, b) = one(second)?;
+    // A keyword pair may come in either order; lengths are always x then y.
+    if a_axis == Some(false) || b_axis == Some(true) {
+        let keywords = keyword(first).is_some() && keyword(second).is_some();
+        (keywords && a_axis != Some(true) && b_axis != Some(false)).then_some((b, a, z))
+    } else {
+        Some((a, b, z))
+    }
 }
 
 /// `rect(top, right, bottom, left)`, commas or not, with `None` for an `auto` edge. `None` for
@@ -1058,10 +1301,13 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::WordBreak, Prop::WordBreak, G_INHERITED),
     (LonghandId::LetterSpacing, Prop::LetterSpacing, G_INHERITED),
     (LonghandId::TabSize, Prop::TabSize, G_INHERITED),
+    (LonghandId::TextIndent, Prop::TextIndent, G_INHERITED),
     (LonghandId::CaptionSide, Prop::CaptionSide, G_INHERITED),
     (LonghandId::EmptyCells, Prop::EmptyCells, G_INHERITED),
     (LonghandId::ListStyleType, Prop::ListStyleType, G_INHERITED),
     (LonghandId::ListStylePosition, Prop::ListStylePosition, G_INHERITED),
+    (LonghandId::ListStyleImage, Prop::ListStyleImage, G_INHERITED),
+    (LonghandId::TextShadow, Prop::TextShadow, G_INHERITED),
     (LonghandId::BorderCollapse, Prop::BorderCollapse, G_INHERITED),
     (LonghandId::Visibility, Prop::Visibility, G_INHERITED),
     (LonghandId::Fill, Prop::Fill, G_INHERITED),
@@ -1090,6 +1336,10 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::ObjectFit, Prop::ObjectFit, G_BOX),
     (LonghandId::ObjectPosition, Prop::ObjectPosition, G_BOX),
     (LonghandId::Transform, Prop::Transform, G_BOX),
+    (LonghandId::Translate, Prop::Translate, G_BOX),
+    (LonghandId::Rotate, Prop::Rotate, G_BOX),
+    (LonghandId::Scale, Prop::Scale, G_BOX),
+    (LonghandId::TransformOrigin, Prop::TransformOrigin, G_BOX),
     (LonghandId::Clip, Prop::Clip, G_BOX),
     (LonghandId::ClipPath, Prop::ClipPath, G_BOX),
     (LonghandId::VerticalAlign, Prop::VerticalAlign, G_BOX),
@@ -1171,6 +1421,8 @@ static ENGINE_LONGHANDS: &[(LonghandId, Prop, u16)] = &[
     (LonghandId::BackgroundPositionX, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BackgroundPositionY, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BackgroundRepeat, Prop::BackgroundImage, G_BACKGROUND),
+    (LonghandId::BackgroundOrigin, Prop::BackgroundImage, G_BACKGROUND),
+    (LonghandId::BackgroundClip, Prop::BackgroundImage, G_BACKGROUND),
     (LonghandId::BoxShadow, Prop::BoxShadow, G_BACKGROUND),
     // inset
     (LonghandId::InsetBlockStart, Prop::InsetBlockStart, G_INSET),
@@ -1487,7 +1739,7 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
         )
     });
 
-    resolve_text_decoration(map, style);
+    resolve_text_decoration(map, style, font_size);
 
     read!(map, style, WhiteSpace, inherited_mut, white_space, |value| as_string(
         value
@@ -1531,6 +1783,10 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
         }
     );
 
+    read!(map, style, TextIndent, inherited_mut, text_indent, |value| text_indent(
+        value, font_size
+    ));
+
     read!(map, style, CaptionSide, inherited_mut, caption_side, |value| as_string(
         value
     )
@@ -1567,6 +1823,21 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
         }
     );
 
+    // `none`, a gradient and an empty `url()` all leave the item without a marker image.
+    read!(map, style, ListStyleImage, inherited_mut, list_style_image, |value| {
+        Some(first_url(value).filter(|url| !url.is_empty()).map(Arc::from))
+    });
+
+    let current = style.inherited.color;
+    read!(
+        map,
+        style,
+        TextShadow,
+        inherited_mut,
+        text_shadows,
+        move |value: &CssValue| { text_shadows(value, current, font_size) }
+    );
+
     read!(map, style, BorderCollapse, inherited_mut, border_collapse, |value| {
         keyword(value).map(|keyword| match keyword {
             BorderCollapseKeyword::Collapse => BorderCollapse::Collapse,
@@ -1598,7 +1869,12 @@ fn resolve_inherited(map: &CssProperties, style: &mut ComputedStyle, font_size: 
 /// A `text-decoration` that names no line resets the longhand to its initial `none`, which is a
 /// declaration like any other: it takes the underline away (`a { text-decoration: red }` is not
 /// underlined).
-fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle) {
+///
+/// The element that sets the lines is the decorating box, and its colour, thickness and underline
+/// offset are the ones the lines are drawn with, in its descendants too (css-text-decor-4 §2.3,
+/// §2.4, §2.8). So they are read here, against its own `color` and font size, and inherited with
+/// the lines.
+fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
     let Some(property) = map.get_id(longhand(LonghandId::TextDecorationLine)) else {
         return;
     };
@@ -1613,9 +1889,46 @@ fn resolve_text_decoration(map: &CssProperties, style: &mut ComputedStyle) {
         CssValue::List(values) => values.iter().filter_map(as_string).for_each(read),
         _ => {}
     }
-    style.inherited_mut().text_decoration_line = line;
+    let current = style.inherited.color;
+    let color = value(map, longhand(LonghandId::TextDecorationColor))
+        .and_then(|value| used_color(value, current))
+        .unwrap_or(current);
+    // A line is never thinner than nothing; a negative length (or `calc()`) would otherwise
+    // move a line-through, which grows from its centre.
+    let thickness = value(map, longhand(LonghandId::TextDecorationThickness))
+        .and_then(|value| decoration_length(value, font_size))
+        .map(|thickness| thickness.max(0.0));
+    let offset = value_or_inherited(map, longhand(LonghandId::TextUnderlineOffset))
+        .and_then(|value| decoration_length(value, font_size));
+
+    let inherited = style.inherited_mut();
+    inherited.text_decoration_line = line;
+    inherited.text_decoration_color = color;
+    inherited.text_decoration_thickness = thickness;
+    inherited.text_underline_offset = offset;
     style.declared.set(Prop::TextDecorationLine);
 }
+
+/// A `text-decoration-thickness` or `text-underline-offset` in px, a percentage being of the font
+/// size. `None` for the keywords (`auto`, `from-font`), which leave it to the font.
+///
+/// A length past [`MAX_DECORATION_PX`] either way is clamped to it (css-values-4 §10.12).
+#[expect(clippy::cast_possible_truncation, reason = "style values are carried at f32")]
+fn decoration_length(value: &CssValue, font_size: f32) -> Option<f32> {
+    if as_string(value).is_some() {
+        return None;
+    }
+    length_percentage(value, font_size)
+        .map(|length| gosub_interface::used::length(length, f64::from(font_size)) as f32)
+        .filter(|px| !px.is_nan())
+        .map(|px| px.clamp(-MAX_DECORATION_PX, MAX_DECORATION_PX))
+}
+
+/// The largest decoration thickness or underline offset, in px. The painters and the tiler add
+/// these to page positions and take them away again; up to here an f32 holds every whole px, so
+/// a line, its shadow and the text keep their places. Far past it a box built around a line came
+/// out empty or infinite, and took the text or its shadow with it.
+const MAX_DECORATION_PX: f32 = 16_777_216.0;
 
 /// `border-spacing` is one declaration feeding two axes: one length applies to both, two are
 /// horizontal then vertical (CSS 2 §17.6.1).
@@ -1770,9 +2083,17 @@ fn resolve_box(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
         value, font_size
     ));
 
-    read!(map, style, Transform, box_mut, translate, |value| Some(translation(
+    read!(map, style, Transform, box_mut, transform, |value| transform_list(
         value, font_size
-    )));
+    ));
+    read!(map, style, Translate, box_mut, translate, |value| translate_property(
+        value, font_size
+    ));
+    read!(map, style, Rotate, box_mut, rotate, rotate_property);
+    read!(map, style, Scale, box_mut, scale, scale_property);
+    read!(map, style, TransformOrigin, box_mut, transform_origin, |value| {
+        transform_origin(value, font_size)
+    });
 
     read!(map, style, Clip, box_mut, clip, |value| Some(clip_rect(
         value, font_size
@@ -1808,8 +2129,7 @@ fn resolve_box(map: &CssProperties, style: &mut ComputedStyle, font_size: f32) {
         "middle" => VerticalAlign::Middle,
         "top" => VerticalAlign::Top,
         "bottom" => VerticalAlign::Bottom,
-        // A length, and the `inherit` the user-agent sheet puts on cells: nothing this
-        // engine acts on, and the cell-alignment walk keeps climbing past it.
+        // A keyword this engine does not act on.
         _ => VerticalAlign::Other,
     }));
 }
@@ -2055,18 +2375,25 @@ fn resolve_background(map: &CssProperties, style: &mut ComputedStyle, font_size:
         color,
         move |value: &CssValue| used_color(value, current)
     );
-    // Five longhands make one list of layers, so they are read together. A size or a position
+    // Seven longhands make one list of layers, so they are read together. A size or a position
     // with no image to apply to sets nothing, but it is still something the element declared.
+    // The colour's clip comes from the same lists.
     let layer_longhands = [
         LonghandId::BackgroundImage,
         LonghandId::BackgroundSize,
         LonghandId::BackgroundPositionX,
         LonghandId::BackgroundPositionY,
         LonghandId::BackgroundRepeat,
+        LonghandId::BackgroundOrigin,
+        LonghandId::BackgroundClip,
     ];
     if layer_longhands.iter().any(|id| value(map, longhand(*id)).is_some()) {
         if let Some(layers) = background_layers(map, current, font_size) {
             style.background_mut().layers = layers;
+        }
+        let clip = background_color_clip(map);
+        if style.background.clip != clip {
+            style.background_mut().clip = clip;
         }
         style.declared.set(Prop::BackgroundImage);
     }
@@ -2078,6 +2405,23 @@ fn resolve_background(map: &CssProperties, style: &mut ComputedStyle, font_size:
         shadows,
         move |value: &CssValue| { box_shadows(value, current, font_size) }
     );
+}
+
+/// `text-indent`: one `<length-percentage>` with `hanging` and `each-line` in any order around it.
+fn text_indent(value: &CssValue, font_size: f32) -> Option<TextIndent> {
+    let mut indent = TextIndent::ZERO;
+    let mut length = None;
+    for token in as_list(value).unwrap_or(std::slice::from_ref(value)) {
+        if is_keyword(token, "hanging") {
+            indent.hanging = true;
+        } else if is_keyword(token, "each-line") {
+            indent.each_line = true;
+        } else {
+            length = Some(length_percentage(token, font_size)?);
+        }
+    }
+    indent.length = length?;
+    Some(indent)
 }
 
 /// A `box-shadow` list, or `None` when it is not one. `none` is the empty list.
@@ -2118,6 +2462,49 @@ fn box_shadows(value: &CssValue, current: Color, font_size: f32) -> Option<Arc<[
             color: color.unwrap_or(current),
         };
         if shadow.color.a > 0 {
+            shadows.push(shadow);
+        }
+    }
+    Some(shadows.into())
+}
+
+/// A `text-shadow` list (css-text-decor-3 §4), or `None` when it is not one. `none` is the empty
+/// list.
+///
+/// Each shadow is two or three lengths and at most one colour, `currentColor` when left out. A
+/// bare `currentcolor` stays unresolved, as the property inherits; a colour function built on it
+/// is settled against this element's `color`. A shadow that is fully transparent is dropped.
+fn text_shadows(value: &CssValue, current: Color, font_size: f32) -> Option<Arc<[TextShadow]>> {
+    if is_keyword(value, "none") {
+        return Some(Arc::new([]));
+    }
+    let tokens = as_list(value)?;
+    let mut shadows = Vec::new();
+    for shadow in tokens.split(|token| matches!(token, CssValue::Comma)) {
+        let mut lengths = Vec::with_capacity(3);
+        let mut color = None;
+        for token in shadow {
+            if let Some(px) = length_px(token, font_size) {
+                lengths.push(px);
+            } else if is_keyword(token, "currentcolor") {
+                color = None;
+            } else {
+                color = Some(used_color(token, current)?);
+            }
+        }
+        let [offset_x, offset_y, rest @ ..] = lengths.as_slice() else {
+            return None;
+        };
+        if rest.len() > 1 {
+            return None;
+        }
+        let shadow = TextShadow {
+            offset_x: *offset_x,
+            offset_y: *offset_y,
+            blur: rest.first().copied().unwrap_or(0.0).max(0.0),
+            color,
+        };
+        if shadow.color.is_none_or(|color| color.a > 0) {
             shadows.push(shadow);
         }
     }
@@ -2284,6 +2671,7 @@ mod tests {
                 origin: CssOrigin::Author,
                 important: false,
                 location: no_location(),
+                url_base: false,
                 specificity: Specificity::new(0, 0, 1),
                 shadow_depth: 0,
                 order: 0,
@@ -2333,6 +2721,7 @@ mod tests {
                     origin: CssOrigin::Author,
                     important: *important,
                     location: no_location(),
+                    url_base: false,
                     specificity: Specificity::new(0, 0, 1),
                     shadow_depth: 0,
                     order,
@@ -2365,6 +2754,30 @@ mod tests {
         assert_eq!(ratio("auto"), AspectRatio::Auto);
         assert_eq!(ratio("0 / 1"), AspectRatio::Auto);
         assert_eq!(ratio("auto 1 / 0"), AspectRatio::Auto);
+    }
+
+    /// `text-indent` keeps a percentage for layout, turns `em` into px, and reads the two keywords
+    /// on either side of the length.
+    #[test]
+    fn text_indent_reads_the_length_and_its_keywords() {
+        let indent = |css: &str| style_of(&format!("text-indent: {css}")).inherited.text_indent;
+        let of = |length, hanging, each_line| TextIndent {
+            length,
+            hanging,
+            each_line,
+        };
+        assert_eq!(indent("30px"), of(LengthPercentage::Px(30.0), false, false));
+        assert_eq!(indent("2em"), of(LengthPercentage::Px(32.0), false, false));
+        assert_eq!(indent("-1.5em"), of(LengthPercentage::Px(-24.0), false, false));
+        assert_eq!(indent("10%"), of(LengthPercentage::Percent(10.0), false, false));
+        assert_eq!(indent("0"), TextIndent::ZERO);
+        assert_eq!(indent("5px hanging"), of(LengthPercentage::Px(5.0), true, false));
+        assert_eq!(indent("each-line 5px"), of(LengthPercentage::Px(5.0), false, true));
+        assert_eq!(
+            indent("hanging 5px each-line"),
+            of(LengthPercentage::Px(5.0), true, true)
+        );
+        assert_eq!(style_of("color: red").inherited.text_indent, TextIndent::ZERO);
     }
 
     /// `list-item` gives the box a marker on top of the box the rest of `display` names.
@@ -2455,6 +2868,81 @@ mod tests {
         let child = computed_style(&map_of("color: red"), Some(&parent));
         assert_eq!(child.inherited.list_style_type, ListStyleType::LowerAlpha);
         assert_eq!(child.inherited.list_style_position, ListStylePosition::Inside);
+    }
+
+    #[test]
+    fn list_style_image_reads_the_url() {
+        let image = |css| style_of(css).inherited.list_style_image.clone();
+        assert_eq!(image(""), None);
+        assert_eq!(image("list-style-image: url(dot.png)"), Some(Arc::from("dot.png")));
+        assert_eq!(image("list-style-image: url(\"dot.png\")"), Some(Arc::from("dot.png")));
+        assert_eq!(image("list-style-image: none"), None);
+        assert_eq!(
+            image("list-style: square url(dot.png) inside"),
+            Some(Arc::from("dot.png"))
+        );
+        assert_eq!(image("list-style-image: url(dot.png); list-style: none"), None);
+        assert_eq!(image("list-style-image: url(\"\")"), None);
+        assert_eq!(
+            image("list-style-image: url(\"'dot.png'\")"),
+            Some(Arc::from("'dot.png'"))
+        );
+        assert_eq!(
+            image("list-style-image: url('\"dot.png\"')"),
+            Some(Arc::from("\"dot.png\""))
+        );
+        // No marker draws a gradient yet: the item keeps its `list-style-type` marker.
+        assert_eq!(image("list-style-image: linear-gradient(red, blue)"), None);
+
+        // It inherits, and `none` on a nested list takes it away again.
+        let parent = style_of("list-style-image: url(dot.png)");
+        let child = computed_style(&map_of("color: red"), Some(&parent));
+        assert_eq!(child.inherited.list_style_image, Some(Arc::from("dot.png")));
+        let child = computed_style(&map_of("list-style-image: none"), Some(&parent));
+        assert_eq!(child.inherited.list_style_image, None);
+    }
+
+    #[test]
+    fn text_shadow_reads_every_shadow_in_order() {
+        let shadows = |css: &str| style_of(css).inherited.text_shadows.clone();
+        let shadow = |offset_x, offset_y, blur, color| TextShadow {
+            offset_x,
+            offset_y,
+            blur,
+            color,
+        };
+        assert!(shadows("").is_empty());
+        assert!(shadows("text-shadow: none").is_empty());
+        assert_eq!(
+            &*shadows("text-shadow: 1px 2px red, -3px -4px 5px rgb(0 0 255 / 40%), 6px 7px"),
+            &[
+                shadow(1.0, 2.0, 0.0, Some(Color::rgba(255, 0, 0, 255))),
+                shadow(-3.0, -4.0, 5.0, Some(Color::rgba(0, 0, 255, 102))),
+                shadow(6.0, 7.0, 0.0, None),
+            ]
+        );
+        // The colour may come first; `currentcolor` stays unresolved.
+        assert_eq!(
+            &*shadows("text-shadow: red 1px 2px, currentcolor 3px 4px"),
+            &[
+                shadow(1.0, 2.0, 0.0, Some(Color::rgba(255, 0, 0, 255))),
+                shadow(3.0, 4.0, 0.0, None),
+            ]
+        );
+        // A colour function on `currentcolor` is settled against this element's colour.
+        assert_eq!(
+            &*shadows("color: blue; text-shadow: 1px 1px color-mix(in srgb, currentcolor, currentcolor)"),
+            &[shadow(1.0, 1.0, 0.0, Some(Color::rgba(0, 0, 255, 255)))]
+        );
+        // A transparent shadow paints nothing and is dropped.
+        assert!(shadows("text-shadow: 1px 1px transparent").is_empty());
+
+        // It inherits, `currentcolor` and all, and `none` takes it away again.
+        let parent = style_of("color: red; text-shadow: 1px 1px");
+        let child = computed_style(&map_of("color: blue"), Some(&parent));
+        assert_eq!(&*child.inherited.text_shadows, &[shadow(1.0, 1.0, 0.0, None)]);
+        let child = computed_style(&map_of("text-shadow: none"), Some(&parent));
+        assert!(child.inherited.text_shadows.is_empty());
     }
 
     /// The typed style reads the longhands a shorthand expands to, so the later declaration wins
@@ -3236,6 +3724,102 @@ mod tests {
         );
     }
 
+    #[test]
+    fn text_decoration_color_is_read_with_the_lines() {
+        let color = |css: &str| style_of(css).inherited.text_decoration_color;
+        let red = Color::rgba(255, 0, 0, 255);
+        let blue = Color::rgba(0, 0, 255, 255);
+        let green = Color::rgba(0, 128, 0, 255);
+        assert_eq!(color("text-decoration: underline red"), red);
+        assert_eq!(
+            color("text-decoration-line: underline; text-decoration-color: blue"),
+            blue
+        );
+        // The initial `currentcolor` is the element's own colour, whichever is written first.
+        assert_eq!(color("text-decoration-line: underline; color: green"), green);
+        assert_eq!(color("color: green; text-decoration: underline currentcolor"), green);
+        assert_eq!(
+            color("color: blue; text-decoration: underline color-mix(in srgb, currentcolor, currentcolor)"),
+            blue
+        );
+    }
+
+    /// The colour, thickness and offset are those of the box that sets the lines; a descendant's
+    /// own `color` or decoration properties do not change them (css-text-decor-4 §2.3, §2.4,
+    /// §2.8).
+    #[test]
+    fn a_descendant_draws_the_lines_of_its_decorating_box() {
+        let parent = style_of(
+            "color: green; text-decoration-line: underline; text-decoration-thickness: 3px; \
+             text-underline-offset: 2px",
+        );
+        let child = computed_style(
+            &map_of(
+                "color: blue; text-decoration-color: red; text-decoration-thickness: 9px; \
+                 text-underline-offset: 7px; font-size: 32px",
+            ),
+            Some(&parent),
+        );
+        assert!(child.inherited.text_decoration_line.underline);
+        assert_eq!(child.inherited.text_decoration_color, Color::rgba(0, 128, 0, 255));
+        assert_eq!(child.inherited.text_decoration_thickness, Some(3.0));
+        assert_eq!(child.inherited.text_underline_offset, Some(2.0));
+
+        // A child that sets lines of its own is a decorating box itself.
+        let child = computed_style(
+            &map_of("color: blue; text-decoration-line: line-through"),
+            Some(&parent),
+        );
+        assert_eq!(child.inherited.text_decoration_color, Color::rgba(0, 0, 255, 255));
+        assert_eq!(child.inherited.text_decoration_thickness, None);
+    }
+
+    #[test]
+    fn text_decoration_thickness_is_px_or_the_fonts() {
+        let thickness = |css: &str| {
+            style_of(&format!("text-decoration-line: underline; {css}"))
+                .inherited
+                .text_decoration_thickness
+        };
+        assert_eq!(thickness(""), None);
+        assert_eq!(thickness("text-decoration-thickness: auto"), None);
+        assert_eq!(thickness("text-decoration-thickness: from-font"), None);
+        assert_eq!(thickness("text-decoration-thickness: 3px"), Some(3.0));
+        assert_eq!(thickness("text-decoration-thickness: 0.25em"), Some(4.0));
+        // A percentage is of the font size (css-text-decor-4 §2.4), 16px here.
+        assert_eq!(thickness("text-decoration-thickness: 25%"), Some(4.0));
+        assert_eq!(thickness("font-size: 40px; text-decoration-thickness: 10%"), Some(4.0));
+        // Never negative, written or computed.
+        assert_eq!(thickness("text-decoration-thickness: -4px"), Some(0.0));
+        assert_eq!(thickness("text-decoration-thickness: calc(2px - 6px)"), Some(0.0));
+        // The shorthand resets the thickness to `auto`.
+        assert_eq!(
+            style_of("text-decoration-thickness: 3px; text-decoration: underline")
+                .inherited
+                .text_decoration_thickness,
+            None
+        );
+    }
+
+    #[test]
+    fn text_underline_offset_is_px_or_the_fonts() {
+        let offset = |css: &str| {
+            style_of(&format!("text-decoration-line: underline; {css}"))
+                .inherited
+                .text_underline_offset
+        };
+        assert_eq!(offset(""), None);
+        assert_eq!(offset("text-underline-offset: auto"), None);
+        assert_eq!(offset("text-underline-offset: 5px"), Some(5.0));
+        assert_eq!(offset("text-underline-offset: -3px"), Some(-3.0));
+        assert_eq!(offset("text-underline-offset: 50%"), Some(8.0));
+        assert_eq!(offset("text-underline-offset: calc(50% + 1px)"), Some(9.0));
+        // Clamped, not an infinity or a length too large to add a position to.
+        assert_eq!(offset("text-underline-offset: 1e39px"), Some(16_777_216.0));
+        assert_eq!(offset("text-underline-offset: -1e12px"), Some(-16_777_216.0));
+        assert_eq!(offset("text-underline-offset: 16777215px"), Some(16_777_215.0));
+    }
+
     /// The `background` shorthand's colour and `url()` reach the typed style through its
     /// longhands.
     #[test]
@@ -3354,6 +3938,53 @@ mod tests {
         assert!(layers.iter().all(|layer| layer.tile.repeat == no_repeat));
     }
 
+    /// `background-origin` and `background-clip` cycle over the layers like the other lists, and
+    /// the colour is clipped as the bottom layer, the last one (css-backgrounds-3 §3.2).
+    #[test]
+    fn background_origin_and_clip_are_per_layer() {
+        let style = style_of(
+            "background-image: url(a.png), none, url(b.png); \
+             background-origin: content-box, border-box; background-clip: padding-box, content-box",
+        );
+        let boxes: Vec<_> = style
+            .background
+            .layers
+            .iter()
+            .map(|layer| (layer.tile.origin, layer.tile.clip))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                (BackgroundBox::ContentBox, BackgroundBox::PaddingBox),
+                (BackgroundBox::BorderBox, BackgroundBox::ContentBox),
+                (BackgroundBox::ContentBox, BackgroundBox::PaddingBox),
+            ]
+        );
+        assert_eq!(style.background.clip, BackgroundBox::PaddingBox);
+
+        // The initial values, and the colour's clip with no image declared, from the shorthand.
+        let plain = style_of("background-image: url(a.png)");
+        let tile = plain.background.layers[0].tile;
+        assert_eq!(
+            (tile.origin, tile.clip),
+            (BackgroundBox::PaddingBox, BackgroundBox::BorderBox)
+        );
+        assert_eq!(plain.background.clip, BackgroundBox::BorderBox);
+        assert_eq!(
+            style_of("background: red content-box").background.clip,
+            BackgroundBox::ContentBox
+        );
+        assert_eq!(
+            style_of("background: red padding-box content-box").background.clip,
+            BackgroundBox::ContentBox
+        );
+        // `text` is not painted; it reads as the border box.
+        assert_eq!(
+            style_of("background-clip: text").background.clip,
+            BackgroundBox::BorderBox
+        );
+    }
+
     /// Background layers do not inherit: a child that declares only a size has no image to size,
     /// and does not take its parent's.
     #[test]
@@ -3396,24 +4027,152 @@ mod tests {
         );
     }
 
-    /// The translations in a `transform` list add up, a length and a percentage into one `calc()`
-    /// rather than the later one winning.
+    /// `transform` keeps every function in order; one with a z part keeps it.
     #[test]
-    fn transform_translations_sum() {
-        assert_eq!(style_of("transform: none").box_group.translate, None);
-        assert_eq!(style_of("transform: rotate(10deg)").box_group.translate, None);
+    fn transform_lists_keep_every_function() {
+        use TransformFunction as F;
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(list("none"), None);
         assert_eq!(
-            style_of("transform: translate(10px, 5%) rotate(10deg) translateX(50%)")
-                .box_group
-                .translate,
-            Some((
-                LengthPercentage::Calc {
-                    px: 10.0,
-                    percent: 50.0
-                },
-                LengthPercentage::Percent(5.0)
+            list("translate(10px, 5%) rotate(0.25turn) scale(2) skewX(10deg) matrix(1, 2, 3, 4, 5, 6)").as_deref(),
+            Some(
+                &[
+                    F::Translate(LengthPercentage::Px(10.0), LengthPercentage::Percent(5.0)),
+                    F::Rotate(90.0),
+                    F::Scale(2.0, 2.0),
+                    F::Skew(10.0, 0.0),
+                    F::Matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                ][..]
+            )
+        );
+        assert_eq!(
+            list("translate3d(1px, 2px, 3px) translateZ(4px) scaleY(50%)").as_deref(),
+            Some(
+                &[
+                    F::Translate3d(LengthPercentage::Px(1.0), LengthPercentage::Px(2.0), 3.0),
+                    F::Translate3d(LengthPercentage::ZERO, LengthPercentage::ZERO, 4.0),
+                    F::Scale(1.0, 0.5),
+                ][..]
+            )
+        );
+        // `rotateX(60deg)` turns y half into z: y keeps cos 60 = 0.5 and gains z sin 60.
+        let rotated = list("rotateX(60deg)");
+        let Some([F::Matrix3d(m)]) = rotated.as_deref() else {
+            panic!("a 3D matrix");
+        };
+        let sin = 60f32.to_radians().sin();
+        let expected = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.5, sin, 0.0, 0.0, -sin, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(m.iter().zip(expected).all(|(m, e)| (m - e).abs() < 1e-6), "{m:?}");
+        assert_eq!(
+            list("scale3d(2, 3, 1)").as_deref(),
+            Some(&[F::Scale(2.0, 3.0)][..]),
+            "no z part, no 3D matrix"
+        );
+        // One function that is not one makes the whole value invalid: it is not set.
+        assert_eq!(list("rotate(10deg) bogus(1)"), None);
+        assert!(!style_of("transform: rotate(10deg) bogus(1)").has(Prop::Transform));
+    }
+
+    /// An axis whose squared length underflows f32 is still an axis: `rotate3d(1e-30, 0, 0, a)`
+    /// is `rotateX(a)`, not no rotation.
+    #[test]
+    fn a_rotate3d_with_a_tiny_axis_is_a_rotation() {
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(list("rotate3d(1e-30, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        // Below what f32 holds, and past what f64 can square.
+        assert_eq!(list("rotate3d(1e-50, 0, 0, 60deg)"), list("rotateX(60deg)"));
+        assert_eq!(list("rotate3d(0, 1e-200, 0, 60deg)"), list("rotateY(60deg)"));
+        assert_eq!(
+            list("rotate3d(1e200, 1e200, 0, 60deg)"),
+            list("rotate3d(1, 1, 0, 60deg)")
+        );
+        let rotate = |css: &str| style_of(&format!("rotate: {css}")).box_group.rotate;
+        assert_eq!(rotate("1e-50 0 0 60deg"), rotate("x 60deg"));
+        // The zero vector is no axis: no rotation.
+        assert_eq!(
+            list("rotate3d(0, 0, 0, 60deg)").as_deref(),
+            Some(&[TransformFunction::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])][..])
+        );
+    }
+
+    /// A `min()`, `max()` or `clamp()` over a percentage has no value before layout and is read as
+    /// zero in a translation, as before full transforms; the rest of the list stays. Any other
+    /// invalid argument still makes the whole list invalid.
+    #[test]
+    fn an_unresolved_comparison_in_a_translation_keeps_the_list() {
+        use TransformFunction as F;
+        let list = |css: &str| style_of(&format!("transform: {css}")).box_group.transform.clone();
+        assert_eq!(
+            list("translateX(10px) translateY(min(50%, 100px))").as_deref(),
+            Some(
+                &[
+                    F::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO),
+                    F::Translate(LengthPercentage::ZERO, LengthPercentage::ZERO),
+                ][..]
+            )
+        );
+        assert_eq!(list("translateX(10px) translateY(bogus(1px))"), None);
+        assert_eq!(list("rotate(min(50%, 10deg))"), None);
+    }
+
+    #[test]
+    fn translate_rotate_and_scale_are_one_function_each() {
+        use TransformFunction as F;
+        let b = |css: &str| style_of(css).box_group;
+        assert_eq!(
+            b("translate: 10px").translate,
+            Some(F::Translate(LengthPercentage::Px(10.0), LengthPercentage::ZERO))
+        );
+        assert_eq!(
+            b("translate: 10px 50% 3px").translate,
+            Some(F::Translate3d(
+                LengthPercentage::Px(10.0),
+                LengthPercentage::Percent(50.0),
+                3.0
             ))
         );
+        assert_eq!(b("translate: none").translate, None);
+        assert_eq!(b("rotate: 45deg").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: z 45deg").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: 45deg z").rotate, Some(F::Rotate(45.0)));
+        assert_eq!(b("rotate: 0 0 -1 45deg").rotate, Some(F::Rotate(-45.0)));
+        assert!(matches!(b("rotate: x 60deg").rotate, Some(F::Matrix3d(_))));
+        assert_eq!(b("scale: 2").scale, Some(F::Scale(2.0, 2.0)));
+        assert_eq!(b("scale: 2 50%").scale, Some(F::Scale(2.0, 0.5)));
+        assert_eq!(b("scale: 2 3 1").scale, Some(F::Scale(2.0, 3.0)));
+        assert!(matches!(b("scale: 2 3 4").scale, Some(F::Matrix3d(_))));
+        assert_eq!(b("scale: none").scale, None);
+    }
+
+    #[test]
+    fn transform_origin_reads_keywords_in_either_order() {
+        use LengthPercentage::{Percent, Px};
+        let origin = |css: &str| style_of(&format!("transform-origin: {css}")).box_group.transform_origin;
+        assert_eq!(
+            style_of("").box_group.transform_origin,
+            (Percent(50.0), Percent(50.0), 0.0)
+        );
+        assert_eq!(origin("left"), (Percent(0.0), Percent(50.0), 0.0));
+        assert_eq!(origin("top"), (Percent(50.0), Percent(0.0), 0.0));
+        assert_eq!(origin("10px 20%"), (Px(10.0), Percent(20.0), 0.0));
+        assert_eq!(origin("bottom right"), (Percent(100.0), Percent(100.0), 0.0));
+        // A third value is the z offset, a length.
+        assert_eq!(origin("left top 5px"), (Percent(0.0), Percent(0.0), 5.0));
+        assert_eq!(
+            origin("left top bogus"),
+            (Percent(50.0), Percent(50.0), 0.0),
+            "invalid: initial"
+        );
+        assert_eq!(
+            origin("left top 10%"),
+            (Percent(50.0), Percent(50.0), 0.0),
+            "z is no percentage"
+        );
+        assert_eq!(origin("right 10px 5px"), (Percent(100.0), Px(10.0), 5.0));
+        // A length is never the x after a vertical keyword: invalid, so the initial value.
+        assert_eq!(origin("top 10px"), (Percent(50.0), Percent(50.0), 0.0));
     }
 
     /// Pages write the physical `top`/`left`; the pipeline models the insets logically.

@@ -43,19 +43,25 @@ impl ResourceLoader for DirectBrokeredLoader {
                 status,
                 content_type,
                 body,
+                final_url,
             }) => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(body),
+                // The broker is trusted to name it; one that does not parse is the URL asked for.
+                final_url: final_url.and_then(|url| Url::parse(&url).ok()),
             }),
             ToForkServer::Resource(ResourceReply::Shared {
                 status,
                 content_type,
                 len,
+                final_url,
             }) => Ok(LoadedResource {
                 status,
                 content_type,
                 body: bytes::Bytes::from(crate::fork_server::loader::receive_shared_body(&mut link, len)?),
+                // The broker is trusted to name it; one that does not parse is the URL asked for.
+                final_url: final_url.and_then(|url| Url::parse(&url).ok()),
             }),
             ToForkServer::Resource(ResourceReply::Pending) => Err(LoadError::Pending),
             ToForkServer::Resource(ResourceReply::Failed(reason)) => Err(LoadError::Failed(reason)),
