@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, Position, PropertyFlags, ResolverRoot, Root,
-    Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position, PropertyFlags, ResolverRoot,
+    Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
 };
 use v8::Local;
 
@@ -203,6 +203,46 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         value.try_into().ok()
     }
 
+    fn class(&mut self, object: Local<'s, v8::Object>) -> ObjectClass {
+        if object.is_array() {
+            ObjectClass::Array
+        } else if object.is_native_error() {
+            ObjectClass::Error
+        } else if let Ok(date) = Local::<v8::Date>::try_from(object) {
+            ObjectClass::Date(date.value_of())
+        } else if object.is_reg_exp() {
+            ObjectClass::RegExp
+        } else if object.is_number_object() {
+            ObjectClass::Boxed(ValueKind::Number)
+        } else if object.is_string_object() {
+            ObjectClass::Boxed(ValueKind::String)
+        } else if object.is_boolean_object() {
+            ObjectClass::Boxed(ValueKind::Boolean)
+        } else if object.is_big_int_object() {
+            ObjectClass::Boxed(ValueKind::BigInt)
+        } else if object.is_symbol_object() {
+            ObjectClass::Boxed(ValueKind::Symbol)
+        } else if let Ok(map) = Local::<v8::Map>::try_from(object) {
+            ObjectClass::Map { size: map.size() }
+        } else if let Ok(set) = Local::<v8::Set>::try_from(object) {
+            ObjectClass::Set { size: set.size() }
+        } else if object.is_promise() {
+            ObjectClass::Promise
+        } else if object.is_array_buffer_view()
+            || object.is_array_buffer()
+            || object.is_shared_array_buffer()
+            || object.is_weak_map()
+            || object.is_weak_set()
+            || object.is_generator_object()
+            || object.is_map_iterator()
+            || object.is_set_iterator()
+        {
+            ObjectClass::Other
+        } else {
+            ObjectClass::Ordinary
+        }
+    }
+
     fn to_boolean(&mut self, value: Local<'s, v8::Value>) -> bool {
         value.boolean_value(&self.0)
     }
@@ -260,9 +300,24 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         self.assign(object, key.into(), value)
     }
 
+    fn keys(&mut self, object: Local<'s, v8::Object>) -> JsResult<Local<'s, v8::Object>> {
+        let args = v8::GetPropertyNamesArgs {
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+            ..Default::default()
+        };
+        let keys = object.get_own_property_names(&self.0, args);
+        Ok(self.check(keys)?.into())
+    }
+
     fn has(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
         let key = self.key(key)?;
         let has = object.has(&self.0, key.into());
+        self.check(has)
+    }
+
+    fn has_own(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
+        let key = self.key(key)?;
+        let has = object.has_own_property(&self.0, key.into());
         self.check(has)
     }
 
