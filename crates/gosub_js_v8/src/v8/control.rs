@@ -77,6 +77,8 @@ pub(crate) struct HeapLimit {
     /// The termination V8 holds was asked for by `near_heap_limit`. Cleared when V8 drops it,
     /// while the limit can stay raised (`hit`).
     ending: AtomicBool,
+    /// `restore` is collecting. No script runs that a call to `near_heap_limit` could end.
+    restoring: AtomicBool,
     isolate: IsolateHandle,
 }
 
@@ -102,6 +104,7 @@ impl HeapLimit {
             applied: AtomicUsize::new(0),
             hit: AtomicBool::new(false),
             ending: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
         }
     }
@@ -128,8 +131,11 @@ impl HeapLimit {
             return false;
         }
 
-        // collect what the ended script left behind first, or the old limit is exceeded at once
+        // collect what the ended script left behind first, or the old limit is exceeded at once.
+        // V8 checks the limit at the end of that collection and can call `near_heap_limit`.
+        self.restoring.store(true, Ordering::SeqCst);
         isolate.low_memory_notification();
+        self.restoring.store(false, Ordering::SeqCst);
         // back to the limit V8 applied: a smaller one is less than the isolate needs after a
         // full collection, and the next allocation is a fatal OOM
         isolate.remove_near_heap_limit_callback(near_heap_limit, self.applied.load(Ordering::SeqCst));
@@ -153,9 +159,12 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
     // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
-    heap.hit.store(true, Ordering::SeqCst);
-    heap.ending.store(true, Ordering::SeqCst);
-    heap.isolate.terminate_execution();
+    // a request made while `restore` collects would end the next script instead
+    if !heap.restoring.load(Ordering::SeqCst) {
+        heap.hit.store(true, Ordering::SeqCst);
+        heap.ending.store(true, Ordering::SeqCst);
+        heap.isolate.terminate_execution();
+    }
 
     // count from what V8 applied, which `restore` puts back
     heap.applied.store(initial_limit, Ordering::SeqCst);
@@ -164,6 +173,56 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
         .saturating_add(initial_limit / 2)
         .min(ceiling)
         .max(current_limit)
+}
+
+#[cfg(test)]
+thread_local! {
+    static REACHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl HeapLimit {
+    /// Has each full collection that `restore` runs call `near_heap_limit`, as V8 does when
+    /// that collection ends near the limit. No script gets there reliably by allocating.
+    pub(crate) fn reach_on_restore(&self, isolate: &mut v8::Isolate) {
+        REACHED.set(0);
+        isolate.add_gc_epilogue_callback(reach_the_limit, self.data(), v8::GCType::kGCTypeAll);
+    }
+
+    /// Says how often `near_heap_limit` was called since `reach_on_restore`. Call it after the
+    /// limit was put back: it checks that no hit was left behind.
+    pub(crate) fn stop_reaching_on_restore(&self, isolate: &mut v8::Isolate) -> usize {
+        isolate.remove_gc_epilogue_callback(reach_the_limit, self.data());
+        assert!(
+            !self.hit.load(Ordering::SeqCst),
+            "the limit was hit again while it was put back"
+        );
+        REACHED.get()
+    }
+}
+
+#[cfg(test)]
+unsafe extern "C" fn reach_the_limit(
+    _isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // the collection `restore` runs; not V8's last resort for a script that runs into the
+    // limit, which collects all available garbage too
+    let all = v8::GCCallbackFlags::kGCCallbackFlagCollectAllAvailableGarbage;
+    let last = v8::GCCallbackFlags::kGCCallbackFlagLastResort;
+    if flags & all != all || flags & last == last {
+        return;
+    }
+    // SAFETY: `data` is the `HeapLimit` given to `reach_on_restore`, which the test keeps
+    let heap = unsafe { &*(data as *const HeapLimit) };
+    let applied = heap.applied.load(Ordering::SeqCst);
+    if applied > 0 {
+        // SAFETY: as above
+        unsafe { near_heap_limit(data, applied, applied) };
+        REACHED.set(REACHED.get() + 1);
+    }
 }
 
 impl V8Ctx {
@@ -470,6 +529,46 @@ mod tests {
             assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
             assert_eq!(limit(&ctx), applied);
         }
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+    }
+
+    /// Has putting the limit back run into it again (`HeapLimit::reach_on_restore`), or stop
+    /// and say how often it did.
+    fn reach_on_restore(ctx: &V8Context, reach: bool) -> usize {
+        let mut inner = ctx.borrow_mut();
+        let heap = inner.heap.take().unwrap();
+        let reached = if reach {
+            heap.reach_on_restore(inner.isolate());
+            0
+        } else {
+            heap.stop_reaching_on_restore(inner.isolate())
+        };
+        inner.heap = Some(heap);
+
+        reached
+    }
+
+    #[test]
+    fn a_limit_reached_while_it_is_put_back_does_not_end_the_next_script() {
+        let mut ctx = context(V8ContextOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+            ..Default::default()
+        });
+        let limit = |ctx: &V8Context| ctx.isolate().get_heap_statistics().heap_size_limit();
+        let applied = limit(&ctx);
+
+        const FILL: &str =
+            "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+        reach_on_restore(&ctx, true);
+        assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
+        assert!(reach_on_restore(&ctx, false) > 0);
+
+        assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
+        assert_eq!(limit(&ctx), applied);
+
+        // the limit still holds
+        assert_eq!(error_of(ctx.run(FILL)), Some(V8Error::OutOfMemory));
+        assert_eq!(limit(&ctx), applied);
         assert_eq!(number(&mut ctx, "1 + 1"), 2.0);
     }
 
