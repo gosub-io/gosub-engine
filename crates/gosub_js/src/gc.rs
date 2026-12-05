@@ -29,7 +29,7 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use crate::Runtime;
+use crate::{DomString, Runtime};
 
 /// One JS value (or none) held by native data. Reported to the collector by the data's
 /// [`Trace::trace`]; written and read through
@@ -257,6 +257,7 @@ no_trace!(
     f64,
     char,
     String,
+    DomString,
     &'static str
 );
 

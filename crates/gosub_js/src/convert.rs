@@ -10,7 +10,8 @@
 //! | `i32` | `long` | ToNumber, then modulo 2^32 |
 //! | `u32` | `unsigned long` | ToNumber, then modulo 2^32 |
 //! | `i16`, `u16` | `short`, `unsigned short` | ToNumber, then modulo 2^16 |
-//! | `String` | `DOMString`, `USVString` | ToString, then as for `USVString` (see below) |
+//! | `DomString` | `DOMString` | ToString, code units kept |
+//! | `String` | `USVString` | ToString, then each lone surrogate becomes U+FFFD |
 //! | `Option<T>` | `T?` (nullable) | `null` and `undefined` are `None` |
 //!
 //! Conversions from JS can run JS (`valueOf`, `toString`) and so can throw. The `[Clamp]`
@@ -18,12 +19,11 @@
 //! [`enforce_range`] and [`finite`]. IDL `any` is the value itself, `R::Value<'s>`, with no
 //! conversion; it has no `FromJs` (an associated type cannot be an impl's self type).
 //!
-//! A Rust `String` cannot hold a lone surrogate, so `String` converts as WebIDL's
-//! `USVString` does: each lone surrogate becomes U+FFFD. For `USVString` that is the spec;
-//! for `DOMString`, which keeps lone surrogates, it is a deviation.
+//! A Rust `String` cannot hold a lone surrogate, so a `DOMString` is a [`DomString`]; a
+//! `String` for one would turn `'\uD800'` into U+FFFD.
 
 use crate::error::{ErrorKind, JsResult};
-use crate::{Runtime, Scope};
+use crate::{DomString, Runtime, Scope};
 
 /// A Rust value from a JS value, by WebIDL's rules for the IDL type the Rust type stands for.
 pub trait FromJs<'s, R: Runtime>: Sized {
@@ -47,11 +47,17 @@ impl<'s, R: Runtime> FromJs<'s, R> for f64 {
     }
 }
 
-/// WebIDL's `USVString` conversion: a lone surrogate becomes U+FFFD. Used for `DOMString`
-/// too, where it deviates from the spec (see the module docs).
+/// WebIDL's `USVString` conversion: a lone surrogate becomes U+FFFD.
 impl<'s, R: Runtime> FromJs<'s, R> for String {
     fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
         s.to_string(value)
+    }
+}
+
+/// WebIDL's `DOMString` conversion: ToString, lone surrogates kept.
+impl<'s, R: Runtime> FromJs<'s, R> for DomString {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        s.to_dom_string(value)
     }
 }
 
@@ -170,6 +176,18 @@ impl<'s, R: Runtime> IntoJs<'s, R> for &str {
 impl<'s, R: Runtime> IntoJs<'s, R> for String {
     fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
         <&str as IntoJs<'s, R>>::into_js(self.as_str(), s)
+    }
+}
+
+impl<'s, R: Runtime> IntoJs<'s, R> for &DomString {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        Ok(s.dom_string(self)?.into())
+    }
+}
+
+impl<'s, R: Runtime> IntoJs<'s, R> for DomString {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        <&DomString as IntoJs<'s, R>>::into_js(&self, s)
     }
 }
 

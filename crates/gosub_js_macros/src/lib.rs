@@ -119,7 +119,8 @@
 //!   - `#[optional] x: Option<T>`: `optional T x`; `None` when missing or `undefined`.
 //!   - `#[optional(default = expr)] x: T`: `optional T x = expr`. `expr` is evaluated
 //!     as if written in the impl block, so `Self` is the interface and the names it uses
-//!     are the module's; a string literal is a `String`.
+//!     are the module's; a string literal goes through `Into`, so it can be a `String`
+//!     or a `DomString`.
 //!   - `#[variadic] xs: Vec<T>`: `T... xs`, the last argument.
 //!   - A plain `Option<T>` is a required nullable argument, `T? x`.
 //!   - `R::Value<'s>` (`any`) is passed as it is; `R::Object<'s>` and `R::Function<'s>`
@@ -180,14 +181,14 @@
 //! ```
 //! use std::cell::RefCell;
 //!
-//! use gosub_js::{ErrorKind, JsResult, Runtime, Scope};
+//! use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
 //! use gosub_js_macros::{interface, Trace};
 //!
 //! /// What every node carries: `Node` and `Element` share it.
 //! #[derive(Trace)]
 //! pub struct NodeData {
-//!     name: String,
-//!     id: RefCell<String>,
+//!     name: DomString,
+//!     id: RefCell<DomString>,
 //! }
 //!
 //! pub struct Node;
@@ -203,7 +204,7 @@
 //!     pub const ELEMENT_NODE: u16 = 1;
 //!
 //!     #[attribute(readonly)]
-//!     fn node_name(this: &NodeData) -> String {
+//!     fn node_name(this: &NodeData) -> DomString {
 //!         this.name.clone()
 //!     }
 //! }
@@ -217,30 +218,31 @@
 //! #[interface(extends = Node)]
 //! impl Element {
 //!     #[constructor]
-//!     fn constructor(name: String) -> NodeData {
+//!     fn constructor(name: DomString) -> NodeData {
 //!         NodeData { name, id: RefCell::default() }
 //!     }
 //!
 //!     #[attribute]
-//!     fn id(this: &NodeData) -> String {
+//!     fn id(this: &NodeData) -> DomString {
 //!         this.id.borrow().clone()
 //!     }
 //!
-//!     fn set_id(this: &NodeData, value: String) {
+//!     fn set_id(this: &NodeData, value: DomString) {
 //!         *this.id.borrow_mut() = value;
 //!     }
 //!
 //!     #[operation]
-//!     fn matches<'s, R: Runtime>(this: &NodeData, s: &mut R::Scope<'s>, selectors: String) -> JsResult<bool> {
-//!         match selectors.strip_prefix('#') {
-//!             Some(id) => Ok(*this.id.borrow() == id),
+//!     fn matches<'s, R: Runtime>(this: &NodeData, s: &mut R::Scope<'s>, selectors: DomString) -> JsResult<bool> {
+//!         match selectors.as_str().and_then(|selectors| selectors.strip_prefix('#')) {
+//!             Some(id) => Ok(*this.id.borrow() == *id),
 //!             None => Err(s.throw_error(ErrorKind::SyntaxError, "only #id is supported")),
 //!         }
 //!     }
 //!
 //!     #[static_operation]
-//!     fn is_valid_name(name: String, #[optional(default = false)] strict: bool) -> bool {
-//!         !name.is_empty() && (!strict || name.chars().all(|c| c.is_ascii_alphanumeric()))
+//!     fn is_valid_name(name: DomString, #[optional(default = false)] strict: bool) -> bool {
+//!         name.as_str()
+//!             .is_some_and(|name| !name.is_empty() && (!strict || name.chars().all(|c| c.is_ascii_alphanumeric())))
 //!     }
 //! }
 //! ```
