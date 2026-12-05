@@ -4,10 +4,11 @@
 
 use std::any::{Any, TypeId};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, NativeFn, Position,
+    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, Position,
     ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator,
     Thrown, Traced, Tracer, ValueKind,
 };
@@ -37,6 +38,8 @@ struct Object {
 pub struct StubScope {
     strings: Vec<String>,
     objects: Vec<Object>,
+    /// The data of each namespace made with `new_namespace`, leaked as an instance's is.
+    namespaces: HashMap<TypeId, &'static dyn Any>,
     /// The kind and message of the last exception thrown with `throw_error`.
     pub error: Option<(ErrorKind, String)>,
 }
@@ -436,6 +439,19 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn constructor<C: Class<Stub>>(&mut self) -> JsResult<Val> {
         Err(self.throw_error(ErrorKind::TypeError, "the stub has no constructors"))
+    }
+
+    fn new_namespace<N: Namespace<Stub>>(&mut self, data: N::Data) -> JsResult<Val> {
+        if self.namespaces.contains_key(&TypeId::of::<N>()) {
+            return Err(self.throw_error(ErrorKind::TypeError, "namespace already set up"));
+        }
+        let data: &'static N::Data = Box::leak(Box::new(data));
+        self.namespaces.insert(TypeId::of::<N>(), data);
+        Ok(self.push(Object::default()))
+    }
+
+    fn namespace<N: Namespace<Stub>>(&mut self) -> Option<&'s N::Data> {
+        self.namespaces.get(&TypeId::of::<N>())?.downcast_ref::<N::Data>()
     }
 
     fn store(&mut self, slot: Pin<&Traced<Stub>>, value: Option<Val>) {

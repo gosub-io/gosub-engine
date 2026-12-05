@@ -38,7 +38,7 @@ and implements [`TableTree`] over it. Lattice then:
 2. **Computes** a full table layout in memory.
 3. **Writes** the result back, one node at a time, via [`TableTree::set_layout`].
 
-The single entry point is:
+The main entry point is:
 
 ```rust
 pub fn compute_table_layout<T: TableTree>(
@@ -52,6 +52,11 @@ pub fn compute_table_layout<T: TableTree>(
 It returns the `(width, height)` border-box size the table occupies. The caller is responsible
 for placing the table node itself within the surrounding flow; lattice positions everything
 *inside* the table.
+
+`available_width` is both what percentages resolve against and the room an `auto` table
+shrinks to fit. When those differ, as for an absolutely positioned table whose insets narrow
+its room but not its percentages, call `compute_table_layout_within(tree, table_node,
+available_width, width_limit, available_height)` instead.
 
 ---
 

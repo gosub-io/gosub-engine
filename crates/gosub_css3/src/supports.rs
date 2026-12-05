@@ -36,11 +36,12 @@ const UNIMPLEMENTED: &[(&str, Option<&str>)] = &[
     // `position` is honoured, but `sticky` is not implemented.
     ("position", Some("sticky")),
     // Paint features with no display item behind them.
-    ("transform", None),
     ("transform-style", None),
     ("perspective", None),
+    // `transform` is honoured, but `perspective()` in it paints as the identity: there is no
+    // 3D rendering to give it depth.
+    ("transform", Some("perspective")),
     ("box-shadow", None),
-    ("text-shadow", None),
     ("filter", None),
     ("backdrop-filter", None),
     ("clip-path", None),
@@ -202,11 +203,10 @@ fn supports_selector(selector: &str) -> bool {
     let Ok(sheet) = Css3::parse_str(&format!("{selector}{{color:red}}"), config, CssOrigin::Author, "") else {
         return false;
     };
-    sheet.rules.first().is_some_and(|rule| {
-        rule.selectors
-            .iter()
-            .any(|sel| sel.complexes().any(|part| !part.is_empty()))
-    })
+    sheet
+        .rules
+        .first()
+        .is_some_and(|rule| rule.selector.complexes().any(|part| !part.is_empty()))
 }
 
 /// Character scanner over a raw `@supports` prelude.
@@ -509,12 +509,34 @@ mod tests {
     fn unimplemented_properties_report_false() {
         // Valid CSS the engine parses but never renders.
         assert!(!matches("(float: left)"));
-        assert!(!matches("(transform: translateX(1px))"));
+        assert!(!matches("(transform-style: preserve-3d)"));
         assert!(!matches("(position: sticky)"));
         // ...while the same property in an implemented mode still works.
         assert!(matches("(position: absolute)"));
         // And the fallback branch a site would write is now reachable.
         assert!(matches("not (position: sticky)"));
+    }
+
+    #[test]
+    fn text_shadow_is_supported() {
+        assert!(matches("(text-shadow: 1px 1px red)"));
+        assert!(matches("(text-shadow: none)"));
+    }
+
+    #[test]
+    fn transform_is_supported() {
+        assert!(matches("(transform: rotate(45deg))"));
+        assert!(matches("(rotate: 45deg)"));
+        assert!(matches("(transform-origin: left top)"));
+    }
+
+    /// A site that asks for `perspective()` wants depth, which is painted as nothing at all: it
+    /// should take its flat fallback.
+    #[test]
+    fn a_transform_with_perspective_is_not_supported() {
+        assert!(!matches("(transform: perspective(50px) translateZ(100px))"));
+        assert!(!matches("(transform: rotate(45deg) PERSPECTIVE(50px))"));
+        assert!(matches("(transform: translateZ(100px))"));
     }
 
     #[test]

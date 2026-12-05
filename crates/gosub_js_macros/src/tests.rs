@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 
 use crate::expand;
-use crate::parse::camel_case;
+use crate::parse::{camel_case, Definition};
 
 fn tokens(source: &str) -> TokenStream {
     match source.parse() {
@@ -12,12 +12,25 @@ fn tokens(source: &str) -> TokenStream {
 
 /// The expansion, as text.
 fn expansion(attr: &str, item: &str) -> String {
-    expand(tokens(attr), tokens(item)).to_string()
+    expand(Definition::Interface, tokens(attr), tokens(item)).to_string()
+}
+
+/// The expansion of a `#[namespace]`, as text.
+fn namespace_expansion(attr: &str, item: &str) -> String {
+    expand(Definition::Namespace, tokens(attr), tokens(item)).to_string()
 }
 
 /// Asserts that the expansion fails with `message`, and still holds the block.
 fn fails(attr: &str, item: &str, message: &str) {
-    let out = expansion(attr, item);
+    check_fails(&expansion(attr, item), message);
+}
+
+/// As [`fails`], for a `#[namespace]`.
+fn namespace_fails(attr: &str, item: &str, message: &str) {
+    check_fails(&namespace_expansion(attr, item), message);
+}
+
+fn check_fails(out: &str, message: &str) {
     assert!(out.contains("compile_error"), "expanded without error: {out}");
     assert!(out.contains(message), "no {message:?} in {out}");
     assert!(out.contains("impl Element"), "the block is gone: {out}");
@@ -746,4 +759,82 @@ fn a_trace_attribute_is_skip_on_a_field() {
         let out = derived(item);
         assert!(out.contains("#[trace(...)] goes on a field"), "{item}: {out}");
     }
+}
+
+#[test]
+fn a_namespace_expands_to_a_namespace_reaching_the_realm_data() {
+    let out = namespace_expansion(
+        r#"name = "console""#,
+        r#"impl Console {
+            #[operation]
+            fn log(&self, #[variadic] data: Vec<u32>) {}
+            #[attribute(readonly)]
+            fn level(&self) -> u32 { 1 }
+            #[constant]
+            const STEP: u16 = 1;
+        }"#,
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(out.contains(":: gosub_js :: Namespace < R > for Console"), "{out}");
+    assert!(!out.contains(":: gosub_js :: Class < R >"), "{out}");
+    // the data comes from the realm, not from `this`
+    assert!(out.contains("s . namespace :: < Console > ()"), "{out}");
+    assert!(!out.contains("args . this ()"), "{out}");
+    for attr in ["operation", "attribute", "variadic", "constant"] {
+        assert!(!out.contains(&format!("# [{attr}")), "#[{attr}] left in {out}");
+    }
+}
+
+#[test]
+fn a_namespace_has_only_regular_operations_readonly_attributes_and_constants() {
+    let block = |member: &str| format!("impl Element {{ {member} }}");
+    for (member, message) in [
+        (
+            "#[constructor] fn new() -> Element { Element }",
+            "a namespace has no constructor",
+        ),
+        ("#[static_operation] fn f() {}", "a namespace has no static members"),
+        (
+            "#[static_attribute(readonly)] fn f() -> u32 { 1 }",
+            "a namespace has no static members",
+        ),
+        (
+            "#[attribute] fn f(&self) -> u32 { 1 } fn set_f(&self, value: u32) {}",
+            "a namespace attribute is #[attribute(readonly)]",
+        ),
+        (
+            "#[operation] #[legacy_unforgeable] fn f(&self) {}",
+            "[LegacyUnforgeable] is not supported on a namespace member",
+        ),
+        (
+            "#[attribute(readonly)] #[same_object(cache = c)] fn f(&self) -> Object { Object }",
+            "[SameObject] is not supported on a namespace attribute yet",
+        ),
+    ] {
+        namespace_fails("", &block(member), message);
+    }
+    namespace_fails(
+        "data = ElementData",
+        "impl Element { #[operation] fn f(&self) {} }",
+        "`&self` is the receiver of a namespace that is its own data; with `data`, take `this: &Data`",
+    );
+    namespace_fails("extends = Node", "impl Element {}", "unknown namespace argument");
+    let out = namespace_expansion("", "impl Display for Element {}");
+    assert!(out.contains("#[namespace] goes on an inherent impl block"), "{out}");
+    let out = namespace_expansion("", "impl Element<u8> {}");
+    assert!(out.contains("a namespace is a named type without parameters"), "{out}");
+    let out = namespace_expansion("", "impl<T> Element {}");
+    assert!(out.contains("a namespace type is not generic"), "{out}");
+    let out = namespace_expansion("", "impl R {}");
+    assert!(out.contains("a namespace type is not named `R`"), "{out}");
+}
+
+#[test]
+fn a_namespace_may_ask_for_an_empty_prototype_and_an_interface_may_not() {
+    let out = namespace_expansion("empty_prototype", "impl Console {}");
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(out.contains("const EMPTY_PROTOTYPE : bool = true"), "{out}");
+    let out = namespace_expansion("", "impl Console {}");
+    assert!(!out.contains("EMPTY_PROTOTYPE"), "{out}");
+    fails("empty_prototype", "impl Element {}", "unknown interface argument");
 }

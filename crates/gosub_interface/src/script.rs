@@ -23,6 +23,7 @@ pub enum ScriptValue {
     Null,
     Bool(bool),
     Number(f64),
+    /// A string, or a BigInt as its decimal text (`String(value)`): JSON has no form for one.
     String(String),
     /// Anything else, as JSON text. A value JSON has no form for (a function, a symbol) is
     /// [`Undefined`](ScriptValue::Undefined).

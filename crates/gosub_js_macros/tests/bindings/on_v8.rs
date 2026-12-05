@@ -10,7 +10,7 @@ use gosub_js_api::console::ConsoleObject;
 use gosub_js_v8::V8;
 
 use crate::console::Lines;
-use crate::{Element, Node, NodeData};
+use crate::{tally_data, Element, Node, NodeData, Tally};
 
 fn realm<R: Runtime>() -> R::Realm {
     R::init(&ProcessOptions {
@@ -266,14 +266,19 @@ fn check_constructor<R: Runtime>() {
     });
 }
 
+/// Puts a `console` printing to the lines it returns on the global.
+fn console<R: Runtime>(s: &mut R::Scope<'_>) -> Rc<RefCell<Vec<String>>> {
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let Ok(console) = s.new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines))))) else {
+        panic!("no console");
+    };
+    put::<R>(s, "console", console.into());
+    lines
+}
+
 fn check_console<R: Runtime>() {
     realm::<R>().enter(|s| {
-        let lines = Rc::new(RefCell::new(Vec::new()));
-        let Ok(console) = s.new_instance::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
-        else {
-            panic!("no console");
-        };
-        put::<R>(s, "console", console.into());
+        let lines = console::<R>(s);
 
         check!(
             s,
@@ -296,12 +301,6 @@ fn check_console<R: Runtime>() {
             "console.table(), console.dir(), console.table(undefined), console.dir(undefined), true",
             // a label is a DOMString, which ToString gives
             "(() => { try { console.count(Symbol()) } catch (x) { return x instanceof TypeError } })()",
-        );
-        // open bug, kept so a fix shows up here: console is an interface instance, not a
-        // namespace, so a detached call has no receiver
-        throws!(
-            s,
-            "const log = console.log; log('x')" => "TypeError: Illegal invocation",
         );
         assert_eq!(
             *lines.borrow(),
@@ -331,14 +330,165 @@ fn check_console<R: Runtime>() {
     });
 }
 
-fn check_console_time_log<R: Runtime>() {
+fn check_console_detached<R: Runtime>() {
     realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        check!(
+            s,
+            "(() => { const log = console.log; log('detached'); return true })()",
+            "[1, 2].forEach(console.log), true",
+            "console.log.call({}, 'object'), console.warn.call(42, 'number'), true",
+            "Reflect.apply(console.error, null, ['null']), true",
+            "globalThis.p = Promise.resolve('job').then(console.info), true",
+            // the realm keeps the data, not the global
+            "globalThis.held = console.debug, delete globalThis.console",
+            "typeof console === 'undefined' && (held('deleted'), true)",
+        );
+        if s.run_jobs().is_err() {
+            panic!("the jobs did not run");
+        }
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "[log] detached",
+                "[log] 1 0 1,2",
+                "[log] 2 1 1,2",
+                "[log] object",
+                "[warn] number",
+                "[error] null",
+                "[debug] deleted",
+                "[info] job",
+            ]
+        );
+    });
+}
+
+fn check_console_is_a_namespace_object<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        check!(
+            s,
+            // Console Standard: an empty object between console and Object.prototype
+            "Object.getPrototypeOf(console) !== Object.prototype",
+            "Object.getPrototypeOf(Object.getPrototypeOf(console)) === Object.prototype",
+            "Reflect.ownKeys(Object.getPrototypeOf(console)).length === 0",
+            "Object.prototype.toString.call(console) === '[object console]'",
+            "(() => { const d = Object.getOwnPropertyDescriptor(console, Symbol.toStringTag); \
+               return d.value === 'console' && !d.writable && !d.enumerable && d.configurable })()",
+            // WebIDL operations: own, writable, enumerable, configurable
+            "(() => { const d = Object.getOwnPropertyDescriptor(console, 'log'); \
+               return typeof d.value === 'function' && d.writable && d.enumerable && d.configurable })()",
+            "Object.keys(console).includes('timeEnd') && Object.keys(console).includes('countReset')",
+            "console.log.name === 'log' && console.log.length === 0 && console.groupEnd.name === 'groupEnd'",
+            "!('prototype' in console.log)",
+            // a page may replace a method
+            "(() => { const log = console.log; console.log = () => 'mine'; \
+               const r = console.log() === 'mine'; console.log = log; return r })()",
+        );
+        throws!(
+            s,
+            "new console.log('x')" => "TypeError: console.log is not a constructor",
+        );
+        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+    });
+}
+
+fn check_console_per_realm<R: Runtime>() {
+    let (mut first, mut second) = (realm::<R>(), realm::<R>());
+    let one = first.enter(|s| {
+        let lines = console::<R>(s);
+        check!(s, "console.log('one'), true");
+        lines
+    });
+    let two = second.enter(|s| {
+        let lines = console::<R>(s);
+        check!(s, "(() => { const log = console.log; log('two'); return true })()");
+        lines
+    });
+    first.enter(|s| {
+        check!(
+            s,
+            "(() => { const log = console.log; log('one again'); return true })()"
+        )
+    });
+    assert_eq!(*one.borrow(), ["[log] one", "[log] one again"]);
+    assert_eq!(*two.borrow(), ["[log] two"]);
+}
+
+fn check_console_long_labels<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        // a label is kept cut, as the data of a call is printed: two that differ only past
+        // the cut are one counter and one timer
+        check!(
+            s,
+            "globalThis.long = 'a'.repeat(64 * 1024), true",
+            "console.count(long + '1'), console.countReset(long + '2'), true",
+            "console.time(long + '1'), console.timeLog(long + '2'), console.timeEnd(long + '3'), true",
+            // short labels are kept whole
+            "console.time('x1'), console.timeEnd('x2'), true",
+        );
+        let levels: Vec<String> = lines
+            .borrow()
+            .iter()
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(levels, ["[count]", "[timelog]", "[timeend]", "[warn]"]);
+    });
+}
+
+fn check_console_string_of_another_realm<R: Runtime>() {
+    let mut first = realm::<R>();
+    let string = first.enter(|s| {
+        let global = s.global();
+        let Ok(string) = s.get(global, "String") else {
+            panic!("no String");
+        };
+        s.root(string)
+    });
+
+    // the root is no use in this realm: a symbol prints through the global `String`
+    let mut second = realm::<R>();
+    let lines = second.enter(|s| {
         let lines = Rc::new(RefCell::new(Vec::new()));
-        let Ok(console) = s.new_instance::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
-        else {
+        let console = ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))).with_string(string);
+        let Ok(console) = s.new_namespace::<ConsoleObject>(console) else {
             panic!("no console");
         };
         put::<R>(s, "console", console.into());
+        check!(s, "console.log(Symbol('x')), true");
+        lines
+    });
+    assert_eq!(*lines.borrow(), ["[log] Symbol(x)"]);
+}
+
+fn check_namespace_members<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let Ok(tally) = s.new_namespace::<Tally>(tally_data()) else {
+            panic!("no tally");
+        };
+        put::<R>(s, "tally", tally.into());
+        check!(
+            s,
+            "(() => { const add = tally.add; return add() === 2 && add(3) === 5 })()",
+            "tally.count === 5",
+            "Object.getOwnPropertyDescriptor(tally, 'count').get.call(undefined) === 5",
+            // readonly: no setter, so a sloppy assignment does nothing
+            "(() => { const d = Object.getOwnPropertyDescriptor(tally, 'count'); \
+               return d.set === undefined && d.enumerable && d.configurable })()",
+            "(tally.count = 9, tally.count === 5)",
+            "tally.STEP === 2 && (tally.STEP = 7, tally.STEP === 2)",
+            "(() => { const d = Object.getOwnPropertyDescriptor(tally, 'STEP'); \
+               return !d.writable && d.enumerable && !d.configurable })()",
+            "Object.prototype.toString.call(tally) === '[object tally]'",
+            "Object.getPrototypeOf(tally) === Object.prototype",
+        );
+    });
+}
+
+fn check_console_time_log<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
 
         // the timer is looked up before the data turns into text: the time it reports is at
         // most the timer's age when toString starts, which then takes 50 ms more
@@ -401,6 +551,36 @@ fn v8_constructor() {
 #[test]
 fn v8_console() {
     check_console::<V8>();
+}
+
+#[test]
+fn v8_namespace_members() {
+    check_namespace_members::<V8>();
+}
+
+#[test]
+fn v8_console_methods_work_detached() {
+    check_console_detached::<V8>();
+}
+
+#[test]
+fn v8_console_is_a_namespace_object() {
+    check_console_is_a_namespace_object::<V8>();
+}
+
+#[test]
+fn v8_console_data_is_per_realm() {
+    check_console_per_realm::<V8>();
+}
+
+#[test]
+fn v8_console_labels_are_kept_cut() {
+    check_console_long_labels::<V8>();
+}
+
+#[test]
+fn v8_console_string_of_another_realm_falls_back_to_the_global() {
+    check_console_string_of_another_realm::<V8>();
 }
 
 #[test]

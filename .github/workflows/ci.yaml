@@ -75,13 +75,25 @@ jobs:
       # refreshing the index itself (it only does so under nektos/act), hence the
       # update above.
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         with:
-          packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev
+          packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev fonts-noto-color-emoji
           version: 1
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
+      # v8's build script puts librusty_v8.a in a gn_out dir under target/debug, which
+      # rust-cache does not keep. A cached v8 rlib carries the lib, but when a dependency bump
+      # recompiles it while the build script stays fresh, the link fails on the
+      # missing gn_out. Then clean v8, so its build script downloads the lib again.
+      - name: Build tests
+        shell: bash
+        run: |
+          if ! cargo nextest run --locked --all --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            grep -q 'could not find native static library `rusty_v8`' "$RUNNER_TEMP/build.log" || exit 1
+            cargo clean -p v8
+            cargo nextest run --locked --all --no-run
+          fi
       - name: Build and test
         run: cargo nextest run --locked --all --no-fail-fast
       - name: Doctests
@@ -124,11 +136,11 @@ jobs:
       # refreshing the index itself (it only does so under nektos/act), hence the
       # update above.
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         with:
           packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev
           version: 1
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
       - name: Checkout web-platform-tests (sparse, pinned)
@@ -216,7 +228,7 @@ jobs:
       # refreshing the index itself (it only does so under nektos/act), hence the
       # update above.
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         with:
           packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev
           version: 1
@@ -262,11 +274,11 @@ jobs:
       # refreshing the index itself (it only does so under nektos/act), hence the
       # update above.
       - name: Install dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         with:
-          packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev
+          packages: sqlite3 libsqlite3-dev libglib2.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libgtk-4-dev fonts-noto-color-emoji
           version: 1
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
       - name: Embedders dispatch child roles
@@ -277,6 +289,18 @@ jobs:
           if [ -n "$missing" ]; then echo "missing child_process::dispatch():"; echo "$missing"; exit 1; fi
       - name: Clippy with all features
         run: cargo clippy --locked --all --all-targets --all-features -- -D warnings
+      # v8's build script puts librusty_v8.a in a gn_out dir under target/debug, which
+      # rust-cache does not keep. A cached v8 rlib carries the lib, but when a dependency bump
+      # recompiles it while the build script stays fresh, the link fails on the
+      # missing gn_out. Then clean v8, so its build script downloads the lib again.
+      - name: Build tests
+        shell: bash
+        run: |
+          if ! cargo nextest run --locked --all --all-features --no-run 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            grep -q 'could not find native static library `rusty_v8`' "$RUNNER_TEMP/build.log" || exit 1
+            cargo clean -p v8
+            cargo nextest run --locked --all --all-features --no-run
+          fi
       - name: Test with all features
         run: cargo nextest run --locked --all --all-features --no-fail-fast
 
@@ -333,7 +357,7 @@ jobs:
         with:
           shared-key: native-${{ matrix.os }}-optdeps
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
       - name: Test
@@ -361,6 +385,6 @@ jobs:
         run: cargo fmt --check --all
       - name: Run cargo-deny
         if: ${{ !cancelled() }}
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check

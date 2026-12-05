@@ -14,6 +14,8 @@
 //!   See [`gc`].
 //! - **Native data sits behind a class.** A [`Class`] is a static description; members are
 //!   defined once per realm on the prototype. See [`class`].
+//! - **A namespace keeps its data in the realm.** A [`Namespace`] (`console`) has no
+//!   instances; its operations reach the realm's data. See [`namespace`].
 //! - **Exceptions stay in the engine.** A failed call returns `Err(`[`Thrown`]`)`, passed on
 //!   with `?`; [`Scope::try_catch`] says what it was. See [`error`].
 //! - **Natives are plain functions**, [`NativeFn`], given the scope and their [`Args`]: no
@@ -27,6 +29,7 @@ pub mod convert;
 pub mod error;
 pub mod fast;
 pub mod gc;
+pub mod namespace;
 pub mod native;
 pub mod runtime;
 
@@ -36,6 +39,7 @@ pub use convert::{FromJs, IntoJs};
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
 pub use gc::{Root, Trace, Traced, Tracer};
+pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};
 pub use runtime::{PropertyFlags, Realm, Runtime, Scope, ValueKind};
 

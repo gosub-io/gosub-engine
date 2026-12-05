@@ -1,5 +1,6 @@
 //! `#[interface]`: a WebIDL interface written as an annotated Rust impl block, turned into a
-//! [`gosub_js::Class`] and the natives behind its members.
+//! [`gosub_js::Class`] and the natives behind its members. `#[namespace]` does the same for
+//! a WebIDL namespace, a [`gosub_js::Namespace`] (see [Namespaces](#namespaces)).
 //!
 //! The vocabulary is WebIDL's, so a binding reads like the IDL it transcribes, and an IDL
 //! front end could later emit the same annotations. The generated code is generic over
@@ -243,6 +244,64 @@
 //!     }
 //! }
 //! ```
+//!
+//! # Namespaces
+//!
+//! ```text
+//! #[namespace(name = "console", data = ConsoleData)]
+//! impl Console { ... }
+//! ```
+//!
+//! A namespace (`console`, `CSS`) has no instances: the host makes its object once per
+//! realm with [`Scope::new_namespace`](gosub_js::Scope::new_namespace), and its members are
+//! callable detached, `const log = console.log; log("x")`. The arguments are `name` and
+//! `data`, as for an interface, and `empty_prototype`
+//! ([`Namespace::EMPTY_PROTOTYPE`](gosub_js::Namespace::EMPTY_PROTOTYPE), which `console`
+//! needs); there is no `extends`.
+//!
+//! The members are those of an interface, less what WebIDL leaves out of a namespace:
+//! `#[operation]`, `#[attribute(readonly)]` and `#[constant]`. A constructor, static
+//! members and a writable attribute are errors. So are `#[legacy_unforgeable]` and
+//! `#[same_object]`, which the macro does not support on a namespace (WebIDL allows
+//! `[SameObject]` on a namespace attribute, and does not forbid `[LegacyUnforgeable]` on a
+//! namespace operation).
+//!
+//! A member takes the data as an interface's regular member does, `&self` or
+//! `this: &Data`, but the data is the realm's ([`Scope::namespace`](gosub_js::Scope::namespace)),
+//! not the receiver's: `this` is not looked at. In a realm without the namespace the call
+//! throws a `TypeError`.
+//!
+//! ```
+//! use std::cell::Cell;
+//!
+//! use gosub_js_macros::{namespace, Trace};
+//!
+//! #[derive(Trace)]
+//! pub struct Counter {
+//!     count: Cell<u32>,
+//! }
+//!
+//! // namespace counter {
+//! //   const unsigned short STEP = 1;
+//! //   readonly attribute unsigned long count;
+//! //   undefined tick();
+//! // };
+//! #[namespace(name = "counter")]
+//! impl Counter {
+//!     #[constant]
+//!     pub const STEP: u16 = 1;
+//!
+//!     #[attribute(readonly)]
+//!     fn count(&self) -> u32 {
+//!         self.count.get()
+//!     }
+//!
+//!     #[operation]
+//!     fn tick(&self) {
+//!         self.count.set(self.count.get() + u32::from(Self::STEP));
+//!     }
+//! }
+//! ```
 
 mod generate;
 mod parse;
@@ -251,10 +310,18 @@ mod trace;
 use proc_macro::TokenStream;
 use quote::ToTokens;
 
+use crate::parse::Definition;
+
 /// Turns an impl block into a WebIDL interface. See the [crate docs](crate).
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
-    expand(attr.into(), item.into()).into()
+    expand(Definition::Interface, attr.into(), item.into()).into()
+}
+
+/// Turns an impl block into a WebIDL namespace. See [Namespaces](crate#namespaces).
+#[proc_macro_attribute]
+pub fn namespace(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand(Definition::Namespace, attr.into(), item.into()).into()
 }
 
 /// A [`Trace`](gosub_js::Trace) impl that reports every field of a struct, or of each
@@ -359,17 +426,21 @@ pub fn derive_trace(item: TokenStream) -> TokenStream {
 }
 
 /// The block, stripped of the macro's attributes, then the generated code or the errors.
-fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+fn expand(
+    definition: Definition,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     let mut block: syn::ItemImpl = match syn::parse2(item) {
         Ok(block) => block,
         Err(e) => return e.to_compile_error(),
     };
     // read the block even when the arguments are wrong, so its attributes are stripped
-    let (args, args_error) = match parse::interface_args(attr) {
+    let (args, args_error) = match parse::interface_args(definition, attr) {
         Ok(args) => (args, None),
         Err(e) => (parse::InterfaceArgs::default(), Some(e)),
     };
-    let result = parse::interface(args, &mut block);
+    let result = parse::interface(definition, args, &mut block);
     parse::strip_param_attrs(&mut block);
 
     let mut out = block.into_token_stream();

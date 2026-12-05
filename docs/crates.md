@@ -104,13 +104,9 @@ See [`javascript.md`](javascript.md) for how these crates stack together. Note: 
 
 Rust bindings to the V8 JavaScript engine.
 
-### gosub_webexecutor
+### gosub_js_host
 
-JavaScript (and future scripting language) execution runtime. Wraps V8 and provides a consistent interface for running scripts inside a browsing context.
-
-### gosub_webinterop
-
-Proc-macro crate. Provides macros for easily exposing Rust functions as JavaScript / Wasm / Lua APIs without hand-writing the binding glue.
+The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with `console` on its global object, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
 
 ### gosub_js_api
 
@@ -166,8 +162,7 @@ flowchart TD
     dynamic("gosub_renderer_dynamic")
     engine("gosub_engine ★")
     v8("gosub_js_v8")
-    webexec("gosub_webexecutor")
-    webinterop("gosub_webinterop")
+    jshost("gosub_js_host")
     jsapi("gosub_js_api")
     webplatform("gosub_web_platform")
     ipc("gosub_ipc")
@@ -209,10 +204,11 @@ flowchart TD
     ipc --> engine
     sandbox --> engine
 
-    shared --> webexec
-    webexec --> v8
-    webinterop --> v8
     shared --> jsapi
+    interface --> jshost
+    jsapi --> jshost
+    jshost --> engine
+    v8 --> engine
     interface --> webplatform
 ```
 

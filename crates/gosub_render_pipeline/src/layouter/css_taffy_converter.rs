@@ -1,7 +1,7 @@
 use crate::common::document::node::NodeId;
 use crate::common::document::pipeline_doc::PipelineDocument;
 use gosub_interface::style::{
-    AlignValue, ComputedStyle, Display as CssDisplay, GridAreas, GridLine as CssGridLine,
+    AlignValue, BorderCollapse, ComputedStyle, Display as CssDisplay, GridAreas, GridLine as CssGridLine,
     LengthPercentage as CssLengthPercentage, LengthPercentageAuto as CssLengthPercentageAuto, Overflow as CssOverflow,
     Position as CssPosition, Prop, RepeatCount, TextAlign as CssTextAlign, TrackBreadth, TrackList, TrackListItem,
     TrackSize,
@@ -67,6 +67,15 @@ impl<'a> CssTaffyConverter<'a> {
         ts.padding.right = self.lp(Prop::PaddingRight, padding.right, ts.padding.right);
         ts.padding.bottom = self.lp(Prop::PaddingBottom, padding.bottom, ts.padding.bottom);
         ts.padding.left = self.lp(Prop::PaddingLeft, padding.left, ts.padding.left);
+        // A table in the collapsing border model has no padding (CSS 2 §17.6.2), as in lattice:
+        // the first pass sizes the table, and everything sized from it, without it.
+        if matches!(
+            self.declared_display(),
+            Some(CssDisplay::Table | CssDisplay::InlineTable)
+        ) && self.style.inherited.border_collapse == BorderCollapse::Collapse
+        {
+            ts.padding = Rect::zero();
+        }
         ts.border.top = Self::border_lp(border.top_width);
         ts.border.right = Self::border_lp(border.right_width);
         ts.border.bottom = Self::border_lp(border.bottom_width);

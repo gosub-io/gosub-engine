@@ -407,6 +407,7 @@ fn send_shared_resource<M: RenderStream>(link: &mut Endpoint, resource: LoadedRe
                     status: resource.status,
                     content_type: resource.content_type,
                     len: len as u64,
+                    final_url: resource.final_url.map(String::from),
                 },
             )?;
             link.tx.send_fd(std::os::fd::AsRawFd::as_raw_fd(&fd))
@@ -489,7 +490,12 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
                             );
                         }
                         match loaded {
-                            Ok(resource) if resource.body.len() > MAX_IN_BAND_RESOURCE => {
+                            // The URL rides along in the same frame.
+                            Ok(resource)
+                                if resource.body.len()
+                                    + resource.final_url.as_ref().map_or(0, |url| url.as_str().len())
+                                    > MAX_IN_BAND_RESOURCE =>
+                            {
                                 send_shared_resource::<M>(link, resource)?;
                                 continue;
                             }
@@ -497,6 +503,7 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
                                 status: resource.status,
                                 content_type: resource.content_type,
                                 body: resource.body.to_vec(),
+                                final_url: resource.final_url.map(String::from),
                             },
                             Err(LoadError::Pending) => ResourceReply::Pending,
                             Err(e) => ResourceReply::Failed(e.to_string()),
@@ -674,8 +681,26 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
         );
     }
     let finite = |r: &WireRect| r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+    let finite_anchor = |a: &crate::fork_server::protocol::TileWireAnchor| match a {
+        crate::fork_server::protocol::TileWireAnchor::Sticky(s) => [
+            s.inset_top.unwrap_or(0.0),
+            s.inset_left.unwrap_or(0.0),
+            s.natural_x,
+            s.natural_y,
+            s.natural_w,
+            s.natural_h,
+            s.cage_x,
+            s.cage_y,
+            s.cage_w,
+            s.cage_h,
+        ]
+        .iter()
+        .all(|v| v.is_finite()),
+        _ => true,
+    };
     effects.retain(|effect| match effect {
         Effect::Focus { bounds: Some(b), .. } | Effect::Picker { bounds: b, .. } => finite(b),
+        Effect::Invalid { bounds, anchor, .. } => finite(bounds) && finite_anchor(anchor),
         _ => true,
     });
     for effect in effects.iter_mut() {
@@ -686,7 +711,7 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
                 // A body past the bound is not cut: the whole navigation goes,
                 // like a URL past its bound, by emptying what the retain below
                 // checks.
-                if body.as_ref().is_some_and(|b| b.len() > MAX_FORM_BODY) {
+                if body.as_ref().is_some_and(|b| b.size() > MAX_FORM_BODY) {
                     candidate = None;
                 }
                 *url = candidate.unwrap_or_default();
@@ -709,6 +734,11 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
                     bound_text(field, MAX_HIT_TEXT);
                     displayable(field);
                 }
+            }
+            // The message carries page text (a `title`, a bound) to the embedder's UI.
+            Effect::Invalid { message, .. } => {
+                bound_text(message, MAX_HIT_TEXT);
+                displayable(message);
             }
             Effect::ClipboardWrite { text } => bound_text(text, MAX_CLIPBOARD_TEXT),
             Effect::Focus { .. } | Effect::Cursor { .. } | Effect::PasteRequested | Effect::Capture { .. } => {}
@@ -1889,15 +1919,29 @@ mod tests {
         struct Bodies;
         impl RenderResources for Bodies {
             fn load(&self, url: &url::Url, _: ResourceKind) -> Result<LoadedResource, LoadError> {
+                // As the broker answers a `data:` URL: the bytes, and the URL they came from.
+                if url.scheme() == "data" {
+                    let result = crate::net::types::FetchResult::Buffered {
+                        meta: crate::net::types::FetchResultMeta::synthetic(url.clone()),
+                        body: bytes::Bytes::from(vec![0u8; url.as_str().len() / 4 * 3]),
+                    };
+                    return crate::net::brokered_loader::into_loaded(result, url);
+                }
                 let len = match url.path() {
                     "/in-band" => MAX_IN_BAND_RESOURCE,
-                    "/shared" => MAX_IN_BAND_RESOURCE + 1,
+                    "/shared" | "/redirected-shared" => MAX_IN_BAND_RESOURCE + 1,
+                    "/as-asked" | "/redirected" => 10,
                     _ => gosub_ipc::shm::MAX_BLOB_LEN + 1,
                 };
+                let final_url = url
+                    .path()
+                    .starts_with("/redirected")
+                    .then(|| url::Url::parse(&format!("https://cdn.test{}", url.path())).unwrap());
                 Ok(LoadedResource {
                     status: 200,
                     content_type: Some("image/png".into()),
                     body: bytes::Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>()),
+                    final_url,
                 })
             }
         }
@@ -1931,6 +1975,26 @@ mod tests {
         // Still talking after all three: the exchange survived.
         assert!(ResourceLoader::load(&*loader, &url("/in-band"), ResourceKind::Image { imageset: false }).is_ok());
 
+        // Where each came from in the end crosses the link too, in band or not.
+        let fetched_from = |path: &str| {
+            let fetched = loader.fetch(url(path).as_str(), ResourceKind::Stylesheet);
+            fetched.expect("fetched").url
+        };
+        assert_eq!(fetched_from("/redirected"), "https://cdn.test/redirected");
+        assert_eq!(fetched_from("/redirected-shared"), "https://cdn.test/redirected-shared");
+        assert_eq!(fetched_from("/as-asked"), "https://site.test/as-asked");
+
+        // A `data:` stylesheet whose bytes go in band, though with its URL they would not fit a frame.
+        let data = format!(
+            "data:text/css;base64,{}",
+            "A".repeat(gosub_ipc::MAX_FRAME_LEN as usize * 5 / 8)
+        );
+        let fetched = loader
+            .fetch(&data, ResourceKind::Stylesheet)
+            .expect("a large data: sheet");
+        assert!(fetched.bytes.len() <= MAX_IN_BAND_RESOURCE && fetched.url == data);
+        assert!(ResourceLoader::load(&*loader, &url("/as-asked"), ResourceKind::Stylesheet).is_ok());
+
         drop(loader);
         broker.join().expect("broker thread");
     }
@@ -1954,11 +2018,12 @@ mod tests {
             width: 3.0,
             height: 4.0,
         };
+        let parts = crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())]).size();
         let mut effects = vec![
             Effect::Navigate {
                 url: "https://a.test/ok".into(),
                 post: true,
-                body: Some("a=1".into()),
+                body: Some(crate::engine::form::FormBody::UrlEncoded("a=1".into())),
                 referrer_policy: None,
             },
             Effect::Navigate {
@@ -1970,7 +2035,36 @@ mod tests {
             Effect::Navigate {
                 url: "https://a.test/big".into(),
                 post: true,
-                body: Some("b".repeat(MAX_FORM_BODY + 1)),
+                body: Some(crate::engine::form::FormBody::UrlEncoded("b".repeat(MAX_FORM_BODY + 1))),
+                referrer_policy: None,
+            },
+            // Multipart counts as the broker will encode it: each part's delimiter and header,
+            // and line breaks made CRLF, which is what makes these two too big.
+            Effect::Navigate {
+                url: "https://a.test/many".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![
+                    (
+                        String::new(),
+                        String::new()
+                    );
+                    MAX_FORM_BODY / 64
+                ])),
+                referrer_policy: None,
+            },
+            Effect::Navigate {
+                url: "https://a.test/breaks".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![(
+                    String::new(),
+                    "\n".repeat(MAX_FORM_BODY / 2 + 1),
+                )])),
+                referrer_policy: None,
+            },
+            Effect::Navigate {
+                url: "https://a.test/parts".into(),
+                post: true,
+                body: Some(crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())])),
                 referrer_policy: None,
             },
             Effect::Focus {
@@ -1995,7 +2089,10 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Effect::Navigate { url, body, .. } => {
-                    format!("nav {url} body={}", body.as_ref().map_or(0, String::len))
+                    format!(
+                        "nav {url} body={}",
+                        body.as_ref().map_or(0, crate::engine::form::FormBody::size)
+                    )
                 }
                 Effect::Focus { .. } => "focus".into(),
                 Effect::Picker { min, .. } => format!("picker {}", min.as_ref().map_or(0, String::len)),
@@ -2007,6 +2104,7 @@ mod tests {
             kept,
             vec![
                 "nav https://a.test/ok body=3".to_string(),
+                format!("nav https://a.test/parts body={parts}"),
                 format!("picker {MAX_HIT_TEXT}"),
                 "cursor".to_string(),
             ],
@@ -2120,6 +2218,54 @@ mod tests {
         );
     }
 
+    /// An invalid-form message carries page text (a `title`) to the embedder's UI: bounded,
+    /// no control or bidi characters.
+    #[test]
+    fn invalid_form_messages_are_displayable() {
+        use crate::fork_server::protocol::{Effect, WireRect};
+        let mut effects = vec![Effect::Invalid {
+            bounds: WireRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            anchor: crate::fork_server::protocol::TileWireAnchor::Scroll,
+            message: format!("Please match the requested format: \u{202E}evil{}", "x".repeat(10_000)),
+        }];
+        // A sticky anchor that is not finite would put the box anywhere: the report goes.
+        let sticky = crate::fork_server::protocol::StickyWire {
+            inset_top: Some(f64::NAN),
+            inset_left: None,
+            natural_x: 0.0,
+            natural_y: 0.0,
+            natural_w: 1.0,
+            natural_h: 1.0,
+            cage_x: 0.0,
+            cage_y: 0.0,
+            cage_w: 1.0,
+            cage_h: 1.0,
+        };
+        effects.push(Effect::Invalid {
+            bounds: WireRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            anchor: crate::fork_server::protocol::TileWireAnchor::Sticky(sticky),
+            message: "dropped".into(),
+        });
+        bound_effects(&mut effects).expect("one effect passes");
+        assert_eq!(effects.len(), 1);
+        let Effect::Invalid { message, .. } = &effects[0] else {
+            panic!("unexpected {effects:?}");
+        };
+        assert!(!message.contains('\u{202E}'));
+        assert!(message.len() <= MAX_HIT_TEXT);
+        assert!(message.starts_with("Please match the requested format: evil"));
+    }
+
     /// A title reaches the embedder's window: no control or bidi characters.
     #[test]
     fn a_title_is_displayable() {
@@ -2187,6 +2333,7 @@ mod tests {
             status: 200,
             content_type: None,
             body: bytes::Bytes::from(vec![0u8; len]),
+            final_url: None,
         })
     }
 

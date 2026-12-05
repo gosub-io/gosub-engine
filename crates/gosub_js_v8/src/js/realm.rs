@@ -42,6 +42,9 @@ pub(crate) struct RealmState {
     pub(crate) constructing: RefCell<Vec<Constructing>>,
     /// The classes set up so far, by class id.
     pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
+    /// The namespace objects, by namespace id. Held for the realm's life: their data is
+    /// handed out for as long as a scope is open (`class::namespace`).
+    pub(crate) namespaces: RefCell<HashMap<TypeId, v8::Global<v8::Object>>>,
     /// `Reflect.set`, as the realm started with it.
     pub(crate) reflect_set: v8::Global<v8::Function>,
     /// `Object.prototype`, as the realm started with it.
@@ -158,7 +161,7 @@ impl V8Realm {
         };
 
         // installed once nothing can fail, so the state that owns it outlives the callback
-        let heap = options.heap_limit.map(|_| HeapLimit::install_shared(&mut isolate));
+        let heap = options.heap_limit.map(|_| HeapLimit::install(&mut isolate));
         let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
         isolate.set_slot(Rc::new(RealmState {
             id,
@@ -166,6 +169,7 @@ impl V8Realm {
             heap,
             constructing: RefCell::new(Vec::new()),
             classes: RefCell::new(HashMap::new()),
+            namespaces: RefCell::new(HashMap::new()),
             reflect_set,
             object_prototype,
         }));

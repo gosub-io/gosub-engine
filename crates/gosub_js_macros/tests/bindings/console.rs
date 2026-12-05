@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use gosub_js::{class_info, Class, Member};
+use gosub_js::{Member, Namespace, Scope};
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer, CUT, MAX_CALL_TEXT};
 
 use crate::stub::{Stub, StubScope, Val};
@@ -27,12 +27,14 @@ impl Printer for Lines {
 
 fn console(s: &mut StubScope) -> (Val, Rc<RefCell<Vec<String>>>) {
     let lines = Rc::new(RefCell::new(Vec::new()));
-    let console = s.instance::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))));
+    let Ok(console) = s.new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines))))) else {
+        panic!("no console");
+    };
     (console, lines)
 }
 
 fn call(s: &mut StubScope, this: Val, name: &str, args: &[Val]) -> bool {
-    let members = <ConsoleObject as Class<Stub>>::MEMBERS;
+    let members = <ConsoleObject as Namespace<Stub>>::MEMBERS;
     match members.iter().find(|m| m.name() == name) {
         Some(Member::Operation { call, .. }) => s.call_native(*call, this, args, false).is_ok(),
         _ => panic!("console has no operation {name}"),
@@ -41,9 +43,9 @@ fn call(s: &mut StubScope, this: Val, name: &str, args: &[Val]) -> bool {
 
 #[test]
 fn console_has_the_spec_operations() {
-    let info = class_info::<Stub, ConsoleObject>();
-    assert_eq!(info.name, "console");
-    let names: Vec<&str> = info.members.iter().map(Member::name).collect();
+    assert_eq!(<ConsoleObject as Namespace<Stub>>::NAME, "console");
+    let members = <ConsoleObject as Namespace<Stub>>::MEMBERS;
+    let names: Vec<&str> = members.iter().map(Member::name).collect();
     assert_eq!(
         names,
         [
@@ -69,10 +71,7 @@ fn console_has_the_spec_operations() {
         ]
     );
     // every argument is optional or variadic
-    assert!(info
-        .members
-        .iter()
-        .all(|m| matches!(m, Member::Operation { length: 0, .. })));
+    assert!(members.iter().all(|m| matches!(m, Member::Operation { length: 0, .. })));
 }
 
 #[test]
@@ -288,9 +287,24 @@ fn a_label_is_printed_within_the_bound() {
 }
 
 #[test]
-fn console_needs_its_receiver() {
+fn console_does_not_look_at_its_receiver() {
+    let mut s = StubScope::new();
+    let (console, lines) = console(&mut s);
+    let hello = s.str("hello");
+    let other = s.unstringable();
+    for this in [Val::Undefined, Val::Null, Val::Num(1.0), hello, other, console] {
+        assert!(call(&mut s, this, "log", &[hello]));
+    }
+    assert_eq!(lines.borrow().len(), 6);
+}
+
+#[test]
+fn console_without_its_namespace_in_the_realm_throws() {
     let mut s = StubScope::new();
     let hello = s.str("hello");
     assert!(!call(&mut s, Val::Undefined, "log", &[hello]));
-    assert_eq!(s.error_message(), Some("Illegal invocation"));
+    assert_eq!(
+        s.error_message(),
+        Some("console: the namespace is not set up in this realm")
+    );
 }

@@ -2,14 +2,16 @@ use core::fmt::Debug;
 use gosub_interface::css3::CssSystem;
 use gosub_interface::document::{AttachError, Document, DocumentType, PendingStylesheet};
 use gosub_shared::attributes::Attributes;
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use indexmap::map::Entry;
+use indexmap::IndexMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use url::Url;
 
+use crate::document::node_id_hash::{NodeIdMap, NodeIdSet};
 use crate::document::presentation_hints;
+use crate::document::selectedness::{self, Selectedness};
 use crate::node::arena::NodeArena;
 use crate::node::data::comment::CommentData;
 use crate::node::data::doctype::DocTypeData;
@@ -32,11 +34,14 @@ pub struct DocumentImpl<C: HasDocument> {
     pub(crate) arena: NodeArena,
     /// Elements by `id`, per tree: keyed by the tree's root, the document or a shadow root.
     /// Every holder of a duplicate id is included; lookups find the first by walking the tree.
-    named_id_elements: HashMap<NodeId, HashMap<Arc<str>, HashSet<NodeId>>>,
+    /// An `IndexMap` keeps each id's hash, so growing the map does not hash every id again.
+    named_id_elements: NodeIdMap<IndexMap<Arc<str>, NodeIdSet>>,
     /// Reverse index of `named_id_elements`: the tree and id each node is registered under.
     /// Kept in sync so unregistering a node does not require scanning the whole map. Shares
     /// the id with the key in `named_id_elements`.
-    named_ids_by_node: HashMap<NodeId, (NodeId, Arc<str>)>,
+    named_ids_by_node: NodeIdMap<(NodeId, Arc<str>)>,
+    /// Which `<option>`s are selected, kept up to date by every tree and attribute change.
+    selectedness: Selectedness,
     pub doctype: DocumentType,
     pub quirks_mode: QuirksMode,
     /// The parser's scripting flag determines whether `noscript` text is serialized literally.
@@ -71,8 +76,9 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         let mut doc = Self {
             url,
             arena: NodeArena::new(),
-            named_id_elements: HashMap::new(),
-            named_ids_by_node: HashMap::new(),
+            named_id_elements: NodeIdMap::default(),
+            named_ids_by_node: NodeIdMap::default(),
+            selectedness: Selectedness::default(),
             doctype: document_type,
             quirks_mode: QuirksMode::NoQuirks,
             scripting_enabled: true,
@@ -96,12 +102,12 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     ) -> NodeId {
         let node = NodeImpl::new(
             location,
-            NodeDataTypeInternal::Element(ElementData::new(name, namespace, attributes)),
+            NodeDataTypeInternal::Element(Box::new(ElementData::new(name, namespace, attributes))),
         );
         self.register_node(node)
     }
 
-    fn create_text(&mut self, value: &str, location: Location) -> NodeId {
+    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_text(location, value))
     }
 
@@ -149,6 +155,8 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
                 stack.push((child, child_copy));
             }
         }
+        // Linked by hand above, so the options of a copied select join it here.
+        self.refresh_options(root);
         root
     }
 
@@ -236,6 +244,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+        let had = self.attribute(id, name).is_some();
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.add_attribute(name, value);
@@ -244,9 +253,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         if name == "id" {
             self.refresh_named_id(id);
         }
+        self.selectedness_attribute_changed(id, name, had, true);
     }
 
     fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        let had = self.attribute(id, name).is_some();
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.remove_attribute(name);
@@ -255,6 +266,25 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         if name == "id" {
             self.refresh_named_id(id);
         }
+        self.selectedness_attribute_changed(id, name, had, false);
+    }
+
+    fn is_option_selected(&self, id: NodeId) -> bool {
+        self.selectedness.is_selected(id)
+    }
+
+    fn option_select(&self, option: NodeId) -> Option<NodeId> {
+        self.selectedness.select_of(option)
+    }
+
+    fn first_selected_option(&self, select: NodeId) -> Option<NodeId> {
+        let selected = self.selectedness.selected_in(select);
+        if selected.len() <= 1 {
+            return selected.first().copied();
+        }
+        selectedness::list_of_options::<C>(self, select)
+            .into_iter()
+            .find(|&option| self.selectedness.is_selected(option))
     }
 
     fn add_class(&mut self, id: NodeId, class: &str) {
@@ -307,6 +337,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             e.set_template_contents(fragment);
         }
         self.refresh_template_children(id);
+        self.refresh_options(id);
     }
 
     // shadow trees
@@ -456,6 +487,10 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn peek_next_id(&self) -> NodeId {
         self.arena.peek_next_id()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.arena.shrink_to_fit();
     }
 
     // stylesheets
@@ -611,6 +646,158 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         }
     }
 
+    /// Bring the options at and below `node_id` in line after its ancestors changed. An option
+    /// that is now in another select's list of options, or in none, runs the selectedness
+    /// setting algorithm on both selects: the option insertion and removing steps.
+    fn refresh_options(&mut self, node_id: NodeId) {
+        let mut stack = vec![node_id];
+        while let Some(id) = stack.pop() {
+            // Tree order, as the spec runs the steps for an inserted subtree.
+            if let Some(node) = self.arena.node_ref(id) {
+                stack.extend(node.children.iter().rev());
+            }
+            if self.selectedness.is_option(id) {
+                self.update_nearest_select(id);
+            }
+        }
+    }
+
+    /// Point `option` at its nearest ancestor select; when that changed, run the setting
+    /// algorithm on the select it left and the one it joined
+    /// (<https://html.spec.whatwg.org/#update-an-option%27s-nearest-ancestor-select>).
+    fn update_nearest_select(&mut self, option: NodeId) {
+        let new = selectedness::nearest_ancestor_select::<C>(self, option);
+        let old = self.selectedness.set_select(option, new);
+        if old == new {
+            // Moved within its select, maybe out of a disabled optgroup.
+            if let Some(select) = new {
+                self.selectedness.set_has_no_enabled(select, false);
+            }
+            return;
+        }
+        // A selected option that joins a list deselects the one that was.
+        if self.selectedness.is_selected(option) {
+            self.deselect_others(option);
+        }
+        if let Some(old) = old {
+            self.run_selectedness_setting(old, None);
+        }
+        if let Some(new) = new {
+            self.run_selectedness_setting(new, Some(option));
+        }
+    }
+
+    /// Set `option`'s selectedness. In a select without `multiple` an option that becomes
+    /// selected deselects the others.
+    fn set_option_selected(&mut self, option: NodeId, selected: bool) {
+        self.selectedness.set_selected(option, selected);
+        if selected {
+            self.deselect_others(option);
+        }
+    }
+
+    fn deselect_others(&mut self, option: NodeId) {
+        let Some(select) = self.selectedness.select_of(option) else {
+            return;
+        };
+        if self.attribute(select, "multiple").is_some() {
+            return;
+        }
+        for other in self.selectedness.selected_in(select) {
+            if other != option {
+                self.selectedness.set_selected(other, false);
+            }
+        }
+    }
+
+    /// The selectedness setting algorithm: of the selected options keep the last, and with none
+    /// select the first one that is not disabled, in a select that shows one row
+    /// (<https://html.spec.whatwg.org/#selectedness-setting-algorithm>). `joined` is the option
+    /// that just joined the list, when that is what this runs for.
+    fn run_selectedness_setting(&mut self, select: NodeId, joined: Option<NodeId>) {
+        // A deleted select's options are leaving it; there is nothing left to choose for.
+        if !self.contains(select) || self.attribute(select, "multiple").is_some() {
+            return;
+        }
+        let selected = self.selectedness.selected_in(select);
+        match selected.len() {
+            // Nearly every change ends here, without a walk over the options.
+            1 => {}
+            0 => {
+                if selectedness::display_size::<C>(self, select) != 1 {
+                    return;
+                }
+                let first_enabled = match joined {
+                    // Every other option is disabled, so only the new one can be first.
+                    Some(option) if self.selectedness.has_no_enabled(select) => {
+                        Some(option).filter(|&o| !selectedness::is_disabled::<C>(self, o))
+                    }
+                    _ => selectedness::list_of_options::<C>(self, select)
+                        .into_iter()
+                        .find(|&option| !selectedness::is_disabled::<C>(self, option)),
+                };
+                self.selectedness.set_has_no_enabled(select, first_enabled.is_none());
+                if let Some(option) = first_enabled {
+                    self.selectedness.set_selected(option, true);
+                }
+            }
+            _ => {
+                let options = selectedness::list_of_options::<C>(self, select);
+                let last = options
+                    .iter()
+                    .rev()
+                    .find(|&&option| self.selectedness.is_selected(option))
+                    .copied();
+                for option in selected {
+                    if Some(option) != last {
+                        self.selectedness.set_selected(option, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The option, optgroup and select attribute change steps
+    /// (<https://html.spec.whatwg.org/#the-option-element:html-element-attribute-change-steps>).
+    /// `old` and `new` say whether `name` was there before and is now.
+    fn selectedness_attribute_changed(&mut self, id: NodeId, name: &str, old: bool, new: bool) {
+        if self.selectedness.is_option(id) {
+            if !matches!(name, "selected" | "disabled") || old == new {
+                return;
+            }
+            if name == "selected" {
+                self.set_option_selected(id, new);
+            }
+            if let Some(select) = self.selectedness.select_of(id) {
+                self.run_selectedness_setting(select, None);
+            }
+        } else if selectedness::is_html::<C>(self, id, "optgroup") {
+            if name != "disabled" || old == new {
+                return;
+            }
+            if let Some(select) = selectedness::nearest_ancestor_select::<C>(self, id) {
+                self.run_selectedness_setting(select, None);
+            }
+        } else if selectedness::is_html::<C>(self, id, "select") {
+            let multiple_changed = name == "multiple" && old != new;
+            if multiple_changed && !new {
+                // Back to one choice: the first selected option keeps it.
+                let selected = self.selectedness.selected_in(id);
+                let first = selectedness::list_of_options::<C>(self, id)
+                    .into_iter()
+                    .find(|&option| self.selectedness.is_selected(option));
+                for option in selected {
+                    if Some(option) != first {
+                        self.selectedness.set_selected(option, false);
+                    }
+                }
+            }
+            if name == "size" || multiple_changed {
+                self.run_selectedness_setting(id, None);
+            }
+        }
+    }
+
     /// Whether `node_id` has an `id` attribute or is registered under one. When neither holds,
     /// refreshing it changes nothing and the ancestor walk can be skipped.
     fn has_named_id_state(&self, node_id: NodeId) -> bool {
@@ -676,7 +863,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if let Entry::Occupied(mut e) = ids.entry(id_value) {
             e.get_mut().remove(&node_id);
             if e.get().is_empty() {
-                e.remove();
+                e.swap_remove();
             }
         }
         if ids.is_empty() {
@@ -775,6 +962,10 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         node.set_id(node_id);
         // Not in the document tree yet, so its `id` is registered by `attach_node`.
         self.arena.register_node_with_node_id(node, node_id);
+        if selectedness::is_html::<C>(self, node_id, "option") {
+            let selected = self.attribute(node_id, "selected").is_some();
+            self.selectedness.add(node_id, selected);
+        }
         node_id
     }
 
@@ -826,6 +1017,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         };
         node.parent = Some(parent_id);
         let is_leaf = node.children.is_empty();
+        self.refresh_options(node_id);
         if is_leaf {
             // Most attaches are the parser adding a leaf: skip the ancestor walk when it has no id.
             self.refresh_named_id(node_id);
@@ -931,6 +1123,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 node.set_parent(None);
                 self.refresh_named_ids(node_id, None);
             }
+            self.refresh_options(node_id);
         }
     }
 
@@ -976,8 +1169,16 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         // The node and everything below it leave the document tree, so `getElementById` must
         // stop finding them. The arena only drops this one slot.
         self.refresh_named_ids(node_id, None);
+        let children = self.children(node_id).to_vec();
         self.orphan_children(node_id);
         self.arena.delete_node(node_id);
+        if let Some(select) = self.selectedness.remove(node_id) {
+            self.run_selectedness_setting(select, None);
+        }
+        self.selectedness.set_has_no_enabled(node_id, false);
+        for child in children {
+            self.refresh_options(child);
+        }
     }
 
     /// Clear the parent link of `node_id`'s children before its slot goes. The arena keeps them,
@@ -1009,21 +1210,6 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         None
     }
 
-    pub fn has_node_id_recursive(&self, parent_id: NodeId, target_node_id: NodeId) -> bool {
-        let Some(parent) = self.arena.node_ref(parent_id) else {
-            return false;
-        };
-        for &child_node_id in parent.children() {
-            if child_node_id == target_node_id {
-                return true;
-            }
-            if self.has_node_id_recursive(child_node_id, target_node_id) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Iterate over all registered nodes with their ids.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &NodeImpl)> {
         self.arena.nodes()
@@ -1043,11 +1229,12 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             NodeDataTypeInternal::Document(_) => {
                 let _ = writeln!(f, "{buffer}Document");
             }
-            NodeDataTypeInternal::DocType(DocTypeData {
-                name,
-                pub_identifier,
-                sys_identifier,
-            }) => {
+            NodeDataTypeInternal::DocType(doctype) => {
+                let DocTypeData {
+                    name,
+                    pub_identifier,
+                    sys_identifier,
+                } = &**doctype;
                 let _ = writeln!(f, r#"{buffer}<!DOCTYPE {name} "{pub_identifier}" "{sys_identifier}">"#);
             }
             NodeDataTypeInternal::Text(data) => {
@@ -1326,17 +1513,132 @@ mod tests {
         assert!(ix.is_focus_within(new));
     }
 
+    /// Nothing is focused, and no element is `:focus-within`.
+    fn assert_nothing_focused(ix: &InteractionSnapshot, nodes: &[NodeId]) {
+        assert_eq!(ix.focused_node(), None);
+        for &node in nodes {
+            assert!(!ix.is_focused(node) && !ix.is_focus_visible(node), "{node:?} focused");
+            assert!(!ix.is_focus_within(node), "{node:?} :focus-within");
+        }
+    }
+
     #[test]
-    fn detaching_the_focused_element_takes_focus_within_out_of_the_document() {
+    fn detaching_the_focused_element_leaves_nothing_focused() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let (old, _, input, state) = focused_input(&mut doc);
 
         doc.detach_node(input);
 
-        let ix = snapshot(&doc, &state);
-        assert!(!ix.is_focus_within(old));
-        assert!(!ix.is_focus_within(doc.root()));
-        assert!(ix.is_focus_within(input));
+        assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), old, input]);
+    }
+
+    /// html > old > wrapper > input: focus deep in the subtree that goes.
+    fn deeply_focused_input(doc: &mut DocumentImpl<Config>) -> (NodeId, NodeId, NodeId, InteractionState) {
+        let (old, _, input, state) = focused_input(doc);
+        let wrapper = element(doc, "div", old);
+        doc.attach_node(input, wrapper, None).unwrap();
+        (old, wrapper, input, state)
+    }
+
+    #[test]
+    fn detaching_an_ancestor_of_the_focused_element_leaves_nothing_focused() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let (old, wrapper, input, state) = deeply_focused_input(&mut doc);
+
+        doc.detach_node(old);
+
+        assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), old, wrapper, input]);
+    }
+
+    #[test]
+    fn deleting_an_ancestor_of_the_focused_element_leaves_nothing_focused() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let (old, wrapper, input, state) = deeply_focused_input(&mut doc);
+
+        // The input outlives its ancestor: it is the root of a detached tree now.
+        doc.delete_node_by_id(old);
+        assert!(doc.contains(input));
+
+        assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), wrapper, input]);
+    }
+
+    #[test]
+    fn focus_that_left_the_document_does_not_come_back_with_it() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let (old, _, input, mut state) = focused_input(&mut doc);
+        state.set_size(input, Some((10.0, 20.0)));
+
+        doc.detach_node(input);
+        state.prune::<Config>(&doc);
+        doc.attach_node(input, old, None).unwrap();
+
+        assert_eq!(state.focus, None);
+        assert!(!state.focus_visible);
+        assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), old, input]);
+        assert_eq!(
+            snapshot(&doc, &state).control_size(input),
+            Some((10.0, 20.0)),
+            "what the user did to the control itself stays with it"
+        );
+    }
+
+    #[test]
+    fn focus_in_a_shadow_tree_is_in_the_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let host = element(&mut doc, "div", root);
+        let shadow = shadow_root_of(&mut doc, host);
+        let input = element(&mut doc, "input", shadow);
+        let mut state = InteractionState {
+            focus: Some(input),
+            ..Default::default()
+        };
+
+        state.prune::<Config>(&doc);
+
+        assert_eq!(state.focus, Some(input));
+        assert_eq!(snapshot(&doc, &state).focused_node(), Some(input));
+
+        doc.detach_node(host);
+        assert_eq!(snapshot(&doc, &state).focused_node(), None, "the host took it out");
+    }
+
+    #[test]
+    fn focus_in_a_templates_contents_is_not_in_the_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let (old, _, input, state) = focused_input(&mut doc);
+        let template = element(&mut doc, "template", old);
+        // As the parser leaves an ordinary template: it holds its own contents.
+        Document::set_template_contents(&mut doc, template, template);
+
+        doc.attach_node(input, template, None).unwrap();
+
+        assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), old, template, input]);
+    }
+
+    #[test]
+    fn detaching_an_ancestor_of_the_open_select_closes_it() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let form = element(&mut doc, "form", root);
+        let select = element(&mut doc, "select", form);
+        let mut state = InteractionState {
+            open_select: Some(OpenSelect {
+                select,
+                hover: None,
+                active: None,
+                first_row: 0,
+                viewport: (0.0, 100.0),
+            }),
+            ..Default::default()
+        };
+
+        doc.detach_node(form);
+
+        assert!(snapshot(&doc, &state).open_select().is_none());
+        state.prune::<Config>(&doc);
+        doc.attach_node(form, root, None).unwrap();
+        assert!(snapshot(&doc, &state).open_select().is_none(), "and it stays closed");
     }
 
     #[test]
@@ -1488,6 +1790,183 @@ mod tests {
 
         doc.attach_node(b, select, None).unwrap();
         assert_eq!(snapshot(&doc, &state).selected_option::<Config>(&doc, select), Some(b));
+    }
+
+    /// The id of `select`'s default option in `body`, with nothing picked.
+    fn default_option(body: &str) -> Option<String> {
+        let doc = crate::html_compile::<Config>(&format!("<!DOCTYPE html><body><select id=\"s\">{body}</select>"));
+        let select = doc.node_by_named_id("s").unwrap();
+        let ix = snapshot(&doc, &InteractionState::default());
+        ix.selected_option::<Config>(&doc, select)
+            .map(|o| doc.attribute(o, "id").unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn the_last_selected_option_is_the_default() {
+        let cases = [
+            ("<option id=a selected><option id=b selected>", "b"),
+            (
+                "<option id=a selected><option id=b selected><option id=c selected>",
+                "c",
+            ),
+            (
+                "<option id=a selected><option id=b><option id=c selected><option id=d>",
+                "c",
+            ),
+            (
+                "<option id=a selected><optgroup><option id=b selected></optgroup><option id=c>",
+                "b",
+            ),
+            ("<optgroup><option id=a selected></optgroup><option id=b selected>", "b"),
+            // Selectedness does not care about disabled.
+            ("<option id=a><option id=b disabled selected>", "b"),
+            ("<option id=a><optgroup disabled><option id=b selected></optgroup>", "b"),
+        ];
+        for (body, want) in cases {
+            assert_eq!(default_option(body).as_deref(), Some(want), "{body}");
+        }
+    }
+
+    #[test]
+    fn without_a_selected_option_the_first_enabled_one_is_the_default() {
+        let cases = [
+            ("<option id=a><option id=b>", Some("a")),
+            ("<option id=a disabled><option id=b>", Some("b")),
+            ("<optgroup disabled><option id=a></optgroup><option id=b>", Some("b")),
+            (
+                "<optgroup disabled><option id=a></optgroup><optgroup><option id=b></optgroup>",
+                Some("b"),
+            ),
+            ("<optgroup><option id=a disabled><option id=b></optgroup>", Some("b")),
+            (
+                "<option id=a disabled><optgroup disabled><option id=b></optgroup>",
+                None,
+            ),
+            ("", None),
+        ];
+        for (body, want) in cases {
+            assert_eq!(default_option(body).as_deref(), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_svg_or_mathml_option_is_not_an_option() {
+        for namespace in [crate::node::SVG_NAMESPACE, crate::node::MATHML_NAMESPACE] {
+            let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+            let root = doc.root();
+            let select = element(&mut doc, "select", root);
+            let mut selected = Attributes::new();
+            selected.insert("selected".to_string(), String::new());
+            let foreign = doc.create_element("option", Some(namespace), selected, Location::default());
+            doc.attach_node(foreign, select, None).unwrap();
+            let option = element(&mut doc, "option", select);
+
+            let ix = snapshot(&doc, &InteractionState::default());
+            assert_eq!(ix.selected_option::<Config>(&doc, select), Some(option), "{namespace}");
+            assert!(!ix.is_checked::<Config>(&doc, foreign), "{namespace}");
+        }
+    }
+
+    #[test]
+    fn an_option_in_a_nested_optgroup_is_not_an_option() {
+        // The parser never nests optgroups; the DOM can.
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let select = element(&mut doc, "select", root);
+        let a = element(&mut doc, "option", select);
+        let outer = element(&mut doc, "optgroup", select);
+        let inner = element(&mut doc, "optgroup", outer);
+        let b = element(&mut doc, "option", inner);
+        doc.set_attribute(a, "selected", "");
+        doc.set_attribute(b, "selected", "");
+
+        let ix = snapshot(&doc, &InteractionState::default());
+        assert_eq!(ix.selected_option::<Config>(&doc, select), Some(a));
+        assert_eq!(doc.option_select(b), None);
+
+        // `b` is not there to fall back to.
+        doc.delete_node_by_id(a);
+        let ix = snapshot(&doc, &InteractionState::default());
+        assert_eq!(ix.selected_option::<Config>(&doc, select), None);
+    }
+
+    #[test]
+    fn disabling_the_default_option_keeps_it_the_default() {
+        let mut doc =
+            crate::html_compile::<Config>("<!DOCTYPE html><body><select id=s><option id=a><option id=b></select>");
+        let [select, a, b] = ["s", "a", "b"].map(|id| doc.node_by_named_id(id).unwrap());
+        doc.set_attribute(a, "disabled", "");
+
+        let ix = snapshot(&doc, &InteractionState::default());
+        assert_eq!(ix.selected_option::<Config>(&doc, select), Some(a));
+        assert!(ix.is_checked::<Config>(&doc, a));
+        assert!(!ix.is_checked::<Config>(&doc, b));
+    }
+
+    #[test]
+    fn a_pick_outlives_a_change_to_the_default() {
+        let mut doc = crate::html_compile::<Config>(
+            "<!DOCTYPE html><body><select id=s><option id=a><option id=b><option id=c></select>",
+        );
+        let [select, a, b, c] = ["s", "a", "b", "c"].map(|id| doc.node_by_named_id(id).unwrap());
+        let mut state = InteractionState::default();
+        state.set_selected(select, Some(b));
+        doc.set_attribute(a, "disabled", "");
+        assert_eq!(snapshot(&doc, &state).selected_option::<Config>(&doc, select), Some(b));
+
+        // Without the pick the document's choice shows again: still `a`, disabled or not.
+        doc.delete_node_by_id(b);
+        let ix = snapshot(&doc, &state);
+        assert_eq!(ix.selected_option::<Config>(&doc, select), Some(a));
+        assert!(!ix.is_checked::<Config>(&doc, c));
+    }
+
+    #[test]
+    fn an_option_outside_a_select_is_checked_when_selected() {
+        let doc = crate::html_compile::<Config>(
+            "<!DOCTYPE html><body><datalist><option id=a selected><option id=b></datalist>",
+        );
+        let ix = snapshot(&doc, &InteractionState::default());
+        assert!(ix.is_checked::<Config>(&doc, doc.node_by_named_id("a").unwrap()));
+        assert!(!ix.is_checked::<Config>(&doc, doc.node_by_named_id("b").unwrap()));
+    }
+
+    /// Finding the first selected option, or the one kept when `multiple` goes, takes one pass
+    /// over the options, however many are selected.
+    #[test]
+    fn many_selected_options_take_one_pass() {
+        let html = format!(
+            "<!DOCTYPE html><body><select id=s multiple>{}{}</select>",
+            "<option>x".repeat(40_000),
+            "<option selected>x".repeat(40_000)
+        );
+        let mut doc = crate::html_compile::<Config>(&html);
+        let select = doc.node_by_named_id("s").unwrap();
+
+        let start = std::time::Instant::now();
+        assert!(doc.first_selected_option(select).is_some());
+        doc.remove_attribute(select, "multiple");
+        let elapsed = start.elapsed();
+        assert!(doc.first_selected_option(select).is_some());
+        // Unoptimized, a quadratic lookup takes about 6 s here and one pass about 30 ms. The
+        // deadline sits far from both, so a slow or busy machine does not trip it.
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_picked_option_wins_over_the_selected_attribute() {
+        let mut doc = crate::html_compile::<Config>(
+            "<!DOCTYPE html><body><select id=s><option id=a disabled><option id=b selected><option id=c selected></select>",
+        );
+        let (select, a) = (doc.node_by_named_id("s").unwrap(), doc.node_by_named_id("a").unwrap());
+        let mut state = InteractionState::default();
+        state.set_selected(select, Some(a));
+        assert_eq!(snapshot(&doc, &state).selected_option::<Config>(&doc, select), Some(a));
+
+        // Dropping the pick goes back to the last selected option.
+        doc.delete_node_by_id(a);
+        let c = doc.node_by_named_id("c").unwrap();
+        assert_eq!(snapshot(&doc, &state).selected_option::<Config>(&doc, select), Some(c));
     }
 
     /// Change `node`'s `id` attribute the way a DOM `setAttribute` / `removeAttribute` does.
@@ -2176,5 +2655,52 @@ mod tests {
         doc.attach_node(earlier, shadow, Some(0)).unwrap();
         assert_eq!(doc.node_by_named_id_in(shadow, "dup"), Some(earlier));
         assert_ne!(later, earlier);
+    }
+
+    /// Text nodes are about half of a document, and every arena slot is as large as the
+    /// largest node payload, so element and doctype data must not sit in the slot itself.
+    #[test]
+    fn a_node_slot_is_not_sized_for_an_element() {
+        assert!(
+            size_of::<NodeDataTypeInternal>() <= size_of::<crate::node::data::text::TextData>() + size_of::<usize>(),
+            "node payload is {} bytes, a text node needs {}",
+            size_of::<NodeDataTypeInternal>(),
+            size_of::<crate::node::data::text::TextData>()
+        );
+    }
+
+    /// The slot vector doubles as the parser adds nodes; the finished document gives the rest
+    /// back. 600 paragraphs is ~1,200 nodes, well past 1,024 and short of 2,048.
+    #[test]
+    fn a_parsed_document_keeps_no_spare_arena_slots() {
+        let doc = crate::html_compile::<Config>(&"<p>x</p>".repeat(600));
+        assert!(doc.arena.slot_count() > 1024);
+        assert_eq!(doc.arena.slot_capacity(), doc.arena.slot_count());
+    }
+
+    /// The tokenizer collects attributes in one buffer and hands each element a list sized to
+    /// fit, also after a tag with more attributes, a duplicate, or an end tag that had some. So
+    /// does the foreign content step that renames SVG and MathML attributes.
+    #[test]
+    fn a_parsed_element_keeps_no_spare_attribute_room() {
+        use gosub_shared::memory::{HeapSize, Walk};
+        let many: String = (0..20).map(|i| format!(" m{i}=v")).collect();
+        let html =
+            format!("<p id=a1>x</p><p{many}>x</p><p id=a2 class=c>x</p></p x=y><p id=a3 id=dup title=t data-x>x</p><svg viewbox=v></svg>");
+        let doc = crate::html_compile::<Config>(&html);
+        let mut lists = Vec::new();
+        for (_, node) in doc.arena.nodes() {
+            let Some(data) = node.get_element_data() else { continue };
+            let attrs = data.attributes();
+            if attrs.is_empty() || attrs.len() > 3 {
+                continue;
+            }
+            let strings: usize = attrs.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
+            let mut walk = Walk::new();
+            attrs.heap_size(&mut walk);
+            lists.push((attrs.len(), walk.owned() - strings));
+        }
+        let entry = size_of::<(String, String)>();
+        assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
     }
 }

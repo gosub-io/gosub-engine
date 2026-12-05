@@ -35,6 +35,13 @@ impl ModuleConfiguration for Config {
     type HtmlParser = Html5Parser<'static, Self>;
 }
 
+/// The clip of an element nothing transforms, in page coordinates.
+pub(super) fn clip(layers: &LayerList, id: LayoutElementId) -> Option<Rect> {
+    let placement = layers.placement(id)?;
+    assert!(placement.steps.is_empty(), "transformed: {placement:?}");
+    placement.clip
+}
+
 /// `html` laid out in an 800x600 viewport, as a layer list, with the layout element of each `id`.
 pub(super) fn lay_out<const N: usize>(html: &str, ids: [&str; N]) -> (Arc<LayerList>, [LayoutElementId; N]) {
     let (_, tree, elements) = lay_out_with_layouter(html, ids);
@@ -45,6 +52,15 @@ pub(super) fn lay_out<const N: usize>(html: &str, ids: [&str; N]) -> (Arc<LayerL
 pub(super) fn lay_out_with_layouter<const N: usize>(
     html: &str,
     ids: [&str; N],
+) -> (TaffyLayouter, LayoutTree, [LayoutElementId; N]) {
+    lay_out_with_store(html, ids, Arc::new(MediaStore::new()))
+}
+
+/// As `lay_out_with_layouter`, loading media through `store`.
+pub(super) fn lay_out_with_store<const N: usize>(
+    html: &str,
+    ids: [&str; N],
+    store: Arc<MediaStore>,
 ) -> (TaffyLayouter, LayoutTree, [LayoutElementId; N]) {
     let mut doc = html_compile::<Config>(html);
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
@@ -61,7 +77,7 @@ pub(super) fn lay_out_with_layouter<const N: usize>(
     let mut render_tree = RenderTree::new(Arc::new(adapter));
     render_tree.parse().expect("render tree");
     let font_system: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(ParleyFontSystem::new()));
-    let mut layouter = TaffyLayouter::with_font_system_and_media_store(font_system, Arc::new(MediaStore::new()));
+    let mut layouter = TaffyLayouter::with_font_system_and_media_store(font_system, store);
     let tree = layouter.layout(render_tree, Some(Dimension::new(800.0, 600.0)), 1.0);
     let elements = nodes.map(|node| {
         tree.arena
@@ -107,10 +123,10 @@ fn visually_hidden_text_is_clipped_to_its_box() {
         </p></body></html>"#,
         ["sr", "inner"],
     );
-    let clip = layers.clip(inner).expect("the text is clipped");
+    assert!(clip(&layers, sr).is_none(), "a box is not clipped by its own overflow");
+    let clip = clip(&layers, inner).expect("the text is clipped");
     assert_eq!(clip, padding_box(&layers, sr));
     assert_eq!((clip.width, clip.height), (1.0, 1.0));
-    assert!(layers.clip(sr).is_none(), "a box is not clipped by its own overflow");
 
     let painter = Painter::new(Arc::clone(&layers), None);
     let words: Vec<_> = layers.layout_tree.get_node_by_id(inner).unwrap().children.clone();
@@ -144,10 +160,10 @@ fn positioned_boxes_follow_their_containing_block() {
         </body></html>"#,
         ["static-clip", "escapes", "positioned-clip", "stays", "fixed", "in-flow"],
     );
-    assert_eq!(layers.clip(in_flow), Some(padding_box(&layers, static_clip)));
-    assert_eq!(layers.clip(escapes), None);
-    assert_eq!(layers.clip(stays), Some(padding_box(&layers, positioned_clip)));
-    assert_eq!(layers.clip(fixed), None);
+    assert_eq!(clip(&layers, in_flow), Some(padding_box(&layers, static_clip)));
+    assert_eq!(clip(&layers, escapes), None);
+    assert_eq!(clip(&layers, stays), Some(padding_box(&layers, positioned_clip)));
+    assert_eq!(clip(&layers, fixed), None);
 }
 
 /// Nested clips intersect, and a clip on one axis leaves the other open.
@@ -164,11 +180,11 @@ fn nested_clips_intersect_per_axis() {
         ["outer", "inner", "leaf"],
     );
     let (o, i) = (padding_box(&layers, outer), padding_box(&layers, inner));
-    let x_only = layers.clip(inner).expect("outer clips x");
+    let x_only = clip(&layers, inner).expect("outer clips x");
     assert_eq!((x_only.x, x_only.width), (o.x, o.width));
     assert!(x_only.height > 1e8, "outer leaves y open: {x_only:?}");
 
-    let both = layers.clip(leaf).expect("both clip");
+    let both = clip(&layers, leaf).expect("both clip");
     assert_eq!(both, Rect::new(o.x, i.y, o.width, i.height));
 }
 
@@ -180,14 +196,14 @@ fn the_overflow_the_window_takes_clips_nothing() {
         r#"<html><body style="overflow-x: hidden"><div id="child" style="width: 2000px"></div></body></html>"#,
         ["child"],
     );
-    assert_eq!(layers.clip(child), None);
+    assert_eq!(clip(&layers, child), None);
 
     let (layers, [body, child]) = lay_out(
         r#"<html style="overflow: hidden"><body id="body" style="overflow-x: hidden">
           <div id="child" style="width: 2000px"></div></body></html>"#,
         ["body", "child"],
     );
-    let clip = layers.clip(child).expect("the body clips");
+    let clip = clip(&layers, child).expect("the body clips");
     let body_box = padding_box(&layers, body);
     assert_eq!((clip.x, clip.width), (body_box.x, body_box.width));
 }
@@ -239,12 +255,12 @@ fn clip_rect_clips_an_absolutely_positioned_box() {
     );
     let b = layers.layout_tree.get_node_by_id(abs).unwrap().box_model.border_box;
     let expected = Rect::new(b.x + 30.0, b.y + 5.0, b.width - 30.0, 15.0);
-    assert_eq!(layers.clip(abs), Some(expected), "the box itself");
-    assert_eq!(layers.clip(inner), Some(expected), "and what it holds");
+    assert_eq!(clip(&layers, abs), Some(expected), "the box itself");
+    assert_eq!(clip(&layers, inner), Some(expected), "and what it holds");
 
     let painter = Painter::new(Arc::clone(&layers), None);
     assert!(painter.paint_element(hidden, &state()).is_empty());
-    assert_eq!(layers.clip(static_box), None);
+    assert_eq!(clip(&layers, static_box), None);
 }
 
 /// `clip-path: inset()` takes one to four insets from the border box, a percentage of its width
@@ -262,10 +278,10 @@ fn clip_path_inset_clips_the_box_and_all_under_it() {
     );
     let b = layers.layout_tree.get_node_by_id(boxed).unwrap().box_model.border_box;
     let expected = Rect::new(b.x + 20.0, b.y + 10.0, 160.0, 80.0);
-    assert_eq!(layers.clip(boxed), Some(expected));
-    assert_eq!(layers.clip(fixed), Some(expected), "a fixed box does not escape it");
+    assert_eq!(clip(&layers, boxed), Some(expected));
+    assert_eq!(clip(&layers, fixed), Some(expected), "a fixed box does not escape it");
 
-    let clip = layers.clip(gone).expect("clipped");
+    let clip = clip(&layers, gone).expect("clipped");
     assert_eq!((clip.width, clip.height), (0.0, 0.0));
     let painter = Painter::new(Arc::clone(&layers), None);
     assert!(painter.paint_element(gone, &state()).is_empty());

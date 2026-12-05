@@ -3,6 +3,7 @@ use crate::common::media::MediaId;
 use crate::painter::commands::rectangle::Rectangle;
 use crate::painter::commands::text::Text;
 use crate::render::backend::TileAnchor;
+use gosub_interface::affine::Affine;
 
 pub mod border;
 pub mod brush;
@@ -47,6 +48,12 @@ pub enum PaintCommand {
     PushClip(Rect),
     /// End the most recent [`PaintCommand::PushClip`].
     PopClip,
+    /// Map everything up to the matching [`PaintCommand::PopTransform`] through this transform:
+    /// its coordinates, clips included, are taken in the transformed space, which the transform
+    /// maps into the page coordinates around it. Both the tile and the scene path emit these.
+    PushTransform(Affine),
+    /// End the most recent [`PaintCommand::PushTransform`].
+    PopTransform,
 }
 
 impl PaintCommand {

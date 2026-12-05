@@ -299,12 +299,17 @@ impl ParleyFontSystem {
 
         for line in layout.lines() {
             let lm = line.metrics();
+            // Under a CSS line-height the line's ascent and descent are centred in it: half the
+            // leading goes above, and a negative leading pulls the baseline up (CSS 2 §10.8.1).
+            let baseline = match style.line_height {
+                Some(_) => lm.ascent + (lm.line_height - lm.ascent - lm.descent) / 2.0,
+                None => lm.ascent,
+            };
             if first_line {
-                first_ascent = lm.ascent;
+                first_ascent = baseline;
                 first_line = false;
             }
             last_line_height = lm.line_height;
-            let baseline = lm.ascent;
 
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(run) = item {
@@ -523,6 +528,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [roboto]
         );
+    }
+
+    /// A CSS line-height centres the font's ascent and descent in the line, so the baseline
+    /// moves by half the difference, up when the line is shorter than the font.
+    #[test]
+    fn a_line_height_puts_half_the_leading_above_the_baseline() {
+        let mut fs = ParleyFontSystem::new();
+        let style = |line_height| TextStyle {
+            line_height,
+            ..TextStyle::new("Roboto", 16.0)
+        };
+        let natural = fs.shape("x", &style(None));
+        let content = natural.line_height;
+        for line_height in [0.0, 8.0, 16.0, content, 40.0] {
+            let shaped = fs.shape("x\nx", &style(Some(line_height)));
+            let expected = natural.ascent + (line_height - content) / 2.0;
+            assert!(
+                (shaped.ascent - expected).abs() < 0.01,
+                "line-height {line_height}: ascent {} where {expected}",
+                shaped.ascent
+            );
+            // One run per line: at a zero line-height both lines share a baseline, and one run
+            // must not stand in for both.
+            let baselines: Vec<f32> = shaped.runs.iter().map(|run| run.baseline).collect();
+            let first = baselines.iter().position(|b| (b - expected).abs() < 0.01);
+            let second = (0..baselines.len())
+                .find(|&i| Some(i) != first && (baselines[i] - expected - line_height).abs() < 0.01);
+            assert!(
+                first.is_some() && second.is_some(),
+                "line-height {line_height}: runs on {baselines:?}, lines on {expected} and {}",
+                expected + line_height
+            );
+        }
     }
 
     /// `families()` must list every resolvable family: the bundled Roboto (registered in

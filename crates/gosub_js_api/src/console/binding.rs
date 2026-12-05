@@ -1,10 +1,9 @@
 //! The `console` object, bound with `gosub_js_macros`.
 //!
-//! WebIDL makes `console` a namespace: functions on a plain object, callable detached.
-//! `gosub_js` has neither namespaces nor per-realm data yet, so the state comes in through
-//! the receiver: the host puts one instance of the interface `console` on the global.
-//! Open: a detached call, `const log = console.log; log("x")`, throws `Illegal invocation`
-//! where a browser logs.
+//! WebIDL makes `console` a namespace: functions on a plain object, callable detached
+//! (`const log = console.log; log("x")`). The host makes it once per realm with
+//! `Scope::new_namespace`, which keeps the [`ConsoleObject`] the functions print through.
+//! Its prototype is an empty object, as the Console Standard asks (section 1).
 //!
 //! The spec's `any... data` is printed as text, as `String(value)` gives it, and a console
 //! call does not throw for its data: a symbol prints as `Symbol(description)`, and a value
@@ -12,12 +11,13 @@
 //! DOMStrings, converted as WebIDL says, so those do throw. An assertion that holds returns
 //! before it looks at its data, as the spec says.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, ValueKind};
-use gosub_js_macros::{interface, Trace};
+use gosub_js::{Caught, JsResult, Root, Runtime, Scope, Thrown, ValueKind};
+use gosub_js_macros::{namespace, Trace};
 
 use super::{Console, LogLevel, Printer};
 
@@ -36,6 +36,10 @@ pub struct ConsoleObject {
     /// Holds no JS value.
     #[trace(skip)]
     console: RefCell<Console>,
+    /// `String` as the realm started with it, a `Root<R>` of the console's runtime. A root
+    /// is safe here: the realm keeps namespace data for as long as it lives anyway.
+    #[trace(skip)]
+    string: Option<Box<dyn Any>>,
 }
 
 impl ConsoleObject {
@@ -43,7 +47,17 @@ impl ConsoleObject {
     pub fn new(printer: Box<dyn Printer>) -> Self {
         Self {
             console: RefCell::new(Console::new(Box::new(Bounded(printer)))),
+            string: None,
         }
+    }
+
+    /// Prints a symbol through `string`, the realm's original `String`, instead of the
+    /// global one a page can replace. A root of another runtime or another realm than the
+    /// one the console runs in is not used, and the global `String` is.
+    #[must_use]
+    pub fn with_string<R: Runtime>(mut self, string: Root<R>) -> Self {
+        self.string = Some(Box::new(string));
+        self
     }
 
     /// Runs `f` on the console. The arguments are converted before, so no script runs while
@@ -63,11 +77,20 @@ fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<S
             return s.to_string(value);
         }
         // ToString throws on a symbol, `String(symbol)` gives its description. The spec's
-        // formatter calls %String%; `gosub_js` reaches neither that nor the description, so
-        // this is the global `String`, which a page can replace. Open.
-        let global = s.global();
-        let string = s.get(global, "String")?;
-        let Some(string) = s.as_function(string) else {
+        // formatter calls %String%: the one the host gave, or else the global `String`,
+        // which a page can replace.
+        let original = s
+            .namespace::<ConsoleObject>()
+            .and_then(|console| console.string.as_ref())
+            .and_then(|string| string.downcast_ref::<Root<R>>());
+        let string = match original.and_then(|root| s.rooted(root)) {
+            Some(string) => Some(string),
+            None => {
+                let global = s.global();
+                Some(s.get(global, "String")?)
+            }
+        };
+        let Some(string) = string.and_then(|string| s.as_function(string)) else {
             return Ok(String::new());
         };
         let undefined = s.undefined();
@@ -139,6 +162,18 @@ fn mark_cut(texts: &mut Vec<String>) {
     texts.push(CUT.to_owned());
 }
 
+/// `label` cut to [`MAX_CALL_TEXT`] and marked, as the data of a call is: the console keeps
+/// labels as keys, and a page should not make it keep text of any size. Labels that differ
+/// only after that are the same label.
+fn label(mut label: String) -> String {
+    if label.len() > MAX_CALL_TEXT {
+        truncate(&mut label, MAX_CALL_TEXT - CUT.len());
+        label.push_str(CUT);
+        label.shrink_to_fit();
+    }
+    label
+}
+
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {
     data.iter().map(|text| text as &dyn fmt::Display).collect()
 }
@@ -187,7 +222,7 @@ fn text_len(value: &dyn fmt::Display) -> usize {
     len.0
 }
 
-#[interface(name = "console")]
+#[namespace(name = "console", empty_prototype)]
 impl ConsoleObject {
     #[operation]
     fn assert<'s, R: Runtime>(
@@ -282,11 +317,13 @@ impl ConsoleObject {
 
     #[operation]
     fn count(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.count(&label));
     }
 
     #[operation]
     fn count_reset(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.count_reset(&label));
     }
 
@@ -317,6 +354,7 @@ impl ConsoleObject {
 
     #[operation]
     fn time(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.time(&label));
     }
 
@@ -327,6 +365,7 @@ impl ConsoleObject {
         #[optional(default = String::from("default"))] label: String,
         #[variadic] data: Vec<R::Value<'s>>,
     ) -> JsResult<()> {
+        let label = self::label(label);
         // the timer is looked up before the data turns into text, as the spec says: that
         // runs script, which can start the timer or take time
         let Ok(elapsed) = self.console.try_borrow().map(|c| c.elapsed(&label)) else {
@@ -339,6 +378,7 @@ impl ConsoleObject {
 
     #[operation]
     fn time_end(&self, #[optional(default = String::from("default"))] label: String) {
+        let label = self::label(label);
         self.with(|c| c.time_end(&label));
     }
 }
