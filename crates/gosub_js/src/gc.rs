@@ -7,7 +7,8 @@
 //!   value lives as long as the object whose data holds it, and a cycle through it (a
 //!   listener that closes over its own target) is collected like any other.
 //! - **The host holds a JS value outside any object** (a timer callback, a pending module
-//!   load): a [`Root`]. It lives until the root is dropped.
+//!   load): a [`Root`]. It lives until the root is dropped. A promise's resolver, for a
+//!   promise the host settles later, goes into a [`ResolverRoot`].
 //! - **A root inside native data is a bug**: the data's object would keep itself alive
 //!   through it, and every cycle through it leaks until the realm goes. Namespace data is
 //!   the exception: the realm keeps it until it goes anyway, so a root there (`console`'s
@@ -114,6 +115,31 @@ impl<R: Runtime> Root<R> {
     /// For engines.
     pub fn slot(&self) -> &R::RootSlot {
         &self.slot
+    }
+}
+
+/// A promise's resolver, kept by the host until the root is dropped, so that a later task
+/// can settle the promise (a fetch, a timer). Made with
+/// [`Scope::root_resolver`](crate::Scope::root_resolver) from a resolver of
+/// [`Scope::new_promise`](crate::Scope::new_promise). Not for native data, as for [`Root`].
+pub struct ResolverRoot<R: Runtime> {
+    root: Root<R>,
+}
+
+impl<R: Runtime> ResolverRoot<R> {
+    /// For engines.
+    ///
+    /// # Safety
+    ///
+    /// `root` holds a resolver, rooted by the engine's `Scope::root_resolver`: the engine
+    /// reads it back as one without checking.
+    pub unsafe fn from_root(root: Root<R>) -> Self {
+        Self { root }
+    }
+
+    /// For engines.
+    pub fn root(&self) -> &Root<R> {
+        &self.root
     }
 }
 
