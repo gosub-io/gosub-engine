@@ -149,11 +149,11 @@ fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResul
 /// a hole is no row and no cell, and a named property is one). A row that is a built-in or a
 /// function is read by its keys too. With `columns`, a row (an entry of `value`) is read only
 /// at the keys in `columns` that are its own, enumerable or not, as Node does: the keys
-/// `table` leaves out are not walked at all.
+/// `table` leaves out are not walked at all, and neither is a key that was cut.
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
-    columns: Option<&[String]>,
+    columns: Option<&Columns>,
 ) -> JsResult<Inspected> {
     let mut walk = Walk::<R> {
         ancestors: Vec::new(),
@@ -162,8 +162,11 @@ fn inspect_only<'s, R: Runtime>(
         columns: columns.map(|columns| {
             let mut seen = HashSet::new();
             columns
+                .keys
                 .iter()
-                .map(String::as_str)
+                .zip(&columns.cut)
+                .filter(|&(_, &cut)| !cut)
+                .map(|(column, _)| column.as_str())
                 .filter(|&column| seen.insert(column))
                 .collect()
         }),
@@ -406,12 +409,20 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     }
 }
 
+/// The columns `console.table`'s `properties` names: their keys, each cut to
+/// [`MAX_CALL_TEXT`], and which of them were cut. A cut key is shown but not read: it is not
+/// the key `properties` named.
+struct Columns {
+    keys: Vec<String>,
+    cut: Vec<bool>,
+}
+
 /// The `properties` of `console.table`, an `optional sequence<DOMString>`: `None` when
 /// undefined, a `TypeError` when it is no object. An array's elements are converted as
 /// DOMStrings, which throws for a symbol; at most [`MAX_ENTRIES`] of them, the columns a table
 /// shows. Any other object is taken as no properties: reading it as a sequence needs the
 /// iterator protocol, which `gosub_js` has no way to call yet.
-fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> JsResult<Option<Vec<String>>> {
+fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> JsResult<Option<Columns>> {
     match s.kind(properties) {
         ValueKind::Undefined => return Ok(None),
         ValueKind::Object | ValueKind::Function => {}
@@ -425,14 +436,18 @@ fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> Js
     }
     let len = s.get(array, "length")?;
     let len = s.to_number(len)?;
-    let mut columns = Vec::new();
+    let mut columns = Columns {
+        keys: Vec::new(),
+        cut: Vec::new(),
+    };
     for index in 0..len.min(MAX_ENTRIES as f64) as u32 {
         let value = s.get_index(array, index)?;
         let mut column = s.to_string(value)?;
-        // held bounded; a key longer than this then matches no key of a row, so its cells are empty
+        // held bounded; a key cut here is not read, so its cells are empty
+        columns.cut.push(column.len() > MAX_CALL_TEXT);
         truncate(&mut column, MAX_CALL_TEXT);
         column.shrink_to_fit();
-        columns.push(column);
+        columns.keys.push(column);
     }
     Ok(Some(columns))
 }
@@ -631,8 +646,9 @@ impl ConsoleObject {
             self.with(|c| c.log(&displays(&data)));
             return Ok(());
         }
-        let tabular_data = inspect_only::<R>(s, tabular_data, properties.as_deref())?;
-        self.with(|c| c.table(&tabular_data, properties.as_deref()));
+        let tabular_data = inspect_only::<R>(s, tabular_data, properties.as_ref())?;
+        let keys = properties.as_ref().map(|properties| properties.keys.as_slice());
+        self.with(|c| c.table(&tabular_data, keys));
         Ok(())
     }
 

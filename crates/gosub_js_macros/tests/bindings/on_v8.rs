@@ -900,6 +900,14 @@ fn check_console_table<R: Runtime>() {
         let header = long[0].lines().nth(1).unwrap_or_default();
         assert_eq!(header.matches(" | ").count(), 2, "{header}");
         assert!(header.starts_with("| (index) | a | xxx") && header.ends_with(&format!("{CUT} |")), "{header}");
+        // ... and a row is not read at the cut text, which is another key
+        let cut = printed::<R>(
+            s,
+            &lines,
+            "(() => { let read = false; const p = 'x'.repeat(65536); \
+               console.table([{ get [p]() { read = true; return 1 } }], [p + 'a']); console.log(read) })()",
+        );
+        assert_eq!(cut.last().map(String::as_str), Some("[log] false"), "{cut:?}");
 
         // a long cell is cut where the table is built, not by the printer: the other rows stay
         let long = printed::<R>(
