@@ -58,12 +58,19 @@ pub struct V8RootSlot {
     pub(crate) value: v8::Global<v8::Value>,
 }
 
-/// Reports traced slots to the cppgc visitor while it marks.
-pub struct V8Tracer<'t>(pub(crate) &'t mut v8::cppgc::Visitor);
+/// Reports traced slots to the cppgc visitor while it marks. Without a visitor, it marks
+/// the slots of data that `new_instance` or `new_namespace` is wrapping instead
+/// ([`Traced::mark`]).
+pub struct V8Tracer<'t>(pub(crate) Option<&'t mut v8::cppgc::Visitor>);
 
 impl gosub_js::Tracer<V8> for V8Tracer<'_> {
     fn trace(&mut self, slot: &Traced<V8>) {
-        // SAFETY: the collector runs on the realm's thread and never inside a `set`.
-        self.0.trace(unsafe { &*slot.slot().reference.get() });
+        match &mut self.0 {
+            // SAFETY: the collector runs on the realm's thread and never inside a `set`.
+            Some(visitor) => visitor.trace(unsafe { &*slot.slot().reference.get() }),
+            // SAFETY: only `wrap` makes a tracer without a visitor, for the data it
+            // hands to the object, whose `GarbageCollected::trace` reports the same slots
+            None => unsafe { slot.mark() },
+        }
     }
 }

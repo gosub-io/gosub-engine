@@ -445,6 +445,9 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn store(&mut self, slot: Pin<&Traced<V8>>, value: Option<Local<'s, v8::Value>>) {
+        if !slot.is_marked() {
+            return;
+        }
         let realm = self.state().id;
         slot.slot().set(&self.0, realm, value);
     }
