@@ -2,6 +2,13 @@ use crate::tokenizer::CHAR_NUL;
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::Location;
 
+/// The character at byte `index` of a text token's text is at `location` in the source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceMark {
+    pub index: usize,
+    pub location: Location,
+}
+
 /// The different token structures that can be emitted by the tokenizer
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
@@ -29,6 +36,12 @@ pub enum Token {
     Text {
         text: String,
         location: Location,
+        /// Where counting through `text` from `location` stops giving the source location:
+        /// after a character reference, CDATA markup, a dropped `</>` or a NUL replaced by
+        /// U+FFFD. Empty when the text matches its source. In script data escaped states a
+        /// replaced NUL is marked only once the tokenizer is back in script data; until then
+        /// only the offset is off, as U+FFFD is one column.
+        marks: Vec<SourceMark>,
     },
     Eof {
         location: Location,
@@ -187,16 +200,19 @@ mod tests {
         let token = Token::Text {
             text: "foo\0".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(token.is_mixed());
         let token = Token::Text {
             text: "foo ".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(token.is_mixed());
         let token = Token::Text {
             text: "foo".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(!token.is_mixed());
         let token = Token::Eof {
@@ -210,16 +226,19 @@ mod tests {
         let token = Token::Text {
             text: "foo\0".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(token.is_mixed_null());
         let token = Token::Text {
             text: "foo".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(!token.is_mixed_null());
         let token = Token::Text {
             text: "\0".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(!token.is_mixed_null());
         let token = Token::Eof {
@@ -250,6 +269,7 @@ mod tests {
             let token = Token::Text {
                 text: text.to_string(),
                 location: Location::default(),
+                marks: Vec::new(),
             };
             let white = text.chars().any(|ch| ch.is_ascii_whitespace());
             let null = text.contains('\0');
@@ -301,6 +321,7 @@ mod tests {
         let token = Token::Text {
             text: "foo".to_string(),
             location: Location::new(5, 8, 20),
+            marks: Vec::new(),
         };
         assert_eq!(token.get_location(), Location::new(5, 8, 20));
         let token = Token::Eof {
@@ -343,6 +364,7 @@ mod tests {
         let mut token = Token::Text {
             text: "foo".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         token.set_location(Location::new(5, 8, 20));
         assert_eq!(token.get_location(), Location::new(5, 8, 20));
@@ -358,6 +380,7 @@ mod tests {
         let token = Token::Text {
             text: "Hello\0World".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(token.is_null());
     }
@@ -375,6 +398,7 @@ mod tests {
         let token = Token::Text {
             text: " ".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(token.is_empty_or_white());
     }
@@ -423,6 +447,7 @@ mod tests {
         let token = Token::Text {
             text: "Hello World".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert_eq!(format!("{token}"), "Hello World");
     }
@@ -497,6 +522,7 @@ mod tests {
         let other_tag = Token::Text {
             text: "TestingText".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         assert!(start_tag.is_any_start_tag());
         assert!(!other_tag.is_any_start_tag());
@@ -507,6 +533,7 @@ mod tests {
         let text_token = Token::Text {
             text: "TestingText".to_string(),
             location: Location::default(),
+            marks: Vec::new(),
         };
         let other_token = Token::StartTag {
             name: "div".to_string(),

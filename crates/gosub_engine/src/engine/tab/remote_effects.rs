@@ -20,8 +20,8 @@ pub(crate) enum Action {
     Navigate {
         url: Url,
         method: Method,
-        /// The form-encoded body of a POST.
-        body: Option<String>,
+        /// The body of a POST.
+        body: Option<crate::engine::form::FormBody>,
         /// The referrer policy the link or form asked for; `None` leaves the document's.
         referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
     },
@@ -32,6 +32,11 @@ pub(crate) enum Action {
         min: Option<String>,
         max: Option<String>,
         step: Option<String>,
+    },
+    Invalid {
+        bounds: WireRect,
+        anchor: gosub_interface::render::backend::TileAnchor,
+        message: String,
     },
     ClipboardWrite(String),
     PasteRequested,
@@ -99,6 +104,17 @@ pub(crate) fn action_for(
             max,
             step,
         }),
+        // In its layer's px, not the viewport's: the worker scrolls it into view, then bounds
+        // what it reports by the viewport. Non-finite boxes never get here.
+        Effect::Invalid {
+            bounds,
+            anchor,
+            message,
+        } => Ok(Action::Invalid {
+            bounds,
+            anchor: anchor.into(),
+            message,
+        }),
         Effect::ClipboardWrite { text } => {
             if !matches!(provenance.chord, ClipboardChord::Copy | ClipboardChord::Cut) {
                 return Err("a clipboard write from a pass no copy or cut chord produced");
@@ -156,7 +172,7 @@ mod tests {
         let nav = |url: &str, post: bool| Effect::Navigate {
             url: url.into(),
             post,
-            body: Some("a=1".into()),
+            body: Some(crate::engine::form::FormBody::UrlEncoded("a=1".into())),
             referrer_policy: Some(crate::fork_server::protocol::WireReferrerPolicy::NoReferrer),
         };
         assert!(matches!(
@@ -170,7 +186,19 @@ mod tests {
         ));
         assert!(matches!(
             action_for(nav("/submit", true), key("Enter", 0), Some(&page()), (800.0, 600.0)),
-            Ok(Action::Navigate { method: Method::POST, body: Some(b), .. }) if b == "a=1"
+            Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::UrlEncoded(b)), .. }) if b == "a=1"
+        ));
+        // A multipart body goes on as entries: the broker encodes it and picks the boundary.
+        let parts = Effect::Navigate {
+            url: "/up".into(),
+            post: true,
+            body: Some(crate::engine::form::FormBody::Multipart(vec![("a".into(), "1".into())])),
+            referrer_policy: None,
+        };
+        assert!(matches!(
+            action_for(parts, key("Enter", 0), Some(&page()), (800.0, 600.0)),
+            Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::Multipart(e)), .. })
+                if e == [("a".to_string(), "1".to_string())]
         ));
         assert!(action_for(
             nav("javascript:alert(1)", false),
@@ -213,6 +241,35 @@ mod tests {
         assert!(action_for(write, pointer(), Some(&page()), (800.0, 600.0)).is_err());
         assert!(action_for(Effect::PasteRequested, key("v", CONTROL), Some(&page()), (800.0, 600.0)).is_ok());
         assert!(action_for(Effect::PasteRequested, key("c", CONTROL), Some(&page()), (800.0, 600.0)).is_err());
+    }
+
+    /// The report is in its layer's px: the broker passes a box right of the viewport (a
+    /// wide page) and its anchor on as they are, for the worker to scroll to.
+    #[test]
+    fn an_invalid_form_report_goes_on_as_it_is() {
+        use crate::fork_server::protocol::TileWireAnchor;
+        let bounds = WireRect {
+            x: 1500.0,
+            y: 1580.0,
+            width: 200.0,
+            height: 50.0,
+        };
+        let invalid = Effect::Invalid {
+            bounds,
+            anchor: TileWireAnchor::Fixed,
+            message: "Please fill out this field.".into(),
+        };
+        let Ok(Action::Invalid {
+            bounds: got,
+            anchor,
+            message,
+        }) = action_for(invalid, pointer(), Some(&page()), (800.0, 600.0))
+        else {
+            panic!("a report is always believed");
+        };
+        assert_eq!(got, bounds);
+        assert_eq!(anchor, gosub_interface::render::backend::TileAnchor::Fixed);
+        assert_eq!(message, "Please fill out this field.");
     }
 
     #[test]

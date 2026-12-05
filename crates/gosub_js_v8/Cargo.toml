@@ -9,18 +9,13 @@ description = "V8 bindings for Gosub"
 [dependencies]
 log = { workspace = true }
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
-gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared" }
-gosub_webexecutor = { version = "0.1.1", registry = "gosub", path = "../gosub_webexecutor" }
 v8 = "152.2.0"
-anyhow = { workspace = true }
 getrandom = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 # path only: gosub_js_macros has this crate as a dev-dependency, and cargo drops a
 # dev-dependency without a version when publishing
 gosub_js_macros = { path = "../gosub_js_macros" }
-gosub_webinterop = { version = "0.1.1", registry = "gosub", path = "../gosub_webinterop" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gosub_sandbox = { version = "0.1.0", registry = "gosub", path = "../gosub_sandbox" }

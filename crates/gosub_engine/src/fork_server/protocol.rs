@@ -213,7 +213,7 @@ pub struct ScriptSettings {
     pub max_run_ms: u64,
     /// The heap size at which a script is ended. The renderer caps it at what its own
     /// memory limit leaves room for.
-    pub heap_limit_mb: u64,
+    pub heap_limit_bytes: u64,
 }
 
 /// `gosub_interface::script::ConsoleLevel` as it crosses the link.
@@ -368,11 +368,11 @@ pub enum Effect {
     Cursor { cursor: HitCursor },
     /// A form submission, or a link activated from the keyboard or by a
     /// click the renderer saw first: a navigation for the broker to decide
-    /// on. `body` is the form-encoded body of a POST.
+    /// on. `body` is the body of a POST, a multipart one still as entries.
     Navigate {
         url: String,
         post: bool,
-        body: Option<String>,
+        body: Option<crate::engine::form::FormBody>,
         /// The referrer policy the link or form asks for; `None` leaves the
         /// document's.
         referrer_policy: Option<WireReferrerPolicy>,
@@ -386,6 +386,14 @@ pub enum Effect {
         min: Option<String>,
         max: Option<String>,
         step: Option<String>,
+    },
+    /// A submit stopped by a control that fails its constraints: its border box in its
+    /// layer's CSS px, how that layer moves with the scroll, and the message for
+    /// `EngineEvent::FormInvalid`.
+    Invalid {
+        bounds: WireRect,
+        anchor: TileWireAnchor,
+        message: String,
     },
     /// The page copied or cut `text` in a text control.
     ClipboardWrite { text: String },
@@ -818,6 +826,8 @@ pub enum ResourceReply {
         status: u16,
         content_type: Option<String>,
         body: Vec<u8>,
+        /// Where the body came from after any redirect, when not the URL asked for.
+        final_url: Option<String>,
     },
     Failed(String),
     /// A deferred request the broker is still fetching; render without it.
@@ -829,6 +839,7 @@ pub enum ResourceReply {
         status: u16,
         content_type: Option<String>,
         len: u64,
+        final_url: Option<String>,
     },
 }
 

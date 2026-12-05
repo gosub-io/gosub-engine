@@ -8,37 +8,81 @@ pub use gosub_sonar::net::fetcher_context::FetcherContext;
 /// present falls back to [`FetcherConfig::default`] (the gosub-sonar defaults, including the user
 /// agent).
 pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
-    use std::time::Duration;
+    FetcherSettings::from_config(cfg).fetcher_config()
+}
 
-    // A body timeout of 0 means "no limit".
-    let body_secs = cfg.get_uint("net.timeout.body_secs");
-    // An empty net.user_agent (the default) means the computed compat UA.
-    let user_agent = cfg.get_string("net.user_agent");
-    let user_agent = if user_agent.is_empty() {
-        default_user_agent(None)
-    } else {
-        user_agent
-    };
-    FetcherConfig {
-        global_slots: cfg.get_uint("net.http.global_slots"),
-        user_agent: Some(user_agent),
-        h1_per_origin: cfg.get_uint("net.http.per_origin_h1"),
-        h2_per_origin: cfg.get_uint("net.http.per_origin_h2"),
-        connect_timeout: Duration::from_secs(cfg.get_uint("net.timeout.connect_secs") as u64),
-        req_timeout: Duration::from_secs(cfg.get_uint("net.timeout.request_secs") as u64),
-        read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
-        total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
-        // Resolution has to go through a `DnsResolver` to be visible: the HTTP client's own
-        // lookup happens below sonar's level and emits no event, so `net.dns` stays silent
-        // without one. `SystemResolver` is `getaddrinfo` with no policy attached - the same
-        // resolution the client would do by itself - so this buys the timing and changes
-        // nothing else.
-        //
-        // It applies no SSRF or DNS-rebinding protection. Neither does the default it
-        // replaces, so this is not a regression, but a resolver that classifies addresses
-        // is what should eventually sit here. See `gosub_sonar::net::dns`.
-        dns_resolver: Some(std::sync::Arc::new(gosub_sonar::net::dns::SystemResolver)),
-        ..FetcherConfig::default()
+/// What the `net.*` settings set on a fetcher, read once from the settings store.
+///
+/// Plain values, so the network process can be handed them over its link: it has no settings
+/// store of its own, and its fetchers have to send the same `User-Agent` and keep the same
+/// limits as the in-process ones.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FetcherSettings {
+    pub user_agent: String,
+    pub global_slots: usize,
+    pub h1_per_origin: usize,
+    pub h2_per_origin: usize,
+    pub connect_timeout: std::time::Duration,
+    pub req_timeout: std::time::Duration,
+    pub read_idle_timeout: std::time::Duration,
+    pub total_body_timeout: Option<std::time::Duration>,
+}
+
+impl FetcherSettings {
+    pub fn from_config(cfg: &gosub_config::Config) -> Self {
+        use std::time::Duration;
+
+        // A body timeout of 0 means "no limit".
+        let body_secs = cfg.get_uint("net.timeout.body_secs");
+        // An empty net.user_agent (the default) means the computed compat UA.
+        let user_agent = cfg.get_string("net.user_agent");
+        let user_agent = if user_agent.is_empty() {
+            default_user_agent(None)
+        } else {
+            user_agent
+        };
+        Self {
+            user_agent,
+            global_slots: cfg.get_uint("net.http.global_slots"),
+            h1_per_origin: cfg.get_uint("net.http.per_origin_h1"),
+            h2_per_origin: cfg.get_uint("net.http.per_origin_h2"),
+            connect_timeout: Duration::from_secs(cfg.get_uint("net.timeout.connect_secs") as u64),
+            req_timeout: Duration::from_secs(cfg.get_uint("net.timeout.request_secs") as u64),
+            read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
+            total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
+        }
+    }
+
+    /// The fetcher configuration these settings make, before [`reach_config`].
+    pub fn fetcher_config(&self) -> FetcherConfig {
+        FetcherConfig {
+            global_slots: self.global_slots,
+            user_agent: Some(self.user_agent.clone()),
+            h1_per_origin: self.h1_per_origin,
+            h2_per_origin: self.h2_per_origin,
+            connect_timeout: self.connect_timeout,
+            req_timeout: self.req_timeout,
+            read_idle_timeout: self.read_idle_timeout,
+            total_body_timeout: self.total_body_timeout,
+            // Resolution has to go through a `DnsResolver` to be visible: the HTTP client's own
+            // lookup happens below sonar's level and emits no event, so `net.dns` stays silent
+            // without one. `SystemResolver` is `getaddrinfo` with no policy attached - the same
+            // resolution the client would do by itself - so this buys the timing and changes
+            // nothing else.
+            //
+            // It applies no SSRF or DNS-rebinding protection. Neither does the default it
+            // replaces, so this is not a regression, but a resolver that classifies addresses
+            // is what should eventually sit here. See `gosub_sonar::net::dns`.
+            dns_resolver: Some(std::sync::Arc::new(gosub_sonar::net::dns::SystemResolver)),
+            ..FetcherConfig::default()
+        }
+    }
+}
+
+/// The settings' own defaults: what an engine nobody configured sends.
+impl Default for FetcherSettings {
+    fn default() -> Self {
+        Self::from_config(&crate::engine::settings_store::default_config())
     }
 }
 
@@ -404,6 +448,49 @@ mod dns_resolver_tests {
 
         let addrs = resolver.resolve("localhost").await.expect("localhost resolves");
         assert!(!addrs.is_empty(), "resolver returned no addresses for localhost");
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::engine::settings_store::default_config;
+    use gosub_config::settings::Setting;
+    use std::time::Duration;
+
+    /// Every field the settings carry lands in the fetcher configuration: the network
+    /// process builds from this, and a field dropped here goes out as sonar's default.
+    #[test]
+    fn the_settings_make_the_fetcher_config() {
+        let cfg = default_config();
+        cfg.set("net.user_agent", Setting::String("Custom/1.0".into())).unwrap();
+        cfg.set("net.http.global_slots", Setting::UInt(7)).unwrap();
+        cfg.set("net.http.per_origin_h1", Setting::UInt(2)).unwrap();
+        cfg.set("net.http.per_origin_h2", Setting::UInt(3)).unwrap();
+        cfg.set("net.timeout.connect_secs", Setting::UInt(4)).unwrap();
+        cfg.set("net.timeout.request_secs", Setting::UInt(5)).unwrap();
+        cfg.set("net.timeout.read_idle_secs", Setting::UInt(6)).unwrap();
+        cfg.set("net.timeout.body_secs", Setting::UInt(0)).unwrap();
+
+        let fetcher = FetcherSettings::from_config(&cfg).fetcher_config();
+        assert_eq!(fetcher.user_agent.as_deref(), Some("Custom/1.0"));
+        assert_eq!(fetcher.global_slots, 7);
+        assert_eq!(fetcher.h1_per_origin, 2);
+        assert_eq!(fetcher.h2_per_origin, 3);
+        assert_eq!(fetcher.connect_timeout, Duration::from_secs(4));
+        assert_eq!(fetcher.req_timeout, Duration::from_secs(5));
+        assert_eq!(fetcher.read_idle_timeout, Duration::from_secs(6));
+        assert_eq!(fetcher.total_body_timeout, None);
+        assert!(fetcher.dns_resolver.is_some());
+    }
+
+    /// Unset and empty are the same: the compat UA, never sonar's own.
+    #[test]
+    fn an_empty_user_agent_is_the_compat_one() {
+        assert_eq!(FetcherSettings::default().user_agent, default_user_agent(None));
+        let cfg = default_config();
+        cfg.set("net.user_agent", Setting::String(String::new())).unwrap();
+        assert_eq!(FetcherSettings::from_config(&cfg).user_agent, default_user_agent(None));
     }
 }
 

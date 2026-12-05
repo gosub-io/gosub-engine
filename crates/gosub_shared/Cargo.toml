@@ -25,7 +25,7 @@ uuid = { workspace = true, features = ["v4", "js"] }
 chardetng = "1.0.0"
 encoding_rs = "0.8.35"
 memchr = "2.8"
-indexmap = "2.13.0"
+hashbrown = { version = "0.17.1", default-features = false }
 derive_more = { workspace = true, features = ["display"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

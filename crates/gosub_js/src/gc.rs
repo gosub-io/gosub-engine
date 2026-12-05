@@ -9,7 +9,10 @@
 //! - **The host holds a JS value outside any object** (a timer callback, a pending module
 //!   load): a [`Root`]. It lives until the root is dropped.
 //! - **A root inside native data is a bug**: the data's object would keep itself alive
-//!   through it, and every cycle through it leaks until the realm goes.
+//!   through it, and every cycle through it leaks until the realm goes. Namespace data is
+//!   the exception: the realm keeps it until it goes anyway, so a root there (`console`'s
+//!   original `String`) adds no cycle. It still keeps its value alive: drop a root that is
+//!   no longer needed.
 //!
 //! A slot is tied to the data it is made in. A new [`Traced`] is inert: the engine marks the
 //! slots it finds in the data handed to [`Scope::new_instance`] (or
@@ -256,7 +259,7 @@ impl<K: Eq + Hash, R: Runtime> Default for TracedMap<K, R> {
 }
 
 /// A JS value kept alive by the host until the root is dropped. Made with
-/// [`Scope::root`]. Not for native data: see the module docs.
+/// [`Scope::root`]. Not for native data other than a namespace's: see the module docs.
 ///
 /// Engines: a root may be dropped after its realm is gone, and that must be safe (V8's
 /// `Global` checks its isolate handle on drop).

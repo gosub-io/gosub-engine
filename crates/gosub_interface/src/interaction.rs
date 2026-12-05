@@ -5,6 +5,11 @@
 //! stale when the tree changes. [`InteractionSnapshot`] is what a style or paint pass reads: it
 //! is built from the state and the tree as it is then, which puts the hover and focus chains
 //! where the nodes are now and leaves out entries whose node is gone.
+//!
+//! Focus and the open dropdown also go when their node leaves the document: the HTML removing
+//! steps move focus to the viewport (<https://html.spec.whatwg.org/#html-removing-steps>), and
+//! no blur fires. The tree is not watched: [`InteractionState::prune`] forgets them at the next
+//! pass, so a node that leaves and comes back before that keeps both.
 
 use crate::config::HasDocument;
 use crate::document::{ControlEditState, Document, OpenSelect};
@@ -53,13 +58,15 @@ impl InteractionState {
 
     /// Forget every entry naming a node `doc` no longer has. Node ids are not reused, so such
     /// an entry can never match again; without this the maps grow for the page's lifetime.
-    /// Detached nodes stay: they may come back.
+    /// Detached nodes stay: they may come back. Focus and the open dropdown do not: they go
+    /// once their node is out of the document, and do not come back with it.
     pub fn prune<C: HasDocument>(&mut self, doc: &C::Document) {
         let live = |id: &NodeId| doc.contains(*id);
+        let connected = |id: &NodeId| is_connected::<C>(doc, *id);
         if !self.hover_leaf.as_ref().is_none_or(live) {
             self.hover_leaf = None;
         }
-        if !self.focus.as_ref().is_none_or(live) {
+        if !self.focus.as_ref().is_none_or(connected) {
             self.focus = None;
             self.focus_visible = false;
         }
@@ -67,7 +74,7 @@ impl InteractionState {
         self.checked.retain(|id, _| live(id));
         self.selected.retain(|select, option| live(select) && live(option));
         self.sizes.retain(|id, _| live(id));
-        if !self.open_select.as_ref().is_none_or(|o| live(&o.select)) {
+        if !self.open_select.as_ref().is_none_or(|o| connected(&o.select)) {
             self.open_select = None;
         }
     }
@@ -103,10 +110,12 @@ pub struct InteractionSnapshot {
 
 impl InteractionSnapshot {
     /// Read `state` against `doc` as it is now. Entries naming a node `doc` no longer has are
-    /// left out; `state` keeps them, which is harmless as node ids are not reused.
+    /// left out; `state` keeps them, which is harmless as node ids are not reused. So are focus
+    /// and the open dropdown when their node is not in the document.
     pub fn new<C: HasDocument>(state: &InteractionState, doc: &C::Document) -> Self {
         let live = |id: &NodeId| doc.contains(*id);
-        let focus = state.focus.filter(live);
+        let connected = |id: &NodeId| is_connected::<C>(doc, *id);
+        let focus = state.focus.filter(connected);
         Self {
             hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(live)),
             focus,
@@ -117,11 +126,13 @@ impl InteractionSnapshot {
             selected: state
                 .selected
                 .iter()
-                .filter(|(&select, &option)| live(&select) && live(&option) && is_option_of::<C>(doc, option, select))
+                .filter(|(&select, &option)| {
+                    live(&select) && live(&option) && doc.option_select(option) == Some(select)
+                })
                 .map(|(&select, &option)| (select, option))
                 .collect(),
             sizes: live_entries(&state.sizes, live),
-            open_select: state.open_select.filter(|o| live(&o.select)),
+            open_select: state.open_select.filter(|o| connected(&o.select)),
         }
     }
 
@@ -163,17 +174,14 @@ impl InteractionSnapshot {
     }
 
     /// Live checkedness; the `checked` attribute is only the default. An `<option>` is checked
-    /// when it is its select's chosen option.
+    /// when it is selected: the one the user picked in its select, else when the document has
+    /// it selected.
     pub fn is_checked<C: HasDocument>(&self, doc: &C::Document, id: NodeId) -> bool {
-        if doc.tag_name(id) == Some("option") {
-            let mut cur = doc.parent(id);
-            while let Some(p) = cur {
-                if doc.tag_name(p) == Some("select") {
-                    return self.selected_option::<C>(doc, p) == Some(id);
-                }
-                cur = doc.parent(p);
-            }
-            return false;
+        if doc.tag_name(id) == Some("option") && doc.namespace(id) == Some(HTML_NAMESPACE) {
+            return match doc.option_select(id).and_then(|select| self.selected.get(&select)) {
+                Some(&picked) => picked == id,
+                None => doc.is_option_selected(id),
+            };
         }
         match self.checked.get(&id) {
             Some(c) => *c,
@@ -181,35 +189,43 @@ impl InteractionSnapshot {
         }
     }
 
-    /// The chosen `<option>` of a `<select>`: the one the user picked, else the one with the
-    /// `selected` attribute, else the first.
+    /// The chosen `<option>` of a `<select>`: the one the user picked, else the first one the
+    /// document has selected (see [`Document::is_option_selected`]).
     pub fn selected_option<C: HasDocument>(&self, doc: &C::Document, select: NodeId) -> Option<NodeId> {
         if let Some(&option) = self.selected.get(&select) {
             return Some(option);
         }
-        let mut first = None;
-        let mut stack: Vec<NodeId> = doc.children(select).iter().rev().copied().collect();
-        while let Some(id) = stack.pop() {
-            match doc.tag_name(id) {
-                Some("option") => {
-                    if doc.attribute(id, "selected").is_some() {
-                        return Some(id);
-                    }
-                    first.get_or_insert(id);
-                }
-                Some("optgroup") => stack.extend(doc.children(id).iter().rev()),
-                _ => {}
-            }
-        }
-        first
+        doc.first_selected_option(select)
     }
 }
+
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
 fn live_entries<V: Clone>(map: &HashMap<NodeId, V>, live: impl Fn(&NodeId) -> bool) -> HashMap<NodeId, V> {
     map.iter()
         .filter(|(id, _)| live(id))
         .map(|(&id, v)| (id, v.clone()))
         .collect()
+}
+
+/// Whether `id` is in the document: its shadow-including root is the document, so it is neither
+/// deleted nor in a detached subtree or a template's contents.
+fn is_connected<C: HasDocument>(doc: &C::Document, id: NodeId) -> bool {
+    if !doc.contains(id) {
+        return false;
+    }
+    let mut current = id;
+    loop {
+        match doc.parent(current) {
+            // An ordinary template holds its own contents as its children.
+            Some(parent) if doc.template_contents(parent) == Some(parent) => return false,
+            Some(parent) => current = parent,
+            None => match doc.shadow_host(current) {
+                Some(host) => current = host,
+                None => return current == doc.root(),
+            },
+        }
+    }
 }
 
 /// `node` and every ancestor of it, up to the root of its tree.
@@ -221,22 +237,4 @@ fn ancestors_and_self<C: HasDocument>(doc: &C::Document, node: Option<NodeId>) -
         current = doc.parent(id);
     }
     chain
-}
-
-/// Whether `option` is in `select`'s list of options, which is the case when `select` is its
-/// nearest ancestor select (<https://html.spec.whatwg.org/#option-element-nearest-ancestor-select>).
-fn is_option_of<C: HasDocument>(doc: &C::Document, option: NodeId, select: NodeId) -> bool {
-    let mut seen_optgroup = false;
-    let mut current = doc.parent(option);
-    while let Some(ancestor) = current {
-        match doc.tag_name(ancestor) {
-            Some("datalist" | "hr" | "option") => return false,
-            Some("optgroup") if seen_optgroup => return false,
-            Some("optgroup") => seen_optgroup = true,
-            Some("select") => return ancestor == select,
-            _ => {}
-        }
-        current = doc.parent(ancestor);
-    }
-    false
 }

@@ -137,3 +137,23 @@ pub fn record_document<C: HasDocument>(doc: &DocumentImpl<C>, walk: &mut Walk) {
     let (owned, shared) = walk.take_counts();
     record(Row::new("dom.text", text_nodes, 0, owned, shared).with_note("text and comment contents"));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gosub_shared::byte_stream::Location;
+
+    /// Element data lives in its own allocation, and a node's walk has to reach it.
+    #[test]
+    fn an_element_node_counts_its_element_data() {
+        let node = NodeImpl::new_element(
+            Location::default(),
+            "div",
+            None,
+            gosub_shared::attributes::Attributes::new(),
+        );
+        let mut walk = Walk::new();
+        node.heap_size(&mut walk);
+        assert_eq!(walk.owned(), size_of::<ElementData>() + "div".len());
+    }
+}
