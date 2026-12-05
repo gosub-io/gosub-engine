@@ -1,7 +1,7 @@
 //! [`PageInput`]: the input layer of a page - focus, click activation, text editing,
 //! `<select>` dropdowns, range sliders, pickers, drags and form submission - written against a
-//! [host](InputHost) that owns the document, the layout and the damage. The tab's
-//! [`BrowsingContext`](crate::engine::context::BrowsingContext) is one host; a renderer
+//! [host](InputHost) that owns the document, the layout and the damage. The document half of a
+//! tab's browsing context (`DocumentState`) is one host; a renderer
 //! process that retains a page can be another, so a page rendered out of process takes its
 //! input where its DOM is.
 //!
