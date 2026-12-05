@@ -139,9 +139,20 @@ fn data_whose_to_string_throws_prints_as_empty_text() {
     let x = s.str("x");
     assert!(call(&mut s, console, "log", &[x, bad, x]));
     assert!(call(&mut s, console, "assert", &[Val::Bool(false), bad]));
+    assert!(call(&mut s, console, "dir", &[bad]));
     assert!(call(&mut s, console, "table", &[bad]));
     assert_eq!(s.error_message(), None);
-    assert_eq!(*lines.borrow(), ["[log] x  x", "[assert] Assertion failed", "[log] "]);
+    // dir and table do not ask an object for its text: they show its keys, of which a
+    // stub object has none
+    assert_eq!(
+        *lines.borrow(),
+        [
+            "[log] x  x",
+            "[assert] Assertion failed",
+            "[dir] {}",
+            "[log] +---------+\n| (index) |\n+---------+\n+---------+",
+        ]
+    );
 }
 
 #[test]

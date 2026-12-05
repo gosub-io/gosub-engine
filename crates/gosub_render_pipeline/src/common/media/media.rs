@@ -1,6 +1,7 @@
 use crate::common::hash::{hash_from_string, Sha256Hash};
 use crate::common::media::Image;
 use crate::common::media::Svg;
+use gosub_interface::media_decoder::NaturalSize;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +42,9 @@ pub struct MediaImage {
     src: String,
     hash: Sha256Hash,
     pub image: Image,
+    /// What the image gave of its own size, when that is less than its pixels: an SVG without
+    /// `width` or `height`, rasterized by the decoder process. `None` for any other raster.
+    natural: Option<NaturalSize>,
     /// The pixels as the CPU rasterizers composite them, converted once (see
     /// [`Self::premultiplied_bgra`]).
     premultiplied: Arc<std::sync::OnceLock<Arc<Vec<u8>>>>,
@@ -58,6 +62,16 @@ impl std::fmt::Debug for MediaImage {
 }
 
 impl MediaImage {
+    /// Its natural size (css-images-3 §4.1): what the image gave, else its intrinsic size.
+    pub fn natural(&self) -> NaturalSize {
+        self.natural.unwrap_or_else(|| {
+            NaturalSize::of(
+                self.image.intrinsic_width() as f32,
+                self.image.intrinsic_height() as f32,
+            )
+        })
+    }
+
     /// The image as premultiplied ARGB32 in host byte order (B, G, R, A on little-endian),
     /// tightly packed at four bytes per pixel: what Cairo paints from. Converted on first use
     /// and shared from then on. Doing it per paint cost a full pass over the image for every
@@ -101,10 +115,16 @@ impl Media {
     }
 
     pub fn image(src: &str, image: Image) -> Self {
+        Self::image_with_natural(src, image, None)
+    }
+
+    /// An image whose natural size is not its intrinsic one (see [`MediaImage::natural`]).
+    pub fn image_with_natural(src: &str, image: Image, natural: Option<NaturalSize>) -> Self {
         Media::Image(Arc::new(MediaImage {
             src: src.to_string(),
             hash: hash_from_string(src),
             image,
+            natural,
             premultiplied: Arc::default(),
         }))
     }

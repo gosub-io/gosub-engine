@@ -30,7 +30,7 @@ fn to_cairo_operator(mode: BlendMode) -> Operator {
     }
 }
 
-pub(crate) fn do_paint_rectangle(cr: &Context, tile: &Tile, rectangle: &Rectangle, media_store: &MediaStore, dpr: f64) {
+pub(crate) fn do_paint_rectangle(cr: &Context, tile: &Tile, rectangle: &Rectangle, media_store: &MediaStore) {
     _ = cr.save();
 
     // Element-level mix-blend-mode; cr.restore() at the end returns the operator to Over.
@@ -47,7 +47,7 @@ pub(crate) fn do_paint_rectangle(cr: &Context, tile: &Tile, rectangle: &Rectangl
     cr.translate(-tile.rect.x, -tile.rect.y);
     cr.new_path();
 
-    paint_shadows(cr, tile, rectangle.shadows(), false, dpr);
+    paint_shadows(cr, tile, rectangle.shadows(), false);
     if let Some(brush) = rectangle.background() {
         // A tile that does not repeat paints only where it lies; its padded edge must not show.
         let footprint = match brush {
@@ -66,7 +66,7 @@ pub(crate) fn do_paint_rectangle(cr: &Context, tile: &Tile, rectangle: &Rectangl
             _ = cr.restore();
         }
     }
-    paint_shadows(cr, tile, rectangle.shadows(), true, dpr);
+    paint_shadows(cr, tile, rectangle.shadows(), true);
 
     // Per-side borders (e.g. `border-bottom: 1px solid …`) cannot be expressed as a single
     // stroked rectangle, so draw each visible side as its own filled edge. The uniform path
@@ -255,7 +255,7 @@ mod tests {
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 40, 40).expect("surface");
         {
             let cr = Context::new(&surface).expect("context");
-            do_paint_rectangle(&cr, &tile, &rectangle, &store, 1.0);
+            do_paint_rectangle(&cr, &tile, &rectangle, &store);
         }
         surface.flush();
         let stride = surface.stride() as usize;

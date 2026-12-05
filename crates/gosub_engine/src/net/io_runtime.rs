@@ -342,7 +342,10 @@ fn start_net_process(engine_ctx: &Arc<EngineContext>) -> Option<Arc<crate::net::
         .map(|link| crate::net::process::client::VaultLine(link.0));
     #[cfg(not(target_os = "linux"))]
     let vault_line = None;
-    match crate::net::process::client::NetProcess::spawn(vault_line) {
+    // Read once, here: the process and its fetchers serve every zone, and a respawn reuses
+    // them. In-process, each zone reads the store when it first fetches.
+    let settings = crate::net::FetcherSettings::from_config(&engine_ctx.config_store);
+    match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
             let net = Arc::new(net);
@@ -413,6 +416,8 @@ fn dispatch_to_net_process(
     let req_id = req.req_id;
     let context = crate::net::process::protocol::RequestContext::of(&req);
     let no_total_body_timeout = req.total_body_timeout == Some(None);
+    let cache_mode = crate::net::process::protocol::CacheModeWire::of(req.cache_mode);
+    let max_bytes = req.max_bytes;
     let mut headers = crate::net::process::protocol::flatten_headers(&req.headers);
 
     // The body crosses the link as plain bytes. Its Content-Type is folded into
@@ -470,6 +475,8 @@ fn dispatch_to_net_process(
             identity: client_identity.as_ref().map(Into::into),
             zone: linked.as_ref().map(|(zone, _)| zone.clone()),
             from: linked.and_then(|(_, from)| from).map(String::from),
+            cache_mode,
+            max_bytes,
         };
         // A process that died is respawned before the request goes out;
         // blocking, so off the runtime's workers.
@@ -935,9 +942,14 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                             // hook, which sees only the reference: a page still loads
                             // after the tab's top level has moved to a navigation's
                             // target, and its loads are judged against the page.
-                            if let (Some(tab), Some(reference), Some(document)) =
-                                (tab_id, REF_REGISTRY.from_net(req.reference), load_document(&req))
-                            {
+                            // A source fetch is made in no document but its own: the
+                            // top-level document it would be as a navigation.
+                            let reference = REF_REGISTRY.from_net(req.reference);
+                            let document = match reference {
+                                Some(RequestReference::Source(_)) => Some(&req.url),
+                                _ => load_document(&req),
+                            };
+                            if let (Some(tab), Some(reference), Some(document)) = (tab_id, reference, document) {
                                 router.tab_identities().note_document(tab, reference, document.clone());
                             }
                             let identity = tab_id.and_then(|id| router.tab_identities().get(id));

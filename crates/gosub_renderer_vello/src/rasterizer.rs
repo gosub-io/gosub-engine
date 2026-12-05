@@ -38,26 +38,6 @@ mod text;
 /// How far outside the surface (CSS px) a command's box may lie and still be painted.
 const CULL_MARGIN: f64 = 64.0;
 
-/// Where a text command's ink can land. Glyphs are placed from the layout box's
-/// origin by the shaped text's own positions, so they reach as far as the shaped
-/// text is wide and tall, not as far as the box (a `line-height: 0` box has no
-/// height at all), and a glyph overhangs its line by up to its font size. The box
-/// is widened to the shaped text and padded by the largest font size in it.
-fn text_ink_box(command: &gosub_render_pipeline::painter::commands::text::Text) -> GeoRect {
-    let shaped = &command.shaped;
-    let pad = shaped
-        .runs
-        .iter()
-        .map(|run| run.font_size as f64)
-        .fold(command.font_info.size, f64::max);
-    GeoRect::new(
-        command.rect.x - pad,
-        command.rect.y - pad,
-        command.rect.width.max(shaped.width as f64) + 2.0 * pad,
-        command.rect.height.max(shaped.height as f64) + 2.0 * pad,
-    )
-}
-
 /// Shared by the per-tile rasterizer (once per tile, translated to the tile) and the GPU-scene path
 /// (once for the whole viewport, translated by `−scroll`). `size` bounds text layout; commands carry
 /// pre-shaped glyph runs, so no font system is needed. `device_scale` is the DPR the caller
@@ -86,6 +66,8 @@ pub(crate) fn paint_commands_to_scene(
     let mut cur = affine;
     // (transform to restore, whether we pushed an opacity group) for each open PushLayer.
     let mut stack: Vec<(Affine, bool)> = Vec::new();
+    // The transform to restore for each open PushTransform.
+    let mut transforms: Vec<Affine> = Vec::new();
     for command in commands {
         match command {
             PaintCommand::PushLayer { opacity, anchor } => {
@@ -113,9 +95,18 @@ pub(crate) fn paint_commands_to_scene(
                 scene.push_clip_layer(Fill::NonZero, cur, &clip);
             }
             PaintCommand::PopClip => scene.pop_layer(),
+            PaintCommand::PushTransform(m) => {
+                transforms.push(cur);
+                cur *= Affine::new([m.a, m.b, m.c, m.d, m.e, m.f]);
+            }
+            PaintCommand::PopTransform => {
+                if let Some(prev) = transforms.pop() {
+                    cur = prev;
+                }
+            }
             PaintCommand::Svg(command) if !on_surface(command.rect.rect(), cur) => {}
             PaintCommand::Rectangle(command) if !on_surface(command.ink_rect(), cur) => {}
-            PaintCommand::Text(command) if !on_surface(text_ink_box(command), cur) => {}
+            PaintCommand::Text(command) if !on_surface(command.ink_rect(), cur) => {}
             PaintCommand::Svg(command) => {
                 svg::do_paint_svg(scene, command.media_id, &command.rect, cur, media_store);
             }

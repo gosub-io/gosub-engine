@@ -12,7 +12,7 @@ mod test_cases;
 use crate::node::HTML_NAMESPACE;
 use crate::parser::errors::{ErrorLogger, ParserError};
 use crate::tokenizer::state::State;
-use crate::tokenizer::token::Token;
+use crate::tokenizer::token::{SourceMark, Token};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::Character::{Ch, StreamEnd};
 use gosub_shared::byte_stream::{ByteStream, Character, Location, Stream};
@@ -64,6 +64,8 @@ pub struct Tokenizer<'tokens> {
     pub last_token_location: Location,
     /// Byte offset of the first character in the consume buffer
     pub consumed_pos: usize,
+    /// Source marks for the consume buffer, see `Token::Text`
+    pub consumed_marks: Vec<SourceMark>,
     /// Last read character
     pub last_char: Character,
     /// Error logger to log errors to
@@ -128,6 +130,7 @@ impl<'stream> Tokenizer<'stream> {
             last_token_location: Location::default(),
             consumed_pos: 0,
             consumed: String::new(),
+            consumed_marks: Vec::new(),
             current_token: None,
             token_queue: VecDeque::new(),
             current_attr_name: String::new(),
@@ -186,9 +189,12 @@ impl<'stream> Tokenizer<'stream> {
                     | State::ScriptData
                     | State::PLAINTEXT
                     | State::CDATASection
-            ) && !self.has_consumed_data()
-            {
-                self.consumed_pos = self.stream.tell_bytes();
+            ) {
+                if !self.has_consumed_data() {
+                    self.consumed_pos = self.stream.tell_bytes();
+                } else {
+                    self.mark_source_jump();
+                }
             }
 
             match self.state {
@@ -2002,13 +2008,50 @@ impl<'stream> Tokenizer<'stream> {
 
         // If there is any consumed data, emit this first as a text token
         if self.has_consumed_data() {
+            // A mark past the last character only says where the text ended
+            if self
+                .consumed_marks
+                .last()
+                .is_some_and(|m| m.index == self.consumed.len())
+            {
+                self.consumed_marks.pop();
+            }
             self.token_queue.push_back(Token::Text {
                 text: std::mem::take(&mut self.consumed),
                 location: self.stream.location_at(self.consumed_pos),
+                marks: std::mem::take(&mut self.consumed_marks),
             });
         }
 
         self.token_queue.push_back(token);
+    }
+
+    /// Adds a source mark when the next character of the consume buffer is not where the text
+    /// so far would put it: the previous steps skipped CDATA markup or a `</>`, or replaced a
+    /// NUL. Each changes the length in bytes. A decoded character reference need not, so it is
+    /// marked where it is decoded.
+    fn mark_source_jump(&mut self) {
+        let (index, offset) = self
+            .consumed_marks
+            .last()
+            .map_or((0, self.consumed_pos), |m| (m.index, m.location.offset));
+        if offset + (self.consumed.len() - index) != self.stream.tell_bytes() {
+            self.mark_source();
+        }
+    }
+
+    /// Marks the next character of the consume buffer as coming from the current stream position.
+    pub(crate) fn mark_source(&mut self) {
+        let pos = self.stream.tell_bytes();
+        let mark = SourceMark {
+            index: self.consumed.len(),
+            location: self.stream.location_at(pos),
+        };
+        // Nothing was added since the last mark, so the new one replaces it
+        match self.consumed_marks.last_mut() {
+            Some(last) if last.index == mark.index => *last = mark,
+            _ => self.consumed_marks.push(mark),
+        }
     }
 
     // Consumes the given character
@@ -2166,10 +2209,10 @@ impl<'stream> Tokenizer<'stream> {
                 self.current_attrs.clear();
             }
             Token::StartTag { attributes, .. } if attributes.is_empty() => {
-                *attributes = std::mem::take(&mut self.current_attrs);
+                *attributes = self.current_attrs.take_exact();
             }
             Token::StartTag { attributes, .. } => {
-                attributes.extend(std::mem::take(&mut self.current_attrs));
+                attributes.extend(self.current_attrs.take_exact());
             }
             _ => {}
         }
@@ -2215,7 +2258,7 @@ mod location_tests {
                 adjusted_node_namespace: namespace.into(),
             };
             match tokenizer.next_token(parser_data).unwrap() {
-                Token::Text { text, location } => result.push((text, location.line, location.column)),
+                Token::Text { text, location, .. } => result.push((text, location.line, location.column)),
                 Token::Comment { comment, location } => {
                     result.push((format!("<!--{comment}-->"), location.line, location.column));
                 }
@@ -2325,6 +2368,69 @@ mod location_tests {
     fn text_in_cdata_section() {
         assert_eq!(located("<svg><![CDATA[x]]>", None, SVG_NAMESPACE), vec![t("x", 1, 15)]);
         assert_eq!(located("<svg>a<![CDATA[x]]>", None, SVG_NAMESPACE), vec![t("ax", 1, 6)]);
+    }
+
+    /// The marks of every text token, as `(index, line, column, offset)`.
+    fn marks(html: &str, opts: Option<Options>, namespace: &'static str) -> Vec<Vec<(usize, usize, usize, usize)>> {
+        let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+        let error_logger = Rc::new(RefCell::new(ErrorLogger::new()));
+        let mut tokenizer = Tokenizer::new(&mut stream, opts, error_logger);
+
+        let mut result = vec![];
+        loop {
+            let parser_data = ParserData {
+                adjusted_node_namespace: namespace.into(),
+            };
+            match tokenizer.next_token(parser_data).unwrap() {
+                Token::Text { marks, .. } => result.push(
+                    marks
+                        .iter()
+                        .map(|m| (m.index, m.location.line, m.location.column, m.location.offset))
+                        .collect(),
+                ),
+                Token::Eof { .. } => break,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn text_marks_where_it_stops_matching_the_source() {
+        assert_eq!(marks("ab\ncd", None, HTML_NAMESPACE), vec![vec![]]);
+        assert_eq!(marks("a&amp;b", None, HTML_NAMESPACE), vec![vec![(2, 1, 7, 6)]]);
+        assert_eq!(marks("&amp;\nx", None, HTML_NAMESPACE), vec![vec![(1, 1, 6, 5)]]);
+        assert_eq!(marks("&lt;&gt;", None, HTML_NAMESPACE), vec![vec![(1, 1, 5, 4)]]);
+        assert_eq!(marks("&eacute;x", None, HTML_NAMESPACE), vec![vec![(2, 1, 9, 8)]]);
+        // As many bytes as in the source, but two characters for five
+        assert_eq!(marks("&nlE;x", None, HTML_NAMESPACE), vec![vec![(5, 1, 6, 5)]]);
+        assert_eq!(marks("&#0x", None, HTML_NAMESPACE), vec![vec![(3, 1, 4, 3)]]);
+        // One mark per place, and none past the end
+        assert_eq!(
+            marks("<svg>&nlE;<![CDATA[x]]>", None, SVG_NAMESPACE),
+            vec![vec![(5, 1, 20, 19)]]
+        );
+        assert_eq!(
+            marks("<svg>a<![CDATA[]]><![CDATA[]]>b", None, SVG_NAMESPACE),
+            vec![vec![(1, 1, 31, 30)]]
+        );
+        assert_eq!(marks("<svg>a<![CDATA[]]>", None, SVG_NAMESPACE), vec![vec![]]);
+        // `</>` is dropped without a token, so the text goes on after it
+        assert_eq!(marks("a</>b", None, HTML_NAMESPACE), vec![vec![(1, 1, 5, 4)]]);
+        // Unknown and unterminated references
+        assert_eq!(marks("&foo;x", None, HTML_NAMESPACE), vec![vec![]]);
+        assert_eq!(marks("&ampx", None, HTML_NAMESPACE), vec![vec![(1, 1, 5, 4)]]);
+        assert_eq!(
+            marks("<svg>a<![CDATA[x]]>b", None, SVG_NAMESPACE),
+            vec![vec![(1, 1, 16, 15), (2, 1, 20, 19)]]
+        );
+        assert_eq!(marks("<svg><![CDATA[x]]>", None, SVG_NAMESPACE), vec![vec![]]);
+        // A replaced NUL is one column, but three bytes against one
+        let opts = Options {
+            initial_state: State::RCDATA,
+            last_start_tag: "textarea".to_string(),
+        };
+        assert_eq!(marks("\0a", Some(opts), HTML_NAMESPACE), vec![vec![(3, 1, 2, 1)]]);
     }
 
     #[test]

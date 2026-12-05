@@ -37,6 +37,16 @@ pub enum ToDecoder {
 /// larger as a claim no honest decoder makes.
 pub const MAX_INTRINSIC_EDGE: u32 = 32_768;
 
+/// What an SVG gave of its own size (`NaturalSize` in `gosub_interface`). A claim like the
+/// intrinsic size: each value is within [`MAX_INTRINSIC_EDGE`], and the ratio within its
+/// reciprocal and itself.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NaturalClaim {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub ratio: Option<f32>,
+}
+
 /// Decoder → broker.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum FromDecoder {
@@ -50,6 +60,9 @@ pub enum FromDecoder {
         /// [`MAX_INTRINSIC_EDGE`].
         intrinsic_width: u32,
         intrinsic_height: u32,
+        /// What an SVG gave of its own size, when it did not give both dimensions; `None` for
+        /// any other image, whose natural size is its intrinsic one.
+        natural: Option<NaturalClaim>,
         len: u64,
     },
     /// A piece of the RGBA buffer, in order.

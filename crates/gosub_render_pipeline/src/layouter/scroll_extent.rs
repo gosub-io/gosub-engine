@@ -21,8 +21,9 @@
 
 use crate::common::document::node::NodeId as DomNodeId;
 use crate::common::document::pipeline_doc::PipelineDocument;
-use crate::common::geo::Dimension;
-use crate::layouter::LayoutTree;
+use crate::common::geo::{Dimension, Rect};
+use crate::layering::clip::{own_transform, Placement, FAR};
+use crate::layouter::{ElementContext, LayoutTree};
 use gosub_interface::style::{Overflow, Position, Prop};
 
 /// `id`'s `overflow` on each axis, as computed: `visible` beside a value that scrolls or hides
@@ -73,50 +74,92 @@ pub fn scrollable_extent(layout_tree: &LayoutTree) -> Dimension {
     let Some(root) = layout_tree.get_node_by_id(layout_tree.root_id) else {
         return layout_tree.root_dimension;
     };
-    let root_box = root.box_model.margin_box;
+    // The root's own transform moves the root and everything under it.
+    let doc = layout_tree.render_tree.doc.as_ref();
+    let root_placement = match own_transform(layout_tree, root, &doc.computed_style(root.dom_node_id)) {
+        Some(own) => Placement::default().then(own),
+        None => Placement::default(),
+    };
+    let root_box = root_placement.page_reach(root.box_model.margin_box);
     let mut right = root_box.x + root_box.width;
     let mut bottom = root_box.y + root_box.height;
 
     // The window takes the root's `overflow`, or the body's when the root's is `visible`, and the
     // box it came from clips nothing itself. The window then stops at the root's box on an axis
     // it hides or clips; `auto` and `scroll` scroll over the overflow.
-    let doc = layout_tree.render_tree.doc.as_ref();
     let visible = (Overflow::Visible, Overflow::Visible);
     let propagated = viewport_overflow_node(doc);
     let (window_x, window_y) = propagated.map_or(visible, |id| overflow(doc, id));
     let stops = |v| matches!(v, Overflow::Hidden | Overflow::Clip);
     let (window_x, window_y) = (stops(window_x), stops(window_y));
 
-    // Each box with whether something above it already clips it on each axis: a clipped axis
-    // takes nothing more from that subtree.
-    let mut stack: Vec<_> = root.children.iter().map(|&id| (id, window_x, window_y)).collect();
-    while let Some((id, clipped_x, clipped_y)) = stack.pop() {
-        if clipped_x && clipped_y {
-            continue;
-        }
+    // Each box with the clips and transforms above it, as paint places it: a box counts by the
+    // bounding box of how far it reaches inside its clips, where its transforms put it. A box
+    // that clips one axis clips its subtree to its padding box on that axis only, so a box wholly
+    // past that clip still counts on the other axis.
+    if window_x && window_y {
+        return Dimension::new(right.max(0.0), bottom.max(0.0));
+    }
+    let mut stack: Vec<_> = root.children.iter().map(|&id| (id, root_placement.clone())).collect();
+    while let Some((id, above)) = stack.pop() {
         let Some(el) = layout_tree.get_node_by_id(id) else {
             continue;
         };
         if is_fixed(doc, el.dom_node_id) {
             continue;
         }
+        // A collapsed-border overlay adds nothing: its box is padded for snapping and would add a
+        // pixel. What its strips paint lies on its table and cells, except the outer half of
+        // the border of a cell moved off the table, which is ink, not scrollable overflow.
+        if matches!(el.context, ElementContext::TableBorderOverlay(_)) {
+            continue;
+        }
+        let placement = match own_transform(layout_tree, el, &doc.computed_style(el.dom_node_id)) {
+            Some(own) => above.then(own),
+            None => above,
+        };
+        // A box whose transform flattens the plane is not shown, nor is anything under it.
+        if placement.is_flat() {
+            continue;
+        }
         // A box with no area adds nothing of its own, though what overflows it still does.
-        let border_box = el.box_model.border_box;
-        if border_box.width > 0.0 && border_box.height > 0.0 {
-            if !clipped_x {
-                right = right.max(border_box.x + border_box.width);
+        let b = el.box_model.border_box;
+        if b.width > 0.0 && b.height > 0.0 {
+            // On an axis where a clip stopped it at the clip's edge it has no extent left and adds
+            // nothing: that edge is the clipping box's own, which counts if the box has area. A
+            // turn other than a quarter gives such a stopped box extent on both axes again; only
+            // a clipping box with no area lets that show.
+            let shown = placement.page_reach(b);
+            if !window_x && shown.width > 0.0 {
+                right = right.max(shown.x + shown.width);
             }
-            if !clipped_y {
-                bottom = bottom.max(border_box.y + border_box.height);
+            if !window_y && shown.height > 0.0 {
+                bottom = bottom.max(shown.y + shown.height);
             }
+        }
+        // A table cell spanning a `visibility: collapse` track clips what is in it to its border
+        // box, or hides it all (css-tables-3 §5.4.1).
+        if el.cell_clip.is_some() {
+            continue;
         }
         let (clips_x, clips_y) = if Some(el.dom_node_id) == propagated {
             (false, false)
         } else {
             clips(doc, el.dom_node_id)
         };
-        let (clipped_x, clipped_y) = (clipped_x || clips_x, clipped_y || clips_y);
-        stack.extend(el.children.iter().map(|&child| (child, clipped_x, clipped_y)));
+        // Clipped on both axes, the subtree shows inside the box, which is already counted.
+        if clips_x && clips_y {
+            continue;
+        }
+        let placement = if clips_x || clips_y {
+            let p = el.box_model.padding_box;
+            let (x, width) = if clips_x { (p.x, p.width) } else { (-FAR, 2.0 * FAR) };
+            let (y, height) = if clips_y { (p.y, p.height) } else { (-FAR, 2.0 * FAR) };
+            placement.and(Some(Rect::new(x, y, width, height)))
+        } else {
+            placement
+        };
+        stack.extend(el.children.iter().map(|&child| (child, placement.clone())));
     }
 
     Dimension::new(right.max(0.0), bottom.max(0.0))

@@ -10,7 +10,7 @@ pub(crate) mod edit;
 mod engine;
 mod errors;
 pub(crate) mod focus;
-mod form;
+pub(crate) mod form;
 pub(crate) mod input;
 pub mod internal_pages;
 mod locale;

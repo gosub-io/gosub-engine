@@ -169,6 +169,7 @@ fn main() {
         "direct" => direct(),
         "net-events" => net_events(),
         "engine-net-events" => engine_net_events(),
+        "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
@@ -204,6 +205,7 @@ fn main() {
         "engine-renderer-slow-image" => with_font_backend!(engine_renderer_slow_image),
         "engine-renderer-large-image" => with_font_backend!(engine_renderer_large_image),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
+        "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
         "renderer-soak" => with_font_backend!(renderer_soak),
         "engine-soak" => with_font_backend!(engine_soak),
@@ -215,6 +217,7 @@ fn main() {
         "engine-cookie-vault" => engine_cookie_vault(),
         "stream" => stream(),
         "engine" => engine(),
+        "engine-cache-mode" => engine_cache_mode(),
         "guard" => guard(),
         other => {
             eprintln!("unknown scenario {other:?}; see the match above for the scenario names");
@@ -235,7 +238,7 @@ fn guard() -> i32 {
         return 2;
     }
 
-    match NetProcess::spawn(None) {
+    match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(_) => {
             eprintln!("spawning should have been refused: an undispatched child must not spawn more");
             1
@@ -308,7 +311,7 @@ fn resolve() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -427,9 +430,34 @@ fn decode() -> i32 {
     // the child. A logo-sized SVG (with text) must produce pixels, not a
     // dead decoder.
     match ProcessImageDecoder.decode(Some("image/svg+xml"), SAMPLE_SVG) {
-        Ok(BrokeredDecode::Raster(image)) if image.width > 1 && image.height > 1 => 0,
+        Ok(BrokeredDecode::Raster(image)) if image.natural.is_some() => {
+            eprintln!("an SVG with a width and a height claimed {:?}", image.natural);
+            return 1;
+        }
+        Ok(BrokeredDecode::Raster(image)) if image.width > 1 && image.height > 1 => {}
         Ok(BrokeredDecode::Raster(image)) => {
             eprintln!("an SVG rasterized to {}x{}", image.width, image.height);
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("SVG decode in a separate process failed: {e}");
+            return 1;
+        }
+    }
+
+    // One without a size is still rasterized at some size, and says it gave none.
+    let sizeless =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="24" height="12"/></svg>"#;
+    match ProcessImageDecoder.decode(Some("image/svg+xml"), sizeless) {
+        Ok(BrokeredDecode::Raster(image))
+            if image
+                .natural
+                .is_some_and(|n| n.width.is_none() && n.height.is_none() && n.ratio == Some(2.0)) =>
+        {
+            0
+        }
+        Ok(BrokeredDecode::Raster(image)) => {
+            eprintln!("a size-less SVG claimed {:?}", image.natural);
             1
         }
         Err(e) => {
@@ -1143,16 +1171,19 @@ impl gosub_engine::net::resource_loader::ResourceLoader for HarnessResourceLoade
                 status: 200,
                 content_type: Some("image/png".into()),
                 body: bytes::Bytes::from_static(SAMPLE_PNG),
+                final_url: None,
             }),
             path if path.ends_with("/page.css") => Ok(LoadedResource {
                 status: 200,
                 content_type: Some("text/css".into()),
                 body: bytes::Bytes::from_static(HARNESS_CSS.as_bytes()),
+                final_url: None,
             }),
             path if path.ends_with("/face.ttf") && !self.font.is_empty() => Ok(LoadedResource {
                 status: 200,
                 content_type: Some("font/ttf".into()),
                 body: bytes::Bytes::from(self.font.clone()),
+                final_url: None,
             }),
             _ => Err(LoadError::Failed(format!("harness does not serve {url}"))),
         }
@@ -2828,6 +2859,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     vec!["from a command", r#"value: {"a":[1,"x"],"b":null}"#],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
+                ("2n ** 100n", vec![r#"value: "1267650600228229401496703205376""#]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
             for (source, expected) in &exchanges {
@@ -5285,6 +5317,137 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
     }
 }
 
+/// A restored entry whose load fails, then the shell's error page at its URL, rendered
+/// remotely: the page stands in for the entry, so the entry keeps its own title while the
+/// tab shows the error page's.
+fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-stand-in-title needs a Full-tier font system");
+            return 2;
+        }
+        // Port 1 refuses: the restored load fails at once.
+        let dead = "http://127.0.0.1:1/dead";
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // Rendering fell back in-process: the titles would pass without a renderer.
+                eprintln!("the renderer pool did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(mut zone) = engine.zone_builder().create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                })
+                .await;
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+
+            let mut saved = gosub_engine::tab::History::default();
+            let Ok(url) = url::Url::parse(dead) else {
+                return 1;
+            };
+            saved.push(url, Some("Dead".into()));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let wait = |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>, want: &'static str| {
+                let mut events = events.resubscribe();
+                async move {
+                    loop {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(remaining, events.recv()).await {
+                            Ok(Ok(EngineEvent::Navigation {
+                                event: NavigationEvent::Failed { .. },
+                                ..
+                            })) if want == "failed" => return true,
+                            Ok(Ok(EngineEvent::TitleChanged { title, .. })) if title == want => return true,
+                            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            _ => return false,
+                        }
+                    }
+                }
+            };
+            // Listening before the restore: the load can fail before it is waited for.
+            let failed = wait(&mut events, "failed");
+            let _ = tab.send(TabCommand::RestoreHistory { history: saved }).await;
+            if !failed.await {
+                eprintln!("the restored load did not fail");
+                return 1;
+            }
+            let titled = wait(&mut events, "Problem loading page");
+            let _ = tab
+                .send(TabCommand::LoadHtml {
+                    html: "<html><head><title>Problem loading page</title></head><body><p>offline</p></body></html>"
+                        .into(),
+                    base_url: dead.into(),
+                })
+                .await;
+            if !titled.await {
+                eprintln!("the error page's title never reached the tab");
+                return 1;
+            }
+            // Let a late metadata pass land, if one would.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let history = tab.history();
+            let entry = history.current_entry();
+            if history.len() != 1 || entry.map(|e| e.title.as_deref()) != Some(Some("Dead")) {
+                eprintln!("the stand-in changed its entry: {history:?}");
+                return 1;
+            }
+            println!("the entry under a remotely rendered stand-in keeps its title");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
 /// Two remotely rendered pages with the same title, one after the other. The
 /// broker parses neither, so each history entry is committed untitled and must
 /// learn its title from the renderer - the second one too, although the tab's
@@ -7077,7 +7240,7 @@ fn stream() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8501,7 +8664,7 @@ fn direct() -> i32 {
         return 1;
     };
 
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8622,7 +8785,7 @@ fn net_events() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8842,7 +9005,7 @@ fn oversized() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let net = match NetProcess::spawn(None) {
+    let net = match NetProcess::spawn(None, gosub_engine::net::FetcherSettings::default()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("could not spawn the network process: {e}");
@@ -8925,6 +9088,199 @@ fn oversized() -> i32 {
             1
         }
     }
+}
+
+/// A server that answers every request with a page fresh for ten minutes and counts the
+/// requests by path; `/big` is 4 KiB.
+fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let Some(path) = request.split_whitespace().nth(1).map(str::to_string) else {
+                continue;
+            };
+            let body = if path == "/big" {
+                "x".repeat(4096)
+            } else {
+                "<html><body>page</body></html>".to_string()
+            };
+            log.lock().push(path);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    Ok((port, seen))
+}
+
+/// A request's cache mode and body limit hold in the network process too: a reload of a
+/// source view or of a page asks the server again although the page is fresh in the cache,
+/// and a source fetch over `net.document.max_bytes` is refused.
+fn engine_cache_mode() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let Ok((port, seen)) = serve_cacheable() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        for (key, value) in [
+            ("security.network_process", Setting::Bool(true)),
+            ("net.document.max_bytes", Setting::UInt(1024)),
+        ] {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+
+        let page = format!("http://127.0.0.1:{port}/page");
+        let mut next_token = 0;
+        let mut source = async |url: &str, reload: Option<bool>| -> Result<usize, String> {
+            next_token += 1;
+            let token = SourceToken(next_token);
+            tab.send(TabCommand::FetchSource {
+                url: url.to_string(),
+                token,
+                reload,
+            })
+            .await
+            .map_err(|e| format!("send: {e:?}"))?;
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = events.recv().await {
+                        if t == token {
+                            return result.map(|body| body.body.len());
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .map_err(|_| "no answer".to_string())?
+        };
+
+        let steps: [(&str, Option<bool>, usize); 4] = [
+            ("first look", None, 1),
+            ("second look, from the cache", None, 1),
+            ("reload", Some(false), 2),
+            ("reload ignoring the cache", Some(true), 3),
+        ];
+        for (what, reload, want) in steps {
+            if let Err(e) = source(&page, reload).await {
+                eprintln!("{what}: {e}");
+                return 1;
+            }
+            if asked("/page") != want {
+                eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
+                return 1;
+            }
+        }
+        match source(&format!("http://127.0.0.1:{port}/big"), None).await {
+            Err(_) => {}
+            Ok(len) => {
+                eprintln!("a {len}-byte source over the 1024-byte document limit was read whole");
+                return 1;
+            }
+        }
+        drop(source);
+
+        // The engine's own reload, the same way.
+        let before = asked("/page");
+        let finished = async |events: &mut tokio::sync::broadcast::Receiver<EngineEvent>| {
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) = events.recv().await
+                    {
+                        return;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .is_ok()
+        };
+        let mut events = engine.subscribe_events();
+        if tab.navigate(page.clone()).await.is_err() || !finished(&mut events).await {
+            eprintln!("the page did not load");
+            return 1;
+        }
+        // The source fetches left a fresh copy, which the navigation is answered from.
+        let cached = asked("/page");
+        if cached != before {
+            eprintln!("the navigation asked the server ({before} times before it, {cached} after)");
+            return 1;
+        }
+        if tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err() || !finished(&mut events).await {
+            eprintln!("the reload did not finish");
+            return 1;
+        }
+        if asked("/page") != cached + 1 {
+            eprintln!("a reload was answered from the cache (the server was asked {cached} times, as before it)");
+            return 1;
+        }
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        0
+    })
 }
 
 /// The wiring: with isolation on, does an ordinary navigation still resolve -
@@ -9185,6 +9541,225 @@ fn engine_net_events() -> i32 {
 
     drop(server);
     code
+}
+
+/// The `net.*` settings reach the fetchers in the network process: a navigation
+/// leaves it with the `User-Agent` the settings name, and a request timeout set
+/// there ends a request the server never answers. argv[2] picks the variant:
+/// `default` (nothing set: the compat UA), `empty` (`net.user_agent` set to ""),
+/// `custom` (a UA of its own) or `timeout` (`net.timeout.request_secs` of 1).
+fn engine_net_settings() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::{GosubEngine, LoadError};
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    // The network process reports a failure as text, so a timeout there arrives as `Other`
+    // with the timeout's message rather than as `Timeout`.
+    fn is_timeout(error: &LoadError) -> bool {
+        match error {
+            LoadError::Timeout { .. } => true,
+            LoadError::Other { message } => message.contains("timed out"),
+            _ => false,
+        }
+    }
+
+    const CUSTOM_UA: &str = "GosubHarness/1.0 (net-settings)";
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let (user_agent, expected_ua, hold) = match variant.as_str() {
+        "default" => (None, gosub_engine::net::default_user_agent(None), false),
+        "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
+        "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
+        "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        other => {
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            return 2;
+        }
+    };
+
+    // Records the `User-Agent` of each request; answers it, or with `hold`
+    // never does, for longer than the scenario waits.
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        eprintln!("the test server has no port");
+        return 1;
+    };
+    let seen: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let seen = Arc::clone(&seen_srv);
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let ua = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.trim().to_string())
+                    .unwrap_or_default();
+                seen.lock().push(ua);
+                if hold {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(BODY.as_bytes());
+            });
+        }
+    });
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let mut settings = vec![("security.network_process", Setting::Bool(true))];
+        if let Some(ua) = user_agent {
+            settings.push(("net.user_agent", Setting::String(ua.to_string())));
+        }
+        if hold {
+            settings.push(("net.timeout.request_secs", Setting::UInt(1)));
+        }
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+            eprintln!("navigate failed");
+            return 1;
+        }
+
+        // Well under the defaults: a held request that fails inside this was
+        // ended by the 1 s request timeout, not by sonar's 60 s one.
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return Ok(()),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => return Err(error),
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => {
+                        return Err(LoadError::Other {
+                            message: format!("event channel closed: {e}"),
+                        })
+                    }
+                }
+            }
+        })
+        .await;
+
+        let code = match (hold, outcome) {
+            (_, Err(_)) => {
+                eprintln!(
+                    "the navigation neither finished nor failed within {:?}",
+                    started.elapsed()
+                );
+                1
+            }
+            (false, Ok(Err(error))) => {
+                eprintln!("navigation failed: {error}");
+                1
+            }
+            (true, Ok(Ok(()))) => {
+                eprintln!("a request the server never answered finished");
+                1
+            }
+            (true, Ok(Err(error))) if is_timeout(&error) => {
+                println!("the held request timed out after {:?}: {error}", started.elapsed());
+                0
+            }
+            (true, Ok(Err(error))) => {
+                eprintln!("the held request failed, but not on its timeout: {error:?}");
+                1
+            }
+            (false, Ok(Ok(()))) => 0,
+        };
+
+        let seen = seen.lock().clone();
+        let code = if seen.is_empty() {
+            eprintln!("no request reached the server");
+            1
+        } else if let Some(ua) = seen.iter().find(|ua| **ua != expected_ua) {
+            eprintln!("a request left with User-Agent {ua:?}, expected {expected_ua:?}");
+            1
+        } else {
+            println!("{} request(s) with User-Agent {expected_ua:?}", seen.len());
+            code
+        };
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        code
+    })
 }
 
 /// A gopher navigation served from the network process: the menu streams to its page, a binary

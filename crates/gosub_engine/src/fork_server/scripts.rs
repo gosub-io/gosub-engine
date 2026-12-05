@@ -145,7 +145,7 @@ impl PageScripts {
         let reports = Arc::new(Mutex::new(Reports::default()));
         let console = Arc::clone(&reports);
         let limits = ScriptLimits {
-            heap_bytes: settings.heap_limit_mb.saturating_mul(1024 * 1024).min(MAX_HEAP_BYTES) as usize,
+            heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
             single_threaded: true,
         };
         let host = script::page_host(
@@ -274,7 +274,7 @@ pub(super) struct LoaderScripts(pub Arc<dyn ResourceLoader>);
 
 impl ScriptSource for LoaderScripts {
     fn fetch_blocking(&self, url: &str) -> Option<String> {
-        let (_, bytes) = self.0.fetch(url, ResourceKind::Script { blocking: true })?;
+        let bytes = self.0.fetch(url, ResourceKind::Script { blocking: true })?.bytes;
 
         Some(crate::engine::resource_pipeline::html::script_text(&bytes))
     }

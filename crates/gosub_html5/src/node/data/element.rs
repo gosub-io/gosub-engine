@@ -5,7 +5,7 @@ use crate::node::{HTML_NAMESPACE, MATHML_NAMESPACE, SVG_NAMESPACE};
 use core::fmt::{Debug, Formatter};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::node::NodeId;
-use indexmap::IndexSet;
+use gosub_shared::position_index::{PositionIndex, INDEX_FROM};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -13,17 +13,24 @@ use std::fmt;
 ///
 /// The attribute is the source of truth. `ElementData` rebuilds this list on every write to
 /// `class`, and its class methods write the attribute back, so the two cannot drift apart.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Most elements have a class or two, so the set is a plain `Vec` and a lookup scans it. Past
+/// `INDEX_FROM` classes it also keeps a hashed index, so parsing a long `class` attribute and
+/// matching selectors against it stay linear.
+#[derive(Clone, Default)]
 pub struct ClassListImpl {
-    classes: IndexSet<String>,
+    classes: Vec<String>,
+    index: Option<Box<PositionIndex>>,
 }
 
 impl gosub_shared::memory::HeapSize for ClassListImpl {
     fn heap_size(&self, walk: &mut gosub_shared::memory::Walk) {
-        // Each entry also keeps its hash, and the table an index for it.
-        walk.bytes(self.classes.capacity() * (size_of::<String>() + 2 * size_of::<usize>()));
+        walk.bytes(self.classes.capacity() * size_of::<String>());
         for class in &self.classes {
             class.heap_size(walk);
+        }
+        if let Some(index) = &self.index {
+            index.heap_size(walk);
         }
     }
 }
@@ -47,24 +54,116 @@ impl ClassListImpl {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.classes.contains(name)
+        self.position(name).is_some()
     }
 
     pub fn as_vec(&self) -> Vec<String> {
-        self.classes.iter().cloned().collect()
+        self.classes.clone()
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.find(&self.classes, name, String::as_str),
+            None => self.classes.iter().position(|class| class == name),
+        }
+    }
+
+    /// Appends `name` unless it is already there.
+    fn insert(&mut self, name: &str) {
+        let found = match &mut self.index {
+            Some(index) => index.find_or_reserve(&self.classes, name, String::as_str).is_some(),
+            None => self.classes.iter().any(|class| class == name),
+        };
+        if found {
+            return;
+        }
+        self.classes.push(name.to_owned());
+        if self.index.is_none() && self.classes.len() > INDEX_FROM {
+            self.index = Some(Box::new(PositionIndex::new(&self.classes, String::as_str)));
+        }
+    }
+
+    fn remove_at(&mut self, pos: usize) {
+        if let Some(index) = &mut self.index {
+            index.remove(&self.classes[pos], pos);
+        }
+        self.classes.remove(pos);
+    }
+
+    /// Removes `name`, keeping the order of the rest.
+    fn remove(&mut self, name: &str) {
+        if let Some(pos) = self.position(name) {
+            self.remove_at(pos);
+        }
+    }
+
+    /// The ordered set replace: whichever of `old` and `new` comes first becomes `new`, and
+    /// the other one goes. Returns false, and changes nothing, when `old` is not present.
+    fn replace(&mut self, old: &str, new: &str) -> bool {
+        let Some(old_pos) = self.position(old) else {
+            return false;
+        };
+        match self.position(new) {
+            Some(new_pos) if new_pos == old_pos => {}
+            Some(new_pos) if new_pos < old_pos => {
+                self.remove_at(old_pos);
+            }
+            new_pos => {
+                if let Some(new_pos) = new_pos {
+                    // After `old`, so removing it leaves `old_pos` where it was.
+                    self.remove_at(new_pos);
+                }
+                if let Some(index) = &mut self.index {
+                    index.forget(old, old_pos);
+                }
+                self.classes[old_pos] = new.to_owned();
+                if let Some(index) = &mut self.index {
+                    index.insert(&self.classes, old_pos, String::as_str);
+                }
+            }
+        }
+        true
     }
 
     /// The ordered set serializer: the tokens joined by a single space.
     fn serialize(&self) -> String {
-        self.iter().collect::<Vec<_>>().join(" ")
+        self.classes.join(" ")
+    }
+}
+
+impl PartialEq for ClassListImpl {
+    /// Set equality: the order of the classes does not count.
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|class| other.contains(class))
+    }
+}
+
+impl Debug for ClassListImpl {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        struct Classes<'a>(&'a [String]);
+        impl Debug for Classes<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                f.debug_set().entries(self.0).finish()
+            }
+        }
+        f.debug_struct("ClassListImpl")
+            .field("classes", &Classes(&self.classes))
+            .finish()
     }
 }
 
 impl From<&str> for ClassListImpl {
     /// The ordered set parser: split on ASCII whitespace, drop duplicates, keep first order.
     fn from(class_string: &str) -> Self {
-        let classes = class_string.split_ascii_whitespace().map(str::to_owned).collect();
-        ClassListImpl { classes }
+        let mut list = ClassListImpl {
+            classes: Vec::with_capacity(class_string.split_ascii_whitespace().count()),
+            index: None,
+        };
+        for class in class_string.split_ascii_whitespace() {
+            list.insert(class);
+        }
+        list.classes.shrink_to_fit();
+        list
     }
 }
 
@@ -174,9 +273,7 @@ impl ElementData {
         if !is_valid_token(class_name) {
             return;
         }
-        if !self.class_list.contains(class_name) {
-            self.class_list.classes.insert(class_name.to_owned());
-        }
+        self.class_list.insert(class_name);
         self.update_class_attribute();
     }
 
@@ -185,7 +282,7 @@ impl ElementData {
         if !is_valid_token(class_name) {
             return;
         }
-        self.class_list.classes.shift_remove(class_name);
+        self.class_list.remove(class_name);
         self.update_class_attribute();
     }
 
@@ -214,21 +311,8 @@ impl ElementData {
         if !is_valid_token(old) || !is_valid_token(new) {
             return false;
         }
-        let classes = &mut self.class_list.classes;
-        let Some(old_index) = classes.get_index_of(old) else {
+        if !self.class_list.replace(old, new) {
             return false;
-        };
-        // Whichever of `old` and `new` comes first becomes `new`; the other one goes.
-        match classes.get_index_of(new) {
-            Some(new_index) if new_index == old_index => {}
-            Some(new_index) if new_index < old_index => {
-                classes.shift_remove_index(old_index);
-            }
-            _ => {
-                classes.shift_remove(new);
-                classes.shift_remove_index(old_index);
-                classes.shift_insert(old_index, new.to_owned());
-            }
         }
         self.update_class_attribute();
         true
@@ -500,5 +584,49 @@ mod tests {
         assert_eq!(classes(&copy), ["x", "y"]);
         assert_eq!(class_attr(&copy), Some("x y"));
         assert!(e.classlist().is_empty());
+    }
+
+    #[test]
+    fn a_class_list_costs_one_string_per_class() {
+        use gosub_shared::memory::{HeapSize, Walk};
+        let list = ClassListImpl::from("a b a");
+        let mut walk = Walk::new();
+        list.heap_size(&mut walk);
+        assert_eq!(walk.owned(), 2 * size_of::<String>() + "a".len() + "b".len());
+    }
+
+    /// Past `INDEX_FROM` classes `contains` answers from the index; every change has to keep
+    /// it in step with the list.
+    #[test]
+    fn a_long_class_list_keeps_its_index_in_step() {
+        let names: Vec<String> = (0..INDEX_FROM + 4).map(|i| format!("c{i}")).collect();
+        let mut e = element(Some(&format!("{} c3", names.join(" "))));
+        assert!(e.classlist().index.is_some());
+        let check = |e: &ElementData| {
+            let list = classes(e);
+            for name in names.iter().map(String::as_str).chain(["new", "x", "y"]) {
+                assert_eq!(e.classlist().contains(name), list.iter().any(|c| c == name), "{name}");
+            }
+            assert_eq!(class_attr(e), Some(list.join(" ").as_str()));
+            assert_eq!(e.classlist().index.as_ref().map(|index| index.len()), Some(list.len()));
+        };
+        // The attribute keeps its duplicate until the first write.
+        assert_eq!(e.classlist().len(), INDEX_FROM + 4);
+        assert_eq!(classes(&e).iter().filter(|c| *c == "c3").count(), 1);
+
+        e.add_class("new");
+        check(&e);
+        e.remove_class("c0");
+        check(&e);
+        assert!(!e.toggle_class("c1", None));
+        check(&e);
+        // `new` absent, `new` after `old`, `new` before `old`, and `old` itself.
+        assert!(e.replace_class("c2", "x"));
+        assert!(e.replace_class("c4", "c9"));
+        assert!(e.replace_class("c12", "x"));
+        assert!(e.replace_class("c5", "c5"));
+        assert!(!e.replace_class("c0", "y"));
+        check(&e);
+        assert_eq!(classes(&e)[..4], ["x", "c3", "c9", "c5"]);
     }
 }

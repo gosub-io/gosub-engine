@@ -9,8 +9,8 @@ use std::pin::Pin;
 
 use gosub_js::{
     class_info, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
-    Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin,
-    Terminator, Thrown, Traced, Tracer, ValueKind,
+    ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope,
+    ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -264,6 +264,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         matches!(value, Val::Str(_)).then_some(value)
     }
 
+    fn class(&mut self, _object: Val) -> ObjectClass {
+        ObjectClass::Ordinary
+    }
+
     fn to_boolean(&mut self, value: Val) -> bool {
         match value {
             Val::Undefined | Val::Null => false,
@@ -347,7 +351,15 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(())
     }
 
+    fn keys(&mut self, _object: Val) -> JsResult<Val> {
+        self.new_array(&[])
+    }
+
     fn has(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
+        Ok(false)
+    }
+
+    fn has_own(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
         Ok(false)
     }
 

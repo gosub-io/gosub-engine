@@ -1,8 +1,8 @@
 # gosub_js_api
 
 Implementations of browser Web APIs for Gosub, written as plain Rust with no knowledge of
-any JavaScript engine — the `gosub_webinterop` macros are the intended path for exposing
-them into a script context.
+any JavaScript engine — the `gosub_js_macros` bindings expose them to a script context
+(`console` is bound in `src/console/binding.rs`).
 
 Currently exactly one API exists: **`console`**, per the
 [WHATWG console spec](https://console.spec.whatwg.org/).

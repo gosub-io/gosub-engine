@@ -41,24 +41,29 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let mut delegate = Delegate::None;
 
         match &current_token {
-            Token::Text { text: value, location } if current_token.is_mixed() => {
-                let tokens = self.split_mixed_token(value, *location);
+            Token::Text {
+                text: value,
+                location,
+                marks,
+            } if current_token.is_mixed() => {
+                let tokens = self.split_mixed_token(value, *location, marks);
                 self.tokenizer.insert_tokens_at_queue_start(tokens);
                 return;
             }
-            Token::Text { text: value, .. } if current_token.is_null() => {
-                self.null_parse_errors(value, loc, "null character not allowed in foreign content");
+            Token::Text { text: value, marks, .. } if current_token.is_null() => {
+                self.null_parse_errors(value, loc, marks, "null character not allowed in foreign content");
                 // A run of NULs arrives as one token; each NUL gets its own replacement
-                self.insert_text_element(&Token::Text {
+                self.insert_text_element(&mut Token::Text {
                     text: CHAR_REPLACEMENT.to_string().repeat(value.chars().count()),
                     location: loc,
+                    marks: Vec::new(),
                 });
             }
             Token::Text { .. } if current_token.is_empty_or_white() => {
-                self.insert_text_element(&current_token);
+                self.insert_text_element(&mut current_token);
             }
             Token::Text { .. } => {
-                self.insert_text_element(&current_token);
+                self.insert_text_element(&mut current_token);
 
                 self.frameset_ok = false;
             }

@@ -1,7 +1,7 @@
 //! The broker's side of image decoding: one throwaway process per image.
 
-use crate::decoder_process::protocol::{FromDecoder, ToDecoder, MAX_INTRINSIC_EDGE};
-use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, ImageDecoder, RasterImage};
+use crate::decoder_process::protocol::{FromDecoder, NaturalClaim, ToDecoder, MAX_INTRINSIC_EDGE};
+use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, ImageDecoder, NaturalSize, RasterImage};
 use std::time::{Duration, Instant};
 
 /// The argv role name the broker re-execs itself with.
@@ -114,6 +114,7 @@ struct Transfer {
     width: u32,
     height: u32,
     intrinsic: (u32, u32),
+    natural: Option<NaturalSize>,
     len: u64,
     buffer: Vec<u8>,
 }
@@ -173,6 +174,7 @@ fn exchange_within(
                 height,
                 intrinsic_width,
                 intrinsic_height,
+                natural,
                 len,
             } => {
                 if pending.is_some() {
@@ -204,10 +206,15 @@ fn exchange_within(
                         "implausible intrinsic size {intrinsic_width}x{intrinsic_height}"
                     )));
                 }
+                let natural = natural
+                    .map(natural_size)
+                    .transpose()
+                    .map_err(|claim| DecodeError::Failed(format!("implausible natural size {claim:?}")))?;
                 pending = Some(Transfer {
                     width,
                     height,
                     intrinsic: (intrinsic_width, intrinsic_height),
+                    natural,
                     len,
                     buffer: Vec::with_capacity(len as usize),
                 });
@@ -230,6 +237,7 @@ fn exchange_within(
                     width,
                     height,
                     intrinsic,
+                    natural,
                     len,
                     buffer,
                 }) = pending.take()
@@ -249,10 +257,29 @@ fn exchange_within(
                     height,
                     intrinsic_width: intrinsic.0,
                     intrinsic_height: intrinsic.1,
+                    natural,
                     rgba: bytes::Bytes::from(buffer),
                 }));
             }
         }
+    }
+}
+
+/// A natural size claim, checked like the intrinsic size: every value goes into layout.
+fn natural_size(claim: NaturalClaim) -> Result<NaturalSize, NaturalClaim> {
+    let edge = MAX_INTRINSIC_EDGE as f32;
+    let length_ok = |v: Option<f32>| v.is_none_or(|v| v.is_finite() && v > 0.0 && v <= edge);
+    let ratio_ok = claim
+        .ratio
+        .is_none_or(|r| r.is_finite() && (1.0 / edge..=edge).contains(&r));
+    if length_ok(claim.width) && length_ok(claim.height) && ratio_ok {
+        Ok(NaturalSize {
+            width: claim.width,
+            height: claim.height,
+            ratio: claim.ratio,
+        })
+    } else {
+        Err(claim)
     }
 }
 
@@ -275,6 +302,7 @@ mod tests {
                 height: 1,
                 intrinsic_width: 1,
                 intrinsic_height: 1,
+                natural: None,
                 len: 4,
             });
             // Silent, but still connected: a closed link would end the read early.
@@ -295,5 +323,78 @@ mod tests {
             "the exchange ran {took:?} past a 400ms bound"
         );
         decoder.join().unwrap();
+    }
+
+    /// A decoder that answers with a 1x1 raster carrying `natural`.
+    fn answer_with(natural: Option<NaturalClaim>) -> Result<Answer, DecodeError> {
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().expect("channel pair");
+        let decoder = std::thread::spawn(move || {
+            let mut link = gosub_ipc::Endpoint::from_channel(theirs).expect("endpoint");
+            let _ = link.recv::<ToDecoder>();
+            let _ = link.send(&FromDecoder::RasterHeader {
+                width: 1,
+                height: 1,
+                intrinsic_width: 24,
+                intrinsic_height: 24,
+                natural,
+                len: 4,
+            });
+            let _ = link.send(&FromDecoder::Chunk(vec![0; 4]));
+            let _ = link.send(&FromDecoder::RasterEnd);
+        });
+        let request = ToDecoder::Decode {
+            mime: None,
+            bytes: vec![0],
+        };
+        let answer = exchange_within(ours, request, Duration::from_secs(5));
+        decoder.join().unwrap();
+        answer
+    }
+
+    /// What an SVG left out of its size comes through with the pixels, so the broker does not
+    /// take the size the decoder rasterized at for one the SVG gave.
+    #[test]
+    fn a_natural_size_claim_comes_through() {
+        let claim = NaturalClaim {
+            width: None,
+            height: None,
+            ratio: Some(2.0),
+        };
+        let Ok(Answer::Raster(raster)) = answer_with(Some(claim)) else {
+            panic!("no raster");
+        };
+        let natural = NaturalSize {
+            width: None,
+            height: None,
+            ratio: Some(2.0),
+        };
+        assert_eq!(raster.natural, Some(natural));
+        assert!(matches!(
+            answer_with(None),
+            Ok(Answer::Raster(RasterImage { natural: None, .. }))
+        ));
+    }
+
+    /// The claim goes into layout, so it is bounded like the intrinsic size.
+    #[test]
+    fn an_implausible_natural_size_is_refused() {
+        let edge = MAX_INTRINSIC_EDGE as f32;
+        let claims = [
+            (Some(0.0), None, None),
+            (Some(-1.0), None, None),
+            (None, Some(edge * 2.0), None),
+            (Some(f32::NAN), None, None),
+            (None, None, Some(f32::INFINITY)),
+            (None, None, Some(0.0)),
+            (None, None, Some(edge * 2.0)),
+            (None, None, Some(1.0 / (edge * 2.0))),
+        ];
+        for (width, height, ratio) in claims {
+            let claim = NaturalClaim { width, height, ratio };
+            assert!(
+                matches!(answer_with(Some(claim)), Err(DecodeError::Failed(_))),
+                "{claim:?} was accepted"
+            );
+        }
     }
 }

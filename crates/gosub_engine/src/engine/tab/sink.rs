@@ -1,4 +1,5 @@
 use crate::engine::events::PendingDownload;
+use crate::engine::tab::history::{History, HistoryEntryId};
 use crate::engine::types::NavigationId;
 use crate::net::security::SecuritySlot;
 use parking_lot::RwLock;
@@ -31,6 +32,11 @@ pub struct TabSink {
     pub pending_downloads: RwLock<Vec<PendingDownload>>,
     /// Security state of what the tab shows; the fetch side writes to it too
     pub(crate) security: Arc<SecuritySlot>,
+    /// Session history as of its last change
+    pub(crate) history: RwLock<History>,
+    /// The history entry the shown document belongs to, and its scroll offset now. An
+    /// entry's own scroll is only written when the user leaves it.
+    pub(crate) scroll: RwLock<Option<(HistoryEntryId, (i32, i32))>>,
 }
 
 impl Default for TabSink {
@@ -53,6 +59,8 @@ impl TabSink {
             can_go_forward: AtomicBool::new(false),
             pending_downloads: RwLock::new(Vec::new()),
             security: Arc::new(SecuritySlot::default()),
+            history: RwLock::new(History::default()),
+            scroll: RwLock::new(None),
         }
     }
 
@@ -79,6 +87,14 @@ impl TabSink {
     }
     pub fn set_pending_downloads(&self, pending: Vec<PendingDownload>) {
         *self.pending_downloads.write() = pending;
+    }
+    pub(crate) fn set_history(&self, history: &History) {
+        *self.history.write() = history.clone();
+    }
+    pub(crate) fn set_scroll(&self, scroll: Option<(HistoryEntryId, (i32, i32))>) {
+        if *self.scroll.read() != scroll {
+            *self.scroll.write() = scroll;
+        }
     }
     pub fn set_history_flags(&self, back: bool, forward: bool) {
         self.can_go_back.store(back, Ordering::Relaxed);
