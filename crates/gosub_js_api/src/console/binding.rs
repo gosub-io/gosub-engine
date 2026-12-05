@@ -107,15 +107,23 @@ fn length<'s, R: Runtime>(s: &mut R::Scope<'s>, array: R::Object<'s>) -> JsResul
         .map_or(0, |length| length as u32))
 }
 
-/// `value` as `dir` and `table` show it, walked down to [`DEPTH`], at most
+/// `value` as `dir` shows it, walked down to [`DEPTH`], at most
 /// [`MAX_ENTRIES`] per array or object, and up to [`MAX_CALL_TEXT`] of text in all.
 /// Getters and proxy traps run.
 fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Inspected> {
-    inspect_only::<R>(s, value, None)
+    let mut walk = Walk::<R> {
+        ancestors: Vec::new(),
+        left: MAX_CALL_TEXT,
+        table: false,
+        columns: None,
+    };
+    walk.value(s, value, 0)
 }
 
-/// As [`inspect`], but a row (an entry of `value`) shows only the keys in `columns`, when
-/// given: the ones `table` leaves out take no part of the limits.
+/// `value` as `table` shows it: as [`inspect`], but the rows of an array are its own
+/// enumerable keys, as Node's `console.table` reads them (so a hole is no row), and a row (an
+/// entry of `value`) shows only the keys in `columns`, when given: the ones `table` leaves out
+/// take no part of the limits.
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
@@ -124,6 +132,7 @@ fn inspect_only<'s, R: Runtime>(
     let mut walk = Walk::<R> {
         ancestors: Vec::new(),
         left: MAX_CALL_TEXT,
+        table: true,
         columns: columns.map(|columns| columns.iter().map(String::as_str).collect()),
     };
     walk.value(s, value, 0)
@@ -134,6 +143,8 @@ struct Walk<'c, 's, R: Runtime> {
     ancestors: Vec<R::Value<'s>>,
     /// The text that may still be taken, in bytes.
     left: usize,
+    /// Whether the value is walked for `table`: the rows of an array are then its keys.
+    table: bool,
     /// The only keys a row shows, for `table` with `properties`.
     columns: Option<HashSet<&'c str>>,
 }
@@ -194,7 +205,7 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         }
 
         self.ancestors.push(value);
-        let inspected = if array {
+        let inspected = if array && !(self.table && depth == 0) {
             self.elements(s, object, depth)
         } else {
             self.properties(s, object, depth)

@@ -679,6 +679,18 @@ fn check_console_table<R: Runtime>() {
 | 1       |   |   | { y: 1 } |
 +---------+---+---+----------+",
             ),
+            // the rows of an array are its own enumerable keys, as Node reads them: a hole is
+            // no row, a named property is one
+            (
+                "(() => { const a = []; a[1000] = { x: 1 }; a.label = 'l'; console.table(a) })()",
+                "\
++---------+---+--------+
+| (index) | x | Values |
++---------+---+--------+
+| 1000    | 1 |        |
+| label   |   | 'l'    |
++---------+---+--------+",
+            ),
             (
                 "console.table([])",
                 "\
