@@ -4,9 +4,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
-use gosub_js_api::console::ConsoleObject;
+use gosub_js::{Args, Caught, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator};
+use gosub_js_api::console::{ConsoleObject, CUT, MAX_CALL_TEXT};
 use gosub_js_v8::V8;
 
 use crate::console::Lines;
@@ -471,6 +472,361 @@ fn check_console_time_log<R: Runtime>() {
     });
 }
 
+/// What `code` prints, one entry per call.
+fn printed<R: Runtime>(s: &mut R::Scope<'_>, lines: &Rc<RefCell<Vec<String>>>, code: &str) -> Vec<String> {
+    lines.borrow_mut().clear();
+    let code = format!("{code}, true");
+    assert!(yes::<R>(s, &code), "{code}");
+    lines.borrow().clone()
+}
+
+fn check_console_dir<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        let cases = [
+            ("console.dir({ x: 1, s: 'a' })", "{ x: 1, s: 'a' }"),
+            (
+                "console.dir([1, 'a', null, undefined, true, -1.5, 10n, Symbol('s')])",
+                "[ 1, 'a', null, undefined, true, -1.5, 10n, Symbol(s) ]",
+            ),
+            ("console.dir('a')", "'a'"),
+            ("console.dir(1)", "1"),
+            ("console.dir({})", "{}"),
+            ("console.dir([])", "[]"),
+            (
+                "console.dir({ a: { b: { c: { d: 1 } } }, e: [[[[1]]]] })",
+                "{ a: { b: { c: [Object] } }, e: [ [ [Array] ] ] }",
+            ),
+            (
+                "(() => { const o = { n: 1 }; o.self = o; o.list = [o]; console.dir(o) })()",
+                "{ n: 1, self: [Circular], list: [ [Circular] ] }",
+            ),
+            // the same object twice is no circle
+            ("(() => { const x = {}; console.dir({ a: x, b: [x] }) })()", "{ a: {}, b: [ {} ] }"),
+            (
+                "console.dir({ f() {}, g: () => 1, h: [function () {}], i: class K {} })",
+                "{ f: [Function: f], g: [Function: g], h: [ [Function (anonymous)] ], i: [Function: K] }",
+            ),
+            ("console.dir(function named() {})", "[Function: named]"),
+            ("console.dir({ 'a-b': 1, 2: 'x', $_: 3 })", "{ '2': 'x', 'a-b': 1, $_: 3 }"),
+            ("console.dir({ s: \"it's\", n: 'a\\nb' })", r#"{ s: "it's", n: 'a\nb' }"#),
+            // own enumerable string keys only; toString is not called
+            (
+                "console.dir(Object.assign(Object.create({ inherited: 1 }), { own: 2, [Symbol()]: 3, \
+                  toString() { throw new Error('no') } }))",
+                "{ own: 2, toString: [Function: toString] }",
+            ),
+            ("console.dir(new (class Foo { constructor() { this.a = 1 } })())", "{ a: 1 }"),
+            // getters run; one that throws, or a proxy trap that does, is empty text
+            ("console.dir({ get g() { return 2 } })", "{ g: 2 }"),
+            ("console.dir({ get bad() { throw new Error('no') }, ok: 1 })", "{ bad: , ok: 1 }"),
+            ("console.dir(new Proxy({}, { ownKeys() { throw new Error('no') } }))", "{}"),
+            (
+                "console.dir({ a: new Proxy({}, { get() { throw new Error('no') }, \
+                  ownKeys() { return ['k'] }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true } } }) })",
+                "{ a: { k:  } }",
+            ),
+            // built-ins by their slots, as Node shows them
+            ("console.dir(new Date(0))", "1970-01-01T00:00:00.000Z"),
+            ("console.dir(new Date(NaN))", "Invalid Date"),
+            ("console.dir(/re/g)", "/re/g"),
+            ("console.dir(new Number(5))", "[Number: 5]"),
+            ("console.dir(new String('s'))", "[String: 's']"),
+            ("console.dir(new Boolean(false))", "[Boolean: false]"),
+            ("console.dir(Object(10n))", "[BigInt: 10n]"),
+            ("console.dir(Object(Symbol('y')))", "[Symbol: Symbol(y)]"),
+            ("console.dir(new Map([[1, 2]]))", "Map(1) {}"),
+            ("console.dir(new Set([1, 2]))", "Set(2) {}"),
+            ("console.dir(Promise.resolve(1))", "Promise {}"),
+            (
+                "console.dir({ d: new Date(0), r: /x/, n: new Number(1) })",
+                "{ d: 1970-01-01T00:00:00.000Z, r: /x/, n: [Number: 1] }",
+            ),
+            // a valueOf that boxes again is not followed
+            (
+                "(() => { const n = new Number(1); n.valueOf = () => new Number(2); console.dir(n) })()",
+                "[Number: ]",
+            ),
+            // other built-ins with slots by their text
+            ("console.dir(new WeakMap())", "[object WeakMap]"),
+            ("console.dir(new Uint8Array([1, 2]))", "1,2"),
+            ("console.dir((function* () {})())", "[object Generator]"),
+            ("console.dir({ b: new ArrayBuffer(2) })", "{ b: [object ArrayBuffer] }"),
+            ("console.dir([-0, 0, -1])", "[ -0, 0, -1 ]"),
+            // a prototype or tag a page sets does not make a built-in
+            ("console.dir(Object.setPrototypeOf({ a: 1 }, Date.prototype))", "{ a: 1 }"),
+        ];
+        for (code, text) in cases {
+            let lines = printed::<R>(s, &lines, code);
+            assert_eq!(lines, [format!("[dir] {text}")], "{code}");
+        }
+
+        // an error by its stack
+        let error = printed::<R>(s, &lines, "console.dir({ e: new RangeError('boom') })");
+        assert!(error[0].starts_with("[dir] { e: RangeError: boom\n    at "), "{}", error[0]);
+        let error = printed::<R>(s, &lines, "(() => { const e = new Error('x'); e.stack = 5; console.dir(e) })()");
+        assert_eq!(error, ["[dir] Error: x"]);
+
+        // at most 100 entries of an array or object
+        let many = printed::<R>(s, &lines, "console.dir(new Array(150).fill(0))");
+        assert_eq!(many, [format!("[dir] [ {}, ... 50 more items ]", ["0"; 100].join(", "))]);
+        let many = printed::<R>(
+            s,
+            &lines,
+            "console.dir(Object.fromEntries(Array.from({ length: 101 }, (_, i) => ['k' + i, i])))",
+        );
+        assert!(many[0].ends_with(", k99: 99, ... 1 more item }"), "{}", many[0]);
+
+        // the walk takes about MAX_CALL_TEXT of text and marks where it stopped; the printer
+        // cuts what the quotes and commas add
+        let long = printed::<R>(s, &lines, "console.dir(new Array(100).fill('x'.repeat(1000)))");
+        assert!(long[0].len() <= "[dir] ".len() + MAX_CALL_TEXT, "{}", long[0].len());
+        assert!(long[0].ends_with(CUT));
+        let deep = printed::<R>(
+            s,
+            &lines,
+            "console.dir(Array.from({ length: 100 }, () => Array.from({ length: 100 }, () => new Array(100).fill(1))))",
+        );
+        assert!(deep[0].len() <= "[dir] ".len() + MAX_CALL_TEXT, "{}", deep[0].len());
+    });
+}
+
+fn check_console_table<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        let cases = [
+            (
+                "console.table([{ x: 1 }, { x: 2, y: 'b' }])",
+                "\
++---------+---+-----+
+| (index) | x | y   |
++---------+---+-----+
+| 0       | 1 |     |
+| 1       | 2 | 'b' |
++---------+---+-----+",
+            ),
+            (
+                "console.table({ a: 1, b: { c: [1, 2] } })",
+                "\
++---------+----------+--------+
+| (index) | c        | Values |
++---------+----------+--------+
+| a       |          | 1      |
+| b       | [ 1, 2 ] |        |
++---------+----------+--------+",
+            ),
+            (
+                "console.table([{ a: 1, b: 2 }, { a: 3 }], ['b'])",
+                "\
++---------+---+
+| (index) | b |
++---------+---+
+| 0       | 2 |
+| 1       |   |
++---------+---+",
+            ),
+            // the keys properties leaves out take no part of the limits: not the text...
+            (
+                "console.table([{ a: 'x'.repeat(65536), b: 2 }], ['b'])",
+                "\
++---------+---+
+| (index) | b |
++---------+---+
+| 0       | 2 |
++---------+---+",
+            ),
+            // ... nor the entries
+            (
+                "console.table([Object.fromEntries(Array.from({ length: 150 }, (_, k) => ['k' + k, k]))], ['k120'])",
+                "\
++---------+------+
+| (index) | k120 |
++---------+------+
+| 0       | 120  |
++---------+------+",
+            ),
+            // a row that is an array, also a sparse one of the longest length (a hole reads as
+            // undefined, as without properties)
+            (
+                "(() => { const a = []; a.length = 2 ** 32 - 1; a[200] = 7; \
+                   console.table([a, [1, 2, 3]], ['2', '200', '02']) })()",
+                "\
++---------+-----------+-----+----+
+| (index) | 2         | 200 | 02 |
++---------+-----------+-----+----+
+| 0       | undefined | 7   |    |
+| 1       | 3         |     |    |
++---------+-----------+-----+----+",
+            ),
+            // properties that are an object but no array are taken as none, until the
+            // iterator protocol can be followed
+            (
+                "console.table([{ a: 1, b: 2 }], new Set(['a']))",
+                "\
++---------+---+---+
+| (index) | a | b |
++---------+---+---+
+| 0       | 1 | 2 |
++---------+---+---+",
+            ),
+            (
+                "console.table([[1, 2], { o: { y: 1 } }])",
+                "\
++---------+---+---+----------+
+| (index) | 0 | 1 | o        |
++---------+---+---+----------+
+| 0       | 1 | 2 |          |
+| 1       |   |   | { y: 1 } |
++---------+---+---+----------+",
+            ),
+            (
+                "console.table([])",
+                "\
++---------+
+| (index) |
++---------+
++---------+",
+            ),
+            // a row is one line
+            (
+                "console.table({ 'a\\nb': 1 })",
+                r"+---------+--------+
+| (index) | Values |
++---------+--------+
+| a\nb    | 1      |
++---------+--------+",
+            ),
+            // no table: logged as `log` would
+            ("console.table(1)", "1"),
+            ("console.table('s')", "s"),
+            ("console.table(null)", "null"),
+            ("console.table(function f() {})", "function f() {}"),
+            ("console.table(Symbol('t'))", "Symbol(t)"),
+            // a built-in that is no plain object or array is logged too
+            ("console.table(new Error('boom'))", "Error: boom"),
+            ("console.table(new Map([[1, 2]]))", "[object Map]"),
+            ("console.table(/re/)", "/re/"),
+            ("console.table(new Uint8Array([1, 2]))", "1,2"),
+            // properties: an array's elements as DOMStrings
+            (
+                "console.table([{ 1: 'a', b: 2 }], [1, { toString() { return 'b' } }])",
+                "\
++---------+-----+---+
+| (index) | 1   | b |
++---------+-----+---+
+| 0       | 'a' | 2 |
++---------+-----+---+",
+            ),
+            (
+                "console.table([{ a: 1 }], undefined)",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+        ];
+        for (code, text) in cases {
+            let lines = printed::<R>(s, &lines, code);
+            assert_eq!(lines, [format!("[log] {text}")], "{code}");
+        }
+
+        // properties is a sequence<DOMString>: converted before anything prints, as WebIDL does
+        lines.borrow_mut().clear();
+        throws!(
+            s,
+            "console.table([{ a: 1 }], 'a')" => "TypeError: console.table: argument 2 is not a sequence",
+            "console.table(1, null)" => "TypeError: console.table: argument 2 is not a sequence",
+            "console.table([{ a: 1 }], [Symbol('q')])" => "TypeError: Cannot convert a Symbol value to a string",
+            "console.table([{ a: 1 }], [{ toString() { throw new RangeError('no') } }])" => "RangeError: no",
+        );
+        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+
+        // wide columns, from the data or from properties: the header, a row and the count fit
+        for code in [
+            "console.table([Object.fromEntries(Array.from({ length: 100 }, (_, c) => ['k'.repeat(200) + c, 1]))])",
+            "console.table([Object.fromEntries(Array.from({ length: 100 }, (_, c) => ['\\u{1F600}'.repeat(150) + c, 1]))])",
+            "console.table([{ a: 1 }], ['a', ...Array.from({ length: 99 }, (_, c) => '\\u{1F600}'.repeat(300) + c)])",
+        ] {
+            let wide = printed::<R>(s, &lines, code);
+            assert!(wide[0].len() <= "[log] ".len() + MAX_CALL_TEXT, "{code}: {}", wide[0].len());
+            assert!(wide[0].contains("\n| 0 ") && wide[0].contains("more columns"), "{code}");
+            assert!(!wide[0].ends_with(CUT), "{code}");
+        }
+        // a property text is held at most MAX_CALL_TEXT long, so two that differ only past it
+        // are one column; the same text twice is one column too
+        let long = printed::<R>(
+            s,
+            &lines,
+            "console.table([{ a: 1 }], ['a', ...new Array(98).fill('x'.repeat(1 << 20)), \
+               'x'.repeat(65536) + 'a', 'x'.repeat(65536) + 'b'])",
+        );
+        let header = long[0].lines().nth(1).unwrap_or_default();
+        assert_eq!(header.matches(" | ").count(), 2, "{header}");
+        assert!(header.starts_with("| (index) | a | xxx") && header.ends_with(&format!("{CUT} |")), "{header}");
+
+        // a long cell is cut where the table is built, not by the printer: the other rows stay
+        let long = printed::<R>(
+            s,
+            &lines,
+            "console.table(Array.from({ length: 100 }, (_, r) => r ? { a: r } : { a: 'x'.repeat(60000) }))",
+        );
+        assert!(long[0].len() <= "[log] ".len() + MAX_CALL_TEXT, "{}", long[0].len());
+        assert!(
+            !long[0].ends_with(CUT) && long[0].contains("| 99      | 99 "),
+            "{}",
+            long[0]
+        );
+        // 100 rows of 100 keys each: whole rows, the rest counted
+        let wide = printed::<R>(
+            s,
+            &lines,
+            "console.table(Array.from({ length: 100 }, (_, r) => \
+               Object.fromEntries(Array.from({ length: 100 }, (_, c) => ['k' + r + '_' + c, c]))))",
+        );
+        assert!(wide[0].len() <= "[log] ".len() + MAX_CALL_TEXT, "{}", wide[0].len());
+        let tail = &wide[0][wide[0].len() - 40..];
+        assert!(tail.contains("more rows") && tail.ends_with("more columns"), "{tail}");
+    });
+}
+
+/// Set once the getter of `check_console_dir_passes_a_termination_on` runs.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn started<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    STARTED.store(true, Ordering::SeqCst);
+    Ok(s.undefined())
+}
+
+fn check_console_dir_passes_a_termination_on<R: Runtime>() {
+    let mut realm = realm::<R>();
+    let terminator = realm.terminator();
+    // the request comes once the getter runs: made before, it ends the script before the
+    // console is reached. False when the getter did not start within a few seconds.
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        terminator.terminate() && STARTED.load(Ordering::SeqCst)
+    });
+    realm.enter(|s| {
+        let lines = console::<R>(s);
+        let Ok(function) = s.new_function("started", 0, started::<R>) else {
+            panic!("no function");
+        };
+        put::<R>(s, "started", function.into());
+        let code = "console.dir({ get spin() { started(); for (;;) {} } }), console.log('after')";
+        assert!(matches!(
+            s.try_catch(|s| s.evaluate(code, &origin())),
+            Err(Caught::Terminated(_))
+        ));
+        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+    });
+    assert!(matches!(stopper.join(), Ok(true)));
+}
+
 #[test]
 fn v8_inheritance_and_constants() {
     check_inheritance::<V8>();
@@ -529,4 +885,19 @@ fn v8_console_data_is_per_realm() {
 #[test]
 fn v8_console_time_log_takes_the_timer_before_the_data() {
     check_console_time_log::<V8>();
+}
+
+#[test]
+fn v8_console_dir_shows_the_properties_of_its_item() {
+    check_console_dir::<V8>();
+}
+
+#[test]
+fn v8_console_table_shows_a_table() {
+    check_console_table::<V8>();
+}
+
+#[test]
+fn v8_console_dir_passes_a_termination_on() {
+    check_console_dir_passes_a_termination_on::<V8>();
 }

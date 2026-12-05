@@ -2,8 +2,9 @@ use std::pin::Pin;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
-    Caught, Class, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ProcessOptions, PropertyFlags, RawArgs,
-    Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
+    Caught, Class, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
+    PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Traced,
+    Tracer, ValueKind,
 };
 use crate::{FromJs, IntoJs};
 
@@ -167,6 +168,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn as_string(&mut self, _: Handle) -> Option<Handle> {
         unused!()
     }
+    fn class(&mut self, _: Handle) -> ObjectClass {
+        unused!()
+    }
     fn to_boolean(&mut self, value: Handle) -> bool {
         match value {
             Handle::Undefined | Handle::Null => false,
@@ -210,6 +214,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn set_index(&mut self, _: Handle, _: u32, _: Handle) -> JsResult<()> {
+        unused!()
+    }
+    fn keys(&mut self, _: Handle) -> JsResult<Handle> {
         unused!()
     }
     fn has(&mut self, _: Handle, _: &str) -> JsResult<bool> {

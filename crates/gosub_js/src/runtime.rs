@@ -128,6 +128,33 @@ pub enum ValueKind {
     Object,
 }
 
+/// The built-in an object is, by its internal slots: not by its prototype or
+/// `Symbol.toStringTag`, which a page can change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObjectClass {
+    /// None of the others: a plain object, a class instance, a function, ...
+    Ordinary,
+    /// An array. A proxy for one is not.
+    Array,
+    Error,
+    /// A date, with its time value: milliseconds since the epoch, NaN for an invalid date.
+    Date(f64),
+    RegExp,
+    /// A `Number`, `String`, `Boolean`, `BigInt` or `Symbol` object, with the kind of the
+    /// primitive it holds.
+    Boxed(ValueKind),
+    Map {
+        size: usize,
+    },
+    Set {
+        size: usize,
+    },
+    Promise,
+    /// Any other built-in with internal slots (a typed array, an `ArrayBuffer`, a `WeakMap`,
+    /// a generator, ...): its keys say little about it.
+    Other,
+}
+
 /// A scope of a realm. Everything that touches JS goes through one.
 ///
 /// A scope is never made directly: [`Realm::enter`] gives one, a native receives one, and
@@ -156,6 +183,8 @@ pub trait Scope<'s, R: Runtime> {
     fn as_object(&mut self, value: R::Value<'s>) -> Option<R::Object<'s>>;
     fn as_function(&mut self, value: R::Value<'s>) -> Option<R::Function<'s>>;
     fn as_string(&mut self, value: R::Value<'s>) -> Option<R::String<'s>>;
+    /// Which built-in `object` is. Never runs JS.
+    fn class(&mut self, object: R::Object<'s>) -> ObjectClass;
 
     /// ECMAScript ToBoolean. Never runs JS.
     fn to_boolean(&mut self, value: R::Value<'s>) -> bool;
@@ -181,6 +210,9 @@ pub trait Scope<'s, R: Runtime> {
     fn set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<()>;
     fn get_index(&mut self, object: R::Object<'s>, index: u32) -> JsResult<R::Value<'s>>;
     fn set_index(&mut self, object: R::Object<'s>, index: u32, value: R::Value<'s>) -> JsResult<()>;
+    /// `Object.keys(object)`: an array of its own enumerable string keys. A proxy's traps
+    /// run, so it can throw.
+    fn keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
     /// `key in object`.
     fn has(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
     /// `delete object[key]`; false when the property could not be deleted.

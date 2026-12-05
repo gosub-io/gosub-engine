@@ -9,7 +9,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use gosub_interface::script::ConsoleLevel;
-use gosub_js_api::console::{Console, LogLevel, Printer};
+use gosub_js_api::console::{Console, Inspected, LogLevel, Printer};
 use gosub_shared::types::Result;
 use gosub_webexecutor::js::{
     VariadicArgsInternal, WebContext, WebFunctionCallBackVariadic, WebFunctionVariadic, WebObject, WebRuntime, WebValue,
@@ -85,16 +85,17 @@ const METHODS: &[(&str, Method)] = &[
     ("error", |console, args| console.error(&displays(args))),
     ("info", |console, args| console.info(&displays(args))),
     ("log", |console, args| console.log(&displays(args))),
+    // `gosub_webexecutor` cannot list an object's keys, so `table` and `dir` get the text
     ("table", |console, args| {
         if let Some(data) = args.first() {
-            console.table(data.text.clone(), &[]);
+            console.table(&Inspected::Primitive(data.text.clone()), None);
         }
     }),
     ("trace", |console, args| console.trace(&displays(args))),
     ("warn", |console, args| console.warn(&displays(args))),
     ("dir", |console, args| {
         if let Some(item) = args.first() {
-            console.dir(&item.text, &[]);
+            console.dir(&Inspected::Primitive(item.text.clone()), &[]);
         }
     }),
     ("dirxml", |console, args| console.dirxml(&displays(args))),

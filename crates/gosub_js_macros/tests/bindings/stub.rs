@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, Position,
-    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope, ScriptOrigin, Terminator,
-    Thrown, Traced, Tracer, ValueKind,
+    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
+    ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope,
+    ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -259,6 +259,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         matches!(value, Val::Str(_)).then_some(value)
     }
 
+    fn class(&mut self, _object: Val) -> ObjectClass {
+        ObjectClass::Ordinary
+    }
+
     fn to_boolean(&mut self, value: Val) -> bool {
         match value {
             Val::Undefined | Val::Null => false,
@@ -336,6 +340,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn set_index(&mut self, _object: Val, _index: u32, _value: Val) -> JsResult<()> {
         Ok(())
+    }
+
+    fn keys(&mut self, _object: Val) -> JsResult<Val> {
+        self.new_array(&[])
     }
 
     fn has(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
