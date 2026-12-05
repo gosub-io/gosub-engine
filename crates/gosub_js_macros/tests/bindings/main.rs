@@ -14,10 +14,10 @@ use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Class, Constant, Constructor, ErrorKind, JsResult, Member, MemberFlags, NativeFn, Runtime, Scope,
-    Traced,
+    class_info, Class, Constant, Constructor, ErrorKind, JsResult, Member, MemberFlags, Namespace, NativeFn, Runtime,
+    Scope, Traced,
 };
-use gosub_js_macros::{interface, Trace};
+use gosub_js_macros::{interface, namespace, Trace};
 
 use stub::{Stub, StubScope, Val};
 
@@ -935,4 +935,73 @@ fn same_object_keeps_what_a_nested_read_cached() {
     assert!(matches!(inner, Some(Val::Obj(_))));
     assert_eq!(outer, inner);
     assert_eq!(s.call_native(get, probe, &[], false).ok(), inner);
+}
+
+/// The data of the namespace `tally`, which is not the namespace type.
+#[derive(Trace)]
+pub struct TallyData {
+    count: Cell<u32>,
+}
+
+pub struct Tally;
+
+// namespace tally {
+//   const unsigned long STEP = 2;
+//   readonly attribute unsigned long count;
+//   unsigned long add(optional unsigned long by = 2);
+// };
+#[namespace(name = "tally", data = TallyData)]
+impl Tally {
+    #[constant]
+    pub const STEP: u32 = 2;
+
+    #[attribute(readonly)]
+    fn count(this: &TallyData) -> u32 {
+        this.count.get()
+    }
+
+    #[operation]
+    fn add(this: &TallyData, #[optional(default = Self::STEP)] by: u32) -> u32 {
+        this.count.set(this.count.get() + by);
+        this.count.get()
+    }
+}
+
+pub fn tally_data() -> TallyData {
+    TallyData { count: Cell::new(0) }
+}
+
+#[test]
+fn namespace_tables_say_what_the_idl_says() {
+    assert_eq!(<Tally as Namespace<Stub>>::NAME, "tally");
+    let members = <Tally as Namespace<Stub>>::MEMBERS;
+    assert_eq!(names(members), ["count", "add", "STEP"]);
+    assert_eq!(operation(members, "add").0, 0);
+    assert!(attribute(members, "count").1.is_none());
+    match find(members, "STEP") {
+        Member::Constant { value, .. } => assert_eq!(*value, Constant::Number(2.0)),
+        _ => panic!("STEP is not a constant"),
+    }
+}
+
+#[test]
+fn namespace_members_take_the_realm_data_whatever_the_receiver() {
+    let mut s = StubScope::new();
+    let members = <Tally as Namespace<Stub>>::MEMBERS;
+    let (_, add, _) = operation(members, "add");
+    let (count, _, _) = attribute(members, "count");
+    assert!(s.call_native(add, Val::Undefined, &[], false).is_err());
+    assert_eq!(
+        s.error_message(),
+        Some("tally: the namespace is not set up in this realm")
+    );
+
+    let Ok(tally) = s.new_namespace::<Tally>(tally_data()) else {
+        panic!("no tally");
+    };
+    let e = element(&mut s, "div");
+    assert!(matches!(s.call_native(add, Val::Undefined, &[], false), Ok(Val::Num(n)) if n == 2.0));
+    assert!(matches!(s.call_native(add, e, &[Val::Num(3.0)], false), Ok(Val::Num(n)) if n == 5.0));
+    assert!(matches!(s.call_native(count, Val::Null, &[], false), Ok(Val::Num(n)) if n == 5.0));
+    assert!(matches!(s.call_native(count, tally, &[], false), Ok(Val::Num(n)) if n == 5.0));
 }

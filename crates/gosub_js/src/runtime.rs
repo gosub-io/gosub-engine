@@ -33,6 +33,7 @@ use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
 use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
 use crate::gc::{Root, Traced, Tracer};
+use crate::namespace::Namespace;
 use crate::native::{NativeFn, RawArgs};
 
 /// A JavaScript engine, as a family of types. Implemented by a marker type per engine
@@ -273,6 +274,26 @@ pub trait Scope<'s, R: Runtime> {
     /// The constructor of class `C` in this realm (the interface object), for the host to
     /// put on the global: `Node`, `Element`, ...
     fn constructor<C: Class<R>>(&mut self) -> JsResult<R::Function<'s>>;
+
+    /// The namespace object of `N` in this realm, for the host to put on the global
+    /// (`console`). The realm keeps `data` until it is dropped, for the namespace's
+    /// operations to reach with [`Scope::namespace`]. Once per realm: a second call throws a
+    /// `TypeError` and drops its `data`.
+    ///
+    /// Engines: make the object as WebIDL's "create a namespace object" does: an ordinary
+    /// object whose prototype is `Object.prototype` (or, with
+    /// [`Namespace::EMPTY_PROTOTYPE`](crate::Namespace::EMPTY_PROTOTYPE), a new empty object
+    /// whose prototype is `Object.prototype`), with the members as own properties,
+    /// operations that are not constructors and check no receiver, and a `@@toStringTag` of
+    /// [`Namespace::NAME`](crate::Namespace::NAME). Trace the data as an instance's, and keep
+    /// it reachable for the realm's life, also when no script can reach the object. Refuse
+    /// (with a `TypeError`) a member with a setter or flagged `unforgeable`.
+    fn new_namespace<N: Namespace<R>>(&mut self, data: N::Data) -> JsResult<R::Object<'s>>;
+    /// The data of namespace `N` in this realm; `None` before [`Scope::new_namespace`].
+    ///
+    /// The reference is good for `'s`: the realm keeps the data at one address until it is
+    /// dropped.
+    fn namespace<N: Namespace<R>>(&mut self) -> Option<&'s N::Data>;
 
     /// Puts `value` (or nothing) in a traced slot. The slot belongs to native data that
     /// reports it from [`Trace::trace`](crate::Trace::trace), as

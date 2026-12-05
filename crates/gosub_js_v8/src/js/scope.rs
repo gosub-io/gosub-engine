@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Caught, Class, Ended, ErrorKind, JsResult, NativeFn, Position, PropertyFlags, Root, Scope as _, ScriptKind,
-    ScriptOrigin, Thrown, Traced, ValueKind,
+    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, Position, PropertyFlags, Root, Scope as _,
+    ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
 };
 use v8::Local;
 
@@ -434,6 +434,14 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
 
     fn constructor<C: Class<V8>>(&mut self) -> JsResult<Local<'s, v8::Function>> {
         class::constructor::<C>(self)
+    }
+
+    fn new_namespace<N: Namespace<V8>>(&mut self, data: N::Data) -> JsResult<Local<'s, v8::Object>> {
+        class::new_namespace::<N>(self, data)
+    }
+
+    fn namespace<N: Namespace<V8>>(&mut self) -> Option<&'s N::Data> {
+        class::namespace::<N>(self)
     }
 
     fn store(&mut self, slot: Pin<&Traced<V8>>, value: Option<Local<'s, v8::Value>>) {

@@ -1,10 +1,9 @@
 //! The `console` object, bound with `gosub_js_macros`.
 //!
-//! WebIDL makes `console` a namespace: functions on a plain object, callable detached.
-//! `gosub_js` has neither namespaces nor per-realm data yet, so the state comes in through
-//! the receiver: the host puts one instance of the interface `console` on the global.
-//! Open: a detached call, `const log = console.log; log("x")`, throws `Illegal invocation`
-//! where a browser logs.
+//! WebIDL makes `console` a namespace: functions on a plain object, callable detached
+//! (`const log = console.log; log("x")`). The host makes it once per realm with
+//! `Scope::new_namespace`, which keeps the [`ConsoleObject`] the functions print through.
+//! Its prototype is an empty object, as the Console Standard asks (section 1).
 //!
 //! The spec's `any... data` is printed as text, as `String(value)` gives it, and a console
 //! call does not throw for its data: a symbol prints as `Symbol(description)`, and a value
@@ -17,7 +16,7 @@ use std::convert::Infallible;
 use std::fmt;
 
 use gosub_js::{Caught, JsResult, Runtime, Scope, Thrown, ValueKind};
-use gosub_js_macros::{interface, Trace};
+use gosub_js_macros::{namespace, Trace};
 
 use super::{Console, LogLevel, Printer};
 
@@ -187,7 +186,7 @@ fn text_len(value: &dyn fmt::Display) -> usize {
     len.0
 }
 
-#[interface(name = "console")]
+#[namespace(name = "console", empty_prototype)]
 impl ConsoleObject {
     #[operation]
     fn assert<'s, R: Runtime>(

@@ -1,4 +1,4 @@
-//! The `Class` impl and the natives of an [`Interface`].
+//! The `Class` impl, or the `Namespace` impl, and the natives of an [`Interface`].
 //!
 //! Everything generated sits in a `const _: () = { ... };` next to the block: the natives
 //! are private to it, and no name of the user's module is shadowed. Paths into `gosub_js`
@@ -12,7 +12,7 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Attribute, Ident};
 
-use crate::parse::{Handle, Interface, JsArg, Member, Method, Mode, Param, Receiver};
+use crate::parse::{Definition, Handle, Interface, JsArg, Member, Method, Mode, Param, Receiver};
 
 pub(crate) fn generate(interface: &Interface) -> TokenStream {
     let ty = &interface.ty;
@@ -210,8 +210,27 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                     ::gosub_js::MemberFlags { unforgeable: true, ..::gosub_js::MemberFlags::NONE };
             }
         });
-    let receiver = interface.has_receiver().then(|| {
-        quote! {
+    let receiver = interface.has_receiver().then(|| match interface.definition {
+        // a namespace's members have no receiver: their data is the realm's
+        Definition::Namespace => {
+            let message = format!("{name}: the namespace is not set up in this realm");
+            quote! {
+                // dead where the members are configured out
+                #[allow(dead_code)]
+                fn receiver<'s, R: ::gosub_js::Runtime>(
+                    s: &mut R::Scope<'s>,
+                    _args: &::gosub_js::Args<'s, R>,
+                ) -> ::gosub_js::JsResult<&'s <#ty as ::gosub_js::Namespace<R>>::Data> {
+                    match s.namespace::<#ty>() {
+                        ::core::option::Option::Some(data) => ::core::result::Result::Ok(data),
+                        ::core::option::Option::None => ::core::result::Result::Err(
+                            s.throw_error(::gosub_js::ErrorKind::TypeError, #message),
+                        ),
+                    }
+                }
+            }
+        }
+        Definition::Interface => quote! {
             // dead where the regular members are configured out
             #[allow(dead_code)]
             fn receiver<'s, R: ::gosub_js::Runtime>(
@@ -226,7 +245,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                     ),
                 }
             }
-        }
+        },
     });
 
     let defaults = (!defaults.is_empty()).then(|| {
@@ -246,6 +265,33 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
         }
     });
 
+    // parse leaves a namespace no parent, constructor or statics
+    let definition = match interface.definition {
+        Definition::Interface => quote! {
+            impl<R: ::gosub_js::Runtime> ::gosub_js::Class<R> for #ty {
+                type Data = #data;
+                const NAME: &'static str = #name;
+                #parent
+                #(#constructors)*
+                #members
+                #statics
+            }
+        },
+        Definition::Namespace => {
+            let empty_prototype = interface
+                .empty_prototype
+                .then(|| quote! { const EMPTY_PROTOTYPE: bool = true; });
+            quote! {
+                impl<R: ::gosub_js::Runtime> ::gosub_js::Namespace<R> for #ty {
+                    type Data = #data;
+                    const NAME: &'static str = #name;
+                    #members
+                    #empty_prototype
+                }
+            }
+        }
+    };
+
     quote! {
         #defaults
         #(#clashes)*
@@ -255,14 +301,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
             #[allow(unused_imports)]
             use ::gosub_js::Scope as _;
 
-            impl<R: ::gosub_js::Runtime> ::gosub_js::Class<R> for #ty {
-                type Data = #data;
-                const NAME: &'static str = #name;
-                #parent
-                #(#constructors)*
-                #members
-                #statics
-            }
+            #definition
 
             #unforgeable
             #same_data
