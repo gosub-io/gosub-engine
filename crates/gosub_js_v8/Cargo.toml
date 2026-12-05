@@ -1,0 +1,39 @@
+[package]
+name = "gosub_js_v8"
+version = "0.1.2"
+edition = "2021"
+authors = ["Gosub Community <info@gosub.io>"]
+license = "MIT"
+description = "V8 bindings for Gosub"
+
+[dependencies]
+log = { workspace = true }
+gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
+v8 = "152.2.0"
+getrandom = { workspace = true }
+
+[dev-dependencies]
+# path only: gosub_js_macros has this crate as a dev-dependency, and cargo drops a
+# dev-dependency without a version when publishing
+gosub_js_macros = { path = "../gosub_js_macros" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gosub_sandbox = { version = "0.1.0", registry = "gosub", path = "../gosub_sandbox" }
+
+[[test]]
+name = "sandboxed_jitless"
+harness = false
+
+# Mirrors the workspace lints, except unsafe_code: this is an FFI binding crate
+# around the V8 C++ API, where unsafe is inherent to nearly every operation.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+mod_module_files = "deny"

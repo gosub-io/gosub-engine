@@ -46,14 +46,14 @@ descriptions say what they should cover so we can decide what to write next.
 - [Lattice table layout](lattice.md) — `gosub_lattice`: the CSS table algorithm that works
   in conjunction with Taffy via the `TableTree` adapter (grid geometry by lattice, cell
   contents by the host engine).
-- [JavaScript stack](javascript.md) — the five scripting crates (`webexecutor` abstraction,
-  V8 bindings, proc-macro glue, web APIs, event loop) and their built-but-not-wired status.
+- [JavaScript stack](javascript.md) — the scripting crates (`gosub_js` traits, V8
+  bindings, binding macros, the page's host, web APIs, event loop) and what is wired.
 - [WPT quickstart](wpt-quickstart.md) — clone to a fixed test in about ten minutes; the
   fastest route to a first contribution.
-- [Web-platform-tests](wpt.md) — the two WPT harnesses: `testharness.js` suites driven
-  through the test-only `gosub_domjs` bindings, and reftests rendered and pixel-compared
-  through `gosub-screenshot`. Which parts of the corpus each can run, where the numbers
-  stand, and what CI does with them.
+- [Web-platform-tests](wpt.md) — the two WPT harnesses: `testharness.js` suites driven through
+  the test-only `gosub_js_rquickjs_dom` bindings, and reftests rendered and pixel-compared
+  through `gosub-screenshot`. Which parts of the corpus each can run, where the numbers stand,
+  and what CI does with them.
 - [Fonts](fonts.md) — the two font backend families: *font systems* (measure text for
   layout) vs *text rasterizers* (draw glyphs), and how one shared font collection keeps
   them consistent.

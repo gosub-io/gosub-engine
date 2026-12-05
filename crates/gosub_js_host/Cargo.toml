@@ -1,0 +1,22 @@
+[package]
+name = "gosub_js_host"
+version = "0.1.0"
+edition = "2021"
+authors = ["Gosub Community <info@gosub.io>"]
+license = "MIT"
+description = "The page script host: a ScriptHost generic over a gosub_js runtime, and the thread it runs on"
+
+[dependencies]
+gosub_interface = { version = "0.1.2", registry = "gosub", path = "../gosub_interface" }
+gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
+gosub_js_api = { version = "0.1.1", registry = "gosub", path = "../gosub_js_api" }
+parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+# path only, as in gosub_js_macros: a neutral crate is tested on the one engine there is
+gosub_js_v8 = { path = "../gosub_js_v8" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

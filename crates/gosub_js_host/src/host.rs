@@ -1,0 +1,761 @@
+//! The page's script host on a `gosub_js` runtime.
+
+use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
+use gosub_js::{
+    Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
+};
+
+use crate::console::{self, ConsoleSink};
+use crate::thread::unavailable;
+
+/// Limits for the host of one page.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptLimits {
+    /// Heap size in bytes at which a script is ended.
+    pub heap_bytes: usize,
+    /// The engine starts no thread of its own. For a renderer process, which may not
+    /// start any. Decided by the first host of the process.
+    pub single_threaded: bool,
+}
+
+/// A page's [`ScriptHost`] on the runtime `R`: one realm, with `console` on its global.
+pub struct JsHost<R: Runtime> {
+    realm: R::Realm,
+    /// `JSON.stringify` as the realm started with it, for a script's value: a page can
+    /// replace the global one.
+    stringify: Root<R>,
+}
+
+impl<R: Runtime> JsHost<R> {
+    /// A host whose console output goes to `sink`.
+    pub fn new(limits: ScriptLimits, sink: ConsoleSink) -> Result<Self, ScriptError> {
+        // Interpreter only: no executable memory, which a sandboxed renderer may not map.
+        // The first initialization in a process decides, and this is the only one.
+        R::init(&ProcessOptions {
+            jitless: true,
+            single_threaded: limits.single_threaded,
+            ..Default::default()
+        });
+
+        let mut realm = R::Realm::new(&RealmOptions {
+            heap_limit: Some(limits.heap_bytes),
+        })
+        .map_err(|e| unavailable(&format!("no realm: {e}")))?;
+
+        let stringify = realm.enter(|s| {
+            s.try_catch(|s| console::install::<R>(s, sink))
+                .map_err(|e| unavailable(&format!("no console: {}", caught_text::<R>(e))))?;
+            s.try_catch(|s| json_stringify::<R>(s))
+                .map_err(|e| unavailable(&format!("no JSON.stringify: {}", caught_text::<R>(e))))
+        })?;
+
+        Ok(Self { realm, stringify })
+    }
+}
+
+impl<R: Runtime> ScriptHost for JsHost<R> {
+    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+        let origin = gosub_js::ScriptOrigin {
+            url: origin.url.clone(),
+            line: origin.line,
+            ..Default::default()
+        };
+        let stringify = &self.stringify;
+
+        self.realm.enter(|s| {
+            let caught = s.try_catch(|s| {
+                let value = s.evaluate(source, &origin)?;
+                plain::<R>(s, value, stringify)
+            });
+            match caught {
+                Ok(value) => Ok(value),
+                Err(Caught::Exception {
+                    value,
+                    message,
+                    position,
+                }) => Err(exception::<R>(s, value, message, &position)),
+                Err(Caught::Terminated(by)) => Err(ended(by)),
+            }
+        })
+    }
+
+    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+        self.realm.enter(|s| s.run_jobs()).map_err(ended)
+    }
+
+    fn terminator(&self) -> ScriptTerminator {
+        let terminator = self.realm.terminator();
+        ScriptTerminator::new(move || {
+            terminator.terminate();
+        })
+    }
+
+    fn forget_termination(&mut self) {
+        self.realm.forget_termination();
+    }
+}
+
+/// The global `JSON.stringify`, rooted.
+fn json_stringify<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Root<R>> {
+    let global = s.global();
+    let json = s.get(global, "JSON")?;
+    let stringify = match s.as_object(json) {
+        Some(json) => s.get(json, "stringify")?,
+        None => s.undefined(),
+    };
+    match s.as_function(stringify) {
+        Some(stringify) => Ok(s.root(stringify.into())),
+        None => Err(s.throw_error(gosub_js::ErrorKind::TypeError, "JSON.stringify is not a function")),
+    }
+}
+
+/// A script's value as data. An object is given as its JSON; a function or a symbol, which
+/// JSON leaves out, as undefined; a BigInt, which JSON has no form for, as its decimal text
+/// (`String(value)`).
+fn plain<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>, stringify: &Root<R>) -> JsResult<ScriptValue> {
+    Ok(match s.kind(value) {
+        ValueKind::Undefined | ValueKind::Function | ValueKind::Symbol => ScriptValue::Undefined,
+        ValueKind::Null => ScriptValue::Null,
+        ValueKind::Boolean => ScriptValue::Bool(s.to_boolean(value)),
+        ValueKind::Number => ScriptValue::Number(s.number_value(value).unwrap_or(f64::NAN)),
+        ValueKind::String => match s.as_string(value) {
+            Some(text) => ScriptValue::String(s.string_text(text)),
+            None => ScriptValue::Undefined,
+        },
+        // ToString of a BigInt runs no script and cannot throw
+        ValueKind::BigInt => ScriptValue::String(s.to_string(value)?),
+        // throws for what JSON cannot hold: a BigInt in it, a cycle
+        ValueKind::Object => {
+            let Some(stringify) = s.rooted(stringify).and_then(|f| s.as_function(f)) else {
+                return Ok(ScriptValue::Undefined);
+            };
+            let undefined = s.undefined();
+            let json = s.call(stringify, undefined, &[value])?;
+            match s.as_string(json) {
+                Some(json) => ScriptValue::Json(s.string_text(json)),
+                // `toJSON` gave undefined
+                None => ScriptValue::Undefined,
+            }
+        }
+    })
+}
+
+/// A script's exception as an error: `String(exception)`, and where it was thrown. An
+/// exception thrown outside any script (`JSON.stringify` on the value) has no position.
+fn exception<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    message: String,
+    position: &Position,
+) -> ScriptError {
+    let message = match s.try_catch(|s| s.to_string(value)) {
+        Ok(text) => text,
+        Err(Caught::Terminated(by)) => return ended(by),
+        // its `toString` threw: as the engine shows it
+        Err(Caught::Exception { .. }) => message,
+    };
+    let line = position.line.unwrap_or(0);
+
+    ScriptError {
+        kind: ScriptErrorKind::Exception,
+        message,
+        line,
+        column: position.column.filter(|_| line > 0).unwrap_or(0),
+    }
+}
+
+fn ended(by: Ended) -> ScriptError {
+    let kind = match by {
+        Ended::Requested => ScriptErrorKind::Terminated,
+        Ended::OutOfMemory => ScriptErrorKind::OutOfMemory,
+    };
+    ScriptError::new(kind, by.to_string())
+}
+
+fn caught_text<R: Runtime>(caught: Caught<'_, R>) -> String {
+    match caught {
+        Caught::Exception { message, .. } => message,
+        Caught::Terminated(by) => by.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gosub_interface::script::ConsoleLevel;
+    use gosub_js_v8::V8;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    type Lines = Arc<Mutex<Vec<(ConsoleLevel, String)>>>;
+
+    fn host_and_console() -> (JsHost<V8>, Lines) {
+        let lines = Lines::default();
+        let seen = Arc::clone(&lines);
+        let host = JsHost::<V8>::new(
+            ScriptLimits {
+                heap_bytes: 32 * 1024 * 1024,
+                single_threaded: false,
+            },
+            Arc::new(move |level, text| seen.lock().push((level, text))),
+        )
+        .unwrap();
+
+        (host, lines)
+    }
+
+    fn host() -> JsHost<V8> {
+        host_and_console().0
+    }
+
+    /// What `source` writes to the console.
+    fn console(source: &str) -> Vec<(ConsoleLevel, String)> {
+        let (mut host, lines) = host_and_console();
+        assert_eq!(host.execute(source, &origin()), Ok(ScriptValue::Undefined), "{source}");
+
+        let lines = lines.lock().clone();
+        lines
+    }
+
+    fn line(level: ConsoleLevel, text: &str) -> (ConsoleLevel, String) {
+        (level, text.to_owned())
+    }
+
+    fn origin() -> ScriptOrigin {
+        ScriptOrigin {
+            url: "https://example.org/".to_owned(),
+            line: 0,
+        }
+    }
+
+    #[test]
+    fn a_script_evaluates_to_data() {
+        let mut host = host();
+
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+        assert_eq!(
+            host.execute("({a: 1})", &origin()),
+            Ok(ScriptValue::Json(r#"{"a":1}"#.to_owned()))
+        );
+        assert_eq!(host.execute("undefined", &origin()), Ok(ScriptValue::Undefined));
+    }
+
+    #[test]
+    fn a_value_is_given_as_json_by_the_original_stringify() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute("JSON.stringify = () => 'replaced'; ({a: [1, 'two', null]})", &origin()),
+            Ok(ScriptValue::Json(r#"{"a":[1,"two",null]}"#.to_owned()))
+        );
+        assert_eq!(host.execute("(function () {})", &origin()), Ok(ScriptValue::Undefined));
+        assert_eq!(host.execute("Symbol('s')", &origin()), Ok(ScriptValue::Undefined));
+        assert_eq!(host.execute("null", &origin()), Ok(ScriptValue::Null));
+        assert_eq!(
+            host.execute("'text'", &origin()),
+            Ok(ScriptValue::String("text".to_owned()))
+        );
+        assert_eq!(host.execute("true", &origin()), Ok(ScriptValue::Bool(true)));
+        // JSON has no text for it
+        assert_eq!(
+            host.execute("({ toJSON() { return undefined } })", &origin()),
+            Ok(ScriptValue::Undefined)
+        );
+    }
+
+    #[test]
+    fn a_bigint_is_its_decimal_text() {
+        let mut host = host();
+
+        for (source, text) in [
+            ("1n", "1"),
+            ("-5n", "-5"),
+            ("2n ** 100n", "1267650600228229401496703205376"),
+            // ToString of the value, not a `toString` the page put on the prototype
+            ("BigInt.prototype.toString = () => 'x'; 10n", "10"),
+        ] {
+            assert_eq!(
+                host.execute(source, &origin()),
+                Ok(ScriptValue::String(text.to_owned())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_json_cannot_hold_is_an_exception_without_a_position() {
+        let mut host = host();
+
+        // a BigInt itself is text, one in an object is not JSON
+        for source in ["({n: 10n})", "const a = {}; a.a = a; a"] {
+            let error = host.execute(source, &origin()).unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Exception, "{source}");
+            assert!(error.message.starts_with("TypeError"), "{source}: {}", error.message);
+            assert_eq!((error.line, error.column), (0, 0), "{source}");
+        }
+    }
+
+    #[test]
+    fn the_host_is_jitless() {
+        // no WebAssembly without a JIT
+        assert_eq!(
+            host().execute("typeof WebAssembly", &origin()),
+            Ok(ScriptValue::String("undefined".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_exception_is_an_error_with_its_position() {
+        let error = host().execute("\n  missing()", &origin()).unwrap_err();
+
+        assert_eq!(error.kind, ScriptErrorKind::Exception);
+        assert_eq!(error.message, "ReferenceError: missing is not defined");
+        assert_eq!((error.line, error.column), (2, 3));
+    }
+
+    #[test]
+    fn an_exception_without_text_is_given_as_the_engine_shows_it() {
+        let mut host = host();
+
+        // its `toString` throws, and a symbol has none: where it was thrown, not where
+        // its text failed
+        for (source, message) in [
+            ("throw { toString() { throw 2 } }", "Uncaught [object Object]"),
+            ("throw Symbol('s')", "Uncaught Symbol(s)"),
+        ] {
+            let error = host.execute(source, &origin()).unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Exception, "{source}");
+            assert_eq!(error.message, message, "{source}");
+            assert_eq!((error.line, error.column), (1, 1), "{source}");
+        }
+    }
+
+    #[test]
+    fn an_error_position_is_in_the_script_resource() {
+        let mut host = host();
+        let origin = ScriptOrigin {
+            url: "https://example.org/page.html".to_owned(),
+            line: 10,
+        };
+
+        let error = host.execute("\n\n  missing()", &origin).unwrap_err();
+        assert_eq!((error.line, error.column), (13, 3));
+        assert_eq!(
+            host.execute(
+                "new Error('e').stack.includes('https://example.org/page.html:11')",
+                &origin
+            ),
+            Ok(ScriptValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn a_script_ended_while_its_exception_is_read_was_terminated() {
+        let mut host = host();
+        let terminator = host.terminator();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        // asked until it has worked
+        let stopper = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                terminator.terminate();
+            }
+        });
+
+        let error = host
+            .execute("throw { toString() { for (;;) {} } }", &origin())
+            .unwrap_err();
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        stopper.join().unwrap();
+        assert_eq!(error.kind, ScriptErrorKind::Terminated);
+        host.forget_termination();
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[test]
+    fn promise_jobs_wait_for_the_checkpoint() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "var seen = 0; Promise.resolve().then(() => { seen = 1 }); seen",
+                &origin()
+            ),
+            Ok(ScriptValue::Number(0.0))
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(1.0)));
+    }
+
+    #[test]
+    fn a_running_script_is_terminated_and_the_host_runs_again() {
+        let mut host = host();
+        let terminator = host.terminator();
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&ended);
+        // asked until it has worked
+        let stopper = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                terminator.terminate();
+            }
+        });
+
+        let error = host.execute("for (;;) {}", &origin()).unwrap_err();
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(error.kind, ScriptErrorKind::Terminated);
+        stopper.join().unwrap();
+        // the stopper may have asked once more after the script ended
+        host.forget_termination();
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[test]
+    fn a_forgotten_termination_request_does_not_end_the_next_script() {
+        let mut host = host();
+
+        host.terminator().terminate();
+        host.forget_termination();
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[test]
+    fn a_termination_request_made_before_the_work_starts_ends_it() {
+        // whoever times a script forgets the old request first and starts the clock
+        // then; a request that follows is for this script, however early it comes
+        let mut host = host();
+        host.forget_termination();
+        host.terminator().terminate();
+        assert_eq!(
+            host.execute("globalThis.ran = 1", &origin()).unwrap_err().kind,
+            ScriptErrorKind::Terminated
+        );
+
+        host.execute("Promise.resolve().then(() => { globalThis.job = 1 })", &origin())
+            .unwrap();
+        host.terminator().terminate();
+        assert_eq!(
+            host.microtask_checkpoint().unwrap_err().kind,
+            ScriptErrorKind::Terminated
+        );
+
+        host.forget_termination();
+        assert_eq!(
+            host.execute("typeof ran + typeof job", &origin()),
+            Ok(ScriptValue::String("undefinedundefined".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_heap_limit_ends_a_script() {
+        let mut host = host();
+
+        let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        let error = host.execute(hoard, &origin()).unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::OutOfMemory);
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[test]
+    fn console_log_levels() {
+        assert_eq!(console("console.log('a', 1)"), [line(ConsoleLevel::Log, "a 1")]);
+        assert_eq!(console("console.info('i')"), [line(ConsoleLevel::Info, "i")]);
+        assert_eq!(console("console.warn('w')"), [line(ConsoleLevel::Warn, "w")]);
+        assert_eq!(console("console.error('e')"), [line(ConsoleLevel::Error, "e")]);
+        assert_eq!(console("console.debug('d')"), [line(ConsoleLevel::Debug, "d")]);
+        assert_eq!(console("console.trace('t')"), [line(ConsoleLevel::Log, "t")]);
+        assert_eq!(console("console.log()"), []);
+    }
+
+    #[test]
+    fn console_arguments_are_stringified() {
+        assert_eq!(
+            console("console.log(1.5, true, null, undefined, [1, 2], {})"),
+            [line(ConsoleLevel::Log, "1.5 true null undefined 1,2 [object Object]")]
+        );
+    }
+
+    #[test]
+    fn console_prints_a_symbol_as_its_description() {
+        // `console` asserts that the script did not throw
+        assert_eq!(
+            console("console.log(Symbol('x'), Symbol(), Symbol.iterator)"),
+            [line(ConsoleLevel::Log, "Symbol(x) Symbol() Symbol(Symbol.iterator)")]
+        );
+    }
+
+    #[test]
+    fn console_prints_a_symbol_through_the_realms_own_string() {
+        assert_eq!(
+            console("String = null; console.log('x', Symbol('z'))"),
+            [line(ConsoleLevel::Log, "x Symbol(z)")]
+        );
+    }
+
+    #[test]
+    fn a_console_call_passes_on_a_bounded_amount_of_text() {
+        use gosub_js_api::console::{CUT, MAX_CALL_TEXT};
+
+        // one argument over the limit: cut, the mark within the limit, and what follows it
+        // is left out
+        let lines = console("console.log('a'.repeat(100000), 'tail')");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, format!("{}{CUT}", "a".repeat(MAX_CALL_TEXT - CUT.len())));
+
+        // many arguments that add up to more
+        let lines = console("console.log(...new Array(5000).fill('b'.repeat(1000)))");
+        assert_eq!(lines.len(), 1);
+        let text = &lines[0].1;
+        assert!(text.ends_with(CUT), "{}", &text[text.len() - 20..]);
+        assert!(text.len() <= MAX_CALL_TEXT, "{}", text.len());
+
+        // nor do arguments without text come for free
+        let lines = console("console.log(...new Array(100000).fill(''))");
+        assert_eq!(lines[0].1, format!("{}{CUT}", " ".repeat(MAX_CALL_TEXT - CUT.len())));
+
+        // cut between characters, not inside one
+        let lines = console("console.log('x' + '\\u00e9'.repeat(40000))");
+        assert_eq!(
+            lines[0].1,
+            format!("x{}{CUT}", "\u{e9}".repeat((MAX_CALL_TEXT - CUT.len() - 1) / 2))
+        );
+
+        // text up to the limit is left alone
+        let lines = console("console.log('c'.repeat(65536))");
+        assert_eq!(lines[0].1, "c".repeat(MAX_CALL_TEXT));
+    }
+
+    #[test]
+    fn console_assert_prints_only_when_the_condition_fails() {
+        assert_eq!(console("console.assert(true, 'fine')"), []);
+        assert_eq!(
+            console("console.assert(1 === 2, 'broken')"),
+            [line(ConsoleLevel::Error, "Assertion failed: broken")]
+        );
+        assert_eq!(
+            console("console.assert(0, 'falsy')"),
+            [line(ConsoleLevel::Error, "Assertion failed: falsy")]
+        );
+        assert_eq!(
+            console("console.assert()"),
+            [line(ConsoleLevel::Error, "Assertion failed")]
+        );
+    }
+
+    #[test]
+    fn console_assert_prints_all_its_data() {
+        assert_eq!(
+            console("console.assert(false, 'a', 'b')"),
+            [line(ConsoleLevel::Error, "Assertion failed: a b")]
+        );
+        assert_eq!(
+            console("console.assert(false, 1, 2)"),
+            [line(ConsoleLevel::Error, "Assertion failed 1 2")]
+        );
+        assert_eq!(
+            console("console.assert(false, 1)"),
+            [line(ConsoleLevel::Error, "Assertion failed 1")]
+        );
+        assert_eq!(
+            console("console.assert(false, Symbol('y'))"),
+            [line(ConsoleLevel::Error, "Assertion failed Symbol(y)")]
+        );
+        assert_eq!(
+            console("console.assert(false, new String('s'))"),
+            [line(ConsoleLevel::Error, "Assertion failed s")]
+        );
+        assert_eq!(
+            console("console.assert(false, { toString() { return 'obj' } }, 'b')"),
+            [line(ConsoleLevel::Error, "Assertion failed obj b")]
+        );
+        assert_eq!(console("console.assert(true, 'a', 'b')"), []);
+    }
+
+    #[test]
+    fn console_count_and_count_reset() {
+        assert_eq!(
+            console("console.count(); console.count('x'); console.count(); console.countReset(); console.count()"),
+            [
+                line(ConsoleLevel::Log, "default: 1"),
+                line(ConsoleLevel::Log, "x: 1"),
+                line(ConsoleLevel::Log, "default: 2"),
+                line(ConsoleLevel::Log, "default: 1"),
+            ]
+        );
+        assert_eq!(
+            console("console.countReset('never')"),
+            [line(ConsoleLevel::Warn, "label does not exist")]
+        );
+    }
+
+    #[test]
+    fn console_groups_indent_what_is_inside() {
+        assert_eq!(
+            console(
+                "console.group('outer'); console.log('in'); console.groupCollapsed('inner'); console.log('deep'); \
+                 console.groupEnd(); console.log('in again'); console.groupEnd(); console.log('out')"
+            ),
+            [
+                line(ConsoleLevel::Log, "outer"),
+                line(ConsoleLevel::Log, "  in"),
+                line(ConsoleLevel::Log, "  inner"),
+                line(ConsoleLevel::Log, "    deep"),
+                line(ConsoleLevel::Log, "  in again"),
+                line(ConsoleLevel::Log, "out"),
+            ]
+        );
+    }
+
+    #[test]
+    fn console_clear_leaves_every_group() {
+        assert_eq!(
+            console("console.group('g'); console.clear(); console.log('flat')"),
+            [line(ConsoleLevel::Log, "g"), line(ConsoleLevel::Log, "flat")]
+        );
+    }
+
+    #[test]
+    fn console_timers() {
+        let lines = console("console.time('t'); console.timeLog('t', 'half'); console.timeEnd('t')");
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[0].starts_with("t: ") && texts[0].ends_with("ms half"),
+            "{texts:?}"
+        );
+        assert!(texts[1].starts_with("t: ") && texts[1].ends_with("ms"), "{texts:?}");
+    }
+
+    #[test]
+    fn console_dir_dirxml_and_table() {
+        assert_eq!(console("console.dir('item')"), [line(ConsoleLevel::Log, "'item'")]);
+        assert_eq!(console("console.dirxml('a', 'b')"), [line(ConsoleLevel::Log, "a b")]);
+        assert_eq!(console("console.table('rows')"), [line(ConsoleLevel::Log, "rows")]);
+        assert_eq!(console("console.dir(); console.table()"), []);
+    }
+
+    #[test]
+    fn console_methods_log_without_console_as_their_receiver() {
+        let (mut host, lines) = host_and_console();
+
+        assert_eq!(
+            host.execute(
+                "const log = console.log; log('detached'); \
+                 ['each'].forEach(console.info); \
+                 Promise.resolve('later').then(console.warn); \
+                 console.error.call(undefined, 'called')",
+                &origin()
+            ),
+            Ok(ScriptValue::Undefined)
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(
+            *lines.lock(),
+            [
+                line(ConsoleLevel::Log, "detached"),
+                line(ConsoleLevel::Info, "each 0 each"),
+                line(ConsoleLevel::Error, "called"),
+                line(ConsoleLevel::Warn, "later"),
+            ]
+        );
+    }
+
+    #[test]
+    fn console_is_a_namespace_on_the_global() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "const d = Object.getOwnPropertyDescriptor(globalThis, 'console'); \
+                 const proto = Object.getPrototypeOf(console); \
+                 [d.writable, d.enumerable, d.configurable, \
+                  proto !== Object.prototype, Object.getPrototypeOf(proto) === Object.prototype, \
+                  Object.prototype.toString.call(console), typeof console.log, console.log.length]",
+                &origin()
+            ),
+            Ok(ScriptValue::Json(
+                "[true,false,true,true,true,\"[object console]\",\"function\",0]".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn console_operations_are_named_for_the_operation() {
+        assert_eq!(
+            host().execute(
+                "Object.keys(console).filter(k => console[k].name !== k).join() + '|' + console.countReset.name",
+                &origin()
+            ),
+            Ok(ScriptValue::String("|countReset".to_owned()))
+        );
+    }
+
+    #[test]
+    fn console_operations_are_not_constructors() {
+        let mut host = host();
+
+        let error = host.execute("new console.log('n')", &origin()).unwrap_err();
+        assert!(error.message.starts_with("TypeError"), "{}", error.message);
+        assert_eq!(
+            host.execute("'prototype' in console.log", &origin()),
+            Ok(ScriptValue::Bool(false))
+        );
+    }
+
+    #[test]
+    fn a_missing_console_label_is_the_default_one() {
+        let lines = console("console.count(undefined); console.time(undefined); console.timeEnd()");
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], line(ConsoleLevel::Log, "default: 1"));
+        assert!(lines[1].1.starts_with("default: "), "{lines:?}");
+    }
+
+    #[test]
+    fn console_data_whose_text_throws_prints_as_nothing() {
+        // `console` asserts that the script did not throw
+        assert_eq!(
+            console("console.log({ toString() { throw new Error('x') } }, 'after'); console.log(Object.create(null))"),
+            [line(ConsoleLevel::Log, " after"), line(ConsoleLevel::Log, "")]
+        );
+    }
+
+    #[test]
+    fn a_console_label_whose_text_throws_throws() {
+        let error = host()
+            .execute("console.count({ toString() { throw new Error('lbl') } })", &origin())
+            .unwrap_err();
+
+        assert_eq!(error.kind, ScriptErrorKind::Exception);
+        assert_eq!(error.message, "Error: lbl");
+    }
+
+    #[test]
+    fn a_console_label_is_a_string_as_webidl_converts_it() {
+        let error = host().execute("console.count(Symbol('s'))", &origin()).unwrap_err();
+
+        assert_eq!(error.kind, ScriptErrorKind::Exception);
+        assert!(error.message.starts_with("TypeError"), "{}", error.message);
+    }
+
+    #[test]
+    fn console_state_lasts_across_scripts() {
+        let (mut host, lines) = host_and_console();
+
+        assert_eq!(
+            host.execute("console.count('n')", &origin()),
+            Ok(ScriptValue::Undefined)
+        );
+        assert_eq!(
+            host.execute("console.count('n')", &origin()),
+            Ok(ScriptValue::Undefined)
+        );
+        assert_eq!(
+            *lines.lock(),
+            [line(ConsoleLevel::Log, "n: 1"), line(ConsoleLevel::Log, "n: 2")]
+        );
+    }
+}

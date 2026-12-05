@@ -3283,9 +3283,9 @@ dependencies = [
  "anyhow",
  "clap",
  "cow-utils",
- "gosub_domjs",
  "gosub_html5",
  "gosub_interface",
+ "gosub_js_rquickjs_dom",
  "gosub_shared",
  "rquickjs",
  "serde",
@@ -3315,11 +3315,11 @@ dependencies = [
  "gosub_engine",
  "gosub_html5",
  "gosub_interface",
+ "gosub_js_host",
+ "gosub_js_v8",
  "gosub_render_pipeline",
  "gosub_renderer_vello",
  "gosub_shared",
- "gosub_v8",
- "gosub_webexecutor",
  "http",
  "indicatif",
  "js-sys",
@@ -3383,20 +3383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_domjs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cow-utils",
- "gosub_css3",
- "gosub_html5",
- "gosub_interface",
- "gosub_shared",
- "rquickjs",
- "url",
-]
-
-[[package]]
 name = "gosub_engine"
 version = "0.1.0"
 dependencies = [
@@ -3421,14 +3407,13 @@ dependencies = [
  "gosub_html5",
  "gosub_interface",
  "gosub_ipc",
- "gosub_jsapi",
+ "gosub_js_host",
+ "gosub_js_v8",
  "gosub_render_pipeline",
  "gosub_renderer_cairo",
  "gosub_renderer_skia",
  "gosub_sandbox",
  "gosub_shared",
- "gosub_v8",
- "gosub_webexecutor",
  "http",
  "image",
  "libc",
@@ -3527,15 +3512,71 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_jsapi"
+name = "gosub_js"
+version = "0.1.0"
+
+[[package]]
+name = "gosub_js_api"
 version = "0.1.1"
 dependencies = [
  "cow-utils",
  "encoding_rs",
+ "gosub_js",
+ "gosub_js_macros",
  "gosub_shared",
  "regex",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "gosub_js_host"
+version = "0.1.0"
+dependencies = [
+ "gosub_interface",
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_v8",
+ "parking_lot",
+ "tokio",
+]
+
+[[package]]
+name = "gosub_js_macros"
+version = "0.1.0"
+dependencies = [
+ "gosub_js",
+ "gosub_js_api",
+ "gosub_js_v8",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "gosub_js_rquickjs_dom"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cow-utils",
+ "gosub_css3",
+ "gosub_html5",
+ "gosub_interface",
+ "gosub_shared",
+ "rquickjs",
+ "url",
+]
+
+[[package]]
+name = "gosub_js_v8"
+version = "0.1.2"
+dependencies = [
+ "getrandom 0.4.2",
+ "gosub_js",
+ "gosub_js_macros",
+ "gosub_sandbox",
+ "log",
+ "v8",
 ]
 
 [[package]]
@@ -3692,21 +3733,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gosub_v8"
-version = "0.1.2"
-dependencies = [
- "anyhow",
- "getrandom 0.4.2",
- "gosub_sandbox",
- "gosub_shared",
- "gosub_webexecutor",
- "gosub_webinterop",
- "log",
- "serde_json",
- "v8",
-]
-
-[[package]]
 name = "gosub_web_platform"
 version = "0.1.0"
 dependencies = [
@@ -3715,27 +3741,6 @@ dependencies = [
  "pin-project",
  "slotmap",
  "tokio",
-]
-
-[[package]]
-name = "gosub_webexecutor"
-version = "0.1.1"
-dependencies = [
- "gosub_shared",
- "paste",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "gosub_webinterop"
-version = "0.1.1"
-dependencies = [
- "cow-utils",
- "lazy_static",
- "parking_lot",
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]

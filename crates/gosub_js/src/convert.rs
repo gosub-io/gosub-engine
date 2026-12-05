@@ -1,0 +1,184 @@
+//! WebIDL conversions between JS values and Rust.
+//!
+//! Written once, over [`Scope`]'s ECMAScript operations, so every engine converts the same
+//! way. The Rust type says which IDL type is meant:
+//!
+//! | Rust | WebIDL | from JS |
+//! |---|---|---|
+//! | `bool` | `boolean` | ToBoolean |
+//! | `f64` | `unrestricted double` | ToNumber |
+//! | `i32` | `long` | ToNumber, then modulo 2^32 |
+//! | `u32` | `unsigned long` | ToNumber, then modulo 2^32 |
+//! | `i16`, `u16` | `short`, `unsigned short` | ToNumber, then modulo 2^16 |
+//! | `String` | `DOMString`, `USVString` | ToString, then as for `USVString` (see below) |
+//! | `Option<T>` | `T?` (nullable) | `null` and `undefined` are `None` |
+//!
+//! Conversions from JS can run JS (`valueOf`, `toString`) and so can throw. The `[Clamp]`
+//! and `[EnforceRange]` variants and `double` (finite only) are [`clamp`],
+//! [`enforce_range`] and [`finite`]. IDL `any` is the value itself, `R::Value<'s>`, with no
+//! conversion; it has no `FromJs` (an associated type cannot be an impl's self type).
+//!
+//! A Rust `String` cannot hold a lone surrogate, so `String` converts as WebIDL's
+//! `USVString` does: each lone surrogate becomes U+FFFD. For `USVString` that is the spec;
+//! for `DOMString`, which keeps lone surrogates, it is a deviation.
+
+use crate::error::{ErrorKind, JsResult};
+use crate::{Runtime, Scope};
+
+/// A Rust value from a JS value, by WebIDL's rules for the IDL type the Rust type stands for.
+pub trait FromJs<'s, R: Runtime>: Sized {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self>;
+}
+
+/// A JS value from a Rust value.
+pub trait IntoJs<'s, R: Runtime> {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>>;
+}
+
+impl<'s, R: Runtime> FromJs<'s, R> for bool {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        Ok(s.to_boolean(value))
+    }
+}
+
+impl<'s, R: Runtime> FromJs<'s, R> for f64 {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        s.to_number(value)
+    }
+}
+
+/// WebIDL's `USVString` conversion: a lone surrogate becomes U+FFFD. Used for `DOMString`
+/// too, where it deviates from the spec (see the module docs).
+impl<'s, R: Runtime> FromJs<'s, R> for String {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        s.to_string(value)
+    }
+}
+
+macro_rules! integer_from_js {
+    ($($t:ty: $bits:expr, $signed:expr;)*) => {
+        $(impl<'s, R: Runtime> FromJs<'s, R> for $t {
+            fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+                let n = s.to_number(value)?;
+                // in range: `wrap_integer` returns a value of `$bits` bits
+                Ok(wrap_integer(n, $bits, $signed) as $t)
+            }
+        })*
+    };
+}
+
+integer_from_js! {
+    i32: 32, true;
+    u32: 32, false;
+    i16: 16, true;
+    u16: 16, false;
+}
+
+impl<'s, R: Runtime, T: FromJs<'s, R>> FromJs<'s, R> for Option<T> {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        match s.kind(value) {
+            crate::ValueKind::Null | crate::ValueKind::Undefined => Ok(None),
+            _ => T::from_js(s, value).map(Some),
+        }
+    }
+}
+
+/// WebIDL's ConvertToInt for a plain (not `[Clamp]`, not `[EnforceRange]`) integer type of
+/// `bits` bits: NaN, infinities and zero are 0, the rest is truncated and taken modulo
+/// 2^bits, into the signed range when `signed`.
+///
+/// `bits` is at most 32. An `f64` does not hold every 64-bit integer, so `long long` needs
+/// its own conversion.
+pub fn wrap_integer(n: f64, bits: u32, signed: bool) -> f64 {
+    debug_assert!(bits <= 32, "wrap_integer is for at most 32 bits");
+    if !n.is_finite() || n == 0.0 {
+        return 0.0;
+    }
+    let modulus = 2f64.powi(bits as i32);
+    let mut x = n.trunc() % modulus;
+    if x < 0.0 {
+        x += modulus;
+    }
+    if signed && x >= modulus / 2.0 {
+        x -= modulus;
+    }
+    // -0 is +0 in IDL integers
+    x + 0.0
+}
+
+/// `[Clamp]` ConvertToInt: rounds to the nearest integer (ties to even) and clamps to
+/// `min..=max`. NaN is 0.
+pub fn clamp(n: f64, min: f64, max: f64) -> f64 {
+    if n.is_nan() {
+        return 0.0;
+    }
+    n.clamp(min, max).round_ties_even() + 0.0
+}
+
+/// `[EnforceRange]` ConvertToInt: a `TypeError` for NaN, infinities and values outside
+/// `min..=max` after truncation.
+pub fn enforce_range<'s, R: Runtime>(s: &mut R::Scope<'s>, n: f64, min: f64, max: f64) -> JsResult<f64> {
+    if !n.is_finite() {
+        return Err(s.throw_error(ErrorKind::TypeError, "value is not a finite number"));
+    }
+    let x = n.trunc() + 0.0;
+    if x < min || x > max {
+        return Err(s.throw_error(ErrorKind::TypeError, "value is out of range"));
+    }
+    Ok(x)
+}
+
+/// IDL `double`: a `TypeError` for NaN and infinities.
+pub fn finite<'s, R: Runtime>(s: &mut R::Scope<'s>, n: f64) -> JsResult<f64> {
+    if n.is_finite() {
+        Ok(n)
+    } else {
+        Err(s.throw_error(ErrorKind::TypeError, "value is not a finite number"))
+    }
+}
+
+impl<'s, R: Runtime> IntoJs<'s, R> for () {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        Ok(s.undefined())
+    }
+}
+
+impl<'s, R: Runtime> IntoJs<'s, R> for bool {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        Ok(s.boolean(self))
+    }
+}
+
+macro_rules! number_into_js {
+    ($($t:ty),*) => {
+        $(impl<'s, R: Runtime> IntoJs<'s, R> for $t {
+            fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+                Ok(s.number(f64::from(self)))
+            }
+        })*
+    };
+}
+
+number_into_js!(f64, f32, i32, u32, i16, u16, i8, u8);
+
+impl<'s, R: Runtime> IntoJs<'s, R> for &str {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        Ok(s.string(self)?.into())
+    }
+}
+
+impl<'s, R: Runtime> IntoJs<'s, R> for String {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        <&str as IntoJs<'s, R>>::into_js(self.as_str(), s)
+    }
+}
+
+/// `None` is `null`, as for an IDL nullable type.
+impl<'s, R: Runtime, T: IntoJs<'s, R>> IntoJs<'s, R> for Option<T> {
+    fn into_js(self, s: &mut R::Scope<'s>) -> JsResult<R::Value<'s>> {
+        match self {
+            Some(value) => value.into_js(s),
+            None => Ok(s.null()),
+        }
+    }
+}

@@ -61,15 +61,21 @@ pub enum DocumentError {
     Cancelled,
 }
 
-/// Hands a parse the host that runs its document's scripts.
+/// The parse of a document, given the host that runs the document's scripts.
+pub use gosub_js_host::DocumentParse;
+
+/// Where a document whose scripts run is parsed: on the thread its scripts run on.
 pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {
-    fn host(&self) -> Box<dyn ScriptHost + Send>;
+    /// Queues `parse` on that thread, which calls it with the host, and ends a script of it
+    /// that runs past its time. The future ends once `parse` has returned. `Err` when there
+    /// is no thread to run `parse` on; it is dropped.
+    fn parse_on_thread(&self, parse: DocumentParse) -> Result<futures::future::BoxFuture<'static, ()>, ScriptError>;
 }
 
 /// Runs the scripts of a document that is being loaded until its navigation is cancelled.
 /// The parse cannot be stopped half way, but what it runs from then on is nobody's page.
 struct UntilCancelled {
-    host: Box<dyn ScriptHost + Send>,
+    host: Box<dyn ScriptHost>,
     cancel: CancellationToken,
 }
 
@@ -290,8 +296,8 @@ where
     // tokio parks the most recently spawned task in a slot no other worker may steal from,
     // so the last subresource this document just discovered is never polled. A page with
     // three stylesheets fetched two, and the third was the one still missing when the
-    // parser went looking for it. So the parse goes to the blocking pool, where a thread
-    // is allowed to sit still.
+    // parser went looking for it. So the parse goes to the blocking pool, or the document's
+    // script thread, where a thread is allowed to sit still.
     //
     // The timing scope is a thread-local, so it is entered inside the closure -- on the
     // thread that actually does the work. It covers `decode.html` and the `net.fetch.css`
@@ -302,7 +308,7 @@ where
     let scripts = cfg.scripts.clone();
     let script_sources = cfg.script_sources.clone();
     let script_cancel = cancel.clone();
-    let parse = move || -> Result<EngineDocument<C>, DocumentError> {
+    let parse = move |host: Option<Box<dyn ScriptHost>>| -> Result<EngineDocument<C>, DocumentError> {
         let _scope = timing_scope.map(gosub_shared::timing::enter_scope);
 
         let mut stream = ByteStream::new(encoding, None);
@@ -316,9 +322,9 @@ where
         let options = gosub_html5::parser::Html5ParserOptions {
             stylesheets,
             scripting_enabled,
-            scripts: scripts.map(|source| {
+            scripts: host.map(|host| {
                 Box::new(UntilCancelled {
-                    host: source.host(),
+                    host,
                     cancel: script_cancel,
                 }) as Box<dyn ScriptHost>
             }),
@@ -340,11 +346,26 @@ where
     };
 
     // No blocking pool on wasm, and no worker to starve either: nothing else was going to
-    // run on that thread anyway.
+    // run on that thread anyway. Nor a script thread, so nothing runs.
     #[cfg(target_arch = "wasm32")]
-    let parsed = parse();
+    let parsed = {
+        drop(scripts);
+        parse(None)
+    };
+    // A document whose scripts run is parsed on their thread, which may sit still as well.
     #[cfg(not(target_arch = "wasm32"))]
-    let parsed = match tokio::task::spawn_blocking(parse).await {
+    let parsed = match scripts {
+        Some(scripts) => parse_on_script_thread(scripts.as_ref(), parse).await,
+        None => parse_blocking(move || parse(None)).await,
+    };
+    parsed.map(|doc| (doc, source, referrer_policy))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn parse_blocking<T: Send + 'static>(
+    parse: impl FnOnce() -> Result<T, DocumentError> + Send + 'static,
+) -> Result<T, DocumentError> {
+    match tokio::task::spawn_blocking(parse).await {
         Ok(result) => result,
         // The pool cancels its tasks at runtime shutdown, which is a cancelled
         // navigation by another name; a panic in the parser is not, but there is no
@@ -353,8 +374,47 @@ where
             log::error!("HTML parse task failed: {e}");
             Err(DocumentError::Cancelled)
         }
+    }
+}
+
+/// Runs `parse` on the thread of the document's scripts. Without one the document is parsed
+/// on the blocking pool, and its scripts do not run.
+#[cfg(not(target_arch = "wasm32"))]
+async fn parse_on_script_thread<T: Send + 'static>(
+    scripts: &dyn ScriptHostSource,
+    parse: impl FnOnce(Option<Box<dyn ScriptHost>>) -> Result<T, DocumentError> + Send + 'static,
+) -> Result<T, DocumentError> {
+    // Shared, so that the parse is still here if the thread never gets it.
+    let parse = std::sync::Arc::new(parking_lot::Mutex::new(Some(parse)));
+    let (parsed, result) = tokio::sync::oneshot::channel();
+    let queued = {
+        let parse = std::sync::Arc::clone(&parse);
+        scripts.parse_on_thread(Box::new(move |host| {
+            let parse = parse.lock().take();
+            if let Some(parse) = parse {
+                let _ = parsed.send(parse(Some(host)));
+            }
+        }))
     };
-    parsed.map(|doc| (doc, source, referrer_policy))
+
+    match queued {
+        Ok(watch) => {
+            watch.await;
+            // gone when the parser panicked, which ends the thread
+            result.await.unwrap_or_else(|_| {
+                log::error!("HTML parse on the script thread failed");
+                Err(DocumentError::Cancelled)
+            })
+        }
+        Err(e) => {
+            log::warn!("the document's scripts do not run: {}", e.message);
+            let parse = parse.lock().take();
+            match parse {
+                Some(parse) => parse_blocking(move || parse(None)).await,
+                None => Err(DocumentError::Cancelled),
+            }
+        }
+    }
 }
 
 /// The referrer policy a response's `Referrer-Policy` header sets (Referrer Policy, "parse a
@@ -1015,5 +1075,91 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The parse of a document and the scripts it runs share one thread: the document's
+    /// script thread, which runs the scripts sent to the page later as well.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_document_is_parsed_on_the_thread_its_scripts_run_on() {
+        use crate::engine::script::{DocumentScripts, ScriptThread};
+        use std::sync::Arc;
+        use std::thread::ThreadId;
+
+        type Seen = Arc<parking_lot::Mutex<Vec<(&'static str, ThreadId)>>>;
+        fn note(seen: &Seen, what: &'static str) {
+            seen.lock().push((what, std::thread::current().id()));
+        }
+
+        struct Recording(Seen);
+        impl ScriptHost for Recording {
+            fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+                note(&self.0, "script");
+                Ok(ScriptValue::Undefined)
+            }
+            fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+                Ok(())
+            }
+            fn terminator(&self) -> ScriptTerminator {
+                ScriptTerminator::noop()
+            }
+        }
+
+        /// Asked by the parser, so on the thread that parses.
+        #[derive(Debug)]
+        struct Sources(Seen);
+        impl gosub_html5::parser::ScriptSource for Sources {
+            fn fetch_blocking(&self, _url: &str) -> Option<String> {
+                note(&self.0, "parse");
+                Some("external".to_owned())
+            }
+        }
+
+        let seen = Seen::default();
+        let host_seen = Arc::clone(&seen);
+        let thread = Arc::new(ScriptThread::new(
+            Box::new(move || Ok(Box::new(Recording(host_seen)) as Box<dyn ScriptHost>)),
+            Arc::default(),
+        ));
+        let cfg = HtmlParseConfig {
+            scripts: Some(Arc::new(DocumentScripts {
+                thread: Arc::clone(&thread),
+                limit: std::time::Duration::from_secs(30),
+                on_error: Arc::new(|_| {}),
+            })),
+            script_sources: Some(Arc::new(Sources(Arc::clone(&seen)))),
+            ..HtmlParseConfig::default()
+        };
+        let html = "<script>1</script><script src=a.js></script>\
+                    <script defer src=b.js></script><script async src=c.js></script><p>x</p>";
+
+        parse_main_document_stream::<DefaultRenderConfig, _, _>(
+            Url::parse("https://example.com/").unwrap(),
+            reader_from_str(html),
+            CancellationToken::new(),
+            cfg,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let (ran, result) = tokio::sync::oneshot::channel();
+        thread
+            .submit(
+                "later".to_owned(),
+                ScriptOrigin::default(),
+                Box::new(move |_| {
+                    let _ = ran.send(std::thread::current().id());
+                }),
+            )
+            .unwrap();
+        let later = result.await.unwrap();
+
+        let seen = seen.lock().clone();
+        let what: Vec<&str> = seen.iter().map(|(what, _)| *what).collect();
+        assert_eq!(
+            what,
+            ["script", "parse", "script", "parse", "script", "parse", "script", "script"]
+        );
+        assert!(seen.iter().all(|(_, on)| *on == later), "{seen:?}");
     }
 }

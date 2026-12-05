@@ -605,9 +605,10 @@ impl ParseSheetGate {
 
 impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
     fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
-        // `block_on` from inside a `spawn_blocking` thread, which is allowed precisely
-        // because it is not a runtime worker: this thread is meant to sit still. The same
-        // call from a worker would deadlock the runtime it is waiting on.
+        // `block_on` from the parse's thread: the document's script thread, or a
+        // `spawn_blocking` one when scripts are off. Allowed precisely because neither is a
+        // runtime worker: this thread is meant to sit still. The same call from a worker
+        // would deadlock the runtime it is waiting on.
         self.runtime.block_on(async {
             let mut out = Vec::with_capacity(urls.len());
             for url in urls {
@@ -624,7 +625,7 @@ impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
 
 impl gosub_html5::parser::ScriptSource for ParseSheetGate {
     fn fetch_blocking(&self, url: &str) -> Option<String> {
-        // on the parse's blocking thread, like the stylesheets above
+        // on the parse's thread, which is no runtime worker, like the stylesheets above
         let waiting = self.scripts.lock().get_mut(url).and_then(|fetches| fetches.pop_front());
         let fetched = self.runtime.block_on(self.body(
             waiting,

@@ -1,11 +1,17 @@
-use gosub_shared::types::Result;
-use gosub_v8::{V8Context, V8Engine};
-use gosub_webexecutor::js::{WebContext, WebRuntime, WebValue};
 use std::env::args;
+use std::sync::Arc;
+
+use gosub_interface::script::{ConsoleLevel, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptValue};
+use gosub_js_host::{JsHost, ScriptLimits};
+use gosub_js_v8::V8;
+use gosub_shared::types::Result;
+
+/// The heap size at which the script is ended: the engine's default for a page.
+const HEAP_BYTES: usize = 512 * 1024 * 1024;
 
 fn main() -> Result<()> {
     eprintln!(
-        "{} v{} — execute a JavaScript file in bare V8 (no DOM or Web APIs) and print the result",
+        "{} v{} - execute a JavaScript file in V8 with a page's console (no DOM) and print the result",
         env!("CARGO_BIN_NAME"),
         env!("CARGO_PKG_VERSION")
     );
@@ -15,14 +21,41 @@ fn main() -> Result<()> {
         return Ok(());
     };
 
-    let mut runtime = V8Engine::new();
-    let mut ctx: V8Context = runtime.new_context()?;
+    let mut host = JsHost::<V8>::new(
+        ScriptLimits {
+            heap_bytes: HEAP_BYTES,
+            single_threaded: false,
+        },
+        Arc::new(|level, text| match level {
+            ConsoleLevel::Warn | ConsoleLevel::Error => eprintln!("{text}"),
+            ConsoleLevel::Log | ConsoleLevel::Info | ConsoleLevel::Debug => println!("{text}"),
+        }),
+    )?;
 
-    let code = std::fs::read_to_string(file)?;
+    let code = std::fs::read_to_string(&file)?;
+    let origin = ScriptOrigin { url: file, line: 0 };
 
-    let value = ctx.run(&code)?;
+    // As a page's script: its promise jobs run after it, also when it threw, but not when
+    // it was ended.
+    let result = host.execute(&code, &origin);
+    let jobs = match &result {
+        Err(e) if e.kind != ScriptErrorKind::Exception => Ok(()),
+        _ => host.microtask_checkpoint(),
+    };
 
-    println!("Got Value: {}", value.as_string()?);
+    println!("Got Value: {}", text(result?));
+    jobs?;
 
     Ok(())
+}
+
+/// `value` as text; an object as its JSON.
+fn text(value: ScriptValue) -> String {
+    match value {
+        ScriptValue::Undefined => "undefined".to_owned(),
+        ScriptValue::Null => "null".to_owned(),
+        ScriptValue::Bool(b) => b.to_string(),
+        ScriptValue::Number(n) => n.to_string(),
+        ScriptValue::String(s) | ScriptValue::Json(s) => s,
+    }
 }
