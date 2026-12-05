@@ -110,7 +110,8 @@ fn json_stringify<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Root<R>> {
 }
 
 /// A script's value as data. An object is given as its JSON; a function or a symbol, which
-/// JSON leaves out, as undefined.
+/// JSON leaves out, as undefined; a BigInt, which JSON has no form for, as its decimal text
+/// (`String(value)`).
 fn plain<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>, stringify: &Root<R>) -> JsResult<ScriptValue> {
     Ok(match s.kind(value) {
         ValueKind::Undefined | ValueKind::Function | ValueKind::Symbol => ScriptValue::Undefined,
@@ -121,8 +122,10 @@ fn plain<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>, stringify: &
             Some(text) => ScriptValue::String(s.string_text(text)),
             None => ScriptValue::Undefined,
         },
-        // throws for what JSON cannot hold: a BigInt, a cycle
-        ValueKind::BigInt | ValueKind::Object => {
+        // ToString of a BigInt runs no script and cannot throw
+        ValueKind::BigInt => ScriptValue::String(s.to_string(value)?),
+        // throws for what JSON cannot hold: a BigInt in it, a cycle
+        ValueKind::Object => {
             let Some(stringify) = s.rooted(stringify).and_then(|f| s.as_function(f)) else {
                 return Ok(ScriptValue::Undefined);
             };
@@ -262,10 +265,30 @@ mod tests {
     }
 
     #[test]
+    fn a_bigint_is_its_decimal_text() {
+        let mut host = host();
+
+        for (source, text) in [
+            ("1n", "1"),
+            ("-5n", "-5"),
+            ("2n ** 100n", "1267650600228229401496703205376"),
+            // ToString of the value, not a `toString` the page put on the prototype
+            ("BigInt.prototype.toString = () => 'x'; 10n", "10"),
+        ] {
+            assert_eq!(
+                host.execute(source, &origin()),
+                Ok(ScriptValue::String(text.to_owned())),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn a_value_json_cannot_hold_is_an_exception_without_a_position() {
         let mut host = host();
 
-        for source in ["10n", "const a = {}; a.a = a; a"] {
+        // a BigInt itself is text, one in an object is not JSON
+        for source in ["({n: 10n})", "const a = {}; a.a = a; a"] {
             let error = host.execute(source, &origin()).unwrap_err();
             assert_eq!(error.kind, ScriptErrorKind::Exception, "{source}");
             assert!(error.message.starts_with("TypeError"), "{source}: {}", error.message);
