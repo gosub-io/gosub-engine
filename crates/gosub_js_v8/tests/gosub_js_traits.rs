@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gosub_js::{
     class_info, Args, Caught, Class, Constant, Constructor, Ended, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult,
-    Member, MemberFlags, NamedProps, Namespace, NativeFn, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope,
-    ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
+    Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions, Root,
+    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -320,6 +320,17 @@ fn check_objects<R: Runtime>() {
         s.define(object, "hidden", one, hidden).unwrap();
         check!(s, "!Object.keys(obj).includes('hidden') && obj.hidden === 1");
 
+        // has_own: an own property, enumerable or not, and not the prototype's
+        assert!(s.has_own(object, "a").unwrap() && s.has_own(object, "hidden").unwrap());
+        assert!(!s.has_own(object, "toString").unwrap() && !s.has_own(object, "b").unwrap());
+        let trap = eval::<R>(
+            s,
+            "new Proxy({}, { getOwnPropertyDescriptor() { throw new RangeError('trap') } })",
+        );
+        let trap = s.as_object(trap).unwrap();
+        let result = s.try_catch(|s| s.has_own(trap, "a"));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError")));
+
         // delete
         assert!(s.delete(object, "a").unwrap());
         assert!(!s.has(object, "a").unwrap());
@@ -349,6 +360,65 @@ fn check_objects<R: Runtime>() {
         let proxy = s.as_object(proxy).unwrap();
         let got = s.get(proxy, "x").unwrap();
         assert_eq!(s.to_string(got).unwrap(), "trap:x");
+
+        // keys: own, enumerable, strings, in property order
+        let keyed = eval::<R>(
+            s,
+            "(() => { const o = Object.create({ inherited: 1 }); o.b = 1; o.a = 2; o[2] = 3; o[Symbol()] = 4; \
+               Object.defineProperty(o, 'hidden', { value: 5, enumerable: false }); return o })()",
+        );
+        let keyed = s.as_object(keyed).unwrap();
+        let keys = s.keys(keyed).unwrap();
+        put::<R>(s, "keys", keys.into());
+        check!(
+            s,
+            "Array.isArray(keys) && keys.join() === '2,b,a' && typeof keys[0] === 'string'"
+        );
+        let trapped = eval::<R>(s, "new Proxy({}, { ownKeys() { throw new Error('keys') } })");
+        let trapped = s.as_object(trapped).unwrap();
+        assert!(matches!(
+            s.try_catch(|s| s.keys(trapped)),
+            Err(Caught::Exception { .. })
+        ));
+
+        // class: the built-in by its slots, not by its prototype or toStringTag
+        let cases = [
+            ("[]", ObjectClass::Array),
+            ("new Array(3)", ObjectClass::Array),
+            ("new Error('e')", ObjectClass::Error),
+            ("new TypeError('e')", ObjectClass::Error),
+            ("new Date(5)", ObjectClass::Date(5.0)),
+            ("/a/g", ObjectClass::RegExp),
+            ("new Number(1)", ObjectClass::Boxed(ValueKind::Number)),
+            ("new String('s')", ObjectClass::Boxed(ValueKind::String)),
+            ("new Boolean(false)", ObjectClass::Boxed(ValueKind::Boolean)),
+            ("Object(1n)", ObjectClass::Boxed(ValueKind::BigInt)),
+            ("Object(Symbol())", ObjectClass::Boxed(ValueKind::Symbol)),
+            ("new Map([[1, 2], [3, 4]])", ObjectClass::Map { size: 2 }),
+            ("new Set([1])", ObjectClass::Set { size: 1 }),
+            ("Promise.resolve()", ObjectClass::Promise),
+            ("new Uint8Array(2)", ObjectClass::Other),
+            ("new DataView(new ArrayBuffer(2))", ObjectClass::Other),
+            ("new ArrayBuffer(8)", ObjectClass::Other),
+            ("new WeakMap()", ObjectClass::Other),
+            ("new WeakSet()", ObjectClass::Other),
+            ("(function* () {})()", ObjectClass::Other),
+            ("new Map().keys()", ObjectClass::Other),
+            ("({ length: 0 })", ObjectClass::Ordinary),
+            ("new Proxy([], {})", ObjectClass::Ordinary),
+            ("(function () { return arguments })()", ObjectClass::Ordinary),
+            ("Object.setPrototypeOf({}, Array.prototype)", ObjectClass::Ordinary),
+            ("({ [Symbol.toStringTag]: 'Date' })", ObjectClass::Ordinary),
+            ("(() => 1)", ObjectClass::Ordinary),
+        ];
+        for (code, class) in cases {
+            let value = eval::<R>(s, code);
+            let object = s.as_object(value).unwrap();
+            assert_eq!(s.class(object), class, "{code}");
+        }
+        let invalid = eval::<R>(s, "new Date(NaN)");
+        let invalid = s.as_object(invalid).unwrap();
+        assert!(matches!(s.class(invalid), ObjectClass::Date(time) if time.is_nan()));
     });
 }
 
