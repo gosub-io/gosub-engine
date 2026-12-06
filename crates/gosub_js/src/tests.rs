@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::pin::Pin;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
-    Caught, Class, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
+    Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
     PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
     Traced, Tracer, ValueKind,
 };
@@ -145,6 +146,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn string(&mut self, _: &str) -> JsResult<Handle> {
         unused!()
     }
+    fn dom_string(&mut self, _: &DomString) -> JsResult<Handle> {
+        unused!()
+    }
     fn kind(&mut self, value: Handle) -> ValueKind {
         match value {
             Handle::Undefined => ValueKind::Undefined,
@@ -187,6 +191,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
         })
     }
     fn to_string(&mut self, _: Handle) -> JsResult<String> {
+        unused!()
+    }
+    fn to_dom_string(&mut self, _: Handle) -> JsResult<DomString> {
         unused!()
     }
     fn string_text(&mut self, _: Handle) -> String {
@@ -443,4 +450,77 @@ fn a_caught_termination_passes_on_as_thrown() {
     }
     assert!(pass_on(Ended::Requested).is_err());
     assert!(pass_on(Ended::OutOfMemory).is_err());
+}
+
+#[test]
+fn dom_string_code_units_survive_a_round_trip() {
+    let cases: &[&[u16]] = &[
+        &[],
+        &[0x61],
+        &[0xD800],
+        &[0xDC00],
+        &[0xDBFF],
+        &[0xDFFF],
+        // a reversed pair is two lone surrogates
+        &[0xDC00, 0xD800],
+        &[0x61, 0xD800, 0x62],
+        &[0xD800, 0xD800],
+        // a pair, then a lone high one at the end
+        &[0xD83D, 0xDE00, 0xD83D],
+        &[0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0xD800],
+    ];
+    for &units in cases {
+        assert_eq!(DomString::from_utf16(units).to_utf16(), units, "{units:x?}");
+    }
+}
+
+#[test]
+fn dom_string_without_a_lone_surrogate_is_a_str() {
+    let pair = DomString::from_utf16(&[0x61, 0xD83D, 0xDE00]);
+    assert_eq!(pair.as_str(), Some("a\u{1F600}"));
+    assert_eq!(DomString::from_utf16(&[]).as_str(), Some(""));
+    assert_eq!(DomString::from_utf16(&[0x61, 0xD800]).as_str(), None);
+    assert_eq!(DomString::from("abc").to_utf16(), [0x61, 0x62, 0x63]);
+}
+
+#[test]
+fn dom_string_lossy_text_is_the_usvstring_conversion() {
+    let cases: &[&[u16]] = &[
+        &[0x61, 0xD800, 0x62],
+        &[0xDC00, 0xD800],
+        &[0xD83D, 0xDE00, 0xDFFF],
+        &[0x20AC],
+    ];
+    for &units in cases {
+        let usv = String::from_utf16_lossy(units);
+        assert_eq!(DomString::from_utf16(units).to_string_lossy(), usv, "{units:x?}");
+    }
+}
+
+#[test]
+fn dom_strings_are_equal_by_code_units() {
+    let lone = DomString::from_utf16(&[0xD800]);
+    let replaced = DomString::from_utf16(&[0xFFFD]);
+    assert_ne!(lone, replaced);
+    assert_eq!(lone, DomString::from_utf16(&[0xD800]));
+    assert_eq!(replaced, DomString::from("\u{FFFD}"));
+    assert_eq!(DomString::from_utf16(&[0x61]), DomString::from(String::from("a")));
+    assert!(replaced == "\u{FFFD}" && lone != "\u{FFFD}");
+    let set: HashSet<DomString> = [lone.clone(), replaced, DomString::from_utf16(&[0xD800])].into();
+    assert_eq!(set.len(), 2);
+    assert!(set.contains(&lone));
+}
+
+#[test]
+fn dom_string_debug_shows_lone_surrogates() {
+    assert_eq!(
+        format!("{:?}", DomString::from_utf16(&[0x61, 0xD800, 0x22])),
+        "\"a\\u{d800}\\\"\""
+    );
+    assert_eq!(format!("{:?}", DomString::from("a\"")), "\"a\\\"\"");
+    // escaped as `str` escapes it, with or without a lone surrogate
+    let text = DomString::from_utf16(&[0x27, 0x0A, 0x5C]);
+    assert_eq!(format!("{text:?}"), format!("{:?}", "'\n\\"));
+    let lone = DomString::from_utf16(&[0x27, 0x0A, 0x5C, 0xD800]);
+    assert_eq!(format!("{lone:?}"), r#""'\n\\\u{d800}""#);
 }

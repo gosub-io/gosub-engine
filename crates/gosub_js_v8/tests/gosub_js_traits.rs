@@ -12,8 +12,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, Constant, Constructor, Ended, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult,
-    Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions,
+    class_info, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs, IndexedProps, IntoJs,
+    JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions,
     ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, ValueKind,
 };
 use gosub_js_macros::Trace;
@@ -256,6 +256,59 @@ fn check_conversions<R: Runtime>() {
         assert_eq!(
             text::<R>(s, "JSON.stringify(values.map(v => v === undefined ? 'u' : v))"),
             r#"["u",true,7,-2,"text","owned",null,1.5]"#
+        );
+    });
+}
+
+fn check_dom_strings<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        fn from<'s, R: Runtime, T: FromJs<'s, R>>(s: &mut R::Scope<'s>, code: &str) -> T {
+            let value = eval::<R>(s, code);
+            T::from_js(s, value).unwrap()
+        }
+
+        // DOMString keeps the code units, USVString replaces a lone surrogate
+        let cases: &[(&str, &[u16])] = &[
+            ("'\\uD800'", &[0xD800]),
+            ("'\\uDC00'", &[0xDC00]),
+            ("'\\uDC00\\uD800'", &[0xDC00, 0xD800]),
+            ("'a\\uD800b'", &[0x61, 0xD800, 0x62]),
+            ("'\\uD83D\\uDE00'", &[0xD83D, 0xDE00]),
+            ("''", &[]),
+            ("12", &[0x31, 0x32]),
+            ("({ toString() { return '\\uD800' } })", &[0xD800]),
+        ];
+        for &(code, units) in cases {
+            assert_eq!(from::<R, DomString>(s, code), DomString::from_utf16(units), "{code}");
+            assert_eq!(from::<R, String>(s, code), String::from_utf16_lossy(units), "{code}");
+        }
+        assert_eq!(from::<R, DomString>(s, "'text'").as_str(), Some("text"));
+        assert_eq!(from::<R, Option<DomString>>(s, "null"), None);
+
+        // ToString can throw
+        let value = eval::<R>(s, "Symbol('s')");
+        assert!(matches!(
+            s.try_catch(|s| s.to_dom_string(value)),
+            Err(Caught::Exception { .. })
+        ));
+        let value = eval::<R>(s, "({ toString() { throw new Error('no') } })");
+        assert!(matches!(
+            s.try_catch(|s| <DomString as FromJs<'_, R>>::from_js(s, value)),
+            Err(Caught::Exception { message, .. }) if message.contains("no")
+        ));
+
+        // and back, with the same code units
+        let lone = DomString::from_utf16(&[0x61, 0xD800]);
+        let value = <&DomString as IntoJs<'_, R>>::into_js(&lone, s).unwrap();
+        put::<R>(s, "lone", value);
+        let pair = <DomString as IntoJs<'_, R>>::into_js(DomString::from_utf16(&[0xD83D, 0xDE00]), s).unwrap();
+        put::<R>(s, "pair", pair);
+        let made = s.dom_string(&DomString::from_utf16(&[0xDC00])).unwrap();
+        put::<R>(s, "made", made.into());
+        check!(
+            s,
+            "lone === 'a\\uD800' && lone.length === 2",
+            "pair === '\\uD83D\\uDE00' && made === '\\uDC00'",
         );
     });
 }
@@ -1555,7 +1608,7 @@ fn check_indexed<R: Runtime>() {
 
 #[derive(Trace)]
 struct Entries {
-    entries: RefCell<Vec<(String, f64)>>,
+    entries: RefCell<Vec<(DomString, f64)>>,
 }
 
 fn entries<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s Entries> {
@@ -1565,7 +1618,7 @@ fn entries<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult
     }
 }
 
-fn bag_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<Vec<String>> {
+fn bag_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<Vec<DomString>> {
     Ok(entries::<R>(s, args)?
         .entries
         .borrow()
@@ -1574,11 +1627,15 @@ fn bag_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResu
         .collect())
 }
 
-fn bag_supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<bool> {
+fn bag_supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<bool> {
     Ok(entries::<R>(s, args)?.entries.borrow().iter().any(|(n, _)| n == name))
 }
 
-fn bag_get<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<Option<R::Value<'s>>> {
+fn bag_get<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    args: &Args<'s, R>,
+    name: &DomString,
+) -> JsResult<Option<R::Value<'s>>> {
     let entries = entries::<R>(s, args)?;
     let value = entries
         .entries
@@ -1589,19 +1646,19 @@ fn bag_get<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str)
     Ok(value.map(|value| s.number(value)))
 }
 
-fn bag_set<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<()> {
+fn bag_set<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<()> {
     let value = <f64 as FromJs<'_, R>>::from_js(s, args.get(0))?;
     let entries = entries::<R>(s, args)?;
     let mut entries = entries.entries.borrow_mut();
     match entries.iter_mut().find(|(n, _)| n == name) {
         Some(entry) => entry.1 = value,
-        None => entries.push((name.to_owned(), value)),
+        None => entries.push((name.clone(), value)),
     }
     Ok(())
 }
 
 /// Deletes every name but "kept".
-fn bag_delete<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &str) -> JsResult<bool> {
+fn bag_delete<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<bool> {
     if name == "kept" {
         return Ok(false);
     }
@@ -1708,7 +1765,7 @@ thread_local! {
     static NAMES_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn counted_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<Vec<String>> {
+fn counted_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<Vec<DomString>> {
     NAMES_CALLS.with(|calls| calls.set(calls.get() + 1));
     bag_names::<R>(s, args)
 }
@@ -1732,10 +1789,14 @@ impl<R: Runtime> Class<R> for Counted {
 }
 
 fn bag<'s, R: Runtime, C: Class<R, Data = Entries>>(s: &mut R::Scope<'s>, entries: &[(&str, f64)]) -> R::Object<'s> {
-    let entries = entries
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), *value))
-        .collect();
+    let entries = entries.iter().map(|(name, value)| ((*name).into(), *value)).collect();
+    bag_of::<R, C>(s, entries)
+}
+
+fn bag_of<'s, R: Runtime, C: Class<R, Data = Entries>>(
+    s: &mut R::Scope<'s>,
+    entries: Vec<(DomString, f64)>,
+) -> R::Object<'s> {
     s.new_instance::<C>(Entries {
         entries: RefCell::new(entries),
     })
@@ -1790,7 +1851,7 @@ fn check_mixed<R: Runtime>() {
             // a supported index still is not definable
             "!Reflect.defineProperty(mixed, 0, { value: 2 }) && mixed[0] === 1",
         );
-        let names: Vec<String> = s
+        let names: Vec<DomString> = s
             .unwrap::<Mixed>(mixed)
             .unwrap()
             .entries
@@ -1858,7 +1919,7 @@ fn check_named<R: Runtime>() {
             .unwrap()
             .entries
             .borrow_mut()
-            .push(("own".to_owned(), 2.0));
+            .push(("own".into(), 2.0));
         check!(s, "shadowed.own === 'mine'");
         // the prototype chain hides a name it owns, not one a proxy's `has` claims
         let proxied = bag::<R, Bag>(s, &[("a", 1.0), ("deep", 2.0)]);
@@ -1902,7 +1963,7 @@ fn check_named<R: Runtime>() {
             // no deleter: a supported name stays
             "!Reflect.deleteProperty(wbag, 'a') && wbag.a === 7",
         );
-        let names: Vec<String> = s
+        let names: Vec<DomString> = s
             .unwrap::<WritableBag>(writable)
             .unwrap()
             .entries
@@ -1950,7 +2011,7 @@ fn check_named<R: Runtime>() {
             "(wbag[7] = 4, wbag[7] === 4 && '7' in wbag && Object.keys(wbag).includes('7'))",
             "!('7' in bag) && (bag[7] = 1, bag[7] === 1)",
         );
-        let names: Vec<String> = s
+        let names: Vec<DomString> = s
             .unwrap::<WritableBag>(writable)
             .unwrap()
             .entries
@@ -1966,22 +2027,44 @@ fn check_named<R: Runtime>() {
             "ibag[0] === 5 && Object.getOwnPropertyDescriptor(ibag, 0).value === 5 && delete ibag[0] && !(0 in ibag)"
         );
 
-        // a key with a lone surrogate is no supported name, nor U+FFFD's
-        let replaced = bag::<R, Bag>(s, &[("\u{FFFD}", 1.0)]);
-        put::<R>(s, "rbag", replaced.into());
-        let wreplaced = bag::<R, WritableBag>(s, &[("\u{FFFD}", 1.0)]);
-        put::<R>(s, "rwbag", wreplaced.into());
+        // a name is its code units: one with a lone surrogate is not U+FFFD's
+        let lone = || DomString::from_utf16(&[0xD800]);
+        let surrogates = bag_of::<R, Bag>(s, vec![(lone(), 1.0), ("\u{FFFD}".into(), 2.0)]);
+        put::<R>(s, "sbag", surrogates.into());
         check!(
             s,
-            "rbag['\\uFFFD'] === 1 && rbag['\\uD800'] === undefined && !('\\uD800' in rbag)",
-            "Object.getOwnPropertyDescriptor(rbag, '\\uD800') === undefined",
-            "delete rbag['\\uD800'] && rbag['\\uFFFD'] === 1",
-            "(rwbag['\\uD800'] = 2, rwbag['\\uFFFD'] === 1)",
-            "Reflect.defineProperty(rwbag, '\\uDC00', { value: 3 }) && rwbag['\\uFFFD'] === 1",
-            // both written as expandos under their own keys
-            "Object.getOwnPropertyDescriptor(rwbag, '\\uD800').value === 2 && rwbag['\\uD800'] === 2",
-            "Object.getOwnPropertyDescriptor(rwbag, '\\uDC00').value === 3 && rwbag['\\uDC00'] === 3",
+            "sbag['\\uD800'] === 1 && sbag['\\uFFFD'] === 2",
+            "'\\uD800' in sbag && !('\\uDC00' in sbag) && sbag['\\uDC00'] === undefined",
+            "Object.getOwnPropertyDescriptor(sbag, '\\uD800').value === 1",
+            "JSON.stringify(Object.keys(sbag).sort()) === JSON.stringify(['\\uD800', '\\uFFFD'])",
+            "delete sbag['\\uD800'] && !('\\uD800' in sbag) && sbag['\\uFFFD'] === 2",
+            // without a setter, an unsupported one is an ordinary property
+            "(sbag['\\uDBFF'] = 5, Object.getOwnPropertyDescriptor(sbag, '\\uDBFF').writable && sbag['\\uFFFD'] === 2)",
         );
+        // the setter gets such a key, where an expando would be made otherwise
+        let wsurrogates = bag::<R, WritableBag>(s, &[("\u{FFFD}", 1.0)]);
+        put::<R>(s, "swbag", wsurrogates.into());
+        check!(
+            s,
+            "(swbag['\\uD800'] = 2, swbag['\\uFFFD'] === 1 && swbag['\\uD800'] === 2)",
+            "Reflect.defineProperty(swbag, '\\uDC00', { value: 3 }) && swbag['\\uDC00'] === 3",
+            "(swbag['\\uDC00\\uD800'] = 4, swbag['\\uDC00\\uD800'] === 4)",
+        );
+        let names: Vec<DomString> = s
+            .unwrap::<WritableBag>(wsurrogates)
+            .unwrap()
+            .entries
+            .borrow()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let expected = [
+            "\u{FFFD}".into(),
+            lone(),
+            DomString::from_utf16(&[0xDC00]),
+            DomString::from_utf16(&[0xDC00, 0xD800]),
+        ];
+        assert_eq!(names, expected);
 
         // each key once; the order is the engine's (`named_keys_in_v8_order`)
         let ordered = bag::<R, Bag>(s, &[("n1", 1.0), ("n2", 2.0)]);
@@ -1996,7 +2079,7 @@ fn check_named<R: Runtime>() {
         );
 
         // `names` once for `Object.keys`, not once per name
-        let entries: Vec<(String, f64)> = (0..1000).map(|i| (format!("k{i}"), 1.0)).collect();
+        let entries: Vec<(DomString, f64)> = (0..1000).map(|i| (format!("k{i}").into(), 1.0)).collect();
         let counted = s
             .new_instance::<Counted>(Entries {
                 entries: RefCell::new(entries),
@@ -2994,6 +3077,11 @@ fn values() {
 #[test]
 fn conversions() {
     check_conversions::<V8>();
+}
+
+#[test]
+fn dom_strings_keep_lone_surrogates() {
+    check_dom_strings::<V8>();
 }
 
 #[test]

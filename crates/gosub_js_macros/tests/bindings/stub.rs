@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
+    class_info, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
     ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime,
     Scope, ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
 };
@@ -219,6 +219,11 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(self.str(value))
     }
 
+    // stub strings are Rust text: a lone surrogate becomes U+FFFD here
+    fn dom_string(&mut self, value: &DomString) -> JsResult<Val> {
+        Ok(self.str(&value.to_string_lossy()))
+    }
+
     fn kind(&mut self, value: Val) -> ValueKind {
         match value {
             Val::Undefined => ValueKind::Undefined,
@@ -301,6 +306,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
             Val::Str(i) => self.strings.get(i).cloned().unwrap_or_default(),
             Val::Obj(_) => "[object Object]".to_string(),
         })
+    }
+
+    fn to_dom_string(&mut self, value: Val) -> JsResult<DomString> {
+        self.to_string(value).map(DomString::from)
     }
 
     fn string_text(&mut self, value: Val) -> String {

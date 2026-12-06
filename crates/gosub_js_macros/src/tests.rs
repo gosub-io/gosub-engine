@@ -597,8 +597,10 @@ fn same_object_is_for_object_attributes() {
         "bool",
         "u32",
         "String",
+        "DomString",
         "JsResult<f64>",
         "Option<String>",
+        "JsResult<Option<DomString>>",
         "&'static str",
         "()",
     ] {

@@ -32,6 +32,7 @@ use std::pin::Pin;
 
 use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
+use crate::dom_string::DomString;
 use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
 use crate::gc::{ResolverRoot, Root, Traced, Tracer};
 use crate::namespace::Namespace;
@@ -175,6 +176,8 @@ pub trait Scope<'s, R: Runtime> {
     fn number(&mut self, value: f64) -> R::Value<'s>;
     /// Fails (with a pending `RangeError`) only for a string longer than the engine allows.
     fn string(&mut self, value: &str) -> JsResult<R::String<'s>>;
+    /// A string of `value`'s code units, lone surrogates included. Fails as [`Scope::string`].
+    fn dom_string(&mut self, value: &DomString) -> JsResult<R::String<'s>>;
 
     fn kind(&mut self, value: R::Value<'s>) -> ValueKind;
     /// The number in `value`, if it is one. No conversion.
@@ -194,6 +197,9 @@ pub trait Scope<'s, R: Runtime> {
     /// ECMAScript ToString, as Rust text. Can run JS (`toString`), so it can throw. A lone
     /// surrogate comes out as U+FFFD.
     fn to_string(&mut self, value: R::Value<'s>) -> JsResult<String>;
+    /// ECMAScript ToString, with its code units kept: a lone surrogate stays. Can run JS, as
+    /// [`Scope::to_string`].
+    fn to_dom_string(&mut self, value: R::Value<'s>) -> JsResult<DomString>;
     /// The text of a string. Never runs JS.
     fn string_text(&mut self, value: R::String<'s>) -> String;
     /// `a === b`.
