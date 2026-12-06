@@ -259,7 +259,7 @@ mod tests {
         Args, Caught, Ended, JsResult, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
     };
 
-    use super::V8Realm;
+    use super::{RealmState, V8Realm};
     use crate::js::V8;
     use crate::V8Engine;
 
@@ -312,6 +312,81 @@ mod tests {
             assert!(failed);
             assert!(raised);
             assert_eq!(limit(&mut realm), applied);
+        }
+    }
+
+    /// Has putting the limit back run into it again (`HeapLimit::reach_on_restore`), or stop
+    /// and say how often it did.
+    fn reach_on_restore(realm: &mut V8Realm, reach: bool) -> usize {
+        let state = RealmState::of(&realm.isolate);
+        let heap = state.heap.as_ref().unwrap();
+        if reach {
+            heap.reach_on_restore(&mut realm.isolate);
+            0
+        } else {
+            heap.stop_reaching_on_restore(&mut realm.isolate)
+        }
+    }
+
+    #[test]
+    fn a_limit_reached_while_it_is_put_back_does_not_end_the_next_script() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let limit = |realm: &mut V8Realm| realm.isolate.get_heap_statistics().heap_size_limit();
+        let applied = limit(&mut realm);
+        let origin = ScriptOrigin::default();
+
+        // put back by the try-catch that saw the script end
+        reach_on_restore(&mut realm, true);
+        let first = realm.enter(|s| ended::<V8>(s, FILL));
+        assert!(reach_on_restore(&mut realm, false) > 0);
+        assert_eq!(first, Some(Ended::OutOfMemory));
+        assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
+        assert_eq!(limit(&mut realm), applied);
+
+        // put back when `enter` ends: no try-catch, V8 dropped the termination
+        reach_on_restore(&mut realm, true);
+        let failed = realm.enter(|s| s.evaluate(FILL, &origin).is_err());
+        assert!(reach_on_restore(&mut realm, false) > 0);
+        assert!(failed);
+        assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
+        assert_eq!(limit(&mut realm), applied);
+
+        // the limit still holds
+        assert_eq!(realm.enter(|s| ended::<V8>(s, FILL)), Some(Ended::OutOfMemory));
+    }
+
+    #[test]
+    fn a_stop_made_before_the_limit_is_put_back_ends_the_next_script() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let terminator = realm.terminator();
+        let origin = ScriptOrigin::default();
+
+        // no try-catch: the limit is put back when `enter` ends, with the stop still pending
+        for reach in [false, true] {
+            if reach {
+                reach_on_restore(&mut realm, true);
+            }
+            realm.enter(|s| {
+                assert!(s.evaluate(FILL, &origin).is_err());
+                assert!(terminator.terminate());
+            });
+            if reach {
+                assert!(reach_on_restore(&mut realm, false) > 0);
+            }
+            assert_eq!(
+                realm.enter(|s| ended::<V8>(s, "1 + 1")),
+                Some(Ended::Requested),
+                "{reach}"
+            );
+            assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
         }
     }
 
