@@ -40,3 +40,22 @@ fn an_inline_svg_with_escaped_values_and_foreign_html_decodes() -> Result<(), Bo
     assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
     Ok(())
 }
+
+#[test]
+fn an_inline_svg_without_xmlns_declarations_decodes() -> Result<(), Box<dyn std::error::Error>> {
+    let doc = html_compile::<Config>(
+        r##"<svg id="target" width="20" height="10">
+          <a xlink:href="#x"><rect width="20" height="10"/></a>
+        </svg>"##,
+    );
+    let id = doc.node_by_named_id("target").ok_or("inline SVG was not parsed")?;
+    let xml = doc.write_xml_from_node(id);
+
+    assert!(xml.contains("xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(xml.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""));
+
+    let svg = SVGDocument::from_html_doc::<Config>(id, doc)?;
+    assert_eq!(svg.tree.size().width(), 20.0);
+    assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
+    Ok(())
+}
