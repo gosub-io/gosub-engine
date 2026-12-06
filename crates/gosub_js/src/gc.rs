@@ -44,8 +44,8 @@ use crate::{Runtime, Scope};
 ///
 /// A `Traced` does not move once something is stored in it (SpiderMonkey's write barrier
 /// remembers its address), so it is used pinned: native data holds it as
-/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]). A slot holding a value belongs to the realm
-/// that stored it ([`Scope::store`]).
+/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]). A slot belongs to the realm that first stored
+/// into it, also once it is emptied again ([`Scope::store`]).
 ///
 /// A new slot is inert: a store into it does nothing, and a load gives `None`. It takes
 /// values once the engine has marked it, which it does to every slot the data's

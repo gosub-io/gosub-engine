@@ -343,8 +343,8 @@ pub trait Scope<'s, R: Runtime> {
     /// it is not in data handed to [`Scope::new_instance`] or [`Scope::new_namespace`] (see
     /// [`Traced`]).
     ///
-    /// A slot holding a value belongs to the realm that stored it, until it is emptied
-    /// again. Only that realm stores into it.
+    /// A slot belongs to the realm that first stored into it, also once it is emptied again:
+    /// the data that holds it is traced by that realm only. Only that realm stores into it.
     ///
     /// Engines: refuse a slot that is not marked
     /// ([`Traced::is_marked`](crate::Traced::is_marked)) before anything else. This is where
