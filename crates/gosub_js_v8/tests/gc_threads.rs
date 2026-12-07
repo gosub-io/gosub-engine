@@ -6,18 +6,18 @@
 //! ones allocation pressure brings, not forced ones, which the other tests use.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::cell::RefCell;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::thread::ThreadId;
 
 use gosub_js::{
-    Args, Class, ErrorKind, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Trace, Traced,
+    Args, Class, ErrorKind, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Trace,
+    TracedList,
 };
 use gosub_js_v8::V8;
 
 static REALM_THREAD: OnceLock<ThreadId> = OnceLock::new();
+static MADE: AtomicUsize = AtomicUsize::new(0);
 static TRACED: AtomicUsize = AtomicUsize::new(0);
 static TRACED_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -31,7 +31,7 @@ fn count(all: &AtomicUsize, elsewhere: &AtomicUsize) {
 }
 
 struct Listeners<R: Runtime> {
-    list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+    list: TracedList<R>,
 }
 
 // SAFETY: reports its list, which holds every slot it has
@@ -58,18 +58,13 @@ impl<R: Runtime> Class<R> for Target {
 /// `makeTarget(listener)`: a target with `listener` in its one slot.
 fn make_target<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let target = s.new_instance::<Target>(Listeners {
-        list: RefCell::new(Vec::new()),
+        list: TracedList::new(),
     })?;
     let Some(listeners) = s.unwrap::<Target>(target) else {
         return Err(s.throw_error(ErrorKind::TypeError, "not a Target"));
     };
-    // SAFETY: the slot is in the target's list before it is stored to, the list is reported
-    // by `Listeners::trace`, and the slot never leaves it
-    listeners.list.borrow_mut().push(unsafe { Traced::boxed() });
-    let list = listeners.list.borrow();
-    if let Some(slot) = list.last() {
-        s.store(slot.as_ref(), Some(args.get(0)));
-    }
+    listeners.list.push(s, args.get(0));
+    MADE.fetch_add(1, Ordering::Relaxed);
     Ok(target.into())
 }
 
@@ -102,7 +97,8 @@ fn check_collections_stay_on_the_realm_thread<R: Runtime>() {
     // the collections the loop brought, before the realm drops the rest
     let traced = TRACED.load(Ordering::Relaxed);
     let dropped = DROPPED.load(Ordering::Relaxed);
-    assert!(traced > 0, "no collection traced any data");
+    // `new_instance` traces each target once, to mark its slots
+    assert!(traced > MADE.load(Ordering::Relaxed), "no collection traced any data");
     assert!(dropped > 0, "no collection dropped any data");
     drop(realm);
 

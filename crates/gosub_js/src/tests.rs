@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
+use std::rc::Rc;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
     Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
     PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
-    Traced, Tracer, ValueKind,
+    Trace, Traced, TracedList, TracedMap, Tracer, ValueKind,
 };
 use crate::{FromJs, IntoJs};
 
@@ -450,6 +452,28 @@ fn a_caught_termination_passes_on_as_thrown() {
     }
     assert!(pass_on(Ended::Requested).is_err());
     assert!(pass_on(Ended::OutOfMemory).is_err());
+}
+
+#[test]
+fn slots_are_known_through_the_types_that_hold_them() {
+    fn slots<T: Trace<Mock>>() -> bool {
+        T::SLOTS
+    }
+    assert!(slots::<Traced<Mock>>());
+    assert!(slots::<Option<Pin<Box<Traced<Mock>>>>>());
+    assert!(slots::<Vec<Traced<Mock>>>());
+    assert!(slots::<HashMap<String, Traced<Mock>>>());
+    assert!(slots::<BTreeMap<u32, Traced<Mock>>>());
+    assert!(slots::<(u32, Traced<Mock>)>());
+    assert!(slots::<TracedList<Mock>>());
+    assert!(slots::<TracedMap<u32, Mock>>());
+    // a map key is not reported, so it does not count
+    assert!(!slots::<HashMap<u32, String>>());
+    assert!(!slots::<Option<Vec<(String, u32)>>>());
+    assert!(!slots::<Cell<u32>>());
+    // the cells hold none, by their const check
+    assert!(!slots::<RefCell<Vec<String>>>());
+    assert!(!slots::<Rc<RefCell<String>>>());
 }
 
 #[test]

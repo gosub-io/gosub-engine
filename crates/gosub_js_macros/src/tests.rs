@@ -736,6 +736,54 @@ fn derived_trace_bounds_the_type_parameters_of_reported_fields() {
 }
 
 #[test]
+fn derived_trace_has_slots_when_a_reported_field_has() {
+    let out = derived("struct Data<R: Runtime> { a: Traced<R>, #[trace(skip)] b: Foreign, c: u32 }");
+    assert!(
+        out.contains(
+            "const SLOTS : bool = false || < Traced < R > as :: gosub_js :: Trace < R >> :: SLOTS || < u32 as :: gosub_js :: Trace < R >> :: SLOTS ;"
+        ),
+        "{out}"
+    );
+    let out = derived("struct Unit;");
+    assert!(out.contains("const SLOTS : bool = false ;"), "{out}");
+}
+
+#[test]
+fn no_slots_says_slots_and_checks_each_field() {
+    let out = derived("#[trace(no_slots)] struct Node { name: String, #[trace(skip)] f: Foreign, next: Vec<Node> }");
+    assert!(out.contains("const SLOTS : bool = false ;"), "{out}");
+    assert!(
+        out.contains("assert ! (! < String as :: gosub_js :: Trace < __R >> :: SLOTS"),
+        "{out}"
+    );
+    assert!(
+        out.contains("assert ! (! < Vec < Node > as :: gosub_js :: Trace < __R >> :: SLOTS"),
+        "{out}"
+    );
+    assert!(!out.contains("Foreign as"), "{out}");
+    let out = derived("#[trace(slots)] struct Node { a: u32 }");
+    assert!(out.contains("on the type only #[trace(no_slots)] exists"), "{out}");
+    let out = derived("#[trace()] struct Node { a: u32 }");
+    assert!(out.contains("an empty #[trace()]"), "{out}");
+}
+
+#[test]
+fn derived_trace_refuses_a_drop_impl() {
+    let out = derived("struct Data<R: Runtime> where R: Clone { a: Traced<R> }");
+    assert!(
+        out.contains("impl < T : :: core :: ops :: Drop > MustNotImplDrop for T { }"),
+        "{out}"
+    );
+    // for the type as written: the runtime parameter the derive may add is not in it
+    assert!(
+        out.contains("impl < R : Runtime > MustNotImplDrop for Data < R > where R : Clone { }"),
+        "{out}"
+    );
+    let out = derived("struct Data { a: u32 }");
+    assert!(out.contains("impl MustNotImplDrop for Data { }"), "{out}");
+}
+
+#[test]
 fn derived_trace_is_not_for_a_union() {
     let out = derived("union U { a: u32 }");
     assert!(out.contains("Trace cannot be derived for a union"), "{out}");

@@ -65,7 +65,7 @@ struct Gc<T> {
 // SAFETY: `trace` reports every traced slot the data holds, as `Trace` requires of it.
 unsafe impl<T: Trace<V8>> GarbageCollected for Gc<T> {
     fn trace(&self, visitor: &mut Visitor) {
-        self.data.trace(&mut V8Tracer(visitor));
+        self.data.trace(&mut V8Tracer(Some(visitor)));
     }
 
     fn get_name(&self) -> &'static CStr {
@@ -355,6 +355,8 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
 /// Puts `data` in the realm's cppgc heap and wraps it into `object`. `chain` lives as long
 /// as the realm.
 fn wrap<T: Trace<V8> + 'static>(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, chain: *const [TypeId], data: T) {
+    // nothing fails from here on, so every slot marked goes into the object
+    data.trace(&mut V8Tracer(None));
     let gc = Gc {
         head: Head {
             chain,

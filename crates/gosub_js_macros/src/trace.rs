@@ -7,7 +7,7 @@ use syn::{
 };
 
 pub(crate) fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
-    not_here(&input.attrs)?;
+    let no_slots = no_slots(&input.attrs)?;
     let runtime = runtime_param(&input)?;
     let r = runtime.clone().unwrap_or_else(|| unused_param(&input));
 
@@ -62,17 +62,56 @@ pub(crate) fn derive(input: DeriveInput) -> syn::Result<TokenStream> {
         quote! { tracer }
     };
 
+    // `#[trace(no_slots)]` says `SLOTS` instead of computing it, for a type that contains
+    // itself: the computed one would depend on itself. The claim is checked per field in
+    // `trace`, which reads the fields' `SLOTS`, not the type's own.
+    let (slots, checks) = if no_slots {
+        let checks = traced_types.iter().map(|ty| {
+            quote! {
+                const {
+                    ::core::assert!(
+                        !<#ty as ::gosub_js::Trace<#r>>::SLOTS,
+                        "#[trace(no_slots)] on a type with a field that can hold a Traced slot"
+                    )
+                };
+            }
+        });
+        (quote! { false }, quote! { #(#checks)* })
+    } else {
+        (
+            quote! { false #(|| <#traced_types as ::gosub_js::Trace<#r>>::SLOTS)* },
+            TokenStream::new(),
+        )
+    };
+
+    // the pin-project guard: a second impl of this trait for the type, so a `Drop` impl of
+    // the type makes them conflict. `drop(&mut self)` could move a slot out of the data.
+    let (own_impl_generics, _, own_where_clause) = input.generics.split_for_impl();
+    let no_drop = quote! {
+        const _: () = {
+            trait MustNotImplDrop {}
+            #[allow(drop_bounds)]
+            impl<T: ::core::ops::Drop> MustNotImplDrop for T {}
+            impl #own_impl_generics MustNotImplDrop for #name #ty_generics #own_where_clause {}
+        };
+    };
+
     Ok(quote! {
-        // SAFETY: reports every field but those marked `#[trace(skip)]`, which hold no
-        // `Traced` by the contract of `Traced::new`
+        // SAFETY: reports every field but those marked `#[trace(skip)]`, whose slots are
+        // never marked and so never hold a value; no `Drop` impl moves a slot out (above)
         #[automatically_derived]
         unsafe impl #impl_generics ::gosub_js::Trace<#r> for #name #ty_generics #where_clause {
+            const SLOTS: bool = #slots;
+
             fn trace(&self, #tracer: &mut <#r as ::gosub_js::Runtime>::Tracer<'_>) {
+                #checks
                 match *self {
                     #(#arms)*
                 }
             }
         }
+
+        #no_drop
     })
 }
 
@@ -193,7 +232,35 @@ fn skipped(attrs: &[syn::Attribute]) -> syn::Result<bool> {
     Ok(skip)
 }
 
-/// `#[trace(...)]` on the type or a variant, where it would do nothing: an error, so that a
+/// Whether the type carries `#[trace(no_slots)]`. Anything else in a `#[trace(...)]` on the
+/// type is an error, as on a variant.
+fn no_slots(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    let mut no_slots = false;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("trace")) {
+        let mut empty = true;
+        attr.parse_nested_meta(|meta| {
+            empty = false;
+            if meta.path.is_ident("no_slots") {
+                no_slots = true;
+                Ok(())
+            } else {
+                Err(Error::new_spanned(
+                    attr,
+                    "#[trace(...)] goes on a field; on the type only #[trace(no_slots)] exists",
+                ))
+            }
+        })?;
+        if empty {
+            return Err(Error::new_spanned(
+                attr,
+                "an empty #[trace()]: on the type only #[trace(no_slots)] exists",
+            ));
+        }
+    }
+    Ok(no_slots)
+}
+
+/// `#[trace(...)]` on a variant, where it would do nothing: an error, so that a
 /// `#[trace(skip)]` meant for a variant's fields is not taken as done.
 fn not_here(attrs: &[syn::Attribute]) -> syn::Result<()> {
     match attrs.iter().find(|attr| attr.path().is_ident("trace")) {

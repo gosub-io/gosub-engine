@@ -290,9 +290,14 @@ pub trait Scope<'s, R: Runtime> {
     /// A new instance of class `C` carrying `data`. The class's prototype is made on first
     /// use in this realm and kept.
     ///
+    /// The slots `data` reports are marked here, and from then on take stores
+    /// ([`Traced`]); a slot stored to before the call holds nothing after it.
+    ///
     /// Engines: put `data` in the engine's heap, tied to the object, so the collector traces
     /// it ([`Trace`](crate::Trace)) and drops it with the object (V8: a cppgc object through
-    /// `Object::wrap`; SpiderMonkey: a reserved slot, with trace and finalize hooks).
+    /// `Object::wrap`; SpiderMonkey: a reserved slot, with trace and finalize hooks). Before
+    /// that, once, trace `data` with a `Tracer` that marks each slot it is given
+    /// ([`Traced::mark`](crate::Traced::mark)) and reports nothing to the collector.
     ///
     /// Engines: called from a class's constructor native, the instance a `new` expression
     /// gets the prototype WebIDL's "internally create a new object implementing the
@@ -322,14 +327,18 @@ pub trait Scope<'s, R: Runtime> {
     /// operations to reach with [`Scope::namespace`]. Once per realm: a second call throws a
     /// `TypeError` and drops its `data`.
     ///
+    /// The slots `data` reports are marked here, as in [`Scope::new_instance`]; a slot
+    /// stored to before the call holds nothing after it.
+    ///
     /// Engines: make the object as WebIDL's "create a namespace object" does: an ordinary
     /// object whose prototype is `Object.prototype` (or, with
     /// [`Namespace::EMPTY_PROTOTYPE`](crate::Namespace::EMPTY_PROTOTYPE), a new empty object
     /// whose prototype is `Object.prototype`), with the members as own properties,
     /// operations that are not constructors and check no receiver, and a `@@toStringTag` of
-    /// [`Namespace::NAME`](crate::Namespace::NAME). Trace the data as an instance's, and keep
-    /// it reachable for the realm's life, also when no script can reach the object. Refuse
-    /// (with a `TypeError`) a member with a setter or flagged `unforgeable`.
+    /// [`Namespace::NAME`](crate::Namespace::NAME). Mark and trace the data as
+    /// [`Scope::new_instance`] does, and keep it reachable for the realm's life, also when no
+    /// script can reach the object. Refuse (with a `TypeError`) a member with a setter or
+    /// flagged `unforgeable`.
     fn new_namespace<N: Namespace<R>>(&mut self, data: N::Data) -> JsResult<R::Object<'s>>;
     /// The data of namespace `N` in this realm; `None` before [`Scope::new_namespace`].
     ///
@@ -337,17 +346,17 @@ pub trait Scope<'s, R: Runtime> {
     /// dropped.
     fn namespace<N: Namespace<R>>(&mut self) -> Option<&'s N::Data>;
 
-    /// Puts `value` (or nothing) in a traced slot. The slot belongs to native data that
-    /// reports it from [`Trace::trace`](crate::Trace::trace), as
-    /// [`Traced::new`](crate::Traced::new) requires.
+    /// Puts `value` (or nothing) in a traced slot. Does nothing when the slot is not marked:
+    /// it is not in data handed to [`Scope::new_instance`] or [`Scope::new_namespace`] (see
+    /// [`Traced`]).
     ///
-    /// A slot holding a value belongs to the realm that stored it, until it is emptied
-    /// again. Only that realm stores into it; data shared between objects (through an `Rc`)
-    /// keeps its slots in one realm.
+    /// A slot belongs to the realm that first stored into it, also once it is emptied again:
+    /// the data that holds it is traced by that realm only. Only that realm stores into it.
     ///
-    /// Engines: this is where the write barrier goes. Check the slot's realm: a store from
-    /// another realm is a broken invariant (V8 aborts: a handle of one isolate cannot be
-    /// reset from another).
+    /// Engines: refuse a slot that is not marked
+    /// ([`Traced::is_marked`](crate::Traced::is_marked)) before anything else. This is where
+    /// the write barrier goes. Check the slot's realm: a store from another realm is a broken
+    /// invariant (V8 aborts: a handle of one isolate cannot be reset from another).
     fn store(&mut self, slot: Pin<&Traced<R>>, value: Option<R::Value<'s>>);
     /// The slot's value; `None` when it is empty or holds a value of another realm.
     ///

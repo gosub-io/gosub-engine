@@ -35,9 +35,7 @@ impl<R: Runtime> NodeData<R> {
             name: name.to_string(),
             id: RefCell::default(),
             attributes: RefCell::default(),
-            // SAFETY: the data is handed to `new_instance` before the slot is stored to,
-            // and `trace` reports it
-            style: unsafe { Traced::boxed() },
+            style: Traced::boxed(),
         }
     }
 }
@@ -649,16 +647,12 @@ mod probe {
 
     impl<R: Runtime> ProbeData<R> {
         pub fn new() -> Self {
-            // SAFETY: the data is handed to `new_instance` before a slot is stored to, and
-            // `trace` reports all four
-            unsafe {
-                Self {
-                    cache: Traced::boxed(),
-                    hook: Traced::boxed(),
-                    me: Traced::boxed(),
-                    seen: Traced::boxed(),
-                    calls: Cell::new(0),
-                }
+            Self {
+                cache: Traced::boxed(),
+                hook: Traced::boxed(),
+                me: Traced::boxed(),
+                seen: Traced::boxed(),
+                calls: Cell::new(0),
             }
         }
     }
