@@ -1161,13 +1161,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// The renderer shows the page again: the way back from [`Self::show_document_half`].
     /// Where the page is scrolled to and what is under the pointer come back to the tab half;
     /// what the document half rendered goes, so input does not hit-test a layout no longer
-    /// shown.
+    /// shown. Damage the document half has not rendered yet (a resize, a hover) is the
+    /// renderer's to render now.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn show_renderer(&mut self) {
         let Some(page) = self.page.as_mut().filter(|_| self.local_fallback) else {
             return;
         };
         self.local_fallback = false;
+        self.damage.escalate(page.damage.level());
         self.scene_epoch = self.scene_epoch.max(page.scene_epoch);
         (self.scroll_x, self.scroll_y) = page.scroll_xy();
         self.hover_leaf = page.hover_leaf;
@@ -3658,6 +3660,51 @@ mod tests {
             assert!(!ctx.local_fallback, "the renderer shows the page");
             assert_eq!(ctx.page_height(), 1000.0, "the renderer's page");
             assert!(ctx.scene_epoch() > shown, "a frame follows");
+        }
+
+        /// A whole page from the renderer (media) that lands after a resize while the document
+        /// half showed the page was laid out for the old screen: the renderer lays it out again
+        /// for the screen of now. (A resize pass cannot land here: the resize did not go to the
+        /// renderer, and falling back superseded the passes before it.)
+        #[test]
+        fn a_whole_page_landing_after_a_resize_while_falling_back_is_laid_out_again() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            let attempts = ctx.remote_epoch();
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+            assert_eq!(ctx.viewport().width, 600);
+            assert_eq!(ctx.page_width(), 600.0, "laid out for the screen of now");
+        }
+
+        /// A hover the document half has not painted yet when a whole page from the renderer
+        /// lands is still owed: the renderer paints it.
+        #[test]
+        fn a_hover_not_painted_when_a_whole_page_lands_while_falling_back_is_owed() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            // as under a resident renderer, which repaints a hover instead of rendering again
+            ctx.page_mut().hover_rerenders = false;
+            let (dirty, _, _) = ctx.update_hover(10.0, 10.0);
+            assert!(dirty, "the link has a :hover rule");
+            assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+
+            land(&mut ctx, PassKind::Media, remote_page(1000.0));
+
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert_eq!(ctx.damage.level(), DamageLevel::Paint, "the hover is still to paint");
         }
 
         /// Part of a page from the renderer (input, scroll) that lands while the document half
