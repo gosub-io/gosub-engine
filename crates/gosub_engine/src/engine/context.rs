@@ -3639,7 +3639,9 @@ mod tests {
 
             // a `:hover` change goes to the renderer, which fails again
             ctx.update_hover(10.0, 10.0);
+            let attempts = ctx.remote_epoch();
             ctx.rebuild_render_list_if_needed();
+            assert!(ctx.remote_epoch() > attempts, "the renderer was tried again");
             assert!(ctx.local_fallback, "fell back again");
             assert_eq!(ctx.render_list().items.len(), drawn, "after the hover");
             assert_eq!(blits(&ctx), blits(&plain), "after the hover");
