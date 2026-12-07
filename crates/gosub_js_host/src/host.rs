@@ -470,6 +470,39 @@ mod tests {
     }
 
     #[test]
+    fn console_formats_a_string_first_argument() {
+        assert_eq!(console("console.log('%s!', 'x')"), [line(ConsoleLevel::Log, "x!")]);
+        assert_eq!(console("console.info('%d', 4.7)"), [line(ConsoleLevel::Info, "4")]);
+        assert_eq!(
+            console("console.warn('a%cb', 'color: red')"),
+            [line(ConsoleLevel::Warn, "ab")]
+        );
+        assert_eq!(
+            console("console.error('%f', '1e21')"),
+            [line(ConsoleLevel::Error, "1e+21")]
+        );
+        assert_eq!(
+            console("console.debug('%s', 'a', 'b')"),
+            [line(ConsoleLevel::Debug, "a b")]
+        );
+        assert_eq!(console("console.trace('%s!', 'x')"), [line(ConsoleLevel::Log, "x!")]);
+        assert_eq!(console("console.group('%s', 'g')"), [line(ConsoleLevel::Log, "g")]);
+        assert_eq!(
+            console("console.groupCollapsed('%s', 'h')"),
+            [line(ConsoleLevel::Log, "h")]
+        );
+        assert_eq!(
+            console("console.assert(false, '%s', 'x')"),
+            [line(ConsoleLevel::Error, "Assertion failed: x")]
+        );
+        assert_eq!(
+            console("console.log(new String('%s'), 'x')"),
+            [line(ConsoleLevel::Log, "%s x")]
+        );
+        assert_eq!(console("console.log(1, '%s')"), [line(ConsoleLevel::Log, "1 %s")]);
+    }
+
+    #[test]
     fn console_arguments_are_stringified() {
         assert_eq!(
             console("console.log(1.5, true, null, undefined, [1, 2], {})"),
@@ -525,6 +558,33 @@ mod tests {
         // text up to the limit is left alone
         let lines = console("console.log('c'.repeat(65536))");
         assert_eq!(lines[0].1, "c".repeat(MAX_CALL_TEXT));
+    }
+
+    #[test]
+    fn a_formatted_console_call_passes_on_a_bounded_amount_of_text() {
+        use gosub_js_api::console::{CUT, MAX_CALL_TEXT};
+
+        // 65534 bytes of data, each `%f` of `1e20` writes 21
+        let lines = console("console.log('%f'.repeat(9362), ...new Array(9362).fill('1e20'))");
+        assert_eq!(lines.len(), 1);
+        let text = &lines[0].1;
+        assert!(text.ends_with(CUT), "{}", &text[text.len() - 20..]);
+        assert_eq!(text.len(), MAX_CALL_TEXT);
+        assert!(text.starts_with("100000000000000000000100000000000000000000"));
+
+        // the mark of the cut argument would be split by the second cut: it is cut in front.
+        // The data before the cut one takes 25 bytes.
+        let lines = console("console.log('%f%s' + 'X'.repeat(15), '1e20', 'a'.repeat(100000))");
+        assert_eq!(
+            lines[0].1,
+            format!("1{}{}{CUT}", "0".repeat(20), "a".repeat(MAX_CALL_TEXT - CUT.len() - 25))
+        );
+    }
+
+    #[test]
+    fn console_data_keeps_its_whitespace() {
+        assert_eq!(console("console.log('a', 'b  ')"), [line(ConsoleLevel::Log, "a b  ")]);
+        assert_eq!(console("console.log('%s\\n', 'x')"), [line(ConsoleLevel::Log, "x\n")]);
     }
 
     #[test]

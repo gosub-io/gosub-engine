@@ -32,8 +32,8 @@
 //!       type Target = Inner;
 //!       fn deref(&self) -> &Inner { &self.0 }
 //!   }
-//!   # unsafe impl<R: Runtime> Trace<R> for Inner { fn trace(&self, _: &mut R::Tracer<'_>) {} }
-//!   # unsafe impl<R: Runtime> Trace<R> for Outer { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   # unsafe impl<R: Runtime> Trace<R> for Inner { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   # unsafe impl<R: Runtime> Trace<R> for Outer { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
 //!   pub struct Parent;
 //!   pub struct Child;
 //!
@@ -119,7 +119,8 @@
 //!   - `#[optional] x: Option<T>`: `optional T x`; `None` when missing or `undefined`.
 //!   - `#[optional(default = expr)] x: T`: `optional T x = expr`. `expr` is evaluated
 //!     as if written in the impl block, so `Self` is the interface and the names it uses
-//!     are the module's; a string literal is a `String`.
+//!     are the module's; a string literal goes through `Into`, so it can be a `String`
+//!     or a `DomString`.
 //!   - `#[variadic] xs: Vec<T>`: `T... xs`, the last argument.
 //!   - A plain `Option<T>` is a required nullable argument, `T? x`.
 //!   - `R::Value<'s>` (`any`) is passed as it is; `R::Object<'s>` and `R::Function<'s>`
@@ -141,7 +142,7 @@
 //!       fn from(thrown: Thrown) -> Self { thrown.0 }
 //!   }
 //!   pub struct Element;
-//!   # unsafe impl<R: Runtime> Trace<R> for Element { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   # unsafe impl<R: Runtime> Trace<R> for Element { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
 //!
 //!   #[interface]
 //!   impl Element {
@@ -160,7 +161,7 @@
 //!       fn from(thrown: Thrown) -> Self { thrown.0 }
 //!   }
 //!   pub struct Element;
-//!   # unsafe impl<R: Runtime> Trace<R> for Element { fn trace(&self, _: &mut R::Tracer<'_>) {} }
+//!   # unsafe impl<R: Runtime> Trace<R> for Element { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
 //!
 //!   #[interface]
 //!   impl Element {
@@ -180,14 +181,14 @@
 //! ```
 //! use std::cell::RefCell;
 //!
-//! use gosub_js::{ErrorKind, JsResult, Runtime, Scope};
+//! use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
 //! use gosub_js_macros::{interface, Trace};
 //!
 //! /// What every node carries: `Node` and `Element` share it.
 //! #[derive(Trace)]
 //! pub struct NodeData {
-//!     name: String,
-//!     id: RefCell<String>,
+//!     name: DomString,
+//!     id: RefCell<DomString>,
 //! }
 //!
 //! pub struct Node;
@@ -203,7 +204,7 @@
 //!     pub const ELEMENT_NODE: u16 = 1;
 //!
 //!     #[attribute(readonly)]
-//!     fn node_name(this: &NodeData) -> String {
+//!     fn node_name(this: &NodeData) -> DomString {
 //!         this.name.clone()
 //!     }
 //! }
@@ -217,30 +218,31 @@
 //! #[interface(extends = Node)]
 //! impl Element {
 //!     #[constructor]
-//!     fn constructor(name: String) -> NodeData {
+//!     fn constructor(name: DomString) -> NodeData {
 //!         NodeData { name, id: RefCell::default() }
 //!     }
 //!
 //!     #[attribute]
-//!     fn id(this: &NodeData) -> String {
+//!     fn id(this: &NodeData) -> DomString {
 //!         this.id.borrow().clone()
 //!     }
 //!
-//!     fn set_id(this: &NodeData, value: String) {
+//!     fn set_id(this: &NodeData, value: DomString) {
 //!         *this.id.borrow_mut() = value;
 //!     }
 //!
 //!     #[operation]
-//!     fn matches<'s, R: Runtime>(this: &NodeData, s: &mut R::Scope<'s>, selectors: String) -> JsResult<bool> {
-//!         match selectors.strip_prefix('#') {
-//!             Some(id) => Ok(*this.id.borrow() == id),
+//!     fn matches<'s, R: Runtime>(this: &NodeData, s: &mut R::Scope<'s>, selectors: DomString) -> JsResult<bool> {
+//!         match selectors.as_str().and_then(|selectors| selectors.strip_prefix('#')) {
+//!             Some(id) => Ok(*this.id.borrow() == *id),
 //!             None => Err(s.throw_error(ErrorKind::SyntaxError, "only #id is supported")),
 //!         }
 //!     }
 //!
 //!     #[static_operation]
-//!     fn is_valid_name(name: String, #[optional(default = false)] strict: bool) -> bool {
-//!         !name.is_empty() && (!strict || name.chars().all(|c| c.is_ascii_alphanumeric()))
+//!     fn is_valid_name(name: DomString, #[optional(default = false)] strict: bool) -> bool {
+//!         name.as_str()
+//!             .is_some_and(|name| !name.is_empty() && (!strict || name.chars().all(|c| c.is_ascii_alphanumeric())))
 //!     }
 //! }
 //! ```
@@ -331,13 +333,15 @@ pub fn namespace(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// use std::cell::{Cell, RefCell};
 /// use std::pin::Pin;
 ///
-/// use gosub_js::{Runtime, Traced};
+/// use gosub_js::{Runtime, Traced, TracedList};
 /// use gosub_js_macros::Trace;
 ///
 /// #[derive(Trace)]
 /// pub struct Listeners<R: Runtime> {
-///     list: RefCell<Vec<Pin<Box<Traced<R>>>>>,
+///     list: TracedList<R>,
+///     style: Pin<Box<Traced<R>>>,
 ///     fired: Cell<u32>,
+///     names: RefCell<Vec<String>>,
 ///     #[trace(skip)]
 ///     printer: Box<dyn Fn(&str)>,
 /// }
@@ -352,12 +356,195 @@ pub fn namespace(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// map's `Trace` does not need: such a type writes its `unsafe impl Trace` by hand.
 ///
 /// `#[trace(skip)]` leaves a field out, for a type that is not `Trace` and cannot be (one
-/// from another crate). A skipped field holds no `Traced`, as
-/// [`Traced::new`](gosub_js::Traced::new) requires of whoever made the slot.
+/// from another crate). A slot in a skipped field is never marked, so it stays inert (see
+/// [`Traced`](gosub_js::Traced)).
 ///
-/// A `RefCell` field is borrowed at every collection, as any `Trace` of a `RefCell` does, so
-/// the rule of [`gosub_js::gc`] holds for each one: no mutable borrow across an engine call.
-/// A field that holds no JS value and is borrowed that way anyway can be skipped instead.
+/// A slot under a `RefCell` or an `Rc` could leave the data, so such a field does not build
+/// once the data is used with an engine (see [`Trace::SLOTS`](gosub_js::Trace::SLOTS)):
+///
+/// ```compile_fail,E0080
+/// use std::cell::RefCell;
+/// use std::pin::Pin;
+///
+/// use gosub_js::{Runtime, Trace, Traced};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     // `slot.borrow_mut().take()` would move the slot out
+///     slot: RefCell<Option<Pin<Box<Traced<R>>>>>,
+/// }
+///
+/// fn trace(data: &Data<V8>, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     data.trace(tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// ```compile_fail,E0080
+/// use std::pin::Pin;
+/// use std::rc::Rc;
+///
+/// use gosub_js::{Runtime, Trace, Traced};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     // a clone of the `Rc` kept elsewhere would keep the slot past the data
+///     shared: Rc<Pin<Box<Traced<R>>>>,
+/// }
+///
+/// fn trace(data: &Data<V8>, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     data.trace(tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// Nor does a slot under cells inside each other (`Rc<RefCell<..>>`, `RefCell<Rc<..>>`):
+///
+/// ```compile_fail,E0080
+/// use std::cell::RefCell;
+/// use std::pin::Pin;
+/// use std::rc::Rc;
+///
+/// use gosub_js::{Runtime, Trace, Traced};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     shared: Rc<RefCell<Option<Pin<Box<Traced<R>>>>>>,
+/// }
+///
+/// fn trace(data: &Data<V8>, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     data.trace(tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// ```compile_fail,E0080
+/// use std::cell::RefCell;
+/// use std::pin::Pin;
+/// use std::rc::Rc;
+///
+/// use gosub_js::{Runtime, Trace, Traced};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     shared: RefCell<Rc<Pin<Box<Traced<R>>>>>,
+/// }
+///
+/// fn trace(data: &Data<V8>, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     data.trace(tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// A `RefCell` or `Rc` of data with no slot is fine, and its `trace` borrows nothing, so a
+/// mutable borrow may be held across an engine call:
+///
+/// ```
+/// use std::cell::RefCell;
+/// use std::rc::Rc;
+///
+/// use gosub_js::{Runtime, Trace};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// struct Data {
+///     names: RefCell<Vec<String>>,
+///     shared: Rc<RefCell<String>>,
+/// }
+///
+/// fn trace(data: &Data, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     Trace::<V8>::trace(data, tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// A type that contains itself (a tree node with its children) cannot work out `SLOTS` from
+/// its fields: the answer depends on itself, and under a `RefCell` or `Rc` (its own fields'
+/// included, such as `Vec<Rc<Node>>`) rustc stops with E0391 "cycle detected". `#[trace(no_slots)]` on the type says it holds no slot instead;
+/// each reported field is checked against that when the type's `trace` is compiled:
+///
+/// ```
+/// use std::cell::RefCell;
+///
+/// use gosub_js::{Runtime, Trace};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// #[trace(no_slots)]
+/// struct Node {
+///     name: String,
+///     children: Vec<Node>,
+/// }
+///
+/// #[derive(Trace)]
+/// struct Data {
+///     tree: RefCell<Node>,
+/// }
+///
+/// fn trace(data: &Data, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     Trace::<V8>::trace(data, tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// ```compile_fail,E0080
+/// use std::cell::RefCell;
+///
+/// use gosub_js::{Runtime, Trace, Traced};
+/// use gosub_js_macros::Trace;
+/// use gosub_js_v8::V8;
+///
+/// #[derive(Trace)]
+/// #[trace(no_slots)]
+/// struct Node<R: Runtime> {
+///     slot: Option<Traced<R>>,
+///     next: Option<Box<Node<R>>>,
+/// }
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     head: RefCell<Node<R>>,
+/// }
+///
+/// fn trace(data: &Data<V8>, tracer: &mut <V8 as Runtime>::Tracer<'_>) {
+///     data.trace(tracer);
+/// }
+///
+/// let _ = trace as fn(&_, &mut _);
+/// ```
+///
+/// A type that derives `Trace` has no `Drop` impl: `drop(&mut self)` could move a slot out
+/// of the data. A field's own `Drop` is fine.
+///
+/// ```compile_fail,E0119
+/// use gosub_js::{Runtime, Traced};
+/// use gosub_js_macros::Trace;
+///
+/// #[derive(Trace)]
+/// struct Data<R: Runtime> {
+///     slot: Option<Traced<R>>,
+/// }
+///
+/// impl<R: Runtime> Drop for Data<R> {
+///     fn drop(&mut self) {}
+/// }
+/// ```
 ///
 /// A field that is neither `Trace` nor skipped is an error:
 ///

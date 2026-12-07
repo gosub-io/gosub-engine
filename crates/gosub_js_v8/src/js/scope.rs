@@ -4,14 +4,21 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Caught, Class, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position, PropertyFlags, Root,
-    Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position, PropertyFlags,
+    ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
 };
 use v8::Local;
 
 use crate::js::gc::V8RootSlot;
 use crate::js::realm::RealmState;
 use crate::js::{class, native, V8};
+
+/// The code units of `string`.
+pub(crate) fn dom_text(scope: &v8::PinScope<'_, '_>, string: Local<'_, v8::String>) -> DomString {
+    let mut units = vec![0; string.length()];
+    string.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    DomString::from_utf16(&units)
+}
 
 /// A scope of a [`V8Realm`](crate::V8Realm).
 ///
@@ -115,6 +122,17 @@ impl<'s> V8Scope<'s> {
         }
     }
 
+    /// A property name of `key`'s code units.
+    pub(crate) fn dom_key(&mut self, key: &DomString) -> JsResult<Local<'s, v8::String>> {
+        if let Some(key) = key.as_str() {
+            return self.key(key);
+        }
+        match v8::String::new_from_two_byte(&self.0, &key.to_utf16(), v8::NewStringType::Internalized) {
+            Some(key) => Ok(key),
+            None => Err(self.throw_error(ErrorKind::RangeError, "property name too long")),
+        }
+    }
+
     /// `Reflect.set(object, key, value)`, which says when the assignment failed.
     /// `Object::Set` succeeds where sloppy-mode code would, which is not what `set` promises.
     fn assign(
@@ -156,6 +174,16 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
 
     fn string(&mut self, value: &str) -> JsResult<Local<'s, v8::String>> {
         match v8::String::new(&self.0, value) {
+            Some(string) => Ok(string),
+            None => Err(self.throw_error(ErrorKind::RangeError, "string too long")),
+        }
+    }
+
+    fn dom_string(&mut self, value: &DomString) -> JsResult<Local<'s, v8::String>> {
+        if let Some(text) = value.as_str() {
+            return self.string(text);
+        }
+        match v8::String::new_from_two_byte(&self.0, &value.to_utf16(), v8::NewStringType::Normal) {
             Some(string) => Ok(string),
             None => Err(self.throw_error(ErrorKind::RangeError, "string too long")),
         }
@@ -256,6 +284,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         let string = value.to_string(&self.0);
         let string = self.check(string)?;
         Ok(string.to_rust_string_lossy(&self.0))
+    }
+
+    fn to_dom_string(&mut self, value: Local<'s, v8::Value>) -> JsResult<DomString> {
+        let string = value.to_string(&self.0);
+        let string = self.check(string)?;
+        Ok(dom_text(&self.0, string))
     }
 
     fn string_text(&mut self, value: Local<'s, v8::String>) -> String {
@@ -500,6 +534,9 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn store(&mut self, slot: Pin<&Traced<V8>>, value: Option<Local<'s, v8::Value>>) {
+        if !slot.is_marked() {
+            return;
+        }
         let realm = self.state().id;
         slot.slot().set(&self.0, realm, value);
     }
@@ -519,6 +556,18 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     fn rooted(&mut self, root: &Root<V8>) -> Option<Local<'s, v8::Value>> {
         let slot = root.slot();
         (slot.realm == self.state().id).then(|| Local::new(&self.0, &slot.value))
+    }
+
+    fn root_resolver(&mut self, resolver: Local<'s, v8::PromiseResolver>) -> ResolverRoot<V8> {
+        let root = self.root(resolver.into());
+        // SAFETY: the root holds a resolver
+        unsafe { ResolverRoot::from_root(root) }
+    }
+
+    fn rooted_resolver(&mut self, root: &ResolverRoot<V8>) -> Option<Local<'s, v8::PromiseResolver>> {
+        let value = self.rooted(root.root())?;
+        // SAFETY: only `root_resolver` makes a `ResolverRoot`, from a resolver
+        Some(unsafe { Local::cast_unchecked(value) })
     }
 
     fn enqueue_job(&mut self, f: Local<'s, v8::Function>) {

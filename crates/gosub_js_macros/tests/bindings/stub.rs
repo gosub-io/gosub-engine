@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
-    ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, Root, Runtime, Scope,
-    ScriptOrigin, Terminator, Thrown, Traced, Tracer, ValueKind,
+    class_info, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
+    ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime,
+    Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind,
 };
 
 pub struct Stub;
@@ -83,8 +83,13 @@ impl Terminator for StubTerminator {
 
 pub struct StubTracer;
 
+/// The stub has no collector: the tracer only marks, in `new_instance` and `new_namespace`.
 impl Tracer<Stub> for StubTracer {
-    fn trace(&mut self, _slot: &Traced<Stub>) {}
+    fn trace(&mut self, slot: &Traced<Stub>) {
+        // SAFETY: only `instance` and `new_namespace` trace, the data they leak for the rest of
+        // the process
+        unsafe { slot.mark() };
+    }
 }
 
 impl Runtime for Stub {
@@ -185,6 +190,7 @@ impl StubScope {
 
     /// An instance of `C`, as `new_instance` makes it.
     pub fn instance<C: Class<Stub>>(&mut self, data: C::Data) -> Val {
+        data.trace(&mut StubTracer);
         let data: &'static C::Data = Box::leak(Box::new(data));
         self.push(Object {
             class: Some(class_info::<Stub, C>),
@@ -217,6 +223,11 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn string(&mut self, value: &str) -> JsResult<Val> {
         Ok(self.str(value))
+    }
+
+    // stub strings are Rust text: a lone surrogate becomes U+FFFD here
+    fn dom_string(&mut self, value: &DomString) -> JsResult<Val> {
+        Ok(self.str(&value.to_string_lossy()))
     }
 
     fn kind(&mut self, value: Val) -> ValueKind {
@@ -301,6 +312,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
             Val::Str(i) => self.strings.get(i).cloned().unwrap_or_default(),
             Val::Obj(_) => "[object Object]".to_string(),
         })
+    }
+
+    fn to_dom_string(&mut self, value: Val) -> JsResult<DomString> {
+        self.to_string(value).map(DomString::from)
     }
 
     fn string_text(&mut self, value: Val) -> String {
@@ -457,6 +472,7 @@ impl<'s> Scope<'s, Stub> for StubScope {
         if self.namespaces.contains_key(&TypeId::of::<N>()) {
             return Err(self.throw_error(ErrorKind::TypeError, "namespace already set up"));
         }
+        data.trace(&mut StubTracer);
         let data: &'static N::Data = Box::leak(Box::new(data));
         self.namespaces.insert(TypeId::of::<N>(), data);
         Ok(self.push(Object::default()))
@@ -467,6 +483,9 @@ impl<'s> Scope<'s, Stub> for StubScope {
     }
 
     fn store(&mut self, slot: Pin<&Traced<Stub>>, value: Option<Val>) {
+        if !slot.is_marked() {
+            return;
+        }
         slot.get_ref().slot().set(value);
     }
 
@@ -480,6 +499,15 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn rooted(&mut self, root: &Root<Stub>) -> Option<Val> {
         Some(*root.slot())
+    }
+
+    fn root_resolver(&mut self, resolver: Val) -> ResolverRoot<Stub> {
+        // SAFETY: the root holds a resolver
+        unsafe { ResolverRoot::from_root(self.root(resolver)) }
+    }
+
+    fn rooted_resolver(&mut self, root: &ResolverRoot<Stub>) -> Option<Val> {
+        self.rooted(root.root())
     }
 
     fn enqueue_job(&mut self, _f: Val) {}
