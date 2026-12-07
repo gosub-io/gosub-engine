@@ -3598,22 +3598,49 @@ mod tests {
         /// draws it, every time it falls back.
         #[test]
         fn falling_back_on_the_render_list_path_draws_the_page() {
+            struct Solid;
+            impl Rasterable for Solid {
+                fn rasterize(
+                    &self,
+                    tile: &gosub_render_pipeline::tiler::Tile,
+                    store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                    let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
+                    let pixels = vec![0xFFu8; w * h * 4];
+                    Some(store.add(
+                        w,
+                        h,
+                        pixels,
+                        gosub_render_pipeline::render::backend::PixelFormat::PreMulArgb32,
+                    ))
+                }
+            }
+            fn blits(ctx: &BrowsingContext<DefaultRenderConfig>) -> usize {
+                let items = &ctx.render_list().items;
+                items.iter().filter(|i| matches!(i, DisplayItem::Blit { .. })).count()
+            }
+
             let mut plain = internal(LINK);
+            plain.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
             plain.remote_renderer = None;
             plain.rebuild_render_list_if_needed();
             let drawn = plain.render_list().items.len();
-            assert!(drawn > 0);
+            assert!(blits(&plain) > 0, "the page is drawn");
 
             let mut ctx = internal(LINK);
+            ctx.set_rasterizer(Box::new(Solid), RasterStrategy::ParallelCached);
             ctx.rebuild_render_list_if_needed();
             assert!(ctx.local_fallback, "fell back");
             assert_eq!(ctx.render_list().items.len(), drawn);
+            assert_eq!(blits(&ctx), blits(&plain));
 
             // a `:hover` change goes to the renderer, which fails again
             ctx.update_hover(10.0, 10.0);
             ctx.rebuild_render_list_if_needed();
             assert!(ctx.local_fallback, "fell back again");
             assert_eq!(ctx.render_list().items.len(), drawn, "after the hover");
+            assert_eq!(blits(&ctx), blits(&plain), "after the hover");
         }
 
         /// A whole page from the renderer (media, resize) that lands while the document half
