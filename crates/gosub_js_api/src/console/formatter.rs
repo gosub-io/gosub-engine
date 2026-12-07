@@ -184,6 +184,10 @@ fn number_to_string(x: f64) -> String {
 /// lies exactly halfway between two that read back as `x` (ECMA-262 section 6.1.6.1.20, Note 2).
 /// `{:e}` rounds such a tie up, so the even one is the lower one.
 fn even_on_a_tie(x: f64, digits: &str, exponent: i32) -> String {
+    // rounded up from a tie, an even last digit has an odd one below it (9 below a carried 0)
+    if digits.bytes().last().is_some_and(|d| d % 2 == 0) {
+        return digits.to_owned();
+    }
     // 767 digits after the point hold any f64 exactly
     let exact = format!("{x:.767e}");
     let Some((mantissa, exact_exponent)) = exact.split_once('e') else {
