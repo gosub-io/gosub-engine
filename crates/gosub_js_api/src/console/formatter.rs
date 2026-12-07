@@ -161,7 +161,7 @@ fn number_to_string(x: f64) -> String {
     let Ok(exponent) = exponent.parse::<i32>() else {
         return x.to_string();
     };
-    let digits = mantissa.cow_replace('.', "");
+    let digits = even_on_a_tie(x, &mantissa.cow_replace('.', ""), exponent);
     let k = digits.len() as i32;
     let n = exponent + 1;
 
@@ -177,6 +177,40 @@ fn number_to_string(x: f64) -> String {
         let (first, rest) = digits.split_at(1);
         let dot = if rest.is_empty() { "" } else { "." };
         format!("{first}{dot}{rest}e{sign}{}", (n - 1).abs())
+    }
+}
+
+/// The shortest `digits` of `x` (`d.ddd` times 10^`exponent`), with the even last digit when `x`
+/// lies exactly halfway between two that read back as `x` (ECMA-262 section 6.1.6.1.20, Note 2).
+/// `{:e}` rounds such a tie up, so the even one is the lower one.
+fn even_on_a_tie(x: f64, digits: &str, exponent: i32) -> String {
+    // 767 digits after the point hold any f64 exactly
+    let exact = format!("{x:.767e}");
+    let Some((mantissa, exact_exponent)) = exact.split_once('e') else {
+        return digits.to_owned();
+    };
+    let exact = mantissa.cow_replace('.', "");
+    let Some((lower, rest)) = exact.split_at_checked(digits.len()) else {
+        return digits.to_owned();
+    };
+    if exact_exponent.parse() != Ok(exponent) {
+        return digits.to_owned();
+    }
+
+    let tie = rest
+        .strip_prefix('5')
+        .is_some_and(|zeros| zeros.bytes().all(|b| b == b'0'));
+    let even = lower.bytes().last().is_some_and(|d| d % 2 == 0);
+    if !tie || !even || lower == digits {
+        return digits.to_owned();
+    }
+
+    // next to a power of two the lower neighbour is closer, and the lower digits can miss `x`
+    let (first, fraction) = lower.split_at(1);
+    if format!("{first}.{fraction}e{exponent}").parse() == Ok(x) {
+        lower.to_owned()
+    } else {
+        digits.to_owned()
     }
 }
 
@@ -303,5 +337,23 @@ mod tests {
         for (x, text) in cases {
             assert_eq!(number_to_string(x), text, "{x:?}");
         }
+    }
+
+    #[test]
+    fn a_tie_between_two_last_digits_takes_the_even_one() {
+        // each double lies exactly halfway between two last digits (the first is ...079.625)
+        let cases = [
+            ("246126055832079.62", "246126055832079.62"),
+            ("-76260901156.76562", "-76260901156.76562"),
+            ("1186511275380864.2", "1186511275380864.2"),
+            ("26829767983277.312", "26829767983277.312"),
+            ("239151396479516.88", "239151396479516.88"),
+            // 2^-24: the even `...062` reads back as the double below it
+            ("5.9604644775390625e-8", "5.960464477539063e-8"),
+        ];
+        for (literal, text) in cases {
+            assert_eq!(number_to_string(literal.parse().unwrap()), text, "{literal}");
+        }
+        assert_eq!(format(&[&"%f", &"246126055832079.62"]), "246126055832079.62");
     }
 }
