@@ -57,7 +57,7 @@ pub struct Group {
 
 /// Console is the main struct that holds all the console methods.
 pub struct Console {
-    /// Timers that are currently running or have run
+    /// Timers that are currently running
     timer_map: HashMap<DomString, Timer>,
     /// Counts that are currently running or have run
     count_map: HashMap<DomString, usize>,
@@ -299,7 +299,8 @@ impl Console {
             Err(_) => 0,
         };
 
-        let Some(timer) = self.timer_map.get(label) else {
+        // The timer goes, so the label can be started again (spec section 1.4.3 step 3)
+        let Some(timer) = self.timer_map.remove(label) else {
             let warning = format!("Timer '{}' does not exist", label.to_string_lossy());
             self.printer.print(LogLevel::Warn, &[&warning], &[]);
             return;
@@ -432,6 +433,50 @@ $",
             "^\\[warn\\] Timer '\u{FFFD}' already started
 \\[warn\\] Timer '\u{FFFD}' does not exist
 \u{FFFD}: \\d+ms - timer ended
+$",
+        )
+        .unwrap();
+        assert!(re.is_match(&out), "{out}");
+    }
+
+    #[test]
+    fn time_end_removes_the_timer() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+        let lone = DomString::from_utf16(&[0xD800]);
+        let replacement = DomString::from("\u{FFFD}");
+
+        c.time(&"a".into());
+        let first = c.timer_map.get(&"a".into()).map(|timer| timer.start);
+        c.time(&"b".into());
+        sleep(std::time::Duration::from_millis(100));
+        c.time_end(&"a".into());
+        c.time_end(&"a".into());
+        c.time_log(&"a".into(), &[]);
+        assert!(c.elapsed(&"b".into()).is_some_and(|ms| ms >= 100));
+        // started again, so it times from here and not from the first start
+        c.time(&"a".into());
+        let again = c.timer_map.get(&"a".into()).map(|timer| timer.start);
+        assert!(first.zip(again).is_some_and(|(first, again)| again >= first + 100));
+        c.time_end(&"a".into());
+        c.time_end(&"never".into());
+
+        c.time(&lone);
+        c.time(&replacement);
+        c.time_end(&lone);
+        assert!(c.elapsed(&replacement).is_some());
+        c.time_log(&lone, &[]);
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        let re = Regex::new(
+            "^a: \\d{3,}ms - timer ended
+\\[warn\\] Timer 'a' does not exist
+\\[warn\\] Timer 'a' does not exist
+a: \\d+ms - timer ended
+\\[warn\\] Timer 'never' does not exist
+\u{FFFD}: \\d+ms - timer ended
+\\[warn\\] Timer '\u{FFFD}' does not exist
 $",
         )
         .unwrap();

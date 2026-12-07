@@ -1025,6 +1025,41 @@ fn check_console_dir_passes_a_termination_on<R: Runtime>() {
     assert!(matches!(stopper.join(), Ok(true)));
 }
 
+/// timeEnd removes the timer: the label can be started again, and a second timeEnd or a
+/// timeLog warns. (That the new timer counts from its own start is checked in the unit test:
+/// here it would depend on how fast the test runs.)
+fn check_console_time_end<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+
+        check!(
+            s,
+            "console.time('a'), true",
+            "(() => { const t = Date.now(); while (Date.now() - t < 100); })(), true",
+            "console.timeEnd('a'), console.timeEnd('a'), console.timeLog('a'), true",
+            "console.time('a'), console.timeEnd('a'), true",
+            "console.time(), console.timeEnd(), console.time(), console.timeEnd(), true",
+        );
+        let lines = lines.borrow();
+        let ms = |line: &str, prefix: &str| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix("ms"))
+                .and_then(|ms| ms.parse::<u32>().ok())
+        };
+        assert!(
+            ms(&lines[0], "[timeend] a: ").is_some_and(|ms| ms >= 100),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(lines[1], "[warn] Timer 'a' does not exist");
+        assert_eq!(lines[2], "[warn] Timer 'a' does not exist");
+        assert!(ms(&lines[3], "[timeend] a: ").is_some(), "{}", lines[3]);
+        assert!(ms(&lines[4], "[timeend] default: ").is_some(), "{}", lines[4]);
+        assert!(ms(&lines[5], "[timeend] default: ").is_some(), "{}", lines[5]);
+        assert_eq!(lines.len(), 6);
+    });
+}
+
 /// Labels are DOMStrings: a lone surrogate is its own counter or timer, not U+FFFD's, and
 /// prints as U+FFFD.
 fn check_console_labels<R: Runtime>() {
@@ -1214,6 +1249,11 @@ fn v8_console_table_shows_a_table() {
 #[test]
 fn v8_console_dir_passes_a_termination_on() {
     check_console_dir_passes_a_termination_on::<V8>();
+}
+
+#[test]
+fn v8_console_time_end_removes_the_timer() {
+    check_console_time_end::<V8>();
 }
 
 #[test]
