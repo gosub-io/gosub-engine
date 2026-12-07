@@ -1032,10 +1032,12 @@ fn check_console_time_end<R: Runtime>() {
     realm::<R>().enter(|s| {
         let lines = console::<R>(s);
 
+        // Date.now is in whole ms, so 100 by Date.now can be 99.x ms of real time, and the
+        // timer prints whole ms of real time
         check!(
             s,
             "console.time('a'), true",
-            "(() => { const t = Date.now(); while (Date.now() - t < 100); })(), true",
+            "(() => { const t = Date.now(); while (Date.now() - t < 101); })(), true",
             "console.timeEnd('a'), console.timeEnd('a'), console.timeLog('a'), true",
             "console.time('a'), console.timeEnd('a'), true",
             "console.time(), console.timeEnd(), console.time(), console.timeEnd(), true",
