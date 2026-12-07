@@ -8,8 +8,9 @@
 //! The spec's `any... data` is printed as text, as `String(value)` gives it, and a console
 //! call does not throw for its data: a symbol prints as `Symbol(description)`, and a value
 //! whose `toString` throws prints as empty text. The labels (`count`, `time`, ...) are
-//! DOMStrings, converted as WebIDL says, so those do throw. An assertion that holds returns
-//! before it looks at its data, as the spec says.
+//! DOMStrings, converted as WebIDL says, so those do throw; a label keeps its lone
+//! surrogates, so `'\uD800'` and `'\uFFFD'` are two counters, though both print as U+FFFD.
+//! An assertion that holds returns before it looks at its data, as the spec says.
 //!
 //! `dir` and `table` show their item with its properties: it is walked into an
 //! [`Inspected`], under the same rule that a part that throws is empty text. `table`'s
@@ -21,7 +22,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, ErrorKind, JsResult, ObjectClass, Root, Runtime, Scope, Thrown, ValueKind};
+use gosub_js::{Caught, DomString, ErrorKind, JsResult, ObjectClass, Root, Runtime, Scope, Thrown, ValueKind};
 use gosub_js_macros::{namespace, Trace};
 
 use super::inspect::date;
@@ -530,14 +531,42 @@ fn mark_cut(texts: &mut Vec<String>) {
 
 /// `label` cut to [`MAX_CALL_TEXT`] and marked, as the data of a call is: the console keeps
 /// labels as keys, and a page should not make it keep text of any size. Labels that differ
-/// only after that are the same label.
-fn label(mut label: String) -> String {
-    if label.len() > MAX_CALL_TEXT {
-        truncate(&mut label, MAX_CALL_TEXT - CUT.len());
-        label.push_str(CUT);
-        label.shrink_to_fit();
+/// only after that are the same label. A lone surrogate counts as the U+FFFD it prints as.
+fn label(label: DomString) -> DomString {
+    let keep = MAX_CALL_TEXT - CUT.len();
+    if let Some(text) = label.as_str() {
+        if text.len() <= MAX_CALL_TEXT {
+            return label;
+        }
+        let mut end = keep;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut cut = String::with_capacity(end + CUT.len());
+        cut.push_str(&text[..end]);
+        cut.push_str(CUT);
+        return cut.into();
     }
-    label
+
+    let mut units = label.to_utf16();
+    let (mut len, mut end) = (0, 0);
+    for c in char::decode_utf16(units.iter().copied()) {
+        // a lone surrogate prints as U+FFFD: three bytes, one unit
+        let (bytes, n) = c.map_or((3, 1), |c| (c.len_utf8(), c.len_utf16()));
+        len += bytes;
+        if len > MAX_CALL_TEXT {
+            break;
+        }
+        if len <= keep {
+            end += n;
+        }
+    }
+    if len <= MAX_CALL_TEXT {
+        return label;
+    }
+    units.truncate(end);
+    units.extend(CUT.encode_utf16());
+    DomString::from_utf16(&units)
 }
 
 fn displays(data: &[String]) -> Vec<&dyn fmt::Display> {
@@ -710,13 +739,13 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn count(&self, #[optional(default = String::from("default"))] label: String) {
+    fn count(&self, #[optional(default = DomString::from("default"))] label: DomString) {
         let label = self::label(label);
         self.with(|c| c.count(&label));
     }
 
     #[operation]
-    fn count_reset(&self, #[optional(default = String::from("default"))] label: String) {
+    fn count_reset(&self, #[optional(default = DomString::from("default"))] label: DomString) {
         let label = self::label(label);
         self.with(|c| c.count_reset(&label));
     }
@@ -749,7 +778,7 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn time(&self, #[optional(default = String::from("default"))] label: String) {
+    fn time(&self, #[optional(default = DomString::from("default"))] label: DomString) {
         let label = self::label(label);
         self.with(|c| c.time(&label));
     }
@@ -758,7 +787,7 @@ impl ConsoleObject {
     fn time_log<'s, R: Runtime>(
         &self,
         s: &mut R::Scope<'s>,
-        #[optional(default = String::from("default"))] label: String,
+        #[optional(default = DomString::from("default"))] label: DomString,
         #[variadic] data: Vec<R::Value<'s>>,
     ) -> JsResult<()> {
         let label = self::label(label);
@@ -773,7 +802,7 @@ impl ConsoleObject {
     }
 
     #[operation]
-    fn time_end(&self, #[optional(default = String::from("default"))] label: String) {
+    fn time_end(&self, #[optional(default = DomString::from("default"))] label: DomString) {
         let label = self::label(label);
         self.with(|c| c.time_end(&label));
     }

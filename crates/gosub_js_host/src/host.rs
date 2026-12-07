@@ -648,6 +648,15 @@ mod tests {
             console("console.countReset('never')"),
             [line(ConsoleLevel::Warn, "label does not exist")]
         );
+        // a lone surrogate is its own label, printed as U+FFFD
+        assert_eq!(
+            console("console.count('\\uD800'); console.count('\\uFFFD'); console.countReset('\\uDC00')"),
+            [
+                line(ConsoleLevel::Log, "\u{FFFD}: 1"),
+                line(ConsoleLevel::Log, "\u{FFFD}: 1"),
+                line(ConsoleLevel::Warn, "label does not exist"),
+            ]
+        );
     }
 
     #[test]
@@ -687,6 +696,23 @@ mod tests {
             "{texts:?}"
         );
         assert!(texts[1].starts_with("t: ") && texts[1].ends_with("ms"), "{texts:?}");
+    }
+
+    #[test]
+    fn console_time_end_removes_the_timer() {
+        let lines = console(
+            "console.time('t'); console.timeEnd('t'); console.timeEnd('t'); console.time('t'); \
+             console.timeEnd('t'); console.time(); console.timeEnd(); console.time(); console.timeEnd()",
+        );
+        let texts: Vec<&str> = lines.iter().map(|(_, text)| text.as_str()).collect();
+
+        assert_eq!(texts.len(), 5, "{texts:?}");
+        assert_eq!(lines[1], line(ConsoleLevel::Warn, "Timer 't' does not exist"));
+        assert!(texts[0].starts_with("t: ") && texts[2].starts_with("t: "), "{texts:?}");
+        assert!(
+            texts[3].starts_with("default: ") && texts[4].starts_with("default: "),
+            "{texts:?}"
+        );
     }
 
     #[test]

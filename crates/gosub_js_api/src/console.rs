@@ -10,6 +10,7 @@ use crate::console::formatter::Formatter;
 pub use crate::console::inspect::Inspected;
 pub(crate) use crate::console::inspect::{DEPTH, MAX_ENTRIES};
 use cow_utils::CowUtils;
+use gosub_js::DomString;
 use std::collections::HashMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,7 +46,7 @@ impl fmt::Display for LogLevel {
 /// Timer holds the start and end time of a timer.
 #[allow(dead_code)]
 struct Timer {
-    label: String,
+    label: DomString,
     start: u128,
     end: Option<u128>,
 }
@@ -56,10 +57,10 @@ pub struct Group {
 
 /// Console is the main struct that holds all the console methods.
 pub struct Console {
-    /// Timers that are currently running or have run
-    timer_map: HashMap<String, Timer>,
+    /// Timers that are currently running
+    timer_map: HashMap<DomString, Timer>,
     /// Counts that are currently running or have run
-    count_map: HashMap<String, usize>,
+    count_map: HashMap<DomString, usize>,
     /// Stack of groups. The last group is the current group
     group_stacks: Vec<Group>,
     /// Printer that will output any data from the console
@@ -171,23 +172,24 @@ impl Console {
         self.printer.print(LogLevel::Dir, data, &[]);
     }
 
-    /// Create a counter named "label"
-    pub fn count(&mut self, label: &str) {
+    /// Create a counter named "label". Labels are told apart by their code units; one with a
+    /// lone surrogate prints it as U+FFFD.
+    pub fn count(&mut self, label: &DomString) {
         let cnt = self.count_map.get(label).map_or(1, |c| c + 1);
-        self.count_map.insert(label.to_owned(), cnt);
+        self.count_map.insert(label.clone(), cnt);
 
-        let concat = format!("{}: {}", label.to_owned(), cnt);
+        let concat = format!("{}: {}", label.to_string_lossy(), cnt);
         self.logger(LogLevel::Count, &[&concat], true);
     }
 
     /// Reset count of the given label to 0
-    pub fn count_reset(&mut self, label: &str) {
+    pub fn count_reset(&mut self, label: &DomString) {
         if !self.count_map.contains_key(label) {
             self.logger(LogLevel::CountReset, &[&"label does not exist"], true);
             return;
         }
 
-        self.count_map.insert(label.to_owned(), 0);
+        self.count_map.insert(label.clone(), 0);
     }
 
     /// Create an group that will be displayed as expanded
@@ -232,9 +234,9 @@ impl Console {
     }
 
     /// Create a timer with given label
-    pub fn time(&mut self, label: &str) {
+    pub fn time(&mut self, label: &DomString) {
         if self.timer_map.contains_key(label) {
-            let warning = format!("Timer '{label}' already started");
+            let warning = format!("Timer '{}' already started", label.to_string_lossy());
             self.logger(LogLevel::Warn, &[&warning], true);
             return;
         }
@@ -245,9 +247,9 @@ impl Console {
         };
 
         self.timer_map.insert(
-            label.to_owned(),
+            label.clone(),
             Timer {
-                label: label.to_owned(),
+                label: label.clone(),
                 start,
                 end: None,
             },
@@ -255,7 +257,7 @@ impl Console {
     }
 
     /// Log time
-    pub fn time_log(&mut self, label: &str, data: &[&dyn fmt::Display]) {
+    pub fn time_log(&mut self, label: &DomString, data: &[&dyn fmt::Display]) {
         let elapsed = self.elapsed(label);
         self.time_log_elapsed(label, elapsed, data);
     }
@@ -263,7 +265,7 @@ impl Console {
     /// Milliseconds since the timer with the given label started, `None` if there is no
     /// such timer
     #[must_use]
-    pub fn elapsed(&self, label: &str) -> Option<u128> {
+    pub fn elapsed(&self, label: &DomString) -> Option<u128> {
         let cur = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(n) => n.as_millis(),
             Err(_) => 0,
@@ -273,7 +275,7 @@ impl Console {
     }
 
     /// Log time, `elapsed` as [`Console::elapsed`] gave it before the data was made
-    pub fn time_log_elapsed(&mut self, label: &str, elapsed: Option<u128>, data: &[&dyn fmt::Display]) {
+    pub fn time_log_elapsed(&mut self, label: &DomString, elapsed: Option<u128>, data: &[&dyn fmt::Display]) {
         let mut message = String::from(" ");
         for arg in data {
             message.push_str(&format!("{arg} "));
@@ -281,29 +283,30 @@ impl Console {
         let message = message.trim_end();
 
         let Some(elapsed) = elapsed else {
-            self.printer
-                .print(LogLevel::Warn, &[&format!("Timer '{label}' does not exist")], &[]);
+            let warning = format!("Timer '{}' does not exist", label.to_string_lossy());
+            self.printer.print(LogLevel::Warn, &[&warning], &[]);
             return;
         };
 
-        let concat = format!("{}: {}ms{}", label.to_owned(), elapsed, message);
+        let concat = format!("{}: {}ms{}", label.to_string_lossy(), elapsed, message);
         self.printer.print(LogLevel::TimeLog, &[&concat], &[]);
     }
 
     /// End the timer with the given label
-    pub fn time_end(&mut self, label: &str) {
+    pub fn time_end(&mut self, label: &DomString) {
         let end = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(n) => n.as_millis(),
             Err(_) => 0,
         };
 
-        let Some(timer) = self.timer_map.get(label) else {
-            self.printer
-                .print(LogLevel::Warn, &[&format!("Timer '{label}' does not exist")], &[]);
+        // The timer goes, so the label can be started again (spec section 1.4.3 step 3)
+        let Some(timer) = self.timer_map.remove(label) else {
+            let warning = format!("Timer '{}' does not exist", label.to_string_lossy());
+            self.printer.print(LogLevel::Warn, &[&warning], &[]);
             return;
         };
 
-        let concat = format!("{}: {}ms", label.to_owned(), end - timer.start);
+        let concat = format!("{}: {}ms", label.to_string_lossy(), end - timer.start);
         self.printer.print(LogLevel::TimeEnd, &[&concat], &[]);
     }
 
@@ -370,7 +373,7 @@ mod tests {
         let mut c = Console::new(Box::new(printer));
 
         c.clear();
-        c.time("foo");
+        c.time(&"foo".into());
         c.group(&[&"foo"], true);
         c.warn(&[&"Hello", &"World"], true);
         c.group(&[&"bar"], true);
@@ -380,7 +383,7 @@ mod tests {
         c.clear();
         c.group_end();
         sleep(std::time::Duration::from_millis(123));
-        c.time_end("foo");
+        c.time_end(&"foo".into());
         c.group_end();
         c.group_end();
         c.warn(&[&"Back", &"To root"], true);
@@ -400,6 +403,84 @@ $",
         )
         .unwrap();
         assert!(re.is_match(&out));
+    }
+
+    #[test]
+    fn labels_are_told_apart_by_code_units_and_print_lossy() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+        let lone = DomString::from_utf16(&[0xD800]);
+        let other = DomString::from_utf16(&[0xDC00]);
+        let replacement = DomString::from("\u{FFFD}");
+
+        c.count(&lone);
+        c.count(&replacement);
+        c.count(&replacement);
+        c.count_reset(&other);
+        assert_eq!(c.count_map.get(&lone), Some(&1));
+        assert_eq!(c.count_map.get(&replacement), Some(&2));
+        assert_eq!(c.count_map.get(&other), None);
+
+        c.time(&lone);
+        c.time(&replacement);
+        c.time(&lone);
+        c.time_end(&other);
+        c.time_end(&lone);
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        let re = Regex::new(
+            "^\\[warn\\] Timer '\u{FFFD}' already started
+\\[warn\\] Timer '\u{FFFD}' does not exist
+\u{FFFD}: \\d+ms - timer ended
+$",
+        )
+        .unwrap();
+        assert!(re.is_match(&out), "{out}");
+    }
+
+    #[test]
+    fn time_end_removes_the_timer() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+        let lone = DomString::from_utf16(&[0xD800]);
+        let replacement = DomString::from("\u{FFFD}");
+
+        c.time(&"a".into());
+        let first = c.timer_map.get(&"a".into()).map(|timer| timer.start);
+        c.time(&"b".into());
+        sleep(std::time::Duration::from_millis(100));
+        c.time_end(&"a".into());
+        c.time_end(&"a".into());
+        c.time_log(&"a".into(), &[]);
+        assert!(c.elapsed(&"b".into()).is_some_and(|ms| ms >= 100));
+        // started again, so it times from here and not from the first start
+        c.time(&"a".into());
+        let again = c.timer_map.get(&"a".into()).map(|timer| timer.start);
+        assert!(first.zip(again).is_some_and(|(first, again)| again >= first + 100));
+        c.time_end(&"a".into());
+        c.time_end(&"never".into());
+
+        c.time(&lone);
+        c.time(&replacement);
+        c.time_end(&lone);
+        assert!(c.elapsed(&replacement).is_some());
+        c.time_log(&lone, &[]);
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        let re = Regex::new(
+            "^a: \\d{3,}ms - timer ended
+\\[warn\\] Timer 'a' does not exist
+\\[warn\\] Timer 'a' does not exist
+a: \\d+ms - timer ended
+\\[warn\\] Timer 'never' does not exist
+\u{FFFD}: \\d+ms - timer ended
+\\[warn\\] Timer '\u{FFFD}' does not exist
+$",
+        )
+        .unwrap();
+        assert!(re.is_match(&out), "{out}");
     }
 
     #[test]
@@ -532,7 +613,7 @@ $",
         let (mut c, lines) = lines();
 
         c.log(&[&"%s", &"x"], true);
-        c.time_log_elapsed("t", Some(1), &[&"%s", &"x"]);
+        c.time_log_elapsed(&"t".into(), Some(1), &[&"%s", &"x"]);
         c.dirxml(&[&"%s", &"x"]);
 
         assert_eq!(*lines.borrow(), ["[log] x", "[timelog] t: 1ms %s x", "[dir] %s x"]);
