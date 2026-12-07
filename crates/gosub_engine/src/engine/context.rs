@@ -1764,10 +1764,19 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             Ok(page) if !stale => {
                 // The renderer is back for an internal page its document half shows: the
                 // renderer shows it again. A pass of part of the page (input, scroll, hover)
-                // has no tiles here to land on, so the whole page is rendered there again.
+                // has no tiles here to land on, so the renderer sends the whole page, laid out
+                // again for the screen of now (it may hold the page at the size before a resize
+                // here) but not built again, and the document half shows the page until it
+                // lands. A full render would build it again from its source, and what the user
+                // did on it there (typed text, focus) would be gone.
                 if self.local_fallback && !page.summary.no_page {
-                    self.show_renderer();
-                    if !matches!(inflight.what, PassKind::Media | PassKind::Resize) {
+                    if matches!(inflight.what, PassKind::Media | PassKind::Resize) {
+                        self.show_renderer();
+                    } else if !self.try_remote_pass(RemotePass::Resize((
+                        self.viewport.width as f64,
+                        self.viewport.height as f64,
+                    ))) {
+                        self.show_renderer();
                         self.damage.rebuild();
                     }
                 }
@@ -3710,7 +3719,9 @@ mod tests {
         }
 
         /// Part of a page from the renderer (input, scroll) that lands while the document half
-        /// shows the page has nothing here to land on: the whole page goes to the renderer.
+        /// shows the page has nothing here to land on. Where the whole page cannot be asked for
+        /// (the pass cannot start; here because there is no resident renderer), the full render
+        /// goes to the renderer.
         #[test]
         fn part_of_a_page_landing_while_falling_back_renders_it_there_again() {
             let kinds = [
@@ -3739,6 +3750,70 @@ mod tests {
                     "{}: the full render went to the renderer",
                     what.event_kind()
                 );
+            }
+        }
+
+        /// The same under a resident renderer, which still holds the page with what the user did
+        /// on it (typed text, focus): it sends the page whole, laid out again for the screen of
+        /// now but not built again, and the document half shows the page until that lands. Also
+        /// after a resize the document half has already laid out: the renderer still holds the
+        /// page at the old size.
+        #[test]
+        fn part_of_a_page_landing_while_falling_back_does_not_build_the_page_again() {
+            use crate::fork_server::client::ForkServer;
+            use crate::fork_server::pool::RendererPool;
+            let kinds = [
+                PassKind::Input(InputProvenance {
+                    pointer: false,
+                    chord: ClipboardChord::None,
+                }),
+                PassKind::Scroll,
+                PassKind::Hover,
+            ];
+            for (what, resized) in kinds.into_iter().flat_map(|what| [(what, false), (what, true)]) {
+                let mut ctx = internal(LINK);
+                // a pool whose renderers cannot be started: every render fails
+                let fork_server = Arc::new(parking_lot::Mutex::new(ForkServer::stopped_for_test()));
+                ctx.remote_renderer = Some(RemoteRenderer::Resident {
+                    pool: Arc::new(RendererPool::new(fork_server, None)),
+                    zone: crate::zone::ZoneId::new(),
+                    tab: crate::tab::TabId::new(),
+                });
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert!(ctx.local_fallback);
+                let width = if resized { 600 } else { 800 };
+                if resized {
+                    ctx.set_viewport(Viewport {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height: 720,
+                    });
+                    ctx.rebuild_pipeline_cache_if_needed();
+                    assert!(ctx.local_fallback, "the renderer failed again");
+                }
+
+                land(&mut ctx, what, remote_page(1000.0));
+                let case = format!("{} (resized: {resized})", what.event_kind());
+                assert!(ctx.local_fallback, "{case}: the document half shows the page meanwhile");
+                assert!(
+                    ctx.remote_inflight
+                        .as_ref()
+                        .is_some_and(|pass| matches!(pass.what, PassKind::Resize)),
+                    "{case}: the whole page is asked for, laid out for the screen of now"
+                );
+                let attempts = ctx.remote_epoch();
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert_eq!(ctx.remote_epoch(), attempts, "{case}: no full render");
+
+                let mut whole = remote_page(1000.0);
+                whole.summary.page_width = width as f64;
+                land(&mut ctx, PassKind::Resize, whole);
+                assert!(!ctx.local_fallback, "{case}: the renderer shows the page");
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert_eq!(ctx.remote_epoch(), attempts, "{case}: no full render after it lands");
+                assert_eq!(ctx.page_height(), 1000.0, "{case}: the renderer's page");
+                assert_eq!(ctx.page_width(), width as f64, "{case}");
             }
         }
 
