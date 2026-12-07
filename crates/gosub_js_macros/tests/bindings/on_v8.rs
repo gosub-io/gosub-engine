@@ -1025,6 +1025,102 @@ fn check_console_dir_passes_a_termination_on<R: Runtime>() {
     assert!(matches!(stopper.join(), Ok(true)));
 }
 
+/// Labels are DOMStrings: a lone surrogate is its own counter or timer, not U+FFFD's, and
+/// prints as U+FFFD.
+fn check_console_labels<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+
+        check!(
+            s,
+            "console.count('\\uD800'), console.count('\\uFFFD'), console.count('\\uDC00'), true",
+            "console.count('a\\uD800'), console.count('a\\uFFFD'), true",
+            "console.count({ toString() { return '\\uD800' } }), true",
+            "console.count('\\uD83D\\uDE00'), console.count('\\uD83D\\uDE00'), true",
+            // U+DFFF has no counter; U+D800's goes back to 0, U+FFFD's is left alone
+            "console.countReset('\\uDFFF'), console.countReset('\\uD800'), console.count('\\uD800'), true",
+            "console.count('\\uFFFD'), true",
+            "console.time('\\uFFFD'), console.time('\\uD800'), true",
+            "console.timeLog('\\uDC00'), console.timeEnd('\\uDC00'), true",
+            "console.group('\\uD800'), console.groupEnd(), true",
+            "console.timeLog('\\uD800', 'x'), console.timeEnd('\\uD800'), true",
+        );
+        let lines = lines.borrow();
+        assert_eq!(
+            lines[..14],
+            [
+                "[count] \u{FFFD}: 1",
+                "[count] \u{FFFD}: 1",
+                "[count] \u{FFFD}: 1",
+                "[count] a\u{FFFD}: 1",
+                "[count] a\u{FFFD}: 1",
+                "[count] \u{FFFD}: 2",
+                "[count] \u{1F600}: 1",
+                "[count] \u{1F600}: 2",
+                "[countreset] label does not exist",
+                "[count] \u{FFFD}: 1",
+                "[count] \u{FFFD}: 2",
+                "[warn] Timer '\u{FFFD}' does not exist",
+                "[warn] Timer '\u{FFFD}' does not exist",
+                "[group] \u{FFFD}",
+            ]
+        );
+        let timed = |line: &str, prefix: &str, suffix: &str| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .is_some_and(|ms| ms.parse::<u32>().is_ok())
+        };
+        assert!(timed(&lines[14], "[timelog] \u{FFFD}: ", "ms x"), "{}", lines[14]);
+        assert!(timed(&lines[15], "[timeend] \u{FFFD}: ", "ms"), "{}", lines[15]);
+        assert_eq!(lines.len(), 16);
+    });
+}
+
+/// A long label is cut as a `String` would be, a lone surrogate counting as its U+FFFD, and
+/// keeps the lone surrogates in front of the cut.
+fn check_console_long_labels_keep_lone_surrogates<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        let kept = MAX_CALL_TEXT - CUT.len();
+        check!(
+            s,
+            "globalThis.long = 'a'.repeat(64 * 1024), true",
+            &format!("globalThis.fits = 'a'.repeat({}), true", kept - 3),
+            &format!("globalThis.misses = 'a'.repeat({}), true", kept - 1),
+            // a lone surrogate in front of the cut is kept
+            "console.count('\\uD800' + long + '1'), console.countReset('\\uFFFD' + long + '2'), true",
+            "console.countReset('\\uD800' + long + '3'), true",
+            // one that ends right at the cut is kept too
+            "console.count(fits + '\\uD800' + long), console.countReset(fits + '\\uFFFD' + long), true",
+            // one that does not fit is cut off with what follows
+            "console.count(misses + '\\uD800' + long), console.countReset(misses + '\\uDC00' + long), true",
+            "console.countReset(misses + 'b' + long), true",
+            // cut there, a label with a lone surrogate and one without are the same label
+            "console.countReset(misses + '\\u00E9' + long), true",
+            "console.time('\\uD800' + long + '1'), console.timeEnd('\\uFFFD' + long), true",
+            "console.timeEnd('\\uD800' + long + '2'), true",
+        );
+        let levels: Vec<String> = lines
+            .borrow()
+            .iter()
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            levels,
+            [
+                "[count]",
+                "[countreset]",
+                "[count]",
+                "[countreset]",
+                "[count]",
+                "[countreset]",
+                "[warn]",
+                "[timeend]"
+            ]
+        );
+    });
+}
+
 #[test]
 fn v8_inheritance_and_constants() {
     check_inheritance::<V8>();
@@ -1118,4 +1214,14 @@ fn v8_console_table_shows_a_table() {
 #[test]
 fn v8_console_dir_passes_a_termination_on() {
     check_console_dir_passes_a_termination_on::<V8>();
+}
+
+#[test]
+fn v8_console_labels_keep_lone_surrogates() {
+    check_console_labels::<V8>();
+}
+
+#[test]
+fn v8_console_long_labels_keep_lone_surrogates() {
+    check_console_long_labels_keep_lone_surrogates::<V8>();
 }

@@ -648,6 +648,15 @@ mod tests {
             console("console.countReset('never')"),
             [line(ConsoleLevel::Warn, "label does not exist")]
         );
+        // a lone surrogate is its own label, printed as U+FFFD
+        assert_eq!(
+            console("console.count('\\uD800'); console.count('\\uFFFD'); console.countReset('\\uDC00')"),
+            [
+                line(ConsoleLevel::Log, "\u{FFFD}: 1"),
+                line(ConsoleLevel::Log, "\u{FFFD}: 1"),
+                line(ConsoleLevel::Warn, "label does not exist"),
+            ]
+        );
     }
 
     #[test]
