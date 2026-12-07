@@ -13,7 +13,7 @@ use cow_utils::CowUtils;
 use gosub_js::DomString;
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -43,12 +43,13 @@ impl fmt::Display for LogLevel {
     }
 }
 
-/// Timer holds the start and end time of a timer.
+/// Timer holds the start and end time of a timer. Monotonic, so a wall clock that steps back
+/// between `time` and `timeEnd` cannot make the elapsed time negative.
 #[allow(dead_code)]
 struct Timer {
     label: DomString,
-    start: u128,
-    end: Option<u128>,
+    start: Instant,
+    end: Option<Instant>,
 }
 
 pub struct Group {
@@ -241,16 +242,11 @@ impl Console {
             return;
         }
 
-        let start = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(n) => n.as_millis(),
-            Err(_) => 0,
-        };
-
         self.timer_map.insert(
             label.clone(),
             Timer {
                 label: label.clone(),
-                start,
+                start: Instant::now(),
                 end: None,
             },
         );
@@ -266,12 +262,10 @@ impl Console {
     /// such timer
     #[must_use]
     pub fn elapsed(&self, label: &DomString) -> Option<u128> {
-        let cur = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(n) => n.as_millis(),
-            Err(_) => 0,
-        };
-
-        self.timer_map.get(label).map(|timer| cur - timer.start)
+        let cur = Instant::now();
+        self.timer_map
+            .get(label)
+            .map(|timer| cur.saturating_duration_since(timer.start).as_millis())
     }
 
     /// Log time, `elapsed` as [`Console::elapsed`] gave it before the data was made
@@ -294,10 +288,7 @@ impl Console {
 
     /// End the timer with the given label
     pub fn time_end(&mut self, label: &DomString) {
-        let end = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(n) => n.as_millis(),
-            Err(_) => 0,
-        };
+        let end = Instant::now();
 
         // The timer goes, so the label can be started again (spec section 1.4.3 step 3)
         let Some(timer) = self.timer_map.remove(label) else {
@@ -306,7 +297,11 @@ impl Console {
             return;
         };
 
-        let concat = format!("{}: {}ms", label.to_string_lossy(), end - timer.start);
+        let concat = format!(
+            "{}: {}ms",
+            label.to_string_lossy(),
+            end.saturating_duration_since(timer.start).as_millis()
+        );
         self.printer.print(LogLevel::TimeEnd, &[&concat], &[]);
     }
 
@@ -458,7 +453,9 @@ $",
         // started again, so it times from here and not from the first start
         c.time(&"a".into());
         let again = c.timer_map.get(&"a".into()).map(|timer| timer.start);
-        assert!(first.zip(again).is_some_and(|(first, again)| again >= first + 100));
+        assert!(first
+            .zip(again)
+            .is_some_and(|(first, again)| again >= first + std::time::Duration::from_millis(100)));
         c.time_end(&"a".into());
         c.time_end(&"never".into());
 
@@ -481,6 +478,26 @@ $",
         )
         .unwrap();
         assert!(re.is_match(&out), "{out}");
+    }
+
+    #[test]
+    fn a_start_ahead_of_now_times_as_zero() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+
+        // a start later than now: on a wall clock that is what a step back gives
+        c.time(&"x".into());
+        let ahead = Instant::now() + std::time::Duration::from_secs(10);
+        c.timer_map.get_mut(&"x".into()).unwrap().start = ahead;
+        assert_eq!(c.elapsed(&"x".into()), Some(0));
+        c.time_log(&"x".into(), &[]);
+        c.time_end(&"x".into());
+        assert!(c.timer_map.is_empty());
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        // WritablePrinter leaves timeLog out
+        assert_eq!(out, "x: 0ms - timer ended\n");
     }
 
     #[test]
