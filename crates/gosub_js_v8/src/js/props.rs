@@ -10,12 +10,12 @@
 //! An interceptor that refuses an operation returns `Intercepted::kYes` with `false`, and
 //! throws where the operation would (strict-mode code, `Object.defineProperty`).
 
-use gosub_js::{Args, ErrorKind, IndexedProps, JsResult, NamedProps, Scope};
+use gosub_js::{Args, DomString, ErrorKind, IndexedProps, JsResult, NamedProps, Scope};
 use v8::{Intercepted, Local, PropertyAttribute, PropertyCallbackArguments, ReturnValue};
 
 use crate::js::class::Props;
 use crate::js::native::V8NativeArgs;
-use crate::js::scope::V8Scope;
+use crate::js::scope::{dom_text, V8Scope};
 use crate::js::V8;
 
 pub(crate) fn indexed(data: Local<'_, v8::Value>) -> v8::IndexedPropertyHandlerConfiguration<'_> {
@@ -359,13 +359,10 @@ fn named_props<'a>(info: &PropertyCallbackArguments<'_>) -> Option<&'a NamedProp
     props_of(info)?.named.as_ref()
 }
 
-/// The key as a name, `None` for a key with a lone surrogate: no supported name has one,
-/// and a lossy one would be another name.
-fn name_of(scope: &v8::PinScope<'_, '_>, key: Local<'_, v8::Name>) -> Option<String> {
+/// The key as a name, code units kept; `None` for a symbol.
+fn name_of(scope: &v8::PinScope<'_, '_>, key: Local<'_, v8::Name>) -> Option<DomString> {
     let key = Local::<v8::String>::try_from(key).ok()?;
-    let mut units = vec![0; key.length()];
-    key.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
-    String::from_utf16(&units).ok()
+    Some(dom_text(scope, key))
 }
 
 /// Whether the holder, or (`masked`) its prototype chain, has a property `key` that is not
@@ -536,7 +533,7 @@ fn named_definer<'s>(
     // [[DefineOwnProperty]]: an unforgeable name is defined as usual, and so is an own
     // property, unless [LegacyOverrideBuiltIns]; a name that is not supported, without a
     // setter, too
-    if all.unforgeable.contains(&name.as_str()) {
+    if name.as_str().is_some_and(|name| all.unforgeable.contains(&name)) {
         return Intercepted::kNo;
     }
     let ordinary = run(scope, &info, None, |s, args| {
@@ -611,7 +608,7 @@ fn named_enumerator<'s>(
     let names = run(scope, &info, None, |s, args| {
         let mut keys = Vec::new();
         for name in (props.names)(s, args)? {
-            let key = s.key(&name)?;
+            let key = s.dom_key(&name)?;
             if !shadowed(s, holder, key.into(), !props.override_builtins)? {
                 keys.push(key.into());
             }

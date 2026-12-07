@@ -879,7 +879,8 @@ fn returns_primitive(output: &ReturnType) -> bool {
         Type::Tuple(tuple) => tuple.elems.is_empty(),
         Type::Path(TypePath { qself: None, path, .. }) => path.get_ident().is_some_and(|ident| {
             constant_kind(ty).is_some()
-                || ["String", "str", "char", "i128", "u128", "isize", "usize"].contains(&ident.to_string().as_str())
+                || ["String", "DomString", "str", "char", "i128", "u128", "isize", "usize"]
+                    .contains(&ident.to_string().as_str())
         }),
         _ => false,
     }

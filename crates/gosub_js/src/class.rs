@@ -57,7 +57,7 @@ use crate::error::JsResult;
 use crate::fast::FastPath;
 use crate::gc::Trace;
 use crate::native::{Args, NativeFn};
-use crate::Runtime;
+use crate::{DomString, Runtime};
 
 /// A native class. Implemented by a marker type per class (`struct Element;`), whose
 /// `TypeId` is the class's identity.
@@ -262,16 +262,16 @@ pub struct IndexedProps<R: Runtime> {
 }
 
 /// The names an instance supports, in order.
-pub type NamedNames<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>) -> JsResult<Vec<String>>;
+pub type NamedNames<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>) -> JsResult<Vec<DomString>>;
 /// Whether a name is supported. Runs no JS.
-pub type NamedSupports<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<bool>;
+pub type NamedSupports<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &DomString) -> JsResult<bool>;
 /// The value for a name, or `None` when the name is not supported.
 pub type NamedGetter<R> =
-    for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<Option<<R as Runtime>::Value<'s>>>;
+    for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &DomString) -> JsResult<Option<<R as Runtime>::Value<'s>>>;
 /// Sets the value for a name, `args.get(0)`.
-pub type NamedSetter<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<()>;
+pub type NamedSetter<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &DomString) -> JsResult<()>;
 /// Deletes a name; false when it could not be deleted.
-pub type NamedDeleter<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &str) -> JsResult<bool>;
+pub type NamedDeleter<R> = for<'s> fn(&mut <R as Runtime>::Scope<'s>, &Args<'s, R>, &DomString) -> JsResult<bool>;
 
 /// WebIDL "supports named properties". Engines as for [`IndexedProps`].
 pub struct NamedProps<R: Runtime> {

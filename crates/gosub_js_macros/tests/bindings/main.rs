@@ -821,6 +821,66 @@ mod named_r {
     }
 }
 
+/// `DOMString` arguments, attributes and results.
+pub mod texts {
+    use std::cell::RefCell;
+
+    use gosub_js::DomString;
+
+    #[derive(gosub_js_macros::Trace)]
+    pub struct Texts {
+        text: RefCell<DomString>,
+    }
+
+    #[gosub_js_macros::interface]
+    impl Texts {
+        #[constructor]
+        fn constructor(text: DomString) -> Self {
+            Self {
+                text: RefCell::new(text),
+            }
+        }
+
+        #[attribute]
+        fn text(&self) -> DomString {
+            self.text.borrow().clone()
+        }
+
+        fn set_text(&self, value: DomString) {
+            *self.text.borrow_mut() = value;
+        }
+
+        /// `DOMString? orNull(DOMString? text)`
+        #[operation]
+        fn or_null(&self, text: Option<DomString>) -> Option<DomString> {
+            text
+        }
+
+        /// `DOMString? last(DOMString... texts)`
+        #[operation]
+        fn last(&self, #[variadic] texts: Vec<DomString>) -> Option<DomString> {
+            texts.into_iter().last()
+        }
+
+        #[static_operation]
+        fn echo(#[optional(default = "none")] text: DomString) -> DomString {
+            text
+        }
+    }
+}
+
+// the default comes from `From<&str>` through the macro's `Into`; the stub has no lone
+// surrogates, so this checks the types, not the code units
+#[test]
+fn a_domstring_argument_takes_a_string_default() {
+    let mut s = StubScope::new();
+    let (length, echo, _) = operation(<texts::Texts as Class<Stub>>::STATICS, "echo");
+    assert_eq!(length, 0);
+    assert_eq!(s.call_text(echo, Val::Undefined, &[], false), "none");
+    let text = s.str("given");
+    assert_eq!(s.call_text(echo, Val::Undefined, &[text], false), "given");
+}
+
 #[test]
 fn a_class_named_like_the_runtime_parameter_through_a_path() {
     let info = class_info::<Stub, named_r::R>();

@@ -11,6 +11,7 @@ use gosub_js_api::console::{ConsoleObject, CUT, MAX_CALL_TEXT};
 use gosub_js_v8::V8;
 
 use crate::console::Lines;
+use crate::texts::Texts;
 use crate::{tally_data, Element, Node, NodeData, Tally};
 
 fn realm<R: Runtime>() -> R::Realm {
@@ -160,6 +161,27 @@ fn check_receivers<R: Runtime>() {
             "Element.prototype.setAttribute.call(undefined, 'a', 'b')" => "TypeError: Illegal invocation",
             "Object.create(Element.prototype).id" => "TypeError: Illegal invocation",
             "Node.prototype.hasAttributes.call(1)" => "TypeError: Illegal invocation",
+        );
+    });
+}
+
+fn check_domstrings<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let Ok(texts) = s.constructor::<Texts>() else {
+            panic!("no interface object");
+        };
+        put::<R>(s, "Texts", texts.into());
+        check!(
+            s,
+            "Texts.echo('\\uD800') === '\\uD800' && Texts.echo('a\\uDC00\\uD800').length === 3",
+            "Texts.echo('\\uD83D\\uDE00') === '\\uD83D\\uDE00' && Texts.echo() === 'none'",
+            "Texts.echo({ toString() { return '\\uDFFF' } }) === '\\uDFFF'",
+            // constructor argument and attribute
+            "new Texts('\\uD800').text === '\\uD800'",
+            "(() => { const t = new Texts(''); t.text = 'a\\uDC00'; return t.text === 'a\\uDC00' })()",
+            // nullable and variadic
+            "new Texts('').orNull('\\uD800') === '\\uD800' && new Texts('').orNull(null) === null",
+            "new Texts('').last('a', '\\uD83D\\uDE00', 'b\\uDC00') === 'b\\uDC00' && new Texts('').last() === null",
         );
     });
 }
@@ -326,6 +348,39 @@ fn check_console<R: Runtime>() {
                 "[log] a  b",
                 "[log] undefined",
                 "[dir] undefined",
+            ]
+        );
+    });
+}
+
+fn check_console_format<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+
+        check!(
+            s,
+            "console.log('%s!', 'x'), console.log('%d|%i|%f', 4.7, '42px', '1.5e3x'), true",
+            "console.log('a%cb', 'color: red'), console.log('%o %O', {}, [1, 2]), true",
+            "console.log('%d %f %s', Symbol('x'), Symbol('y'), Symbol('z')), true",
+            "console.log('%s %s', 'a'), console.log('%s', '%s', 'x'), true",
+            "console.assert(false, '%s', 'x'), console.group('%s', 'g'), true",
+            // only a string is formatted
+            "console.log(new String('%s'), 'x'), console.log({ toString() { return '%s' } }, 'x'), true",
+        );
+        assert_eq!(
+            *lines.borrow(),
+            [
+                "[log] x!",
+                "[log] 4|42|1500",
+                "[log] ab",
+                "[log] [object Object] 1,2",
+                "[log] NaN NaN Symbol(z)",
+                "[log] a %s",
+                "[log] %s x",
+                "[assert] Assertion failed: x",
+                "[group] g",
+                "[log] %s x",
+                "[log] %s x",
             ]
         );
     });
@@ -1001,6 +1056,11 @@ fn v8_constructor() {
 }
 
 #[test]
+fn v8_domstring_arguments_keep_lone_surrogates() {
+    check_domstrings::<V8>();
+}
+
+#[test]
 fn v8_console() {
     check_console::<V8>();
 }
@@ -1038,6 +1098,11 @@ fn v8_console_string_of_another_realm_falls_back_to_the_global() {
 #[test]
 fn v8_console_time_log_takes_the_timer_before_the_data() {
     check_console_time_log::<V8>();
+}
+
+#[test]
+fn v8_console_format() {
+    check_console_format::<V8>();
 }
 
 #[test]

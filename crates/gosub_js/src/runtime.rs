@@ -24,15 +24,17 @@
 //! [`Scope::nested_escape`].
 //!
 //! A value needed after its scope ends goes into a [`Traced`] slot (held
-//! by native data) or a [`Root`] (held by the host). Anything else is a bug the
+//! by native data) or a [`Root`] (held by the host); a promise's resolver that a later task
+//! settles goes into a [`ResolverRoot`]. Anything else is a bug the
 //! borrow checker catches: a handle cannot outlive `'s`.
 
 use std::pin::Pin;
 
 use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
+use crate::dom_string::DomString;
 use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
-use crate::gc::{Root, Traced, Tracer};
+use crate::gc::{ResolverRoot, Root, Traced, Tracer};
 use crate::namespace::Namespace;
 use crate::native::{NativeFn, RawArgs};
 
@@ -174,6 +176,8 @@ pub trait Scope<'s, R: Runtime> {
     fn number(&mut self, value: f64) -> R::Value<'s>;
     /// Fails (with a pending `RangeError`) only for a string longer than the engine allows.
     fn string(&mut self, value: &str) -> JsResult<R::String<'s>>;
+    /// A string of `value`'s code units, lone surrogates included. Fails as [`Scope::string`].
+    fn dom_string(&mut self, value: &DomString) -> JsResult<R::String<'s>>;
 
     fn kind(&mut self, value: R::Value<'s>) -> ValueKind;
     /// The number in `value`, if it is one. No conversion.
@@ -193,6 +197,9 @@ pub trait Scope<'s, R: Runtime> {
     /// ECMAScript ToString, as Rust text. Can run JS (`toString`), so it can throw. A lone
     /// surrogate comes out as U+FFFD.
     fn to_string(&mut self, value: R::Value<'s>) -> JsResult<String>;
+    /// ECMAScript ToString, with its code units kept: a lone surrogate stays. Can run JS, as
+    /// [`Scope::to_string`].
+    fn to_dom_string(&mut self, value: R::Value<'s>) -> JsResult<DomString>;
     /// The text of a string. Never runs JS.
     fn string_text(&mut self, value: R::String<'s>) -> String;
     /// `a === b`.
@@ -364,6 +371,28 @@ pub trait Scope<'s, R: Runtime> {
     /// Engines: check the root's realm. On V8 a handle of one isolate used in another is
     /// undefined behaviour.
     fn rooted(&mut self, root: &Root<R>) -> Option<R::Value<'s>>;
+    /// Keeps `resolver` alive until the root is dropped, so a later task can settle its
+    /// promise: the host's side of an async call (a fetch, a timer). For the host only, as
+    /// [`Scope::root`].
+    ///
+    /// Only a resolver of [`Scope::new_promise`] goes in, not a promise, so a promise script
+    /// made cannot be settled through the root:
+    ///
+    /// ```compile_fail,E0308
+    /// use gosub_js::{ResolverRoot, Runtime, Scope};
+    ///
+    /// fn keep<'s, R: Runtime>(s: &mut R::Scope<'s>, promise: R::Promise<'s>) -> ResolverRoot<R> {
+    ///     s.root_resolver(promise)
+    /// }
+    /// ```
+    ///
+    /// Engines: give [`Runtime::Resolver`] a type that no promise or other value converts
+    /// into; that is what keeps a script's promise out of the root.
+    fn root_resolver(&mut self, resolver: R::Resolver<'s>) -> ResolverRoot<R>;
+    /// The rooted resolver; `None` for a root another realm made.
+    ///
+    /// Engines: check the root's realm, as for [`Scope::rooted`].
+    fn rooted_resolver(&mut self, root: &ResolverRoot<R>) -> Option<R::Resolver<'s>>;
 
     /// Queues `f` as a microtask (`queueMicrotask`).
     fn enqueue_job(&mut self, f: R::Function<'s>);
