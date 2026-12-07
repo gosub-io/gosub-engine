@@ -1342,6 +1342,19 @@ impl ForkServer {
             remove_scratch_dir(FORK_SERVER_ROLE, pid);
         }
     }
+
+    /// A fork server that is not running, for tests that need a pool but no renderer from it.
+    /// The first request starts one by running this binary with the child role flag; a test
+    /// binary rejects the flag, so every render through it fails.
+    #[cfg(test)]
+    pub(crate) fn stopped_for_test() -> Self {
+        let (ours, _theirs) = gosub_ipc::channel::Channel::pair().expect("link pair");
+        Self {
+            link: Endpoint::from_channel(ours).expect("endpoint"),
+            tier: ConfinementTier::Full,
+            child: None,
+        }
+    }
 }
 
 /// How long [`ForkServer::shutdown`] waits for a clean exit before killing.
