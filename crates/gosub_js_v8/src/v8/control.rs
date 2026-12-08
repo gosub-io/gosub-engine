@@ -11,7 +11,8 @@ pub struct V8Options {
     pub jitless: bool,
     /// Start no worker threads. Needed where the process may not create threads.
     pub single_threaded: bool,
-    /// Further V8 flags, each as it would be given on a command line.
+    /// Further V8 flags, each as it would be given on a command line. Code objects are built
+    /// on the realm's thread whatever these say (`V8Engine::initialize_with`).
     pub flags: Vec<String>,
 }
 
@@ -43,6 +44,10 @@ pub(crate) struct HeapLimit {
     /// `restore` is collecting. No script runs that a call to `near_heap_limit` could end.
     restoring: AtomicBool,
     isolate: IsolateHandle,
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
+    #[cfg(test)]
+    off_thread: AtomicUsize,
 }
 
 impl HeapLimit {
@@ -62,6 +67,10 @@ impl HeapLimit {
             ending: AtomicBool::new(false),
             restoring: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+            #[cfg(test)]
+            off_thread: AtomicUsize::new(0),
         }
     }
 
@@ -115,6 +124,10 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
     // or drops the isolate.
     let heap = unsafe { &*(data as *const HeapLimit) };
+    #[cfg(test)]
+    if std::thread::current().id() != heap.thread {
+        heap.off_thread.fetch_add(1, Ordering::SeqCst);
+    }
     // a request made while `restore` collects would end the next script instead
     if !heap.restoring.load(Ordering::SeqCst) {
         heap.hit.store(true, Ordering::SeqCst);
@@ -154,6 +167,11 @@ impl HeapLimit {
             "the limit was hit again while it was put back"
         );
         REACHED.get()
+    }
+
+    /// How often V8 called `near_heap_limit` on another thread than the one that installed it.
+    pub(crate) fn reached_off_thread(&self) -> usize {
+        self.off_thread.load(Ordering::SeqCst)
     }
 }
 

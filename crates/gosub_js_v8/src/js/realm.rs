@@ -286,6 +286,37 @@ mod tests {
     }
 
     #[test]
+    fn the_heap_limit_is_reached_on_the_realms_thread_only() {
+        // a new function each round, called until Sparkplug compiles it: code is built while
+        // the heap is at V8's smallest limit
+        const COMPILE: &str = "(function () { const a = []; for (let i = 0; ; i++) { \
+            const body = 'for (let k = 0; k < 3; k++) s = (s * 31 + k) | 0;'.repeat(20); \
+            const f = new Function('x', 'let s = x;' + body + 'return s + ' + i); \
+            for (let j = 0; j < 10; j++) f(j); \
+            a.push(new Array(200).fill(i)); \
+        } })()";
+
+        V8Engine::initialize();
+        // realms on several threads at once: with one at a time, a worker's compile lands on the
+        // limit only now and then
+        std::thread::scope(|threads| {
+            for _ in 0..16 {
+                threads.spawn(|| {
+                    let mut realm = V8Realm::new(&RealmOptions {
+                        heap_limit: Some(64 * 1024),
+                    })
+                    .unwrap();
+                    for _ in 0..3 {
+                        assert_eq!(realm.enter(|s| ended::<V8>(s, COMPILE)), Some(Ended::OutOfMemory));
+                    }
+                    let state = RealmState::of(&realm.isolate);
+                    assert_eq!(state.heap.as_ref().unwrap().reached_off_thread(), 0);
+                });
+            }
+        });
+    }
+
+    #[test]
     fn the_heap_limit_is_put_back_where_v8_had_it() {
         // as for a context (v8/control.rs): the realm's state holds the limit, `enter` puts it back
         V8Engine::initialize();
