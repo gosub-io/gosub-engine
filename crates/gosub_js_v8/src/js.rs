@@ -49,6 +49,14 @@ impl Runtime for V8 {
             flags: options.flags.clone(),
         })
     }
+
+    fn process_options() -> Option<ProcessOptions> {
+        V8Engine::options().map(|options| ProcessOptions {
+            jitless: options.jitless,
+            single_threaded: options.single_threaded,
+            flags: options.flags,
+        })
+    }
 }
 
 impl Terminator for V8Terminator {

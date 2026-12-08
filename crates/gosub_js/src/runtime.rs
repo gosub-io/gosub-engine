@@ -79,6 +79,14 @@ pub trait Runtime: Sized + 'static {
     /// relies on (a sandboxed renderer): an engine that cannot honour it does not start, and
     /// panics instead of returning.
     fn init(options: &ProcessOptions) -> bool;
+
+    /// The options of the [`init`](Runtime::init) that started the engine; `None` before
+    /// that. A host that relies on a restriction checks here when its own `init` came too
+    /// late.
+    ///
+    /// Engines: the options as given, also when a flag in `flags` restricts the engine
+    /// further. Known before an `init` that waited for another one returns.
+    fn process_options() -> Option<ProcessOptions>;
 }
 
 /// A realm: one global object and its built-ins. The host makes one per document and runs
