@@ -11,10 +11,12 @@ gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared"
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
 gosub_js_macros = { version = "0.1.0", registry = "gosub", path = "../gosub_js_macros" }
 uuid = { workspace = true, features = ["v4"] }
-regex = { workspace = true }
 cow-utils = { workspace = true }
 encoding_rs = "0.8.35"
 url = { workspace = true }
+
+[dev-dependencies]
+regex = { workspace = true }
 
 [lints]
 workspace = true
