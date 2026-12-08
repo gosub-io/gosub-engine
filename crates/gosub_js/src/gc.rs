@@ -45,8 +45,8 @@ use crate::{DomString, Runtime, Scope};
 ///
 /// A `Traced` does not move once something is stored in it (SpiderMonkey's write barrier
 /// remembers its address), so it is used pinned: native data holds it as
-/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]). A slot belongs to the realm that first stored
-/// into it, also once it is emptied again ([`Scope::store`]).
+/// `Pin<Box<Traced<R>>>` ([`Traced::boxed`]). A slot belongs to the realm of the object
+/// whose data holds it, from the moment the engine marks it ([`Scope::store`]).
 ///
 /// A new slot is inert: a store into it does nothing, and a load gives `None`. It takes
 /// values once the engine has marked it, which it does to every slot the data's
@@ -86,7 +86,10 @@ impl<R: Runtime> Traced<R> {
     }
 
     /// For engines: lets the slot take stores. Engines call it from their `Tracer` for every
-    /// slot the data reports, once, in [`Scope::new_instance`] or [`Scope::new_namespace`].
+    /// slot the data reports, once, in [`Scope::new_instance`] or [`Scope::new_namespace`],
+    /// and tie the slot to the realm of that call there. [`TracedList`] and [`TracedMap`]
+    /// call it for the slots they add; the engine ties such a slot at its first store,
+    /// after the list or map has checked the scope's realm against its own marked slot.
     ///
     /// # Safety
     ///
@@ -142,6 +145,7 @@ impl<R: Runtime> TracedList<R> {
         if !self.anchor.is_marked() {
             return;
         }
+        check_realm(s, &self.anchor);
         let slot = Traced::boxed();
         // SAFETY: the list is marked, so it is in data an engine object owns and its
         // `trace` reports every slot in it; the slot leaves the list only to be dropped
@@ -220,6 +224,7 @@ impl<K: Eq + Hash, R: Runtime> TracedMap<K, R> {
         if !self.anchor.is_marked() {
             return;
         }
+        check_realm(s, &self.anchor);
         let slot: *const Traced<R> = {
             let mut slots = self.slots.borrow_mut();
             let slot = slots.entry(key).or_insert_with(|| {
@@ -257,6 +262,16 @@ impl<K: Eq + Hash, R: Runtime> Default for TracedMap<K, R> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A slot a list or map adds is new to the engine, which ties it to the realm of its first
+/// store. Its anchor was tied to the data's realm when the engine marked it, so storing
+/// nothing into the anchor first has the engine refuse `s` when it is of another realm.
+fn check_realm<R: Runtime>(s: &mut R::Scope<'_>, anchor: &Traced<R>) {
+    // SAFETY: the anchor is marked, so it is in data an engine object owns, which stays at
+    // one address until it is dropped
+    let anchor = unsafe { Pin::new_unchecked(anchor) };
+    s.store(anchor, None);
 }
 
 /// A JS value kept alive by the host until the root is dropped. Made with

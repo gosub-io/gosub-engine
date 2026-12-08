@@ -3248,9 +3248,9 @@ fn check_collect_while_borrowed<R: Runtime + Collect>() {
     });
 }
 
-/// A slot stays with the realm that first stored to it, also once emptied: its data is
-/// traced by that realm's collector only. A store from another realm aborts the process.
-/// Run in a child process (see `storing_from_another_realm_aborts`).
+/// A slot stays with its realm, also once emptied: its data is traced by that realm's
+/// collector only. A store from another realm aborts the process. Run in a child process
+/// (see `storing_from_another_realm_aborts`).
 fn check_store_from_another_realm<R: Runtime>() {
     let mut first = realm::<R>();
     let (_kept, list) = first.enter(|s| {
@@ -3274,6 +3274,71 @@ fn check_store_from_another_realm<R: Runtime>() {
 
 /// What the child prints right before the store.
 const STORING: &str = "storing from the second realm";
+
+/// Where `check_first_store_from_another_realm` stores from the second realm.
+#[derive(Clone, Copy, Debug)]
+enum FirstStore {
+    /// A slot of instance data, as made.
+    Slot,
+    /// A new slot of an instance's `TracedList`.
+    List,
+    /// A new slot of an instance's `TracedMap`.
+    Map,
+    /// A new slot of a namespace's `TracedList`.
+    Namespace,
+}
+
+const FIRST_STORES: [FirstStore; 4] = [
+    FirstStore::Slot,
+    FirstStore::List,
+    FirstStore::Map,
+    FirstStore::Namespace,
+];
+
+/// A slot belongs to the realm whose data holds it from the start, before anything is
+/// stored in it: the first store from another realm aborts too. Run in a child process
+/// (see `a_first_store_from_another_realm_aborts`).
+fn check_first_store_from_another_realm<R: Runtime>(case: FirstStore) {
+    let mut first = realm::<R>();
+    let (_kept, document, target, bus) = first.enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        let document = s
+            .new_instance::<Document>(Wrappers {
+                later: TracedMap::new(),
+                by_hash: HashMap::from([(Key(1), Traced::boxed())]),
+                by_order: BTreeMap::new(),
+            })
+            .unwrap();
+        let target = eval::<R>(s, "makeTarget()");
+        let both = eval::<R>(s, "(a, b) => [a, b]");
+        let both = s.as_function(both).unwrap();
+        let undefined = s.undefined();
+        let kept = s.call(both, undefined, &[document.into(), target]).unwrap();
+        s.new_namespace::<Bus>(Listeners {
+            list: TracedList::new(),
+            _dropped: CountDrop,
+        })
+        .unwrap();
+        let wrappers: *const Wrappers<R> = s.unwrap::<Document>(document).unwrap();
+        let listeners: *const Listeners<R> = target_of::<R>(s, target).unwrap();
+        let bus: *const Listeners<R> = s.namespace::<Bus>().unwrap();
+        (s.root(kept), wrappers, listeners, bus)
+    });
+    // SAFETY: the document and the target are kept by the root, the namespace data by the
+    // first realm, all of them until the end of this function
+    let (document, target, bus) = unsafe { (&*document, &*target, &*bus) };
+    let mut second = realm::<R>();
+    second.enter(|s| {
+        let value = eval::<R>(s, "() => 2");
+        eprintln!("{STORING}");
+        match case {
+            FirstStore::Slot => s.store(document.by_hash[&Key(1)].as_ref(), Some(value)),
+            FirstStore::List => target.list.push(s, value),
+            FirstStore::Map => document.later.insert(s, Key(1), value),
+            FirstStore::Namespace => bus.list.push(s, value),
+        }
+    });
+}
 
 #[test]
 fn values() {
@@ -3416,6 +3481,7 @@ fn realms() {
 
 const ABORT_PROBE: &str = "GOSUB_JS_ENTER_PROBE";
 const STORE_PROBE: &str = "GOSUB_JS_STORE_PROBE";
+const FIRST_STORE_PROBE: &str = "GOSUB_JS_FIRST_STORE_PROBE";
 
 #[test]
 fn a_slot_no_trace_reports_takes_no_value() {
@@ -3466,6 +3532,43 @@ fn entering_a_realm_inside_another_aborts() {
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(6), "{status:?}");
+    }
+}
+
+#[test]
+fn a_first_store_from_another_realm_aborts() {
+    if let Ok(case) = std::env::var(FIRST_STORE_PROBE) {
+        let case = FIRST_STORES
+            .into_iter()
+            .find(|first| format!("{first:?}") == case)
+            .unwrap();
+        check_first_store_from_another_realm::<V8>(case);
+        // not reached
+        std::process::exit(0);
+    }
+    for case in FIRST_STORES {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_first_store_from_another_realm_aborts",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(FIRST_STORE_PROBE, format!("{case:?}"))
+            .output()
+            .unwrap();
+        let status = output.status;
+        // it got as far as the store, and no further
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(STORING), "{case:?}: {stderr}");
+        assert!(!status.success(), "{case:?}: {stderr}");
+        #[cfg(not(unix))]
+        assert_ne!(status.code(), Some(101), "{case:?}: {stderr}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(6), "{case:?}: {status:?}: {stderr}");
+        }
     }
 }
 

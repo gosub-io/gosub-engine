@@ -297,7 +297,8 @@ pub trait Scope<'s, R: Runtime> {
     /// it ([`Trace`](crate::Trace)) and drops it with the object (V8: a cppgc object through
     /// `Object::wrap`; SpiderMonkey: a reserved slot, with trace and finalize hooks). Before
     /// that, once, trace `data` with a `Tracer` that marks each slot it is given
-    /// ([`Traced::mark`](crate::Traced::mark)) and reports nothing to the collector.
+    /// ([`Traced::mark`](crate::Traced::mark)), ties it to this realm, and reports nothing to
+    /// the collector.
     ///
     /// Engines: called from a class's constructor native, the instance a `new` expression
     /// gets the prototype WebIDL's "internally create a new object implementing the
@@ -350,15 +351,18 @@ pub trait Scope<'s, R: Runtime> {
     /// it is not in data handed to [`Scope::new_instance`] or [`Scope::new_namespace`] (see
     /// [`Traced`]).
     ///
-    /// A slot belongs to the realm that first stored into it, also once it is emptied again:
-    /// the data that holds it is traced by that realm only. Only that realm stores into it.
+    /// A slot belongs to the realm whose [`Scope::new_instance`] or [`Scope::new_namespace`]
+    /// marked it. A slot a [`TracedList`](crate::TracedList) or
+    /// [`TracedMap`](crate::TracedMap) adds belongs to the realm of its list or map. The data
+    /// that holds a slot is traced by that realm only, so only that realm stores into it.
     ///
     /// Engines: refuse a slot that is not marked
     /// ([`Traced::is_marked`](crate::Traced::is_marked)) before anything else. This is where
-    /// the write barrier goes. Check the slot's realm: a store from another realm is a broken
-    /// invariant (V8 aborts: a handle of one isolate cannot be reset from another).
+    /// the write barrier goes. Check the slot's realm, and tie a slot that has none yet (one
+    /// a list or map added) to this one: a store from another realm is a broken invariant
+    /// (V8 aborts: a handle of one isolate cannot be reset from another).
     fn store(&mut self, slot: Pin<&Traced<R>>, value: Option<R::Value<'s>>);
-    /// The slot's value; `None` when it is empty or holds a value of another realm.
+    /// The slot's value; `None` when it is empty or belongs to another realm.
     ///
     /// Engines: check the slot's realm, as for [`Scope::rooted`].
     fn load(&mut self, slot: Pin<&Traced<R>>) -> Option<R::Value<'s>>;
