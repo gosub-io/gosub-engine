@@ -286,7 +286,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
         // The same for scripts, when this parse runs them: each `<script src>` the scan
         // finds is fetched once, and the parser takes it from here when it gets there.
         let script_bodies: ScriptBodies = Arc::new(Mutex::new(HashMap::new()));
-        let scripts_run = self.scripts.is_some();
+        let scripts_run = self.scripts.as_ref().is_some_and(|scripts| scripts.runs_scripts());
 
         let child_handles_for_closure = child_handles.clone();
         let child_tasks_for_closure = child_tasks.clone();
@@ -606,7 +606,7 @@ impl ParseSheetGate {
 impl gosub_html5::parser::StylesheetSource for ParseSheetGate {
     fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>> {
         // `block_on` from the parse's thread: the document's script thread, or a
-        // `spawn_blocking` one when scripts are off. Allowed precisely because neither is a
+        // `spawn_blocking` one when it has none. Allowed precisely because neither is a
         // runtime worker: this thread is meant to sit still. The same call from a worker
         // would deadlock the runtime it is waiting on.
         self.runtime.block_on(async {

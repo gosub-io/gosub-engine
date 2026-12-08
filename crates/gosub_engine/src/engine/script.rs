@@ -42,11 +42,13 @@ pub(crate) fn log_console(level: ConsoleLevel, text: &str) {
     }
 }
 
-/// A page's script thread as the parse of its document sees it: the parse runs there.
-/// `on_error` gets the scripts that fail.
+/// A page's script thread as the parse of its document sees it: the parse runs there, whether
+/// or not its scripts do. `on_error` gets the scripts that fail.
 #[derive(Clone)]
 pub(crate) struct DocumentScripts {
     pub thread: Arc<ScriptThread>,
+    /// Whether the document's scripts run: off, it is parsed there without a host.
+    pub scripts_run: bool,
     /// How long one script may run.
     pub limit: Duration,
     pub on_error: ErrorSink,
@@ -54,7 +56,10 @@ pub(crate) struct DocumentScripts {
 
 impl std::fmt::Debug for DocumentScripts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DocumentScripts").field("limit", &self.limit).finish()
+        f.debug_struct("DocumentScripts")
+            .field("scripts_run", &self.scripts_run)
+            .field("limit", &self.limit)
+            .finish()
     }
 }
 
@@ -65,6 +70,10 @@ impl crate::html::ScriptHostSource for DocumentScripts {
             .parse_on_thread(parse, self.limit, Arc::clone(&self.on_error))?;
 
         Ok(Box::pin(parsed))
+    }
+
+    fn runs_scripts(&self) -> bool {
+        self.scripts_run
     }
 }
 
