@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
@@ -77,10 +77,6 @@ struct Shared {
     next_id: std::sync::atomic::AtomicU64,
     /// Makes the host, on the thread, for the first script. Taken then.
     make: Mutex<Option<HostFactory>>,
-    /// Work sent to the thread and not yet taken up by it. Counted up, and the work sent,
-    /// with the queue held, as is the check that lets the thread go; the thread counts it
-    /// down without the lock as it takes work up.
-    pending: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -126,17 +122,18 @@ impl Shared {
 }
 
 enum Queue {
-    /// No thread: nothing queued yet, or the thread let go after a parse that ran no script.
+    /// No thread: nothing queued yet.
     Idle,
     Started(mpsc::Sender<Work>),
 }
 
 /// The script thread of one page: it parses the page's document and runs its scripts. It
-/// starts with the parse or the first script, and makes the host for the first script. A
-/// parse that ran no script lets it go again. Dropping this ends the thread once the work
-/// queued before has run: queued scripts still run and get their reply.
+/// starts with the parse or the first script, makes the host for the first script, and stays
+/// for as long as the page: a script after the parse runs where the parse did. Dropping this
+/// ends the thread once the work queued before has run: queued scripts still run and get
+/// their reply.
 pub struct ScriptThread {
-    queue: Arc<Mutex<Queue>>,
+    queue: Mutex<Queue>,
     shared: Arc<Shared>,
 }
 
@@ -145,14 +142,13 @@ impl ScriptThread {
     /// `origin` is kept at the URL of the script that is running.
     pub fn new(make: HostFactory, origin: Arc<Mutex<String>>) -> Self {
         Self {
-            queue: Arc::new(Mutex::new(Queue::Idle)),
+            queue: Mutex::new(Queue::Idle),
             shared: Arc::new(Shared {
                 running: Mutex::new(None),
                 terminator: std::sync::OnceLock::new(),
                 origin,
                 next_id: std::sync::atomic::AtomicU64::new(1),
                 make: Mutex::new(Some(make)),
-                pending: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -230,24 +226,16 @@ impl ScriptThread {
         if let Queue::Idle = &*queue {
             let (jobs, incoming) = mpsc::channel::<Work>();
             let shared = Arc::clone(&self.shared);
-            // weak: the queue holds the sender, and a thread that kept it would never see
-            // its page go
-            let retire = Arc::downgrade(&self.queue);
             std::thread::Builder::new()
                 .name("gosub-script".to_owned())
-                .spawn(move || run_jobs(&incoming, &shared, &retire))
+                .spawn(move || run_jobs(&incoming, &shared))
                 .map_err(|e| unavailable(&format!("no script thread: {e}")))?;
             *queue = Queue::Started(jobs);
         }
 
-        // counted before it is sent, so that the thread never counts it down first
-        self.shared.pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &*queue {
             Queue::Started(jobs) if jobs.send(work).is_ok() => Ok(()),
-            _ => {
-                self.shared.pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                Err(unavailable("the script thread is gone"))
-            }
+            _ => Err(unavailable("the script thread is gone")),
         }
     }
 
@@ -298,11 +286,10 @@ impl Host {
     }
 }
 
-fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, queue: &Weak<Mutex<Queue>>) {
+fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     let host = Rc::new(RefCell::new(Host { made: None }));
 
     for work in incoming {
-        shared.pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match work {
             Work::Script(job) => {
                 let result = run_script(&host, shared, job.id, false, &job.source, &job.origin);
@@ -315,18 +302,6 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>, queue: &Weak<
                     on_error: job.on_error,
                 }));
                 drop(job.finished);
-                // A page without scripts keeps no thread; one starts again for its first.
-                if host.borrow().made.is_none() {
-                    // gone with the page: the sender went with it, and the loop ends
-                    let Some(queue) = queue.upgrade() else {
-                        continue;
-                    };
-                    let mut queue = queue.lock();
-                    if shared.pending.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                        *queue = Queue::Idle;
-                        return;
-                    }
-                }
             }
         }
     }
@@ -730,33 +705,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_parse_without_scripts_makes_no_host() {
-        let made = Arc::new(AtomicBool::new(false));
+    async fn a_parse_without_scripts_keeps_its_thread_and_makes_no_host() {
+        let made = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&made);
         let thread = ScriptThread::new(
             Box::new(move || {
-                seen.store(true, Ordering::SeqCst);
+                *seen.lock() = Some(std::thread::current().id());
                 Err(unavailable("unused"))
             }),
             Arc::default(),
         );
         let (source, _) = document_scripts(thread, LONG);
 
-        parse_with(&source, |_| ()).await;
-        assert!(!made.load(Ordering::SeqCst));
-        // and keeps no thread: one starts again for the first script, which gets the host
-        let let_go = std::time::Instant::now();
-        while !matches!(&*source.thread.queue.lock(), Queue::Idle) {
-            assert!(let_go.elapsed() < Duration::from_secs(5), "the thread stayed");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let parsed_on = parse_with(&source, |_| std::thread::current().id()).await;
+        assert!(made.lock().is_none(), "the parse made a host");
+        // time enough for a thread that ends after its parse to have ended
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            matches!(&*source.thread.queue.lock(), Queue::Started(_)),
+            "the thread let go"
+        );
+        // The first script after it makes the host, on the thread the parse ran on.
         let error = source
             .thread
             .execute("1".to_owned(), ScriptOrigin::default(), LONG)
             .await
             .unwrap_err();
         assert_eq!(error.message, "unused");
-        assert!(made.load(Ordering::SeqCst));
+        assert_eq!(*made.lock(), Some(parsed_on), "the script ran on another thread");
+    }
+
+    /// A thread kept after a parse that made no host ends when the page lets go of it.
+    #[tokio::test]
+    async fn a_thread_kept_after_a_parse_without_scripts_ends_with_its_page() {
+        /// Dropped when the thread that holds it ends.
+        struct Ends(std::sync::mpsc::Sender<()>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local! {
+            static ENDS: std::cell::RefCell<Option<Ends>> = const { std::cell::RefCell::new(None) };
+        }
+
+        let (thread, _) = stub_thread();
+        let (source, _) = document_scripts(thread, LONG);
+        let (ended, ends) = std::sync::mpsc::channel();
+        parse_with(&source, move |_| {
+            ENDS.with(|slot| *slot.borrow_mut() = Some(Ends(ended)))
+        })
+        .await;
+        assert!(
+            ends.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the thread ended with the page still there"
+        );
+
+        drop(source);
+        ends.recv_timeout(Duration::from_secs(5))
+            .expect("the thread outlived its page");
     }
 
     #[test]

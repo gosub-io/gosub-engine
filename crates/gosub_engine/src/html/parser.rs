@@ -64,12 +64,16 @@ pub enum DocumentError {
 /// The parse of a document, given the host that runs the document's scripts.
 pub use gosub_js_host::DocumentParse;
 
-/// Where a document whose scripts run is parsed: on the thread its scripts run on.
+/// Where a document is parsed: on the thread its scripts run on, whether or not they run.
 pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {
     /// Queues `parse` on that thread, which calls it with the host, and ends a script of it
     /// that runs past its time. The future ends once `parse` has returned. `Err` when there
     /// is no thread to run `parse` on; it is dropped.
     fn parse_on_thread(&self, parse: DocumentParse) -> Result<futures::future::BoxFuture<'static, ()>, ScriptError>;
+
+    /// Whether the document's scripts run. When they do not, the document is still parsed on
+    /// the thread, without a host.
+    fn runs_scripts(&self) -> bool;
 }
 
 /// Runs the scripts of a document that is being loaded until its navigation is cancelled.
@@ -352,7 +356,7 @@ where
         drop(scripts);
         parse(None)
     };
-    // A document whose scripts run is parsed on their thread, which may sit still as well.
+    // A document with a script thread is parsed there, which may sit still as well.
     #[cfg(not(target_arch = "wasm32"))]
     let parsed = match scripts {
         Some(scripts) => parse_on_script_thread(scripts.as_ref(), parse).await,
@@ -377,8 +381,8 @@ async fn parse_blocking<T: Send + 'static>(
     }
 }
 
-/// Runs `parse` on the thread of the document's scripts. Without one the document is parsed
-/// on the blocking pool, and its scripts do not run.
+/// Runs `parse` on the thread of the document's scripts, with the host when they run. Without
+/// a thread the document is parsed on the blocking pool, and its scripts do not run.
 #[cfg(not(target_arch = "wasm32"))]
 async fn parse_on_script_thread<T: Send + 'static>(
     scripts: &dyn ScriptHostSource,
@@ -387,12 +391,13 @@ async fn parse_on_script_thread<T: Send + 'static>(
     // Shared, so that the parse is still here if the thread never gets it.
     let parse = std::sync::Arc::new(parking_lot::Mutex::new(Some(parse)));
     let (parsed, result) = tokio::sync::oneshot::channel();
+    let runs_scripts = scripts.runs_scripts();
     let queued = {
         let parse = std::sync::Arc::clone(&parse);
         scripts.parse_on_thread(Box::new(move |host| {
             let parse = parse.lock().take();
             if let Some(parse) = parse {
-                let _ = parsed.send(parse(Some(host)));
+                let _ = parsed.send(parse(runs_scripts.then_some(host)));
             }
         }))
     };
@@ -1123,6 +1128,7 @@ mod tests {
         let cfg = HtmlParseConfig {
             scripts: Some(Arc::new(DocumentScripts {
                 thread: Arc::clone(&thread),
+                scripts_run: true,
                 limit: std::time::Duration::from_secs(30),
                 on_error: Arc::new(|_| {}),
             })),
@@ -1161,5 +1167,86 @@ mod tests {
             ["script", "parse", "script", "parse", "script", "parse", "script", "script"]
         );
         assert!(seen.iter().all(|(_, on)| *on == later), "{seen:?}");
+    }
+
+    /// A document whose scripts do not run (JavaScript off, or a build without an engine) is
+    /// parsed on its thread all the same, with no host: none of its scripts runs, none is made.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_document_whose_scripts_do_not_run_is_parsed_on_its_thread_without_a_host() {
+        use crate::engine::script::{DocumentScripts, ScriptThread};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        /// `DocumentScripts`, noting the thread the parse runs on.
+        #[derive(Debug)]
+        struct Noting(DocumentScripts, Arc<parking_lot::Mutex<Option<std::thread::ThreadId>>>);
+        impl ScriptHostSource for Noting {
+            fn parse_on_thread(
+                &self,
+                parse: DocumentParse,
+            ) -> Result<futures::future::BoxFuture<'static, ()>, ScriptError> {
+                let on = Arc::clone(&self.1);
+                self.0.parse_on_thread(Box::new(move |host| {
+                    *on.lock() = Some(std::thread::current().id());
+                    parse(host)
+                }))
+            }
+            fn runs_scripts(&self) -> bool {
+                self.0.runs_scripts()
+            }
+        }
+
+        let made = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&made);
+        let failed = Arc::new(AtomicBool::new(false));
+        let failures = Arc::clone(&failed);
+        let thread = Arc::new(ScriptThread::new(
+            Box::new(move || {
+                seen.store(true, Ordering::SeqCst);
+                Err(crate::engine::script::unavailable("JavaScript is disabled"))
+            }),
+            Arc::default(),
+        ));
+        let parsed_on = Arc::default();
+        let cfg = HtmlParseConfig {
+            scripts: Some(Arc::new(Noting(
+                DocumentScripts {
+                    thread: Arc::clone(&thread),
+                    scripts_run: false,
+                    limit: std::time::Duration::from_secs(30),
+                    on_error: Arc::new(move |_| failures.store(true, Ordering::SeqCst)),
+                },
+                Arc::clone(&parsed_on),
+            ))),
+            ..HtmlParseConfig::default()
+        };
+
+        parse_main_document_stream::<DefaultRenderConfig, _, _>(
+            Url::parse("https://example.com/").unwrap(),
+            reader_from_str("<script>1</script><p>x</p>"),
+            CancellationToken::new(),
+            cfg,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(!made.load(Ordering::SeqCst), "a host was made");
+        assert!(!failed.load(Ordering::SeqCst), "a script was sent to the thread");
+        let (ran, result) = tokio::sync::oneshot::channel();
+        thread
+            .submit(
+                "later".to_owned(),
+                ScriptOrigin::default(),
+                Box::new(move |_| {
+                    let _ = ran.send(std::thread::current().id());
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            Some(result.await.unwrap()),
+            *parsed_on.lock(),
+            "parsed on another thread"
+        );
     }
 }

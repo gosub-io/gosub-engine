@@ -973,7 +973,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.script_page += 1;
                 match (doc, source) {
                     (Some(doc), source) => {
-                        // the thread the document's own scripts ran on, if it had any to run
+                        // the thread the document was parsed on, which its scripts run on
                         self.script = adopt_pending(&mut self.pending_script, nav_id);
                         self.document_in_renderer = false;
                         self.context.set_document(Arc::clone(&doc), source);
@@ -1134,6 +1134,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             }
             NavigationResult::Err { nav_id, error } => {
+                // its thread goes; a newer navigation's stays
+                drop(adopt_pending(&mut self.pending_script, nav_id));
                 self.is_loading = false;
                 self.is_error = true;
                 // The zoom stays reset, and a later navigation keeps the zoom from then on. Not
@@ -2280,28 +2282,25 @@ impl<C: RenderConfiguration> TabWorker<C> {
         ))
     }
 
-    /// Where the document `nav_id` loads is parsed and its scripts run, and `None` when they
-    /// do not run. The script thread behind it becomes the tab's when the navigation commits.
-    fn document_scripts(&mut self, nav_id: NavigationId) -> Option<Arc<dyn crate::html::ScriptHostSource>> {
+    /// Where the document `nav_id` loads is parsed, and its scripts run if they do. The thread
+    /// behind it becomes the tab's when the navigation commits, and goes with the document.
+    fn document_scripts(&mut self, nav_id: NavigationId) -> Arc<dyn crate::html::ScriptHostSource> {
         use crate::engine::script;
 
         self.pending_script = None;
-        if !cfg!(feature = "js") || !self.javascript_enabled() {
-            return None;
-        }
-
         let thread = self.new_script_thread();
         self.pending_script = Some((nav_id, Arc::clone(&thread)));
 
         let tab_id = self.tab_id;
         let event_tx = self.zone_context.event_tx.clone();
-        Some(Arc::new(script::DocumentScripts {
+        Arc::new(script::DocumentScripts {
             thread,
+            scripts_run: cfg!(feature = "js") && self.javascript_enabled(),
             limit: self.script_time_limit(),
             on_error: Arc::new(move |error| {
                 let _ = event_tx.send(script_error_event(tab_id, error.clone()));
             }),
-        }))
+        })
     }
 
     fn script_time_limit(&self) -> Duration {
@@ -2974,7 +2973,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             scripting,
             ..self.context.media_environment()
         };
-        let scripts = self.document_scripts(nav_id);
+        let scripts = Some(self.document_scripts(nav_id));
 
         let span = tracing::info_span!(
             "tab_nav",
@@ -3352,7 +3351,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             scripting,
             ..self.context.media_environment()
         };
-        let scripts = self.document_scripts(nav_id);
+        let scripts = Some(self.document_scripts(nav_id));
         // The engine's own pages are parsed here too: they are the ones allowed to
         // fall back to in-process rendering, which needs a document. `LoadHtml`
         // content is the embedder's page and goes to the renderer like any other.
