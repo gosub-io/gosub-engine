@@ -93,17 +93,19 @@ impl V8Engine {
         V8_INITIALIZED.call_once(|| {
             V8_INITIALIZING.store(true, Ordering::SeqCst);
 
-            let mut flags = options.flags.clone();
+            if !options.flags.is_empty() {
+                v8::V8::set_flags_from_string(&options.flags.join(" "));
+            }
+            // each on its own, after the host's flags: in the same string, the last of those
+            // could take it as its value, and `--` or an unknown flag would end the parse
+            // before it
             if options.jitless {
-                flags.push("--jitless".to_owned());
+                v8::V8::set_flags_from_string("--jitless");
             }
             if options.single_threaded {
-                flags.push("--single-threaded".to_owned());
+                v8::V8::set_flags_from_string("--single-threaded");
             }
-            if !flags.is_empty() {
-                v8::V8::set_flags_from_string(&flags.join(" "));
-            }
-            let expose_gc = exposes_gc(&flags);
+            let expose_gc = exposes_gc(&options.flags);
             if expose_gc {
                 // on its own, so that no flag before it can take it as its value
                 v8::V8::set_flags_from_string("--expose-gc");
