@@ -262,6 +262,11 @@ impl<'s> Scope<'s, Stub> for StubScope {
         }
     }
 
+    // a stub value is never a symbol
+    fn symbol_description(&mut self, _value: Val) -> Option<Val> {
+        None
+    }
+
     fn as_object(&mut self, value: Val) -> Option<Val> {
         matches!(value, Val::Obj(_)).then_some(value)
     }

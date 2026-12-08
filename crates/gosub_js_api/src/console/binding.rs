@@ -16,13 +16,12 @@
 //! [`Inspected`], under the same rule that a part that throws is empty text. `table`'s
 //! `properties` is a `sequence<DOMString>` and throws as WebIDL says.
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, DomString, ErrorKind, JsResult, ObjectClass, Root, Runtime, Scope, Thrown, ValueKind};
+use gosub_js::{Caught, DomString, ErrorKind, JsResult, ObjectClass, Runtime, Scope, Thrown, ValueKind};
 use gosub_js_macros::{namespace, Trace};
 
 use super::inspect::date;
@@ -43,10 +42,6 @@ pub struct ConsoleObject {
     /// Holds no JS value.
     #[trace(skip)]
     console: RefCell<Console>,
-    /// `String` as the realm started with it, a `Root<R>` of the console's runtime. A root
-    /// is safe here: the realm keeps namespace data for as long as it lives anyway.
-    #[trace(skip)]
-    string: Option<Box<dyn Any>>,
 }
 
 impl ConsoleObject {
@@ -54,17 +49,7 @@ impl ConsoleObject {
     pub fn new(printer: Box<dyn Printer>) -> Self {
         Self {
             console: RefCell::new(Console::new(Box::new(Bounded(printer)))),
-            string: None,
         }
-    }
-
-    /// Prints a symbol through `string`, the realm's original `String`, instead of the
-    /// global one a page can replace. A root of another runtime or another realm than the
-    /// one the console runs in is not used, and the global `String` is.
-    #[must_use]
-    pub fn with_string<R: Runtime>(mut self, string: Root<R>) -> Self {
-        self.string = Some(Box::new(string));
-        self
     }
 
     /// Runs `f` on the console. The arguments are converted before, so no script runs while
@@ -76,35 +61,20 @@ impl ConsoleObject {
     }
 }
 
-/// `value` as `String(value)` gives it; empty where that throws. Only a termination is
-/// passed on.
+/// `value` as %String% gives it, whatever a page made of the global `String`; empty where
+/// that throws. Only a termination is passed on.
 fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<String> {
-    let text = s.try_catch(|s| {
-        if s.kind(value) != ValueKind::Symbol {
-            return s.to_string(value);
-        }
-        // ToString throws on a symbol, `String(symbol)` gives its description. The spec's
-        // formatter calls %String%: the one the host gave, or else the global `String`,
-        // which a page can replace.
-        let original = s
-            .namespace::<ConsoleObject>()
-            .and_then(|console| console.string.as_ref())
-            .and_then(|string| string.downcast_ref::<Root<R>>());
-        let string = match original.and_then(|root| s.rooted(root)) {
-            Some(string) => Some(string),
-            None => {
-                let global = s.global();
-                Some(s.get(global, "String")?)
-            }
-        };
-        let Some(string) = string.and_then(|string| s.as_function(string)) else {
-            return Ok(String::new());
-        };
-        let undefined = s.undefined();
-        let description = s.call(string, undefined, &[value])?;
-        s.to_string(description)
-    });
-    match text {
+    // ToString throws on a symbol; the spec's formatter calls %String%, which gives
+    // `Symbol(description)` (SymbolDescriptiveString). Read from the symbol, so a page that
+    // replaces the global `String` does not change it.
+    if let Some(description) = s.symbol_description(value) {
+        let description = s
+            .as_string(description)
+            .map(|description| s.string_text(description))
+            .unwrap_or_default();
+        return Ok(format!("Symbol({description})"));
+    }
+    match s.try_catch(|s| s.to_string(value)) {
         Ok(text) => Ok(text),
         Err(Caught::Exception { .. }) => Ok(String::new()),
         Err(Caught::Terminated(_)) => Err(Thrown::pending()),

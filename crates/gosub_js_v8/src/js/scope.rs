@@ -219,6 +219,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         value.is_boolean().then(|| value.is_true())
     }
 
+    fn symbol_description(&mut self, value: Local<'s, v8::Value>) -> Option<Local<'s, v8::Value>> {
+        Local::<v8::Symbol>::try_from(value)
+            .ok()
+            .map(|symbol| symbol.description(&self.0))
+    }
+
     fn as_object(&mut self, value: Local<'s, v8::Value>) -> Option<Local<'s, v8::Object>> {
         value.try_into().ok()
     }

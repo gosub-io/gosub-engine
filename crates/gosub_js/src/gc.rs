@@ -11,9 +11,8 @@
 //!   promise the host settles later, goes into a [`ResolverRoot`].
 //! - **A root inside native data is a bug**: the data's object would keep itself alive
 //!   through it, and every cycle through it leaks until the realm goes. Namespace data is
-//!   the exception: the realm keeps it until it goes anyway, so a root there (`console`'s
-//!   original `String`) adds no cycle. It still keeps its value alive: drop a root that is
-//!   no longer needed.
+//!   the exception: the realm keeps it until it goes anyway, so a root there adds no cycle.
+//!   It still keeps its value alive: drop a root that is no longer needed.
 //!
 //! A slot is tied to the data it is made in. A new [`Traced`] is inert: the engine marks the
 //! slots it finds in the data handed to [`Scope::new_instance`] (or
