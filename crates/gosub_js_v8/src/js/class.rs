@@ -12,7 +12,7 @@ use gosub_js::{
 use v8::cppgc::{GarbageCollected, Visitor};
 use v8::{Local, PropertyAttribute};
 
-use crate::js::gc::V8Tracer;
+use crate::js::gc::{Pass, V8Tracer};
 use crate::js::realm::broken;
 use crate::js::scope::V8Scope;
 use crate::js::{native, props, V8};
@@ -65,7 +65,7 @@ struct Gc<T> {
 // SAFETY: `trace` reports every traced slot the data holds, as `Trace` requires of it.
 unsafe impl<T: Trace<V8>> GarbageCollected for Gc<T> {
     fn trace(&self, visitor: &mut Visitor) {
-        self.data.trace(&mut V8Tracer(Some(visitor)));
+        self.data.trace(&mut V8Tracer(Pass::Collect(visitor)));
     }
 
     fn get_name(&self) -> &'static CStr {
@@ -356,7 +356,7 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
 /// as the realm.
 fn wrap<T: Trace<V8> + 'static>(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, chain: *const [TypeId], data: T) {
     // nothing fails from here on, so every slot marked goes into the object
-    data.trace(&mut V8Tracer(None));
+    data.trace(&mut V8Tracer(Pass::Mark(s.state().id)));
     let gc = Gc {
         head: Head {
             chain,
