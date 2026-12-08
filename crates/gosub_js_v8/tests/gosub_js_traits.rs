@@ -2311,28 +2311,31 @@ impl<R: Runtime> Namespace<R> for Unforgeable {
 
 fn check_namespaces<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
-        assert!(s.namespace::<Bus>().is_none());
-        let bus = s
-            .new_namespace::<Bus>(Listeners {
-                list: TracedList::new(),
-                _dropped: CountDrop,
-            })
-            .unwrap();
-        assert!(s.namespace::<Bus>().is_some());
-        // no instance of a class
-        assert!(s.unwrap::<Target>(bus).is_none());
-        put::<R>(s, "bus", bus.into());
-        check!(
-            s,
-            "Object.getPrototypeOf(bus) === Object.prototype",
-            "Object.prototype.toString.call(bus) === '[object bus]'",
-            "bus.listen.length === 1 && bus.fire.name === 'fire'",
-            "(() => { const listen = bus.listen; listen(() => 40); listen.call(7, () => 2); return true })()",
-            "bus.fire() === 42",
-        );
+        // in a child scope: a handle left in this one would keep the namespace object alive
+        s.nested(|s| {
+            assert!(s.namespace::<Bus>().is_none());
+            let bus = s
+                .new_namespace::<Bus>(Listeners {
+                    list: TracedList::new(),
+                    _dropped: CountDrop,
+                })
+                .unwrap();
+            assert!(s.namespace::<Bus>().is_some());
+            // no instance of a class
+            assert!(s.unwrap::<Target>(bus).is_none());
+            put::<R>(s, "bus", bus.into());
+            check!(
+                s,
+                "Object.getPrototypeOf(bus) === Object.prototype",
+                "Object.prototype.toString.call(bus) === '[object bus]'",
+                "bus.listen.length === 1 && bus.fire.name === 'fire'",
+                "(() => { const listen = bus.listen; listen(() => 40); listen.call(7, () => 2); return true })()",
+                "bus.fire() === 42",
+            );
+            eval::<R>(s, "globalThis.fire = bus.fire; delete globalThis.bus");
+        });
 
         // the realm keeps the data, and what it traces, when no script reaches the object
-        eval::<R>(s, "globalThis.fire = bus.fire; delete globalThis.bus");
         let before = targets_dropped();
         R::collect(s);
         R::collect(s);
