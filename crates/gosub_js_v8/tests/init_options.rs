@@ -19,8 +19,10 @@ fn options_reach_v8_and_the_first_initialization_wins() {
         single_threaded: true,
         flags: vec!["--stack-size=400".to_owned()],
     };
+    assert_eq!(V8::process_options(), None);
     assert!(V8::init(&options));
     assert!(!V8::init(&ProcessOptions::default()));
+    assert_eq!(V8::process_options(), Some(options));
 
     let mut realm = <V8 as Runtime>::Realm::new(&RealmOptions::default()).unwrap();
 

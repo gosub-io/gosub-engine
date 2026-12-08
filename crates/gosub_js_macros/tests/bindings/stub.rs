@@ -110,6 +110,10 @@ impl Runtime for Stub {
     fn init(_options: &ProcessOptions) -> bool {
         true
     }
+
+    fn process_options() -> Option<ProcessOptions> {
+        None
+    }
 }
 
 impl Realm<Stub> for StubRealm {

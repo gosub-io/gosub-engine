@@ -14,7 +14,8 @@ pub struct ScriptLimits {
     /// Heap size in bytes at which a script is ended.
     pub heap_bytes: usize,
     /// The engine starts no thread of its own. For a renderer process, which may not
-    /// start any. Decided by the first host of the process.
+    /// start any. The first initialization of the engine in the process decides: a host
+    /// that asks for this after the engine started with threads fails.
     pub single_threaded: bool,
 }
 
@@ -28,14 +29,36 @@ pub struct JsHost<R: Runtime> {
 
 impl<R: Runtime> JsHost<R> {
     /// A host whose console output goes to `sink`.
+    ///
+    /// Fails when the engine was already started and is not known to have the restrictions
+    /// this host asks for: jitless, and `limits.single_threaded`
+    /// ([`Runtime::process_options`]). An engine started with the same or stricter ones is
+    /// taken.
     pub fn new(limits: ScriptLimits, sink: ConsoleSink) -> Result<Self, ScriptError> {
         // Interpreter only: no executable memory, which a sandboxed renderer may not map.
-        // The first initialization in a process decides, and this is the only one.
-        R::init(&ProcessOptions {
+        let wanted = ProcessOptions {
             jitless: true,
             single_threaded: limits.single_threaded,
             ..Default::default()
-        });
+        };
+        // the first initialization in a process decides
+        if !R::init(&wanted) {
+            // what the engine does not report is not confirmed
+            let active = R::process_options().unwrap_or_default();
+            let mut missing = Vec::new();
+            if wanted.jitless && !active.jitless {
+                missing.push("jitless");
+            }
+            if wanted.single_threaded && !active.single_threaded {
+                missing.push("single_threaded");
+            }
+            if !missing.is_empty() {
+                return Err(unavailable(&format!(
+                    "the engine was already started, and is not known to be {}",
+                    missing.join(" and ")
+                )));
+            }
+        }
 
         let mut realm = R::Realm::new(&RealmOptions {
             heap_limit: Some(limits.heap_bytes),

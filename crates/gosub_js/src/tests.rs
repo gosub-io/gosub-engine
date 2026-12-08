@@ -88,6 +88,9 @@ impl Runtime for Mock {
     fn init(_: &ProcessOptions) -> bool {
         unused!()
     }
+    fn process_options() -> Option<ProcessOptions> {
+        unused!()
+    }
 }
 
 impl<'s> RawArgs<'s, Mock> for Unused {

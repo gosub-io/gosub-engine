@@ -13,6 +13,8 @@ static V8_INITIALIZING: AtomicBool = AtomicBool::new(false);
 static V8_INITIALIZED: Once = Once::new();
 /// The platform V8 was initialized with, once it was.
 static PLATFORM: OnceLock<SharedRef<v8::Platform>> = OnceLock::new();
+/// The options V8 was initialized with, once it was.
+static OPTIONS: OnceLock<V8Options> = OnceLock::new();
 /// V8 was started with `--expose-gc`, which `V8Scope::collect_garbage_for_testing` needs.
 static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
@@ -126,6 +128,7 @@ impl V8Engine {
             // A realm makes its own cppgc heap on this platform (`V8Realm::new`). No
             // `cppgc::initialize_process`: `V8::initialize` did that, and a second call aborts.
             let _ = PLATFORM.set(platform);
+            let _ = OPTIONS.set(options.clone());
             EXPOSE_GC.store(expose_gc, Ordering::SeqCst);
             V8_INITIALIZING.store(false, Ordering::SeqCst);
             applied = true;
@@ -137,6 +140,11 @@ impl V8Engine {
     pub fn new() -> Self {
         Self::initialize();
         Self
+    }
+
+    /// The options V8 was initialized with; `None` before it is initialized.
+    pub(crate) fn options() -> Option<V8Options> {
+        OPTIONS.get().cloned()
     }
 
     /// The platform V8 runs on; `None` before it is initialized.
