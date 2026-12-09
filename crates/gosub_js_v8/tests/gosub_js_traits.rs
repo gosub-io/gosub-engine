@@ -3359,6 +3359,26 @@ fn check_heap_limit<R: Runtime>() {
     }
 }
 
+fn check_sequence_lets_go_of_each_result<R: Runtime>() {
+    start::<R>();
+    let mut realm = R::Realm::new(&RealmOptions {
+        heap_limit: Some(32 * 1024 * 1024),
+    })
+    .unwrap();
+    // each result carries 1 MiB it does not need: kept until the conversion is done, the 96
+    // of them do not fit
+    realm.enter(|s| {
+        let value = eval::<R>(
+            s,
+            "({ [Symbol.iterator]() { let i = 0; return { next() { return i < 96 \
+                 ? { done: false, value: i++, padding: new Array(131072).fill(1.5) } \
+                 : { done: true } } } } })",
+        );
+        let items = s.try_catch(|s| <Vec<u32> as FromJs<'_, R>>::from_js(s, value)).ok();
+        assert_eq!(items.map(|items| items.len()), Some(96));
+    });
+}
+
 fn check_init<R: Runtime>() {
     start::<R>();
     // the first start won; this one changes nothing
@@ -3770,6 +3790,11 @@ fn dom_strings_keep_lone_surrogates() {
 #[test]
 fn sequences() {
     check_sequences::<V8>();
+}
+
+#[test]
+fn a_sequence_lets_go_of_each_result() {
+    check_sequence_lets_go_of_each_result::<V8>();
 }
 
 #[test]
