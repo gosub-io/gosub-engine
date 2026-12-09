@@ -2815,6 +2815,32 @@ fn check_jobs<R: Runtime>() {
     });
 }
 
+fn check_dropped_jobs<R: Runtime>() {
+    let mut realm = realm::<R>();
+    realm.enter(|s| {
+        eval::<R>(s, "globalThis.log = []; Promise.resolve().then(() => log.push('then'))");
+        let job = eval::<R>(s, "() => log.push('job')");
+        let job = s.as_function(job).unwrap();
+        s.enqueue_job(job);
+    });
+    realm.drop_jobs();
+    realm.enter(|s| {
+        s.run_jobs().unwrap();
+        check!(s, "log.length === 0");
+
+        // what is queued after it runs
+        eval::<R>(s, "Promise.resolve().then(() => log.push('after'))");
+        let job = eval::<R>(s, "() => log.push('job after')");
+        let job = s.as_function(job).unwrap();
+        s.enqueue_job(job);
+        s.run_jobs().unwrap();
+        assert_eq!(text::<R>(s, "log.join()"), "after,job after");
+    });
+    // with nothing queued
+    realm.drop_jobs();
+    realm.enter(|s| s.run_jobs().unwrap());
+}
+
 /// Ends whatever the realm runs, shortly after it started.
 fn terminate_soon<R: Runtime>(realm: &R::Realm) -> std::thread::JoinHandle<bool> {
     let terminator = realm.terminator();
@@ -3491,6 +3517,11 @@ fn resolver_roots() {
 #[test]
 fn jobs_and_promises() {
     check_jobs::<V8>();
+}
+
+#[test]
+fn dropped_jobs() {
+    check_dropped_jobs::<V8>();
 }
 
 #[test]

@@ -10,7 +10,7 @@ use gosub_js::{
 use v8::Local;
 
 use crate::js::gc::V8RootSlot;
-use crate::js::realm::RealmState;
+use crate::js::realm::{broken, RealmState};
 use crate::js::{class, native, V8};
 
 /// The code units of `string`.
@@ -583,7 +583,13 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     fn run_jobs(&mut self) -> Result<(), Ended> {
         let terminated = {
             v8::tc_scope!(let tc, &mut self.0);
-            tc.perform_microtask_checkpoint();
+            // the context's own queue, not the isolate's (`Realm::drop_jobs`)
+            let context = tc.get_current_context();
+            let Some(jobs) = context.get_microtask_queue() else {
+                // only a detached global has none, and no context of a realm is detached
+                broken("a realm's context without a microtask queue");
+            };
+            jobs.perform_checkpoint(tc);
             tc.has_terminated()
         };
         if terminated {

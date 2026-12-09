@@ -120,6 +120,17 @@ pub trait Realm<R: Runtime>: Sized {
     /// watchdog (or makes it unable to call [`Terminator::terminate`]) before calling this;
     /// a request made after it ends the next script.
     fn forget_termination(&mut self);
+
+    /// Drops the queued jobs without running any of them: all of them, whoever queued them
+    /// since the last [`Scope::run_jobs`]. For the host, after a script that was ended: there
+    /// is no telling what its jobs would do. Jobs queued after this run at the next
+    /// checkpoint.
+    ///
+    /// Engines: V8 has no call that empties a queue. Give the context a microtask queue of
+    /// its own and replace it (`Context::SetMicrotaskQueue`). A checkpoint with a
+    /// termination request pending does not drop them: V8 sees the request only once a job
+    /// enters JS, and a native job (a host function as a `then` handler) runs first.
+    fn drop_jobs(&mut self);
 }
 
 /// What kind of value a handle holds, without converting it.

@@ -132,6 +132,8 @@ impl Realm<Stub> for StubRealm {
     }
 
     fn forget_termination(&mut self) {}
+
+    fn drop_jobs(&mut self) {}
 }
 
 impl StubScope {

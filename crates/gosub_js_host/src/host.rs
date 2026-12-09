@@ -77,6 +77,10 @@ impl<R: Runtime> JsHost<R> {
 }
 
 impl<R: Runtime> ScriptHost for JsHost<R> {
+    /// A script that is ended (time or memory) takes the promise jobs queued since the last
+    /// checkpoint with it, unrun: there is no telling what they would do, and the next
+    /// checkpoint, the next script's, would run them. A reaction to a promise that is still
+    /// pending is not queued yet, so it stays, and runs once a later script settles it.
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
@@ -85,7 +89,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         };
         let stringify = &self.stringify;
 
-        self.realm.enter(|s| {
+        let result = self.realm.enter(|s| {
             let caught = s.try_catch(|s| {
                 let value = s.evaluate(source, &origin)?;
                 plain::<R>(s, value, stringify)
@@ -99,7 +103,12 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                 }) => Err(exception::<R>(s, value, message, &position)),
                 Err(Caught::Terminated(by)) => Err(ended(by)),
             }
-        })
+        });
+        if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
+            self.realm.drop_jobs();
+        }
+
+        result
     }
 
     fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
@@ -407,6 +416,81 @@ mod tests {
                 &origin()
             ),
             Ok(ScriptValue::Number(0.0))
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(1.0)));
+    }
+
+    #[test]
+    fn an_ended_script_takes_the_promise_jobs_queued_since_the_checkpoint_with_it() {
+        let (mut host, lines) = host_and_console();
+
+        // queued by an earlier script whose checkpoint has not come yet, and by the script
+        // that is ended; one is a native job, which V8 runs before it sees a request to end
+        host.execute(
+            "globalThis.seen = []; Promise.resolve().then(() => seen.push('earlier'))",
+            &origin(),
+        )
+        .unwrap();
+        let terminator = host.terminator();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        // asked until it has worked
+        let stopper = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                terminator.terminate();
+            }
+        });
+        let spin = "Promise.resolve('dropped').then(console.log); \
+                    Promise.resolve().then(() => seen.push('ended')); for (;;) {}";
+        let error = host.execute(spin, &origin()).unwrap_err();
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        stopper.join().unwrap();
+        assert_eq!(error.kind, ScriptErrorKind::Terminated);
+        // the stopper may have asked once more after the script ended
+        host.forget_termination();
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String(String::new()))
+        );
+        assert!(lines.lock().is_empty());
+
+        // jobs queued after it run
+        host.execute("Promise.resolve().then(() => seen.push('after'))", &origin())
+            .unwrap();
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("after".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_script_that_runs_out_of_memory_takes_its_promise_jobs_with_it() {
+        let (mut host, lines) = host_and_console();
+
+        let hoard = "globalThis.seen = 0; Promise.resolve('dropped').then(console.log); \
+                     Promise.resolve().then(() => { seen = 1 }); \
+                     (function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        assert_eq!(
+            host.execute(hoard, &origin()).unwrap_err().kind,
+            ScriptErrorKind::OutOfMemory
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(0.0)));
+        assert!(lines.lock().is_empty());
+    }
+
+    #[test]
+    fn a_script_that_throws_keeps_its_promise_jobs() {
+        let mut host = host();
+
+        let throws = "globalThis.seen = 0; Promise.resolve().then(() => { seen = 1 }); missing()";
+        assert_eq!(
+            host.execute(throws, &origin()).unwrap_err().kind,
+            ScriptErrorKind::Exception
         );
         assert_eq!(host.microtask_checkpoint(), Ok(()));
         assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(1.0)));
