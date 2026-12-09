@@ -832,7 +832,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             None => Vec::new(),
         };
         let mut entries = Vec::new();
-        let left_out = tested.iter().filter(|(_, value)| value.is_none()).count();
+        let mut left_out = tested.iter().filter(|(_, value)| value.is_none()).count();
+        let mut reached = Vec::new();
         for index in 0..len {
             if entries.len() == MAX_ENTRIES || self.left == 0 {
                 break;
@@ -843,9 +844,22 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 s.to_string(key)
             })?
             .unwrap_or_default();
-            let tested = tested.iter().find(|(name, _)| *name == key).map(|&(_, value)| value);
+            let mut tested = tested.iter().find(|(name, _)| *name == key).map(|&(_, value)| value);
             if matches!(tested, Some(None)) {
                 continue;
+            }
+            // Node shows `name` and `message` as they are once both are tested: a getter of
+            // the other can have changed or deleted one. A getter is not run again.
+            if tested.is_some() {
+                reached.push(key.clone());
+                if caught::<R, _>(s, |s| s.has_own(object, &key))? != Some(true) {
+                    left_out += 1;
+                    continue;
+                }
+                let name: R::Value<'s> = s.string(&key)?.into();
+                if accessor::<R>(s, object, name)?.is_none() {
+                    tested = None;
+                }
             }
             // a row of `table` is read at a key only while the key is still its own, as Node
             // does: a getter read before it can have deleted it
@@ -872,6 +886,15 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             };
             entries.push((key, value));
         }
+        // one past the last entry shown that is gone by now is not cut either
+        for (name, value) in &tested {
+            if value.is_some()
+                && !reached.iter().any(|key| key == name)
+                && caught::<R, _>(s, |s| s.has_own(object, name))? != Some(true)
+            {
+                left_out += 1;
+            }
+        }
         let more = (len as usize).saturating_sub(entries.len() + left_out);
         Ok(Inspected::Object(entries, more))
     }
@@ -895,7 +918,8 @@ type ErrorKey<'s, R> = (&'static str, Option<<R as Runtime>::Value<'s>>);
 /// The own enumerable `stack`, `name` and `message` of an error whose stack is `stack`, each
 /// with the value it is shown with, or `None` where it is left out: `stack` always, its
 /// getter does not run again, as in Node; `name` and `message` unless they are a string the
-/// stack does not hold. Those two are read first, an accessor's too, as Node reads them.
+/// stack does not hold. Those two are read first, an accessor's too, as Node reads them; a
+/// data property is read again where it is shown.
 fn error_keys<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     object: R::Object<'s>,
