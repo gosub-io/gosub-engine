@@ -99,10 +99,23 @@ impl<'s, R: Runtime, T: FromJs<'s, R>> FromJs<'s, R> for Vec<T> {
     fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
         let (iterator, next) = open::<R>(s, value, "value")?;
         let mut items = Vec::new();
-        while let Some(item) = step::<R>(s, iterator, next)? {
+        loop {
+            // each step in a scope of its own, so its iterator result is let go of
+            let mut done = false;
+            let item = s.nested_escape([iterator, next], |s, [iterator, next]| {
+                match step::<R>(s, iterator, next)? {
+                    Some(item) => Ok(item),
+                    None => {
+                        done = true;
+                        Ok(s.undefined())
+                    }
+                }
+            })?;
+            if done {
+                return Ok(items);
+            }
             items.push(T::from_js(s, item)?);
         }
-        Ok(items)
     }
 }
 

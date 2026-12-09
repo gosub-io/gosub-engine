@@ -654,6 +654,18 @@ fn check_console_dir<R: Runtime>() {
                 "{ own: 2, toString: [Function: toString] }",
             ),
             ("console.dir(new (class Foo { constructor() { this.a = 1 } })())", "Foo { a: 1 }"),
+            // the name is read before the chain is looked at: a getter that changes the chain
+            (
+                "(() => { class A {}; class B {}; const a = new A(); Object.defineProperty(A, 'name', \
+                   { get() { Object.setPrototypeOf(a, B.prototype); return 'A' } }); console.dir(a) })()",
+                "{}",
+            ),
+            (
+                "(() => { class A {}; class B {}; const a = new A(); Object.defineProperty(A, 'name', \
+                   { get() { Object.setPrototypeOf(a, B.prototype); return 'A' } }); \
+                   Object.setPrototypeOf(B.prototype, A.prototype); console.dir(a) })()",
+                "A {}",
+            ),
             // getters run; one that throws is empty text
             ("console.dir({ get g() { return 2 } })", "{ g: 2 }"),
             ("console.dir({ get bad() { throw new Error('no') }, ok: 1 })", "{ bad: , ok: 1 }"),
@@ -900,6 +912,60 @@ fn check_console_dir<R: Runtime>() {
             "console.dir(Object.fromEntries(Array.from({ length: 101 }, (_, i) => ['k' + i, i])))",
         );
         assert!(many[0].ends_with(", k99: 99, ... 1 more item }"), "{}", many[0]);
+        // an error's keys that are left out are not counted as cut, also after the 100th
+        for code in [
+            "(() => { const e = new Error(); for (let i = 0; i < 100; i++) e['k' + i] = i; \
+               e.message = 'Error'; console.dir(e) })()",
+            "(() => { const e = new Error(); for (let i = 0; i < 100; i++) e['k' + i] = i; \
+               delete e.stack; Object.defineProperty(e, 'stack', { value: 'Error: s', enumerable: true }); \
+               console.dir(e) })()",
+            // nor is one a getter deleted
+            "(() => { const e = new Error('m'); e.stack = 'Error: fixed'; \
+               for (let i = 0; i < 100; i++) e['k' + i] = i; e.name = 'Before'; \
+               Object.defineProperty(e, 'message', { enumerable: true, \
+                 get() { delete e.name; return 'fixed' } }); console.dir(e) })()",
+        ] {
+            let many = printed::<R>(s, &lines, code);
+            assert!(many[0].ends_with(", k99: 99 }"), "{}", many[0]);
+        }
+        for code in [
+            "(() => { const e = new Error(); for (let i = 0; i < 101; i++) e['k' + i] = i; console.dir(e) })()",
+            // a key a getter adds after the keys are read is not counted as left out (the
+            // getter runs before that too, for the stack)
+            "(() => { let n = 0; const e = new Error(); for (let i = 0; i < 101; i++) e['k' + i] = i; \
+               Object.defineProperty(e, 'name', { enumerable: true, \
+                 get() { if (++n === 2) e.message = 'Error'; return 'Error' } }); console.dir(e) })()",
+        ] {
+            let many = printed::<R>(s, &lines, code);
+            assert!(many[0].ends_with(", k99: 99, ... 1 more item }"), "{}", many[0]);
+        }
+        // `name` and `message` are shown as they are once both are tested, and a getter runs
+        // once, as in Node (which shows an accessor as `[Getter]`)
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { const e = new Error('m'); e.stack = 'Error: fixed'; e.name = 'Before'; \
+               Object.defineProperty(e, 'message', { enumerable: true, \
+                 get() { e.name = 'After'; return 'fixed' } }); console.dir(e) })()",
+        );
+        assert_eq!(error, ["[dir] Error: fixed { name: 'After' }"]);
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { let n = 0; const e = new Error('m'); e.stack = 'Error: fixed'; \
+               Object.defineProperty(e, 'message', { enumerable: true, writable: true, value: 'Before' }); \
+               Object.defineProperty(e, 'name', { enumerable: true, \
+                 get() { n++; e.message = 'After'; return 'N' } }); console.dir(e); console.log(n) })()",
+        );
+        assert_eq!(error, ["[dir] Error: fixed { message: 'After', name: 'N' }", "[log] 1"]);
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { const e = new Error('m'); e.stack = 'Error: fixed'; e.name = 'Before'; e.k = 1; \
+               Object.defineProperty(e, 'message', { enumerable: true, \
+                 get() { delete e.name; return 'fixed' } }); console.dir(e) })()",
+        );
+        assert_eq!(error, ["[dir] Error: fixed { k: 1 }"]);
 
         // the walk takes about MAX_CALL_TEXT of text and marks where it stopped; the printer
         // cuts what the quotes and commas add

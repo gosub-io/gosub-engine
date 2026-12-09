@@ -1304,7 +1304,7 @@ fn generic_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
 /// Whether `element`, the `T` of a `sequence<T>`, is a handle, also as `T?` and inside a
 /// nested sequence (`sequence<sequence<any>>`).
 fn holds_handles(element: &Type, runtime: &Ident) -> bool {
-    let element = generic_arg(element, "Option").unwrap_or(element);
+    let element = std_option_arg(element).unwrap_or(element);
     match std_vec_arg(element) {
         Some(inner) => holds_handles(inner, runtime),
         None => handle_type(element, runtime).is_some(),
@@ -1313,16 +1313,27 @@ fn holds_handles(element: &Type, runtime: &Ident) -> bool {
 
 /// The `T` of `Vec<T>`, `std::vec::Vec<T>` or `alloc::vec::Vec<T>`.
 fn std_vec_arg(ty: &Type) -> Option<&Type> {
+    std_arg(ty, &["std", "alloc"], "vec", "Vec")
+}
+
+/// The `T` of `Option<T>`, `std::option::Option<T>` or `core::option::Option<T>`.
+fn std_option_arg(ty: &Type) -> Option<&Type> {
+    std_arg(ty, &["std", "core"], "option", "Option")
+}
+
+/// The `T` of the standard type `name`: by its bare name, or by its path in `module` of one
+/// of `crates`.
+fn std_arg<'a>(ty: &'a Type, crates: &[&str], module: &str, name: &str) -> Option<&'a Type> {
     let Type::Path(TypePath { qself: None, path, .. }) = ty else {
         return None;
     };
     let names: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
     let standard = match names.as_slice() {
-        [vec] => vec == "Vec" && path.leading_colon.is_none(),
-        [krate, module, vec] => (krate == "std" || krate == "alloc") && module == "vec" && vec == "Vec",
+        [bare] => bare == name && path.leading_colon.is_none(),
+        [krate, m, n] => crates.contains(&krate.as_str()) && m == module && n == name,
         _ => false,
     };
-    standard.then(|| generic_arg(ty, "Vec")).flatten()
+    standard.then(|| generic_arg(ty, name)).flatten()
 }
 
 fn is_unit(ty: &Type) -> bool {
