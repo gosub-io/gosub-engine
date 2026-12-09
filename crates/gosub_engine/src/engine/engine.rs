@@ -9181,6 +9181,31 @@ mod tests {
     }
 
     #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn the_promise_jobs_of_a_script_that_was_ended_never_run() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        // one that loops is not charged to the next script
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1 + 1").await), 2.0);
+
+        // nor does one that would change the page run later
+        let mark = "globalThis.seen = 0; Promise.resolve().then(() => { seen = 1 }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, mark).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1").await), 1.0);
+        assert_eq!(script_value(script_answer(&tab, &mut events, "seen").await), 0.0);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn scripts_run_and_answer_in_the_order_they_were_sent() {
         let (mut engine, mut events, tab) = script_tab(true).await;

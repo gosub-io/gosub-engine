@@ -121,6 +121,9 @@ impl Realm<Mock> for Unused {
     fn forget_termination(&mut self) {
         unused!()
     }
+    fn drop_jobs(&mut self) {
+        unused!()
+    }
 }
 
 impl Terminator for Unused {

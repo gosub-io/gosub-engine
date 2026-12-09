@@ -26,6 +26,9 @@ thread_local! {
 pub struct V8Realm {
     // dropped before the isolate
     context: v8::Global<v8::Context>,
+    // The context's microtask queue, its own so that it can be dropped (`drop_jobs`).
+    // Dropped before the isolate, whose heap holds it.
+    jobs: v8::MicrotaskQueueHandle,
     // Never replaced: the realm's state and handles belong to this one.
     isolate: v8::OwnedIsolate,
     id: u64,
@@ -140,12 +143,17 @@ impl V8Realm {
             params = params.heap_limits(0, limit);
         }
         let mut isolate = v8::Isolate::new(params);
-        // jobs run when the host checkpoints (`Scope::run_jobs`), not when a script returns
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        // jobs run when the host checkpoints (`Scope::run_jobs`), not when a script returns
+        let jobs = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
 
         let made = {
             v8::scope!(let scope, &mut isolate);
-            let context = v8::Context::new(scope, Default::default());
+            let options = v8::ContextOptions {
+                microtask_queue: Some(std::ptr::from_ref::<v8::MicrotaskQueue>(&jobs).cast_mut()),
+                ..Default::default()
+            };
+            let context = v8::Context::new(scope, options);
             let scope = &mut v8::ContextScope::new(scope, context);
             let object_prototype = v8::Object::new(scope).get_prototype(scope);
             reflect_set(scope).zip(object_prototype).map(|(f, object_prototype)| {
@@ -178,7 +186,12 @@ impl V8Realm {
         // SAFETY: it is the current isolate, having just been made
         unsafe { isolate.exit() };
 
-        Ok(Self { context, isolate, id })
+        Ok(Self {
+            context,
+            jobs,
+            isolate,
+            id,
+        })
     }
 }
 
@@ -217,6 +230,19 @@ impl Realm<V8> for V8Realm {
     fn forget_termination(&mut self) {
         // a heap limit that was hit is put back when `enter` ends, so only the request is left
         self.isolate.cancel_terminate_execution();
+    }
+
+    fn drop_jobs(&mut self) {
+        let _entered = Entered::new(&mut self.isolate);
+        let jobs = v8::MicrotaskQueue::new(&mut self.isolate, v8::MicrotasksPolicy::Explicit);
+        {
+            v8::scope!(let scope, &mut self.isolate);
+            // not entered: V8 does not swap the queue of an entered context
+            let context = v8::Local::new(scope, &self.context);
+            context.set_microtask_queue(&jobs);
+        }
+        // the old queue goes with its jobs, none of them run
+        self.jobs = jobs;
     }
 }
 

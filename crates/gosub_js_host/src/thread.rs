@@ -343,7 +343,8 @@ fn run_script(
 fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin) -> ScriptResult {
     let result = host.execute(source, origin);
     // A script that threw still has the promise jobs it queued run now, before the next
-    // script. One that was ended does not: there is no telling what its jobs would do.
+    // script. One that was ended does not: there is no telling what its jobs would do. The
+    // host dropped them with it.
     // The jobs run in the script's time: a request made after its JS returned ends them.
     if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
         return result;
@@ -721,6 +722,84 @@ mod tests {
         };
 
         (source, failures)
+    }
+
+    /// A script thread with the engine's host on V8.
+    fn v8_thread() -> ScriptThread {
+        ScriptThread::new(
+            Box::new(|| {
+                let limits = crate::ScriptLimits {
+                    heap_bytes: 32 * 1024 * 1024,
+                    single_threaded: false,
+                };
+                crate::JsHost::<gosub_js_v8::V8>::new(limits, Arc::new(|_, _| {}))
+                    .map(|host| Box::new(host) as Box<dyn ScriptHost>)
+            }),
+            Arc::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn on_v8_the_runaway_promise_job_of_a_script_that_was_ended_is_not_charged_to_the_next() {
+        let thread = v8_thread();
+        let limit = Duration::from_millis(200);
+
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); for (;;) {}";
+        let ended = thread.execute(spin.to_owned(), ScriptOrigin::default(), limit).await;
+        assert_eq!(ended.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        let value = thread.execute("1 + 1".to_owned(), ScriptOrigin::default(), limit).await;
+        assert_eq!(value, Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[tokio::test]
+    async fn on_v8_the_promise_jobs_of_a_script_that_ran_out_of_memory_never_run() {
+        let thread = v8_thread();
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        let hoard = "globalThis.ran = []; Promise.resolve().then(() => ran.push('job')); \
+                     (function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        assert_eq!(run(hoard).await.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
+        assert_eq!(run("1 + 1").await, Ok(ScriptValue::Number(2.0)));
+        assert_eq!(run("ran.join()").await, Ok(ScriptValue::String(String::new())));
+    }
+
+    #[tokio::test]
+    async fn on_v8_the_promise_jobs_of_a_script_of_a_parse_that_was_ended_never_run() {
+        let (source, failures) = document_scripts(v8_thread(), Duration::from_millis(200));
+
+        let results = parse_with(&source, |host| {
+            let origin = ScriptOrigin::default();
+            let spin = "globalThis.ran = []; Promise.resolve().then(() => ran.push('job')); for (;;) {}";
+            [
+                host.execute(spin, &origin),
+                // as the parser has it after each script
+                host.microtask_checkpoint().map(|()| ScriptValue::Undefined),
+                host.execute("1", &origin),
+                host.execute("ran.join()", &origin),
+            ]
+        })
+        .await;
+
+        assert_eq!(results[0].clone().map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(results[1], Ok(ScriptValue::Undefined));
+        assert_eq!(results[2], Ok(ScriptValue::Number(1.0)));
+        assert_eq!(results[3], Ok(ScriptValue::String(String::new())));
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn on_v8_the_promise_jobs_of_a_script_that_returned_or_threw_run() {
+        let thread = v8_thread();
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        let returns = "globalThis.ran = []; Promise.resolve().then(() => ran.push('returned')); 1";
+        assert_eq!(run(returns).await, Ok(ScriptValue::Number(1.0)));
+        let throws = "Promise.resolve().then(() => ran.push('threw')); missing()";
+        assert_eq!(run(throws).await.map_err(|e| e.kind), Err(ScriptErrorKind::Exception));
+        assert_eq!(
+            run("ran.join()").await,
+            Ok(ScriptValue::String("returned,threw".to_owned()))
+        );
     }
 
     #[tokio::test]
