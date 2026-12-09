@@ -936,11 +936,15 @@ fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> Js
     let mut texts = Vec::new();
     let mut read = 0;
     convert::sequence::<R>(s, properties, "console.table: argument 2", |s, value| {
-        let mut text = s.to_string(value)?;
         read += 1;
         if read > MAX_ENTRIES {
+            // converted, as that can throw, but not copied out: a string needs no converting
+            if s.as_string(value).is_none() {
+                s.to_string(value)?;
+            }
             return Ok(());
         }
+        let mut text = s.to_string(value)?;
         // a row is read by the whole key
         let key = match s.as_string(value) {
             Some(_) => value,
