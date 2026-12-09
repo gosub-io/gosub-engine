@@ -47,8 +47,8 @@ fn options_reach_v8_and_the_first_initialization_wins() {
     heap_limit_ends_an_allocation_loop();
 }
 
-// Part of the one test above: it needs the jitless process. With the JIT on, this loop runs
-// past the termination request and V8 aborts the process.
+// Part of the one test above: it needs the jitless process. With the JIT on, this loop is in
+// optimized_loops.rs.
 fn heap_limit_ends_an_allocation_loop() {
     const HOARD: &str = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
 

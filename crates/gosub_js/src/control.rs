@@ -12,8 +12,9 @@ pub struct ProcessOptions {
     /// Further engine flags, each as it would be given on a command line. Engine-specific;
     /// an engine ignores what it does not know. When set, `jitless` and `single_threaded` win
     /// over them: an engine applies those after these. So do flags an engine needs for
-    /// `RealmOptions::heap_limit` to hold (V8: code is built on the realm's thread), which an
-    /// engine leaves out of these.
+    /// `RealmOptions::heap_limit` to hold or for a script to be stopped (V8: code is built on
+    /// the realm's thread, Turboshaft does not unroll JS loops), which an engine leaves out of
+    /// these.
     pub flags: Vec<String>,
 }
 
@@ -24,8 +25,9 @@ pub struct RealmOptions {
     /// [`Ended::OutOfMemory`](crate::Ended::OutOfMemory). A limit, not isolation: an engine
     /// that cannot stop an allocation in time may still abort the process.
     ///
-    /// Engines: V8 per isolate, through the near-heap-limit callback; SpiderMonkey per
-    /// context, a soft cap (`JSGC_MAX_BYTES`).
+    /// Engines: V8 per isolate, through the near-heap-limit callback; a limit of a few MiB or
+    /// less, or a single allocation larger than the limit, can abort the process. SpiderMonkey
+    /// per context, a soft cap (`JSGC_MAX_BYTES`).
     pub heap_limit: Option<usize>,
 }
 

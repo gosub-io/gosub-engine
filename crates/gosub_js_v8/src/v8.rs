@@ -23,7 +23,16 @@ static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 /// Sparkplug and Maglev otherwise build code objects on worker threads. An allocation there
 /// that fails calls the near-heap-limit callback (`HeapLimit`) on that thread, in a handle
 /// scope V8 opens on the isolate while the realm's thread runs it.
-const OFF_FLAGS: &[&str] = &["concurrent-sparkplug", "maglev-build-code-on-background"];
+///
+/// Turboshaft's loop unrolling drops the stack check of each loop it counts fewer than 5000
+/// iterations for, and when such a loop has no check of its own it drops the next one: the
+/// enclosing loop's. `for (;;) new Array(1000).fill(0)` then never sees a termination request,
+/// from the terminator or from `HeapLimit`.
+const OFF_FLAGS: &[&str] = &[
+    "concurrent-sparkplug",
+    "maglev-build-code-on-background",
+    "turboshaft-loop-unrolling",
+];
 
 /// Whether `flags`, joined with spaces, ask for `gc()`: one element may hold several flags,
 /// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins.
@@ -238,11 +247,16 @@ mod tests {
         assert_eq!(without(&[]), "");
         assert_eq!(without(&["--concurrent-sparkplug"]), "");
         assert_eq!(without(&["--maglev-build-code-on-background"]), "");
+        assert_eq!(without(&["--turboshaft-loop-unrolling"]), "");
         // every spelling V8 takes, on or off
         assert_eq!(without(&["--concurrent_sparkplug -concurrent-sparkplug"]), "");
         assert_eq!(without(&["--no-concurrent-sparkplug --noconcurrent-sparkplug"]), "");
         assert_eq!(
             without(&["--no_maglev_build_code_on_background -nomaglev-build_code-on-background"]),
+            ""
+        );
+        assert_eq!(
+            without(&["-turboshaft_loop-unrolling --no_turboshaft-loop_unrolling"]),
             ""
         );
         // V8 sets a bool flag given a value, reports the value and reads no further
