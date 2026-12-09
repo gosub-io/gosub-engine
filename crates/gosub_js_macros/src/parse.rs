@@ -1103,8 +1103,7 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
         // `sequence<T>` converts through `FromJs`, which a handle does not have. Only the
         // standard `Vec`: another type of that name can have a `FromJs` of its own
         if let Some(element) = std_vec_arg(inner) {
-            let element = generic_arg(element, "Option").unwrap_or(element);
-            if runtime.as_ref().and_then(|rt| handle_type(element, rt)).is_some() {
+            if runtime.as_ref().is_some_and(|rt| holds_handles(element, rt)) {
                 errors.push(Error::new_spanned(
                     &pat.ty,
                     "a sequence of handles (sequence<any>, sequence<object>) is not supported yet",
@@ -1300,6 +1299,16 @@ fn generic_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
         GenericArgument::Type(t) => Some(t),
         _ => None,
     })
+}
+
+/// Whether `element`, the `T` of a `sequence<T>`, is a handle, also as `T?` and inside a
+/// nested sequence (`sequence<sequence<any>>`).
+fn holds_handles(element: &Type, runtime: &Ident) -> bool {
+    let element = generic_arg(element, "Option").unwrap_or(element);
+    match std_vec_arg(element) {
+        Some(inner) => holds_handles(inner, runtime),
+        None => handle_type(element, runtime).is_some(),
+    }
 }
 
 /// The `T` of `Vec<T>`, `std::vec::Vec<T>` or `alloc::vec::Vec<T>`.

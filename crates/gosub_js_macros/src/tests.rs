@@ -217,6 +217,9 @@ fn arguments_are_checked() {
         "Vec<R::Value<'s>>",
         "Option<Vec<R::Object<'s>>>",
         "Vec<Option<R::Function<'s>>>",
+        "Vec<Vec<R::Value<'s>>>",
+        "Option<Vec<Vec<R::Object<'s>>>>",
+        "Vec<Option<Vec<R::Value<'s>>>>",
     ] {
         fails(
             "",
