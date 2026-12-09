@@ -1806,6 +1806,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.navigate_to(url.as_str(), cache_mode, HistoryIntent::Reload);
                 ControlFlow::Continue
             }
+            TabCommand::SetCacheDisabled { disabled } => {
+                self.announce_cache_disabled(disabled);
+                ControlFlow::Continue
+            }
             TabCommand::GoBack => {
                 self.save_scroll();
                 if let Some(entry) = self.history.go_back() {
@@ -3248,6 +3252,22 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
         if announced.is_err() {
             self.zone_context.tab_identities.commit_navigation(self.tab_id, nav_id);
+        }
+    }
+
+    /// Tell the I/O side the tab's requests skip the HTTP cache from here on, or use it
+    /// again, in the same queue as its fetches, like
+    /// [`announce_top_level`](Self::announce_top_level): a fetch already sent keeps the cache
+    /// it was sent with.
+    fn announce_cache_disabled(&self, disabled: bool) {
+        let announced = self.zone_context.io_tx.send(IoCommand::SetCacheDisabled {
+            tab_id: self.tab_id,
+            disabled,
+        });
+        if announced.is_err() {
+            self.zone_context
+                .tab_identities
+                .set_cache_disabled(self.tab_id, disabled);
         }
     }
 

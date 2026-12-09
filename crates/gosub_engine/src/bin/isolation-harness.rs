@@ -204,6 +204,7 @@ fn main() {
         "engine-renderer-crash" => with_font_backend!(engine_renderer_crash),
         "engine-renderer-slow-image" => with_font_backend!(engine_renderer_slow_image),
         "engine-renderer-large-image" => with_font_backend!(engine_renderer_large_image),
+        "engine-renderer-cache-disabled" => with_font_backend!(engine_renderer_cache_disabled),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
         "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
@@ -218,6 +219,7 @@ fn main() {
         "stream" => stream(),
         "engine" => engine(),
         "engine-cache-mode" => engine_cache_mode(),
+        "engine-cache-disabled" => engine_cache_disabled(),
         "guard" => guard(),
         other => {
             eprintln!("unknown scenario {other:?}; see the match above for the scenario names");
@@ -5817,6 +5819,185 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
     }
 }
 
+/// A tab's disabled cache holds for what a renderer process loads through the broker: an
+/// image fresh in the cache is asked for again by a tab with its cache disabled.
+fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-renderer-cache-disabled needs a Full-tier font system");
+            return 2;
+        }
+        let Ok((port, seen)) = serve_cacheable() else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let asked = || seen.lock().iter().filter(|p| *p == "/i.png").count();
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async {
+            let mut engine: GosubEngine<TileConfig<F>> = GosubEngine::new(
+                None,
+                Arc::new(NullBackend::new()),
+                Arc::new(DefaultCompositor::default()),
+            );
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process, and their loads pass as well.
+                eprintln!("the renderer process did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut resources = engine.subscribe_resource_events();
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let page = format!("http://127.0.0.1:{port}/img");
+            // Opens `page` in a new tab, its cache disabled or not, then waits for that tab to
+            // have loaded the image, from the server or from the cache, and for it to be asked
+            // for `want` times, or for a while when it should not be asked again.
+            let mut open = async |disabled: bool, want: usize| -> Result<usize, String> {
+                let tab = zone.tab_builder().create().await.map_err(|e| format!("tab: {e:?}"))?;
+                let id = tab.tab_id;
+                for command in [
+                    TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    },
+                    TabCommand::ResumeDrawing { fps: 30 },
+                    TabCommand::SetCacheDisabled { disabled },
+                ] {
+                    tab.send(command).await.map_err(|e| format!("send: {e:?}"))?;
+                }
+                tab.navigate(page.clone())
+                    .await
+                    .map_err(|e| format!("navigate: {e:?}"))?;
+                let wait = async {
+                    loop {
+                        if let Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) = events.recv().await
+                        {
+                            if tab_id == id {
+                                return;
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                    .await
+                    .map_err(|_| "the page did not load".to_string())?;
+                // the count alone also holds when this tab's renderer never loads the image
+                let image = async {
+                    loop {
+                        match resources.recv().await {
+                            Ok(update) if update.tab_id == id => {
+                                if let ResourceEvent::Finished { url, .. } = &update.event {
+                                    if url.path() == "/i.png" {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), image)
+                    .await
+                    .map_err(|_| "the tab did not load the image".to_string())?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while asked() < want && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                // A renderer asks for an image after the load has finished: room for one that
+                // should not be asked for to show up.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(asked())
+            };
+
+            // A tab apiece: the cache is the zone's, and a resident renderer keeps what a tab's
+            // page decoded for that tab's next load of it, which then asks for nothing.
+            let steps = [
+                ("first load", false, 1),
+                ("another tab, from the cache", false, 1),
+                ("a tab with its cache disabled", true, 2),
+            ];
+            for (what, disabled, want) in steps {
+                match open(disabled, want).await {
+                    Ok(n) if n == want => {}
+                    Ok(n) => {
+                        eprintln!(
+                            "{what}: the image was asked for {n} times in all, not {want} (asked: {:?})",
+                            seen.lock()
+                        );
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{what}: {e}");
+                        return 1;
+                    }
+                }
+            }
+
+            engine.close_zone(zone).await;
+            if engine.shutdown().await.is_err() {
+                eprintln!("engine shutdown failed");
+                return 1;
+            }
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
 /// A page whose image is larger than one link frame (16 MiB) still renders: the
 /// broker hands the body over as a sealed memfd, the renderer reads it under its
 /// own sandbox, and the renderer lives. It used to fail the send, which ended the
@@ -9090,7 +9271,7 @@ fn oversized() -> i32 {
 }
 
 /// A server that answers every request with a page fresh for ten minutes and counts the
-/// requests by path; `/big` is 4 KiB.
+/// requests by path; `/big` is 4 KiB, `/img` shows the image `/i.png`.
 fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -9105,18 +9286,22 @@ fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>
             let Some(path) = request.split_whitespace().nth(1).map(str::to_string) else {
                 continue;
             };
-            let body = if path == "/big" {
-                "x".repeat(4096)
-            } else {
-                "<html><body>page</body></html>".to_string()
+            let (content_type, body) = match path.as_str() {
+                "/big" => ("text/html", "x".repeat(4096).into_bytes()),
+                "/img" => (
+                    "text/html",
+                    b"<html><body><img src=\"/i.png\" width=\"8\" height=\"8\"></body></html>".to_vec(),
+                ),
+                "/i.png" => ("image/png", SAMPLE_PNG.to_vec()),
+                _ => ("text/html", b"<html><body>page</body></html>".to_vec()),
             };
             log.lock().push(path);
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.write_all(&body);
         }
     });
     Ok((port, seen))
@@ -9274,6 +9459,193 @@ fn engine_cache_mode() -> i32 {
         if asked("/page") != cached + 1 {
             eprintln!("a reload was answered from the cache (the server was asked {cached} times, as before it)");
             return 1;
+        }
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        0
+    })
+}
+
+/// A tab's disabled cache holds in the network process too: with it set, a page fresh in the
+/// cache is asked for again, by a navigation and by a source view, and a page not in the cache
+/// is stored all the same; cleared, the stored copies answer.
+fn engine_cache_disabled() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let Ok((port, seen)) = serve_cacheable() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        if let Err(e) = engine.settings().set("security.network_process", Setting::Bool(true)) {
+            eprintln!("could not set security.network_process: {e}");
+            return 1;
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        // Without one the requests below would be the in-process fetcher's, and pass as well.
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("no network process is running");
+            return 1;
+        }
+
+        let page = format!("http://127.0.0.1:{port}/page");
+        let cold = format!("http://127.0.0.1:{port}/cold");
+        let mut load = async |url: &str| -> bool {
+            if tab.navigate(url).await.is_err() {
+                return false;
+            }
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) = events.recv().await
+                    {
+                        return;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .is_ok()
+        };
+
+        for (what, want) in [("first load", 1), ("second load, from the cache", 1)] {
+            if !load(&page).await {
+                eprintln!("{what}: the page did not load");
+                return 1;
+            }
+            if asked("/page") != want {
+                eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
+                return 1;
+            }
+        }
+
+        if tab.send(TabCommand::SetCacheDisabled { disabled: true }).await.is_err() {
+            eprintln!("could not disable the cache");
+            return 1;
+        }
+        if !load(&page).await {
+            eprintln!("the page did not load with the cache disabled");
+            return 1;
+        }
+        if asked("/page") != 2 {
+            eprintln!("with the cache disabled the cache answered the navigation");
+            return 1;
+        }
+
+        let token = SourceToken(1);
+        let mut source_events = engine.subscribe_events();
+        if tab
+            .send(TabCommand::FetchSource {
+                url: page.clone(),
+                token,
+                reload: None,
+            })
+            .await
+            .is_err()
+        {
+            eprintln!("could not ask for the source");
+            return 1;
+        }
+        let wait = async {
+            loop {
+                if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = source_events.recv().await {
+                    if t == token {
+                        return result.map(|source| source.body.len());
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), wait).await {
+            Err(_) => {
+                eprintln!("the source did not arrive");
+                return 1;
+            }
+            Ok(Err(e)) => {
+                eprintln!("the source view failed: {e:?}");
+                return 1;
+            }
+            Ok(Ok(len)) if len != "<html><body>page</body></html>".len() => {
+                eprintln!("the source view came back with {len} bytes, not the page");
+                return 1;
+            }
+            Ok(Ok(_)) => {}
+        }
+        if asked("/page") != 3 {
+            eprintln!("with the cache disabled the cache answered the source view");
+            return 1;
+        }
+        // Not in the cache before: only a store made with the cache disabled answers it below.
+        if !load(&cold).await || asked("/cold") != 1 {
+            eprintln!("the first load of /cold with the cache disabled failed");
+            return 1;
+        }
+
+        if tab
+            .send(TabCommand::SetCacheDisabled { disabled: false })
+            .await
+            .is_err()
+        {
+            eprintln!("could not enable the cache");
+            return 1;
+        }
+        for (url, path, want) in [(&page, "/page", 3), (&cold, "/cold", 1)] {
+            if !load(url).await {
+                eprintln!("{path} did not load with the cache enabled again");
+                return 1;
+            }
+            if asked(path) != want {
+                eprintln!(
+                    "with the cache enabled again the server was asked for {path} {} times, not {want}",
+                    asked(path)
+                );
+                return 1;
+            }
         }
 
         engine.close_zone(zone).await;

@@ -14,6 +14,7 @@ use crate::util::spawn_named;
 use crate::zone::ZoneId;
 use crate::EngineError;
 use dashmap::DashMap;
+use gosub_sonar::CacheMode;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -831,6 +832,17 @@ fn apply_orb(document: &url::Url, result: FetchResult) -> FetchResult {
     }
 }
 
+/// The cache mode for a request of a tab whose cache is disabled: Fetch's "reload", which
+/// reads nothing from the cache and revalidates nothing but stores the response, as the
+/// developer tools of Chrome (`LOAD_BYPASS_CACHE`) and Firefox do. A request that already
+/// leaves no trace in the cache (`no-store`) keeps that.
+fn bypassing_cache(mode: CacheMode) -> CacheMode {
+    match mode {
+        CacheMode::NoStore => CacheMode::NoStore,
+        _ => CacheMode::Reload,
+    }
+}
+
 /// Submit a fetch on behalf of `tab_id`.
 pub(crate) async fn submit_to_io(
     zone_id: ZoneId,
@@ -953,6 +965,11 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 router.tab_identities().note_document(tab, reference, document.clone());
                             }
                             let identity = tab_id.and_then(|id| router.tab_identities().get(id));
+                            // Set here, before the request goes to a fetcher of this process
+                            // or crosses to the network process, so both hold it.
+                            if identity.as_ref().is_some_and(|id| id.cache_disabled) {
+                                req.cache_mode = bypassing_cache(req.cache_mode);
+                            }
                             // With a vault the network process talks to directly, the
                             // request carries whose cookies it wants and the network
                             // process asks for them per hop. In process, the fetcher asks
@@ -1161,6 +1178,9 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                         Some(IoCommand::CommitDocument { tab_id, nav_id }) => {
                             router.tab_identities().commit_navigation(tab_id, nav_id);
                         }
+                        Some(IoCommand::SetCacheDisabled { tab_id, disabled }) => {
+                            router.tab_identities().set_cache_disabled(tab_id, disabled);
+                        }
                         #[cfg(feature = "process-isolation")]
                         Some(IoCommand::NetPid { reply_tx }) => {
                             let _ = reply_tx.send(router.net_process().and_then(|net| net.pid()));
@@ -1208,6 +1228,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    /// A tab with its cache disabled never reads the cache, whatever its request asked for,
+    /// and a request that may not touch the cache at all keeps that.
+    #[test]
+    fn a_disabled_cache_is_never_read() {
+        for mode in [
+            CacheMode::Default,
+            CacheMode::NoCache,
+            CacheMode::Reload,
+            CacheMode::ForceCache,
+            CacheMode::OnlyIfCached,
+        ] {
+            assert_eq!(bypassing_cache(mode), CacheMode::Reload, "{mode:?}");
+        }
+        assert_eq!(bypassing_cache(CacheMode::NoStore), CacheMode::NoStore);
+    }
 
     /// A cross-site `POST` navigation's vault grant holds the cross-site navigation context,
     /// not the `POST`'s: the vault narrows each hop by its own method, so the `GET` a `303`
