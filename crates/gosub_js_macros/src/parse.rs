@@ -1100,8 +1100,9 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
             None => (inner, false),
         };
         let handle = runtime.as_ref().and_then(|rt| handle_type(inner, rt));
-        // `sequence<T>` converts through `FromJs`, which a handle does not have
-        if let Some(element) = generic_arg(inner, "Vec") {
+        // `sequence<T>` converts through `FromJs`, which a handle does not have. Only the
+        // standard `Vec`: another type of that name can have a `FromJs` of its own
+        if let Some(element) = std_vec_arg(inner) {
             let element = generic_arg(element, "Option").unwrap_or(element);
             if runtime.as_ref().and_then(|rt| handle_type(element, rt)).is_some() {
                 errors.push(Error::new_spanned(
@@ -1299,6 +1300,20 @@ fn generic_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
         GenericArgument::Type(t) => Some(t),
         _ => None,
     })
+}
+
+/// The `T` of `Vec<T>`, `std::vec::Vec<T>` or `alloc::vec::Vec<T>`.
+fn std_vec_arg(ty: &Type) -> Option<&Type> {
+    let Type::Path(TypePath { qself: None, path, .. }) = ty else {
+        return None;
+    };
+    let names: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+    let standard = match names.as_slice() {
+        [vec] => vec == "Vec" && path.leading_colon.is_none(),
+        [krate, module, vec] => (krate == "std" || krate == "alloc") && module == "vec" && vec == "Vec",
+        _ => false,
+    };
+    standard.then(|| generic_arg(ty, "Vec")).flatten()
 }
 
 fn is_unit(ty: &Type) -> bool {
