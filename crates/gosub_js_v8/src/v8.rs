@@ -112,6 +112,11 @@ impl V8Engine {
                 // on its own, so that no flag before it can take it as its value
                 v8::V8::set_flags_from_string("--expose-gc");
             }
+            // Sparkplug and Maglev otherwise build code objects on worker threads. An allocation
+            // there that fails calls the near-heap-limit callback (`HeapLimit`) on that thread,
+            // in a handle scope V8 opens on the isolate while the realm's thread runs it. After
+            // the host's flags, so that none of them turns it back on.
+            v8::V8::set_flags_from_string("--no-concurrent-sparkplug --no-maglev-build-code-on-background");
 
             // V8 otherwise opens /dev/urandom for every isolate and context
             v8::V8::set_entropy_source(|buf| getrandom::fill(buf).is_ok());
