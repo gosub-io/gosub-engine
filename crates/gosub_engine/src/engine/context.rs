@@ -8,9 +8,11 @@
 
 use crate::engine::damage::{Damage, DamageLevel};
 use crate::engine::events::{CursorShape, HitTestResponse};
-pub use crate::engine::form::Submission;
+#[cfg(test)]
+use crate::engine::form::Submission;
+#[cfg(test)]
+use crate::engine::input::PickerRequest;
 use crate::engine::input::{self, InputHost, PageInput};
-pub use crate::engine::input::{InvalidReport, PickerRequest};
 
 /// How long a landed image waits for the next before the page re-renders.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -316,10 +318,9 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// notches coalesce; nothing else does. A keystroke is never dropped.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_input_queue: std::collections::VecDeque<(crate::fork_server::protocol::InputEvent, (f64, f64))>,
-    /// What input passes asked of the broker, with what produced each, for
-    /// the tab worker to judge and act on.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    remote_effects: Vec<(InputProvenance, crate::fork_server::protocol::Effect)>,
+    /// What input asked of the tab, with what produced each, for the tab worker to judge and
+    /// act on: answered by the document half, or by a renderer's input passes.
+    input_effects: Vec<(InputProvenance, crate::fork_server::protocol::Effect)>,
     /// The limits the renderer runs this tab's scripts under; `None` when it runs none.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_scripts: Option<crate::fork_server::protocol::ScriptSettings>,
@@ -477,8 +478,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_resize_pending: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_input_queue: std::collections::VecDeque::new(),
-            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-            remote_effects: Vec::new(),
+            input_effects: Vec::new(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_scripts: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -722,13 +722,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.remote_diagnostics = None;
             // Input queued for the page that is going would land on the next.
             self.remote_input_queue.clear();
-            self.remote_effects.clear();
             // and its scripts' output
             self.remote_script_reports.clear();
             self.remote_page_ready = false;
             self.remote_page_lost.store(0, std::sync::atomic::Ordering::Release);
             self.local_fallback = false;
         }
+        // What the input of the page that is going asked for is not the next one's to act on.
+        self.input_effects.clear();
         // Nothing the last document loaded answers for this one: whether a URL loads at all is
         // the document's call.
         self.media_store.begin_document();
@@ -1561,8 +1562,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let unprompted = InputProvenance {
             pointer: false,
             chord: ClipboardChord::None,
+            scroll_key: None,
         };
-        self.remote_effects.extend(
+        self.input_effects.extend(
             page.effects
                 .into_iter()
                 .filter(|effect| matches!(effect, crate::fork_server::protocol::Effect::Focus { .. }))
@@ -1809,7 +1811,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         exchange,
                     );
                     let relaid = !page.hit_regions.is_empty();
-                    let effects = std::mem::take(&mut self.remote_effects);
+                    let effects = std::mem::take(&mut self.input_effects);
                     let mut effects = effects;
                     effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));
                     let (regions, page_height, page_width, fragment_targets) = (
@@ -1830,7 +1832,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         }
                         self.recheck_viewport();
                     }
-                    self.remote_effects = effects;
+                    self.input_effects = effects;
                     self.scroll_dirty = true;
                 } else if matches!(inflight.what, PassKind::Media | PassKind::Resize) {
                     // A whole page, like a navigate: what came back replaces
@@ -1927,16 +1929,29 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         true
     }
 
-    /// The user acted on a page a resident renderer retains: send the event
-    /// there, or queue it behind the pass in flight. False when this tab does
-    /// not render through a resident renderer, so the caller handles the
-    /// input in-process as before.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub fn remote_input(&mut self, event: crate::fork_server::protocol::InputEvent) -> bool {
-        if !self.remote_input_available() {
-            return false;
+    /// The user acted on the page: the event goes where the page's DOM is, to a resident
+    /// renderer that retains it (sent, or queued behind the pass in flight) or to the document
+    /// half. What it asks of the tab comes back as effects ([`Self::take_input_effects`]).
+    /// `None` when neither holds the page, so the caller handles what it can itself.
+    pub fn input(&mut self, event: crate::fork_server::protocol::InputEvent) -> Option<InputTaken> {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.remote_input_available() {
+            return self
+                .try_remote_pass(RemotePass::Input(event, (self.scroll_x, self.scroll_y)))
+                .then_some(InputTaken::Renderer);
         }
-        self.try_remote_pass(RemotePass::Input(event, (self.scroll_x, self.scroll_y)))
+        // A document parsed here takes its input whether or not a renderer shows it (see
+        // `show_document_half`).
+        let page = self.page.as_mut()?;
+        let provenance = InputProvenance::of(&event);
+        // What this event changed, not what was pending before it: a half a renderer stands in
+        // for keeps the damage it was made with.
+        let before = page.damage.reports();
+        let effects = page.input(event);
+        let changed = page.damage.reports() != before;
+        self.input_effects
+            .extend(effects.into_iter().map(|effect| (provenance, effect)));
+        Some(InputTaken::Document { changed })
     }
 
     /// Whether input goes out of process: a resident renderer retains this
@@ -1979,11 +1994,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.remote_input_queue.push_back((event, scroll));
     }
 
-    /// What input passes asked of the broker since the last call, each with
-    /// what produced it. The tab worker judges every one before acting.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub fn take_remote_effects(&mut self) -> Vec<(InputProvenance, crate::fork_server::protocol::Effect)> {
-        std::mem::take(&mut self.remote_effects)
+    /// What input asked of the tab since the last call, each with what produced it. The tab
+    /// worker judges every one before acting.
+    pub fn take_input_effects(&mut self) -> Vec<(InputProvenance, crate::fork_server::protocol::Effect)> {
+        std::mem::take(&mut self.input_effects)
     }
 
     /// Fold one pass's tiles and evictions into this tab's remote tile set.
@@ -2294,12 +2308,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page.as_ref().is_some_and(|page| page.focused_editable())
     }
 
-    /// The focused element's link target (`<a href>`) and the referrer policy it asks for,
-    /// for Enter-to-activate.
-    pub fn focused_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
-        self.page.as_ref().and_then(|page| page.focused_link())
-    }
-
     pub fn focused_node(&self) -> Option<NodeId> {
         self.page.as_ref().and_then(|page| page.focused_node())
     }
@@ -2309,47 +2317,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// process holds flushes there.
     pub fn flush_autofocus(&mut self) -> bool {
         self.page.as_mut().is_some_and(|page| page.flush_autofocus())
-    }
-
-    /// Move focus to `node` (`None` blurs); `visible` = show the ring. See [`PageInput::set_focus`].
-    pub fn set_focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
-        self.page.as_mut().is_some_and(|page| page.set_focus(node, visible))
-    }
-
-    /// Click-to-focus: the nearest focusable element under the point (via `<label>` bindings),
-    /// or blur when there is none.
-    pub fn focus_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.page.as_mut().is_some_and(|page| page.focus_at(vp_x, vp_y))
-    }
-
-    /// Click activation of what's under the point: picks a dropdown row, opens/closes a
-    /// `<select>`, toggles a checkbox / selects a radio. Any click closes an open dropdown.
-    pub fn activate_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.page.as_mut().is_some_and(|page| page.activate_at(vp_x, vp_y))
-    }
-
-    /// The picker input activated since the last call, for the tab worker to pass on.
-    pub fn take_picker_request(&mut self) -> Option<PickerRequest> {
-        self.page.as_mut().and_then(|page| page.take_picker_request())
-    }
-
-    /// The embedder's picker moved to `value`: store it on the input that asked, sanitised for
-    /// its kind. False when nothing changed, or no picker is open.
-    pub fn set_picker_value(&mut self, value: &str) -> bool {
-        self.page.as_mut().is_some_and(|page| page.set_picker_value(value))
-    }
-
-    /// The embedder closed its picker; further answers are ignored until the next request.
-    pub fn end_picker(&mut self) {
-        if let Some(page) = self.page.as_mut() {
-            page.end_picker();
-        }
-    }
-
-    /// Pointer moved with the button held: follow a slider drag (paint-only) or a textarea
-    /// resize (re-layout).
-    pub fn drag_move(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.page.as_mut().is_some_and(|page| page.drag_move(vp_x, vp_y))
     }
 
     pub fn end_drag(&mut self) {
@@ -2366,39 +2333,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.pointer
     }
 
-    /// The submission the last click/Enter asked for, if any (consumed).
-    pub fn take_submission(&mut self) -> Option<Submission> {
-        self.page.as_mut().and_then(|page| page.take_submission())
-    }
-
-    /// The submit constraint validation stopped since the last call, if any (consumed).
-    pub fn take_invalid_report(&mut self) -> Option<InvalidReport> {
-        self.page.as_mut().and_then(|page| page.take_invalid_report())
-    }
-
-    /// Key press for the focused control: text editing, or Space toggling a checkbox/radio.
-    /// Returns whether the key was consumed. Ctrl/Meta chords are left alone.
-    pub fn edit_key(&mut self, key: &str, ctrl_or_meta: bool, alt: bool, shift: bool) -> bool {
-        self.page
-            .as_mut()
-            .is_some_and(|page| page.edit_key(key, ctrl_or_meta, alt, shift))
-    }
-
-    /// Committed text (IME / `TextInput`) into the focused text control.
-    pub fn insert_text(&mut self, text: &str) -> bool {
-        self.page.as_mut().is_some_and(|page| page.insert_text(text))
-    }
-
-    /// Tab / Shift+Tab: next/previous element in tab order, wrapping.
-    pub fn focus_step(&mut self, backwards: bool) -> bool {
-        self.page.as_mut().is_some_and(|page| page.focus_step(backwards))
-    }
-
-    /// Pointer over an open dropdown: light-highlight the row under it (paint-only).
-    pub fn popup_hover_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.page.as_mut().is_some_and(|page| page.popup_hover_at(vp_x, vp_y))
-    }
-
     /// Mouse wheel over an open dropdown: scroll its list one row per notch (paint-only).
     pub fn popup_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
         self.page
@@ -2412,17 +2346,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page
             .as_mut()
             .is_some_and(|page| page.area_scroll(vp_x, vp_y, delta_y))
-    }
-
-    /// Text the page wants on the clipboard (Ctrl+C / Ctrl+X), once.
-    pub fn take_clipboard_write(&mut self) -> Option<String> {
-        self.page.as_mut().and_then(|page| page.take_clipboard_write())
-    }
-
-    /// Whether the page asked for a paste (Ctrl+V) since the last call; answer with the
-    /// clipboard text as `TextInput`.
-    pub fn take_paste_request(&mut self) -> bool {
-        self.page.as_mut().is_some_and(|page| page.take_paste_request())
     }
 
     /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`].
@@ -3006,14 +2929,58 @@ pub enum ClipboardChord {
     Paste,
 }
 
+/// A key that scrolls the page when the page does not take it: how far, in the page's terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    LineDown,
+    LineUp,
+    LineRight,
+    LineLeft,
+    PageDown,
+    PageUp,
+    Home,
+    End,
+}
+
+impl ScrollKey {
+    /// The scroll a key press asks for, if it is one of the page-scrolling keys.
+    pub fn of(key: &str, modifiers: crate::engine::events::Modifiers) -> Option<Self> {
+        Some(match key {
+            "ArrowDown" => Self::LineDown,
+            "ArrowUp" => Self::LineUp,
+            "ArrowRight" => Self::LineRight,
+            "ArrowLeft" => Self::LineLeft,
+            "PageDown" => Self::PageDown,
+            "PageUp" => Self::PageUp,
+            " " if modifiers.contains(crate::engine::events::Modifiers::SHIFT) => Self::PageUp,
+            " " => Self::PageDown,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            _ => return None,
+        })
+    }
+}
+
+/// Who took an input event (see [`BrowsingContext::input`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputTaken {
+    /// A renderer process: what the event changed arrives with its pass.
+    Renderer,
+    /// The document half, at once: `changed` says the page has something new to render.
+    Document { changed: bool },
+}
+
 /// What produced an input pass: enough for the tab worker to judge the
-/// effects that came back. A cursor is believed from a pointer press or
-/// move; a clipboard effect only from the chord that asks for it.
+/// effects that came back. A cursor is believed from a pointer event
+/// (press, release, move, wheel); a clipboard effect only from the chord
+/// that asks for it; a page scroll only from the key that asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputProvenance {
-    /// A pointer press or move, at a position the cursor can be for.
+    /// A pointer event, at a position the cursor can be for.
     pub pointer: bool,
     pub chord: ClipboardChord,
+    /// The page-scrolling key pressed, if any.
+    pub scroll_key: Option<ScrollKey>,
 }
 
 impl InputProvenance {
@@ -3021,9 +2988,13 @@ impl InputProvenance {
         use crate::engine::events::Modifiers;
         use crate::fork_server::protocol::InputEvent;
         match event {
-            InputEvent::PointerDown { .. } | InputEvent::PointerMove { .. } => Self {
+            InputEvent::PointerDown { .. }
+            | InputEvent::PointerUp { .. }
+            | InputEvent::PointerMove { .. }
+            | InputEvent::Wheel { .. } => Self {
                 pointer: true,
                 chord: ClipboardChord::None,
+                scroll_key: None,
             },
             InputEvent::KeyDown { key, modifiers } => {
                 let held = Modifiers::from_bits_truncate(*modifiers);
@@ -3037,11 +3008,16 @@ impl InputProvenance {
                 } else {
                     ClipboardChord::None
                 };
-                Self { pointer: false, chord }
+                Self {
+                    pointer: false,
+                    chord,
+                    scroll_key: ScrollKey::of(key, held),
+                }
             }
             _ => Self {
                 pointer: false,
                 chord: ClipboardChord::None,
+                scroll_key: None,
             },
         }
     }
@@ -3728,6 +3704,7 @@ mod tests {
                 PassKind::Input(InputProvenance {
                     pointer: false,
                     chord: ClipboardChord::None,
+                    scroll_key: None,
                 }),
                 PassKind::Scroll,
                 PassKind::Hover,
@@ -3766,6 +3743,7 @@ mod tests {
                 PassKind::Input(InputProvenance {
                     pointer: false,
                     chord: ClipboardChord::None,
+                    scroll_key: None,
                 }),
                 PassKind::Scroll,
                 PassKind::Hover,
@@ -4361,7 +4339,7 @@ mod tests {
                     Effect::PasteRequested,
                 ],
             });
-            let effects = ctx.take_remote_effects();
+            let effects = ctx.take_input_effects();
             assert!(
                 matches!(effects.as_slice(), [(_, Effect::Focus { focused: true, .. })]),
                 "{effects:?}"
@@ -4676,18 +4654,18 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             // Tab cycles a → input → button → wraps to a. The tabindex=-1 link is skipped.
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             let a = ctx.focused_node().expect("first focusable");
-            assert_eq!(ctx.focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
-            assert!(ctx.focus_step(false));
+            assert_eq!(ctx.page().focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
+            assert!(ctx.page_mut().focus_step(false));
             let input = ctx.focused_node().expect("second");
             assert!(ctx.focused_editable());
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             let button = ctx.focused_node().expect("third");
             assert!(!ctx.focused_editable());
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             assert_eq!(ctx.focused_node(), Some(a), "wraps around");
-            assert!(ctx.focus_step(true));
+            assert!(ctx.page_mut().focus_step(true));
             assert_eq!(ctx.focused_node(), Some(button), "shift-tab goes back");
             assert_ne!(a, input);
 
@@ -4698,9 +4676,9 @@ mod tests {
 
             // Clicking the <span> inside the link focuses the link (nearest focusable
             // ancestor); clicking the plain div blurs.
-            assert!(ctx.focus_at(10.0, 25.0));
+            assert!(ctx.page_mut().focus_at(10.0, 25.0));
             assert_eq!(ctx.focused_node(), Some(a));
-            assert!(ctx.focus_at(10.0, 75.0));
+            assert!(ctx.page_mut().focus_at(10.0, 75.0));
             assert_eq!(ctx.focused_node(), None);
         }
 
@@ -4729,11 +4707,11 @@ mod tests {
                 adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
             };
 
-            assert!(ctx.set_focus(Some(a), true));
+            assert!(ctx.page_mut().set_focus(Some(a), true));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(red(&ctx, a) && !red(&ctx, b));
 
-            assert!(ctx.set_focus(Some(b), true));
+            assert!(ctx.page_mut().set_focus(Some(b), true));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!red(&ctx, a) && red(&ctx, b));
         }
@@ -5115,7 +5093,7 @@ mod tests {
                 </body></html>"#;
             let mut ctx = built_context(html);
 
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             let first = ctx.focused_node().expect("a focusable link");
             assert_eq!(
                 ctx.page().damage.level(),
@@ -5134,7 +5112,7 @@ mod tests {
 
             // Moving on records both the element losing focus and the one gaining it.
             ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             let second = ctx.focused_node().expect("a second focusable link");
             assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
             assert_eq!(ctx.page().damage.nodes(), &[first, second]);
@@ -5226,7 +5204,7 @@ mod tests {
             assert!(full_rebuild_calls > 4, "the page should span several tiles");
 
             // Focus the first link and repaint.
-            assert!(ctx.focus_step(false));
+            assert!(ctx.page_mut().focus_step(false));
             assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
             ctx.rebuild_pipeline_cache_if_needed();
             let repaint_calls = calls.swap(0, Ordering::Relaxed);

@@ -4858,6 +4858,140 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// Pointer input on a page parsed here goes to the document half as events and comes back
+    /// as effects: a click focuses a checkbox, a move over a link shows the pointer cursor and
+    /// a click on it follows it.
+    #[tokio::test]
+    async fn pointer_focus_and_link_activation() {
+        use crate::events::{MouseButton, NavigationEvent, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><title>t</title><body style=\"margin:0\">\
+                        <a href=\"/target\" style=\"display:block;width:200px;height:40px\">go</a>\
+                        <input type=\"checkbox\" style=\"display:block;width:40px;height:40px;margin:0\">\
+                        </body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut event_rx = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .expect("viewport");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+
+        // The link shows once the page is laid out: move over it until the hover says so.
+        let hovered = tokio::time::timeout(Duration::from_secs(10), async {
+            for step in 0u8.. {
+                // a point that moves, so each move is tested again
+                let x = 20.0 + f32::from(step % 2);
+                tab.send(TabCommand::MouseMove { x, y: 20.0 }).await.expect("move");
+                let shown = tokio::time::timeout(Duration::from_millis(100), async {
+                    loop {
+                        match event_rx.recv().await {
+                            Ok(EngineEvent::CursorChanged {
+                                cursor: crate::engine::events::CursorShape::Pointer,
+                                ..
+                            }) => return true,
+                            Ok(_) => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                })
+                .await;
+                if shown == Ok(true) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(hovered.is_ok(), "the link never showed the pointer cursor");
+
+        // A click on the checkbox focuses it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 60.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 60.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::FocusChanged {
+                    focused: true,
+                    editable: false,
+                    ..
+                }
+            ))
+            .await,
+            "the click did not focus the checkbox"
+        );
+
+        // A click on the link follows it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 20.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                } if url.path() == "/target"
+            ))
+            .await,
+            "the click did not follow the link"
+        );
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Keyboard focus end to end: Tab focuses the first link (FocusChanged), Enter
     /// activates it (a real navigation to its href).
     #[tokio::test]

@@ -7,8 +7,8 @@
 //! rasterizing more as the viewport moves, repainting the few tiles a hover
 //! touches, and letting go of tiles that drift too far.
 
-use crate::engine::events::{CursorShape, Modifiers, MouseButton};
-use crate::engine::input::{InputHost, KeyOutcome, PageInput};
+use crate::engine::events::CursorShape;
+use crate::engine::input::{InputHost, PageInput};
 use crate::fork_server::protocol::{
     Effect, HitCursor, HitRegion, InputEvent, MediaPrefs, PageSummary, WireRect, MAX_HIT_REGIONS,
 };
@@ -475,7 +475,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         Some(Effect::Focus {
             focused: true,
             editable: PageInput::focused_editable(self),
-            bounds: self.control_bounds(target),
+            bounds: crate::engine::input::EventHost::control_bounds(self, target),
         })
     }
 
@@ -566,128 +566,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         gosub_css3::stylesheet::set_scripting(self.doc.scripting_enabled());
         (self.scroll_x, self.scroll_y) = scroll;
         self.dirty = Dirty::None;
-        let focus_before = self.interaction_snapshot().focused_node();
-        let capture_before = self.holds_pointer();
-        let pointer = match &event {
-            InputEvent::PointerDown { x, y, .. }
-            | InputEvent::PointerUp { x, y, .. }
-            | InputEvent::PointerMove { x, y }
-            | InputEvent::Wheel { x, y, .. } => Some((*x, *y)),
-            _ => None,
-        };
-        let mut effects = Vec::new();
-
-        match event {
-            InputEvent::PointerDown { x, y, button } => {
-                if button == MouseButton::Left {
-                    // Click-to-focus before any activation, as the tab worker orders it;
-                    // a link under the pointer is the broker's to follow, not a control
-                    // to activate.
-                    self.with_input(|input, host| input.focus_at(host, x, y));
-                    match self.link_under(x, y) {
-                        Some((url, referrer_policy)) => effects.push(Effect::Navigate {
-                            url,
-                            post: false,
-                            body: None,
-                            referrer_policy,
-                        }),
-                        None => {
-                            self.with_input(|input, host| input.activate_at(host, x, y));
-                        }
-                    }
-                }
-            }
-            InputEvent::PointerUp { .. } => self.input.end_drag(),
-            InputEvent::PointerMove { x, y } => {
-                self.with_input(|input, host| {
-                    PageInput::popup_hover_at(host, x, y);
-                    input.drag_move(host, x, y)
-                });
-            }
-            InputEvent::Wheel { x, y, delta_y } => {
-                let _ = PageInput::popup_scroll(self, x, y, delta_y) || PageInput::area_scroll(self, x, y, delta_y);
-            }
-            InputEvent::KeyDown { key, modifiers } => {
-                let modifiers = Modifiers::from_bits_truncate(modifiers);
-                if let KeyOutcome::FollowLink { href, referrer_policy } =
-                    self.with_input(|input, host| input.key_down(host, &key, modifiers))
-                {
-                    if let Some(url) = self.resolve(&href) {
-                        effects.push(Effect::Navigate {
-                            url,
-                            post: false,
-                            body: None,
-                            referrer_policy: referrer_policy.map(Into::into),
-                        });
-                    }
-                }
-            }
-            InputEvent::KeyUp { .. } => {}
-            InputEvent::Text { text } => {
-                self.with_input(|input, host| input.insert_text(host, &text));
-            }
-            InputEvent::PickerChanged { value } => {
-                self.with_input(|input, host| input.set_picker_value(host, &value));
-            }
-            InputEvent::PickerClosed => self.input.end_picker(),
-            InputEvent::Blur => {
-                self.with_input(|input, host| input.blur(host));
-            }
-        }
-
-        // What the input asked for, in the order the tab worker collects it.
-        if let Some(submission) = self.input.take_submission() {
-            effects.push(Effect::Navigate {
-                url: submission.url.to_string(),
-                post: submission.post,
-                body: submission.body,
-                referrer_policy: submission.referrer_policy.map(Into::into),
-            });
-        }
-        if let Some(request) = self.input.take_picker_request() {
-            effects.push(Effect::Picker {
-                kind: request.kind,
-                bounds: wire_rect(request.anchor),
-                value: request.value,
-                min: request.min,
-                max: request.max,
-                step: request.step,
-            });
-        }
-        if let Some(text) = self.input.take_clipboard_write() {
-            effects.push(Effect::ClipboardWrite { text });
-        }
-        if self.input.take_paste_request() {
-            effects.push(Effect::PasteRequested);
-        }
-        let focus_after = self.interaction_snapshot().focused_node();
-        if focus_after != focus_before {
-            effects.push(Effect::Focus {
-                focused: focus_after.is_some(),
-                editable: PageInput::focused_editable(self),
-                bounds: focus_after.and_then(|node| self.control_bounds(node)),
-            });
-        }
-        // After the focus it moved, as the embedder is told in that order.
-        if let Some(report) = self.input.take_invalid_report() {
-            match report.anchor {
-                Some((bounds, anchor)) => effects.push(Effect::Invalid {
-                    bounds: wire_rect(bounds),
-                    anchor: anchor.into(),
-                    message: report.message,
-                }),
-                None => log::warn!("an invalid form control that is not rendered stopped a submit"),
-            }
-        }
-        let capture = self.holds_pointer();
-        if capture != capture_before {
-            effects.push(Effect::Capture { pointer: capture });
-        }
-        if let Some((x, y)) = pointer {
-            effects.push(Effect::Cursor {
-                cursor: wire_cursor(self.input.cursor_at(self, x, y)),
-            });
-        }
+        let effects = crate::engine::input::dispatch_event(self, event);
 
         let (pass, relayouted) = self.finish_dirty(scroll, known_tiles, "input", Relayout::Full, RasterBand::Window);
         InputPass {
@@ -849,14 +728,6 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         true
     }
 
-    /// Whether the page wants the pointer's moves and wheel sent here rather
-    /// than hover-tested and scrolled by the broker: a gesture in progress, or
-    /// an open dropdown, whose rows highlight under the pointer and scroll
-    /// under the wheel.
-    fn holds_pointer(&self) -> bool {
-        self.input.has_capture() || self.interaction_snapshot().open_select().is_some()
-    }
-
     /// Hand the adapter the interaction state as it is now, read against the tree as it is now,
     /// dropping entries for deleted nodes. Every pass and re-layout goes through here first.
     fn sync_interaction(&mut self) {
@@ -872,42 +743,6 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         let out = f(&mut input, self);
         self.input = input;
         out
-    }
-
-    /// The link under a viewport point, resolved: the nearest `<a href>`
-    /// enclosing the hit node, and the referrer policy it asks for, as a hit
-    /// region would carry them.
-    fn link_under(
-        &self,
-        vp_x: f64,
-        vp_y: f64,
-    ) -> Option<(String, Option<crate::fork_server::protocol::WireReferrerPolicy>)> {
-        let (node, _) =
-            crate::engine::input::hit_at(Some(&self.layer_list), (self.scroll_x, self.scroll_y), vp_x, vp_y);
-        let (link, _, _, _, policy) = describe_hit::<C>(&self.doc, node?, self.base_url.as_ref());
-        link.map(|link| (link, policy))
-    }
-
-    /// `href` resolved against the page, bounded like a hit region's link.
-    fn resolve(&self, href: &str) -> Option<String> {
-        self.base_url
-            .as_ref()
-            .and_then(|base| base.join(href).ok())
-            .map(|url| url.to_string())
-            .filter(|url| url.len() <= crate::fork_server::protocol::MAX_HIT_TEXT)
-    }
-
-    /// The border box of `node`'s layout element, in viewport CSS px.
-    fn control_bounds(&self, node: NodeId) -> Option<WireRect> {
-        let lei = crate::engine::input::layout_element_of(Some(&self.layer_list), node)?;
-        let bb = self.layer_list.layout_tree.get_node_by_id(lei)?.box_model.border_box;
-        let bb = self.layer_list.to_page(lei, bb);
-        Some(WireRect {
-            x: bb.x - self.scroll_x,
-            y: bb.y - self.scroll_y,
-            width: bb.width,
-            height: bb.height,
-        })
     }
 
     /// What the hovered node's ancestry says: whether a link encloses it and
@@ -1183,6 +1018,48 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     }
 }
 
+impl<C: RenderConfiguration> crate::engine::input::EventHost for RetainedPage<C> {
+    fn page_input(&mut self) -> &mut PageInput {
+        &mut self.input
+    }
+
+    /// The link under a viewport point, resolved: the nearest `<a href>`
+    /// enclosing the hit node, and the referrer policy it asks for, as a hit
+    /// region would carry them.
+    fn press_link(
+        &self,
+        vp_x: f64,
+        vp_y: f64,
+    ) -> Option<(String, Option<crate::fork_server::protocol::WireReferrerPolicy>)> {
+        let (node, _) =
+            crate::engine::input::hit_at(Some(&self.layer_list), (self.scroll_x, self.scroll_y), vp_x, vp_y);
+        let (link, _, _, _, policy) = describe_hit::<C>(&self.doc, node?, self.base_url.as_ref());
+        link.map(|link| (link, policy))
+    }
+
+    /// `href` resolved against the page, bounded like a hit region's link.
+    fn link_target(&self, href: &str) -> Option<String> {
+        self.base_url
+            .as_ref()
+            .and_then(|base| base.join(href).ok())
+            .map(|url| url.to_string())
+            .filter(|url| url.len() <= crate::fork_server::protocol::MAX_HIT_TEXT)
+    }
+
+    /// The border box of `node`'s layout element, in viewport CSS px.
+    fn control_bounds(&self, node: NodeId) -> Option<WireRect> {
+        let lei = crate::engine::input::layout_element_of(Some(&self.layer_list), node)?;
+        let bb = self.layer_list.layout_tree.get_node_by_id(lei)?.box_model.border_box;
+        let bb = self.layer_list.to_page(lei, bb);
+        Some(WireRect {
+            x: bb.x - self.scroll_x,
+            y: bb.y - self.scroll_y,
+            width: bb.width,
+            height: bb.height,
+        })
+    }
+}
+
 impl<C: RenderConfiguration> InputHost for RetainedPage<C> {
     type Config = C;
 
@@ -1247,25 +1124,6 @@ impl<C: RenderConfiguration> InputHost for RetainedPage<C> {
 
     fn relayout(&mut self) {
         self.dirty = Dirty::Relayout;
-    }
-}
-
-/// A pipeline rectangle in viewport coordinates, as an effect carries it.
-fn wire_rect(r: Rect) -> WireRect {
-    WireRect {
-        x: r.x,
-        y: r.y,
-        width: r.width,
-        height: r.height,
-    }
-}
-
-fn wire_cursor(cursor: CursorShape) -> HitCursor {
-    match cursor {
-        CursorShape::Default => HitCursor::Default,
-        CursorShape::Pointer => HitCursor::Pointer,
-        CursorShape::Text => HitCursor::Text,
-        CursorShape::Resize => HitCursor::Resize,
     }
 }
 
@@ -1407,6 +1265,7 @@ fn collect_hit_regions<C: RenderConfiguration>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::events::MouseButton;
     use crate::fork_server::protocol::MediaPrefs;
     use gosub_css3::media_query::{media_environment, ColorScheme, ReducedMotion};
 
@@ -1864,6 +1723,56 @@ mod tests {
         });
         let bounds = bounds.expect("a focus effect with bounds");
         assert!((bounds.width - 200.0).abs() < 1.0, "{bounds:?}");
+    }
+
+    /// A page-scrolling key nothing on the page takes goes back to the broker to scroll with,
+    /// also with a link focused; a focused text field keeps it.
+    #[test]
+    fn a_scroll_key_the_page_does_not_take_goes_back() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<!DOCTYPE html><body style=\"margin:0\"><a id=\"a\" href=\"/x\">x</a>\
+<input id=\"i\" style=\"display:block;width:100px;height:40px\"></body>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        page.render(Some((0.0, 0.0)), &known);
+        let arrow = |page: &mut RetainedPage<DefaultRenderConfig>, key: &str| {
+            let out = page.input(
+                (0.0, 0.0),
+                &known,
+                InputEvent::KeyDown {
+                    key: key.into(),
+                    modifiers: 0,
+                },
+            );
+            out.effects.iter().any(|effect| matches!(effect, Effect::KeyNotTaken))
+        };
+
+        assert!(arrow(&mut page, "ArrowDown"));
+        // Tab to the link: focused, nothing editable.
+        assert!(!arrow(&mut page, "Tab"));
+        assert_eq!(
+            page.interaction_snapshot().focused_node(),
+            page.doc.node_by_named_id("a")
+        );
+        assert!(arrow(&mut page, "PageDown"));
+        // On to the field, which keeps the keys.
+        assert!(!arrow(&mut page, "Tab"));
+        assert!(!arrow(&mut page, "ArrowDown"));
     }
 
     /// A key typed into a laid-out field repaints it with the new value, without a re-layout.
