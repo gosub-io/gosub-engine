@@ -106,9 +106,10 @@ impl Shared {
                     if let Some(terminator) = self.terminator.get() {
                         terminator.terminate();
                     }
-                    // Asked again until the script has ended: a request can arrive just before
-                    // the script starts, where the host drops it. No later than `limit`, as
-                    // the next script of a parse may start right after this one.
+                    // Asked again until the script has ended: this thread keeps a request made
+                    // while the script is named, but a `ScriptHost` is not held to. No later
+                    // than `limit`, as the next script of a parse may start right after this
+                    // one.
                     TERMINATE_RETRY.min(limit)
                 }
             }
@@ -318,6 +319,12 @@ fn run_script(
 ) -> ScriptResult {
     let mut host = host.borrow_mut();
     let host = host.get(shared);
+    // A request to stop that came too late for the previous script is not for this one: its
+    // watch only asks while `running` names it. Dropped before this script is named, so that
+    // one made after that is kept.
+    if let Ok(host) = host.as_mut() {
+        host.forget_termination();
+    }
     shared.origin.lock().clone_from(&origin.url);
     *shared.running.lock() = Some(Running {
         id,
@@ -334,21 +341,18 @@ fn run_script(
 }
 
 fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin) -> ScriptResult {
-    // A request to stop that came too late for the previous script is not for this one.
-    // One that is still meant is made again (`TERMINATE_RETRY`).
-    host.forget_termination();
     let result = host.execute(source, origin);
     // A script that threw still has the promise jobs it queued run now, before the next
     // script. One that was ended does not: there is no telling what its jobs would do.
+    // The jobs run in the script's time: a request made after its JS returned ends them.
     if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
         return result;
     }
-    host.forget_termination();
-    let jobs = host.microtask_checkpoint();
+    // Only an ending (time or memory) fails the checkpoint. It is reported over the script's
+    // own exception: it is how the caller learns that the script was ended.
+    host.microtask_checkpoint()?;
 
-    let value = result?;
-    jobs?;
-    Ok(value)
+    result
 }
 
 /// The page's host as the parser holds it, on the script thread: each script runs there and
@@ -385,38 +389,62 @@ impl ScriptHost for ParseHost {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Weak;
 
     /// Spins until terminated or sleeps, for sources that say so; else answers with the
-    /// source length. A sleep that was asked to end says so when it wakes.
+    /// source length. A sleep that was asked to end says so when it wakes. As the real host,
+    /// it keeps a request to stop until a script or the promise jobs are ended by it, or
+    /// until it is told to forget it. Its checkpoint stands for one with jobs queued: the
+    /// real one enters no JS, and so is not ended, when there are none.
     struct StubHost {
         stop: Arc<AtomicBool>,
         checkpoints: Arc<AtomicUsize>,
+        /// Asked whether a script is marked running each time the host forgets a request.
+        forgets: Arc<Forgets>,
+    }
+
+    impl StubHost {
+        fn ended(&self) -> Option<ScriptError> {
+            self.stop
+                .swap(false, Ordering::SeqCst)
+                .then(|| ScriptError::new(ScriptErrorKind::Terminated, "terminated"))
+        }
     }
 
     impl ScriptHost for StubHost {
         fn execute(&mut self, source: &str, _origin: &ScriptOrigin) -> ScriptResult {
-            // like the real host: a request from before this script is not for it
-            self.stop.store(false, Ordering::SeqCst);
-            if source == "throw" {
-                return Err(ScriptError::new(ScriptErrorKind::Exception, "thrown"));
-            }
-            if let Some(ms) = source.strip_prefix("sleep ") {
+            // a script whose time runs out just as its JS returns: the watch's request is
+            // made after it
+            let (source, late) = match source.strip_suffix(" late") {
+                Some(source) => (source, true),
+                None => (source, false),
+            };
+            let result = if source == "throw" {
+                Err(ScriptError::new(ScriptErrorKind::Exception, "thrown"))
+            } else if let Some(ms) = source.strip_prefix("sleep ") {
                 std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
-                if self.stop.load(Ordering::SeqCst) {
-                    return Err(ScriptError::new(ScriptErrorKind::Terminated, "terminated"));
-                }
-                return Ok(ScriptValue::Null);
-            }
-            if source == "spin" {
-                while !self.stop.load(Ordering::SeqCst) {
+                self.ended().map_or(Ok(ScriptValue::Null), Err)
+            } else if source == "spin" {
+                loop {
+                    if let Some(ended) = self.ended() {
+                        break Err(ended);
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                return Err(ScriptError::new(ScriptErrorKind::Terminated, "terminated"));
+            } else {
+                Ok(ScriptValue::Number(source.len() as f64))
+            };
+            if late {
+                self.stop.store(true, Ordering::SeqCst);
             }
-            Ok(ScriptValue::Number(source.len() as f64))
+
+            result
         }
 
         fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+            if let Some(ended) = self.ended() {
+                return Err(ended);
+            }
             self.checkpoints.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -425,22 +453,49 @@ mod tests {
             let stop = Arc::clone(&self.stop);
             ScriptTerminator::new(move || stop.store(true, Ordering::SeqCst))
         }
+
+        fn forget_termination(&mut self) {
+            if let Some(shared) = self.forgets.shared.get().and_then(Weak::upgrade) {
+                if shared.running.lock().is_some() {
+                    self.forgets.while_running.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            self.stop.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// How often a [`StubHost`] forgot a request while a script was marked running, once
+    /// `shared` is set.
+    #[derive(Default)]
+    struct Forgets {
+        /// Weak: the host factory, which `Shared` holds, holds this.
+        shared: std::sync::OnceLock<Weak<Shared>>,
+        while_running: AtomicUsize,
     }
 
     fn stub_thread() -> (ScriptThread, Arc<AtomicUsize>) {
+        let (thread, checkpoints, _) = stub_thread_with_forgets();
+        (thread, checkpoints)
+    }
+
+    fn stub_thread_with_forgets() -> (ScriptThread, Arc<AtomicUsize>, Arc<Forgets>) {
         let checkpoints = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&checkpoints);
+        let forgets = Arc::new(Forgets::default());
+        let seen = Arc::clone(&forgets);
         let thread = ScriptThread::new(
             Box::new(move || {
                 Ok(Box::new(StubHost {
                     stop: Arc::new(AtomicBool::new(false)),
                     checkpoints: counted,
+                    forgets: seen,
                 }) as Box<dyn ScriptHost>)
             }),
             Arc::default(),
         );
+        let _ = forgets.shared.set(Arc::downgrade(&thread.shared));
 
-        (thread, checkpoints)
+        (thread, checkpoints, forgets)
     }
 
     const LONG: Duration = Duration::from_secs(30);
@@ -501,6 +556,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_made_after_a_script_returned_ends_its_promise_jobs() {
+        let (thread, checkpoints) = stub_thread();
+
+        let late = thread
+            .execute("abc late".to_owned(), ScriptOrigin::default(), LONG)
+            .await;
+        assert_eq!(late.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 0);
+
+        // and is not left for the next script
+        let value = thread.execute("ab".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert_eq!(value, Ok(ScriptValue::Number(2.0)));
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_script_that_threw_and_whose_promise_jobs_were_ended_reports_the_ending() {
+        let (thread, checkpoints) = stub_thread();
+
+        let thrown = thread
+            .execute("throw late".to_owned(), ScriptOrigin::default(), LONG)
+            .await;
+        assert_eq!(thrown.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_request_is_forgotten_before_the_script_is_marked_running() {
+        let (thread, checkpoints, forgets) = stub_thread_with_forgets();
+
+        thread
+            .execute("a".to_owned(), ScriptOrigin::default(), LONG)
+            .await
+            .unwrap();
+        // a request that comes after the script it was meant for
+        thread.shared.terminator.get().unwrap().terminate();
+        let value = thread.execute("ab".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert_eq!(value, Ok(ScriptValue::Number(2.0)));
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 2);
+
+        // the scripts of a parse too
+        let (source, _) = document_scripts(thread, LONG);
+        let parsed = parse_with(&source, |host| host.execute("abc", &ScriptOrigin::default())).await;
+        assert_eq!(parsed, Ok(ScriptValue::Number(3.0)));
+
+        // a request made once the script is marked running is for it, so none was dropped
+        // then
+        assert_eq!(forgets.while_running.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn the_time_limit_counts_from_when_a_script_starts() {
         let (thread, _) = stub_thread();
         let thread = Arc::new(thread);
@@ -546,7 +652,15 @@ mod tests {
                 .unwrap();
         }
 
-        let order: Vec<ScriptResult> = received.iter().take(50).collect();
+        // only the replies hold a sender now, so a missing one ends the wait
+        drop(results);
+        let order: Vec<ScriptResult> = (0..50)
+            .map(|n| {
+                received
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("no reply for script {n}: {e}"))
+            })
+            .collect();
         let expected: Vec<ScriptResult> = (0..50).map(|n| Ok(ScriptValue::Number(f64::from(n)))).collect();
         assert_eq!(order, expected);
     }
@@ -660,6 +774,17 @@ mod tests {
             .expect("the script was not ended")
             .unwrap();
         assert_eq!(spin.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+    }
+
+    #[tokio::test]
+    async fn a_request_made_after_a_script_of_a_parse_returned_ends_its_promise_jobs() {
+        let (thread, checkpoints) = stub_thread();
+        let (source, failures) = document_scripts(thread, LONG);
+
+        let late = parse_with(&source, |host| host.execute("abc late", &ScriptOrigin::default())).await;
+        assert_eq!(late.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(checkpoints.load(Ordering::SeqCst), 0);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
