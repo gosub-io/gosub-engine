@@ -21,6 +21,9 @@ pub const MAX_ENTRIES: usize = 100;
 /// The most characters of one table cell; a longer one is cut and marked.
 pub(crate) const MAX_CELL: usize = 200;
 
+/// The header of a table's column of values.
+const VALUES: &str = "Values";
+
 /// A value as the console shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inspected {
@@ -36,6 +39,11 @@ pub enum Inspected {
     Array(Vec<Inspected>, usize),
     /// The first own enumerable properties of an object, and how many more it has.
     Object(Vec<(String, Inspected)>, usize),
+    /// The first entries of a map, key and value, and how many more it has. Only `table`
+    /// walks a map into this; `dir` shows it by its size.
+    Map(Vec<(Inspected, Inspected)>, usize),
+    /// The first values of a set, and how many more it has. As [`Inspected::Map`].
+    Set(Vec<Inspected>, usize),
     /// An array or object with what goes before it: its class (`Foo `, see [`prefix`]), or an
     /// error's stack.
     Prefixed(String, Box<Inspected>),
@@ -58,9 +66,11 @@ impl Inspected {
 
     /// `self` as a table, one line per row, as Node's `console.table` lays it out: an
     /// `(index)` column, a column per key of the rows that are arrays or objects, and a
-    /// `Values` column for the rows that are not. `None` when `self` is no array or object.
-    /// With `properties`, the columns are `properties`, in that order, a name given twice
-    /// shown once, and a row's cell of a column is its entry of that name.
+    /// `Values` column for the rows that are not. A map or set is a row per entry, as Node
+    /// shows it: an `(iteration index)` column, a `Key` column for a map, and `Values`. `None`
+    /// when `self` is no array, object, map or set. With `properties`, the columns are
+    /// `properties`, in that order, a name given twice shown once, and a row's cell of a
+    /// column is its entry of that name; a map or set ignores them, as in Node.
     ///
     /// The table stays within [`MAX_CALL_TEXT`]: a cell is cut at [`MAX_CELL`] characters,
     /// at most [`MAX_ENTRIES`] columns are shown, and the rows that do not fit are left out
@@ -80,10 +90,10 @@ impl Inspected {
 
     fn layout(&self, properties: Option<&[String]>, by_position: bool) -> Option<String> {
         const INDEX: &str = "(index)";
-        const VALUES: &str = "Values";
-        // room kept for the bottom border's line break and the line that counts what is left out
-        const FOOTER: usize = 64;
 
+        if let Some(table) = self.entries_table() {
+            return Some(table);
+        }
         let rows = self.rows()?;
         let not_walked = match self {
             Inspected::Array(_, more) | Inspected::Object(_, more) => *more,
@@ -152,80 +162,133 @@ impl Inspected {
             })
             .collect();
 
-        // The longest a column makes a line, in bytes: its widest cell, padded, and " | ".
-        // Columns are dropped from the end until the header, three borders and one row fit,
-        // so a table of wide columns still shows a row and its count line.
-        let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
-        for line in &body {
-            for (width, cell) in widths.iter_mut().zip(line) {
-                *width = (*width).max(cell.chars().count());
-            }
-        }
-        let mut bytes: Vec<usize> = vec![0; header.len()];
-        for line in std::iter::once(&header).chain(&body) {
-            for ((most, cell), width) in bytes.iter_mut().zip(line).zip(&widths) {
-                *most = (*most).max(cell.len() + width - cell.chars().count() + 3);
-            }
-        }
-        let fixed = 1 + bytes[0] + if has_values { bytes[header.len() - 1] } else { 0 };
-        let room = MAX_CALL_TEXT.saturating_sub(FOOTER) / 5;
-        let mut kept = 0;
-        let mut used = fixed;
-        for most in &bytes[1..=columns.len()] {
-            if used + most > room {
-                break;
-            }
-            used += most;
-            kept += 1;
-        }
-        more_columns += columns.len() - kept;
-        let keep = |line: &mut Vec<String>| {
-            line.drain(1 + kept..1 + columns.len());
-        };
-        keep(&mut header);
-        let mut body = body;
-        body.iter_mut().for_each(keep);
-        widths.drain(1 + kept..1 + columns.len());
+        Some(layout(
+            header,
+            body,
+            columns.len(),
+            has_values,
+            more_columns,
+            not_walked,
+        ))
+    }
 
-        let border = widths.iter().fold(String::from("+"), |mut border, &width| {
-            border.push_str(&"-".repeat(width + 2));
-            border.push('+');
-            border
-        });
-        let line = |cells: &[String]| {
-            cells
-                .iter()
-                .zip(&widths)
-                .fold(String::from("|"), |mut line, (cell, &width)| {
-                    let pad = width - cell.chars().count();
-                    line.push_str(&format!(" {cell}{} |", " ".repeat(pad)));
-                    line
-                })
-        };
-
-        let mut table = format!("{border}\n{}\n{border}", line(&header));
-        let mut shown = 0;
-        for cells in &body {
-            let row = line(cells);
-            if table.len() + 1 + row.len() + 1 + border.len() + FOOTER > MAX_CALL_TEXT {
-                break;
+    /// A map or set as a table: a row per entry, its `(iteration index)`, the key of a map and
+    /// the value. `None` for anything else.
+    fn entries_table(&self) -> Option<String> {
+        let (body, more, key): (Vec<Vec<String>>, usize, bool) = match self {
+            Inspected::Map(pairs, more) => {
+                let body = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| vec![cell(&i.to_string()), cell(&k.to_string()), cell(&v.to_string())])
+                    .collect();
+                (body, *more, true)
             }
-            table.push('\n');
-            table.push_str(&row);
-            shown += 1;
+            Inspected::Set(values, more) => {
+                let body = values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| vec![cell(&i.to_string()), cell(&v.to_string())])
+                    .collect();
+                (body, *more, false)
+            }
+            _ => return None,
+        };
+        let mut header = vec![cell("(iteration index)")];
+        if key {
+            header.push(cell("Key"));
+        }
+        header.push(cell(VALUES));
+        Some(layout(header, body, usize::from(key), true, 0, more))
+    }
+}
+
+/// `header` and the lines of `body` laid out as a table within [`MAX_CALL_TEXT`]. The cells of
+/// a line are its index, then `columns` cells of the data's columns, then a `Values` cell when
+/// `has_values`. `more_columns` and `not_walked` count columns and rows the data left out.
+fn layout(
+    mut header: Vec<String>,
+    mut body: Vec<Vec<String>>,
+    columns: usize,
+    has_values: bool,
+    mut more_columns: usize,
+    not_walked: usize,
+) -> String {
+    // room kept for the bottom border's line break and the line that counts what is left out
+    const FOOTER: usize = 64;
+
+    // The longest a column makes a line, in bytes: its widest cell, padded, and " | ".
+    // Columns are dropped from the end until the header, three borders and one row fit,
+    // so a table of wide columns still shows a row and its count line.
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
+    for line in &body {
+        for (width, cell) in widths.iter_mut().zip(line) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut bytes: Vec<usize> = vec![0; header.len()];
+    for line in std::iter::once(&header).chain(&body) {
+        for ((most, cell), width) in bytes.iter_mut().zip(line).zip(&widths) {
+            *most = (*most).max(cell.len() + width - cell.chars().count() + 3);
+        }
+    }
+    let fixed = 1 + bytes[0] + if has_values { bytes[header.len() - 1] } else { 0 };
+    let room = MAX_CALL_TEXT.saturating_sub(FOOTER) / 5;
+    let mut kept = 0;
+    let mut used = fixed;
+    for most in &bytes[1..=columns] {
+        if used + most > room {
+            break;
+        }
+        used += most;
+        kept += 1;
+    }
+    more_columns += columns - kept;
+    let keep = |line: &mut Vec<String>| {
+        line.drain(1 + kept..1 + columns);
+    };
+    keep(&mut header);
+    body.iter_mut().for_each(keep);
+    widths.drain(1 + kept..1 + columns);
+
+    let border = widths.iter().fold(String::from("+"), |mut border, &width| {
+        border.push_str(&"-".repeat(width + 2));
+        border.push('+');
+        border
+    });
+    let line = |cells: &[String]| {
+        cells
+            .iter()
+            .zip(&widths)
+            .fold(String::from("|"), |mut line, (cell, &width)| {
+                let pad = width - cell.chars().count();
+                line.push_str(&format!(" {cell}{} |", " ".repeat(pad)));
+                line
+            })
+    };
+
+    let mut table = format!("{border}\n{}\n{border}", line(&header));
+    let mut shown = 0;
+    for cells in &body {
+        let row = line(cells);
+        if table.len() + 1 + row.len() + 1 + border.len() + FOOTER > MAX_CALL_TEXT {
+            break;
         }
         table.push('\n');
-        table.push_str(&border);
-
-        let more_rows = body.len() - shown + not_walked;
-        for (more, what) in [(more_rows, "row"), (more_columns, "column")] {
-            if more > 0 {
-                let s = if more == 1 { "" } else { "s" };
-                table.push_str(&format!("\n... {more} more {what}{s}"));
-            }
-        }
-        Some(table)
+        table.push_str(&row);
+        shown += 1;
     }
+    table.push('\n');
+    table.push_str(&border);
+
+    let more_rows = body.len() - shown + not_walked;
+    for (more, what) in [(more_rows, "row"), (more_columns, "column")] {
+        if more > 0 {
+            let s = if more == 1 { "" } else { "s" };
+            table.push_str(&format!("\n... {more} more {what}{s}"));
+        }
+    }
+    table
 }
 
 /// What Node writes before an object of class `constructor` (`None` for one whose prototype is
@@ -331,6 +394,14 @@ impl fmt::Display for Inspected {
             Inspected::Object(properties, more) => {
                 let properties = properties.iter().map(|(k, v)| Property(k, v).to_string());
                 entries(f, ('{', '}'), properties, *more)
+            }
+            Inspected::Map(pairs, more) => {
+                let pairs = pairs.iter().map(|(k, v)| format!("{k} => {v}"));
+                entries(f, ('{', '}'), pairs, *more)
+            }
+            Inspected::Set(values, more) => {
+                let values = values.iter().map(ToString::to_string);
+                entries(f, ('{', '}'), values, *more)
             }
             Inspected::Prefixed(prefix, inner) => write!(f, "{prefix}{inner}"),
             Inspected::Nested(name) => f.write_str(name),
@@ -724,7 +795,92 @@ mod tests {
     }
 
     #[test]
-    fn only_an_array_or_object_is_a_table() {
+    fn a_map_or_set_is_a_table_of_its_entries() {
+        let map = Inspected::Map(
+            vec![(string("a"), number(1)), (string("b"), object(&[("x", number(2))]))],
+            0,
+        );
+        let table = "\
++-------------------+-----+----------+
+| (iteration index) | Key | Values   |
++-------------------+-----+----------+
+| 0                 | 'a' | 1        |
+| 1                 | 'b' | { x: 2 } |
++-------------------+-----+----------+";
+        assert_eq!(map.table(None).unwrap(), table);
+        // properties are ignored, as in Node
+        assert_eq!(map.table(Some(&["x".to_owned()])).unwrap(), table);
+        let set = Inspected::Set(vec![string("p"), object(&[("y", number(3))])], 0);
+        assert_eq!(
+            set.table(Some(&["y".to_owned()])).unwrap(),
+            "\
++-------------------+----------+
+| (iteration index) | Values   |
++-------------------+----------+
+| 0                 | 'p'      |
+| 1                 | { y: 3 } |
++-------------------+----------+"
+        );
+        assert_eq!(
+            Inspected::Map(vec![], 0).table(None).unwrap(),
+            "\
++-------------------+-----+--------+
+| (iteration index) | Key | Values |
++-------------------+-----+--------+
++-------------------+-----+--------+"
+        );
+        assert_eq!(
+            Inspected::Set(vec![], 0).table(None).unwrap(),
+            "\
++-------------------+--------+
+| (iteration index) | Values |
++-------------------+--------+
++-------------------+--------+"
+        );
+    }
+
+    #[test]
+    fn a_map_or_set_table_counts_the_entries_it_leaves_out_and_stays_within_the_bound() {
+        let table = Inspected::Set(vec![number(1)], 2).table(None).unwrap();
+        assert!(table.ends_with("+\n... 2 more rows"), "{table}");
+        // entries that each take two cells of MAX_CELL: they do not all fit
+        let wide = Primitive("y".repeat(MAX_CELL));
+        let map = Inspected::Map(vec![(wide.clone(), wide); 200], 0);
+        let table = map.table(None).unwrap();
+        assert!(table.len() <= MAX_CALL_TEXT, "{}", table.len());
+        let lines: Vec<&str> = table.lines().collect();
+        let shown = lines.len() - 5;
+        assert!(shown > 0 && shown < 200, "{shown}");
+        assert_eq!(lines[lines.len() - 1], format!("... {} more rows", 200 - shown));
+        // a key or value is one line in its cell
+        let map = Inspected::Map(vec![(string("a\nb"), string("c\td"))], 0);
+        assert!(map
+            .table(None)
+            .unwrap()
+            .contains(r"| 0                 | 'a\nb' | 'c\td' |"));
+    }
+
+    #[test]
+    fn a_map_or_set_is_written_as_the_body_node_writes_after_its_class() {
+        let cases = [
+            (
+                Inspected::Map(vec![(string("a"), number(1)), (number(2), string("b"))], 0),
+                "{ 'a' => 1, 2 => 'b' }",
+            ),
+            (Inspected::Map(vec![], 3), "{ ... 3 more items }"),
+            (
+                Inspected::Set(vec![string("p"), number(1)], 1),
+                "{ 'p', 1, ... 1 more item }",
+            ),
+            (Inspected::Set(vec![], 0), "{}"),
+        ];
+        for (item, text) in cases {
+            assert_eq!(item.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_primitive_or_function_is_no_table() {
         for item in [
             string("s"),
             number(1),

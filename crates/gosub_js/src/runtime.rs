@@ -253,6 +253,11 @@ pub trait Scope<'s, R: Runtime> {
     /// `Object.keys(object)`: an array of its own enumerable string keys. A proxy's traps
     /// run, so it can throw.
     fn keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
+    /// The first `max` entries of a map or set, in insertion order, as the built-in
+    /// `entries` gives them: key and value for a map, the value twice for a set. Empty for
+    /// any other object, a proxy for a map included. Never runs JS: the object's own
+    /// `entries` or `Symbol.iterator`, which a page can replace, is not called.
+    fn entries(&mut self, object: R::Object<'s>, max: usize) -> JsResult<Vec<(R::Value<'s>, R::Value<'s>)>>;
     /// `object[key]`, getters and proxies included. `key` is a string or symbol; anything else
     /// is converted to a string, which can run JS.
     fn get_key(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<R::Value<'s>>;

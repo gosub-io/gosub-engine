@@ -138,8 +138,9 @@ impl Console {
         self.logger(LogLevel::Log, data, first_is_string);
     }
 
-    /// Emit `tabular_data` as a table if it is an array or object, `properties` picking its
-    /// columns when given (see [`Inspected::table`]); log it otherwise.
+    /// Emit `tabular_data` as a table if it is an array, object, map or set, `properties`
+    /// picking the columns of an array or object when given (a map or set has its own, see
+    /// [`Inspected::table`]); log it otherwise.
     pub fn table(&mut self, tabular_data: &Inspected, properties: Option<&[String]>) {
         self.print_table(tabular_data, tabular_data.table(properties));
     }

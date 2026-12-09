@@ -126,6 +126,7 @@ fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResul
 /// a hole is no row and no cell, and a named property is one). A row that is a built-in or a
 /// function is read by its keys too. With `columns`, a row (an entry of `value`) is read by
 /// those keys: only its own properties of those keys are shown, and the others are not read.
+/// A map or set is walked into its entries (see [`Walk::entries`]).
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
@@ -356,6 +357,10 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         let class = s.class(object);
         let array = match class {
             ObjectClass::Array => true,
+            // the data of `table` that is a map or set is a row per entry, as Node shows it
+            ObjectClass::Map { .. } | ObjectClass::Set { .. } if self.table && depth == 0 => {
+                return self.entries(s, object, class);
+            }
             // a row of `table` is read by its keys, whatever built-in it is, as Node does
             _ if self.table && depth == 1 => false,
             ObjectClass::Ordinary => false,
@@ -420,6 +425,41 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         let tag = tag::<R>(s, object)?;
         let text = format!("{}{{}}", prefix(constructor.as_deref(), &tag, fallback, &size));
         Ok(Inspected::Primitive(self.take(text)))
+    }
+
+    /// The entries of a map or set as `table` shows them: the first [`MAX_ENTRIES`], read
+    /// without running the page's `entries` or `Symbol.iterator`, a key and a value each as a
+    /// cell of a row.
+    fn entries(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, class: ObjectClass) -> JsResult<Inspected> {
+        let (size, map) = match class {
+            ObjectClass::Map { size } => (size, true),
+            ObjectClass::Set { size } => (size, false),
+            _ => return Ok(Inspected::Object(Vec::new(), 0)),
+        };
+        let mut pairs = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in s.entries(object, MAX_ENTRIES)? {
+            if self.left == 0 {
+                break;
+            }
+            if map {
+                // the ", " before it and the " => " after the key
+                self.left = self.left.saturating_sub(6);
+                let key = self.value(s, key, 2)?;
+                pairs.push((key, self.value(s, value, 2)?));
+            } else {
+                // the ", " before it
+                self.left = self.left.saturating_sub(2);
+                values.push(self.value(s, value, 2)?);
+            }
+        }
+        Ok(if map {
+            let more = size.saturating_sub(pairs.len());
+            Inspected::Map(pairs, more)
+        } else {
+            let more = size.saturating_sub(values.len());
+            Inspected::Set(values, more)
+        })
     }
 
     /// A built-in that is no plain object, array or collection, as Node shows it: an error by
@@ -936,19 +976,20 @@ impl ConsoleObject {
         let Some(&tabular_data) = data.first() else {
             return Ok(());
         };
-        let tabular = match s.as_object(tabular_data) {
-            Some(object) if s.kind(tabular_data) == ValueKind::Object => {
-                matches!(s.class(object), ObjectClass::Ordinary | ObjectClass::Array)
-            }
-            _ => false,
+        let class = match s.as_object(tabular_data) {
+            Some(object) if s.kind(tabular_data) == ValueKind::Object => Some(s.class(object)),
+            _ => None,
         };
-        if !tabular {
+        let entries = matches!(class, Some(ObjectClass::Map { .. } | ObjectClass::Set { .. }));
+        if !entries && !matches!(class, Some(ObjectClass::Ordinary | ObjectClass::Array)) {
             // no table, so it is logged as `log` would (spec section 1.1.7)
             let first_is_string = first_is_string::<R>(s, &[tabular_data]);
             let data = texts::<R>(s, &[tabular_data])?;
             self.with(|c| c.log(&displays(&data), first_is_string));
             return Ok(());
         }
+        // a map or set is a row per entry, whatever `properties` names, as in Node
+        let properties = properties.filter(|_| !entries);
         let tabular_data = inspect_only::<R>(s, tabular_data, properties.as_ref())?;
         self.with(|c| match properties {
             Some(columns) => c.table_by_position(&tabular_data, &columns.texts),

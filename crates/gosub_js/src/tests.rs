@@ -249,6 +249,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn keys(&mut self, _: Handle) -> JsResult<Handle> {
         unused!()
     }
+    fn entries(&mut self, _: Handle, _: usize) -> JsResult<Vec<(Handle, Handle)>> {
+        unused!()
+    }
     fn get_key(&mut self, _: Handle, _: Handle) -> JsResult<Handle> {
         unused!()
     }

@@ -1280,15 +1280,138 @@ fn check_console_table<R: Runtime>() {
 | a\nb    | 1      |
 +---------+--------+",
             ),
+            // a map or set is a row per entry, as Node shows it
+            (
+                "console.table(new Map([['a', 1], ['b', { x: 2 }]]))",
+                "\
++-------------------+-----+----------+
+| (iteration index) | Key | Values   |
++-------------------+-----+----------+
+| 0                 | 'a' | 1        |
+| 1                 | 'b' | { x: 2 } |
++-------------------+-----+----------+",
+            ),
+            (
+                "console.table(new Set(['p', { y: 3 }]))",
+                "\
++-------------------+----------+
+| (iteration index) | Values   |
++-------------------+----------+
+| 0                 | 'p'      |
+| 1                 | { y: 3 } |
++-------------------+----------+",
+            ),
+            // ... whatever properties names
+            (
+                "console.table(new Map([['a', { x: 1 }]]), ['x'])",
+                "\
++-------------------+-----+----------+
+| (iteration index) | Key | Values   |
++-------------------+-----+----------+
+| 0                 | 'a' | { x: 1 } |
++-------------------+-----+----------+",
+            ),
+            (
+                "console.table(new Set([{ x: 1 }]), ['x'])",
+                "\
++-------------------+----------+
+| (iteration index) | Values   |
++-------------------+----------+
+| 0                 | { x: 1 } |
++-------------------+----------+",
+            ),
+            (
+                "console.table(new Map())",
+                "\
++-------------------+-----+--------+
+| (iteration index) | Key | Values |
++-------------------+-----+--------+
++-------------------+-----+--------+",
+            ),
+            (
+                "console.table(new Set())",
+                "\
++-------------------+--------+
+| (iteration index) | Values |
++-------------------+--------+
++-------------------+--------+",
+            ),
+            // a key or value of any kind is a cell, in insertion order
+            (
+                "(() => { const m = new Map([[{ k: 1 }, [1, 2]], ['gone', 0], [null, undefined], [Symbol('s'), -0], [1n, 'q']]); \
+                   m.delete('gone'); console.table(m) })()",
+                "\
++-------------------+-----------+-----------+
+| (iteration index) | Key       | Values    |
++-------------------+-----------+-----------+
+| 0                 | { k: 1 }  | [ 1, 2 ]  |
+| 1                 | null      | undefined |
+| 2                 | Symbol(s) | -0        |
+| 3                 | 1n        | 'q'       |
++-------------------+-----------+-----------+",
+            ),
+            (
+                "console.table(new Map([['a', { b: { c: { d: 1 } } }], ['f', function g() {}], ['a\\nb', 'c\\td']]))",
+                r"+-------------------+--------+-----------------+
+| (iteration index) | Key    | Values          |
++-------------------+--------+-----------------+
+| 0                 | 'a'    | { b: [Object] } |
+| 1                 | 'f'    | [Function: g]   |
+| 2                 | 'a\nb' | 'c\td'          |
++-------------------+--------+-----------------+",
+            ),
+            (
+                "(() => { class M extends Map {} console.table(new M([[1, 2]])) })()",
+                "\
++-------------------+-----+--------+
+| (iteration index) | Key | Values |
++-------------------+-----+--------+
+| 0                 | 1   | 2      |
++-------------------+-----+--------+",
+            ),
+            // a map that holds itself is a cell as `dir` shows a map below the data
+            (
+                "(() => { const m = new Map(); m.set('self', m); console.table(m) })()",
+                "\
++-------------------+--------+-----------+
+| (iteration index) | Key    | Values    |
++-------------------+--------+-----------+
+| 0                 | 'self' | Map(1) {} |
++-------------------+--------+-----------+",
+            ),
+            // the entries are read without the page's methods: the built-in ones, also where a
+            // page replaced them
+            (
+                "(() => { const m = new Map([[1, 2]]); \
+                   m.entries = m.forEach = m.keys = m.values = () => { throw new Error('ran') }; \
+                   m[Symbol.iterator] = function* () { yield ['x', 'y'] }; console.table(m) })()",
+                "\
++-------------------+-----+--------+
+| (iteration index) | Key | Values |
++-------------------+-----+--------+
+| 0                 | 1   | 2      |
++-------------------+-----+--------+",
+            ),
+            (
+                "(() => { const s = new Set([1]); s[Symbol.iterator] = function* () { yield 'z' }; \
+                   s.values = s.entries = () => { throw new Error('ran') }; console.table(s) })()",
+                "\
++-------------------+--------+
+| (iteration index) | Values |
++-------------------+--------+
+| 0                 | 1      |
++-------------------+--------+",
+            ),
             // no table: logged as `log` would
             ("console.table(1)", "1"),
             ("console.table('s')", "s"),
             ("console.table(null)", "null"),
             ("console.table(function f() {})", "function f() {}"),
             ("console.table(Symbol('t'))", "Symbol(t)"),
-            // a built-in that is no plain object or array is logged too
+            // a built-in that is no plain object, array, map or set is logged too
             ("console.table(new Error('boom'))", "Error: boom"),
-            ("console.table(new Map([[1, 2]]))", "[object Map]"),
+            ("console.table(new WeakMap())", "[object WeakMap]"),
+            ("console.table(new Map([[1, 2]]).entries())", "[object Map Iterator]"),
             ("console.table(/re/)", "/re/"),
             ("console.table(new Uint8Array([1, 2]))", "1,2"),
             // properties: an array's elements as DOMStrings
@@ -1322,6 +1445,7 @@ fn check_console_table<R: Runtime>() {
             s,
             "console.table([{ a: 1 }], 'a')" => "TypeError: console.table: argument 2 is not a sequence",
             "console.table(1, null)" => "TypeError: console.table: argument 2 is not a sequence",
+            "console.table(new Map([[1, 2]]), 'a')" => "TypeError: console.table: argument 2 is not a sequence",
             "console.table([{ a: 1 }], [Symbol('q')])" => "TypeError: Cannot convert a Symbol value to a string",
             "console.table([{ a: 1 }], [{ toString() { throw new RangeError('no') } }])" => "RangeError: no",
             // through the iterator protocol: no Symbol.iterator is no sequence
@@ -1411,6 +1535,41 @@ fn check_console_table<R: Runtime>() {
                console.table(new Array(100).fill(o), ['zz']) })()",
         );
         assert!(many[0].contains("| 99      | 1  |"), "{}", many[0]);
+
+        // the entries of a map or set: no page code runs, not even a built-in prototype's
+        // method a page replaced, and the first MAX_ENTRIES are shown
+        let read = printed::<R>(
+            s,
+            &lines,
+            "(() => { let ran = false; const saved = []; \
+               for (const C of [Map, Set]) for (const k of ['entries', 'values', 'keys', 'forEach', Symbol.iterator]) { \
+                 saved.push([C.prototype, k, C.prototype[k]]); C.prototype[k] = function () { ran = true; return saved[0][2].call(this) } } \
+               try { console.table(new Map([[1, 2]])); console.table(new Set([3])) } \
+               finally { for (const [p, k, f] of saved) p[k] = f } console.log(ran) })()",
+        );
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert!(read[0].contains("| 0                 | 1   | 2      |"), "{}", read[0]);
+        assert!(read[1].contains("| 0                 | 3      |"), "{}", read[1]);
+        assert_eq!(read[2], "[log] false");
+        for code in [
+            "console.table(new Map(Array.from({ length: 102 }, (_, i) => [i, i])))",
+            "console.table(new Set(Array.from({ length: 102 }, (_, i) => i)))",
+        ] {
+            let many = printed::<R>(s, &lines, code);
+            let rows: Vec<&str> = many[0].lines().filter(|line| line.starts_with("| ")).collect();
+            assert_eq!(rows.len(), 101, "{code}");
+            assert!(rows[100].starts_with("| 99 "), "{code}: {}", rows[100]);
+            assert!(many[0].ends_with("+\n... 2 more rows"), "{code}");
+        }
+        // entries of long text: whole rows, within the bound, the rest counted
+        let long = printed::<R>(
+            s,
+            &lines,
+            "console.table(new Map(Array.from({ length: 100 }, (_, i) => ['k'.repeat(1000) + i, 'v'.repeat(1000)])))",
+        );
+        assert!(long[0].len() <= "[log] ".len() + MAX_CALL_TEXT, "{}", long[0].len());
+        assert!(long[0].contains("| 0                 | 'kkk") && long[0].contains("more rows"), "{}", &long[0][..200]);
+        assert!(!long[0].ends_with(CUT), "{}", &long[0][long[0].len() - 100..]);
 
         // a long cell is cut where the table is built, not by the printer: the other rows stay
         let long = printed::<R>(

@@ -402,6 +402,11 @@ impl<'s> Scope<'s, Stub> for StubScope {
         self.new_array(&[])
     }
 
+    fn entries(&mut self, _object: Val, _max: usize) -> JsResult<Vec<(Val, Val)>> {
+        // no object here is a map or set
+        Ok(Vec::new())
+    }
+
     fn get_key(&mut self, _object: Val, _key: Val) -> JsResult<Val> {
         Ok(Val::Undefined)
     }

@@ -622,6 +622,47 @@ fn check_objects<R: Runtime>() {
         let invalid = s.as_object(invalid).unwrap();
         assert!(matches!(s.class(invalid), ObjectClass::Date(time) if time.is_nan()));
 
+        // entries: a map's and a set's in insertion order, the first `max`; nothing the page
+        // replaced runs, and anything else has none
+        let code = "globalThis.ran = false; globalThis.saved = []; \
+                    for (const C of [Map, Set]) for (const k of ['entries', 'values', 'keys', 'forEach', Symbol.iterator]) { \
+                      saved.push([C.prototype, k, C.prototype[k]]); \
+                      C.prototype[k] = () => { ran = true; return [][Symbol.iterator]() } } \
+                    class M extends Map {} \
+                    const m = new M([['a', 1], ['gone', 0], ['b', 2], ['c', 3]]); m.delete('gone'); \
+                    m.entries = () => { ran = true }; m";
+        let map = eval::<R>(s, code);
+        let map = s.as_object(map).unwrap();
+        let entries = s.entries(map, 10).unwrap();
+        let texts: Vec<String> = entries
+            .iter()
+            .map(|&(k, v)| format!("{}={}", s.to_string(k).unwrap(), s.to_string(v).unwrap()))
+            .collect();
+        assert_eq!(texts, ["a=1", "b=2", "c=3"]);
+        assert_eq!(s.entries(map, 2).unwrap().len(), 2);
+        assert!(s.entries(map, 0).unwrap().is_empty());
+        let set = eval::<R>(s, "new Set(['x', 'y'])");
+        let set = s.as_object(set).unwrap();
+        let entries = s.entries(set, 10).unwrap();
+        let texts: Vec<String> = entries
+            .iter()
+            .map(|&(k, v)| format!("{}={}", s.to_string(k).unwrap(), s.to_string(v).unwrap()))
+            .collect();
+        assert_eq!(texts, ["x=x", "y=y"]);
+        check!(s, "ran === false");
+        eval::<R>(s, "for (const [p, k, f] of saved) p[k] = f");
+        for code in [
+            "new Proxy(new Map([[1, 2]]), {})",
+            "new WeakMap()",
+            "new Map([[1, 2]]).entries()",
+            "[[1, 2]]",
+            "({ 0: 1 })",
+        ] {
+            let other = eval::<R>(s, code);
+            let other = s.as_object(other).unwrap();
+            assert!(s.entries(other, 10).unwrap().is_empty(), "{code}");
+        }
+
         // proxy_target and prototype: no trap runs
         let target = eval::<R>(s, "globalThis.target = {}");
         let proxy = eval::<R>(

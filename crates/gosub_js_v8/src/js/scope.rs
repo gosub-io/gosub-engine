@@ -417,6 +417,39 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         Ok(self.check(keys)?.into())
     }
 
+    fn entries(
+        &mut self,
+        object: Local<'s, v8::Object>,
+        max: usize,
+    ) -> JsResult<Vec<(Local<'s, v8::Value>, Local<'s, v8::Value>)>> {
+        // `as_array` copies the entries out of the table without calling anything: a map's as
+        // key, value, key, ..., a set's as its values. The copy is a new packed array, so
+        // reading its elements runs no getter either
+        let (array, pairs) = if let Ok(map) = Local::<v8::Map>::try_from(object) {
+            (map.as_array(&self.0), true)
+        } else if let Ok(set) = Local::<v8::Set>::try_from(object) {
+            (set.as_array(&self.0), false)
+        } else {
+            return Ok(Vec::new());
+        };
+        let step = if pairs { 2 } else { 1 };
+        let len = array.length() as usize / step;
+        let mut entries = Vec::with_capacity(len.min(max));
+        for index in 0..len.min(max) {
+            let at = (index * step) as u32;
+            let key = array.get_index(&self.0, at);
+            let key = self.check(key)?;
+            let value = if pairs {
+                let value = array.get_index(&self.0, at + 1);
+                self.check(value)?
+            } else {
+                key
+            };
+            entries.push((key, value));
+        }
+        Ok(entries)
+    }
+
     fn get_key(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<Local<'s, v8::Value>> {
         let key = self.name(key)?;
         let value = object.get(&self.0, key.into());
