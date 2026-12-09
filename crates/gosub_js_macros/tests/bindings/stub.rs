@@ -34,7 +34,6 @@ struct Object {
     unstringable: bool,
 }
 
-#[derive(Default)]
 pub struct StubScope {
     strings: Vec<String>,
     objects: Vec<Object>,
@@ -42,6 +41,18 @@ pub struct StubScope {
     namespaces: HashMap<TypeId, &'static dyn Any>,
     /// The kind and message of the last exception thrown with `throw_error`.
     pub error: Option<(ErrorKind, String)>,
+}
+
+impl Default for StubScope {
+    fn default() -> Self {
+        Self {
+            strings: Vec::new(),
+            // the global is `Obj(0)`, so no object made later is taken for it
+            objects: vec![Object::default()],
+            namespaces: HashMap::new(),
+            error: None,
+        }
+    }
 }
 
 pub struct StubArgs {

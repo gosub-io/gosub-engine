@@ -1097,3 +1097,13 @@ fn namespace_members_take_the_realm_data_whatever_the_receiver() {
     assert!(matches!(s.call_native(count, Val::Null, &[], false), Ok(Val::Num(n)) if n == 5.0));
     assert!(matches!(s.call_native(count, tally, &[], false), Ok(Val::Num(n)) if n == 5.0));
 }
+
+#[test]
+fn the_stub_global_is_no_object_made_later() {
+    let mut s = StubScope::new();
+    let global = s.global();
+    let first = s.new_object().unwrap_or(Val::Undefined);
+    assert_ne!(first, global);
+    assert_eq!(s.prototype(first), Some(global));
+    assert_eq!(s.prototype(global), None);
+}

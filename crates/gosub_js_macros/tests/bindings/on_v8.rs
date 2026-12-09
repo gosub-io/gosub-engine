@@ -739,6 +739,11 @@ fn check_console_dir<R: Runtime>() {
                   d: Object.assign(Object.create(null), { y: 1 }), e: Object.assign(Object.create(Math), { z: 1 }) } } })",
                 "{ a: { b: { c: [Foo], d: [Object: null prototype], e: [Object [Math]] } } }",
             ),
+            (
+                "console.dir({ a: { b: { c: Object.setPrototypeOf([1], null), d: [1], \
+                  e: Object.defineProperty(Object.setPrototypeOf([1], null), Symbol.toStringTag, { value: 'Q' }) } } })",
+                "{ a: { b: { c: [Array: null prototype], d: [Array], e: [Array: null prototype] [Q] } } }",
+            ),
             // a class
             ("console.dir(class K extends Array {})", "[class K extends Array]"),
             ("console.dir(class {})", "[class (anonymous)]"),
@@ -805,10 +810,29 @@ fn check_console_dir<R: Runtime>() {
             s,
             &lines,
             "(() => { const e = new TypeError('m'); e.stack; \
-               console.dir(Object.assign(e, { code: 'E', x: [1], message: 'm', name: 'Zq9' })) })()",
+               Object.defineProperty(e, 'message', { enumerable: true }); \
+               console.dir(Object.assign(e, { code: 'E', x: [1], name: 'Zq9' })) })()",
         );
         assert!(error[0].starts_with("[dir] TypeError: m\n    at "), "{}", error[0]);
         assert!(error[0].ends_with(" { code: 'E', x: [ 1 ], name: 'Zq9' }"), "{}", error[0]);
+        // one left out takes none of the entries shown
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { const e = new Error('m'); \
+               Object.defineProperty(e, 'stack', { value: 'Error: m\\n    at y', enumerable: true }); \
+               for (let i = 0; i < 100; i++) e['k' + i] = i; console.dir(e) })()",
+        );
+        assert!(error[0].ends_with(" k98: 98, k99: 99 }"), "{}", error[0]);
+        // the stack of an error met again is not read again: Node shows it as circular first
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { let n = 0; const e = new Error('m'); \
+               Object.defineProperty(e, 'stack', { get() { n++; return 'Error: m' } }); \
+               e.self = e; console.dir(e); console.log(n) })()",
+        );
+        assert_eq!(error, ["[dir] Error: m { self: [Circular] }", "[log] 1"]);
         let error = printed::<R>(s, &lines, "console.dir(new Proxy(new Error('boom'), {}))");
         assert!(error[0].starts_with("[dir] Error: boom\n    at ") && !error[0].ends_with('}'), "{}", error[0]);
         let error = printed::<R>(

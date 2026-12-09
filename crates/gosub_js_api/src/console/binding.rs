@@ -379,8 +379,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         };
         let plain = tag.is_empty() && constructor.as_deref() == Some(fallback);
         if depth > DEPTH {
-            // `[Foo]`, `[Object [Math]]`, `[Object: null prototype]`
-            let mut name = prefix(constructor.as_deref(), &tag, "Object", "");
+            // `[Foo]`, `[Object [Math]]`, `[Object: null prototype]`, `[Array: null prototype]`
+            let mut name = prefix(constructor.as_deref(), &tag, fallback, "");
             name.pop();
             if constructor.is_some() {
                 name = format!("[{name}]");
@@ -398,7 +398,7 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         let inspected = if elements {
             self.elements(s, object, len, depth)
         } else {
-            self.properties(s, object, depth)
+            self.properties(s, object, depth, None)
         };
         self.ancestors.pop();
         let inspected = inspected?;
@@ -434,6 +434,11 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     ) -> JsResult<Inspected> {
         let text = match class {
             ObjectClass::Error => {
+                // before the stack is read: its getter runs once, as in Node
+                let value: R::Value<'s> = object.into();
+                if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {
+                    return Ok(Inspected::Circular);
+                }
                 let stack = caught::<R, _>(s, |s| {
                     let stack = s.get(object, "stack")?;
                     Ok(s.as_string(stack).map(|stack| s.string_text(stack)))
@@ -488,26 +493,19 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         stack: String,
         depth: usize,
     ) -> JsResult<Inspected> {
-        let value: R::Value<'s> = object.into();
-        if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {
-            return Ok(Inspected::Circular);
-        }
         if depth > DEPTH {
             return Ok(Inspected::Primitive(self.take(stack)));
         }
         let stack = self.take(stack);
         // the space after it
         self.left = self.left.saturating_sub(1);
+        let value: R::Value<'s> = object.into();
         self.ancestors.push(value);
-        let properties = self.properties(s, object, depth);
+        let properties = self.properties(s, object, depth, Some(&stack));
         self.ancestors.pop();
-        let Inspected::Object(mut entries, more) = properties? else {
+        let Inspected::Object(entries, more) = properties? else {
             return Ok(Inspected::Primitive(stack));
         };
-        entries.retain(|(key, value)| {
-            !matches!(key.as_str(), "name" | "message" | "stack")
-                || matches!(value, Inspected::String(text) if !stack.contains(text.as_str()))
-        });
         if entries.is_empty() && more == 0 {
             return Ok(Inspected::Primitive(stack));
         }
@@ -581,12 +579,22 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         Ok(Inspected::Object(entries, 0))
     }
 
-    fn properties(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
+    /// The own enumerable properties of `object`. For an error, `stack` is its stack: a `name`,
+    /// `message` or `stack` property is left out unless it is a string the stack does not hold,
+    /// and one left out does not count against [`MAX_ENTRIES`] or the text.
+    fn properties(
+        &mut self,
+        s: &mut R::Scope<'s>,
+        object: R::Object<'s>,
+        depth: usize,
+        stack: Option<&str>,
+    ) -> JsResult<Inspected> {
         let Some(keys) = caught::<R, _>(s, |s| s.keys(object))? else {
             return Ok(Inspected::Object(Vec::new(), 0));
         };
         let len = length::<R>(s, keys)?;
         let mut entries = Vec::new();
+        let mut left_out = 0;
         for index in 0..len {
             if entries.len() == MAX_ENTRIES || self.left == 0 {
                 break;
@@ -605,6 +613,17 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             } else {
                 None
             };
+            let shown = match stack {
+                // an error's `name`, `message` or `stack` only as a string its stack does not hold
+                Some(stack) if matches!(key.as_str(), "name" | "message" | "stack") => value
+                    .and_then(|value| s.as_string(value))
+                    .is_some_and(|text| !stack.contains(s.string_text(text).as_str())),
+                _ => true,
+            };
+            if !shown {
+                left_out += 1;
+                continue;
+            }
             // the ", " before it and the ": " after the key
             self.left = self.left.saturating_sub(4);
             let key = self.take(key);
@@ -614,7 +633,7 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             };
             entries.push((key, value));
         }
-        let more = (len as usize).saturating_sub(entries.len());
+        let more = (len as usize).saturating_sub(entries.len() + left_out);
         Ok(Inspected::Object(entries, more))
     }
 
