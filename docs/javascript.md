@@ -86,10 +86,10 @@ those.
 
 `console` is on the global object: `gosub_js_api`'s console, bound with
 `gosub_js_macros` as a WebIDL namespace and put there by `gosub_js_host`, so
-`const log = console.log; log("x")` logs. A symbol prints through the realm's own
-`String`, also when a page has replaced the global one. Each line goes out as
-`EngineEvent::ConsoleMessage` (level, text, URL of the document) and into the engine's log
-under the target `console`. Arguments are stringified as `String(value)` does it. One
+`const log = console.log; log("x")` logs. A symbol prints as `Symbol(description)`, read
+from the symbol itself, so a page that replaces the global `String` does not change it.
+Each line goes out as `EngineEvent::ConsoleMessage` (level, text, URL of the document) and
+into the engine's log under the target `console`. Arguments are stringified as `String(value)` does it. One
 call passes on at most 64 KiB of text, the mark included: the argument that goes over is
 cut and ends in `... (cut)`, and the arguments after it are left out.
 

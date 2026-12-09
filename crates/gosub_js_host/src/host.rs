@@ -543,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn console_prints_a_symbol_through_the_realms_own_string() {
+    fn console_prints_a_symbol_when_the_page_replaced_string() {
         assert_eq!(
             console("String = null; console.log('x', Symbol('z'))"),
             [line(ConsoleLevel::Log, "x Symbol(z)")]

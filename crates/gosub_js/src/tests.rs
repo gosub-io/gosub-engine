@@ -168,6 +168,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn boolean_value(&mut self, _: Handle) -> Option<bool> {
         unused!()
     }
+    fn symbol_description(&mut self, _: Handle) -> Option<Handle> {
+        unused!()
+    }
     fn as_object(&mut self, _: Handle) -> Option<Handle> {
         unused!()
     }

@@ -14,10 +14,7 @@ pub type ConsoleSink = Arc<dyn Fn(ConsoleLevel, String) + Send + Sync>;
 /// Puts `console` on the global object. Its output goes to `sink`.
 pub(crate) fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, sink: ConsoleSink) -> JsResult<()> {
     let global = s.global();
-    // before any page script, so the realm's own: a symbol prints through it
-    let string = s.get(global, "String")?;
-    let string = s.root(string);
-    let console = ConsoleObject::new(Box::new(SinkPrinter { sink, depth: 0 })).with_string(string);
+    let console = ConsoleObject::new(Box::new(SinkPrinter { sink, depth: 0 }));
     let namespace = s.new_namespace::<ConsoleObject>(console)?;
 
     // as WebIDL defines a namespace on the global: not enumerable

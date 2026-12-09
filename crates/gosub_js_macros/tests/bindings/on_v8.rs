@@ -493,29 +493,45 @@ fn check_console_long_labels<R: Runtime>() {
     });
 }
 
-fn check_console_string_of_another_realm<R: Runtime>() {
-    let mut first = realm::<R>();
-    let string = first.enter(|s| {
-        let global = s.global();
-        let Ok(string) = s.get(global, "String") else {
-            panic!("no String");
-        };
-        s.root(string)
-    });
+fn check_console_symbol_without_the_global_string<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        let replaced = [
+            ("console.log(Symbol('x'))", "[log] Symbol(x)"),
+            (
+                "console.log(Symbol(), Symbol(''), Symbol.iterator, Symbol.for('k'))",
+                "[log] Symbol() Symbol() Symbol(Symbol.iterator) Symbol(k)",
+            ),
+            ("console.log('%s!', Symbol('z'))", "[log] Symbol(z)!"),
+            ("console.assert(false, Symbol('y'))", "[assert] Assertion failed Symbol(y)"),
+            ("console.dir([Symbol('s')])", "[dir] [ Symbol(s) ]"),
+            ("console.dir(Object(Symbol('y')))", "[dir] [Symbol: Symbol(y)]"),
+            ("console.table(Symbol('t'))", "[log] Symbol(t)"),
+        ];
+        // a page's `String` is not asked, whatever it does
+        for page in [
+            "globalThis.String = () => 'fake'",
+            "globalThis.String = () => { throw new RangeError('no') }",
+            "delete globalThis.String",
+        ] {
+            check!(s, &format!("(() => {{ const string = String; {page}; globalThis.restore = () => {{ globalThis.String = string }} }})(), true"));
+            for (code, expected) in replaced {
+                assert_eq!(printed::<R>(s, &lines, code), [expected], "{page}: {code}");
+            }
+            check!(s, "restore(), true");
+        }
 
-    // the root is no use in this realm: a symbol prints through the global `String`
-    let mut second = realm::<R>();
-    let lines = second.enter(|s| {
-        let lines = Rc::new(RefCell::new(Vec::new()));
-        let console = ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))).with_string(string);
-        let Ok(console) = s.new_namespace::<ConsoleObject>(console) else {
-            panic!("no console");
-        };
-        put::<R>(s, "console", console.into());
-        check!(s, "console.log(Symbol('x')), true");
-        lines
+        // nor `Symbol.prototype.description`; a lone surrogate prints as U+FFFD, as any text
+        check!(
+            s,
+            "Object.defineProperty(Symbol.prototype, 'description', { get() { return 'fake' } }), true"
+        );
+        assert_eq!(printed::<R>(s, &lines, "console.log(Symbol('x'))"), ["[log] Symbol(x)"]);
+        assert_eq!(
+            printed::<R>(s, &lines, "console.log(Symbol('\\uD800'))"),
+            ["[log] Symbol(\u{FFFD})"]
+        );
     });
-    assert_eq!(*lines.borrow(), ["[log] Symbol(x)"]);
 }
 
 fn check_namespace_members<R: Runtime>() {
@@ -1224,8 +1240,8 @@ fn v8_console_labels_are_kept_cut() {
 }
 
 #[test]
-fn v8_console_string_of_another_realm_falls_back_to_the_global() {
-    check_console_string_of_another_realm::<V8>();
+fn v8_console_prints_a_symbol_without_the_global_string() {
+    check_console_symbol_without_the_global_string::<V8>();
 }
 
 #[test]

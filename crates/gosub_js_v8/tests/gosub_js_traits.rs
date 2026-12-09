@@ -207,6 +207,40 @@ fn check_values<R: Runtime>() {
     });
 }
 
+fn check_symbol_descriptions<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        // read from the symbol: a page's getter does not run
+        assert!(yes::<R>(
+            s,
+            "Object.defineProperty(Symbol.prototype, 'description', { get() { throw new RangeError('no') } }), true"
+        ));
+        let described = [
+            ("Symbol('x')", Some("x")),
+            ("Symbol('')", Some("")),
+            ("Symbol()", None),
+            ("Symbol.iterator", Some("Symbol.iterator")),
+            ("Symbol.for('k')", Some("k")),
+        ];
+        for (code, expected) in described {
+            let symbol = eval::<R>(s, code);
+            let Some(description) = s.symbol_description(symbol) else {
+                panic!("{code} has no description");
+            };
+            let text = s.as_string(description).map(|description| s.string_text(description));
+            assert_eq!(text.as_deref(), expected, "{code}");
+            if expected.is_none() {
+                assert_eq!(s.kind(description), ValueKind::Undefined, "{code}");
+            }
+        }
+
+        // no symbol, a boxed one neither
+        for code in ["'x'", "undefined", "1", "({ description: 'x' })", "Object(Symbol('x'))"] {
+            let value = eval::<R>(s, code);
+            assert!(s.symbol_description(value).is_none(), "{code}");
+        }
+    });
+}
+
 fn check_conversions<R: Runtime>() {
     realm::<R>().enter(|s| {
         fn from<'s, R: Runtime, T: FromJs<'s, R>>(s: &mut R::Scope<'s>, code: &str) -> T {
@@ -3343,6 +3377,11 @@ fn check_first_store_from_another_realm<R: Runtime>(case: FirstStore) {
 #[test]
 fn values() {
     check_values::<V8>();
+}
+
+#[test]
+fn symbol_descriptions() {
+    check_symbol_descriptions::<V8>();
 }
 
 #[test]

@@ -192,6 +192,9 @@ pub trait Scope<'s, R: Runtime> {
     fn number_value(&mut self, value: R::Value<'s>) -> Option<f64>;
     /// The boolean in `value`, if it is one. No conversion.
     fn boolean_value(&mut self, value: R::Value<'s>) -> Option<bool>;
+    /// The description of `value`, if it is a symbol: a string, or undefined for `Symbol()`.
+    /// Read from the symbol, not through `Symbol.prototype.description`, so never runs JS.
+    fn symbol_description(&mut self, value: R::Value<'s>) -> Option<R::Value<'s>>;
     fn as_object(&mut self, value: R::Value<'s>) -> Option<R::Object<'s>>;
     fn as_function(&mut self, value: R::Value<'s>) -> Option<R::Function<'s>>;
     fn as_string(&mut self, value: R::Value<'s>) -> Option<R::String<'s>>;
