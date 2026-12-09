@@ -470,13 +470,18 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     /// A map or set by its size, a promise, with their class as Node writes it: `Map(1) {}`,
     /// `M(1) [Map] {}` for a subclass. Their entries are not shown.
     fn collection(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, class: ObjectClass) -> JsResult<Inspected> {
-        let (fallback, size) = match class {
-            ObjectClass::Map { size } => ("Map", format!("({size})")),
-            ObjectClass::Set { size } => ("Set", format!("({size})")),
-            _ => ("Promise", String::new()),
+        let fallback = match class {
+            ObjectClass::Map { .. } => "Map",
+            ObjectClass::Set { .. } => "Set",
+            _ => "Promise",
         };
         let constructor = constructor_name::<R>(s, object, fallback)?;
         let tag = tag::<R>(s, object)?;
+        // the size after the lookups, which can run page code, as in `collection_entries`
+        let size = match s.class(object) {
+            ObjectClass::Map { size } | ObjectClass::Set { size } => format!("({size})"),
+            _ => String::new(),
+        };
         let text = format!("{}{{}}", prefix(constructor.as_deref(), &tag, fallback, &size));
         Ok(Inspected::Primitive(self.take(text)))
     }

@@ -790,6 +790,36 @@ fn check_console_dir<R: Runtime>() {
             ("console.dir(Object(Symbol('y')))", "[Symbol: Symbol(y)]"),
             ("console.dir(new Map([[1, 2]]))", "Map(1) {}"),
             ("console.dir(new Set([1, 2]))", "Set(2) {}"),
+            // the size after the tag was read, which can change it
+            (
+                "(() => { const m = new Map([[1, 1], [2, 2]]); \
+                   Object.defineProperty(m, Symbol.toStringTag, { get() { m.clear(); return 'Map' } }); \
+                   console.dir(m) })()",
+                "Map(0) {}",
+            ),
+            (
+                "(() => { const s = new Set([1, 2]); \
+                   Object.defineProperty(s, Symbol.toStringTag, { get() { s.clear(); return 'Set' } }); \
+                   console.dir(s) })()",
+                "Set(0) {}",
+            ),
+            (
+                "console.dir(new (class M extends Map { get [Symbol.toStringTag]() { this.clear(); return 'Map' } })([[1, 1]]))",
+                "M(0) [Map] {}",
+            ),
+            (
+                "(() => { const m = new Map([[1, 1]]); \
+                   Object.defineProperty(m, Symbol.toStringTag, { get() { m.clear(); return 'T' } }); \
+                   console.dir(m) })()",
+                "Map(0) [T] {}",
+            ),
+            // the tag is read with a plain get, as Node reads it: a proxy on the prototype chain
+            // answers it
+            (
+                "console.dir(Object.create(new Proxy({}, { get(t, k, r) { \
+                   return k === Symbol.toStringTag ? 'P' : Reflect.get(t, k, r) } })))",
+                "Object [P] {}",
+            ),
             ("console.dir(Promise.resolve(1))", "Promise {}"),
             (
                 "console.dir({ d: new Date(0), r: /x/, n: new Number(1) })",
