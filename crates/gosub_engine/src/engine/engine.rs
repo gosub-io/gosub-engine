@@ -4516,6 +4516,154 @@ mod tests {
         );
     }
 
+    /// With its cache disabled a tab asks the server for the page and its stylesheet each
+    /// time, fresh copies or not, without validators, and a plain reload does too. What it
+    /// fetched is stored: a page first loaded with the cache disabled is answered from the
+    /// cache for another tab of the zone, and for the same tab once the cache is enabled again.
+    #[tokio::test]
+    async fn a_tab_with_its_cache_disabled_asks_the_server_for_everything() {
+        use crate::events::TabCommand;
+        use cow_utils::CowUtils;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let heads: Arc<parking_lot::Mutex<Vec<(String, String)>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).cow_to_ascii_lowercase().into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (content_type, body) = match path.as_str() {
+                        "/page" => (
+                            "text/html",
+                            "<html><head><link rel=\"stylesheet\" href=\"/s.css\"></head><body>page</body></html>",
+                        ),
+                        "/s.css" => ("text/css", "body { color: green }"),
+                        "/cold" => ("text/html", "<html><body>cold</body></html>"),
+                        _ => ("text/plain", ""),
+                    };
+                    log.lock().push((path, head));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: max-age=3600\r\n\
+                         ETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let asked = |path: &str| heads.lock().iter().filter(|(p, _)| p == path).count();
+        let last_head = |path: &str| {
+            heads
+                .lock()
+                .iter()
+                .rev()
+                .find(|(p, _)| p == path)
+                .map(|(_, head)| head.clone())
+                .unwrap_or_default()
+        };
+        // Until the server has seen both `want` times, or a while has passed: a stylesheet may
+        // arrive after its page has finished.
+        let settle = async |want: usize| {
+            for _ in 0..40 {
+                if asked("/page") >= want && asked("/s.css") >= want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            (asked("/page"), asked("/s.css"))
+        };
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let page = format!("http://127.0.0.1:{port}/page");
+
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(1).await, (1, 1), "the first load");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(
+            settle(2).await,
+            (1, 1),
+            "a fresh page and stylesheet come from the cache"
+        );
+
+        tab.send(TabCommand::SetCacheDisabled { disabled: true })
+            .await
+            .expect("disable cache");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(
+            settle(2).await,
+            (2, 2),
+            "the cache answered a tab with its cache disabled"
+        );
+        for path in ["/page", "/s.css"] {
+            let head = last_head(path);
+            assert!(
+                head.contains("cache-control: no-cache") && head.contains("pragma: no-cache"),
+                "{path} without no-cache:\n{head}"
+            );
+            assert!(!head.contains("if-none-match"), "{path} sent a validator:\n{head}");
+        }
+
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        finished_url(&mut events).await;
+        assert_eq!(settle(3).await, (3, 3), "a reload with the cache disabled");
+        let head = last_head("/page");
+        assert!(!head.contains("if-none-match"), "a reload revalidated:\n{head}");
+
+        // Not in the cache before: only a store made with the cache disabled can answer it later.
+        let cold = format!("http://127.0.0.1:{port}/cold");
+        tab.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(asked("/cold"), 1, "the first load of /cold");
+
+        // The cache is the zone's; the toggle is the tab's.
+        let other = zone.tab_builder().create().await.expect("tab");
+        other.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(4).await, (3, 3), "another tab of the zone skipped the cache");
+        other.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            asked("/cold"),
+            1,
+            "a page loaded with the cache disabled was not stored"
+        );
+
+        tab.send(TabCommand::SetCacheDisabled { disabled: false })
+            .await
+            .expect("enable cache");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(4).await, (3, 3), "the cache was not used again once enabled");
+        tab.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(asked("/cold"), 1, "the cache was not used again once enabled");
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Session history end to end: two navigations push two entries, GoBack moves the cursor
     /// (announced immediately via HistoryChanged) and refetches the first page, GoForward
     /// returns to the second. Verifies the tree from the embedder's point of view only.

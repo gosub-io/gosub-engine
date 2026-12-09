@@ -196,6 +196,10 @@ pub(crate) enum IoCommand {
         tab_id: TabId,
         nav_id: crate::engine::types::NavigationId,
     },
+    /// The tab's requests from here on skip the HTTP cache, or use it again (see
+    /// [`TabCommand::SetCacheDisabled`]). Through the same queue as its fetches, so a request
+    /// sent after the command is held to it.
+    SetCacheDisabled { tab_id: TabId, disabled: bool },
     /// Ask IO to shut down a specific zone; replies when fully stopped.
     ShutdownZone {
         zone_id: ZoneId,
@@ -258,6 +262,16 @@ pub enum TabCommand {
     /// Reload current URL (with or without cache)
     Reload {
         ignore_cache: bool,
+    },
+    /// The developer tools' "Disable cache": while set, every request the tab makes skips the
+    /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
+    /// read from the cache and nothing is revalidated; responses are still stored, as in other
+    /// browsers. Holds across navigations until cleared or the tab closes. Off for a new tab.
+    ///
+    /// With a renderer process, a tab that loads the same URL again still shows the images that
+    /// page decoded before, without asking for them: the renderer keeps them per tab and URL.
+    SetCacheDisabled {
+        disabled: bool,
     },
     /// Cancel the current navigation
     CancelNavigation,

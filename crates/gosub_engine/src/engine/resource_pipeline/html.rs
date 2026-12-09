@@ -1008,7 +1008,8 @@ mod tests {
                     }
                     IoCommand::SetTopLevel { .. }
                     | IoCommand::StartNavigation { .. }
-                    | IoCommand::CommitDocument { .. } => { /* not used here */ }
+                    | IoCommand::CommitDocument { .. }
+                    | IoCommand::SetCacheDisabled { .. } => { /* not used here */ }
                     IoCommand::ShutdownZone { reply_tx, .. } => {
                         let _ = reply_tx.send(());
                     }
