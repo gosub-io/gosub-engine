@@ -170,9 +170,10 @@ scripts. The missing links today, in rough order of size:
 
 1. **DOM bindings** — nothing exposes the document to JS; there is no `document` object.
    This is the big one (and where `gosub_js_macros` earns its keep).
-2. **Engine integration** — the tab worker neither creates a runtime nor executes the
-   scripts the parser already collects; `document.write`-style parse reentrancy is
-   likewise unwired (see [html5.md](html5.md)).
+2. **Engine integration** - with `js` the engine runs a page's scripts (see
+   [Scripts in a tab](#scripts-in-a-tab)), but no `WebEventLoop` runs beside them, so
+   there are no timers or event listeners yet.
+   `document.write`-style parse reentrancy is unwired (see [html5.md](html5.md)).
 3. **API surface** — `console` is the only API bound from `gosub_js_api`; `fetch`, DOM events,
    and the rest of the platform follow the same pattern once bindings exist.
 
