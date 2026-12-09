@@ -484,8 +484,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     }
 
     /// An error by its stack, then its own enumerable properties as an object, as Node shows
-    /// it: `Error: m\n    at ... { code: 'E' }`. A `name`, `message` or `stack` property is left
-    /// out unless it is a string the stack does not hold.
+    /// it: `Error: m\n    at ... { code: 'E' }`. A `stack` property is left out, and a `name` or
+    /// `message` property unless it is a string the stack does not hold.
     fn error(
         &mut self,
         s: &mut R::Scope<'s>,
@@ -579,9 +579,10 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         Ok(Inspected::Object(entries, 0))
     }
 
-    /// The own enumerable properties of `object`. For an error, `stack` is its stack: a `name`,
-    /// `message` or `stack` property is left out unless it is a string the stack does not hold,
-    /// and one left out does not count against [`MAX_ENTRIES`] or the text.
+    /// The own enumerable properties of `object`. For an error, `stack` is its stack: a `stack`
+    /// property is left out without being read again, as Node does, and a `name` or `message`
+    /// property unless it is a string the stack does not hold. One left out does not count
+    /// against [`MAX_ENTRIES`] or the text.
     fn properties(
         &mut self,
         s: &mut R::Scope<'s>,
@@ -605,6 +606,11 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 s.to_string(key)
             })?
             .unwrap_or_default();
+            // the stack is shown already: its getter does not run again
+            if stack.is_some() && key == "stack" {
+                left_out += 1;
+                continue;
+            }
             // a row of `table` is read at a key only while the key is still its own, as Node
             // does: a getter read before it can have deleted it
             let own = !(self.table && depth == 1) || caught::<R, _>(s, |s| s.has_own(object, &key))?.unwrap_or(false);
@@ -614,8 +620,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 None
             };
             let shown = match stack {
-                // an error's `name`, `message` or `stack` only as a string its stack does not hold
-                Some(stack) if matches!(key.as_str(), "name" | "message" | "stack") => value
+                // an error's `name` or `message` only as a string its stack does not hold
+                Some(stack) if matches!(key.as_str(), "name" | "message") => value
                     .and_then(|value| s.as_string(value))
                     .is_some_and(|text| !stack.contains(s.string_text(text).as_str())),
                 _ => true,

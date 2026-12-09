@@ -833,6 +833,15 @@ fn check_console_dir<R: Runtime>() {
                e.self = e; console.dir(e); console.log(n) })()",
         );
         assert_eq!(error, ["[dir] Error: m { self: [Circular] }", "[log] 1"]);
+        // an enumerable `stack` is the stack shown: its getter is not read again for the key
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { let n = 0; const e = new Error('m'); \
+               Object.defineProperty(e, 'stack', { get() { n++; return 'Error: m' + n }, enumerable: true }); \
+               e.code = 1; console.dir(e); console.log(n) })()",
+        );
+        assert_eq!(error, ["[dir] Error: m1 { code: 1 }", "[log] 1"]);
         let error = printed::<R>(s, &lines, "console.dir(new Proxy(new Error('boom'), {}))");
         assert!(error[0].starts_with("[dir] Error: boom\n    at ") && !error[0].ends_with('}'), "{}", error[0]);
         let error = printed::<R>(
