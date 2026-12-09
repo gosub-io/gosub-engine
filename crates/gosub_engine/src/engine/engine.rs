@@ -9165,6 +9165,22 @@ mod tests {
     }
 
     #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_runaway_promise_job_of_a_script_that_threw_is_reported_as_terminated() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); missing()";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn scripts_run_and_answer_in_the_order_they_were_sent() {
         let (mut engine, mut events, tab) = script_tab(true).await;

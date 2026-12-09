@@ -2923,6 +2923,17 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             println!("page scripts, 24 commands and 2 runaway scripts ran in the renderer ({took:?} for the runaways)");
 
+            // A script that threw and whose promise jobs were ended: the ending is what
+            // comes back, so the page can tell it ran out of time.
+            run_script!("Promise.resolve().then(() => { for (;;) {} }); missing()");
+            match next!("the answer of a script that threw before its runaway promise jobs") {
+                Ok(line) if line == "error: script execution was terminated" => {}
+                other => {
+                    eprintln!("a script that threw before its runaway promise jobs: {other:?}");
+                    return 1;
+                }
+            }
+
             // The time limit covers a script and its promise jobs together: one that
             // spends two thirds of it leaves its jobs the last third, not a limit of
             // their own.
