@@ -4,8 +4,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position, PropertyFlags,
-    ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind, WellKnownSymbol,
+    Accessor, Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position,
+    PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    WellKnownSymbol,
 };
 use v8::Local;
 
@@ -417,6 +418,15 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         Ok(self.check(keys)?.into())
     }
 
+    fn symbol_keys(&mut self, object: Local<'s, v8::Object>) -> JsResult<Local<'s, v8::Object>> {
+        let args = v8::GetPropertyNamesArgs {
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_STRINGS,
+            ..Default::default()
+        };
+        let keys = object.get_own_property_names(&self.0, args);
+        Ok(self.check(keys)?.into())
+    }
+
     fn entries(
         &mut self,
         object: Local<'s, v8::Object>,
@@ -468,6 +478,31 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         key: Local<'s, v8::Value>,
     ) -> JsResult<Option<Local<'s, v8::Value>>> {
         self.descriptor_field(object, key, "value")
+    }
+
+    fn own_accessor(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<Option<Accessor>> {
+        let key = self.name(key)?;
+        let descriptor = object.get_own_property_descriptor(&self.0, key);
+        let Ok(descriptor) = Local::<v8::Object>::try_from(self.check(descriptor)?) else {
+            return Ok(None);
+        };
+        // own fields only, as in `descriptor_field`; an accessor's descriptor has both, an
+        // absent function as undefined
+        let mut has = |field: &str| -> JsResult<bool> {
+            let field = self.key(field)?;
+            let own = descriptor.has_own_property(&self.0, field.into());
+            if !self.check(own)? {
+                return Ok(false);
+            }
+            let value = descriptor.get(&self.0, field.into());
+            Ok(!self.check(value)?.is_undefined())
+        };
+        Ok(match (has("get")?, has("set")?) {
+            (true, true) => Some(Accessor::Both),
+            (true, false) => Some(Accessor::Getter),
+            (false, true) => Some(Accessor::Setter),
+            (false, false) => None,
+        })
     }
 
     fn is_own_enumerable(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<bool> {

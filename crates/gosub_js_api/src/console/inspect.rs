@@ -39,11 +39,12 @@ pub enum Inspected {
     Array(Vec<Inspected>, usize),
     /// The first own enumerable properties of an object, and how many more it has.
     Object(Vec<(String, Inspected)>, usize),
-    /// The first entries of a map, key and value, and how many more it has. Only `table`
-    /// walks a map into this; `dir` shows it by its size.
-    Map(Vec<(Inspected, Inspected)>, usize),
-    /// The first values of a set, and how many more it has. As [`Inspected::Map`].
-    Set(Vec<Inspected>, usize),
+    /// The first entries of a map, key and value, how many more it has, and its own enumerable
+    /// properties, which Node writes after the entries. Only `table` walks a map into this,
+    /// and only in a cell with its properties; `dir` shows it by its size.
+    Map(Vec<(Inspected, Inspected)>, usize, Vec<(String, Inspected)>),
+    /// The first values of a set, how many more it has, and its properties. As [`Inspected::Map`].
+    Set(Vec<Inspected>, usize, Vec<(String, Inspected)>),
     /// An array or object with what goes before it: its class (`Foo `, see [`prefix`]), or an
     /// error's stack.
     Prefixed(String, Box<Inspected>),
@@ -176,7 +177,7 @@ impl Inspected {
     /// the value. `None` for anything else.
     fn entries_table(&self) -> Option<String> {
         let (body, more, key): (Vec<Vec<String>>, usize, bool) = match self {
-            Inspected::Map(pairs, more) => {
+            Inspected::Map(pairs, more, _) => {
                 let body = pairs
                     .iter()
                     .enumerate()
@@ -184,7 +185,7 @@ impl Inspected {
                     .collect();
                 (body, *more, true)
             }
-            Inspected::Set(values, more) => {
+            Inspected::Set(values, more, _) => {
                 let body = values
                     .iter()
                     .enumerate()
@@ -395,13 +396,13 @@ impl fmt::Display for Inspected {
                 let properties = properties.iter().map(|(k, v)| Property(k, v).to_string());
                 entries(f, ('{', '}'), properties, *more)
             }
-            Inspected::Map(pairs, more) => {
+            Inspected::Map(pairs, more, properties) => {
                 let pairs = pairs.iter().map(|(k, v)| format!("{k} => {v}"));
-                entries(f, ('{', '}'), pairs, *more)
+                collection(f, pairs, *more, properties)
             }
-            Inspected::Set(values, more) => {
+            Inspected::Set(values, more, properties) => {
                 let values = values.iter().map(ToString::to_string);
-                entries(f, ('{', '}'), values, *more)
+                collection(f, values, *more, properties)
             }
             Inspected::Prefixed(prefix, inner) => write!(f, "{prefix}{inner}"),
             Inspected::Nested(name) => f.write_str(name),
@@ -441,6 +442,23 @@ fn entries(
     } else {
         write!(f, "{open} {} {close}", items.join(", "))
     }
+}
+
+/// The body of a map or set: `{ a, b, ... n more items, key: value }`, its own properties after
+/// its entries, as Node writes them.
+fn collection(
+    f: &mut fmt::Formatter<'_>,
+    items: impl Iterator<Item = String>,
+    more: usize,
+    properties: &[(String, Inspected)],
+) -> fmt::Result {
+    let mut items: Vec<String> = items.collect();
+    if more > 0 {
+        let s = if more == 1 { "" } else { "s" };
+        items.push(format!("... {more} more item{s}"));
+    }
+    items.extend(properties.iter().map(|(k, v)| Property(k, v).to_string()));
+    entries(f, ('{', '}'), items.into_iter(), 0)
 }
 
 /// `text` quoted as Node quotes it: in single quotes, in double or back quotes when it holds
@@ -799,6 +817,7 @@ mod tests {
         let map = Inspected::Map(
             vec![(string("a"), number(1)), (string("b"), object(&[("x", number(2))]))],
             0,
+            vec![],
         );
         let table = "\
 +-------------------+-----+----------+
@@ -810,7 +829,7 @@ mod tests {
         assert_eq!(map.table(None).unwrap(), table);
         // properties are ignored, as in Node
         assert_eq!(map.table(Some(&["x".to_owned()])).unwrap(), table);
-        let set = Inspected::Set(vec![string("p"), object(&[("y", number(3))])], 0);
+        let set = Inspected::Set(vec![string("p"), object(&[("y", number(3))])], 0, vec![]);
         assert_eq!(
             set.table(Some(&["y".to_owned()])).unwrap(),
             "\
@@ -822,7 +841,7 @@ mod tests {
 +-------------------+----------+"
         );
         assert_eq!(
-            Inspected::Map(vec![], 0).table(None).unwrap(),
+            Inspected::Map(vec![], 0, vec![]).table(None).unwrap(),
             "\
 +-------------------+-----+--------+
 | (iteration index) | Key | Values |
@@ -830,7 +849,7 @@ mod tests {
 +-------------------+-----+--------+"
         );
         assert_eq!(
-            Inspected::Set(vec![], 0).table(None).unwrap(),
+            Inspected::Set(vec![], 0, vec![]).table(None).unwrap(),
             "\
 +-------------------+--------+
 | (iteration index) | Values |
@@ -841,11 +860,11 @@ mod tests {
 
     #[test]
     fn a_map_or_set_table_counts_the_entries_it_leaves_out_and_stays_within_the_bound() {
-        let table = Inspected::Set(vec![number(1)], 2).table(None).unwrap();
+        let table = Inspected::Set(vec![number(1)], 2, vec![]).table(None).unwrap();
         assert!(table.ends_with("+\n... 2 more rows"), "{table}");
         // entries that each take two cells of MAX_CELL: they do not all fit
         let wide = Primitive("y".repeat(MAX_CELL));
-        let map = Inspected::Map(vec![(wide.clone(), wide); 200], 0);
+        let map = Inspected::Map(vec![(wide.clone(), wide); 200], 0, vec![]);
         let table = map.table(None).unwrap();
         assert!(table.len() <= MAX_CALL_TEXT, "{}", table.len());
         let lines: Vec<&str> = table.lines().collect();
@@ -853,7 +872,7 @@ mod tests {
         assert!(shown > 0 && shown < 200, "{shown}");
         assert_eq!(lines[lines.len() - 1], format!("... {} more rows", 200 - shown));
         // a key or value is one line in its cell
-        let map = Inspected::Map(vec![(string("a\nb"), string("c\td"))], 0);
+        let map = Inspected::Map(vec![(string("a\nb"), string("c\td"))], 0, vec![]);
         assert!(map
             .table(None)
             .unwrap()
@@ -864,15 +883,21 @@ mod tests {
     fn a_map_or_set_is_written_as_the_body_node_writes_after_its_class() {
         let cases = [
             (
-                Inspected::Map(vec![(string("a"), number(1)), (number(2), string("b"))], 0),
+                Inspected::Map(vec![(string("a"), number(1)), (number(2), string("b"))], 0, vec![]),
                 "{ 'a' => 1, 2 => 'b' }",
             ),
-            (Inspected::Map(vec![], 3), "{ ... 3 more items }"),
+            (Inspected::Map(vec![], 3, vec![]), "{ ... 3 more items }"),
             (
-                Inspected::Set(vec![string("p"), number(1)], 1),
+                Inspected::Set(vec![string("p"), number(1)], 1, vec![]),
                 "{ 'p', 1, ... 1 more item }",
             ),
-            (Inspected::Set(vec![], 0), "{}"),
+            (Inspected::Set(vec![], 0, vec![]), "{}"),
+            // its own properties after the entries, as Node writes them in a cell
+            (
+                Inspected::Map(vec![(number(1), number(2))], 1, vec![("p".to_owned(), number(3))]),
+                "{ 1 => 2, ... 1 more item, p: 3 }",
+            ),
+            (Inspected::Set(vec![], 0, vec![("p".to_owned(), number(3))]), "{ p: 3 }"),
         ];
         for (item, text) in cases {
             assert_eq!(item.to_string(), text);

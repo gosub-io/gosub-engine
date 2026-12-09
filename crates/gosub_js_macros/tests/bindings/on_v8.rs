@@ -744,6 +744,21 @@ fn check_console_dir<R: Runtime>() {
                   e: Object.defineProperty(Object.setPrototypeOf([1], null), Symbol.toStringTag, { value: 'Q' }) } } })",
                 "{ a: { b: { c: [Array: null prototype], d: [Array], e: [Array: null prototype] [Q] } } }",
             ),
+            // ... unless it is empty, with no keys, strings or symbols: that is written in full
+            (
+                "console.dir({ a: { b: { c: {}, d: [], e: new (class P {})(), f: Object.create(null) } } })",
+                "{ a: { b: { c: {}, d: [], e: P {}, f: [Object: null prototype] {} } } }",
+            ),
+            (
+                "console.dir({ a: { b: { g: { [Symbol()]: 1 }, h: new Array(3), i: Object.assign([], { [Symbol()]: 1 }), \
+                  j: Object.defineProperty({}, 'x', { value: 1 }) } } })",
+                "{ a: { b: { g: [Object], h: [Array], i: [Array], j: {} } } }",
+            ),
+            (
+                "console.dir({ a: { b: { k: { [Symbol.toStringTag]: 'T' }, t: Object.defineProperty({}, Symbol.toStringTag, { value: 'T' }), \
+                  m: new (class A extends Array {})(), n: Object.setPrototypeOf([], null), p: new Proxy({}, {}) } } })",
+                "{ a: { b: { k: [Object], t: Object [T] {}, m: A(0) [], n: [Array(0): null prototype] [], p: {} } } }",
+            ),
             // a class
             ("console.dir(class K extends Array {})", "[class K extends Array]"),
             ("console.dir(class {})", "[class (anonymous)]"),
@@ -1369,15 +1384,197 @@ fn check_console_table<R: Runtime>() {
 | 0                 | 1   | 2      |
 +-------------------+-----+--------+",
             ),
-            // a map that holds itself is a cell as `dir` shows a map below the data
+            // a map that holds itself is a cell with its entries, the map in it circular
             (
                 "(() => { const m = new Map(); m.set('self', m); console.table(m) })()",
                 "\
-+-------------------+--------+-----------+
-| (iteration index) | Key    | Values    |
-+-------------------+--------+-----------+
-| 0                 | 'self' | Map(1) {} |
-+-------------------+--------+-----------+",
++-------------------+--------+---------------------------------+
+| (iteration index) | Key    | Values                          |
++-------------------+--------+---------------------------------+
+| 0                 | 'self' | Map(1) { 'self' => [Circular] } |
++-------------------+--------+---------------------------------+",
+            ),
+            // a cell is written as Node writes it: an object of more than 2 keys by its class, a
+            // map or set with its entries, at most 3 elements or entries
+            (
+                "console.table([{ a: { x: 1, y: 2, z: 3 }, m: new Map([[1, 2]]), arr: [1, 2, 3, 4, 5] }])",
+                "\
++---------+----------+-------------------+-------------------------------+
+| (index) | a        | m                 | arr                           |
++---------+----------+-------------------+-------------------------------+
+| 0       | [Object] | Map(1) { 1 => 2 } | [ 1, 2, 3, ... 2 more items ] |
++---------+----------+-------------------+-------------------------------+",
+            ),
+            (
+                "console.table([{ o: { x: 1, y: { z: 1 } }, p: new (class P { constructor() { this.x = 1; this.y = 2; this.z = 3 } })(), \
+                   n: Object.assign(Object.create(null), { a: 1, b: 2, c: 3 }) }])",
+                "\
++---------+-----------------------+-----+--------------------------+
+| (index) | o                     | p   | n                        |
++---------+-----------------------+-----+--------------------------+
+| 0       | { x: 1, y: [Object] } | [P] | [Object: null prototype] |
++---------+-----------------------+-----+--------------------------+",
+            ),
+            (
+                "(() => { const p3 = o => Object.assign(o, { p: 1, q: 2, r: 3 }); \
+                   console.table([{ e: p3(new Error('m')), d: p3(new Date(0)), m: p3(new Map()), n: p3(new Number(5)) }]) })()",
+                "\
++---------+---------+--------+-------+----------+
+| (index) | e       | d      | m     | n        |
++---------+---------+--------+-------+----------+
+| 0       | [Error] | [Date] | [Map] | [Number] |
++---------+---------+--------+-------+----------+",
+            ),
+            (
+                "console.table([{ s: new Set([1, 2, 3, 4]), m: new Map([[{ a: 1 }, new Map([[2, 3]])], [2, new Map()]]), a: [1, 2, 3, 4] }])",
+                "\
++---------+-------------------------------------+----------------------------------------------+------------------------------+
+| (index) | s                                   | m                                            | a                            |
++---------+-------------------------------------+----------------------------------------------+------------------------------+
+| 0       | Set(4) { 1, 2, 3, ... 1 more item } | Map(2) { [Object] => [Map], 2 => Map(0) {} } | [ 1, 2, 3, ... 1 more item ] |
++---------+-------------------------------------+----------------------------------------------+------------------------------+",
+            ),
+            (
+                "(() => { class M extends Map {} const m = new M([[1, 2]]); m.set('self', m); console.table([{ m }]) })()",
+                "\
++---------+---------------------------------------------+
+| (index) | m                                           |
++---------+---------------------------------------------+
+| 0       | M(2) [Map] { 1 => 2, 'self' => [Circular] } |
++---------+---------------------------------------------+",
+            ),
+            (
+                "console.table([[{ x: 1, y: 2, z: 3 }]], ['0'])",
+                "\
++---------+----------+
+| (index) | 0        |
++---------+----------+
+| 0       | [Object] |
++---------+----------+",
+            ),
+            // an empty value inside a map or set in a cell is written in full, as below any depth
+            (
+                "console.table([{ c: new Map([[1, {}], [2, []], [3, { a: 1 }]]), s: new Set([new (class P {})(), Object.create(null)]) }])",
+                "\
++---------+--------------------------------------------+----------------------------------------------+
+| (index) | c                                          | s                                            |
++---------+--------------------------------------------+----------------------------------------------+
+| 0       | Map(3) { 1 => {}, 2 => [], 3 => [Object] } | Set(2) { P {}, [Object: null prototype] {} } |
++---------+--------------------------------------------+----------------------------------------------+",
+            ),
+            // a map or set in a cell shows its own properties after its entries
+            (
+                "console.table([{ c: Object.assign(new Map([[1, 1], [2, 2], [3, 3], [4, 4]]), { p: 1 }), \
+                   s: Object.assign(new Set(), { p: 1 }), \
+                   g: Object.defineProperty(new Map([[1, 2]]), 'g', { get() { console.log('ran') }, enumerable: true }), \
+                   y: new Map([[1, Object.assign(new Map(), { [Symbol('s')]: 1 })]]) }])",
+                "\
++---------+----------------------------------------------------------+-----------------+--------------------------------+-----------------------+
+| (index) | c                                                        | s               | g                              | y                     |
++---------+----------------------------------------------------------+-----------------+--------------------------------+-----------------------+
+| 0       | Map(4) { 1 => 1, 2 => 2, 3 => 3, ... 1 more item, p: 1 } | Set(0) { p: 1 } | Map(1) { 1 => 2, g: [Getter] } | Map(1) { 1 => [Map] } |
++---------+----------------------------------------------------------+-----------------+--------------------------------+-----------------------+",
+            ),
+            // a map or set is shown with the size it has after its tag was read
+            (
+                "(() => { const m = new Map([[1, 1], [2, 2], [3, 3], [4, 4]]); \
+                   Object.defineProperty(m, Symbol.toStringTag, { get() { m.clear(); return 'Map' } }); \
+                   const s = new Set([1, 2]); \
+                   Object.defineProperty(s, Symbol.toStringTag, { get() { s.add(3); s.add(4); return 'Set' } }); \
+                   console.table([{ m, s }]) })()",
+                "\
++---------+-----------+-------------------------------------+
+| (index) | m         | s                                   |
++---------+-----------+-------------------------------------+
+| 0       | Map(0) {} | Set(4) { 1, 2, 3, ... 1 more item } |
++---------+-----------+-------------------------------------+",
+            ),
+            // ... also below the cell, where it decides whether it is written in full
+            (
+                "(() => { const tagged = (c, f) => Object.defineProperty(c, Symbol.toStringTag, { get() { f(c); return 'Map' } }); \
+                   console.table([{ grown: new Map([[1, tagged(new Map(), m => m.set(1, 1))]]), \
+                     cleared: new Map([[1, tagged(new Map([[1, 1]]), m => m.clear())]]) }]) })()",
+                "\
++---------+-----------------------+---------------------------+
+| (index) | grown                 | cleared                   |
++---------+-----------------------+---------------------------+
+| 0       | Map(1) { 1 => [Map] } | Map(1) { 1 => Map(0) {} } |
++---------+-----------------------+---------------------------+",
+            ),
+            // an empty map or set is written in full below the cell, unless it has keys
+            (
+                "console.table([{ c: new Set([Object.assign(new Set(), { p: 1 })]), \
+                   m: new Map([[1, Object.assign(new Map(), { p: 1 })], [2, new Map()]]), o: { a: Object.assign(new Map(), { p: 1 }) } }])",
+                "\
++---------+------------------+---------------------------------------+--------------+
+| (index) | c                | m                                     | o            |
++---------+------------------+---------------------------------------+--------------+
+| 0       | Set(1) { [Set] } | Map(2) { 1 => [Map], 2 => Map(0) {} } | { a: [Map] } |
++---------+------------------+---------------------------------------+--------------+",
+            ),
+            // the keys of a cell are counted through a proxy, traps and all, as Node counts
+            // them; where that throws, those of its target are
+            (
+                "console.table([{ more: new Proxy({ x: 1 }, { ownKeys() { return ['x', 'y', 'z'] }, \
+                     getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true } } }), \
+                   fewer: new Proxy({ x: 1, y: 2, z: 3 }, { ownKeys() { return [] } }), \
+                   throws: new Proxy({ x: 1, y: 2, z: 3 }, { ownKeys() { throw new Error('keys') } }) }])",
+                "\
++---------+----------+----------------------+----------+
+| (index) | more     | fewer                | throws   |
++---------+----------+----------------------+----------+
+| 0       | [Object] | { x: 1, y: 2, z: 3 } | [Object] |
++---------+----------+----------------------+----------+",
+            ),
+            // an accessor in a cell is shown by what it has, its getter not run (the getter of a
+            // row's own key runs, see above)
+            (
+                "console.table([{ g: { get g() { console.log('ran') } }, s: { set s(v) {} }, \
+                   b: { get b() { console.log('ran') }, set b(v) {} }, \
+                   a: Object.defineProperty([1], 0, { get() { console.log('ran') }, enumerable: true }) }])",
+                "\
++---------+-----------------+-----------------+------------------------+--------------+
+| (index) | g               | s               | b                      | a            |
++---------+-----------------+-----------------+------------------------+--------------+
+| 0       | { g: [Getter] } | { s: [Setter] } | { b: [Getter/Setter] } | [ [Getter] ] |
++---------+-----------------+-----------------+------------------------+--------------+",
+            ),
+            // an error's `message` that is an accessor is read to compare it with the stack, as
+            // Node does, and shown as an accessor
+            (
+                "(() => { const e = new Error('m'); e.stack = 'Error: m'; \
+                   Object.defineProperty(e, 'message', { get() { return 'zzz' }, enumerable: true }); \
+                   Object.defineProperty(e, 'name', { get() { return 'Error' }, enumerable: true }); \
+                   console.table([{ c: e }]) })()",
+                "\
++---------+--------------------------------+
+| (index) | c                              |
++---------+--------------------------------+
+| 0       | Error: m { message: [Getter] } |
++---------+--------------------------------+",
+            ),
+            // the key and value of a map or set are cells too
+            (
+                "console.table(new Map([[{ x: 1, y: 2, z: 3 }, [1, 2, 3, 4, 5]], ['k', new Map([[1, 2]])], \
+                   ['g', { get g() { console.log('ran') } }]]))",
+                "\
++-------------------+----------+-------------------------------+
+| (iteration index) | Key      | Values                        |
++-------------------+----------+-------------------------------+
+| 0                 | [Object] | [ 1, 2, 3, ... 2 more items ] |
+| 1                 | 'k'      | Map(1) { 1 => 2 }             |
+| 2                 | 'g'      | { g: [Getter] }               |
++-------------------+----------+-------------------------------+",
+            ),
+            (
+                "console.table(new Set([{ x: 1, y: 2, z: 3 }, new Set([1, 2, 3, 4])]))",
+                "\
++-------------------+-------------------------------------+
+| (iteration index) | Values                              |
++-------------------+-------------------------------------+
+| 0                 | [Object]                            |
+| 1                 | Set(4) { 1, 2, 3, ... 1 more item } |
++-------------------+-------------------------------------+",
             ),
             // the entries are read without the page's methods: the built-in ones, also where a
             // page replaced them

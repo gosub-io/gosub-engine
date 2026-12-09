@@ -253,6 +253,9 @@ pub trait Scope<'s, R: Runtime> {
     /// `Object.keys(object)`: an array of its own enumerable string keys. A proxy's traps
     /// run, so it can throw.
     fn keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
+    /// An array of `object`'s own enumerable symbol keys, as `Object.getOwnPropertySymbols`
+    /// filtered by `propertyIsEnumerable` gives them. A proxy's traps run, so it can throw.
+    fn symbol_keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
     /// The first `max` entries of a map or set, in insertion order, as the built-in
     /// `entries` gives them: key and value for a map, the value twice for a set. Empty for
     /// any other object, a proxy for a map included. Never runs JS: the object's own
@@ -268,6 +271,11 @@ pub trait Scope<'s, R: Runtime> {
     /// [`has_own_key`](Scope::has_own_key)); `None` when it has none, or has an accessor there,
     /// whose getter does not run. A proxy's trap runs, so it can throw.
     fn own_value(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<Option<R::Value<'s>>>;
+    /// What `object`'s own accessor property `key` has (`key` as in
+    /// [`has_own_key`](Scope::has_own_key)); `None` for a data property, no property, or an
+    /// accessor with neither a getter nor a setter. No getter runs. A proxy's trap runs, so it
+    /// can throw.
+    fn own_accessor(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<Option<Accessor>>;
     /// `Object.prototype.propertyIsEnumerable.call(object, key)`: whether `object` has an own
     /// enumerable property `key` (`key` as in [`has_own_key`](Scope::has_own_key)). A proxy's
     /// trap runs, so it can throw.
@@ -461,6 +469,15 @@ pub trait Scope<'s, R: Runtime> {
     fn promise(&mut self, resolver: R::Resolver<'s>) -> R::Promise<'s>;
     fn resolve(&mut self, resolver: R::Resolver<'s>, value: R::Value<'s>) -> JsResult<()>;
     fn reject(&mut self, resolver: R::Resolver<'s>, reason: R::Value<'s>) -> JsResult<()>;
+}
+
+/// The functions of an accessor property, as [`Scope::own_accessor`] finds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accessor {
+    Getter,
+    Setter,
+    /// A getter and a setter.
+    Both,
 }
 
 /// The attributes of a property made with [`Scope::define`].

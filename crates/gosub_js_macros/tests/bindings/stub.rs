@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
-    ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime,
-    Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind, WellKnownSymbol,
+    class_info, Accessor, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace,
+    NativeFn, ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root,
+    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind, WellKnownSymbol,
 };
 
 pub struct Stub;
@@ -402,6 +402,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         self.new_array(&[])
     }
 
+    fn symbol_keys(&mut self, _object: Val) -> JsResult<Val> {
+        self.new_array(&[])
+    }
+
     fn entries(&mut self, _object: Val, _max: usize) -> JsResult<Vec<(Val, Val)>> {
         // no object here is a map or set
         Ok(Vec::new())
@@ -416,6 +420,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
     }
 
     fn own_value(&mut self, _object: Val, _key: Val) -> JsResult<Option<Val>> {
+        Ok(None)
+    }
+
+    fn own_accessor(&mut self, _object: Val, _key: Val) -> JsResult<Option<Accessor>> {
         Ok(None)
     }
 

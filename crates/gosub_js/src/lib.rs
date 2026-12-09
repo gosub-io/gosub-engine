@@ -43,7 +43,7 @@ pub use fast::{FastPath, FastType};
 pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer};
 pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};
-pub use runtime::{ObjectClass, PropertyFlags, Realm, Runtime, Scope, ValueKind, WellKnownSymbol};
+pub use runtime::{Accessor, ObjectClass, PropertyFlags, Realm, Runtime, Scope, ValueKind, WellKnownSymbol};
 
 #[cfg(test)]
 mod tests;

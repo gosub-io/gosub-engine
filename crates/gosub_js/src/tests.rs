@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
-    Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
-    PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
-    Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
+    Accessor, Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass,
+    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin,
+    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
 };
 use crate::{FromJs, IntoJs};
 
@@ -249,6 +249,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn keys(&mut self, _: Handle) -> JsResult<Handle> {
         unused!()
     }
+    fn symbol_keys(&mut self, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
     fn entries(&mut self, _: Handle, _: usize) -> JsResult<Vec<(Handle, Handle)>> {
         unused!()
     }
@@ -259,6 +262,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn own_value(&mut self, _: Handle, _: Handle) -> JsResult<Option<Handle>> {
+        unused!()
+    }
+    fn own_accessor(&mut self, _: Handle, _: Handle) -> JsResult<Option<Accessor>> {
         unused!()
     }
     fn is_own_enumerable(&mut self, _: Handle, _: Handle) -> JsResult<bool> {

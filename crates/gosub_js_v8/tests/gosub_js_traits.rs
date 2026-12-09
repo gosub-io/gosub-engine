@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs, IndexedProps, IntoJs,
-    JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions,
-    ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, TracedList, TracedMap,
-    ValueKind, WellKnownSymbol,
+    class_info, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs,
+    IndexedProps, IntoJs, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions,
+    Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced,
+    TracedList, TracedMap, ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -763,6 +763,58 @@ fn check_objects<R: Runtime>() {
         }
         check!(s, "!ran");
         eval::<R>(s, "delete Object.prototype.value");
+
+        // symbol_keys: own enumerable symbol keys only
+        let symbols = eval::<R>(
+            s,
+            "globalThis.own = Symbol('own'); Object.defineProperty(Object.assign(Object.create({ [Symbol('up')]: 1 }), \
+               { a: 1, [own]: 2 }), Symbol('hidden'), { value: 3 })",
+        );
+        let symbols = s.as_object(symbols).unwrap();
+        let keys = s.symbol_keys(symbols).unwrap();
+        let length = s.get(keys, "length").unwrap();
+        assert_eq!(s.number_value(length), Some(1.0));
+        let first = s.get_index(keys, 0).unwrap();
+        let own = eval::<R>(s, "own");
+        assert!(s.strict_equals(first, own));
+        let plain = eval::<R>(s, "({ a: 1 })");
+        let plain = s.as_object(plain).unwrap();
+        let keys = s.symbol_keys(plain).unwrap();
+        let length = s.get(keys, "length").unwrap();
+        assert_eq!(s.number_value(length), Some(0.0));
+
+        // own_accessor: what an own accessor has; no getter runs, nothing inherited, and a
+        // descriptor's inherited `get` does not count
+        let held = eval::<R>(
+            s,
+            "Object.defineProperties(Object.create({ get up() { ran = true } }), { d: { value: 7 }, \
+               g: { get() { ran = true } }, s: { set(v) {} }, b: { get() { ran = true }, set(v) {} }, \
+               n: { get: undefined }, [Symbol.iterator]: { get() { ran = true } } })",
+        );
+        let held = s.as_object(held).unwrap();
+        eval::<R>(s, "Object.prototype.get = () => 1");
+        let cases = [
+            ("g", Some(Accessor::Getter)),
+            ("s", Some(Accessor::Setter)),
+            ("b", Some(Accessor::Both)),
+            ("n", None),
+            ("d", None),
+            ("up", None),
+            ("missing", None),
+        ];
+        for (name, accessor) in cases {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.own_accessor(held, key.into()).unwrap(), accessor, "{name}");
+        }
+        let iterator = s.symbol(WellKnownSymbol::Iterator);
+        assert_eq!(s.own_accessor(held, iterator).unwrap(), Some(Accessor::Getter));
+        check!(s, "!ran");
+        eval::<R>(s, "delete Object.prototype.get");
+        let key = s.string("a").unwrap();
+        assert!(matches!(
+            s.try_catch(|s| s.own_accessor(trapped, key.into())),
+            Err(Caught::Exception { .. })
+        ));
 
         // is_class_constructor: by the source text, which no toString a page sets changes
         let cases = [
