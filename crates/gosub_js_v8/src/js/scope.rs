@@ -133,6 +133,40 @@ impl<'s> V8Scope<'s> {
         }
     }
 
+    /// `key` as a property key: a string or symbol as it is, anything else converted to a
+    /// string.
+    fn name(&mut self, key: Local<'s, v8::Value>) -> JsResult<Local<'s, v8::Name>> {
+        if let Ok(key) = Local::<v8::Name>::try_from(key) {
+            return Ok(key);
+        }
+        let key = key.to_string(&self.0);
+        Ok(self.check(key)?.into())
+    }
+
+    /// The field `field` of the descriptor of `object`'s own property `key`; `None` when there
+    /// is no such property or its descriptor has no such field.
+    fn descriptor_field(
+        &mut self,
+        object: Local<'s, v8::Object>,
+        key: Local<'s, v8::Value>,
+        field: &str,
+    ) -> JsResult<Option<Local<'s, v8::Value>>> {
+        let key = self.name(key)?;
+        let descriptor = object.get_own_property_descriptor(&self.0, key);
+        let Ok(descriptor) = Local::<v8::Object>::try_from(self.check(descriptor)?) else {
+            return Ok(None);
+        };
+        // a descriptor V8 makes is a plain object with the fields as own properties: what it
+        // inherits (from `Object.prototype`, which a page can change) is not looked at
+        let field = self.key(field)?;
+        let has = descriptor.has_own_property(&self.0, field.into());
+        if !self.check(has)? {
+            return Ok(None);
+        }
+        let value = descriptor.get(&self.0, field.into());
+        self.check(value).map(Some)
+    }
+
     /// `Reflect.set(object, key, value)`, which says when the assignment failed.
     /// `Object::Set` succeeds where sloppy-mode code would, which is not what `set` promises.
     fn assign(
@@ -277,6 +311,27 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         }
     }
 
+    fn proxy_target(&mut self, object: Local<'s, v8::Object>) -> Option<Local<'s, v8::Value>> {
+        let proxy = Local::<v8::Proxy>::try_from(object).ok()?;
+        Some(proxy.get_target(&self.0))
+    }
+
+    fn prototype(&mut self, object: Local<'s, v8::Object>) -> Option<Local<'s, v8::Object>> {
+        // `GetPrototypeV2` reads the prototype slot: a proxy's is null, no trap runs
+        object.get_prototype(&self.0)?.try_into().ok()
+    }
+
+    fn is_class_constructor(&mut self, function: Local<'s, v8::Function>) -> bool {
+        // `ToDetailString` gives a function's source as `Function.prototype.toString` does,
+        // without calling anything a page can replace. It keeps only the first 111 and the last
+        // 2 characters of a source over 128, so a class whose head runs past that is no class
+        // here (Node reads the whole source)
+        let Some(source) = function.to_detail_string(&self.0) else {
+            return false;
+        };
+        is_class_source(&source.to_rust_string_lossy(&self.0))
+    }
+
     fn to_boolean(&mut self, value: Local<'s, v8::Value>) -> bool {
         value.boolean_value(&self.0)
     }
@@ -311,6 +366,13 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         context.global(&self.0)
     }
 
+    fn symbol(&mut self, symbol: WellKnownSymbol) -> Local<'s, v8::Value> {
+        match symbol {
+            WellKnownSymbol::Iterator => v8::Symbol::get_iterator(&self.0).into(),
+            WellKnownSymbol::ToStringTag => v8::Symbol::get_to_string_tag(&self.0).into(),
+        }
+    }
+
     fn new_object(&mut self) -> JsResult<Local<'s, v8::Object>> {
         Ok(v8::Object::new(&self.0))
     }
@@ -326,10 +388,8 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn get_symbol(&mut self, object: Local<'s, v8::Object>, symbol: WellKnownSymbol) -> JsResult<Local<'s, v8::Value>> {
-        let key = match symbol {
-            WellKnownSymbol::Iterator => v8::Symbol::get_iterator(&self.0),
-        };
-        let value = object.get(&self.0, key.into());
+        let key = self.symbol(symbol);
+        let value = object.get(&self.0, key);
         self.check(value)
     }
 
@@ -355,6 +415,31 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         };
         let keys = object.get_own_property_names(&self.0, args);
         Ok(self.check(keys)?.into())
+    }
+
+    fn get_key(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<Local<'s, v8::Value>> {
+        let key = self.name(key)?;
+        let value = object.get(&self.0, key.into());
+        self.check(value)
+    }
+
+    fn has_own_key(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<bool> {
+        let key = self.name(key)?;
+        let has = object.has_own_property(&self.0, key);
+        self.check(has)
+    }
+
+    fn own_value(
+        &mut self,
+        object: Local<'s, v8::Object>,
+        key: Local<'s, v8::Value>,
+    ) -> JsResult<Option<Local<'s, v8::Value>>> {
+        self.descriptor_field(object, key, "value")
+    }
+
+    fn is_own_enumerable(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<bool> {
+        let enumerable = self.descriptor_field(object, key, "enumerable")?;
+        Ok(enumerable.is_some_and(|enumerable| enumerable.is_true()))
     }
 
     fn has(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
@@ -657,4 +742,56 @@ pub(crate) fn attributes(flags: PropertyFlags) -> v8::PropertyAttribute {
         attributes = attributes | v8::PropertyAttribute::DONT_DELETE;
     }
     attributes
+}
+
+/// Whether `source`, a function's source text, is a class: Node's test in `util.inspect`. It
+/// starts with the word `class` and its head (up to the first `{`) has no `(`, or has one only
+/// in a comment, as in `class /* (x) */ K {}`. Node takes any start `class` for the word, so an
+/// arrow function `classy => {}` passes its test; here the keyword has to be followed by what
+/// can follow it in a class: white space, a comment or the body.
+fn is_class_source(source: &str) -> bool {
+    let Some(body) = source.strip_prefix("class").and_then(|rest| rest.strip_suffix('}')) else {
+        return false;
+    };
+    if !body.starts_with(|c: char| is_js_whitespace(c) || c == '{' || c == '/') {
+        return false;
+    }
+    let Some(brace) = body.find('{') else {
+        return false;
+    };
+    if !body[..brace].contains('(') {
+        return true;
+    }
+    let body = without_comments(body);
+    body.starts_with(is_js_whitespace) && body.find('{').is_some_and(|brace| !body[..brace].contains('('))
+}
+
+/// White space or a line end in JS: U+FEFF is one there but not in Rust.
+fn is_js_whitespace(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// `text` without its `// ...` line and `/* ... */` block comments. Strings are not looked at,
+/// as in Node's test.
+fn without_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("//").into_iter().chain(rest.find("/*")).min() {
+        out.push_str(&rest[..start]);
+        let end = if rest[start..].starts_with("//") {
+            rest[start..].find('\n').map(|end| start + end + 1)
+        } else {
+            rest[start + 2..].find("*/").map(|end| start + 2 + end + 2)
+        };
+        match end {
+            Some(end) => rest = &rest[end..],
+            None => {
+                // an unclosed comment is kept, as Node's regular expression does not match it
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }

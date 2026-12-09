@@ -621,6 +621,141 @@ fn check_objects<R: Runtime>() {
         let invalid = eval::<R>(s, "new Date(NaN)");
         let invalid = s.as_object(invalid).unwrap();
         assert!(matches!(s.class(invalid), ObjectClass::Date(time) if time.is_nan()));
+
+        // proxy_target and prototype: no trap runs
+        let target = eval::<R>(s, "globalThis.target = {}");
+        let proxy = eval::<R>(
+            s,
+            "globalThis.trapped = 0; new Proxy(target, { getPrototypeOf() { trapped++; return null } })",
+        );
+        let proxy = s.as_object(proxy).unwrap();
+        let got = s.proxy_target(proxy).unwrap();
+        assert!(s.strict_equals(got, target));
+        assert!(s.prototype(proxy).is_none());
+        let target = s.as_object(target).unwrap();
+        assert!(s.proxy_target(target).is_none());
+        let prototype = s.prototype(target).unwrap();
+        put::<R>(s, "proto", prototype.into());
+        check!(s, "proto === Object.prototype && trapped === 0");
+        let revoked = eval::<R>(s, "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy })()");
+        let revoked = s.as_object(revoked).unwrap();
+        let got = s.proxy_target(revoked).unwrap();
+        assert_eq!(s.kind(got), ValueKind::Null);
+        let bare = eval::<R>(s, "Object.create(null)");
+        let bare = s.as_object(bare).unwrap();
+        assert!(s.prototype(bare).is_none());
+
+        // symbol and get_key: a symbol key, getters run
+        let tag = s.symbol(WellKnownSymbol::ToStringTag);
+        put::<R>(s, "tag", tag);
+        check!(s, "tag === Symbol.toStringTag");
+        let math = eval::<R>(s, "Math");
+        let math = s.as_object(math).unwrap();
+        let got = s.get_key(math, tag).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "Math");
+        let getter = eval::<R>(s, "({ get [Symbol.toStringTag]() { return 'G' }, 1: 'one' })");
+        let getter = s.as_object(getter).unwrap();
+        let got = s.get_key(getter, tag).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "G");
+        let one = s.number(1.0);
+        let got = s.get_key(getter, one).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "one");
+
+        // has_own_key: own properties only, enumerable or not, symbols too; a proxy's trap runs
+        let owner = eval::<R>(
+            s,
+            "Object.defineProperty(Object.create({ inherited: 1 }), 'hidden', { value: 1 })",
+        );
+        let owner = s.as_object(owner).unwrap();
+        for (name, own) in [("hidden", true), ("inherited", false), ("missing", false)] {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.has_own_key(owner, key.into()).unwrap(), own, "{name}");
+        }
+        assert!(s.has_own_key(math, tag).unwrap());
+        let array = eval::<R>(s, "[5]");
+        let array = s.as_object(array).unwrap();
+        let zero = s.number(0.0);
+        assert!(s.has_own_key(array, zero).unwrap() && !s.has_own_key(array, one).unwrap());
+        let trapped = eval::<R>(
+            s,
+            "new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('own') } })",
+        );
+        let trapped = s.as_object(trapped).unwrap();
+        let key = s.string("a").unwrap();
+        assert!(matches!(
+            s.try_catch(|s| s.has_own_key(trapped, key.into())),
+            Err(Caught::Exception { .. })
+        ));
+
+        // is_own_enumerable: own and enumerable only
+        let tagged = eval::<R>(
+            s,
+            "Object.defineProperty(Object.create({ up: 1, [Symbol.toStringTag]: 'U' }), 'hidden', { value: 1 })",
+        );
+        let tagged = s.as_object(tagged).unwrap();
+        for (name, enumerable) in [("hidden", false), ("up", false), ("missing", false)] {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.is_own_enumerable(tagged, key.into()).unwrap(), enumerable, "{name}");
+        }
+        assert!(!s.is_own_enumerable(tagged, tag).unwrap());
+        let own = eval::<R>(s, "({ a: 1, [Symbol.toStringTag]: 'T' })");
+        let own = s.as_object(own).unwrap();
+        assert!(s.is_own_enumerable(own, tag).unwrap() && !s.is_own_enumerable(math, tag).unwrap());
+        let key = s.string("a").unwrap();
+        assert!(s.is_own_enumerable(own, key.into()).unwrap());
+
+        // own_value: an own data property's value; no getter runs, nothing inherited
+        let held = eval::<R>(
+            s,
+            "globalThis.ran = false; Object.defineProperties(Object.create({ up: 1 }), { d: { value: 7 }, \
+               g: { get() { ran = true; return 1 } } })",
+        );
+        let held = s.as_object(held).unwrap();
+        // a descriptor of g inherits this; it is no data property
+        eval::<R>(s, "Object.prototype.value = 'inherited'");
+        let key = s.string("d").unwrap();
+        let got = s.own_value(held, key.into()).unwrap().unwrap();
+        assert_eq!(s.number_value(got), Some(7.0));
+        for name in ["g", "up", "missing"] {
+            let key = s.string(name).unwrap();
+            assert!(s.own_value(held, key.into()).unwrap().is_none(), "{name}");
+        }
+        check!(s, "!ran");
+        eval::<R>(s, "delete Object.prototype.value");
+
+        // is_class_constructor: by the source text, which no toString a page sets changes
+        let cases = [
+            ("(class K {})", true),
+            ("(class extends Array {})", true),
+            ("(class K { static toString() { return 'function () {}' } })", true),
+            ("(class /* ( */ K {})", true),
+            ("(class K { m() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] } })", true),
+            ("(function classy() {})", false),
+            ("(classy => {})", false),
+            ("(class_ => ({}))", false),
+            ("(class$ => {})", false),
+            ("(class1 => {})", false),
+            ("(async classes => {})", false),
+            ("({ class() {} }).class", false),
+            ("({ class /* c */ () {} }).class", false),
+            ("(class\u{feff}/* ( */ K {})", true),
+            // a combining mark, a connector and a joiner continue an identifier
+            ("(class\u{301} => {})", false),
+            ("(class\u{203f}x => {})", false),
+            ("(class\u{200d} => {})", false),
+            ("(class{})", true),
+            ("(class\nK {})", true),
+            ("(class/**/K {})", true),
+            ("(class\u{feff}K {})", true),
+            ("(() => 1)", false),
+            ("Array", false),
+            ("(class K {}).bind(null)", false),
+        ];
+        for (code, class) in cases {
+            let value = eval::<R>(s, code);
+            let function = s.as_function(value).unwrap();
+            assert_eq!(s.is_class_constructor(function), class, "{code}");
+        }
     });
 }
 

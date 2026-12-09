@@ -17,14 +17,15 @@
 //! `properties` is a `sequence<DOMString>` and throws as WebIDL says.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{convert, Caught, DomString, JsResult, ObjectClass, Runtime, Scope, Thrown, ValueKind};
+use gosub_js::{
+    convert, Caught, DomString, JsResult, ObjectClass, Root, Runtime, Scope, Thrown, ValueKind, WellKnownSymbol,
+};
 use gosub_js_macros::{namespace, Trace};
 
-use super::inspect::date;
+use super::inspect::{date, prefix, MAX_CELL};
 use super::{Console, Inspected, LogLevel, Printer, DEPTH, MAX_ENTRIES};
 
 /// The most text one console call passes on, in bytes, [`CUT`] included, each argument
@@ -109,7 +110,7 @@ fn length<'s, R: Runtime>(s: &mut R::Scope<'s>, array: R::Object<'s>) -> JsResul
 
 /// `value` as `dir` shows it, walked down to [`DEPTH`], at most
 /// [`MAX_ENTRIES`] per array or object, and up to [`MAX_CALL_TEXT`] of text in all.
-/// Getters and proxy traps run.
+/// Getters run; a proxy is shown as its target, and its traps do not run.
 fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Inspected> {
     let mut walk = Walk::<R> {
         ancestors: Vec::new(),
@@ -123,31 +124,142 @@ fn inspect<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResul
 /// `value` as `table` shows it: as [`inspect`], but the rows of an array, and the cells of a
 /// row that is an array, are its own enumerable keys, as Node's `console.table` reads them (so
 /// a hole is no row and no cell, and a named property is one). A row that is a built-in or a
-/// function is read by its keys too. With `columns`, a row (an entry of `value`) is read only
-/// at the keys in `columns` that are its own, enumerable or not, as Node does: the keys
-/// `table` leaves out are not walked at all, and neither is a key that was cut.
+/// function is read by its keys too. With `columns`, a row (an entry of `value`) is read by
+/// those keys: only its own properties of those keys are shown, and the others are not read.
 fn inspect_only<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: R::Value<'s>,
-    columns: Option<&Columns>,
+    columns: Option<&Columns<'s, R>>,
 ) -> JsResult<Inspected> {
     let mut walk = Walk::<R> {
         ancestors: Vec::new(),
         left: MAX_CALL_TEXT,
         table: true,
-        columns: columns.map(|columns| {
-            let mut seen = HashSet::new();
-            columns
-                .keys
-                .iter()
-                .zip(&columns.cut)
-                .filter(|&(_, &cut)| !cut)
-                .map(|(column, _)| column.as_str())
-                .filter(|&column| seen.insert(column))
-                .collect()
-        }),
+        columns,
     };
     walk.value(s, value, 0)
+}
+
+/// `value`, or the target of the proxy it is, followed down to one that is no proxy; `None`
+/// for a revoked proxy. No trap runs, as in Node's `util.inspect`.
+fn unproxied<'s, R: Runtime>(s: &mut R::Scope<'s>, mut value: R::Value<'s>) -> Option<R::Value<'s>> {
+    while let Some(target) = s.as_object(value).and_then(|object| s.proxy_target(object)) {
+        // a revoked proxy has a null target
+        if s.kind(target) == ValueKind::Null {
+            return None;
+        }
+        value = target;
+    }
+    Some(value)
+}
+
+/// The `name` of `object` as text, as Node writes it: `String(name)`, but empty for
+/// undefined and where reading or converting it throws.
+fn name_of<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>) -> JsResult<String> {
+    let Some(name) = caught::<R, _>(s, |s| s.get(object, "name"))? else {
+        return Ok(String::new());
+    };
+    if s.kind(name) == ValueKind::Undefined {
+        return Ok(String::new());
+    }
+    Ok(name_text::<R>(s, name)?.unwrap_or_default())
+}
+
+/// `String(name)`; `None` where that throws.
+fn name_text<'s, R: Runtime>(s: &mut R::Scope<'s>, name: R::Value<'s>) -> JsResult<Option<String>> {
+    match s.kind(name) {
+        ValueKind::String => Ok(s.as_string(name).map(|name| s.string_text(name))),
+        // `String(symbol)` is its description, which `text` writes
+        ValueKind::Symbol => text::<R>(s, name).map(Some),
+        _ => caught::<R, _>(s, |s| s.to_string(name)),
+    }
+}
+
+/// The name of the class of `object` as Node's `util.inspect` finds it: up the prototype chain
+/// from `object`, the first own `constructor` data property that is a function with a name
+/// and whose `prototype` is on the chain of `object` (Node asks `instanceof`, without
+/// `Symbol.hasInstance`). `None` when there is none and the prototype of `object` is null.
+/// `fallback` when none is found otherwise: the chain is followed at most [`MAX_ENTRIES`]
+/// levels, and not past a proxy, whose traps would run.
+fn constructor_name<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    object: R::Object<'s>,
+    fallback: &str,
+) -> JsResult<Option<String>> {
+    let mut chain = vec![object];
+    let mut ends_in_null = false;
+    while let Some(&last) = chain.last() {
+        if chain.len() == MAX_ENTRIES || s.proxy_target(last).is_some() {
+            break;
+        }
+        match s.prototype(last) {
+            Some(prototype) => chain.push(prototype),
+            None => {
+                ends_in_null = true;
+                break;
+            }
+        }
+    }
+
+    let key: R::Value<'s> = s.string("constructor")?.into();
+    for &current in &chain {
+        if s.proxy_target(current).is_some() {
+            break;
+        }
+        let name = caught::<R, _>(s, |s| {
+            // a getter does not count, as in Node (`Iterator.prototype` has one)
+            let Some(constructor) = s.own_value(current, key)?.and_then(|value| s.as_function(value)) else {
+                return Ok(None);
+            };
+            let prototype = s.get(constructor.into(), "prototype")?;
+            if !chain[1..]
+                .iter()
+                .any(|&on_chain| s.strict_equals(on_chain.into(), prototype))
+            {
+                return Ok(None);
+            }
+            s.get(constructor.into(), "name").map(Some)
+        })?
+        .flatten();
+        let Some(name) = name else {
+            continue;
+        };
+        // Node skips an empty name, and writes any other as `String(name)`; one whose
+        // conversion throws is taken as none
+        match name_text::<R>(s, name)? {
+            Some(name) if !name.is_empty() => return Ok(Some(name)),
+            _ => continue,
+        }
+    }
+    if ends_in_null && chain.len() == 1 {
+        return Ok(None);
+    }
+    Ok(Some(fallback.to_owned()))
+}
+
+/// `object[Symbol.toStringTag]` when it is a string and no own enumerable property (Node
+/// shows that one as a key); empty otherwise and where reading it throws.
+fn tag<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>) -> JsResult<String> {
+    let key = s.symbol(WellKnownSymbol::ToStringTag);
+    Ok(caught::<R, _>(s, |s| {
+        let tag = s.get_key(object, key)?;
+        let Some(tag) = s.as_string(tag).map(|tag| s.string_text(tag)) else {
+            return Ok(None);
+        };
+        if !tag.is_empty() && s.is_own_enumerable(object, key)? {
+            return Ok(None);
+        }
+        Ok(Some(tag))
+    })?
+    .flatten()
+    .unwrap_or_default())
+}
+
+/// The columns `table`'s `properties` gives, each key once: as a JS string, the key a row is
+/// read by, and as text, which heads its column.
+struct Columns<'s, R: Runtime> {
+    keys: Vec<R::Value<'s>>,
+    texts: Vec<String>,
 }
 
 struct Walk<'c, 's, R: Runtime> {
@@ -158,12 +270,26 @@ struct Walk<'c, 's, R: Runtime> {
     /// Whether the value is walked for `table`: the rows of an array, and the cells of a row
     /// that is an array, are then its keys.
     table: bool,
-    /// The only keys a row shows, for `table` with `properties`, each once.
-    columns: Option<Vec<&'c str>>,
+    /// The keys a row is read by, for `table` with `properties`.
+    columns: Option<&'c Columns<'s, R>>,
 }
 
 impl<'s, R: Runtime> Walk<'_, 's, R> {
     fn value(&mut self, s: &mut R::Scope<'s>, value: R::Value<'s>, depth: usize) -> JsResult<Inspected> {
+        // `table` reads its data and rows through a proxy, traps and all, as Node does; a cell
+        // is shown as its target, as anything `dir` shows
+        let value = if self.table && depth <= 1 {
+            value
+        } else {
+            match unproxied::<R>(s, value) {
+                Some(value) => value,
+                None => return Ok(Inspected::Primitive(self.take("<Revoked Proxy>".to_owned()))),
+            }
+        };
+        let object = matches!(s.kind(value), ValueKind::Object | ValueKind::Function);
+        if object && depth == 1 && self.columns.is_some() {
+            return self.row(s, value, depth);
+        }
         match s.kind(value) {
             ValueKind::String => {
                 let text = match s.as_string(value) {
@@ -174,18 +300,7 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             }
             // a row of `table` is read by its keys, a function's too, as Node does
             ValueKind::Function if self.table && depth == 1 => self.object(s, value, depth),
-            ValueKind::Function => {
-                let name = match s.as_object(value) {
-                    Some(function) => caught::<R, _>(s, |s| {
-                        let name = s.get(function, "name")?;
-                        Ok(s.as_string(name).map(|name| s.string_text(name)))
-                    })?
-                    .flatten()
-                    .unwrap_or_default(),
-                    None => String::new(),
-                };
-                Ok(Inspected::Function(self.take(name)))
-            }
+            ValueKind::Function => self.function(s, value),
             ValueKind::Object => self.object(s, value, depth),
             // `String(-0)` is "0"; Node shows the sign
             ValueKind::Number if s.number_value(value).is_some_and(|n| n == 0.0 && n.is_sign_negative()) => {
@@ -203,39 +318,113 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         }
     }
 
+    /// A function by its name, a class as Node shows it: `[class K extends B]`, where `B` is
+    /// the name of the prototype of `K`. A class is anonymous unless its own `name` is truthy,
+    /// as in Node.
+    fn function(&mut self, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Inspected> {
+        let Some(function) = s.as_function(value) else {
+            return Ok(Inspected::Function(String::new()));
+        };
+        if !s.is_class_constructor(function) {
+            let name = name_of::<R>(s, function.into())?;
+            return Ok(Inspected::Function(self.take(name)));
+        }
+        let key: R::Value<'s> = s.string("name")?.into();
+        let name = caught::<R, _>(s, |s| {
+            if !s.has_own_key(function.into(), key)? {
+                return Ok(None);
+            }
+            s.get(function.into(), "name").map(Some)
+        })?
+        .flatten();
+        let name = match name {
+            Some(name) if s.to_boolean(name) => name_text::<R>(s, name)?.unwrap_or_default(),
+            _ => String::new(),
+        };
+        let name = self.take(name);
+        let extends = match s.prototype(function.into()) {
+            Some(parent) => Some(name_of::<R>(s, parent)?).filter(|extends| !extends.is_empty()),
+            None => None,
+        };
+        Ok(Inspected::Class(name, extends.map(|extends| self.take(extends))))
+    }
+
     fn object(&mut self, s: &mut R::Scope<'s>, value: R::Value<'s>, depth: usize) -> JsResult<Inspected> {
         let Some(object) = s.as_object(value) else {
             return Ok(Inspected::Primitive(String::new()));
         };
-        let array = match s.class(object) {
+        let class = s.class(object);
+        let array = match class {
             ObjectClass::Array => true,
             // a row of `table` is read by its keys, whatever built-in it is, as Node does
             _ if self.table && depth == 1 => false,
             ObjectClass::Ordinary => false,
+            ObjectClass::Map { .. } | ObjectClass::Set { .. } | ObjectClass::Promise => {
+                return self.collection(s, object, class);
+            }
             class => return self.built_in(s, object, class, depth),
         };
         if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {
             return Ok(Inspected::Circular);
         }
+
+        // Node leaves the prefix out for a plain object or array without a tag
+        let fallback = if array { "Array" } else { "Object" };
+        // `table` shows no prefix for its data or a row, so their class is not looked up: the
+        // tag's getter or a proxy's `get` trap does not run where Node does not run it
+        let (constructor, tag) = if self.table && depth <= 1 {
+            (Some(fallback.to_owned()), String::new())
+        } else {
+            (constructor_name::<R>(s, object, fallback)?, tag::<R>(s, object)?)
+        };
+        let plain = tag.is_empty() && constructor.as_deref() == Some(fallback);
         if depth > DEPTH {
-            return Ok(Inspected::Nested { array });
+            // `[Foo]`, `[Object [Math]]`, `[Object: null prototype]`
+            let mut name = prefix(constructor.as_deref(), &tag, "Object", "");
+            name.pop();
+            if constructor.is_some() {
+                name = format!("[{name}]");
+            }
+            return Ok(Inspected::Nested(self.take(name)));
         }
+        // `table` reads an array that is its data or a row by its keys, so not its length
+        let elements = array && !(self.table && depth <= 1);
+        let len = if elements { length::<R>(s, object)? } else { 0 };
+        let size = if elements { format!("({len})") } else { String::new() };
+        let prefix = (!plain).then(|| prefix(constructor.as_deref(), &tag, fallback, &size));
+        let prefix = prefix.map(|prefix| self.take(prefix));
 
         self.ancestors.push(value);
-        let inspected = if depth == 1 && self.columns.is_some() {
-            self.selected(s, object, depth)
-        } else if array && !(self.table && depth <= 1) {
-            self.elements(s, object, depth)
+        let inspected = if elements {
+            self.elements(s, object, len, depth)
         } else {
             self.properties(s, object, depth)
         };
         self.ancestors.pop();
-        inspected
+        let inspected = inspected?;
+        Ok(match prefix {
+            Some(prefix) => Inspected::Prefixed(prefix, Box::new(inspected)),
+            None => inspected,
+        })
     }
 
-    /// A built-in that is no plain object or array, as Node shows it: an error by its
-    /// stack, a date in ISO form, a boxed primitive as `[Number: 5]`, a map or set by its
-    /// size, anything else by its text.
+    /// A map or set by its size, a promise, with their class as Node writes it: `Map(1) {}`,
+    /// `M(1) [Map] {}` for a subclass. Their entries are not shown.
+    fn collection(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, class: ObjectClass) -> JsResult<Inspected> {
+        let (fallback, size) = match class {
+            ObjectClass::Map { size } => ("Map", format!("({size})")),
+            ObjectClass::Set { size } => ("Set", format!("({size})")),
+            _ => ("Promise", String::new()),
+        };
+        let constructor = constructor_name::<R>(s, object, fallback)?;
+        let tag = tag::<R>(s, object)?;
+        let text = format!("{}{{}}", prefix(constructor.as_deref(), &tag, fallback, &size));
+        Ok(Inspected::Primitive(self.take(text)))
+    }
+
+    /// A built-in that is no plain object, array or collection, as Node shows it: an error by
+    /// its stack and its own enumerable properties, a date in ISO form, a boxed primitive as
+    /// `[Number: 5]`, anything else by its text.
     fn built_in(
         &mut self,
         s: &mut R::Scope<'s>,
@@ -250,10 +439,11 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                     Ok(s.as_string(stack).map(|stack| s.string_text(stack)))
                 })?
                 .flatten();
-                match stack {
+                let stack = match stack {
                     Some(stack) => stack,
                     None => text::<R>(s, object.into())?,
-                }
+                };
+                return self.error(s, object, stack, depth);
             }
             ObjectClass::Date(time) => date(time),
             ObjectClass::Boxed(kind) => {
@@ -283,16 +473,51 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 };
                 format!("[{name}: {primitive}]")
             }
-            ObjectClass::Map { size } => format!("Map({size}) {{}}"),
-            ObjectClass::Set { size } => format!("Set({size}) {{}}"),
-            ObjectClass::Promise => "Promise {}".to_owned(),
             _ => text::<R>(s, object.into())?,
         };
         Ok(Inspected::Primitive(self.take(text)))
     }
 
-    fn elements(&mut self, s: &mut R::Scope<'s>, array: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
-        let len = length::<R>(s, array)?;
+    /// An error by its stack, then its own enumerable properties as an object, as Node shows
+    /// it: `Error: m\n    at ... { code: 'E' }`. A `name`, `message` or `stack` property is left
+    /// out unless it is a string the stack does not hold.
+    fn error(
+        &mut self,
+        s: &mut R::Scope<'s>,
+        object: R::Object<'s>,
+        stack: String,
+        depth: usize,
+    ) -> JsResult<Inspected> {
+        let value: R::Value<'s> = object.into();
+        if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {
+            return Ok(Inspected::Circular);
+        }
+        if depth > DEPTH {
+            return Ok(Inspected::Primitive(self.take(stack)));
+        }
+        let stack = self.take(stack);
+        // the space after it
+        self.left = self.left.saturating_sub(1);
+        self.ancestors.push(value);
+        let properties = self.properties(s, object, depth);
+        self.ancestors.pop();
+        let Inspected::Object(mut entries, more) = properties? else {
+            return Ok(Inspected::Primitive(stack));
+        };
+        entries.retain(|(key, value)| {
+            !matches!(key.as_str(), "name" | "message" | "stack")
+                || matches!(value, Inspected::String(text) if !stack.contains(text.as_str()))
+        });
+        if entries.is_empty() && more == 0 {
+            return Ok(Inspected::Primitive(stack));
+        }
+        Ok(Inspected::Prefixed(
+            stack + " ",
+            Box::new(Inspected::Object(entries, more)),
+        ))
+    }
+
+    fn elements(&mut self, s: &mut R::Scope<'s>, array: R::Object<'s>, len: u32, depth: usize) -> JsResult<Inspected> {
         let mut items = Vec::new();
         for index in 0..len {
             if items.len() == MAX_ENTRIES || self.left == 0 {
@@ -308,6 +533,52 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         }
         let more = (len as usize).saturating_sub(items.len());
         Ok(Inspected::Array(items, more))
+    }
+
+    /// A row of `table` with `properties`, any object or function, read by column as Node
+    /// reads it: for each column that is an own property of the row (enumerable or not, an
+    /// index or not), its value.
+    fn row(&mut self, s: &mut R::Scope<'s>, value: R::Value<'s>, depth: usize) -> JsResult<Inspected> {
+        let (Some(row), Some(columns)) = (s.as_object(value), self.columns) else {
+            return Ok(Inspected::Object(Vec::new(), 0));
+        };
+        if self.ancestors.iter().any(|&ancestor| s.strict_equals(ancestor, value)) {
+            return Ok(Inspected::Circular);
+        }
+        self.ancestors.push(value);
+        let cells = self.cells(s, row, columns, depth);
+        self.ancestors.pop();
+        cells
+    }
+
+    fn cells(
+        &mut self,
+        s: &mut R::Scope<'s>,
+        row: R::Object<'s>,
+        columns: &Columns<'s, R>,
+        depth: usize,
+    ) -> JsResult<Inspected> {
+        let mut entries = Vec::new();
+        for (position, &key) in columns.keys.iter().enumerate() {
+            // a cell is keyed by its column's position (see `Inspected::table`)
+            let position = position.to_string();
+            // the key, the ", " before it and the ": " after it
+            let len = position.len() + 4;
+            if len > self.left {
+                self.left = 0;
+                break;
+            }
+            if caught::<R, _>(s, |s| s.has_own_key(row, key))? != Some(true) {
+                continue;
+            }
+            self.left -= len;
+            let value = match caught::<R, _>(s, |s| s.get_key(row, key))? {
+                Some(value) => self.value(s, value, depth + 1)?,
+                None => Inspected::Primitive(String::new()),
+            };
+            entries.push((position, value));
+        }
+        Ok(Inspected::Object(entries, 0))
     }
 
     fn properties(&mut self, s: &mut R::Scope<'s>, object: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
@@ -347,31 +618,6 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         Ok(Inspected::Object(entries, more))
     }
 
-    /// A row of `table` with `properties`: the keys in `columns` that are its own. Only those
-    /// are read, so a row costs what is selected, not what it holds.
-    fn selected(&mut self, s: &mut R::Scope<'s>, row: R::Object<'s>, depth: usize) -> JsResult<Inspected> {
-        let columns = self.columns.clone().unwrap_or_default();
-        let mut entries = Vec::new();
-        for column in columns {
-            if self.left == 0 {
-                break;
-            }
-            if !caught::<R, _>(s, |s| s.has_own(row, column))?.unwrap_or(false) {
-                continue;
-            }
-            let value = caught::<R, _>(s, |s| s.get(row, column))?;
-            // the ", " before it and the ": " after the key
-            self.left = self.left.saturating_sub(4);
-            let key = self.take(column.to_owned());
-            let value = match value {
-                Some(value) => self.value(s, value, depth + 1)?,
-                None => Inspected::Primitive(String::new()),
-            };
-            entries.push((key, value));
-        }
-        Ok(Inspected::Object(entries, 0))
-    }
-
     /// `text`, cut and marked where it is longer than what is left.
     fn take(&mut self, mut text: String) -> String {
         if text.len() > self.left {
@@ -385,37 +631,56 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     }
 }
 
-/// The columns `console.table`'s `properties` names: their keys, each cut to
-/// [`MAX_CALL_TEXT`], and which of them were cut. A cut key is shown but not read: it is not
-/// the key `properties` named.
-struct Columns {
-    keys: Vec<String>,
-    cut: Vec<bool>,
-}
-
 /// The `properties` of `console.table`, an `optional sequence<DOMString>`: `None` when
 /// undefined, else read through the iterator protocol, which throws a `TypeError` for a value
 /// that is not iterable. Each element is converted as a DOMString, which throws for a symbol;
 /// only the first [`MAX_ENTRIES`] are kept, the columns a table shows.
-fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> JsResult<Option<Columns>> {
+fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> JsResult<Option<Columns<'s, R>>> {
     if s.kind(properties) == ValueKind::Undefined {
         return Ok(None);
     }
-    let mut columns = Columns {
-        keys: Vec::new(),
-        cut: Vec::new(),
-    };
+    // each element is read in a scope of its own, so a key is rooted to outlive it
+    let mut keys: Vec<Root<R>> = Vec::new();
+    let mut texts = Vec::new();
+    let mut read = 0;
     convert::sequence::<R>(s, properties, "console.table: argument 2", |s, value| {
-        let mut column = s.to_string(value)?;
-        if columns.keys.len() < MAX_ENTRIES {
-            // held bounded; a key cut here is not read, so its cells are empty
-            columns.cut.push(column.len() > MAX_CALL_TEXT);
-            truncate(&mut column, MAX_CALL_TEXT);
-            column.shrink_to_fit();
-            columns.keys.push(column);
+        let mut text = s.to_string(value)?;
+        read += 1;
+        if read > MAX_ENTRIES {
+            return Ok(());
         }
+        // a row is read by the whole key
+        let key = match s.as_string(value) {
+            Some(_) => value,
+            None => s.string(&text)?.into(),
+        };
+        // the same key twice is one column, as in Node
+        for seen in &keys {
+            if s.rooted(seen).is_some_and(|seen| s.strict_equals(seen, key)) {
+                return Ok(());
+            }
+        }
+        // the text only heads the column, so it is held as long as a header cell shows it, and
+        // one character more for the cut mark
+        if let Some((end, _)) = text.char_indices().nth(MAX_CELL + 1) {
+            text.truncate(end);
+        }
+        text.shrink_to_fit();
+        keys.push(s.root(key));
+        texts.push(text);
         Ok(())
     })?;
+    let mut columns = Columns {
+        keys: Vec::new(),
+        texts: Vec::new(),
+    };
+    for (key, text) in keys.iter().zip(texts) {
+        // a root this scope made is of its realm
+        if let Some(key) = s.rooted(key) {
+            columns.keys.push(key);
+            columns.texts.push(text);
+        }
+    }
     Ok(Some(columns))
 }
 
@@ -660,8 +925,8 @@ impl ConsoleObject {
             return Ok(());
         }
         let tabular_data = inspect_only::<R>(s, tabular_data, properties.as_ref())?;
-        let keys = properties.as_ref().map(|properties| properties.keys.as_slice());
-        self.with(|c| c.table(&tabular_data, keys));
+        let properties = properties.map(|columns| columns.texts);
+        self.with(|c| c.table(&tabular_data, properties.as_deref()));
         Ok(())
     }
 

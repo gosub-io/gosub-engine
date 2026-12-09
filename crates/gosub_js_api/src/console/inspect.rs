@@ -30,12 +30,17 @@ pub enum Inspected {
     Primitive(String),
     /// A function, by its name; empty for an anonymous one.
     Function(String),
+    /// A class, by its name (empty for an anonymous one) and the name of the class it extends.
+    Class(String, Option<String>),
     /// The first elements of an array, and how many more it has.
     Array(Vec<Inspected>, usize),
     /// The first own enumerable properties of an object, and how many more it has.
     Object(Vec<(String, Inspected)>, usize),
-    /// An array or object below [`DEPTH`].
-    Nested { array: bool },
+    /// An array or object with what goes before it: its class (`Foo `, see [`prefix`]), or an
+    /// error's stack.
+    Prefixed(String, Box<Inspected>),
+    /// An array or object below [`DEPTH`], as its class in brackets: `[Object]`, `[Foo]`.
+    Nested(String),
     /// An object that holds itself, seen again.
     Circular,
 }
@@ -52,9 +57,12 @@ impl Inspected {
     }
 
     /// `self` as a table, one line per row, as Node's `console.table` lays it out: an
-    /// `(index)` column, a column per key of the rows that are arrays or objects (only
-    /// `properties` when given), and a `Values` column for the rows that are not. `None`
-    /// when `self` is no array or object.
+    /// `(index)` column, a column per key of the rows that are arrays or objects, and a
+    /// `Values` column for the rows that are not. `None` when `self` is no array or object.
+    ///
+    /// With `properties`, the columns are `properties`, in that order, and a row holds its
+    /// cells keyed by their column's position in it (`"0"`, `"1"`, ...): two columns can have
+    /// the same text, as a header shows only the start of a long key.
     ///
     /// The table stays within [`MAX_CALL_TEXT`]: a cell is cut at [`MAX_CELL`] characters,
     /// at most [`MAX_ENTRIES`] columns are shown, and the rows that do not fit are left out
@@ -72,13 +80,14 @@ impl Inspected {
             _ => 0,
         };
 
-        let mut columns: Vec<String> = Vec::new();
+        // each column's header and the key of its cells in a row
+        let mut columns: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut more_columns = 0;
-        let mut add = |key: &str, columns: &mut Vec<String>| {
-            if seen.insert(key.to_owned()) {
+        let mut add = |header: &str, key: String, columns: &mut Vec<(String, String)>| {
+            if seen.insert(key.clone()) {
                 if columns.len() < MAX_ENTRIES {
-                    columns.push(key.to_owned());
+                    columns.push((header.to_owned(), key));
                 } else {
                     more_columns += 1;
                 }
@@ -86,15 +95,15 @@ impl Inspected {
         };
         let mut has_values = false;
         if let Some(properties) = properties {
-            for key in properties {
-                add(key, &mut columns);
+            for (position, header) in properties.iter().enumerate() {
+                add(header, position.to_string(), &mut columns);
             }
         }
         for (_, row) in &rows {
             match row.rows() {
                 Some(cells) if properties.is_none() => {
                     for (key, _) in cells {
-                        add(&key, &mut columns);
+                        add(&key, key.clone(), &mut columns);
                     }
                 }
                 Some(_) => {}
@@ -103,7 +112,7 @@ impl Inspected {
         }
 
         let mut header = vec![cell(INDEX)];
-        header.extend(columns.iter().map(|column| cell(column)));
+        header.extend(columns.iter().map(|(column, _)| cell(column)));
         if has_values {
             header.push(cell(VALUES));
         }
@@ -113,8 +122,8 @@ impl Inspected {
             .map(|(index, row)| {
                 let mut line = vec![cell(index)];
                 let cells: Option<HashMap<String, &Inspected>> = row.rows().map(|cells| cells.into_iter().collect());
-                for column in &columns {
-                    let value = cells.as_ref().and_then(|cells| cells.get(column));
+                for (_, key) in &columns {
+                    let value = cells.as_ref().and_then(|cells| cells.get(key));
                     line.push(value.map(|value| cell(&value.to_string())).unwrap_or_default());
                 }
                 if has_values {
@@ -204,6 +213,19 @@ impl Inspected {
     }
 }
 
+/// What Node writes before an object of class `constructor` (`None` for one whose prototype is
+/// null) with `Symbol.toStringTag` `tag` (empty for none): `Foo `, `Foo [Tag] `,
+/// `[Object: null prototype] `. `fallback` names the kind of object (`Object`, `Array`), `size`
+/// follows the name (`(2)`). Node's `getPrefix` in `util.inspect`.
+pub(crate) fn prefix(constructor: Option<&str>, tag: &str, fallback: &str, size: &str) -> String {
+    match constructor {
+        None if !tag.is_empty() && tag != fallback => format!("[{fallback}{size}: null prototype] [{tag}] "),
+        None => format!("[{fallback}{size}: null prototype] "),
+        Some(constructor) if !tag.is_empty() && tag != constructor => format!("{constructor}{size} [{tag}] "),
+        Some(constructor) => format!("{constructor}{size} "),
+    }
+}
+
 /// A date's time value as `Date.prototype.toISOString` writes it (ECMA-262 21.4.4.36),
 /// `Invalid Date` for NaN.
 pub(crate) fn date(time: f64) -> String {
@@ -280,6 +302,13 @@ impl fmt::Display for Inspected {
             Inspected::Primitive(text) => f.write_str(text),
             Inspected::Function(name) if name.is_empty() => f.write_str("[Function (anonymous)]"),
             Inspected::Function(name) => write!(f, "[Function: {name}]"),
+            Inspected::Class(name, extends) => {
+                let name = if name.is_empty() { "(anonymous)" } else { name };
+                match extends {
+                    Some(extends) => write!(f, "[class {name} extends {extends}]"),
+                    None => write!(f, "[class {name}]"),
+                }
+            }
             Inspected::Array(items, more) => {
                 let items = items.iter().map(ToString::to_string);
                 entries(f, ('[', ']'), items, *more)
@@ -288,8 +317,8 @@ impl fmt::Display for Inspected {
                 let properties = properties.iter().map(|(k, v)| Property(k, v).to_string());
                 entries(f, ('{', '}'), properties, *more)
             }
-            Inspected::Nested { array: true } => f.write_str("[Array]"),
-            Inspected::Nested { array: false } => f.write_str("[Object]"),
+            Inspected::Prefixed(prefix, inner) => write!(f, "{prefix}{inner}"),
+            Inspected::Nested(name) => f.write_str(name),
             Inspected::Circular => f.write_str("[Circular]"),
         }
     }
@@ -360,7 +389,7 @@ fn is_identifier(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Inspected::{Array, Circular, Function, Nested, Object, Primitive};
+    use super::Inspected::{Array, Circular, Class, Function, Nested, Object, Prefixed, Primitive};
     use super::*;
 
     fn string(text: &str) -> Inspected {
@@ -393,8 +422,8 @@ mod tests {
             (Primitive("undefined".to_owned()), "undefined"),
             (Function("f".to_owned()), "[Function: f]"),
             (Function(String::new()), "[Function (anonymous)]"),
-            (Nested { array: false }, "[Object]"),
-            (Nested { array: true }, "[Array]"),
+            (Nested("[Object]".to_owned()), "[Object]"),
+            (Nested("[Array]".to_owned()), "[Array]"),
             (object(&[("self", Circular)]), "{ self: [Circular] }"),
             (
                 object(&[
@@ -406,7 +435,7 @@ mod tests {
                 "{ 'a-b': 1, _$1: 2, '1': 3, '': 4 }",
             ),
             (
-                object(&[("a", object(&[("b", object(&[("c", Nested { array: false })]))]))]),
+                object(&[("a", object(&[("b", object(&[("c", Nested("[Object]".to_owned()))]))]))]),
                 "{ a: { b: { c: [Object] } } }",
             ),
             (Array(vec![number(1)], 1), "[ 1, ... 1 more item ]"),
@@ -419,6 +448,29 @@ mod tests {
         for (item, text) in cases {
             assert_eq!(item.to_string(), text);
         }
+    }
+
+    #[test]
+    fn a_class_is_written_as_node_writes_it() {
+        let foo = Prefixed("Foo ".to_owned(), Box::new(object(&[("a", number(1))])));
+        let cases = [
+            (foo.clone(), "Foo { a: 1 }"),
+            (object(&[("f", foo)]), "{ f: Foo { a: 1 } }"),
+            (Class("K".to_owned(), None), "[class K]"),
+            (Class(String::new(), None), "[class (anonymous)]"),
+            (Class("K".to_owned(), Some("B".to_owned())), "[class K extends B]"),
+            (Nested("[Foo]".to_owned()), "[Foo]"),
+        ];
+        for (item, text) in cases {
+            assert_eq!(item.to_string(), text);
+        }
+        assert_eq!(prefix(Some("Foo"), "", "Object", ""), "Foo ");
+        assert_eq!(prefix(Some("Object"), "Math", "Object", ""), "Object [Math] ");
+        assert_eq!(prefix(Some("Map"), "Map", "Map", "(1)"), "Map(1) ");
+        assert_eq!(prefix(Some("M"), "Map", "Map", "(1)"), "M(1) [Map] ");
+        assert_eq!(prefix(None, "", "Object", ""), "[Object: null prototype] ");
+        assert_eq!(prefix(None, "T", "Array", "(2)"), "[Array(2): null prototype] [T] ");
+        assert_eq!(prefix(None, "Object", "Object", ""), "[Object: null prototype] ");
     }
 
     #[test]
@@ -460,13 +512,8 @@ mod tests {
 
     #[test]
     fn properties_pick_the_columns_of_a_table() {
-        let data = Array(
-            vec![
-                object(&[("a", number(1)), ("b", number(2)), ("c", number(3))]),
-                number(4),
-            ],
-            0,
-        );
+        // a row read by column holds its cells by the column's position in properties
+        let data = Array(vec![object(&[("0", number(3)), ("1", number(1))]), number(4)], 0);
         let properties = ["c".to_owned(), "a".to_owned(), "zz".to_owned()];
         assert_eq!(
             data.table(Some(&properties)).unwrap(),
@@ -487,6 +534,18 @@ mod tests {
 | 0       |        |
 | 1       | 4      |
 +---------+--------+"
+        );
+        // two columns may have the same text
+        let data = Array(vec![object(&[("0", number(1)), ("1", number(2))])], 0);
+        let properties = ["k".to_owned(), "k".to_owned()];
+        assert_eq!(
+            data.table(Some(&properties)).unwrap(),
+            "\
++---------+---+---+
+| (index) | k | k |
++---------+---+---+
+| 0       | 1 | 2 |
++---------+---+---+"
         );
     }
 
@@ -634,7 +693,8 @@ mod tests {
             number(1),
             Function("f".to_owned()),
             Circular,
-            Nested { array: true },
+            Nested("[Array]".to_owned()),
+            Class("K".to_owned(), None),
         ] {
             assert_eq!(item.table(None), None);
         }

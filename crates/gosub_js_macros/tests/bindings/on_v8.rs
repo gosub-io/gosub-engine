@@ -642,7 +642,7 @@ fn check_console_dir<R: Runtime>() {
             ("(() => { const x = {}; console.dir({ a: x, b: [x] }) })()", "{ a: {}, b: [ {} ] }"),
             (
                 "console.dir({ f() {}, g: () => 1, h: [function () {}], i: class K {} })",
-                "{ f: [Function: f], g: [Function: g], h: [ [Function (anonymous)] ], i: [Function: K] }",
+                "{ f: [Function: f], g: [Function: g], h: [ [Function (anonymous)] ], i: [class K] }",
             ),
             ("console.dir(function named() {})", "[Function: named]"),
             ("console.dir({ 'a-b': 1, 2: 'x', $_: 3 })", "{ '2': 'x', 'a-b': 1, $_: 3 }"),
@@ -653,15 +653,111 @@ fn check_console_dir<R: Runtime>() {
                   toString() { throw new Error('no') } }))",
                 "{ own: 2, toString: [Function: toString] }",
             ),
-            ("console.dir(new (class Foo { constructor() { this.a = 1 } })())", "{ a: 1 }"),
-            // getters run; one that throws, or a proxy trap that does, is empty text
+            ("console.dir(new (class Foo { constructor() { this.a = 1 } })())", "Foo { a: 1 }"),
+            // getters run; one that throws is empty text
             ("console.dir({ get g() { return 2 } })", "{ g: 2 }"),
             ("console.dir({ get bad() { throw new Error('no') }, ok: 1 })", "{ bad: , ok: 1 }"),
-            ("console.dir(new Proxy({}, { ownKeys() { throw new Error('no') } }))", "{}"),
+            // a proxy is shown as its target, as in Node: its traps do not run
+            ("console.dir(new Proxy({ t: 1 }, { ownKeys() { throw new Error('no') } }))", "{ t: 1 }"),
             (
                 "console.dir({ a: new Proxy({}, { get() { throw new Error('no') }, \
                   ownKeys() { return ['k'] }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true } } }) })",
-                "{ a: { k:  } }",
+                "{ a: {} }",
+            ),
+            ("console.dir(new Proxy([1, 2], {}))", "[ 1, 2 ]"),
+            ("console.dir(new Proxy(new Proxy(new Map([[1, 2]]), {}), {}))", "Map(1) {}"),
+            ("console.dir(new Proxy(function f() {}, {}))", "[Function: f]"),
+            (
+                "(() => { const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); console.dir([proxy]) })()",
+                "[ <Revoked Proxy> ]",
+            ),
+            // the class of an object, as Node writes it: by its constructor and its tag
+            ("console.dir([].values())", "Object [Array Iterator] {}"),
+            ("console.dir('x'.matchAll(/x/g))", "Object [RegExp String Iterator] {}"),
+            ("console.dir(new WeakRef({}))", "WeakRef {}"),
+            ("console.dir(new FinalizationRegistry(() => {}))", "FinalizationRegistry {}"),
+            ("console.dir(new Intl.DateTimeFormat())", "DateTimeFormat [Intl.DateTimeFormat] {}"),
+            ("console.dir([Math, JSON])", "[ Object [Math] {}, Object [JSON] {} ]"),
+            (
+                "console.dir(['ab'[Symbol.iterator](), [].values().map((x) => x), new Intl.Collator()])",
+                "[ Object [String Iterator] {}, Object [Iterator Helper] {}, Collator [Intl.Collator] {} ]",
+            ),
+            ("console.dir(Object.create(null))", "[Object: null prototype] {}"),
+            ("console.dir(Object.assign(Object.create(null), { a: 1 }))", "[Object: null prototype] { a: 1 }"),
+            (
+                "console.dir(new (class Q { get [Symbol.toStringTag]() { return 'T' } })())",
+                "Q [T] {}",
+            ),
+            ("console.dir(Object.create({ [Symbol.toStringTag]: 'T' }))", "Object [T] {}"),
+            // an own enumerable tag is a key in Node, not part of the class (symbol keys are not
+            // shown here)
+            ("console.dir({ [Symbol.toStringTag]: 'T', a: 1 })", "{ a: 1 }"),
+            (
+                "console.dir(Object.defineProperty({ a: 1 }, Symbol.toStringTag, { value: 'T' }))",
+                "Object [T] { a: 1 }",
+            ),
+            (
+                "console.dir(Object.create({ get [Symbol.toStringTag]() { throw new Error('no') } }))",
+                "{}",
+            ),
+            ("console.dir(Object.create(class Foo {}.prototype))", "Foo {}"),
+            ("console.dir(Object.create(Array.prototype))", "Array {}"),
+            // a constructor counts when the object is an instance of it, and has a name
+            ("console.dir({ constructor: function Bar() {} })", "{ constructor: [Function: Bar] }"),
+            ("console.dir(new (function () { this.a = 1 })())", "{ a: 1 }"),
+            (
+                "(() => { const a = []; a.constructor = function Fake() {}; \
+                   a.constructor.prototype = Array.prototype; console.dir(a) })()",
+                "Fake(0) []",
+            ),
+            // a name that is no string, as `String(name)`
+            ("(() => { class A { static name = 5 }; console.dir([new A(), A]) })()", "[ 5 {}, [class 5] ]"),
+            (
+                "(() => { class A { static name = undefined }; console.dir([new A(), A]) })()",
+                "[ undefined {}, [class (anonymous)] ]",
+            ),
+            // a class whose own name is falsy is anonymous, as in Node; its instance is not
+            (
+                "(() => { class A { static name = 0 }; class B { static name = null }; \
+                   console.dir([new A(), A, B]) })()",
+                "[ 0 {}, [class (anonymous)], [class (anonymous)] ]",
+            ),
+            // a name whose conversion throws is none: the class above it is taken
+            (
+                "(() => { class A { static name = { toString() { throw new Error('x') } } }; \
+                   console.dir(new A()) })()",
+                "{}",
+            ),
+            ("console.dir(new (class extends Array {})())", "[]"),
+            ("console.dir(new (class A extends Array {})(1, 2))", "A(2) [ 1, 2 ]"),
+            ("console.dir(new (class M extends Map {})([[1, 2]]))", "M(1) [Map] {}"),
+            ("console.dir(new (class S extends Set {})())", "S(0) [Set] {}"),
+            ("console.dir(new (class P extends Promise {})(() => {}))", "P [Promise] {}"),
+            // below the depth, by the class's name
+            (
+                "console.dir({ a: { b: { c: new (class Foo { constructor() { this.x = 1 } })(), \
+                  d: Object.assign(Object.create(null), { y: 1 }), e: Object.assign(Object.create(Math), { z: 1 }) } } })",
+                "{ a: { b: { c: [Foo], d: [Object: null prototype], e: [Object [Math]] } } }",
+            ),
+            // a class
+            ("console.dir(class K extends Array {})", "[class K extends Array]"),
+            ("console.dir(class {})", "[class (anonymous)]"),
+            ("console.dir(class /* (x) */ K {})", "[class K]"),
+            ("console.dir(class K { static toString() { return 'no' } })", "[class K]"),
+            (
+                "console.dir(class K { m() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] } })",
+                "[class K]",
+            ),
+            ("console.dir(function classy() {})", "[Function: classy]"),
+            // an arrow function whose parameter starts with `class` is no class (Node says it is)
+            (
+                "console.dir([classy => {}, class_ => ({}), ({ class() {} }).class])",
+                "[ [Function (anonymous)], [Function (anonymous)], [Function: class] ]",
+            ),
+            // Node's test: a `(` in the head is no class
+            (
+                "(() => { const mixin = (b) => class extends b {}; console.dir(class K extends mixin(Object) {}) })()",
+                "[Function: K]",
             ),
             // built-ins by their slots, as Node shows them
             ("console.dir(new Date(0))", "1970-01-01T00:00:00.000Z"),
@@ -690,8 +786,8 @@ fn check_console_dir<R: Runtime>() {
             ("console.dir((function* () {})())", "[object Generator]"),
             ("console.dir({ b: new ArrayBuffer(2) })", "{ b: [object ArrayBuffer] }"),
             ("console.dir([-0, 0, -1])", "[ -0, 0, -1 ]"),
-            // a prototype or tag a page sets does not make a built-in
-            ("console.dir(Object.setPrototypeOf({ a: 1 }, Date.prototype))", "{ a: 1 }"),
+            // a prototype or tag a page sets does not make a built-in, only its class name
+            ("console.dir(Object.setPrototypeOf({ a: 1 }, Date.prototype))", "Date { a: 1 }"),
         ];
         for (code, text) in cases {
             let lines = printed::<R>(s, &lines, code);
@@ -703,6 +799,24 @@ fn check_console_dir<R: Runtime>() {
         assert!(error[0].starts_with("[dir] { e: RangeError: boom\n    at "), "{}", error[0]);
         let error = printed::<R>(s, &lines, "(() => { const e = new Error('x'); e.stack = 5; console.dir(e) })()");
         assert_eq!(error, ["[dir] Error: x"]);
+        // and its own enumerable properties after it; a name, message or stack the stack holds
+        // is left out (V8 writes the stack when it is first read)
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { const e = new TypeError('m'); e.stack; \
+               console.dir(Object.assign(e, { code: 'E', x: [1], message: 'm', name: 'Zq9' })) })()",
+        );
+        assert!(error[0].starts_with("[dir] TypeError: m\n    at "), "{}", error[0]);
+        assert!(error[0].ends_with(" { code: 'E', x: [ 1 ], name: 'Zq9' }"), "{}", error[0]);
+        let error = printed::<R>(s, &lines, "console.dir(new Proxy(new Error('boom'), {}))");
+        assert!(error[0].starts_with("[dir] Error: boom\n    at ") && !error[0].ends_with('}'), "{}", error[0]);
+        let error = printed::<R>(
+            s,
+            &lines,
+            "(() => { const e = new Error('c'); e.self = e; console.dir({ e }) })()",
+        );
+        assert!(error[0].ends_with(" { self: [Circular] } }"), "{}", error[0]);
 
         // at most 100 entries of an array or object
         let many = printed::<R>(s, &lines, "console.dir(new Array(150).fill(0))");
@@ -844,6 +958,160 @@ fn check_console_table<R: Runtime>() {
 | 0       | 7 |
 | 1       |   |
 +---------+---+",
+            ),
+            // a row is read by column, as Node reads it: any own property, enumerable or not,
+            // and no inherited one
+            (
+                "(() => { const a = [1]; a.foo = 2; \
+                   console.table([[1, 2], a, Object.defineProperty(Object.create({ inh: 1 }), 'h', { value: 3 })], \
+                     ['length', 'foo', 'h', 'inh']) })()",
+                "\
++---------+--------+-----+---+-----+
+| (index) | length | foo | h | inh |
++---------+--------+-----+---+-----+
+| 0       | 2      |     |   |     |
+| 1       | 1      | 2   |   |     |
+| 2       |        |     | 3 |     |
++---------+--------+-----+---+-----+",
+            ),
+            // the same column twice is one column, as in Node
+            (
+                "console.table([{ a: 1, b: 2 }], ['a', 'a'])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // ... also a row that is no plain object or array
+            (
+                "(() => { const e = new Error('m'); for (let i = 0; i < 200; i++) e['k' + i] = i; \
+                   console.table([e, function f() {}, new String('ab'), Object.assign(new Map(), { x: 1 })], \
+                     ['k150', 'message', 'name', 'length', 'x']) })()",
+                "\
++---------+------+---------+------+--------+---+
+| (index) | k150 | message | name | length | x |
++---------+------+---------+------+--------+---+
+| 0       | 150  | 'm'     |      |        |   |
+| 1       |      |         | 'f'  | 0      |   |
+| 2       |      |         |      | 2      |   |
+| 3       |      |         |      |        | 1 |
++---------+------+---------+------+--------+---+",
+            ),
+            // a revoked proxy is a row with no property to read
+            (
+                "(() => { const { proxy, revoke } = Proxy.revocable({}, {}); revoke(); \
+                   console.table([proxy, { a: 1 }], ['a']) })()",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       |   |
+| 1       | 1 |
++---------+---+",
+            ),
+            // an error's own enumerable properties are its columns
+            (
+                "console.table([Object.assign(new Error('m'), { code: 'E' })])",
+                "\
++---------+------+
+| (index) | code |
++---------+------+
+| 0       | 'E'  |
++---------+------+",
+            ),
+            // a cell is shown with its class
+            (
+                "console.table([{ o: new (class Foo { constructor() { this.a = 1 } })() }])",
+                "\
++---------+--------------+
+| (index) | o            |
++---------+--------------+
+| 0       | Foo { a: 1 } |
++---------+--------------+",
+            ),
+            // the data and its rows are read through a proxy, traps and all, as Node reads them;
+            // a cell is shown as its target
+            (
+                "console.table([new Proxy({ a: 1 }, { get() { return 9 } })])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 9 |
++---------+---+",
+            ),
+            (
+                "console.table([new Proxy({ a: 1 }, { get() { return 9 } })], ['a'])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 9 |
++---------+---+",
+            ),
+            (
+                "console.table(new Proxy([{ a: 1 }], { get(t, k) { return k === '0' ? { a: 2 } : t[k] } }))",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 2 |
++---------+---+",
+            ),
+            (
+                "console.table(new Proxy({}, { ownKeys() { return ['r'] }, \
+                   getOwnPropertyDescriptor() { return { value: 0, enumerable: true, configurable: true } }, get() { return { a: 5 } } }))",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| r       | 5 |
++---------+---+",
+            ),
+            (
+                "console.table([new Proxy({}, { ownKeys() { return ['v'] }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true } }, get() { return 3 } })])",
+                "\
++---------+---+
+| (index) | v |
++---------+---+
+| 0       | 3 |
++---------+---+",
+            ),
+            (
+                "console.table([new Proxy({}, { ownKeys() { return ['v'] }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true } }, get() { return 3 } })], ['v'])",
+                "\
++---------+---+
+| (index) | v |
++---------+---+
+| 0       | 3 |
++---------+---+",
+            ),
+            (
+                "console.table(new Proxy(new Map([[1, 2]]), {}))",
+                "\
++---------+
+| (index) |
++---------+
++---------+",
+            ),
+            (
+                "console.table(new Proxy(new Error('x'), {}))",
+                "\
++---------+
+| (index) |
++---------+
++---------+",
+            ),
+            (
+                "console.table([{ p: new Proxy({ a: 1 }, { get() { return 9 } }) }])",
+                "\
++---------+----------+
+| (index) | p        |
++---------+----------+
+| 0       | { a: 1 } |
++---------+----------+",
             ),
             // a key of a row is read only while it is still its own: a getter before it can
             // delete it, and the prototype's is not shown
@@ -1063,16 +1331,15 @@ fn check_console_table<R: Runtime>() {
             assert!(wide[0].contains("\n| 0 ") && wide[0].contains("more columns"), "{code}");
             assert!(!wide[0].ends_with(CUT), "{code}");
         }
-        // a property text is held at most MAX_CALL_TEXT long, so two that differ only past it
-        // are one column; the same text twice is one column too
+        // the same key twice is one column; keys that differ, also only past 64 KB, are two
         let long = printed::<R>(
             s,
             &lines,
-            "console.table([{ a: 1 }], ['a', ...new Array(98).fill('x'.repeat(1 << 20)), \
+            "console.table([{ a: 1 }], ['a', ...new Array(97).fill('x'.repeat(1 << 20)), \
                'x'.repeat(65536) + 'a', 'x'.repeat(65536) + 'b'])",
         );
         let header = long[0].lines().nth(1).unwrap_or_default();
-        assert_eq!(header.matches(" | ").count(), 2, "{header}");
+        assert_eq!(header.matches(" | ").count(), 4, "{header}");
         assert!(header.starts_with("| (index) | a | xxx") && header.ends_with(&format!("{CUT} |")), "{header}");
         // ... and a row is not read at the cut text, which is another key
         let cut = printed::<R>(
@@ -1082,6 +1349,35 @@ fn check_console_table<R: Runtime>() {
                console.table([{ get [p]() { read = true; return 1 } }], [p + 'a']); console.log(read) })()",
         );
         assert_eq!(cut.last().map(String::as_str), Some("[log] false"), "{cut:?}");
+        // keys that differ only past what a header shows are two columns, each with its value
+        let long = printed::<R>(
+            s,
+            &lines,
+            "(() => { const p = 'x'.repeat(250); console.table([{ [p + 'a']: 1, [p + 'b']: 2 }], [p + 'a', p + 'b']) })()",
+        );
+        let row = long[0].lines().nth(3).unwrap_or_default();
+        let cells: Vec<&str> = row.split('|').map(str::trim).filter(|cell| !cell.is_empty()).collect();
+        assert_eq!(cells, ["0", "1", "2"], "{row}");
+
+        // a selected key longer than a property text is held is still read by its whole key
+        let long = printed::<R>(
+            s,
+            &lines,
+            "(() => { const k = 'k'.repeat(70000); console.table([{ [k]: 1 }, { [k.slice(1)]: 2 }], [k]) })()",
+        );
+        let rows: Vec<&str> = long[0].lines().filter(|line| line.starts_with("| ")).collect();
+        assert_eq!(rows.len(), 3, "{}", long[0]);
+        assert!(rows[1].starts_with("| 0       | 1 "), "{}", rows[1]);
+        assert!(rows[2].starts_with("| 1       |   "), "{}", rows[2]);
+
+        // a row is read by column, not key by key: rows of a million keys
+        let many = printed::<R>(
+            s,
+            &lines,
+            "(() => { const o = {}; for (let i = 0; i < 1e6; i++) o['k' + i] = i; o.zz = 1; \
+               console.table(new Array(100).fill(o), ['zz']) })()",
+        );
+        assert!(many[0].contains("| 99      | 1  |"), "{}", many[0]);
 
         // a long cell is cut where the table is built, not by the printer: the other rows stay
         let long = printed::<R>(

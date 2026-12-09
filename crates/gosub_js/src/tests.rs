@@ -183,6 +183,15 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn class(&mut self, _: Handle) -> ObjectClass {
         unused!()
     }
+    fn proxy_target(&mut self, _: Handle) -> Option<Handle> {
+        unused!()
+    }
+    fn prototype(&mut self, _: Handle) -> Option<Handle> {
+        unused!()
+    }
+    fn is_class_constructor(&mut self, _: Handle) -> bool {
+        unused!()
+    }
     fn to_boolean(&mut self, value: Handle) -> bool {
         match value {
             Handle::Undefined | Handle::Null => false,
@@ -213,6 +222,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn global(&mut self) -> Handle {
         unused!()
     }
+    fn symbol(&mut self, _: WellKnownSymbol) -> Handle {
+        unused!()
+    }
     fn new_object(&mut self) -> JsResult<Handle> {
         unused!()
     }
@@ -235,6 +247,18 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn keys(&mut self, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
+    fn get_key(&mut self, _: Handle, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
+    fn has_own_key(&mut self, _: Handle, _: Handle) -> JsResult<bool> {
+        unused!()
+    }
+    fn own_value(&mut self, _: Handle, _: Handle) -> JsResult<Option<Handle>> {
+        unused!()
+    }
+    fn is_own_enumerable(&mut self, _: Handle, _: Handle) -> JsResult<bool> {
         unused!()
     }
     fn has(&mut self, _: Handle, _: &str) -> JsResult<bool> {

@@ -283,6 +283,19 @@ impl<'s> Scope<'s, Stub> for StubScope {
         ObjectClass::Ordinary
     }
 
+    fn proxy_target(&mut self, _object: Val) -> Option<Val> {
+        None
+    }
+
+    fn prototype(&mut self, object: Val) -> Option<Val> {
+        // every object inherits from the global, which has no prototype
+        (object != self.global()).then(|| self.global())
+    }
+
+    fn is_class_constructor(&mut self, _function: Val) -> bool {
+        false
+    }
+
     fn to_boolean(&mut self, value: Val) -> bool {
         match value {
             Val::Undefined | Val::Null => false,
@@ -342,6 +355,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Val::Obj(0)
     }
 
+    fn symbol(&mut self, _symbol: WellKnownSymbol) -> Val {
+        Val::Undefined
+    }
+
     fn new_object(&mut self) -> JsResult<Val> {
         Ok(self.push(Object::default()))
     }
@@ -372,6 +389,22 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn keys(&mut self, _object: Val) -> JsResult<Val> {
         self.new_array(&[])
+    }
+
+    fn get_key(&mut self, _object: Val, _key: Val) -> JsResult<Val> {
+        Ok(Val::Undefined)
+    }
+
+    fn has_own_key(&mut self, _object: Val, _key: Val) -> JsResult<bool> {
+        Ok(false)
+    }
+
+    fn own_value(&mut self, _object: Val, _key: Val) -> JsResult<Option<Val>> {
+        Ok(None)
+    }
+
+    fn is_own_enumerable(&mut self, _object: Val, _key: Val) -> JsResult<bool> {
+        Ok(false)
     }
 
     fn has(&mut self, _object: Val, _key: &str) -> JsResult<bool> {
