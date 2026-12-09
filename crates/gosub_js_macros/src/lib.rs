@@ -123,6 +123,11 @@
 //!     or a `DomString`.
 //!   - `#[variadic] xs: Vec<T>`: `T... xs`, the last argument.
 //!   - A plain `Option<T>` is a required nullable argument, `T? x`.
+//!   - A plain `Vec<T>` is `sequence<T> x`: any iterable object, read through
+//!     `Symbol.iterator`, each element converted to `T`; a `TypeError` for anything else, a
+//!     string primitive included. The whole sequence is held; a binding that keeps only part
+//!     of it takes `R::Value<'s>` and reads it with [`gosub_js::convert::sequence`]. A `Vec`
+//!     of handles (`sequence<any>`, `sequence<object>`) is not supported yet.
 //!   - `R::Value<'s>` (`any`) is passed as it is; `R::Object<'s>` and `R::Function<'s>`
 //!     are checked (a `TypeError` otherwise) but not converted. An `Option` of one is
 //!     nullable: `null` and `undefined` are `None`. That holds for an optional or

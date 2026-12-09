@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
-    Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
-    PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
-    Trace, Traced, TracedList, TracedMap, Tracer, ValueKind,
+    Accessor, Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass,
+    ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin,
+    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
 };
 use crate::{FromJs, IntoJs};
 
@@ -186,6 +186,18 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn class(&mut self, _: Handle) -> ObjectClass {
         unused!()
     }
+    fn proxy_target(&mut self, _: Handle) -> Option<Handle> {
+        unused!()
+    }
+    fn boxed_primitive(&mut self, _: Handle) -> JsResult<Option<Handle>> {
+        unused!()
+    }
+    fn prototype(&mut self, _: Handle) -> Option<Handle> {
+        unused!()
+    }
+    fn is_class_constructor(&mut self, _: Handle) -> bool {
+        unused!()
+    }
     fn to_boolean(&mut self, value: Handle) -> bool {
         match value {
             Handle::Undefined | Handle::Null => false,
@@ -216,6 +228,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn global(&mut self) -> Handle {
         unused!()
     }
+    fn symbol(&mut self, _: WellKnownSymbol) -> Handle {
+        unused!()
+    }
     fn new_object(&mut self) -> JsResult<Handle> {
         unused!()
     }
@@ -223,6 +238,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn get(&mut self, _: Handle, _: &str) -> JsResult<Handle> {
+        unused!()
+    }
+    fn get_symbol(&mut self, _: Handle, _: WellKnownSymbol) -> JsResult<Handle> {
         unused!()
     }
     fn set(&mut self, _: Handle, _: &str, _: Handle) -> JsResult<()> {
@@ -235,6 +253,27 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn keys(&mut self, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
+    fn symbol_keys(&mut self, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
+    fn entries(&mut self, _: Handle, _: usize) -> JsResult<Vec<(Handle, Handle)>> {
+        unused!()
+    }
+    fn get_key(&mut self, _: Handle, _: Handle) -> JsResult<Handle> {
+        unused!()
+    }
+    fn has_own_key(&mut self, _: Handle, _: Handle) -> JsResult<bool> {
+        unused!()
+    }
+    fn own_value(&mut self, _: Handle, _: Handle) -> JsResult<Option<Handle>> {
+        unused!()
+    }
+    fn own_accessor(&mut self, _: Handle, _: Handle) -> JsResult<Option<Accessor>> {
+        unused!()
+    }
+    fn is_own_enumerable(&mut self, _: Handle, _: Handle) -> JsResult<bool> {
         unused!()
     }
     fn has(&mut self, _: Handle, _: &str) -> JsResult<bool> {

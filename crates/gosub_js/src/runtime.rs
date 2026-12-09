@@ -176,6 +176,15 @@ pub enum ObjectClass {
     Other,
 }
 
+/// A symbol every realm has, which [`Scope::symbol`] gives and [`Scope::get_symbol`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WellKnownSymbol {
+    /// `Symbol.iterator`.
+    Iterator,
+    /// `Symbol.toStringTag`.
+    ToStringTag,
+}
+
 /// A scope of a realm. Everything that touches JS goes through one.
 ///
 /// A scope is never made directly: [`Realm::enter`] gives one, a native receives one, and
@@ -211,6 +220,20 @@ pub trait Scope<'s, R: Runtime> {
     fn as_string(&mut self, value: R::Value<'s>) -> Option<R::String<'s>>;
     /// Which built-in `object` is. Never runs JS.
     fn class(&mut self, object: R::Object<'s>) -> ObjectClass;
+    /// The target of a proxy, null for a revoked one; `None` when `object` is no proxy. Never
+    /// runs JS.
+    fn proxy_target(&mut self, object: R::Object<'s>) -> Option<R::Value<'s>>;
+    /// The primitive in a `Number`, `String`, `Boolean`, `BigInt` or `Symbol` object, as its
+    /// internal slot holds it; `None` for any other object, a proxy for one included. Runs
+    /// nothing a page can replace: not `valueOf`, `toString` or `Symbol.toPrimitive`. Fails only
+    /// when the script is being ended or the stack is exhausted.
+    fn boxed_primitive(&mut self, object: R::Object<'s>) -> JsResult<Option<R::Value<'s>>>;
+    /// The prototype of `object`, `None` when it is null. Never runs JS: a proxy has none, its
+    /// `getPrototypeOf` trap is not called.
+    fn prototype(&mut self, object: R::Object<'s>) -> Option<R::Object<'s>>;
+    /// Whether `function` is a class constructor (`class K {}`), as its source text shows. Never
+    /// runs JS.
+    fn is_class_constructor(&mut self, function: R::Function<'s>) -> bool;
 
     /// ECMAScript ToBoolean. Never runs JS.
     fn to_boolean(&mut self, value: R::Value<'s>) -> bool;
@@ -229,12 +252,16 @@ pub trait Scope<'s, R: Runtime> {
 
     /// The realm's global object.
     fn global(&mut self) -> R::Object<'s>;
+    /// One of the realm's well-known symbols.
+    fn symbol(&mut self, symbol: WellKnownSymbol) -> R::Value<'s>;
     /// `{}`.
     fn new_object(&mut self) -> JsResult<R::Object<'s>>;
     /// An array of `values`.
     fn new_array(&mut self, values: &[R::Value<'s>]) -> JsResult<R::Object<'s>>;
     /// `object[key]`, getters and proxies included.
     fn get(&mut self, object: R::Object<'s>, key: &str) -> JsResult<R::Value<'s>>;
+    /// `object[symbol]`, getters and proxies included.
+    fn get_symbol(&mut self, object: R::Object<'s>, symbol: WellKnownSymbol) -> JsResult<R::Value<'s>>;
     /// `object[key] = value`, setters included. Fails where strict-mode code would throw.
     fn set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<()>;
     fn get_index(&mut self, object: R::Object<'s>, index: u32) -> JsResult<R::Value<'s>>;
@@ -242,6 +269,33 @@ pub trait Scope<'s, R: Runtime> {
     /// `Object.keys(object)`: an array of its own enumerable string keys. A proxy's traps
     /// run, so it can throw.
     fn keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
+    /// An array of `object`'s own enumerable symbol keys, as `Object.getOwnPropertySymbols`
+    /// filtered by `propertyIsEnumerable` gives them. A proxy's traps run, so it can throw.
+    fn symbol_keys(&mut self, object: R::Object<'s>) -> JsResult<R::Object<'s>>;
+    /// The first `max` entries of a map or set, in insertion order, as the built-in
+    /// `entries` gives them: key and value for a map, the value twice for a set. Empty for
+    /// any other object, a proxy for a map included. Never runs JS: the object's own
+    /// `entries` or `Symbol.iterator`, which a page can replace, is not called.
+    fn entries(&mut self, object: R::Object<'s>, max: usize) -> JsResult<Vec<(R::Value<'s>, R::Value<'s>)>>;
+    /// `object[key]`, getters and proxies included. `key` is a string or symbol; anything else
+    /// is converted to a string, which can run JS.
+    fn get_key(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<R::Value<'s>>;
+    /// `Object.hasOwn(object, key)`, `key` as in [`get_key`](Scope::get_key). A proxy's trap
+    /// runs, so it can throw.
+    fn has_own_key(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<bool>;
+    /// The value of `object`'s own data property `key` (`key` as in
+    /// [`has_own_key`](Scope::has_own_key)); `None` when it has none, or has an accessor there,
+    /// whose getter does not run. A proxy's trap runs, so it can throw.
+    fn own_value(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<Option<R::Value<'s>>>;
+    /// What `object`'s own accessor property `key` has (`key` as in
+    /// [`has_own_key`](Scope::has_own_key)); `None` for a data property, no property, or an
+    /// accessor with neither a getter nor a setter. No getter runs. A proxy's trap runs, so it
+    /// can throw.
+    fn own_accessor(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<Option<Accessor>>;
+    /// `Object.prototype.propertyIsEnumerable.call(object, key)`: whether `object` has an own
+    /// enumerable property `key` (`key` as in [`has_own_key`](Scope::has_own_key)). A proxy's
+    /// trap runs, so it can throw.
+    fn is_own_enumerable(&mut self, object: R::Object<'s>, key: R::Value<'s>) -> JsResult<bool>;
     /// `key in object`.
     fn has(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
     /// `Object.hasOwn(object, key)`: an own property, enumerable or not. A proxy's traps
@@ -431,6 +485,15 @@ pub trait Scope<'s, R: Runtime> {
     fn promise(&mut self, resolver: R::Resolver<'s>) -> R::Promise<'s>;
     fn resolve(&mut self, resolver: R::Resolver<'s>, value: R::Value<'s>) -> JsResult<()>;
     fn reject(&mut self, resolver: R::Resolver<'s>, reason: R::Value<'s>) -> JsResult<()>;
+}
+
+/// The functions of an accessor property, as [`Scope::own_accessor`] finds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accessor {
+    Getter,
+    Setter,
+    /// A getter and a setter.
+    Both,
 }
 
 /// The attributes of a property made with [`Scope::define`].

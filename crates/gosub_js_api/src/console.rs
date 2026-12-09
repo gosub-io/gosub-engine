@@ -138,10 +138,21 @@ impl Console {
         self.logger(LogLevel::Log, data, first_is_string);
     }
 
-    /// Emit `tabular_data` as a table if it is an array or object, `properties` picking its
-    /// columns when given (see [`Inspected::table`]); log it otherwise.
+    /// Emit `tabular_data` as a table if it is an array, object, map or set, `properties`
+    /// picking the columns of an array or object when given (a map or set has its own, see
+    /// [`Inspected::table`]); log it otherwise.
     pub fn table(&mut self, tabular_data: &Inspected, properties: Option<&[String]>) {
-        match tabular_data.table(properties) {
+        self.print_table(tabular_data, tabular_data.table(properties));
+    }
+
+    /// [`Console::table`] for the binding: a row holds its cells by the position of their
+    /// column in `headers` (see [`Inspected::table_by_position`]).
+    pub(crate) fn table_by_position(&mut self, tabular_data: &Inspected, headers: &[String]) {
+        self.print_table(tabular_data, tabular_data.table_by_position(headers));
+    }
+
+    fn print_table(&mut self, tabular_data: &Inspected, table: Option<String>) {
+        match table {
             Some(table) => self.printer.print(LogLevel::Log, &[&table], &[]),
             None => match tabular_data {
                 // logged as `log` would: a string is not quoted
@@ -658,6 +669,38 @@ $",
 +---------+---+
 [log] text
 [log] 1
+"
+        );
+    }
+
+    #[test]
+    fn table_reads_a_row_by_the_names_in_properties() {
+        let buffer = Rc::new(RefCell::new(Buffer::new()));
+        let printer = WritablePrinter::new(Rc::clone(&buffer));
+        let mut c = Console::new(Box::new(printer));
+
+        let row = |x: &str, y: &str| {
+            Inspected::Object(
+                vec![
+                    ("x".to_owned(), Inspected::Primitive(x.to_owned())),
+                    ("y".to_owned(), Inspected::Primitive(y.to_owned())),
+                ],
+                0,
+            )
+        };
+        let data = Inspected::Array(vec![row("1", "2"), row("3", "4")], 0);
+        c.table(&data, Some(&["y".to_owned(), "x".to_owned()]));
+
+        let out = buffer.borrow().try_to_string().unwrap();
+        assert_eq!(
+            out,
+            "\
+[log] +---------+---+---+
+| (index) | y | x |
++---------+---+---+
+| 0       | 2 | 1 |
+| 1       | 4 | 3 |
++---------+---+---+
 "
         );
     }

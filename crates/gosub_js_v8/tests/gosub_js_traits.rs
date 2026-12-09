@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gosub_js::{
-    class_info, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs, IndexedProps, IntoJs,
-    JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions,
-    ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, TracedList, TracedMap,
-    ValueKind,
+    class_info, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs,
+    IndexedProps, IntoJs, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions,
+    Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced,
+    TracedList, TracedMap, ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -349,6 +349,119 @@ fn check_dom_strings<R: Runtime>() {
     });
 }
 
+fn check_sequences<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        fn from<'s, R: Runtime, T: FromJs<'s, R>>(s: &mut R::Scope<'s>, code: &str) -> Result<T, String> {
+            let value = eval::<R>(s, code);
+            s.try_catch(|s| T::from_js(s, value)).map_err(|caught| describe(&caught))
+        }
+        fn strings(items: &[&str]) -> Vec<String> {
+            items.iter().map(|item| item.to_string()).collect()
+        }
+
+        // Symbol.iterator, through a getter and a proxy's trap
+        let object = eval::<R>(s, "({ get [Symbol.iterator]() { return 'getter' } })");
+        let object = s.as_object(object).unwrap();
+        let value = s.get_symbol(object, WellKnownSymbol::Iterator).unwrap();
+        assert_eq!(s.to_string(value).unwrap(), "getter");
+        let proxy = eval::<R>(s, "new Proxy({}, { get: (_, key) => key === Symbol.iterator ? 'trap' : 'other' })");
+        let proxy = s.as_object(proxy).unwrap();
+        let value = s.get_symbol(proxy, WellKnownSymbol::Iterator).unwrap();
+        assert_eq!(s.to_string(value).unwrap(), "trap");
+        let object = eval::<R>(s, "({ get [Symbol.iterator]() { throw new RangeError('no') } })");
+        let object = s.as_object(object).unwrap();
+        let result = s.try_catch(|s| s.get_symbol(object, WellKnownSymbol::Iterator));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError: no")));
+
+        // sequence<T>: any iterable, each element converted
+        assert_eq!(from::<R, Vec<String>>(s, "['a', 1]"), Ok(strings(&["a", "1"])));
+        assert_eq!(from::<R, Vec<String>>(s, "new Set(['s', 't'])"), Ok(strings(&["s", "t"])));
+        assert_eq!(
+            from::<R, Vec<String>>(s, "(function* () { yield 'g' })()"),
+            Ok(strings(&["g"]))
+        );
+        assert_eq!(from::<R, Vec<String>>(s, "new Proxy(['p'], {})"), Ok(strings(&["p"])));
+        assert_eq!(from::<R, Vec<String>>(s, "new String('ab')"), Ok(strings(&["a", "b"])));
+        assert_eq!(
+            from::<R, Vec<Vec<String>>>(s, "new Map([['k', 1]])"),
+            Ok(vec![strings(&["k", "1"])])
+        );
+        assert_eq!(from::<R, Vec<Option<u32>>>(s, "[null, -1]"), Ok(vec![None, Some(u32::MAX)]));
+        assert_eq!(from::<R, Option<Vec<u32>>>(s, "null"), Ok(None));
+        assert_eq!(from::<R, Vec<u32>>(s, "[]"), Ok(vec![]));
+        // a holey array reads undefined for a hole, through Array.prototype[Symbol.iterator]
+        assert_eq!(from::<R, Vec<String>>(s, "[, 'x']"), Ok(strings(&["undefined", "x"])));
+
+        // `next` is read once, `done` before `value`, and `value` not once done
+        assert_eq!(
+            from::<R, Vec<u32>>(
+                s,
+                "var reads = []; \
+                 ({ [Symbol.iterator]() { let i = 0; return { get next() { reads.push('next'); \
+                     return () => ({ get done() { reads.push('done'); return i >= 2 }, \
+                                     get value() { reads.push('value'); return i++ } }) } } } })",
+            ),
+            Ok(vec![0, 1])
+        );
+        assert_eq!(text::<R>(s, "reads.join()"), "next,done,value,done,value,done");
+
+        // not a sequence, and the protocol's own TypeErrors
+        for (code, message) in [
+            ("1", "TypeError: value is not a sequence"),
+            ("'ab'", "TypeError: value is not a sequence"),
+            ("undefined", "TypeError: value is not a sequence"),
+            ("({})", "TypeError: value is not a sequence"),
+            ("() => 1", "TypeError: value is not a sequence"),
+            ("({ [Symbol.iterator]: null })", "TypeError: value is not a sequence"),
+            ("({ [Symbol.iterator]: 1 })", "TypeError: Symbol.iterator is not a function"),
+            ("({ [Symbol.iterator]() { return 1 } })", "TypeError: the iterator is not an object"),
+            ("({ [Symbol.iterator]() { return { next: 1 } } })", "TypeError: the iterator's next is not a function"),
+            (
+                "({ [Symbol.iterator]() { return { next() { return 1 } } } })",
+                "TypeError: the iterator result is not an object",
+            ),
+            ("({ [Symbol.iterator]() { throw new RangeError('get') } })", "RangeError: get"),
+            ("[Symbol()]", "TypeError: Cannot convert a Symbol value to a string"),
+        ] {
+            let err = from::<R, Vec<String>>(s, code).unwrap_err();
+            assert!(err.contains(message), "{code}: {err}");
+        }
+
+        // `sequence` gives each element in turn, stops at the first error of `each` and
+        // leaves the iterator open
+        let value = eval::<R>(
+            s,
+            "var closed = false; \
+             (function* () { try { yield 1; yield 2; yield 3 } finally { closed = true } })()",
+        );
+        let mut seen = Vec::new();
+        let result = s.try_catch(|s| {
+            gosub_js::convert::sequence::<R>(s, value, "it", |s, item| {
+                let n = s.to_number(item)?;
+                seen.push(n);
+                if n == 2.0 {
+                    return Err(s.throw_error(ErrorKind::RangeError, "two"));
+                }
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError: two")));
+        assert_eq!(seen, [1.0, 2.0]);
+        check!(s, "!closed");
+        let value = eval::<R>(s, "new Set(['x', 'y'])");
+        let mut seen = Vec::new();
+        gosub_js::convert::sequence::<R>(s, value, "it", |s, item| {
+            seen.push(s.to_string(item)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["x", "y"]);
+        let value = s.number(1.0);
+        let result = s.try_catch(|s| gosub_js::convert::sequence::<R>(s, value, "f: argument 1", |_, _| Ok(())));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("TypeError: f: argument 1 is not a sequence")));
+    });
+}
+
 fn check_objects<R: Runtime>() {
     realm::<R>().enter(|s| {
         let global = s.global();
@@ -508,6 +621,266 @@ fn check_objects<R: Runtime>() {
         let invalid = eval::<R>(s, "new Date(NaN)");
         let invalid = s.as_object(invalid).unwrap();
         assert!(matches!(s.class(invalid), ObjectClass::Date(time) if time.is_nan()));
+
+        // boxed_primitive: the slot, whatever the page put on the prototype or the box
+        let code = "globalThis.ran = false; globalThis.saved = []; \
+                    for (const C of [Number, String, Boolean, BigInt, Symbol]) for (const k of ['valueOf', 'toString', Symbol.toPrimitive]) \
+                      saved.push([C.prototype, k, Object.getOwnPropertyDescriptor(C.prototype, k)]), Object.defineProperty(C.prototype, k, { get() { ran = true; return () => 'fake' }, configurable: true }); \
+                    globalThis.sym = Symbol('y'); \
+                    [new Number(-0), new String('ab'), new Boolean(false), Object(10n), Object(sym), \
+                     Object.defineProperty(new Number(1), 'valueOf', { value: () => { ran = true; return 2 } }), \
+                     Object.setPrototypeOf(new Number(3), null), \
+                     new Proxy(new Number(1), {}), new Date(5), { valueOf: () => 1 }]";
+        let boxes = eval::<R>(s, code);
+        let boxes = s.as_object(boxes).unwrap();
+        let mut primitives = Vec::new();
+        for index in 0..10 {
+            let boxed = s.get_index(boxes, index).unwrap();
+            let boxed = s.as_object(boxed).unwrap();
+            primitives.push(s.boxed_primitive(boxed).unwrap());
+        }
+        assert_eq!(primitives[0].and_then(|n| s.number_value(n)).map(f64::to_bits), Some((-0.0f64).to_bits()));
+        let text = primitives[1].and_then(|t| s.as_string(t)).map(|t| s.string_text(t));
+        assert_eq!(text.as_deref(), Some("ab"));
+        assert_eq!(primitives[2].and_then(|b| s.boolean_value(b)), Some(false));
+        assert_eq!(primitives[3].map(|b| s.kind(b)), Some(ValueKind::BigInt));
+        put::<R>(s, "big", primitives[3].unwrap());
+        check!(s, "big === 10n");
+        let sym = eval::<R>(s, "sym");
+        assert!(primitives[4].is_some_and(|y| s.strict_equals(y, sym)));
+        assert_eq!(primitives[5].and_then(|n| s.number_value(n)), Some(1.0));
+        assert_eq!(primitives[6].and_then(|n| s.number_value(n)), Some(3.0));
+        assert!(primitives[7..].iter().all(Option::is_none));
+        check!(s, "!ran");
+        eval::<R>(s, "for (const [p, k, d] of saved) if (d) Object.defineProperty(p, k, d); else delete p[k]");
+
+        // entries: a map's and a set's in insertion order, the first `max`; nothing the page
+        // replaced runs, and anything else has none
+        let code = "globalThis.ran = false; globalThis.saved = []; \
+                    for (const C of [Map, Set]) for (const k of ['entries', 'values', 'keys', 'forEach', Symbol.iterator]) { \
+                      saved.push([C.prototype, k, C.prototype[k]]); \
+                      C.prototype[k] = () => { ran = true; return [][Symbol.iterator]() } } \
+                    class M extends Map {} \
+                    const m = new M([['a', 1], ['gone', 0], ['b', 2], ['c', 3]]); m.delete('gone'); \
+                    m.entries = () => { ran = true }; m";
+        let map = eval::<R>(s, code);
+        let map = s.as_object(map).unwrap();
+        let entries = s.entries(map, 10).unwrap();
+        let texts: Vec<String> = entries
+            .iter()
+            .map(|&(k, v)| format!("{}={}", s.to_string(k).unwrap(), s.to_string(v).unwrap()))
+            .collect();
+        assert_eq!(texts, ["a=1", "b=2", "c=3"]);
+        assert_eq!(s.entries(map, 2).unwrap().len(), 2);
+        assert!(s.entries(map, 0).unwrap().is_empty());
+        let set = eval::<R>(s, "new Set(['x', 'y'])");
+        let set = s.as_object(set).unwrap();
+        let entries = s.entries(set, 10).unwrap();
+        let texts: Vec<String> = entries
+            .iter()
+            .map(|&(k, v)| format!("{}={}", s.to_string(k).unwrap(), s.to_string(v).unwrap()))
+            .collect();
+        assert_eq!(texts, ["x=x", "y=y"]);
+        check!(s, "ran === false");
+        eval::<R>(s, "for (const [p, k, f] of saved) p[k] = f");
+        for code in [
+            "new Proxy(new Map([[1, 2]]), {})",
+            "new WeakMap()",
+            "new Map([[1, 2]]).entries()",
+            "[[1, 2]]",
+            "({ 0: 1 })",
+        ] {
+            let other = eval::<R>(s, code);
+            let other = s.as_object(other).unwrap();
+            assert!(s.entries(other, 10).unwrap().is_empty(), "{code}");
+        }
+
+        // proxy_target and prototype: no trap runs
+        let target = eval::<R>(s, "globalThis.target = {}");
+        let proxy = eval::<R>(
+            s,
+            "globalThis.trapped = 0; new Proxy(target, { getPrototypeOf() { trapped++; return null } })",
+        );
+        let proxy = s.as_object(proxy).unwrap();
+        let got = s.proxy_target(proxy).unwrap();
+        assert!(s.strict_equals(got, target));
+        assert!(s.prototype(proxy).is_none());
+        let target = s.as_object(target).unwrap();
+        assert!(s.proxy_target(target).is_none());
+        let prototype = s.prototype(target).unwrap();
+        put::<R>(s, "proto", prototype.into());
+        check!(s, "proto === Object.prototype && trapped === 0");
+        let revoked = eval::<R>(s, "(() => { const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy })()");
+        let revoked = s.as_object(revoked).unwrap();
+        let got = s.proxy_target(revoked).unwrap();
+        assert_eq!(s.kind(got), ValueKind::Null);
+        let bare = eval::<R>(s, "Object.create(null)");
+        let bare = s.as_object(bare).unwrap();
+        assert!(s.prototype(bare).is_none());
+
+        // symbol and get_key: a symbol key, getters run
+        let tag = s.symbol(WellKnownSymbol::ToStringTag);
+        put::<R>(s, "tag", tag);
+        check!(s, "tag === Symbol.toStringTag");
+        let math = eval::<R>(s, "Math");
+        let math = s.as_object(math).unwrap();
+        let got = s.get_key(math, tag).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "Math");
+        let getter = eval::<R>(s, "({ get [Symbol.toStringTag]() { return 'G' }, 1: 'one' })");
+        let getter = s.as_object(getter).unwrap();
+        let got = s.get_key(getter, tag).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "G");
+        let one = s.number(1.0);
+        let got = s.get_key(getter, one).unwrap();
+        assert_eq!(s.to_string(got).unwrap(), "one");
+
+        // has_own_key: own properties only, enumerable or not, symbols too; a proxy's trap runs
+        let owner = eval::<R>(
+            s,
+            "Object.defineProperty(Object.create({ inherited: 1 }), 'hidden', { value: 1 })",
+        );
+        let owner = s.as_object(owner).unwrap();
+        for (name, own) in [("hidden", true), ("inherited", false), ("missing", false)] {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.has_own_key(owner, key.into()).unwrap(), own, "{name}");
+        }
+        assert!(s.has_own_key(math, tag).unwrap());
+        let array = eval::<R>(s, "[5]");
+        let array = s.as_object(array).unwrap();
+        let zero = s.number(0.0);
+        assert!(s.has_own_key(array, zero).unwrap() && !s.has_own_key(array, one).unwrap());
+        let trapped = eval::<R>(
+            s,
+            "new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('own') } })",
+        );
+        let trapped = s.as_object(trapped).unwrap();
+        let key = s.string("a").unwrap();
+        assert!(matches!(
+            s.try_catch(|s| s.has_own_key(trapped, key.into())),
+            Err(Caught::Exception { .. })
+        ));
+
+        // is_own_enumerable: own and enumerable only
+        let tagged = eval::<R>(
+            s,
+            "Object.defineProperty(Object.create({ up: 1, [Symbol.toStringTag]: 'U' }), 'hidden', { value: 1 })",
+        );
+        let tagged = s.as_object(tagged).unwrap();
+        for (name, enumerable) in [("hidden", false), ("up", false), ("missing", false)] {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.is_own_enumerable(tagged, key.into()).unwrap(), enumerable, "{name}");
+        }
+        assert!(!s.is_own_enumerable(tagged, tag).unwrap());
+        let own = eval::<R>(s, "({ a: 1, [Symbol.toStringTag]: 'T' })");
+        let own = s.as_object(own).unwrap();
+        assert!(s.is_own_enumerable(own, tag).unwrap() && !s.is_own_enumerable(math, tag).unwrap());
+        let key = s.string("a").unwrap();
+        assert!(s.is_own_enumerable(own, key.into()).unwrap());
+
+        // own_value: an own data property's value; no getter runs, nothing inherited
+        let held = eval::<R>(
+            s,
+            "globalThis.ran = false; Object.defineProperties(Object.create({ up: 1 }), { d: { value: 7 }, \
+               g: { get() { ran = true; return 1 } } })",
+        );
+        let held = s.as_object(held).unwrap();
+        // a descriptor of g inherits this; it is no data property
+        eval::<R>(s, "Object.prototype.value = 'inherited'");
+        let key = s.string("d").unwrap();
+        let got = s.own_value(held, key.into()).unwrap().unwrap();
+        assert_eq!(s.number_value(got), Some(7.0));
+        for name in ["g", "up", "missing"] {
+            let key = s.string(name).unwrap();
+            assert!(s.own_value(held, key.into()).unwrap().is_none(), "{name}");
+        }
+        check!(s, "!ran");
+        eval::<R>(s, "delete Object.prototype.value");
+
+        // symbol_keys: own enumerable symbol keys only
+        let symbols = eval::<R>(
+            s,
+            "globalThis.own = Symbol('own'); Object.defineProperty(Object.assign(Object.create({ [Symbol('up')]: 1 }), \
+               { a: 1, [own]: 2 }), Symbol('hidden'), { value: 3 })",
+        );
+        let symbols = s.as_object(symbols).unwrap();
+        let keys = s.symbol_keys(symbols).unwrap();
+        let length = s.get(keys, "length").unwrap();
+        assert_eq!(s.number_value(length), Some(1.0));
+        let first = s.get_index(keys, 0).unwrap();
+        let own = eval::<R>(s, "own");
+        assert!(s.strict_equals(first, own));
+        let plain = eval::<R>(s, "({ a: 1 })");
+        let plain = s.as_object(plain).unwrap();
+        let keys = s.symbol_keys(plain).unwrap();
+        let length = s.get(keys, "length").unwrap();
+        assert_eq!(s.number_value(length), Some(0.0));
+
+        // own_accessor: what an own accessor has; no getter runs, nothing inherited, and a
+        // descriptor's inherited `get` does not count
+        let held = eval::<R>(
+            s,
+            "Object.defineProperties(Object.create({ get up() { ran = true } }), { d: { value: 7 }, \
+               g: { get() { ran = true } }, s: { set(v) {} }, b: { get() { ran = true }, set(v) {} }, \
+               n: { get: undefined }, [Symbol.iterator]: { get() { ran = true } } })",
+        );
+        let held = s.as_object(held).unwrap();
+        eval::<R>(s, "Object.prototype.get = () => 1");
+        let cases = [
+            ("g", Some(Accessor::Getter)),
+            ("s", Some(Accessor::Setter)),
+            ("b", Some(Accessor::Both)),
+            ("n", None),
+            ("d", None),
+            ("up", None),
+            ("missing", None),
+        ];
+        for (name, accessor) in cases {
+            let key = s.string(name).unwrap();
+            assert_eq!(s.own_accessor(held, key.into()).unwrap(), accessor, "{name}");
+        }
+        let iterator = s.symbol(WellKnownSymbol::Iterator);
+        assert_eq!(s.own_accessor(held, iterator).unwrap(), Some(Accessor::Getter));
+        check!(s, "!ran");
+        eval::<R>(s, "delete Object.prototype.get");
+        let key = s.string("a").unwrap();
+        assert!(matches!(
+            s.try_catch(|s| s.own_accessor(trapped, key.into())),
+            Err(Caught::Exception { .. })
+        ));
+
+        // is_class_constructor: by the source text, which no toString a page sets changes
+        let cases = [
+            ("(class K {})", true),
+            ("(class extends Array {})", true),
+            ("(class K { static toString() { return 'function () {}' } })", true),
+            ("(class /* ( */ K {})", true),
+            ("(class K { m() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] } })", true),
+            ("(function classy() {})", false),
+            ("(classy => {})", false),
+            ("(class_ => ({}))", false),
+            ("(class$ => {})", false),
+            ("(class1 => {})", false),
+            ("(async classes => {})", false),
+            ("({ class() {} }).class", false),
+            ("({ class /* c */ () {} }).class", false),
+            ("(class\u{feff}/* ( */ K {})", true),
+            // a combining mark, a connector and a joiner continue an identifier
+            ("(class\u{301} => {})", false),
+            ("(class\u{203f}x => {})", false),
+            ("(class\u{200d} => {})", false),
+            ("(class{})", true),
+            ("(class\nK {})", true),
+            ("(class/**/K {})", true),
+            ("(class\u{feff}K {})", true),
+            ("(() => 1)", false),
+            ("Array", false),
+            ("(class K {}).bind(null)", false),
+        ];
+        for (code, class) in cases {
+            let value = eval::<R>(s, code);
+            let function = s.as_function(value).unwrap();
+            assert_eq!(s.is_class_constructor(function), class, "{code}");
+        }
     });
 }
 
@@ -3418,6 +3791,11 @@ fn conversions() {
 #[test]
 fn dom_strings_keep_lone_surrogates() {
     check_dom_strings::<V8>();
+}
+
+#[test]
+fn sequences() {
+    check_sequences::<V8>();
 }
 
 #[test]
