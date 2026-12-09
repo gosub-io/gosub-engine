@@ -220,6 +220,8 @@ fn arguments_are_checked() {
         "Vec<Vec<R::Value<'s>>>",
         "Option<Vec<Vec<R::Object<'s>>>>",
         "Vec<Option<Vec<R::Value<'s>>>>",
+        "Vec<std::option::Option<R::Object<'s>>>",
+        "Vec<core::option::Option<R::Value<'s>>>",
     ] {
         fails(
             "",
@@ -237,12 +239,14 @@ fn arguments_are_checked() {
         "impl Element { #[operation] fn f<'s, R: Runtime>(&self, a: std::vec::Vec<R::Value<'s>>) {} }",
         "a sequence of handles (sequence<any>, sequence<object>) is not supported yet",
     );
-    // another type named `Vec` is left to its own `FromJs`
-    let out = expansion(
-        "",
-        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, a: custom::Vec<R::Value<'s>>) {} }",
-    );
-    assert!(!out.contains("compile_error"), "{out}");
+    // another type named `Vec` or `Option` is left to its own `FromJs`
+    for ty in ["custom::Vec<R::Value<'s>>", "Vec<custom::Option<R::Value<'s>>>"] {
+        let out = expansion(
+            "",
+            &format!("impl Element {{ #[operation] fn f<'s, R: Runtime>(&self, a: {ty}) {{}} }}"),
+        );
+        assert!(!out.contains("compile_error"), "{ty}: {out}");
+    }
     fails(
         "",
         "impl Element { #[operation] fn f(&self, #[optional] a: u32) {} }",
