@@ -1,3 +1,4 @@
+use crate::engine::context::{InputTaken, ScrollKey};
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
@@ -393,12 +394,12 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Session history (tree). Fresh navigations push, back/forward move the cursor.
     history: History,
     reported_cursor: CursorShape,
-    /// A resident renderer holds the pointer (a drag, an open dropdown): moves
-    /// and wheel go to it rather than through hover and page scrolling.
-    remote_capture: bool,
-    /// What a resident renderer last said about focus on its page: `Some(editable)`
-    /// while something is focused. Decides which keys scroll the page here.
-    remote_focus: Option<bool>,
+    /// The page holds the pointer (a drag, an open dropdown): for a resident renderer,
+    /// moves and wheel go to it rather than through hover and page scrolling.
+    page_capture: bool,
+    /// What the page's input last said about focus: `Some(editable)` while something is
+    /// focused. Decides which keys a resident renderer's page is sent.
+    page_focus: Option<bool>,
     /// Scroll to apply once the just-committed document has laid out (positions and page
     /// height are only known then, and `set_scroll` clamps against the latter). Set by
     /// `on_nav_result`, consumed by `tick_draw`.
@@ -553,8 +554,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             diagnostics_due: None,
             history: History::default(),
             reported_cursor: CursorShape::Default,
-            remote_capture: false,
-            remote_focus: None,
+            page_capture: false,
+            page_focus: None,
             pending_scroll: None,
             pending_offers: std::collections::VecDeque::new(),
             downloads: std::collections::HashMap::new(),
@@ -1098,9 +1099,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.emit_history_changed();
                 // set_document cleared hover state; the next mouse move re-derives it.
                 self.report_cursor(CursorShape::Default);
-                // A new page: whatever the old one's renderer held or focused is gone.
-                self.remote_capture = false;
-                self.remote_focus = None;
+                // A new page: whatever the old one held or focused is gone.
+                self.page_capture = false;
+                self.page_focus = None;
             }
             NavigationResult::NoContent { nav_id, url } => {
                 self.end_navigation_in_place(nav_id, url, "no content");
@@ -1186,92 +1187,49 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     fn handle_key_down(&mut self, key: &str, modifiers: Modifiers) -> ControlFlow {
-        // A page a resident renderer retains gets every key its focus might want:
-        // all of them while something is focused there, and all but the page-scrolling
-        // ones otherwise. Those scroll here, as they would with nothing focused.
-        if self.remote_input_available() {
-            let scrolls = matches!(
-                key,
-                "ArrowDown" | "ArrowUp" | "ArrowRight" | "ArrowLeft" | "PageDown" | "PageUp" | " " | "Home" | "End"
-            );
-            if self.remote_focus.is_some() || !scrolls {
-                self.forward_input(InputEvent::KeyDown {
-                    key: key.to_string(),
-                    modifiers: modifiers.bits(),
-                });
-                self.runtime.dirty = true;
+        let scroll_key = ScrollKey::of(key, modifiers);
+        // The page gets the key first and scrolls with it only when it does not take it (an
+        // effect). With nothing focused on a resident renderer's page the page-scrolling keys
+        // scroll here at once: nothing there would take them.
+        let scrolls_here = self.remote_input_available() && self.page_focus.is_none() && scroll_key.is_some();
+        if !scrolls_here {
+            if let Some(taken) = self.forward_input(InputEvent::KeyDown {
+                key: key.to_string(),
+                modifiers: modifiers.bits(),
+            }) {
+                match taken {
+                    InputTaken::Renderer => self.runtime.dirty = true,
+                    InputTaken::Document { changed } => {
+                        self.runtime.dirty |= changed;
+                        self.runtime.render_now |= changed;
+                    }
+                }
                 return ControlFlow::Continue;
             }
         }
-        // The focused control gets non-Tab keys first (typing; more editing follows).
-        if key != "Tab" {
-            let chord = modifiers.intersects(Modifiers::CONTROL | Modifiers::META);
-            let alt = modifiers.contains(Modifiers::ALT);
-            let shift = modifiers.contains(Modifiers::SHIFT);
-            if self.context.edit_key(key, chord, alt, shift) {
-                self.runtime.dirty = true;
-                self.runtime.render_now = true;
-                self.run_pending_submission();
-                self.run_clipboard_traffic();
-                self.run_picker_request();
-                return ControlFlow::Continue;
-            }
-            // A clipboard chord can ask for a paste without consuming the key visibly.
-            self.run_clipboard_traffic();
+        match scroll_key {
+            Some(key) => self.scroll_by_key(key),
+            None => ControlFlow::Continue,
         }
+    }
+
+    /// Scroll the page as a key asks.
+    fn scroll_by_key(&mut self, key: ScrollKey) -> ControlFlow {
+        /// One arrow-key step, matching a wheel notch.
+        const LINE: f32 = 40.0;
+        /// "Almost to the end of the page" - clamped to the real maximum by the scroll state, so
+        /// it means "top"/"bottom" for Home/End.
+        const FAR: f32 = 1.0e9;
+        let page = (self.context.viewport().height as f32 - LINE).max(LINE);
         match key {
-            // Focus traversal.
-            "Tab" => {
-                self.context.focus_step(modifiers.contains(Modifiers::SHIFT));
-                self.runtime.dirty = true;
-                self.runtime.render_now = true;
-                self.emit_focus_changed();
-                ControlFlow::Continue
-            }
-            "Escape" => {
-                if self.context.set_focus(None, false) {
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
-                    self.emit_focus_changed();
-                }
-                ControlFlow::Continue
-            }
-            // Activate a focused link.
-            "Enter" => {
-                if let Some((url, referrer_policy)) = self
-                    .context
-                    .focused_link()
-                    .and_then(|(href, policy)| self.page_link_target(&href).map(|url| (url, policy)))
-                {
-                    self.follow_link(url.to_string(), referrer_policy);
-                }
-                ControlFlow::Continue
-            }
-            // Page scrolling - only while no text-editable element is focused (an editable
-            // will own these keys once editing lands).
-            _ if !self.context.focused_editable() => {
-                /// One arrow-key step, matching a wheel notch.
-                const LINE: f32 = 40.0;
-                /// "Almost to the end of the page" - clamped to the real maximum by the
-                /// scroll state, so it means "top"/"bottom" for Home/End.
-                const FAR: f32 = 1.0e9;
-                let page = (self.context.viewport().height as f32 - LINE).max(LINE);
-                let shift = modifiers.contains(Modifiers::SHIFT);
-                match key {
-                    "ArrowDown" => self.scroll_page_by(0.0, LINE, false),
-                    "ArrowUp" => self.scroll_page_by(0.0, -LINE, false),
-                    "ArrowRight" => self.scroll_page_by(LINE, 0.0, false),
-                    "ArrowLeft" => self.scroll_page_by(-LINE, 0.0, false),
-                    "PageDown" => self.scroll_page_by(0.0, page, false),
-                    "PageUp" => self.scroll_page_by(0.0, -page, false),
-                    " " if shift => self.scroll_page_by(0.0, -page, false),
-                    " " => self.scroll_page_by(0.0, page, false),
-                    "Home" => self.scroll_page_by(0.0, -FAR, false),
-                    "End" => self.scroll_page_by(0.0, FAR, false),
-                    _ => ControlFlow::Continue,
-                }
-            }
-            _ => ControlFlow::Continue,
+            ScrollKey::LineDown => self.scroll_page_by(0.0, LINE, false),
+            ScrollKey::LineUp => self.scroll_page_by(0.0, -LINE, false),
+            ScrollKey::LineRight => self.scroll_page_by(LINE, 0.0, false),
+            ScrollKey::LineLeft => self.scroll_page_by(-LINE, 0.0, false),
+            ScrollKey::PageDown => self.scroll_page_by(0.0, page, false),
+            ScrollKey::PageUp => self.scroll_page_by(0.0, -page, false),
+            ScrollKey::Home => self.scroll_page_by(0.0, -FAR, false),
+            ScrollKey::End => self.scroll_page_by(0.0, FAR, false),
         }
     }
 
@@ -1892,13 +1850,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 let scale = self.visual.scale() as f32;
                 let (delta_x, delta_y) = (delta_x / scale, delta_y / scale);
                 // A resident renderer holding the pointer (an open dropdown) takes the wheel.
-                if self.remote_capture {
+                if self.page_capture && self.remote_input_available() {
                     if let Some((px, py)) = self.context.pointer() {
-                        if self.forward_input(InputEvent::Wheel {
-                            x: px,
-                            y: py,
-                            delta_y: delta_y as f64,
-                        }) {
+                        if self
+                            .forward_input(InputEvent::Wheel {
+                                x: px,
+                                y: py,
+                                delta_y: delta_y as f64,
+                            })
+                            .is_some()
+                        {
                             self.runtime.dirty = true;
                             return ControlFlow::Continue;
                         }
@@ -1935,96 +1896,83 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         url: link_url,
                     });
                 }
-                // A resident renderer holding the pointer gets the move; the page's own
-                // gestures and popups live there, and it answers with the cursor.
-                if self.remote_capture
-                    && self.forward_input(InputEvent::PointerMove {
+                // The page gets the move where its gestures and popups live, and answers with the
+                // cursor: a document here always, a resident renderer while it holds the pointer.
+                let to_page = self.page_capture || !self.remote_input_available();
+                match to_page.then(|| {
+                    self.forward_input(InputEvent::PointerMove {
                         x: x as f64,
                         y: y as f64,
                     })
-                {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                // Each of these must run: a drag doesn't get to skip a move because hover changed.
-                let popup_dirty = self.context.popup_hover_at(x as f64, y as f64);
-                let drag_dirty = self.context.drag_move(x as f64, y as f64);
-                let cursor = self.context.cursor_at(x as f64, y as f64);
-                self.report_cursor(cursor);
-                if visual_dirty || popup_dirty || drag_dirty {
-                    self.runtime.dirty = true;
-                    // A resize re-layouts the page; let the frame tick pace it so a burst of
-                    // pointer events collapses into one render instead of one each.
-                    self.runtime.render_now = !self.context.is_resizing();
+                }) {
+                    Some(Some(InputTaken::Renderer)) => self.runtime.dirty = true,
+                    Some(Some(InputTaken::Document { changed })) => {
+                        if visual_dirty || changed {
+                            self.runtime.dirty = true;
+                            // A resize re-layouts the page; let the frame tick pace it so a burst
+                            // of pointer events collapses into one render instead of one each.
+                            self.runtime.render_now = !self.context.is_resizing();
+                        }
+                    }
+                    _ => {
+                        let cursor = self.context.cursor_at(x as f64, y as f64);
+                        self.report_cursor(cursor);
+                        if visual_dirty {
+                            self.runtime.dirty = true;
+                            self.runtime.render_now = !self.context.is_resizing();
+                        }
+                    }
                 }
                 ControlFlow::Continue
             }
             TabCommand::MouseDown { x, y, button } => {
                 let (x, y) = self.layout_point(x, y);
                 if matches!(button, crate::events::MouseButton::Left) {
-                    // A page a resident renderer retains takes the press there, every
-                    // press: focus and blur, a link under the pointer, activation, and
-                    // what they ask for come back as effects the broker judges. Nothing
-                    // here has a document to focus, and a link followed from here would
-                    // leave the renderer's focus where it was.
-                    if self.forward_input(InputEvent::PointerDown {
+                    // The page takes the press where its DOM is, every press: focus and blur, a
+                    // link under the pointer, activation, and what they ask for come back as
+                    // effects judged here.
+                    match self.forward_input(InputEvent::PointerDown {
                         x: x as f64,
                         y: y as f64,
                         button,
                     }) {
-                        self.runtime.dirty = true;
-                        return ControlFlow::Continue;
-                    }
-                    // Click-to-focus (or blur when the click lands on nothing focusable),
-                    // before any link activation.
-                    let focused = self.context.focus_at(x as f64, y as f64);
-                    if focused {
-                        self.emit_focus_changed();
-                    }
-                    if let Some((href, policy)) = self.context.hover_link() {
-                        if let Some(url) = self.page_link_target(&href) {
-                            self.follow_link(url.to_string(), policy);
+                        Some(taken) => self.runtime.render_now |= taken == InputTaken::Document { changed: true },
+                        // No document anywhere to focus; a renderer that keeps nothing between
+                        // renders gave the hover its link.
+                        None => {
+                            if let Some((href, policy)) = self.context.hover_link() {
+                                if let Some(url) = self.page_link_target(&href) {
+                                    self.follow_link(url.to_string(), policy);
+                                }
+                                return ControlFlow::Continue;
+                            }
                         }
-                        return ControlFlow::Continue;
                     }
-                    // Activation (checkbox/radio toggles) lands in the same render as the focus.
-                    let toggled = self.context.activate_at(x as f64, y as f64);
-                    if focused || toggled {
-                        self.runtime.render_now = true;
-                    }
-                    self.run_pending_submission();
-                    self.run_picker_request();
                 }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::KeyDown { key, modifiers, .. } => self.handle_key_down(&key, modifiers),
             TabCommand::TextInput { text } => {
-                if self.forward_input(InputEvent::Text { text: text.clone() }) {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                if self.context.insert_text(&text) {
-                    self.runtime.render_now = true;
+                if let Some(taken) = self.forward_input(InputEvent::Text { text }) {
+                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
                 }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::PickerChanged { value } => {
-                if self.forward_input(InputEvent::PickerChanged { value: value.clone() }) {
-                    self.runtime.dirty = true;
-                    return ControlFlow::Continue;
-                }
-                if self.context.set_picker_value(&value) {
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
+                match self.forward_input(InputEvent::PickerChanged { value }) {
+                    Some(InputTaken::Renderer) => self.runtime.dirty = true,
+                    Some(InputTaken::Document { changed: true }) => {
+                        self.runtime.dirty = true;
+                        self.runtime.render_now = true;
+                    }
+                    _ => {}
                 }
                 ControlFlow::Continue
             }
             TabCommand::PickerClosed => {
-                if !self.forward_input(InputEvent::PickerClosed) {
-                    self.context.end_picker();
-                }
+                self.forward_input(InputEvent::PickerClosed);
                 ControlFlow::Continue
             }
             TabCommand::SetScroll { x, y } => {
@@ -2037,14 +1985,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::MouseUp { x, y, button } => {
                 let (x, y) = self.layout_point(x, y);
-                // Ends a gesture on either side; a resident renderer answers with the
-                // capture released.
-                self.forward_input(InputEvent::PointerUp {
+                // Ends a gesture where the page is; it answers with the capture released. A
+                // document half a resident renderer stands in for ends its own.
+                if self.forward_input(InputEvent::PointerUp {
                     x: x as f64,
                     y: y as f64,
                     button,
-                });
-                self.context.end_drag();
+                }) == Some(InputTaken::Renderer)
+                {
+                    self.context.end_drag();
+                }
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -2391,40 +2341,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.emit_history_changed();
     }
 
-    /// Forward Ctrl+C/X text to the embedder and relay a Ctrl+V as a paste request; the
-    /// embedder answers the latter with `TabCommand::TextInput`.
-    fn run_clipboard_traffic(&mut self) {
-        if let Some(text) = self.context.take_clipboard_write() {
-            self.send_event(EngineEvent::ClipboardWrite {
-                tab_id: self.tab_id,
-                text,
-            });
-        }
-        if self.context.take_paste_request() {
-            self.send_event(EngineEvent::PasteRequested { tab_id: self.tab_id });
-        }
-    }
-
-    /// Tell the embedder an input wants its picker, if the last click/key activated one.
-    fn run_picker_request(&mut self) {
-        if let Some(req) = self.context.take_picker_request() {
-            self.send_event(EngineEvent::PickerRequested {
-                tab_id: self.tab_id,
-                kind: req.kind,
-                x: req.anchor.x as f32,
-                y: req.anchor.y as f32,
-                width: req.anchor.width as f32,
-                height: req.anchor.height as f32,
-                value: req.value,
-                min: req.min,
-                max: req.max,
-                step: req.step,
-            });
-        }
-    }
-
-    /// Run a form submission the browsing context queued for the last click/key. Pushes a
-    /// history entry like any fresh navigation.
     /// Whether this tab's input goes to a resident renderer's retained page.
     fn remote_input_available(&self) -> bool {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -2437,33 +2353,27 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// Send one input event to the resident renderer retaining this tab's page.
-    /// False when there is none, so the caller handles the input in-process.
-    fn forward_input(&mut self, event: InputEvent) -> bool {
-        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-        {
-            self.context.remote_input(event)
-        }
-        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
-        {
-            let _ = event;
-            false
-        }
+    /// Send one input event to the page, where its DOM is, and act on what it asked for so far.
+    /// `None` when nothing holds the page, so the caller handles what it can itself.
+    fn forward_input(&mut self, event: InputEvent) -> Option<InputTaken> {
+        let taken = self.context.input(event)?;
+        self.apply_input_effects();
+        Some(taken)
     }
 
-    /// Act on what input passes asked for, each judged first (see
+    /// Act on what the page's input asked for, each judged first (see
     /// [`remote_effects`](crate::engine::tab::remote_effects)).
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    fn apply_remote_effects(&mut self) {
+    fn apply_input_effects(&mut self) {
         use crate::engine::tab::remote_effects::{action_for, Action};
         let viewport = (
             self.context.viewport().width as f64,
             self.context.viewport().height as f64,
         );
-        for (provenance, effect) in self.context.take_remote_effects() {
+        let from_renderer = self.remote_input_available();
+        for (provenance, effect) in self.context.take_input_effects() {
             match action_for(effect, provenance, self.current_url.as_ref(), viewport) {
                 Ok(Action::Focus { focused, editable }) => {
-                    self.remote_focus = focused.then_some(editable);
+                    self.page_focus = focused.then_some(editable);
                     self.send_event(EngineEvent::FocusChanged {
                         tab_id: self.tab_id,
                         focused,
@@ -2521,8 +2431,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     text,
                 }),
                 Ok(Action::PasteRequested) => self.send_event(EngineEvent::PasteRequested { tab_id: self.tab_id }),
-                Ok(Action::Capture(pointer)) => self.remote_capture = pointer,
-                Err(why) => log::warn!("the renderer asked for {why}; ignored"),
+                Ok(Action::Capture(pointer)) => self.page_capture = pointer,
+                Ok(Action::ScrollKey(key)) => {
+                    let _ = self.scroll_by_key(key);
+                }
+                // A page parsed here asking for what it may not reach is a refused link of its own;
+                // a renderer asking for it is one gone wrong.
+                Err(why) if from_renderer => log::warn!("the renderer asked for {why}; ignored"),
+                Err(why) => log::debug!("the page asked for {why}; not done"),
             }
         }
     }
@@ -2584,54 +2500,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
             height: (bottom - top) as f32,
             message,
         });
-    }
-
-    fn run_pending_submission(&mut self) {
-        if let Some(report) = self.context.take_invalid_report() {
-            match report.anchor {
-                Some((bounds, layer)) => {
-                    // The submit gave the control the focus; a renderer process reports that with
-                    // its effects.
-                    self.emit_focus_changed();
-                    self.report_invalid(bounds, layer, report.message);
-                }
-                None => log::warn!(
-                    "Tab[{:?}] an invalid form control that is not rendered stopped a submit",
-                    self.tab_id
-                ),
-            }
-        }
-        let Some(sub) = self.context.take_submission() else {
-            return;
-        };
-        // A form is the page navigating, like a link: `action="file:///"`,
-        // `data:` or `gosub://` from a web page goes nowhere.
-        let allowed = self
-            .current_url
-            .as_ref()
-            .is_some_and(|current| crate::engine::tab::page_may_navigate(current, &sub.url));
-        if !allowed {
-            log::debug!(
-                "form submission to {} not followed: scheme not allowed from a page",
-                sub.url
-            );
-            return;
-        }
-        let (method, body) = if sub.post {
-            (Method::POST, sub.body.map(form_request_body))
-        } else {
-            (Method::GET, None)
-        };
-        let initiator = self.current_url.clone();
-        self.navigate_request(
-            sub.url.to_string(),
-            method,
-            body,
-            HistoryIntent::Push,
-            initiator.as_ref(),
-            sub.referrer_policy,
-            CacheMode::Default,
-        );
     }
 
     /// Emit `CursorChanged` if the shape differs from the last one reported.
@@ -3613,7 +3481,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             if self.context.poll_remote_passes() {
                 self.runtime.dirty = true;
             }
-            self.apply_remote_effects();
+            self.apply_input_effects();
             self.publish_remote_script_reports();
         }
         // A zoom that has held still is drawn again, sharp at its scale.

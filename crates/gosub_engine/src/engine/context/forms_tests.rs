@@ -1,5 +1,6 @@
-//! Form interaction tests: drive a `BrowsingContext` the way the tab worker does (hit-test,
-//! focus, activate, keys, drags) and assert the state it leaves on the document. Runs the real
+//! Form interaction tests: drive the document half's input layer (hit-test, focus, activate,
+//! keys, drags) and assert the state it leaves on the document. The tab worker sends the same
+//! input as events; "events in, effects out" below covers that path. Runs the real
 //! pipeline in-process; coordinates come from the layout tree, never from pixels.
 
 use super::*;
@@ -108,11 +109,11 @@ fn border_box(ctx: &Ctx, node: NodeId) -> gosub_render_pipeline::common::geo::Re
         .unwrap_or_else(|| panic!("{node:?} has no layout box"))
 }
 
-/// What the tab worker does for a left click at viewport `(x, y)`.
+/// A left click at viewport `(x, y)`, through the input layer's steps one by one.
 fn click_at(ctx: &mut Ctx, x: f64, y: f64) {
     ctx.update_hover(x, y);
-    ctx.focus_at(x, y);
-    ctx.activate_at(x, y);
+    ctx.page_mut().focus_at(x, y);
+    ctx.page_mut().activate_at(x, y);
     ctx.end_drag();
     render(ctx);
 }
@@ -129,11 +130,11 @@ fn key(ctx: &mut Ctx, k: &str) {
 /// A key with Ctrl (`ctrl`) and/or Shift held.
 fn chord(ctx: &mut Ctx, k: &str, ctrl: bool, shift: bool) {
     if k == "Tab" {
-        ctx.focus_step(shift);
+        ctx.page_mut().focus_step(shift);
     } else if k == "ShiftTab" {
-        ctx.focus_step(true);
+        ctx.page_mut().focus_step(true);
     } else {
-        ctx.edit_key(k, ctrl, false, shift);
+        ctx.page_mut().edit_key(k, ctrl, false, shift);
     }
     render(ctx);
 }
@@ -338,10 +339,14 @@ fn textarea_takes_newlines_and_enter_in_input_submits() {
     key(&mut ctx, "Enter");
     type_text(&mut ctx, "two");
     assert_eq!(value(&ctx, "ta"), "one\ntwo");
-    assert!(ctx.take_submission().is_none(), "Enter in a textarea never submits");
+    assert!(
+        ctx.page_mut().take_submission().is_none(),
+        "Enter in a textarea never submits"
+    );
     click(&mut ctx, "q");
     key(&mut ctx, "Enter");
     let sub = ctx
+        .page_mut()
         .take_submission()
         .unwrap_or_else(|| panic!("Enter in a text field submits"));
     assert_eq!(sub.url.as_str(), "http://test.local/go?q=x");
@@ -605,7 +610,10 @@ fn select_default_is_the_last_selected_else_the_first_enabled_option() {
     assert_eq!(select_label(&ctx, "enabled"), "Three");
 
     click(&mut ctx, "go");
-    let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
+    let sub = ctx
+        .page_mut()
+        .take_submission()
+        .unwrap_or_else(|| panic!("submit button submits"));
     assert_eq!(sub.body, Some(FormBody::UrlEncoded("last=Two&enabled=Three".into())));
 }
 
@@ -643,10 +651,10 @@ fn range_keys_and_drag() {
     // Press on the left end and drag to the right end.
     let b = border_box(&ctx, by_id(&ctx, "r"));
     let y = b.y + b.height / 2.0;
-    ctx.focus_at(b.x + 1.0, y);
-    ctx.activate_at(b.x + 1.0, y);
+    ctx.page_mut().focus_at(b.x + 1.0, y);
+    ctx.page_mut().activate_at(b.x + 1.0, y);
     assert_eq!(value(&ctx, "r"), "0", "press jumps the thumb");
-    ctx.drag_move(b.x + b.width - 1.0, y);
+    ctx.page_mut().drag_move(b.x + b.width - 1.0, y);
     ctx.end_drag();
     assert_eq!(value(&ctx, "r"), "100");
 }
@@ -666,10 +674,10 @@ fn a_rotated_range_follows_the_pointer_where_it_shows() {
     let mut ctx = page(r#"<input id="r" type="range" min="0" max="100" value="50" style="transform: rotate(180deg)">"#);
     let b = border_box(&ctx, by_id(&ctx, "r"));
     let y = b.y + b.height / 2.0;
-    ctx.focus_at(b.x + 1.0, y);
-    ctx.activate_at(b.x + 1.0, y);
+    ctx.page_mut().focus_at(b.x + 1.0, y);
+    ctx.page_mut().activate_at(b.x + 1.0, y);
     assert_eq!(value(&ctx, "r"), "100", "press jumps the thumb");
-    ctx.drag_move(b.x + b.width - 1.0, y);
+    ctx.page_mut().drag_move(b.x + b.width - 1.0, y);
     ctx.end_drag();
     assert_eq!(value(&ctx, "r"), "0");
 }
@@ -680,47 +688,59 @@ fn color_input_asks_the_embedder_and_takes_its_answers() {
         r##"<input id="c" type="color" value="#0066CC"><label for="c" id="l">pick</label>
             <input id="d" type="color" disabled>"##,
     );
-    assert!(ctx.take_picker_request().is_none());
+    assert!(ctx.page_mut().take_picker_request().is_none());
 
     // A click asks for the picker over the control, with its current colour.
     click(&mut ctx, "c");
-    let req = ctx.take_picker_request().expect("a click asks for the picker");
+    let req = ctx
+        .page_mut()
+        .take_picker_request()
+        .expect("a click asks for the picker");
     assert_eq!(req.node, by_id(&ctx, "c"));
     assert_eq!(req.kind, crate::engine::events::PickerKind::Color);
     assert_eq!(req.value, "#0066cc", "the value is handed over sanitised");
     let b = border_box(&ctx, by_id(&ctx, "c"));
     assert_eq!((req.anchor.x, req.anchor.y), (b.x, b.y));
     assert_eq!((req.anchor.width, req.anchor.height), (b.width, b.height));
-    assert!(ctx.take_picker_request().is_none(), "a request is handed over once");
+    assert!(
+        ctx.page_mut().take_picker_request().is_none(),
+        "a request is handed over once"
+    );
 
     // Answers arrive in any CSS notation and land as the simple colour the control holds.
-    assert!(ctx.set_picker_value("rebeccapurple"));
+    assert!(ctx.page_mut().set_picker_value("rebeccapurple"));
     assert_eq!(value(&ctx, "c"), "#663399");
-    assert!(ctx.set_picker_value("rgb(255, 0, 0)"));
+    assert!(ctx.page_mut().set_picker_value("rgb(255, 0, 0)"));
     assert_eq!(value(&ctx, "c"), "#ff0000");
     assert!(
-        !ctx.set_picker_value("#FF0000"),
+        !ctx.page_mut().set_picker_value("#FF0000"),
         "the same colour again is not a change"
     );
-    assert!(ctx.set_picker_value("not a colour"));
+    assert!(ctx.page_mut().set_picker_value("not a colour"));
     assert_eq!(value(&ctx, "c"), "#000000", "unparsable sanitises to black");
 
     // Once the picker is closed, stray answers go nowhere.
-    ctx.end_picker();
-    assert!(!ctx.set_picker_value("#123456"));
+    ctx.page_mut().end_picker();
+    assert!(!ctx.page_mut().set_picker_value("#123456"));
     assert_eq!(value(&ctx, "c"), "#000000");
 
     // The keyboard opens it too, and a label click reaches the control.
     key(&mut ctx, "Enter");
-    assert_eq!(ctx.take_picker_request().map(|r| r.value).as_deref(), Some("#000000"));
+    assert_eq!(
+        ctx.page_mut().take_picker_request().map(|r| r.value).as_deref(),
+        Some("#000000")
+    );
     key(&mut ctx, " ");
-    assert!(ctx.take_picker_request().is_some());
+    assert!(ctx.page_mut().take_picker_request().is_some());
     click(&mut ctx, "l");
-    assert_eq!(ctx.take_picker_request().map(|r| r.node), Some(by_id(&ctx, "c")));
+    assert_eq!(
+        ctx.page_mut().take_picker_request().map(|r| r.node),
+        Some(by_id(&ctx, "c"))
+    );
 
     // A disabled control asks for nothing.
     click(&mut ctx, "d");
-    assert!(ctx.take_picker_request().is_none());
+    assert!(ctx.page_mut().take_picker_request().is_none());
 }
 
 #[test]
@@ -733,41 +753,44 @@ fn date_inputs_ask_for_a_picker_and_take_only_valid_answers() {
            <input id="ro" type="date" readonly value="2026-01-01">"#,
     );
     click(&mut ctx, "d");
-    let req = ctx.take_picker_request().expect("a date input asks");
+    let req = ctx.page_mut().take_picker_request().expect("a date input asks");
     assert_eq!(req.kind, PickerKind::Date);
     assert_eq!(req.value, "2026-09-15");
     assert_eq!(
         (req.min.as_deref(), req.max.as_deref(), req.step.as_deref()),
         (Some("2026-01-01"), Some("2026-12-31"), Some("7"))
     );
-    assert!(ctx.set_picker_value("2026-10-01"));
+    assert!(ctx.page_mut().set_picker_value("2026-10-01"));
     assert_eq!(value(&ctx, "d"), "2026-10-01");
-    assert!(ctx.set_picker_value("2026-02-30"));
+    assert!(ctx.page_mut().set_picker_value("2026-02-30"));
     assert_eq!(value(&ctx, "d"), "", "an impossible date clears the control");
-    ctx.end_picker();
+    ctx.page_mut().end_picker();
 
     click(&mut ctx, "t");
-    let req = ctx.take_picker_request().expect("a time input asks");
+    let req = ctx.page_mut().take_picker_request().expect("a time input asks");
     assert_eq!(
         (req.kind, req.value.as_str(), req.min),
         (PickerKind::Time, "10:35", None)
     );
-    assert!(ctx.set_picker_value("23:59:30"));
+    assert!(ctx.page_mut().set_picker_value("23:59:30"));
     assert_eq!(value(&ctx, "t"), "23:59:30");
-    ctx.end_picker();
+    ctx.page_mut().end_picker();
 
     // Empty until picked; a space between date and time is taken and normalised.
     click(&mut ctx, "dt");
-    let req = ctx.take_picker_request().expect("a datetime-local input asks");
+    let req = ctx
+        .page_mut()
+        .take_picker_request()
+        .expect("a datetime-local input asks");
     assert_eq!((req.kind, req.value.as_str()), (PickerKind::DateTimeLocal, ""));
-    assert!(ctx.set_picker_value("2026-09-15 10:35"));
+    assert!(ctx.page_mut().set_picker_value("2026-09-15 10:35"));
     assert_eq!(value(&ctx, "dt"), "2026-09-15T10:35");
-    ctx.end_picker();
+    ctx.page_mut().end_picker();
 
     // Readonly date inputs are not editable by picker either.
     click(&mut ctx, "ro");
-    assert!(ctx.take_picker_request().is_none());
-    assert!(!ctx.set_picker_value("2026-05-05"));
+    assert!(ctx.page_mut().take_picker_request().is_none());
+    assert!(!ctx.page_mut().set_picker_value("2026-05-05"));
 }
 
 #[test]
@@ -776,11 +799,11 @@ fn color_input_submits_what_the_picker_chose() {
         r##"<form id="f" action="/go"><input name="c" id="c" type="color" value="#0066cc"><input id="s" type="submit"></form>"##,
     );
     click(&mut ctx, "c");
-    ctx.take_picker_request();
-    ctx.set_picker_value("Rebeccapurple");
-    ctx.end_picker();
+    ctx.page_mut().take_picker_request();
+    ctx.page_mut().set_picker_value("Rebeccapurple");
+    ctx.page_mut().end_picker();
     click(&mut ctx, "s");
-    let sub = ctx.take_submission().expect("submitted");
+    let sub = ctx.page_mut().take_submission().expect("submitted");
     assert_eq!(sub.url.query(), Some("c=%23663399"));
 }
 
@@ -794,6 +817,7 @@ fn a_form_to_a_gemini_url_sends_its_input_as_the_query() {
     type_text(&mut ctx, "a b&ü");
     key(&mut ctx, "Enter");
     let sub = ctx
+        .page_mut()
         .take_submission()
         .unwrap_or_else(|| panic!("Enter in the field submits"));
     assert_eq!(sub.url.as_str(), "gemini://h.test/search?a%20b%26%C3%BC");
@@ -822,7 +846,10 @@ fn submit_encodes_live_state_and_reset_restores_it() {
     click(&mut ctx, "c");
     click(&mut ctx, "r2");
     click(&mut ctx, "go");
-    let sub = ctx.take_submission().unwrap_or_else(|| panic!("submit button submits"));
+    let sub = ctx
+        .page_mut()
+        .take_submission()
+        .unwrap_or_else(|| panic!("submit button submits"));
     assert!(sub.post);
     assert_eq!(sub.url.as_str(), "http://test.local/echo");
     assert_eq!(
@@ -834,14 +861,14 @@ fn submit_encodes_live_state_and_reset_restores_it() {
     assert_eq!(value(&ctx, "t"), "a b");
     assert!(is_checked(&ctx, by_id(&ctx, "c")));
     assert!(!is_checked(&ctx, by_id(&ctx, "r2")));
-    assert!(ctx.take_submission().is_none());
+    assert!(ctx.page_mut().take_submission().is_none());
 }
 
 #[test]
 fn get_submit_replaces_the_query() {
     let mut ctx = page(r#"<form action="/s?old=1"><input name="q" value="v"><button id="b">go</button></form>"#);
     click(&mut ctx, "b");
-    let sub = ctx.take_submission().unwrap_or_else(|| panic!("submits"));
+    let sub = ctx.page_mut().take_submission().unwrap_or_else(|| panic!("submits"));
     assert!(!sub.post);
     assert_eq!(sub.url.as_str(), "http://test.local/s?q=v");
 }
@@ -853,9 +880,9 @@ fn textarea_grip_drag_resizes() {
     let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
     let before = border_box(&ctx, by_id(&ctx, "ta"));
     let (gx, gy) = (before.x + before.width - 4.0, before.y + before.height - 4.0);
-    ctx.focus_at(gx, gy);
-    ctx.activate_at(gx, gy);
-    ctx.drag_move(gx + 50.0, gy + 30.0);
+    ctx.page_mut().focus_at(gx, gy);
+    ctx.page_mut().activate_at(gx, gy);
+    ctx.page_mut().drag_move(gx + 50.0, gy + 30.0);
     ctx.end_drag();
     render(&mut ctx);
     let after = border_box(&ctx, by_id(&ctx, "ta"));
@@ -880,9 +907,9 @@ fn a_scaled_textarea_resizes_from_the_grip_where_it_shows() {
         before.x + 2.0 * before.width - 4.0,
         before.y + 2.0 * before.height - 4.0,
     );
-    ctx.focus_at(gx, gy);
-    ctx.activate_at(gx, gy);
-    ctx.drag_move(gx + 100.0, gy + 60.0);
+    ctx.page_mut().focus_at(gx, gy);
+    ctx.page_mut().activate_at(gx, gy);
+    ctx.page_mut().drag_move(gx + 100.0, gy + 60.0);
     ctx.end_drag();
     render(&mut ctx);
     let after = border_box(&ctx, by_id(&ctx, "ta"));
@@ -977,9 +1004,9 @@ fn a_fixed_textareas_grip_is_where_it_shows_after_a_scroll() {
     ctx.set_scroll(0.0, 700.0);
     render(&mut ctx);
     let drag = |ctx: &mut Ctx, (x, y): (f64, f64)| {
-        ctx.focus_at(x, y);
-        ctx.activate_at(x, y);
-        ctx.drag_move(x + 50.0, y + 30.0);
+        ctx.page_mut().focus_at(x, y);
+        ctx.page_mut().activate_at(x, y);
+        ctx.page_mut().drag_move(x + 50.0, y + 30.0);
         ctx.end_drag();
         render(ctx);
         border_box(ctx, by_id(ctx, "ta"))
@@ -1024,10 +1051,10 @@ fn a_turned_textareas_thumb_follows_the_pointer_along_the_track() {
         cx - (thumb.y + thumb.height / 2.0 - cy),
         cy + (thumb.x + thumb.width / 2.0 - cx),
     );
-    ctx.focus_at(px, py);
-    ctx.activate_at(px, py);
+    ctx.page_mut().focus_at(px, py);
+    ctx.page_mut().activate_at(px, py);
     // Down the track is leftwards on the screen.
-    ctx.drag_move(px - track.height, py);
+    ctx.page_mut().drag_move(px - track.height, py);
     ctx.end_drag();
     let scroll = ix(&ctx).control_edit_state(node).map(|s| s.scroll);
     assert_eq!(scroll, Some(area.rows.len() - area.rows_fit), "dragged to the end");
@@ -1140,22 +1167,22 @@ fn clipboard_goes_through_the_embedder() {
     click(&mut ctx, "t");
     chord(&mut ctx, "a", true, false);
     chord(&mut ctx, "c", true, false);
-    assert_eq!(ctx.take_clipboard_write().as_deref(), Some("copy me"));
-    assert_eq!(ctx.take_clipboard_write(), None);
+    assert_eq!(ctx.page_mut().take_clipboard_write().as_deref(), Some("copy me"));
+    assert_eq!(ctx.page_mut().take_clipboard_write(), None);
     chord(&mut ctx, "x", true, false);
-    assert_eq!(ctx.take_clipboard_write().as_deref(), Some("copy me"));
+    assert_eq!(ctx.page_mut().take_clipboard_write().as_deref(), Some("copy me"));
     assert_eq!(value(&ctx, "t"), "");
     chord(&mut ctx, "v", true, false);
-    assert!(ctx.take_paste_request());
-    assert!(!ctx.take_paste_request());
+    assert!(ctx.page_mut().take_paste_request());
+    assert!(!ctx.page_mut().take_paste_request());
     // The embedder answers with the clipboard text; line breaks don't survive a single-line field.
-    ctx.insert_text("pasted\nline");
+    ctx.page_mut().insert_text("pasted\nline");
     assert_eq!(value(&ctx, "t"), "pastedline");
     // Password fields never hand out their text.
     click(&mut ctx, "p");
     chord(&mut ctx, "a", true, false);
     chord(&mut ctx, "c", true, false);
-    assert_eq!(ctx.take_clipboard_write(), None);
+    assert_eq!(ctx.page_mut().take_clipboard_write(), None);
 }
 
 #[test]
@@ -1188,16 +1215,16 @@ fn mouse_drag_and_double_click_select() {
     let y = content.y + content.height / 2.0;
     // Press at "beta", drag to the end of "gamma".
     let (x0, x1) = (x_of(&ctx, 6), x_of(&ctx, 16));
-    ctx.focus_at(x0, y);
-    ctx.activate_at(x0, y);
-    ctx.drag_move(x1 + 2.0, y);
+    ctx.page_mut().focus_at(x0, y);
+    ctx.page_mut().activate_at(x0, y);
+    ctx.page_mut().drag_move(x1 + 2.0, y);
     ctx.end_drag();
     assert_eq!(selection(&ctx, "t"), Some((6, 16)));
     // Two quick presses on "alpha" select the word.
     let xa = x_of(&ctx, 2);
     for _ in 0..2 {
-        ctx.focus_at(xa, y);
-        ctx.activate_at(xa, y);
+        ctx.page_mut().focus_at(xa, y);
+        ctx.page_mut().activate_at(xa, y);
         ctx.end_drag();
     }
     assert_eq!(selection(&ctx, "t"), Some((0, 5)));
@@ -1346,7 +1373,7 @@ fn autofocus_focuses_the_first_candidate_in_tree_order_once() {
     assert_eq!(ctx.focused_node(), Some(by_id(&ctx, "b")));
     // Processed: a later flush leaves focus where the user put it.
     let a = by_id(&ctx, "a");
-    ctx.set_focus(Some(a), true);
+    ctx.page_mut().set_focus(Some(a), true);
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1388,7 +1415,7 @@ fn autofocus_yields_to_a_fragment_that_indicates_an_element() {
 fn autofocus_yields_to_focus_already_moved() {
     let mut ctx = page(r#"<input id="a"><input id="b" autofocus>"#);
     let a = by_id(&ctx, "a");
-    ctx.set_focus(Some(a), true);
+    ctx.page_mut().set_focus(Some(a), true);
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1412,7 +1439,7 @@ fn typing_repaints_without_a_relayout_and_paints_what_was_typed() {
     let mut ctx = page(r#"<input id="t" value="ab">"#);
     click(&mut ctx, "t");
     let node = by_id(&ctx, "t");
-    ctx.edit_key("c", false, false, false);
+    ctx.page_mut().edit_key("c", false, false, false);
     assert_eq!(ctx.page().damage.level(), DamageLevel::Paint, "typing is paint-only");
     render(&mut ctx);
     assert_eq!(painted_value(&ctx, node).as_deref(), Some("abc"));
@@ -1425,10 +1452,10 @@ fn the_gpu_scene_paints_what_was_typed() {
     ctx.invalidate_render();
     ctx.rebuild_scene_cache_if_needed();
     let (x, y) = center(&ctx, by_id(&ctx, "t"));
-    ctx.focus_at(x, y);
+    ctx.page_mut().focus_at(x, y);
     ctx.rebuild_scene_cache_if_needed();
     let node = by_id(&ctx, "t");
-    ctx.edit_key("c", false, false, false);
+    ctx.page_mut().edit_key("c", false, false, false);
     ctx.rebuild_scene_cache_if_needed();
     assert_eq!(painted_value(&ctx, node).as_deref(), Some("abc"));
 }
@@ -1520,7 +1547,7 @@ fn a_blur_while_the_focused_control_is_out_of_the_document_sticks() {
     let body = doc(&ctx).parent(w).expect("in the body");
 
     edit_document(&mut ctx, |doc| doc.detach(w));
-    ctx.set_focus(None, false);
+    ctx.page_mut().set_focus(None, false);
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
 
     assert_eq!(focused_id(&ctx), None);
@@ -1566,8 +1593,8 @@ fn submit_via(ctx: &mut Ctx, button: &str) -> Result<String, (String, String)> {
 }
 
 fn outcome(ctx: &mut Ctx) -> Result<String, (String, String)> {
-    let report = ctx.take_invalid_report();
-    let sub = ctx.take_submission();
+    let report = ctx.page_mut().take_invalid_report();
+    let sub = ctx.page_mut().take_submission();
     match (report, sub) {
         (Some(r), None) => {
             let id = doc(ctx).attribute(r.node, "id").unwrap_or_default().to_string();
@@ -1614,13 +1641,19 @@ fn the_report_points_at_the_control_on_the_page() {
     );
     let field = border_box(&ctx, by_id(&ctx, "f"));
     click(&mut ctx, "go");
-    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    let report = ctx
+        .page_mut()
+        .take_invalid_report()
+        .unwrap_or_else(|| panic!("a report"));
     assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
     ctx.set_scroll(0.0, 100.0);
     render(&mut ctx);
     let (x, y) = center(&ctx, by_id(&ctx, "go"));
     click_at(&mut ctx, x, y - 100.0);
-    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    let report = ctx
+        .page_mut()
+        .take_invalid_report()
+        .unwrap_or_else(|| panic!("a report"));
     assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
 }
 
@@ -1638,7 +1671,10 @@ fn a_fixed_controls_report_is_in_viewport_px() {
     click_at(&mut ctx, x, y);
     assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
     key(&mut ctx, "Enter");
-    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    let report = ctx
+        .page_mut()
+        .take_invalid_report()
+        .unwrap_or_else(|| panic!("a report"));
     assert_eq!(report.anchor, Some((field, TileAnchor::Fixed)));
     assert_eq!((field.x, field.y), (20.0, 500.0));
 }
@@ -1652,9 +1688,12 @@ fn an_unrendered_invalid_control_stops_the_submit_without_a_box() {
     );
     click(&mut ctx, "q");
     key(&mut ctx, "Enter");
-    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    let report = ctx
+        .page_mut()
+        .take_invalid_report()
+        .unwrap_or_else(|| panic!("a report"));
     assert_eq!(report.anchor, None);
-    assert!(ctx.take_submission().is_none());
+    assert!(ctx.page_mut().take_submission().is_none());
     assert_eq!(focused_id(&ctx).as_deref(), Some("q"));
 }
 
@@ -1667,7 +1706,10 @@ fn the_report_skips_an_invalid_control_that_is_not_rendered() {
     );
     let field = border_box(&ctx, by_id(&ctx, "f"));
     click(&mut ctx, "go");
-    let report = ctx.take_invalid_report().unwrap_or_else(|| panic!("a report"));
+    let report = ctx
+        .page_mut()
+        .take_invalid_report()
+        .unwrap_or_else(|| panic!("a report"));
     assert_eq!(report.anchor, Some((field, TileAnchor::Scroll)));
     assert_eq!(report.message, "Please enter an email address.");
     assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
@@ -2358,8 +2400,8 @@ fn a_picked_date_steps_from_the_default_base() {
             r#"<form action="/go"><input id="f" type="{ty}" step="2"><button id="go">go</button></form>"#
         ));
         click(&mut ctx, "f");
-        assert!(ctx.set_picker_value(picked));
-        ctx.end_picker();
+        assert!(ctx.page_mut().set_picker_value(picked));
+        ctx.page_mut().end_picker();
         let want = want.map_or_else(
             || Ok("http://test.local/go".to_string()),
             |values| {
@@ -2383,8 +2425,8 @@ fn a_disabled_default_button_stops_enter() {
         let mut ctx = page(html);
         click(&mut ctx, "f");
         key(&mut ctx, "Enter");
-        assert!(ctx.take_submission().is_none(), "{html}");
-        assert!(ctx.take_invalid_report().is_none(), "{html}");
+        assert!(ctx.page_mut().take_submission().is_none(), "{html}");
+        assert!(ctx.page_mut().take_invalid_report().is_none(), "{html}");
     }
 }
 
@@ -2408,14 +2450,17 @@ fn a_new_document_drops_an_unread_report() {
     let mut next = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
     next.url = Some(url::Url::parse("http://test.local/next.html").unwrap_or_else(|_| unreachable!()));
     ctx.set_document(Arc::new(next), None);
-    assert!(ctx.take_invalid_report().is_none());
+    assert!(ctx.page_mut().take_invalid_report().is_none());
 }
 
 /// Submit the form in `html` through the button with id `go` and return the request body.
 fn posted_body(html: &str) -> Option<FormBody> {
     let mut ctx = page(html);
     click(&mut ctx, "go");
-    ctx.take_submission().unwrap_or_else(|| panic!("no submission")).body
+    ctx.page_mut()
+        .take_submission()
+        .unwrap_or_else(|| panic!("no submission"))
+        .body
 }
 
 fn entries(pairs: &[(&str, &str)]) -> Option<FormBody> {
@@ -2501,6 +2546,319 @@ fn a_get_ignores_the_enctype() {
         r#"<form action="/s" enctype="multipart/form-data"><input name="q" value="x y"><button id="go">go</button></form>"#,
     );
     click(&mut ctx, "go");
-    let sub = ctx.take_submission().unwrap_or_else(|| panic!("no submission"));
+    let sub = ctx
+        .page_mut()
+        .take_submission()
+        .unwrap_or_else(|| panic!("no submission"));
     assert_eq!((sub.url.as_str(), sub.body), ("http://test.local/s?q=x+y", None));
+}
+
+// ── events in, effects out ───────────────────────────────────────────────────
+
+use crate::fork_server::protocol::{Effect, InputEvent};
+
+/// What the tab worker sends for a key press, and what the page asked for after it.
+fn press_key(ctx: &mut Ctx, key: &str, modifiers: crate::engine::events::Modifiers) -> Vec<Effect> {
+    ctx.input(InputEvent::KeyDown {
+        key: key.into(),
+        modifiers: modifiers.bits(),
+    });
+    render(ctx);
+    effects(ctx)
+}
+
+/// A left press at the centre of `id`, after the pointer moved there, as the tab worker sends
+/// it; what came back.
+fn press(ctx: &mut Ctx, id: &str) -> (Option<InputTaken>, Vec<Effect>) {
+    let (x, y) = center(ctx, by_id(ctx, id));
+    ctx.update_hover(x, y);
+    let taken = ctx.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: crate::engine::events::MouseButton::Left,
+    });
+    ctx.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: crate::engine::events::MouseButton::Left,
+    });
+    render(ctx);
+    (taken, effects(ctx))
+}
+
+fn effects(ctx: &mut Ctx) -> Vec<Effect> {
+    ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect()
+}
+
+fn navigations(effects: &[Effect]) -> Vec<(String, bool)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Navigate { url, post, .. } => Some((url.clone(), *post)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A press on a checkbox toggles it where the document is, and says the focus moved.
+#[test]
+fn a_press_toggles_here_and_reports_the_focus() {
+    let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
+    let (taken, effects) = press(&mut ctx, "c");
+    assert_eq!(taken, Some(InputTaken::Document { changed: true }));
+    assert!(is_checked(&ctx, by_id(&ctx, "c")));
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Focus {
+                focused: true,
+                editable: false,
+                bounds: Some(_)
+            }
+        )),
+        "{effects:?}"
+    );
+    assert!(navigations(&effects).is_empty());
+}
+
+/// A press on a link asks the tab to follow it, as written: the tab resolves it against the
+/// page it navigates from.
+#[test]
+fn a_press_on_a_link_asks_to_follow_it() {
+    let mut ctx = page(r#"<a id="l" href="/next" style="display:block;width:80px;height:30px">next</a>"#);
+    let (_, effects) = press(&mut ctx, "l");
+    assert_eq!(navigations(&effects), [("/next".to_string(), false)]);
+}
+
+/// Enter in a form's text field submits it: a navigation the tab judges and follows.
+#[test]
+fn enter_submits_as_a_navigation() {
+    use crate::engine::events::Modifiers;
+    let mut ctx = page(r#"<form action="/search"><input id="q" name="q"></form>"#);
+    press(&mut ctx, "q");
+    ctx.input(InputEvent::Text { text: "hi".into() });
+    let effects = press_key(&mut ctx, "Enter", Modifiers::empty());
+    let navigations = navigations(&effects);
+    assert_eq!(navigations.len(), 1, "{effects:?}");
+    assert!(navigations[0].0.ends_with("/search?q=hi"), "{navigations:?}");
+}
+
+/// A page-scrolling key comes back to scroll the page only when nothing on it took the key and
+/// nothing editable is focused.
+#[test]
+fn a_scroll_key_the_page_does_not_take_comes_back() {
+    use crate::engine::events::Modifiers;
+    let not_taken = |effects: &[Effect]| effects.iter().any(|e| matches!(e, Effect::KeyNotTaken));
+    let mut ctx = page(
+        r#"<input type="checkbox" id="c" style="width:40px;height:40px">
+           <textarea id="t" rows="3"></textarea>"#,
+    );
+    assert!(not_taken(&press_key(&mut ctx, "ArrowDown", Modifiers::empty())));
+    assert!(not_taken(&press_key(&mut ctx, " ", Modifiers::SHIFT)));
+    assert!(!not_taken(&press_key(&mut ctx, "a", Modifiers::empty())));
+    // Space toggles a focused checkbox; an arrow on it scrolls.
+    press(&mut ctx, "c");
+    assert!(!not_taken(&press_key(&mut ctx, " ", Modifiers::empty())));
+    assert!(!is_checked(&ctx, by_id(&ctx, "c")));
+    assert!(not_taken(&press_key(&mut ctx, "ArrowDown", Modifiers::empty())));
+    // A textarea keeps its keys.
+    press(&mut ctx, "t");
+    assert!(!not_taken(&press_key(&mut ctx, "ArrowDown", Modifiers::empty())));
+    assert!(!not_taken(&press_key(&mut ctx, "End", Modifiers::empty())));
+}
+
+/// Copy and paste chords in a text field come back as clipboard effects, each with the chord
+/// that asked for it.
+#[test]
+fn clipboard_chords_come_back_with_their_chord() {
+    use crate::engine::events::Modifiers;
+    let mut ctx = page(r#"<input id="q" value="abc">"#);
+    press(&mut ctx, "q");
+    press_key(&mut ctx, "a", Modifiers::CONTROL);
+    ctx.input(InputEvent::KeyDown {
+        key: "c".into(),
+        modifiers: Modifiers::CONTROL.bits(),
+    });
+    let copied = ctx.take_input_effects();
+    assert!(
+        copied
+            .iter()
+            .any(|(provenance, effect)| provenance.chord == ClipboardChord::Copy
+                && matches!(effect, Effect::ClipboardWrite { text } if text == "abc")),
+        "{copied:?}"
+    );
+    let pasted = press_key(&mut ctx, "v", Modifiers::CONTROL);
+    assert!(pasted.iter().any(|e| matches!(e, Effect::PasteRequested)), "{pasted:?}");
+}
+
+/// A tab with no document parsed here has nothing to take input with.
+#[test]
+fn no_document_here_takes_no_input() {
+    let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
+    assert_eq!(ctx.input(InputEvent::Text { text: "x".into() }), None);
+    assert!(ctx.take_input_effects().is_empty());
+}
+
+/// Every effect the document half answers an event with is one the tab believes from that
+/// event: nothing it says is refused and logged as a page gone wrong.
+#[test]
+fn every_effect_is_believed_from_its_event() {
+    use crate::engine::events::{Modifiers, MouseButton};
+    let mut ctx = page(
+        r#"<input type="checkbox" id="c" style="width:40px;height:40px">
+           <input id="q" value="abc"><input type="color" id="k">"#,
+    );
+    let (x, y) = center(&ctx, by_id(&ctx, "c"));
+    let key = |key: &str, modifiers: Modifiers| InputEvent::KeyDown {
+        key: key.into(),
+        modifiers: modifiers.bits(),
+    };
+    let (kx, ky) = center(&ctx, by_id(&ctx, "k"));
+    let events = [
+        InputEvent::PointerMove { x, y },
+        InputEvent::PointerDown {
+            x,
+            y,
+            button: MouseButton::Left,
+        },
+        InputEvent::PointerUp {
+            x,
+            y,
+            button: MouseButton::Left,
+        },
+        InputEvent::Wheel { x, y, delta_y: 120.0 },
+        key("ArrowDown", Modifiers::empty()),
+        key("Tab", Modifiers::empty()),
+        InputEvent::Text { text: "x".into() },
+        key("a", Modifiers::CONTROL),
+        key("c", Modifiers::CONTROL),
+        key("v", Modifiers::CONTROL),
+        InputEvent::KeyUp {
+            key: "v".into(),
+            modifiers: 0,
+        },
+        InputEvent::PointerDown {
+            x: kx,
+            y: ky,
+            button: MouseButton::Left,
+        },
+        InputEvent::PickerChanged {
+            value: "#ff0000".into(),
+        },
+        InputEvent::PickerClosed,
+        InputEvent::Blur,
+    ];
+    let url = url::Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!());
+    let mut seen = std::collections::BTreeSet::new();
+    for event in events {
+        let name = format!("{event:?}");
+        ctx.input(event);
+        render(&mut ctx);
+        for (provenance, effect) in ctx.take_input_effects() {
+            let kind = format!("{effect:?}");
+            seen.insert(kind.split([' ', '{']).next().unwrap_or_default().to_owned());
+            let judged =
+                crate::engine::tab::remote_effects::action_for(effect.clone(), provenance, Some(&url), (800.0, 600.0));
+            assert!(judged.is_ok(), "{name}: {effect:?} refused: {judged:?}");
+        }
+    }
+    // Each kind the events ask for came back, so none of them passes by being left out.
+    for kind in [
+        "Focus",
+        "Cursor",
+        "KeyNotTaken",
+        "ClipboardWrite",
+        "PasteRequested",
+        "Picker",
+    ] {
+        assert!(seen.contains(kind), "no {kind} in {seen:?}");
+    }
+}
+
+/// A press that focuses and asks for a picker says the focus moved first, as the press moved
+/// it before it activated the control.
+#[test]
+fn the_focus_comes_before_what_the_press_asked_for() {
+    let mut ctx = page(r#"<input type="color" id="k" style="width:40px;height:40px">"#);
+    let (_, effects) = press(&mut ctx, "k");
+    assert!(
+        matches!(effects.first(), Some(Effect::Focus { focused: true, .. })),
+        "{effects:?}"
+    );
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Picker { .. })),
+        "{effects:?}"
+    );
+}
+
+/// An event says whether it changed the page, not whether something was pending before it: a
+/// move over nothing on a page with a frame owed changes nothing.
+#[test]
+fn an_event_reports_its_own_change() {
+    let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
+    ctx.page_mut().invalidate_render();
+    assert_eq!(
+        ctx.input(InputEvent::PointerMove { x: 700.0, y: 500.0 }),
+        Some(InputTaken::Document { changed: false })
+    );
+    render(&mut ctx);
+    let (x, y) = center(&ctx, by_id(&ctx, "c"));
+    assert_eq!(
+        ctx.input(InputEvent::PointerDown {
+            x,
+            y,
+            button: crate::engine::events::MouseButton::Left,
+        }),
+        Some(InputTaken::Document { changed: true })
+    );
+}
+
+/// A range slider dragged through events: the press holds the pointer, a move takes the value
+/// along, the release lets go.
+#[test]
+fn a_drag_through_events_holds_and_releases_the_pointer() {
+    use crate::engine::events::MouseButton;
+    let mut ctx = page(r#"<input type="range" id="r" min="0" max="100" value="50" style="width:200px">"#);
+    let b = border_box(&ctx, by_id(&ctx, "r"));
+    let y = b.y + b.height / 2.0;
+    let capture = |effects: &[Effect]| {
+        effects.iter().find_map(|e| match e {
+            Effect::Capture { pointer } => Some(*pointer),
+            _ => None,
+        })
+    };
+    ctx.update_hover(b.x + b.width / 2.0, y);
+    ctx.input(InputEvent::PointerDown {
+        x: b.x + b.width / 2.0,
+        y,
+        button: MouseButton::Left,
+    });
+    assert_eq!(capture(&effects(&mut ctx)), Some(true));
+    ctx.input(InputEvent::PointerMove {
+        x: b.x + b.width - 1.0,
+        y,
+    });
+    render(&mut ctx);
+    assert_eq!(value(&ctx, "r"), "100");
+    ctx.input(InputEvent::PointerUp {
+        x: b.x + b.width - 1.0,
+        y,
+        button: MouseButton::Left,
+    });
+    assert_eq!(capture(&effects(&mut ctx)), Some(false));
+}
+
+/// The window losing focus blurs the page: the focus goes and the tab hears of it.
+#[test]
+fn blur_drops_the_focus() {
+    let mut ctx = page(r#"<input id="q">"#);
+    press(&mut ctx, "q");
+    assert_eq!(focused_id(&ctx).as_deref(), Some("q"));
+    ctx.input(InputEvent::Blur);
+    let effects = effects(&mut ctx);
+    assert_eq!(focused_id(&ctx), None);
+    assert!(
+        matches!(effects.first(), Some(Effect::Focus { focused: false, .. })),
+        "{effects:?}"
+    );
 }

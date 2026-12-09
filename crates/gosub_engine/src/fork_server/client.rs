@@ -741,9 +741,16 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
                 displayable(message);
             }
             Effect::ClipboardWrite { text } => bound_text(text, MAX_CLIPBOARD_TEXT),
-            Effect::Focus { .. } | Effect::Cursor { .. } | Effect::PasteRequested | Effect::Capture { .. } => {}
+            Effect::Focus { .. }
+            | Effect::Cursor { .. }
+            | Effect::PasteRequested
+            | Effect::Capture { .. }
+            | Effect::KeyNotTaken => {}
         }
     }
+    // One key press scrolls the page once, however often the renderer says it was not taken.
+    let mut scrolled = false;
+    effects.retain(|effect| !matches!(effect, Effect::KeyNotTaken) || !std::mem::replace(&mut scrolled, true));
     // A navigation whose URL or body was dropped for its length is no navigation.
     effects.retain(|effect| !matches!(effect, Effect::Navigate { url, .. } if url.is_empty()));
     Ok(())
@@ -2486,6 +2493,24 @@ mod tests {
             matches!(cached.anchor, gosub_interface::render::backend::TileAnchor::Fixed),
             "{:?}",
             cached.anchor
+        );
+    }
+
+    /// One key press scrolls the page once: a renderer repeating `KeyNotTaken` does not scroll
+    /// it further.
+    #[test]
+    fn a_key_scrolls_once_per_pass() {
+        let mut effects = vec![
+            Effect::KeyNotTaken,
+            Effect::KeyNotTaken,
+            Effect::PasteRequested,
+            Effect::KeyNotTaken,
+        ];
+        bound_effects(&mut effects).expect("a bounded list passes");
+        assert_eq!(
+            effects.iter().filter(|e| matches!(e, Effect::KeyNotTaken)).count(),
+            1,
+            "{effects:?}"
         );
     }
 }
