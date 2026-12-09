@@ -558,7 +558,7 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
     ) -> JsResult<Inspected> {
         let mut entries = Vec::new();
         for (position, &key) in columns.keys.iter().enumerate() {
-            // a cell is keyed by its column's position (see `Inspected::table`)
+            // a cell is keyed by its column's position (see `Inspected::table_by_position`)
             let position = position.to_string();
             // the key, the ", " before it and the ": " after it
             let len = position.len() + 4;
@@ -950,8 +950,10 @@ impl ConsoleObject {
             return Ok(());
         }
         let tabular_data = inspect_only::<R>(s, tabular_data, properties.as_ref())?;
-        let properties = properties.map(|columns| columns.texts);
-        self.with(|c| c.table(&tabular_data, properties.as_deref()));
+        self.with(|c| match properties {
+            Some(columns) => c.table_by_position(&tabular_data, &columns.texts),
+            None => c.table(&tabular_data, None),
+        });
         Ok(())
     }
 

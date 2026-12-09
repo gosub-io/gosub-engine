@@ -59,16 +59,26 @@ impl Inspected {
     /// `self` as a table, one line per row, as Node's `console.table` lays it out: an
     /// `(index)` column, a column per key of the rows that are arrays or objects, and a
     /// `Values` column for the rows that are not. `None` when `self` is no array or object.
-    ///
-    /// With `properties`, the columns are `properties`, in that order, and a row holds its
-    /// cells keyed by their column's position in it (`"0"`, `"1"`, ...): two columns can have
-    /// the same text, as a header shows only the start of a long key.
+    /// With `properties`, the columns are `properties`, in that order, a name given twice
+    /// shown once, and a row's cell of a column is its entry of that name.
     ///
     /// The table stays within [`MAX_CALL_TEXT`]: a cell is cut at [`MAX_CELL`] characters,
     /// at most [`MAX_ENTRIES`] columns are shown, and the rows that do not fit are left out
     /// whole and counted on a last line. Control characters are escaped, so a row is one line.
     #[must_use]
     pub fn table(&self, properties: Option<&[String]>) -> Option<String> {
+        self.layout(properties, false)
+    }
+
+    /// [`Inspected::table`] with the columns `headers`, a row holding its cells keyed by
+    /// their column's position in `headers` (`"0"`, `"1"`, ...): two columns can have the
+    /// same text, as a header shows only the start of a long key.
+    #[must_use]
+    pub(crate) fn table_by_position(&self, headers: &[String]) -> Option<String> {
+        self.layout(Some(headers), true)
+    }
+
+    fn layout(&self, properties: Option<&[String]>, by_position: bool) -> Option<String> {
         const INDEX: &str = "(index)";
         const VALUES: &str = "Values";
         // room kept for the bottom border's line break and the line that counts what is left out
@@ -96,7 +106,12 @@ impl Inspected {
         let mut has_values = false;
         if let Some(properties) = properties {
             for (position, header) in properties.iter().enumerate() {
-                add(header, position.to_string(), &mut columns);
+                let key = if by_position {
+                    position.to_string()
+                } else {
+                    header.clone()
+                };
+                add(header, key, &mut columns);
             }
         }
         for (_, row) in &rows {
@@ -511,10 +526,15 @@ mod tests {
     }
 
     #[test]
-    fn properties_pick_the_columns_of_a_table() {
-        // a row read by column holds its cells by the column's position in properties
-        let data = Array(vec![object(&[("0", number(3)), ("1", number(1))]), number(4)], 0);
-        let properties = ["c".to_owned(), "a".to_owned(), "zz".to_owned()];
+    fn properties_pick_the_columns_of_a_table_by_name() {
+        let data = Array(
+            vec![
+                object(&[("a", number(1)), ("b", number(2)), ("c", number(3))]),
+                number(4),
+            ],
+            0,
+        );
+        let properties = ["c".to_owned(), "a".to_owned(), "zz".to_owned(), "c".to_owned()];
         assert_eq!(
             data.table(Some(&properties)).unwrap(),
             "\
@@ -525,8 +545,25 @@ mod tests {
 | 1       |   |   |    | 4      |
 +---------+---+---+----+--------+"
         );
+    }
+
+    #[test]
+    fn the_binding_keys_the_cells_of_its_columns_by_position() {
+        // a row read by column holds its cells by the column's position in properties
+        let data = Array(vec![object(&[("0", number(3)), ("1", number(1))]), number(4)], 0);
+        let properties = ["c".to_owned(), "a".to_owned(), "zz".to_owned()];
         assert_eq!(
-            data.table(Some(&[])).unwrap(),
+            data.table_by_position(&properties).unwrap(),
+            "\
++---------+---+---+----+--------+
+| (index) | c | a | zz | Values |
++---------+---+---+----+--------+
+| 0       | 3 | 1 |    |        |
+| 1       |   |   |    | 4      |
++---------+---+---+----+--------+"
+        );
+        assert_eq!(
+            data.table_by_position(&[]).unwrap(),
             "\
 +---------+--------+
 | (index) | Values |
@@ -539,7 +576,7 @@ mod tests {
         let data = Array(vec![object(&[("0", number(1)), ("1", number(2))])], 0);
         let properties = ["k".to_owned(), "k".to_owned()];
         assert_eq!(
-            data.table(Some(&properties)).unwrap(),
+            data.table_by_position(&properties).unwrap(),
             "\
 +---------+---+---+
 | (index) | k | k |
