@@ -13,6 +13,7 @@
 //! | `DomString` | `DOMString` | ToString, code units kept |
 //! | `String` | `USVString` | ToString, then each lone surrogate becomes U+FFFD |
 //! | `Option<T>` | `T?` (nullable) | `null` and `undefined` are `None` |
+//! | `Vec<T>` | `sequence<T>` | the iterator protocol, each element as `T` |
 //!
 //! Conversions from JS can run JS (`valueOf`, `toString`) and so can throw. The `[Clamp]`
 //! and `[EnforceRange]` variants and `double` (finite only) are [`clamp`],
@@ -21,9 +22,12 @@
 //!
 //! A Rust `String` cannot hold a lone surrogate, so a `DOMString` is a [`DomString`]; a
 //! `String` for one would turn `'\uD800'` into U+FFFD.
+//!
+//! A `Vec<T>` holds the whole sequence. A binding that keeps only part of a long one reads
+//! it with [`sequence`] instead.
 
 use crate::error::{ErrorKind, JsResult};
-use crate::{DomString, Runtime, Scope};
+use crate::{DomString, Runtime, Scope, ValueKind, WellKnownSymbol};
 
 /// A Rust value from a JS value, by WebIDL's rules for the IDL type the Rust type stands for.
 pub trait FromJs<'s, R: Runtime>: Sized {
@@ -87,6 +91,95 @@ impl<'s, R: Runtime, T: FromJs<'s, R>> FromJs<'s, R> for Option<T> {
             _ => T::from_js(s, value).map(Some),
         }
     }
+}
+
+/// WebIDL's `sequence<T>`: the iterable's elements, each converted to `T` (WebIDL 3.2.21).
+/// A `TypeError` for a value that is no object or has no `Symbol.iterator`.
+impl<'s, R: Runtime, T: FromJs<'s, R>> FromJs<'s, R> for Vec<T> {
+    fn from_js(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<Self> {
+        let (iterator, next) = open::<R>(s, value, "value")?;
+        let mut items = Vec::new();
+        while let Some(item) = step::<R>(s, iterator, next)? {
+            items.push(T::from_js(s, item)?);
+        }
+        Ok(items)
+    }
+}
+
+/// Reads `value` as a WebIDL sequence (3.2.21) and gives `each` its elements, in order, each
+/// in a scope of its own, so the handles of one step are released before the next. For a
+/// binding that keeps only part of a sequence; `each` still sees every element, as the
+/// conversion of each one can run JS and throw.
+///
+/// A `TypeError` "`what` is not a sequence" for a value that is no object or has no
+/// `Symbol.iterator`. An error from `each` is passed on, and the iterator is not closed:
+/// the spec does not close it either.
+pub fn sequence<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    what: &str,
+    mut each: impl for<'t> FnMut(&mut R::Scope<'t>, R::Value<'t>) -> JsResult<()>,
+) -> JsResult<()> {
+    let (iterator, next) = open::<R>(s, value, what)?;
+    loop {
+        let more = s.nested_with([iterator, next], |s, [iterator, next]| {
+            match step::<R>(s, iterator, next)? {
+                Some(item) => each(s, item).map(|()| true),
+                None => Ok(false),
+            }
+        })?;
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+/// The iterator of `value` and its `next` method: sequence conversion steps 1 to 3, then
+/// GetIteratorFromMethod.
+fn open<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    what: &str,
+) -> JsResult<(R::Value<'s>, R::Value<'s>)> {
+    let not_a_sequence = format!("{what} is not a sequence");
+    let Some(object) = s.as_object(value) else {
+        return Err(s.throw_error(ErrorKind::TypeError, &not_a_sequence));
+    };
+    // GetMethod: undefined and null are no method, anything else is called
+    let method = s.get_symbol(object, WellKnownSymbol::Iterator)?;
+    if matches!(s.kind(method), ValueKind::Undefined | ValueKind::Null) {
+        return Err(s.throw_error(ErrorKind::TypeError, &not_a_sequence));
+    }
+    let Some(method) = s.as_function(method) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "Symbol.iterator is not a function"));
+    };
+    let iterator = s.call(method, value, &[])?;
+    let Some(object) = s.as_object(iterator) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the iterator is not an object"));
+    };
+    let next = s.get(object, "next")?;
+    Ok((iterator, next))
+}
+
+/// IteratorStepValue: the next element, `None` once the iterator is done.
+fn step<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    iterator: R::Value<'s>,
+    next: R::Value<'s>,
+) -> JsResult<Option<R::Value<'s>>> {
+    // `next` is not checked when it is read, but when it is called
+    let Some(next) = s.as_function(next) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the iterator's next is not a function"));
+    };
+    let result = s.call(next, iterator, &[])?;
+    let Some(result) = s.as_object(result) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the iterator result is not an object"));
+    };
+    let done = s.get(result, "done")?;
+    if s.to_boolean(done) {
+        return Ok(None);
+    }
+    s.get(result, "value").map(Some)
 }
 
 /// WebIDL's ConvertToInt for a plain (not `[Clamp]`, not `[EnforceRange]`) integer type of

@@ -213,6 +213,22 @@ fn arguments_are_checked() {
         "impl Element { #[operation] fn f(&self, #[variadic] a: u32) {} }",
         "a #[variadic] argument is a Vec<T>",
     );
+    for ty in [
+        "Vec<R::Value<'s>>",
+        "Option<Vec<R::Object<'s>>>",
+        "Vec<Option<R::Function<'s>>>",
+    ] {
+        fails(
+            "",
+            &format!("impl Element {{ #[operation] fn f<'s, R: Runtime>(&self, a: {ty}) {{}} }}"),
+            "a sequence of handles (sequence<any>, sequence<object>) is not supported yet",
+        );
+    }
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[variadic] a: Vec<Vec<R::Value<'s>>>) {} }",
+        "a sequence of handles (sequence<any>, sequence<object>) is not supported yet",
+    );
     fails(
         "",
         "impl Element { #[operation] fn f(&self, #[optional] a: u32) {} }",

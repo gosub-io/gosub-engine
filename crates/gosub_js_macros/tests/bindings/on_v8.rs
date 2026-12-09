@@ -214,9 +214,28 @@ fn check_arguments<R: Runtime>() {
             "(() => { const f = () => {}; return e.addListener(f) === f })()",
             "e.insertBefore(e, null) === null && e.insertBefore(e, undefined) === null",
             "e.insertBefore(e, e) === e",
+            // sequences, through the iterator protocol
+            "Element.prototype.join.length === 1 && Element.prototype.counts.length === 1",
+            "e.join([]) === '' && e.join(['a', 2, { toString() { return 'o' } }]) === 'a,2,o'",
+            "e.join(new Set(['a', 'b'])) === 'a,b' && e.join(new Proxy(['p'], {})) === 'p'",
+            "e.join((function* () { yield 'g'; yield 'h' })()) === 'g,h'",
+            "e.join(new String('st')) === 's,t'",
+            "e.join({ *[Symbol.iterator]() { yield 'own' } }) === 'own'",
+            "e.counts(null) === 'None None' && e.counts(undefined, undefined) === 'None None'",
+            "e.counts([1, -1, 2.5]) === 'Some([1, 4294967295, 2]) None'",
+            "e.counts(null, new Set([7])) === 'None Some([7])'",
+            "e.rows() === '' && e.rows(['a'], new Set(['b', 'c']), []) === 'a;b,c;'",
         );
         throws!(
             s,
+            "e.join('ab')" => "TypeError: value is not a sequence",
+            "e.join({})" => "TypeError: value is not a sequence",
+            "e.join(() => 1)" => "TypeError: value is not a sequence",
+            "e.join(undefined)" => "TypeError: value is not a sequence",
+            "e.counts(null, null)" => "TypeError: value is not a sequence",
+            "e.join([Symbol()])" => "TypeError: Cannot convert a Symbol value to a string",
+            "e.join({ [Symbol.iterator]() { throw new RangeError('it') } })" => "RangeError: it",
+            "e.rows(['a'], 1)" => "TypeError: value is not a sequence",
             "e.setAttribute('x')" => "TypeError: Element.setAttribute: at least 2 arguments required",
             "e.adopt('x')" => "TypeError: Element.adopt: argument 1 is not an object",
             "e.addListener({})" => "TypeError: Element.addListener: argument 1 is not a function",
@@ -852,15 +871,73 @@ fn check_console_table<R: Runtime>() {
 | 1       | [ 1, 2 ] |   |       |
 +---------+----------+---+-------+",
             ),
-            // properties that are an object but no array are taken as none, until the
-            // iterator protocol can be followed
+            // any iterable is a sequence
             (
                 "console.table([{ a: 1, b: 2 }], new Set(['a']))",
                 "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            (
+                "console.table([{ a: 1, b: 2 }], (function* () { yield 'a' })())",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            (
+                "console.table([{ a: 1, b: 2 }], new Proxy(['a'], {}))",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            (
+                "console.table([{ a: 1, b: 2 }], Object.assign(() => 1, { *[Symbol.iterator]() { yield 'a' } }))",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // an array is read through its iterator too
+            (
+                "(() => { const values = Array.prototype[Symbol.iterator]; \
+                   Array.prototype[Symbol.iterator] = function* () { yield 'a' }; \
+                   try { console.table([{ a: 1, b: 2 }], ['b']) } \
+                   finally { Array.prototype[Symbol.iterator] = values } })()",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // the first MAX_ENTRIES are kept
+            (
+                "console.table([{ a: 1, x: 2 }], [...new Array(100).fill('a'), 'x'])",
+                "\
++---------+---+
+| (index) | a |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            (
+                "console.table([{ a: 1, b: 2 }], new String('ba'))",
+                "\
 +---------+---+---+
-| (index) | a | b |
+| (index) | b | a |
 +---------+---+---+
-| 0       | 1 | 2 |
+| 0       | 2 | 1 |
 +---------+---+---+",
             ),
             (
@@ -946,6 +1023,32 @@ fn check_console_table<R: Runtime>() {
             "console.table(1, null)" => "TypeError: console.table: argument 2 is not a sequence",
             "console.table([{ a: 1 }], [Symbol('q')])" => "TypeError: Cannot convert a Symbol value to a string",
             "console.table([{ a: 1 }], [{ toString() { throw new RangeError('no') } }])" => "RangeError: no",
+            // through the iterator protocol: no Symbol.iterator is no sequence
+            "console.table([{ a: 1 }], {})" => "TypeError: console.table: argument 2 is not a sequence",
+            "console.table([{ a: 1 }], () => 1)" => "TypeError: console.table: argument 2 is not a sequence",
+            "console.table([{ a: 1 }], { [Symbol.iterator]: null })" =>
+                "TypeError: console.table: argument 2 is not a sequence",
+            "console.table([{ a: 1 }], { [Symbol.iterator]: 1 })" => "TypeError: Symbol.iterator is not a function",
+            "console.table([{ a: 1 }], { [Symbol.iterator]() { return 1 } })" =>
+                "TypeError: the iterator is not an object",
+            "console.table([{ a: 1 }], { [Symbol.iterator]() { return {} } })" =>
+                "TypeError: the iterator's next is not a function",
+            "console.table([{ a: 1 }], { [Symbol.iterator]() { return { next() { return 1 } } } })" =>
+                "TypeError: the iterator result is not an object",
+            "console.table([{ a: 1 }], { [Symbol.iterator]() { throw new RangeError('get') } })" => "RangeError: get",
+            "console.table([{ a: 1 }], { [Symbol.iterator]() { return { next() { throw new RangeError('next') } } } })" =>
+                "RangeError: next",
+            // every element is converted, not only the ones kept
+            "console.table([{ a: 1 }], [...new Array(100).fill('a'), { toString() { throw new RangeError('late') } }])" =>
+                "RangeError: late",
+        );
+        assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+        // an element that throws does not close the iterator: WebIDL does not
+        check!(
+            s,
+            "(() => { let closed = false; \
+               function* names() { try { yield Symbol() } finally { closed = true } } \
+               try { console.table([{ a: 1 }], names()) } catch (x) { return x instanceof TypeError && !closed } })()",
         );
         assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
 

@@ -10,7 +10,7 @@ use std::pin::Pin;
 use gosub_js::{
     class_info, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn,
     ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime,
-    Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind,
+    Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind, WellKnownSymbol,
 };
 
 pub struct Stub;
@@ -351,6 +351,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
     }
 
     fn get(&mut self, _object: Val, _key: &str) -> JsResult<Val> {
+        Ok(Val::Undefined)
+    }
+
+    fn get_symbol(&mut self, _object: Val, _symbol: WellKnownSymbol) -> JsResult<Val> {
         Ok(Val::Undefined)
     }
 

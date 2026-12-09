@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
 
-use gosub_js::{Caught, DomString, ErrorKind, JsResult, ObjectClass, Runtime, Scope, Thrown, ValueKind};
+use gosub_js::{convert, Caught, DomString, JsResult, ObjectClass, Runtime, Scope, Thrown, ValueKind};
 use gosub_js_macros::{namespace, Trace};
 
 use super::inspect::date;
@@ -394,37 +394,28 @@ struct Columns {
 }
 
 /// The `properties` of `console.table`, an `optional sequence<DOMString>`: `None` when
-/// undefined, a `TypeError` when it is no object. An array's elements are converted as
-/// DOMStrings, which throws for a symbol; at most [`MAX_ENTRIES`] of them, the columns a table
-/// shows. Any other object is taken as no properties: reading it as a sequence needs the
-/// iterator protocol, which `gosub_js` has no way to call yet.
+/// undefined, else read through the iterator protocol, which throws a `TypeError` for a value
+/// that is not iterable. Each element is converted as a DOMString, which throws for a symbol;
+/// only the first [`MAX_ENTRIES`] are kept, the columns a table shows.
 fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> JsResult<Option<Columns>> {
-    match s.kind(properties) {
-        ValueKind::Undefined => return Ok(None),
-        ValueKind::Object | ValueKind::Function => {}
-        _ => return Err(s.throw_error(ErrorKind::TypeError, "console.table: argument 2 is not a sequence")),
-    }
-    let Some(array) = s.as_object(properties) else {
-        return Ok(None);
-    };
-    if s.class(array) != ObjectClass::Array {
+    if s.kind(properties) == ValueKind::Undefined {
         return Ok(None);
     }
-    let len = s.get(array, "length")?;
-    let len = s.to_number(len)?;
     let mut columns = Columns {
         keys: Vec::new(),
         cut: Vec::new(),
     };
-    for index in 0..len.min(MAX_ENTRIES as f64) as u32 {
-        let value = s.get_index(array, index)?;
+    convert::sequence::<R>(s, properties, "console.table: argument 2", |s, value| {
         let mut column = s.to_string(value)?;
-        // held bounded; a key cut here is not read, so its cells are empty
-        columns.cut.push(column.len() > MAX_CALL_TEXT);
-        truncate(&mut column, MAX_CALL_TEXT);
-        column.shrink_to_fit();
-        columns.keys.push(column);
-    }
+        if columns.keys.len() < MAX_ENTRIES {
+            // held bounded; a key cut here is not read, so its cells are empty
+            columns.cut.push(column.len() > MAX_CALL_TEXT);
+            truncate(&mut column, MAX_CALL_TEXT);
+            column.shrink_to_fit();
+            columns.keys.push(column);
+        }
+        Ok(())
+    })?;
     Ok(Some(columns))
 }
 

@@ -16,7 +16,7 @@ use gosub_js::{
     class_info, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs, IndexedProps, IntoJs,
     JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions, Realm, RealmOptions,
     ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, TracedList, TracedMap,
-    ValueKind,
+    ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -346,6 +346,119 @@ fn check_dom_strings<R: Runtime>() {
             "lone === 'a\\uD800' && lone.length === 2",
             "pair === '\\uD83D\\uDE00' && made === '\\uDC00'",
         );
+    });
+}
+
+fn check_sequences<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        fn from<'s, R: Runtime, T: FromJs<'s, R>>(s: &mut R::Scope<'s>, code: &str) -> Result<T, String> {
+            let value = eval::<R>(s, code);
+            s.try_catch(|s| T::from_js(s, value)).map_err(|caught| describe(&caught))
+        }
+        fn strings(items: &[&str]) -> Vec<String> {
+            items.iter().map(|item| item.to_string()).collect()
+        }
+
+        // Symbol.iterator, through a getter and a proxy's trap
+        let object = eval::<R>(s, "({ get [Symbol.iterator]() { return 'getter' } })");
+        let object = s.as_object(object).unwrap();
+        let value = s.get_symbol(object, WellKnownSymbol::Iterator).unwrap();
+        assert_eq!(s.to_string(value).unwrap(), "getter");
+        let proxy = eval::<R>(s, "new Proxy({}, { get: (_, key) => key === Symbol.iterator ? 'trap' : 'other' })");
+        let proxy = s.as_object(proxy).unwrap();
+        let value = s.get_symbol(proxy, WellKnownSymbol::Iterator).unwrap();
+        assert_eq!(s.to_string(value).unwrap(), "trap");
+        let object = eval::<R>(s, "({ get [Symbol.iterator]() { throw new RangeError('no') } })");
+        let object = s.as_object(object).unwrap();
+        let result = s.try_catch(|s| s.get_symbol(object, WellKnownSymbol::Iterator));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError: no")));
+
+        // sequence<T>: any iterable, each element converted
+        assert_eq!(from::<R, Vec<String>>(s, "['a', 1]"), Ok(strings(&["a", "1"])));
+        assert_eq!(from::<R, Vec<String>>(s, "new Set(['s', 't'])"), Ok(strings(&["s", "t"])));
+        assert_eq!(
+            from::<R, Vec<String>>(s, "(function* () { yield 'g' })()"),
+            Ok(strings(&["g"]))
+        );
+        assert_eq!(from::<R, Vec<String>>(s, "new Proxy(['p'], {})"), Ok(strings(&["p"])));
+        assert_eq!(from::<R, Vec<String>>(s, "new String('ab')"), Ok(strings(&["a", "b"])));
+        assert_eq!(
+            from::<R, Vec<Vec<String>>>(s, "new Map([['k', 1]])"),
+            Ok(vec![strings(&["k", "1"])])
+        );
+        assert_eq!(from::<R, Vec<Option<u32>>>(s, "[null, -1]"), Ok(vec![None, Some(u32::MAX)]));
+        assert_eq!(from::<R, Option<Vec<u32>>>(s, "null"), Ok(None));
+        assert_eq!(from::<R, Vec<u32>>(s, "[]"), Ok(vec![]));
+        // a holey array reads undefined for a hole, through Array.prototype[Symbol.iterator]
+        assert_eq!(from::<R, Vec<String>>(s, "[, 'x']"), Ok(strings(&["undefined", "x"])));
+
+        // `next` is read once, `done` before `value`, and `value` not once done
+        assert_eq!(
+            from::<R, Vec<u32>>(
+                s,
+                "var reads = []; \
+                 ({ [Symbol.iterator]() { let i = 0; return { get next() { reads.push('next'); \
+                     return () => ({ get done() { reads.push('done'); return i >= 2 }, \
+                                     get value() { reads.push('value'); return i++ } }) } } } })",
+            ),
+            Ok(vec![0, 1])
+        );
+        assert_eq!(text::<R>(s, "reads.join()"), "next,done,value,done,value,done");
+
+        // not a sequence, and the protocol's own TypeErrors
+        for (code, message) in [
+            ("1", "TypeError: value is not a sequence"),
+            ("'ab'", "TypeError: value is not a sequence"),
+            ("undefined", "TypeError: value is not a sequence"),
+            ("({})", "TypeError: value is not a sequence"),
+            ("() => 1", "TypeError: value is not a sequence"),
+            ("({ [Symbol.iterator]: null })", "TypeError: value is not a sequence"),
+            ("({ [Symbol.iterator]: 1 })", "TypeError: Symbol.iterator is not a function"),
+            ("({ [Symbol.iterator]() { return 1 } })", "TypeError: the iterator is not an object"),
+            ("({ [Symbol.iterator]() { return { next: 1 } } })", "TypeError: the iterator's next is not a function"),
+            (
+                "({ [Symbol.iterator]() { return { next() { return 1 } } } })",
+                "TypeError: the iterator result is not an object",
+            ),
+            ("({ [Symbol.iterator]() { throw new RangeError('get') } })", "RangeError: get"),
+            ("[Symbol()]", "TypeError: Cannot convert a Symbol value to a string"),
+        ] {
+            let err = from::<R, Vec<String>>(s, code).unwrap_err();
+            assert!(err.contains(message), "{code}: {err}");
+        }
+
+        // `sequence` gives each element in turn, stops at the first error of `each` and
+        // leaves the iterator open
+        let value = eval::<R>(
+            s,
+            "var closed = false; \
+             (function* () { try { yield 1; yield 2; yield 3 } finally { closed = true } })()",
+        );
+        let mut seen = Vec::new();
+        let result = s.try_catch(|s| {
+            gosub_js::convert::sequence::<R>(s, value, "it", |s, item| {
+                let n = s.to_number(item)?;
+                seen.push(n);
+                if n == 2.0 {
+                    return Err(s.throw_error(ErrorKind::RangeError, "two"));
+                }
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError: two")));
+        assert_eq!(seen, [1.0, 2.0]);
+        check!(s, "!closed");
+        let value = eval::<R>(s, "new Set(['x', 'y'])");
+        let mut seen = Vec::new();
+        gosub_js::convert::sequence::<R>(s, value, "it", |s, item| {
+            seen.push(s.to_string(item)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["x", "y"]);
+        let value = s.number(1.0);
+        let result = s.try_catch(|s| gosub_js::convert::sequence::<R>(s, value, "f: argument 1", |_, _| Ok(())));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("TypeError: f: argument 1 is not a sequence")));
     });
 }
 
@@ -3392,6 +3505,11 @@ fn conversions() {
 #[test]
 fn dom_strings_keep_lone_surrogates() {
     check_dom_strings::<V8>();
+}
+
+#[test]
+fn sequences() {
+    check_sequences::<V8>();
 }
 
 #[test]

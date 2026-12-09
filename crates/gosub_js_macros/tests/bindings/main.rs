@@ -184,6 +184,21 @@ impl Element {
         format!("{label} {limit}")
     }
 
+    #[operation]
+    fn join<R: Runtime>(_this: &NodeData<R>, names: Vec<String>) -> String {
+        names.join(",")
+    }
+
+    #[operation]
+    fn counts<R: Runtime>(_this: &NodeData<R>, first: Option<Vec<u32>>, #[optional] more: Option<Vec<u32>>) -> String {
+        format!("{first:?} {more:?}")
+    }
+
+    #[operation]
+    fn rows<R: Runtime>(_this: &NodeData<R>, #[variadic] rows: Vec<Vec<String>>) -> String {
+        rows.iter().map(|row| row.join(",")).collect::<Vec<_>>().join(";")
+    }
+
     #[operation(name = "closest")]
     #[legacy_unforgeable]
     fn find_ancestor<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>, _selectors: String) -> JsResult<()> {
@@ -320,6 +335,9 @@ fn class_tables_say_what_the_idl_says() {
             "adopt",
             "insertBefore",
             "describe",
+            "join",
+            "counts",
+            "rows",
             "closest"
         ]
     );
@@ -515,6 +533,26 @@ fn arguments_convert_as_webidl_says() {
     let (_, describe, _) = operation(members, "describe");
     assert_eq!(s.call_text(describe, el, &[], false), "none 3");
     assert_eq!(s.call_text(describe, el, &[one, Val::Num(7.0)], false), "x 7");
+
+    // sequences: the stub has no iterable, so any value throws, but a nullable or optional
+    // one is None first
+    let (length, join, _) = operation(members, "join");
+    assert_eq!(length, 1);
+    assert!(s.call_native(join, el, &[one], false).is_err());
+    assert_eq!(s.error_message(), Some("value is not a sequence"));
+    assert!(s.call_native(join, el, &[el], false).is_err());
+    assert_eq!(s.error_message(), Some("value is not a sequence"));
+    let (length, counts, _) = operation(members, "counts");
+    assert_eq!(length, 1);
+    assert_eq!(s.call_text(counts, el, &[Val::Null], false), "None None");
+    assert_eq!(
+        s.call_text(counts, el, &[Val::Undefined, Val::Undefined], false),
+        "None None"
+    );
+    assert!(s.call_native(counts, el, &[Val::Null, Val::Null], false).is_err());
+    let (length, rows, _) = operation(members, "rows");
+    assert_eq!(length, 0);
+    assert_eq!(s.call_text(rows, el, &[], false), "");
 
     let f = s.function(add_listener);
     assert!(matches!(s.call_native(add_listener, el, &[f], false), Ok(v) if v == f));

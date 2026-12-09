@@ -1100,6 +1100,16 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
             None => (inner, false),
         };
         let handle = runtime.as_ref().and_then(|rt| handle_type(inner, rt));
+        // `sequence<T>` converts through `FromJs`, which a handle does not have
+        if let Some(element) = generic_arg(inner, "Vec") {
+            let element = generic_arg(element, "Option").unwrap_or(element);
+            if runtime.as_ref().and_then(|rt| handle_type(element, rt)).is_some() {
+                errors.push(Error::new_spanned(
+                    &pat.ty,
+                    "a sequence of handles (sequence<any>, sequence<object>) is not supported yet",
+                ));
+            }
+        }
         params.push(Param::Js(JsArg {
             mode,
             ty: pat.ty.clone(),

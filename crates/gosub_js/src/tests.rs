@@ -7,7 +7,7 @@ use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
     Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass, ProcessOptions,
     PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
-    Trace, Traced, TracedList, TracedMap, Tracer, ValueKind,
+    Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
 };
 use crate::{FromJs, IntoJs};
 
@@ -220,6 +220,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn get(&mut self, _: Handle, _: &str) -> JsResult<Handle> {
+        unused!()
+    }
+    fn get_symbol(&mut self, _: Handle, _: WellKnownSymbol) -> JsResult<Handle> {
         unused!()
     }
     fn set(&mut self, _: Handle, _: &str, _: Handle) -> JsResult<()> {

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gosub_js::{
     Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position, PropertyFlags,
-    ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind, WellKnownSymbol,
 };
 use v8::Local;
 
@@ -321,6 +321,14 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
 
     fn get(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<Local<'s, v8::Value>> {
         let key = self.key(key)?;
+        let value = object.get(&self.0, key.into());
+        self.check(value)
+    }
+
+    fn get_symbol(&mut self, object: Local<'s, v8::Object>, symbol: WellKnownSymbol) -> JsResult<Local<'s, v8::Value>> {
+        let key = match symbol {
+            WellKnownSymbol::Iterator => v8::Symbol::get_iterator(&self.0),
+        };
         let value = object.get(&self.0, key.into());
         self.check(value)
     }
