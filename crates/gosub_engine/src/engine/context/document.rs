@@ -67,6 +67,9 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     pub(super) hover_leaf: Option<NodeId>,
     /// The layout element currently under the pointer, used for bounding-box pre-check.
     pub(super) hover_layout_element: Option<LayoutElementId>,
+    /// What a point hits on the page as last laid out, and the layer list it was made from:
+    /// built at the first hit test on a new one.
+    hit_regions: parking_lot::Mutex<Option<regions::RegionsOf>>,
     /// Cached :hover fingerprints for the document, built on first use.
     pub(super) hover_fingerprints: Option<HoverFingerprints>,
     /// The document adapter, and with it the per-node computed-style cache, kept alive across
@@ -188,6 +191,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             scene_cache: None,
             hover_leaf: None,
             hover_layout_element: None,
+            hit_regions: parking_lot::Mutex::new(None),
             hover_fingerprints: None,
             document_adapter: None,
             interaction: InteractionState::default(),
@@ -1166,56 +1170,25 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
     }
 
-    pub(super) fn hit_test_unchecked(&self, vp_x: f64, vp_y: f64, base: Option<&Url>) -> HitTestResponse {
-        let mut out = HitTestResponse::default();
+    /// What a point hits on the page as last laid out (see [`regions`]); `None` before the
+    /// first layout.
+    pub(super) fn hit_regions(&self) -> Option<regions::Regions> {
         let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
-            return out;
+            return None;
         };
-        let Some(lei) = layer_list.find_element_at(vp_x, vp_y, self.scroll_x, self.scroll_y) else {
-            return out;
-        };
-        let Some(leaf) = layer_list.layout_tree.get_node_by_id(lei).map(|el| el.dom_node_id) else {
-            return out;
-        };
-        let resolve = |raw: &str| {
-            base.and_then(|b| b.join(raw).ok())
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| raw.to_string())
-        };
-
-        if doc.node_type(leaf) == NodeType::TextNode {
-            out.text = doc
-                .text_value(leaf)
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
-        }
-        let mut id = leaf;
-        loop {
-            match doc.tag_name(id) {
-                Some("a") if out.link_url.is_none() => {
-                    if let Some(href) = doc.attribute(id, "href") {
-                        out.link_url = Some(resolve(href));
-                    }
-                }
-                Some("img") if out.image_url.is_none() => {
-                    // The candidate layout fetched, not necessarily `src`.
-                    if let Some(selected) =
-                        gosub_render_pipeline::common::media::image_source::select_in_document::<C>(doc, id)
-                    {
-                        out.image_url = Some(resolve(&selected.url));
-                    }
-                }
-                _ => {}
+        let mut cached = self.hit_regions.lock();
+        let list = match cached.as_ref() {
+            Some((of, list)) if std::sync::Weak::ptr_eq(of, &Arc::downgrade(layer_list)) => Arc::clone(list),
+            _ => {
+                let list: Arc<[regions::PageRegion]> = regions::collect(layer_list, doc).into();
+                *cached = Some((Arc::downgrade(layer_list), Arc::clone(&list)));
+                list
             }
-            if !out.is_editable && is_text_input(doc, id) {
-                out.is_editable = true;
-            }
-            match doc.parent(id) {
-                Some(parent) => id = parent,
-                None => break,
-            }
-        }
-        out
+        };
+        Some(regions::Regions {
+            list,
+            layer_list: Arc::clone(layer_list),
+        })
     }
 
     /// The font system text measurements use: the rasterizer's, else a shared default.
@@ -1426,12 +1399,13 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
         let (new_leaf, new_lei) = {
             let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
-            input::hit_at(
-                self.active_layer_list().map(Arc::as_ref),
-                (scroll_x, scroll_y),
-                vp_x,
-                vp_y,
-            )
+            self.hit_regions()
+                .and_then(|regions| {
+                    regions
+                        .at(vp_x, vp_y, (scroll_x, scroll_y))
+                        .map(|region| (Some(region.leaf), Some(region.target.element)))
+                })
+                .unwrap_or((None, None))
         };
 
         self.apply_hover(new_leaf, new_lei)

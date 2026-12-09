@@ -2879,3 +2879,183 @@ fn blur_drops_the_focus() {
         "{effects:?}"
     );
 }
+
+// ── hit regions ──────────────────────────────────────────────────────────────
+
+/// A page with a box of every kind a hit test treats apart: rotated, clipped, fixed, sticky,
+/// hidden, generated content, a collapsed-border table, plain text and a tall page to scroll.
+const HIT_KINDS: &str = r#"<style>
+  #r { display: inline-block; width: 120px; height: 40px; transform: rotate(30deg); background: red }
+  #c { width: 100px; height: 40px; overflow: hidden } #c div { width: 300px; height: 80px }
+  #f { position: fixed; left: 600px; top: 10px; width: 80px; height: 30px }
+  #s { position: sticky; top: 0; height: 20px }
+  #h { visibility: hidden; width: 200px; height: 30px }
+  #p::before { content: "before"; display: inline-block; width: 60px }
+  table { border-collapse: collapse } td { border: 4px solid black; width: 50px; height: 20px }
+</style>
+<div id="s">sticky</div>
+<a id="r" href="/rotated">rot</a>
+<div id="c"><div><a href="/clipped">clipped link</a></div></div>
+<a id="f" href="/fixed">fixed</a>
+<div id="h"><a href="/hidden">hidden</a></div>
+<a id="p" href="/pseudo">p</a>
+<table><tr><td>1</td><td><input id="i"></td></tr></table>
+<p id="t">plain text <img id="m" src="/m.png" width="20" height="20"></p>
+<div style="height: 2000px"></div>"#;
+
+/// The regions hit what the layer list hits, point for point, scrolled or not.
+#[test]
+fn the_regions_hit_what_the_layer_list_hits() {
+    let mut ctx = page(HIT_KINDS);
+    for scroll in [0.0, 37.0, 300.0] {
+        ctx.set_scroll(0.0, scroll);
+        render(&mut ctx);
+        let page = ctx.page();
+        let regions = page.hit_regions().expect("laid out");
+        let layer_list = page.active_layer_list().expect("laid out");
+        let mut hits = 0;
+        for y in (0..600).step_by(3) {
+            for x in (0..800).step_by(5) {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let want = layer_list.find_element_at(x, y, 0.0, scroll);
+                let got = regions.at(x, y, (0.0, scroll)).map(|r| r.target.element);
+                assert_eq!(got, want, "({x}, {y}) at scroll {scroll}");
+                hits += usize::from(want.is_some());
+            }
+        }
+        assert!(hits > 100, "the scan hit something: {hits}");
+    }
+}
+
+/// A context menu's hit test answers from the regions as the DOM walk did: a rotated link, a
+/// fixed one, text, an image, a field; a hidden box and the clipped part of one are not hit.
+#[test]
+fn a_hit_test_reads_the_regions() {
+    let mut ctx = page(HIT_KINDS);
+    render(&mut ctx);
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let at = |ctx: &Ctx, id: &str| {
+        let (x, y) = center(ctx, by_id(ctx, id));
+        ctx.hit_test(x, y, base.as_ref())
+    };
+    let rotated = at(&ctx, "r");
+    assert_eq!(rotated.link_url.as_deref(), Some("http://test.local/rotated"));
+    let t = border_box(&ctx, by_id(&ctx, "t"));
+    let text = ctx.hit_test(t.x + 5.0, t.y + t.height / 2.0, base.as_ref());
+    assert_eq!(text.text.as_deref(), Some("plain text"));
+    let fixed = at(&ctx, "f");
+    assert_eq!(fixed.link_url.as_deref(), Some("http://test.local/fixed"));
+    assert!(at(&ctx, "i").is_editable);
+    assert_eq!(at(&ctx, "m").image_url.as_deref(), Some("http://test.local/m.png"));
+    // Inside the hidden box's area only what is under it can be hit.
+    assert_eq!(at(&ctx, "h").link_url, None);
+    // Past the clip, the clipped link is not there.
+    let c = border_box(&ctx, by_id(&ctx, "c"));
+    let past = ctx.hit_test(c.x + c.width + 50.0, c.y + 10.0, base.as_ref());
+    assert_eq!(past.link_url, None);
+}
+
+/// The hover hits through the regions: a generated box hovers its element and shows its link.
+#[test]
+fn a_hover_on_generated_content_hovers_its_element() {
+    let mut ctx = page(HIT_KINDS);
+    render(&mut ctx);
+    let p = by_id(&ctx, "p");
+    let b = border_box(&ctx, p);
+    let (_, _, link) = ctx.update_hover(b.x + 5.0, b.y + b.height / 2.0);
+    assert_eq!(link.as_deref(), Some("/pseudo"));
+    assert_eq!(ctx.page().hover_leaf, Some(p));
+}
+
+/// Regions are made once per layout, not per hit test, and a hover's paint-only repaint keeps
+/// them.
+#[test]
+fn the_regions_are_kept_until_the_next_layout() {
+    let mut ctx = page(&format!("<style>a:hover {{ color: red }}</style>{HIT_KINDS}"));
+    render(&mut ctx);
+    let first = ctx.page().hit_regions().expect("laid out").list;
+    let again = ctx.page().hit_regions().expect("laid out").list;
+    assert!(Arc::ptr_eq(&first, &again));
+    let (x, y) = center(&ctx, by_id(&ctx, "p"));
+    let (repaint, _, _) = ctx.update_hover(x, y);
+    assert!(repaint, "the hover restyles the link");
+    render(&mut ctx);
+    let hovered = ctx.page().hit_regions().expect("laid out").list;
+    assert!(Arc::ptr_eq(&first, &hovered), "a repaint, the same regions");
+    ctx.set_viewport(Viewport {
+        x: 0,
+        y: 0,
+        width: 700,
+        height: 600,
+    });
+    render(&mut ctx);
+    let after = ctx.page().hit_regions().expect("laid out").list;
+    assert!(!Arc::ptr_eq(&first, &after), "a new layout, new regions");
+}
+
+/// A box a hover hides is not hit once the repaint has drawn it hidden: the point falls through
+/// to the box under it, for a context menu and for the hover.
+#[test]
+fn a_box_a_hover_hides_is_not_hit() {
+    let mut ctx = page(
+        r#"<style>#m:hover { visibility: hidden }</style>
+           <div style="position:relative;width:200px;height:50px">
+             <a id="under" href="/under" style="display:block;width:200px;height:50px">u</a>
+             <a id="m" href="/over" style="position:absolute;left:0;top:0;display:block;width:200px;height:50px">m</a></div>"#,
+    );
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let (x, y) = center(&ctx, by_id(&ctx, "m"));
+    assert_eq!(
+        ctx.hit_test(x, y, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/over")
+    );
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    assert_eq!(
+        ctx.hit_test(x, y, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/under")
+    );
+    let (x, y) = (x + 1.0, y);
+    let (_, _, link) = ctx.update_hover(x, y);
+    assert_eq!(link.as_deref(), Some("/under"));
+}
+
+/// Whatever a hover hides or shows on the same layer list - the box itself, through a parent's
+/// inherited `visibility`, through a custom property, a generated box, a box under the pointer
+/// or elsewhere - the regions hit what the layer list hits after the repaint.
+#[test]
+fn the_regions_follow_a_hover_that_hides_or_shows() {
+    let mut ctx = page(
+        r#"<style>
+             a, div { display: block; width: 300px; height: 20px }
+             #own:hover { visibility: hidden }
+             #parent:hover { visibility: hidden }
+             #var { --v: visible } #var:hover { --v: hidden } #var a { visibility: var(--v) }
+             #gen::before { content: "g"; display: inline-block; width: 40px } #gen:hover::before { visibility: hidden }
+             #far:hover ~ #shown a { visibility: visible } #shown a { visibility: hidden }
+           </style>
+           <a id="own" href="/own">own</a>
+           <div id="parent"><a href="/child">child</a></div>
+           <div id="var"><a href="/var">var</a></div>
+           <a id="gen" href="/gen">gen</a>
+           <a id="far" href="/far">far</a>
+           <div id="shown"><a href="/shown">shown</a></div>"#,
+    );
+    render(&mut ctx);
+    for id in ["own", "parent", "var", "gen", "far"] {
+        let (x, y) = center(&ctx, by_id(&ctx, id));
+        ctx.update_hover(x, y);
+        render(&mut ctx);
+        let page = ctx.page();
+        let regions = page.hit_regions().expect("laid out");
+        let layer_list = page.active_layer_list().expect("laid out");
+        for y in (0..200).step_by(2) {
+            for x in (0..400).step_by(7) {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let want = layer_list.find_element_at(x, y, 0.0, 0.0);
+                let got = regions.at(x, y, (0.0, 0.0)).map(|r| r.target.element);
+                assert_eq!(got, want, "({x}, {y}) hovering #{id}");
+            }
+        }
+    }
+}

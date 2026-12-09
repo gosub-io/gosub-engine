@@ -65,6 +65,7 @@ mod document;
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+mod regions;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
 mod webfont_tests;
@@ -2286,7 +2287,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     fn hit_test_unchecked(&self, vp_x: f64, vp_y: f64, base: Option<&Url>) -> HitTestResponse {
         if let Some(page) = self.active_page() {
-            return page.hit_test_unchecked(vp_x, vp_y, base);
+            let regions = page.hit_regions();
+            return regions
+                .as_ref()
+                .and_then(|regions| regions.at(vp_x, vp_y, page.scroll_xy()))
+                .map_or_else(HitTestResponse::default, |region| describe_region(region, base));
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(region) = self
@@ -3102,6 +3107,22 @@ fn kept_tile(tile: crate::fork_server::client::PageTile) -> (u64, crate::fork_se
             KeptTile::from_header(&header, bytes::Bytes::from_owner(mapping)),
         ),
         PageTile::Reused { header, kept } => (header.content_hash, kept),
+    }
+}
+
+/// What a context menu reads off a region of a page parsed here; URLs resolved against `base`.
+fn describe_region(region: &regions::PageRegion, base: Option<&Url>) -> HitTestResponse {
+    let resolve = |raw: &str| {
+        base.and_then(|b| b.join(raw).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw.to_string())
+    };
+    HitTestResponse {
+        link_url: region.facts.link.as_deref().map(resolve),
+        image_url: region.facts.image.as_deref().map(resolve),
+        text: region.text.clone(),
+        is_editable: region.facts.editable,
+        ..Default::default()
     }
 }
 
