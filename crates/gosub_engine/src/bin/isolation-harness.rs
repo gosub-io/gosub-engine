@@ -5502,9 +5502,14 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let places = Arc::new(gosub_engine::places::MemoryPlaces::default());
             let mut events = engine.subscribe_events();
@@ -5684,9 +5689,14 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             // The firehose says what each render was for.
             let mut firehose = gosub_engine::telemetry::subscribe();
@@ -6053,9 +6063,14 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let mut events = engine.subscribe_events();
@@ -9353,6 +9368,11 @@ fn engine_cache_mode() -> i32 {
             return 1;
         };
         tokio::spawn(run);
+        // Without one the fetches below would be the in-process fetcher's, and pass as well.
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("no network process is running");
+            return 1;
+        }
         let services = ZoneServices {
             storage: Arc::new(StorageService::new(
                 Arc::new(InMemoryLocalStore::new()),
@@ -9405,9 +9425,16 @@ fn engine_cache_mode() -> i32 {
             ("reload ignoring the cache", Some(true), 3),
         ];
         for (what, reload, want) in steps {
-            if let Err(e) = source(&page, reload).await {
-                eprintln!("{what}: {e}");
-                return 1;
+            match source(&page, reload).await {
+                Err(e) => {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+                Ok(len) if len != "<html><body>page</body></html>".len() => {
+                    eprintln!("{what}: the source view came back with {len} bytes, not the page");
+                    return 1;
+                }
+                Ok(_) => {}
             }
             if asked("/page") != want {
                 eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
