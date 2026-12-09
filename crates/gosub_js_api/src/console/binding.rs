@@ -217,14 +217,14 @@ fn constructor_name<'s, R: Runtime>(
             let Some(constructor) = s.own_value(current, key)?.and_then(|value| s.as_function(value)) else {
                 return Ok(None);
             };
+            // the name first, as Node reads it: its getter can change the chain, which is
+            // looked at as it is after that
+            let name = s.get(constructor.into(), "name")?;
             let prototype = s.get(constructor.into(), "prototype")?;
-            if !chain[1..]
-                .iter()
-                .any(|&on_chain| s.strict_equals(on_chain.into(), prototype))
-            {
+            if !on_chain::<R>(s, object, prototype) {
                 return Ok(None);
             }
-            s.get(constructor.into(), "name").map(Some)
+            Ok(Some(name))
         })?
         .flatten();
         let Some(name) = name else {
@@ -241,6 +241,25 @@ fn constructor_name<'s, R: Runtime>(
         return Ok(None);
     }
     Ok(Some(fallback.to_owned()))
+}
+
+/// Whether `value` is on the prototype chain of `object` as it is now, followed as far as
+/// [`constructor_name`] follows it.
+fn on_chain<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, value: R::Value<'s>) -> bool {
+    let mut current = object;
+    for _ in 1..MAX_ENTRIES {
+        if s.proxy_target(current).is_some() {
+            return false;
+        }
+        let Some(prototype) = s.prototype(current) else {
+            return false;
+        };
+        if s.strict_equals(prototype.into(), value) {
+            return true;
+        }
+        current = prototype;
+    }
+    false
 }
 
 /// `object[Symbol.toStringTag]` when it is a string and no own enumerable property (Node

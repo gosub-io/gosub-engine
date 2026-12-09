@@ -654,6 +654,18 @@ fn check_console_dir<R: Runtime>() {
                 "{ own: 2, toString: [Function: toString] }",
             ),
             ("console.dir(new (class Foo { constructor() { this.a = 1 } })())", "Foo { a: 1 }"),
+            // the name is read before the chain is looked at: a getter that changes the chain
+            (
+                "(() => { class A {}; class B {}; const a = new A(); Object.defineProperty(A, 'name', \
+                   { get() { Object.setPrototypeOf(a, B.prototype); return 'A' } }); console.dir(a) })()",
+                "{}",
+            ),
+            (
+                "(() => { class A {}; class B {}; const a = new A(); Object.defineProperty(A, 'name', \
+                   { get() { Object.setPrototypeOf(a, B.prototype); return 'A' } }); \
+                   Object.setPrototypeOf(B.prototype, A.prototype); console.dir(a) })()",
+                "A {}",
+            ),
             // getters run; one that throws is empty text
             ("console.dir({ get g() { return 2 } })", "{ g: 2 }"),
             ("console.dir({ get bad() { throw new Error('no') }, ok: 1 })", "{ bad: , ok: 1 }"),
