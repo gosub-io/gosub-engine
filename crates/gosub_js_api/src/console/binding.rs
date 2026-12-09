@@ -825,8 +825,14 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             return Ok(Inspected::Object(Vec::new(), 0));
         };
         let len = length::<R>(s, keys)?;
+        // an error's keys that are left out, wherever they are among its keys, so that they
+        // do not count as cut; its `name` and `message` with their values
+        let tested = match stack {
+            Some(stack) => error_keys::<R>(s, object, stack)?,
+            None => Vec::new(),
+        };
         let mut entries = Vec::new();
-        let mut left_out = 0;
+        let left_out = tested.iter().filter(|(_, value)| value.is_none()).count();
         for index in 0..len {
             if entries.len() == MAX_ENTRIES || self.left == 0 {
                 break;
@@ -837,9 +843,8 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
                 s.to_string(key)
             })?
             .unwrap_or_default();
-            // the stack is shown already: its getter does not run again
-            if stack.is_some() && key == "stack" {
-                left_out += 1;
+            let tested = tested.iter().find(|(name, _)| *name == key).map(|&(_, value)| value);
+            if matches!(tested, Some(None)) {
                 continue;
             }
             // a row of `table` is read at a key only while the key is still its own, as Node
@@ -852,25 +857,11 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             } else {
                 None
             };
-            // an error's `name` and `message` are read to see whether its stack holds them, an
-            // accessor's too, as Node reads them
-            let tested = stack.is_some() && matches!(key.as_str(), "name" | "message");
-            let value = if own && (accessor.is_none() || tested) {
-                caught::<R, _>(s, |s| s.get(object, &key))?
-            } else {
-                None
+            let value = match tested {
+                Some(value) => value,
+                None if own && accessor.is_none() => caught::<R, _>(s, |s| s.get(object, &key))?,
+                None => None,
             };
-            let shown = match stack {
-                // an error's `name` or `message` only as a string its stack does not hold
-                Some(stack) if tested => value
-                    .and_then(|value| s.as_string(value))
-                    .is_some_and(|text| !stack.contains(s.string_text(text).as_str())),
-                _ => true,
-            };
-            if !shown {
-                left_out += 1;
-                continue;
-            }
             // the ", " before it and the ": " after the key
             self.left = self.left.saturating_sub(4);
             let key = self.take(key);
@@ -896,6 +887,40 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
         }
         text
     }
+}
+
+/// A key of an error with the value it is shown with, or `None` where it is left out.
+type ErrorKey<'s, R> = (&'static str, Option<<R as Runtime>::Value<'s>>);
+
+/// The own enumerable `stack`, `name` and `message` of an error whose stack is `stack`, each
+/// with the value it is shown with, or `None` where it is left out: `stack` always, its
+/// getter does not run again, as in Node; `name` and `message` unless they are a string the
+/// stack does not hold. Those two are read first, an accessor's too, as Node reads them.
+fn error_keys<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    object: R::Object<'s>,
+    stack: &str,
+) -> JsResult<Vec<ErrorKey<'s, R>>> {
+    // which are its keys before any is read: a getter of one can add another
+    let mut own = Vec::new();
+    for name in ["stack", "name", "message"] {
+        let key: R::Value<'s> = s.string(name)?.into();
+        if caught::<R, _>(s, |s| s.is_own_enumerable(object, key))? == Some(true) {
+            own.push(name);
+        }
+    }
+    let mut keys = Vec::new();
+    for name in own {
+        let value = match name {
+            "stack" => None,
+            _ => caught::<R, _>(s, |s| s.get(object, name))?,
+        };
+        let shown = value
+            .and_then(|value| s.as_string(value))
+            .is_some_and(|text| !stack.contains(s.string_text(text).as_str()));
+        keys.push((name, if shown { value } else { None }));
+    }
+    Ok(keys)
 }
 
 /// The `properties` of `console.table`, an `optional sequence<DOMString>`: `None` when

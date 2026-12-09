@@ -912,6 +912,28 @@ fn check_console_dir<R: Runtime>() {
             "console.dir(Object.fromEntries(Array.from({ length: 101 }, (_, i) => ['k' + i, i])))",
         );
         assert!(many[0].ends_with(", k99: 99, ... 1 more item }"), "{}", many[0]);
+        // an error's keys that are left out are not counted as cut, also after the 100th
+        for code in [
+            "(() => { const e = new Error(); for (let i = 0; i < 100; i++) e['k' + i] = i; \
+               e.message = 'Error'; console.dir(e) })()",
+            "(() => { const e = new Error(); for (let i = 0; i < 100; i++) e['k' + i] = i; \
+               delete e.stack; Object.defineProperty(e, 'stack', { value: 'Error: s', enumerable: true }); \
+               console.dir(e) })()",
+        ] {
+            let many = printed::<R>(s, &lines, code);
+            assert!(many[0].ends_with(", k99: 99 }"), "{}", many[0]);
+        }
+        for code in [
+            "(() => { const e = new Error(); for (let i = 0; i < 101; i++) e['k' + i] = i; console.dir(e) })()",
+            // a key a getter adds after the keys are read is not counted as left out (the
+            // getter runs before that too, for the stack)
+            "(() => { let n = 0; const e = new Error(); for (let i = 0; i < 101; i++) e['k' + i] = i; \
+               Object.defineProperty(e, 'name', { enumerable: true, \
+                 get() { if (++n === 2) e.message = 'Error'; return 'Error' } }); console.dir(e) })()",
+        ] {
+            let many = printed::<R>(s, &lines, code);
+            assert!(many[0].ends_with(", k99: 99, ... 1 more item }"), "{}", many[0]);
+        }
 
         // the walk takes about MAX_CALL_TEXT of text and marks where it stopped; the printer
         // cuts what the quotes and commas add
