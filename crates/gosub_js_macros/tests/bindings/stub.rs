@@ -298,6 +298,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         None
     }
 
+    fn boxed_primitive(&mut self, _object: Val) -> JsResult<Option<Val>> {
+        Ok(None)
+    }
+
     fn prototype(&mut self, object: Val) -> Option<Val> {
         // every object inherits from the global, which has no prototype
         (object != self.global()).then(|| self.global())

@@ -212,6 +212,11 @@ pub trait Scope<'s, R: Runtime> {
     /// The target of a proxy, null for a revoked one; `None` when `object` is no proxy. Never
     /// runs JS.
     fn proxy_target(&mut self, object: R::Object<'s>) -> Option<R::Value<'s>>;
+    /// The primitive in a `Number`, `String`, `Boolean`, `BigInt` or `Symbol` object, as its
+    /// internal slot holds it; `None` for any other object, a proxy for one included. Runs
+    /// nothing a page can replace: not `valueOf`, `toString` or `Symbol.toPrimitive`. Fails only
+    /// when the script is being ended or the stack is exhausted.
+    fn boxed_primitive(&mut self, object: R::Object<'s>) -> JsResult<Option<R::Value<'s>>>;
     /// The prototype of `object`, `None` when it is null. Never runs JS: a proxy has none, its
     /// `getPrototypeOf` trap is not called.
     fn prototype(&mut self, object: R::Object<'s>) -> Option<R::Object<'s>>;

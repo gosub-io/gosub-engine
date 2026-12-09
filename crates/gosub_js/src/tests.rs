@@ -186,6 +186,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn proxy_target(&mut self, _: Handle) -> Option<Handle> {
         unused!()
     }
+    fn boxed_primitive(&mut self, _: Handle) -> JsResult<Option<Handle>> {
+        unused!()
+    }
     fn prototype(&mut self, _: Handle) -> Option<Handle> {
         unused!()
     }

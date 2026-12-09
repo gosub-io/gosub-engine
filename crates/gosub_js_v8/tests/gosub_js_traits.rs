@@ -622,6 +622,38 @@ fn check_objects<R: Runtime>() {
         let invalid = s.as_object(invalid).unwrap();
         assert!(matches!(s.class(invalid), ObjectClass::Date(time) if time.is_nan()));
 
+        // boxed_primitive: the slot, whatever the page put on the prototype or the box
+        let code = "globalThis.ran = false; globalThis.saved = []; \
+                    for (const C of [Number, String, Boolean, BigInt, Symbol]) for (const k of ['valueOf', 'toString', Symbol.toPrimitive]) \
+                      saved.push([C.prototype, k, Object.getOwnPropertyDescriptor(C.prototype, k)]), Object.defineProperty(C.prototype, k, { get() { ran = true; return () => 'fake' }, configurable: true }); \
+                    globalThis.sym = Symbol('y'); \
+                    [new Number(-0), new String('ab'), new Boolean(false), Object(10n), Object(sym), \
+                     Object.defineProperty(new Number(1), 'valueOf', { value: () => { ran = true; return 2 } }), \
+                     Object.setPrototypeOf(new Number(3), null), \
+                     new Proxy(new Number(1), {}), new Date(5), { valueOf: () => 1 }]";
+        let boxes = eval::<R>(s, code);
+        let boxes = s.as_object(boxes).unwrap();
+        let mut primitives = Vec::new();
+        for index in 0..10 {
+            let boxed = s.get_index(boxes, index).unwrap();
+            let boxed = s.as_object(boxed).unwrap();
+            primitives.push(s.boxed_primitive(boxed).unwrap());
+        }
+        assert_eq!(primitives[0].and_then(|n| s.number_value(n)).map(f64::to_bits), Some((-0.0f64).to_bits()));
+        let text = primitives[1].and_then(|t| s.as_string(t)).map(|t| s.string_text(t));
+        assert_eq!(text.as_deref(), Some("ab"));
+        assert_eq!(primitives[2].and_then(|b| s.boolean_value(b)), Some(false));
+        assert_eq!(primitives[3].map(|b| s.kind(b)), Some(ValueKind::BigInt));
+        put::<R>(s, "big", primitives[3].unwrap());
+        check!(s, "big === 10n");
+        let sym = eval::<R>(s, "sym");
+        assert!(primitives[4].is_some_and(|y| s.strict_equals(y, sym)));
+        assert_eq!(primitives[5].and_then(|n| s.number_value(n)), Some(1.0));
+        assert_eq!(primitives[6].and_then(|n| s.number_value(n)), Some(3.0));
+        assert!(primitives[7..].iter().all(Option::is_none));
+        check!(s, "!ran");
+        eval::<R>(s, "for (const [p, k, d] of saved) if (d) Object.defineProperty(p, k, d); else delete p[k]");
+
         // entries: a map's and a set's in insertion order, the first `max`; nothing the page
         // replaced runs, and anything else has none
         let code = "globalThis.ran = false; globalThis.saved = []; \

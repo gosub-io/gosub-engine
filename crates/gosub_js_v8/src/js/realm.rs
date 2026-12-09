@@ -49,6 +49,18 @@ pub(crate) struct RealmState {
     pub(crate) reflect_set: v8::Global<v8::Function>,
     /// `Object.prototype`, as the realm started with it.
     pub(crate) object_prototype: v8::Global<v8::Value>,
+    /// The `valueOf` of each boxed primitive's prototype, as the realm started with it.
+    pub(crate) value_of: ValueOf,
+}
+
+/// The built-in `valueOf` of `Number.prototype`, `String.prototype`, ... Each gives the
+/// primitive in its internal slot and calls nothing (thisNumberValue and the like).
+pub(crate) struct ValueOf {
+    pub(crate) number: v8::Global<v8::Function>,
+    pub(crate) string: v8::Global<v8::Function>,
+    pub(crate) boolean: v8::Global<v8::Function>,
+    pub(crate) big_int: v8::Global<v8::Function>,
+    pub(crate) symbol: v8::Global<v8::Function>,
 }
 
 /// A class constructor that is running, until its first instance takes new.target's
@@ -148,15 +160,20 @@ impl V8Realm {
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
             let object_prototype = v8::Object::new(scope).get_prototype(scope);
-            reflect_set(scope).zip(object_prototype).map(|(f, object_prototype)| {
-                (
-                    v8::Global::new(scope, context),
-                    v8::Global::new(scope, f),
-                    v8::Global::new(scope, object_prototype),
-                )
-            })
+            let value_of = value_of(scope);
+            reflect_set(scope)
+                .zip(object_prototype)
+                .zip(value_of)
+                .map(|((f, object_prototype), value_of)| {
+                    (
+                        v8::Global::new(scope, context),
+                        v8::Global::new(scope, f),
+                        v8::Global::new(scope, object_prototype),
+                        value_of,
+                    )
+                })
         };
-        let Some((context, reflect_set, object_prototype)) = made else {
+        let Some((context, reflect_set, object_prototype, value_of)) = made else {
             return Err(InitError("the realm's context could not be set up".to_owned()));
         };
 
@@ -172,6 +189,7 @@ impl V8Realm {
             namespaces: RefCell::new(HashMap::new()),
             reflect_set,
             object_prototype,
+            value_of,
         }));
         // V8 enters an isolate when it is made. Left here, and entered for each use:
         // another realm on this thread may be used in between.
@@ -188,6 +206,26 @@ fn reflect_set<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Fun
     let reflect: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
     let key = v8::String::new(scope, "set")?;
     reflect.get(scope, key.into())?.try_into().ok()
+}
+
+fn value_of(scope: &v8::PinScope<'_, '_>) -> Option<ValueOf> {
+    let global = scope.get_current_context().global(scope);
+    let built_in = |name: &str| -> Option<v8::Global<v8::Function>> {
+        let key = v8::String::new(scope, name)?;
+        let constructor: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+        let key = v8::String::new(scope, "prototype")?;
+        let prototype: v8::Local<v8::Object> = constructor.get(scope, key.into())?.try_into().ok()?;
+        let key = v8::String::new(scope, "valueOf")?;
+        let f: v8::Local<v8::Function> = prototype.get(scope, key.into())?.try_into().ok()?;
+        Some(v8::Global::new(scope, f))
+    };
+    Some(ValueOf {
+        number: built_in("Number")?,
+        string: built_in("String")?,
+        boolean: built_in("Boolean")?,
+        big_int: built_in("BigInt")?,
+        symbol: built_in("Symbol")?,
+    })
 }
 
 impl Realm<V8> for V8Realm {

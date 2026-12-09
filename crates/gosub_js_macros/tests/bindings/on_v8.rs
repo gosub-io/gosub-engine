@@ -795,11 +795,6 @@ fn check_console_dir<R: Runtime>() {
                 "console.dir({ d: new Date(0), r: /x/, n: new Number(1) })",
                 "{ d: 1970-01-01T00:00:00.000Z, r: /x/, n: [Number: 1] }",
             ),
-            // a valueOf that boxes again is not followed
-            (
-                "(() => { const n = new Number(1); n.valueOf = () => new Number(2); console.dir(n) })()",
-                "[Number: ]",
-            ),
             // other built-ins with slots by their text
             ("console.dir(new WeakMap())", "[object WeakMap]"),
             ("console.dir(new Uint8Array([1, 2]))", "1,2"),
@@ -1793,6 +1788,58 @@ fn check_console_table<R: Runtime>() {
     });
 }
 
+/// A boxed primitive is read from its slot, as Node reads it: whatever the page puts on the
+/// prototype (`valueOf`, `toString`, `Symbol.toPrimitive`) does not run and changes nothing.
+fn check_console_dir_reads_a_boxed_primitive<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let lines = console::<R>(s);
+        let boxes = [
+            ("Number", "new Number(-0)", "[Number: -0]"),
+            ("String", "new String(\"it's\")", r#"[String: "it's"]"#),
+            ("Boolean", "new Boolean(false)", "[Boolean: false]"),
+            ("BigInt", "Object(10n)", "[BigInt: 10n]"),
+            ("Symbol", "Object(Symbol('y'))", "[Symbol: Symbol(y)]"),
+        ];
+        let replaced = [
+            ("'valueOf'", "{ value() { ran++; return 'fake' } }"),
+            ("'valueOf'", "{ value() { ran++; throw new Error('v') } }"),
+            ("'valueOf'", "{ value() { ran++; return new Number(2) } }"),
+            ("'valueOf'", "{ get() { ran++; return () => 'fake' } }"),
+            ("'toString'", "{ value() { ran++; return 'fake' } }"),
+            ("Symbol.toPrimitive", "{ value() { ran++; return 'fake' } }"),
+        ];
+        for (name, boxed, text) in boxes {
+            for (key, descriptor) in replaced {
+                let code = format!(
+                    "(() => {{ let ran = 0; const P = {name}.prototype; const d = Object.getOwnPropertyDescriptor(P, {key}); \
+                       const n = {descriptor}; n.configurable = true; Object.defineProperty(P, {key}, n); \
+                       try {{ const b = {boxed}; console.dir(b); console.dir({{ a: {{ b: {{ c: b }} }} }}); console.table([{{ c: b, o: {{ b }} }}]); console.table(new Map([[b, b]])) }} \
+                       finally {{ if (d) Object.defineProperty(P, {key}, d); else delete P[{key}] }} console.log(ran) }})()"
+                );
+                let lines = printed::<R>(s, &lines, &code);
+                assert_eq!(lines[0], format!("[dir] {text}"), "{code}");
+                assert_eq!(lines[1], format!("[dir] {{ a: {{ b: {{ c: {text} }} }} }}"), "{code}");
+                assert!(lines[2].contains(&format!("| {text} ")), "{code}: {}", lines[2]);
+                assert!(lines[2].contains(&format!("| {{ b: {text} }} ")), "{code}: {}", lines[2]);
+                assert!(lines[3].contains(&format!("| {text} | {text} ")), "{code}: {}", lines[3]);
+                assert_eq!(lines[4], "[log] 0", "{code}");
+            }
+            // on the box itself, or no prototype at all
+            let code = format!(
+                "(() => {{ let ran = 0; const b = {boxed}; b.valueOf = () => {{ ran++; return new Number(2) }}; console.dir(b); \
+                   console.dir(Object.setPrototypeOf({boxed}, null)); console.log(ran) }})()"
+            );
+            let lines = printed::<R>(s, &lines, &code);
+            assert!(lines[0].starts_with(&format!("[dir] {text}")), "{code}: {}", lines[0]);
+            // Node adds ` (null prototype)` after the name
+            let primitive = &text[name.len() + 3..];
+            assert!(lines[1].starts_with(&format!("[dir] [{name}")), "{code}: {}", lines[1]);
+            assert!(lines[1].ends_with(&format!(": {primitive}")), "{code}: {}", lines[1]);
+            assert_eq!(lines[2], "[log] 0", "{code}");
+        }
+    });
+}
+
 /// Set once the getter of `check_console_dir_passes_a_termination_on` runs.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -2050,6 +2097,11 @@ fn v8_console_dir_shows_the_properties_of_its_item() {
 #[test]
 fn v8_console_table_shows_a_table() {
     check_console_table::<V8>();
+}
+
+#[test]
+fn v8_console_dir_reads_a_boxed_primitive_from_its_slot() {
+    check_console_dir_reads_a_boxed_primitive::<V8>();
 }
 
 #[test]

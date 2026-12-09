@@ -658,22 +658,10 @@ impl<'s, R: Runtime> Walk<'_, 's, R> {
             }
             ObjectClass::Date(time) => date(time),
             ObjectClass::Boxed(kind) => {
-                // `valueOf` is the way to the primitive `gosub_js` has; a symbol in its box
-                // has no text that ToString gives
-                let primitive = caught::<R, _>(s, |s| {
-                    let value_of = s.get(object, "valueOf")?;
-                    match s.as_function(value_of) {
-                        Some(value_of) => s.call(value_of, object.into(), &[]).map(Some),
-                        None => Ok(None),
-                    }
-                })?
-                .flatten();
-                // an object from a `valueOf` a page replaced is not followed: it could box again
-                let primitive = match primitive {
-                    Some(primitive) if !matches!(s.kind(primitive), ValueKind::Object | ValueKind::Function) => {
-                        self.value(s, primitive, depth)?.to_string()
-                    }
-                    _ => String::new(),
+                // read from the slot, as Node does: the page's `valueOf` does not run
+                let primitive = match caught::<R, _>(s, |s| s.boxed_primitive(object))?.flatten() {
+                    Some(primitive) => self.value(s, primitive, depth)?.to_string(),
+                    None => String::new(),
                 };
                 let name = match kind {
                     ValueKind::Number => "Number",

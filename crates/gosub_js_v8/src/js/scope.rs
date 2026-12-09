@@ -317,6 +317,28 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         Some(proxy.get_target(&self.0))
     }
 
+    fn boxed_primitive(&mut self, object: Local<'s, v8::Object>) -> JsResult<Option<Local<'s, v8::Value>>> {
+        // rusty_v8 has no `NumberObject::ValueOf` and the like; the built-in `valueOf` reads
+        // the same slot, and is called directly, not looked up on the object
+        let state = self.state();
+        let value_of = if object.is_number_object() {
+            &state.value_of.number
+        } else if object.is_string_object() {
+            &state.value_of.string
+        } else if object.is_boolean_object() {
+            &state.value_of.boolean
+        } else if object.is_big_int_object() {
+            &state.value_of.big_int
+        } else if object.is_symbol_object() {
+            &state.value_of.symbol
+        } else {
+            return Ok(None);
+        };
+        let value_of = Local::new(&self.0, value_of);
+        let primitive = value_of.call(&self.0, object.into(), &[]);
+        self.check(primitive).map(Some)
+    }
+
     fn prototype(&mut self, object: Local<'s, v8::Object>) -> Option<Local<'s, v8::Object>> {
         // `GetPrototypeV2` reads the prototype slot: a proxy's is null, no trap runs
         object.get_prototype(&self.0)?.try_into().ok()
