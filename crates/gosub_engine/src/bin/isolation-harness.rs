@@ -5826,7 +5826,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
     #[cfg(target_os = "linux")]
     {
         use gosub_config::settings::Setting;
-        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
         use gosub_engine::zone::ZoneServices;
         use gosub_engine::GosubEngine;
@@ -5875,6 +5875,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             let mut events = engine.subscribe_events();
+            let mut resources = engine.subscribe_resource_events();
             let services = ZoneServices {
                 storage: Arc::new(StorageService::new(
                     Arc::new(InMemoryLocalStore::new()),
@@ -5890,10 +5891,12 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             let page = format!("http://127.0.0.1:{port}/img");
-            // Opens `page` in a new tab, its cache disabled or not, then waits for the image to
-            // be asked for `want` times, or for a while when it should not be asked again.
+            // Opens `page` in a new tab, its cache disabled or not, then waits for that tab to
+            // have loaded the image, from the server or from the cache, and for it to be asked
+            // for `want` times, or for a while when it should not be asked again.
             let mut open = async |disabled: bool, want: usize| -> Result<usize, String> {
                 let tab = zone.tab_builder().create().await.map_err(|e| format!("tab: {e:?}"))?;
+                let id = tab.tab_id;
                 for command in [
                     TabCommand::SetViewport {
                         x: 0,
@@ -5912,17 +5915,40 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                 let wait = async {
                     loop {
                         if let Ok(EngineEvent::Navigation {
+                            tab_id,
                             event: NavigationEvent::Finished { .. },
-                            ..
                         }) = events.recv().await
                         {
-                            return;
+                            if tab_id == id {
+                                return;
+                            }
                         }
                     }
                 };
                 tokio::time::timeout(std::time::Duration::from_secs(30), wait)
                     .await
                     .map_err(|_| "the page did not load".to_string())?;
+                // the count alone also holds when this tab's renderer never loads the image
+                let image = async {
+                    loop {
+                        match resources.recv().await {
+                            Ok(update) if update.tab_id == id => {
+                                if let ResourceEvent::Finished { url, .. } = &update.event {
+                                    if url.path() == "/i.png" {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), image)
+                    .await
+                    .map_err(|_| "the tab did not load the image".to_string())?;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 while asked() < want && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
