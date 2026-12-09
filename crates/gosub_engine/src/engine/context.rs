@@ -1946,9 +1946,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let provenance = InputProvenance::of(&event);
         // What this event changed, not what was pending before it: a half a renderer stands in
         // for keeps the damage it was made with.
-        let before = (page.damage.level(), page.damage.rects().len());
+        let before = page.damage.reports();
         let effects = page.input(event);
-        let changed = (page.damage.level(), page.damage.rects().len()) != before;
+        let changed = page.damage.reports() != before;
         self.input_effects
             .extend(effects.into_iter().map(|effect| (provenance, effect)));
         Some(InputTaken::Document { changed })

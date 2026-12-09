@@ -2813,6 +2813,23 @@ fn an_event_reports_its_own_change() {
     );
 }
 
+/// A press that changes the page says so also with a whole new render owed already.
+#[test]
+fn a_change_is_reported_with_a_rebuild_owed() {
+    let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
+    let (x, y) = center(&ctx, by_id(&ctx, "c"));
+    ctx.page_mut().damage.rebuild();
+    assert_eq!(
+        ctx.input(InputEvent::PointerDown {
+            x,
+            y,
+            button: crate::engine::events::MouseButton::Left,
+        }),
+        Some(InputTaken::Document { changed: true })
+    );
+    assert!(is_checked(&ctx, by_id(&ctx, "c")));
+}
+
 /// A range slider dragged through events: the press holds the pointer, a move takes the value
 /// along, the release lets go.
 #[test]
