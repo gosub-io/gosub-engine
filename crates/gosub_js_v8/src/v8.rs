@@ -18,10 +18,15 @@ static OPTIONS: OnceLock<V8Options> = OnceLock::new();
 /// V8 was started with `--expose-gc`, which `V8Scope::collect_garbage_for_testing` needs.
 static EXPOSE_GC: AtomicBool = AtomicBool::new(false);
 
+/// Flags V8 always runs with off, whatever the host's flags say (`V8Engine::initialize_with`).
+///
+/// Sparkplug and Maglev otherwise build code objects on worker threads. An allocation there
+/// that fails calls the near-heap-limit callback (`HeapLimit`) on that thread, in a handle
+/// scope V8 opens on the isolate while the realm's thread runs it.
+const OFF_FLAGS: &[&str] = &["concurrent-sparkplug", "maglev-build-code-on-background"];
+
 /// Whether `flags`, joined with spaces, ask for `gc()`: one element may hold several flags,
-/// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins. As in V8, a
-/// flag starts with one or two `-`, `-` and `_` are the same, and `no` may be followed by
-/// either.
+/// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins.
 ///
 /// V8 may still read the string otherwise: a flag that takes a value takes the next word when
 /// it has no `=`, and `--` or a flag it does not know ends its parse. So when this says yes,
@@ -30,23 +35,54 @@ fn exposes_gc(flags: &[String]) -> bool {
     flags
         .iter()
         .flat_map(|flags| flags.split_whitespace())
-        .fold(false, |exposed, flag| {
-            // a word without a `-` is no flag (a value, for V8, or nothing)
-            let Some(name) = flag.strip_prefix('-') else {
-                return exposed;
-            };
-            let name = name.strip_prefix('-').unwrap_or(name);
-            let (name, _) = name.split_once('=').unwrap_or((name, ""));
-            let (negated, name) = match name.strip_prefix("no") {
-                Some(rest) => (true, rest.strip_prefix(['-', '_']).unwrap_or(rest)),
-                None => (false, name),
-            };
-            if flag_is(name, "expose-gc") || (!negated && flag_is(name, "expose-gc-as")) {
+        .fold(false, |exposed, word| match flag_name(word) {
+            Some((name, negated)) if flag_is(name, "expose-gc") || (!negated && flag_is(name, "expose-gc-as")) => {
                 !negated
-            } else {
-                exposed
             }
+            _ => exposed,
         })
+}
+
+/// `flags`, joined with spaces, without the words that set one of `OFF_FLAGS`, on or off.
+///
+/// `initialize_with` turns those off after the host's flags. A host flag that sets one of them
+/// too would be a second command-line setting of it, and under
+/// `--flag-processing-mode=abort-on-error` (or `exit-on-error`) V8 ends the process when a
+/// flag is set both on and off. A bool flag never takes the next word as its value, so
+/// dropping such a word leaves the others as they were, unless V8 would have read it as the
+/// value of the flag before it. Given a value (`=`), V8 sets the flag, reports the value
+/// and ends its parse there, so the words after it go too; V8 then prints no such report.
+fn without_off_flags(flags: &[String]) -> String {
+    let flags = flags.join(" ");
+    // V8 reads the string up to its first NUL
+    let flags = flags.split('\0').next().unwrap_or_default();
+    let mut kept = Vec::new();
+    // split as V8 does (C `isspace`)
+    for word in flags.split(|c: char| c.is_ascii_whitespace() || c == '\x0b') {
+        match flag_name(word) {
+            Some((name, _)) if OFF_FLAGS.iter().any(|flag| flag_is(name, flag)) => {
+                if word.contains('=') {
+                    break;
+                }
+            }
+            _ if word.is_empty() => {}
+            _ => kept.push(word),
+        }
+    }
+    kept.join(" ")
+}
+
+/// The name of the flag `word` sets and whether it has `no` in front, as V8 reads it: a flag
+/// starts with one or two `-`, `no` may be followed by `-` or `_`, and a value follows `=`.
+/// `None` for a word without a `-`, which is no flag (a value, for V8, or nothing).
+fn flag_name(word: &str) -> Option<(&str, bool)> {
+    let name = word.strip_prefix('-')?;
+    let name = name.strip_prefix('-').unwrap_or(name);
+    let (name, _) = name.split_once('=').unwrap_or((name, ""));
+    Some(match name.strip_prefix("no") {
+        Some(rest) => (rest.strip_prefix(['-', '_']).unwrap_or(rest), true),
+        None => (name, false),
+    })
 }
 
 /// Whether `name` is the V8 flag `flag` (written with `-`).
@@ -95,8 +131,9 @@ impl V8Engine {
         V8_INITIALIZED.call_once(|| {
             V8_INITIALIZING.store(true, Ordering::SeqCst);
 
-            if !options.flags.is_empty() {
-                v8::V8::set_flags_from_string(&options.flags.join(" "));
+            let flags = without_off_flags(&options.flags);
+            if !flags.is_empty() {
+                v8::V8::set_flags_from_string(&flags);
             }
             // each on its own, after the host's flags: in the same string, the last of those
             // could take it as its value, and `--` or an unknown flag would end the parse
@@ -112,11 +149,9 @@ impl V8Engine {
                 // on its own, so that no flag before it can take it as its value
                 v8::V8::set_flags_from_string("--expose-gc");
             }
-            // Sparkplug and Maglev otherwise build code objects on worker threads. An allocation
-            // there that fails calls the near-heap-limit callback (`HeapLimit`) on that thread,
-            // in a handle scope V8 opens on the isolate while the realm's thread runs it. After
-            // the host's flags, so that none of them turns it back on.
-            v8::V8::set_flags_from_string("--no-concurrent-sparkplug --no-maglev-build-code-on-background");
+            // after the host's flags, which do not set them (`without_off_flags`)
+            let off = OFF_FLAGS.iter().map(|flag| format!("--no-{flag}")).collect::<Vec<_>>();
+            v8::V8::set_flags_from_string(&off.join(" "));
 
             // V8 otherwise opens /dev/urandom for every isolate and context
             v8::V8::set_entropy_source(|buf| getrandom::fill(buf).is_ok());
@@ -193,5 +228,48 @@ mod tests {
         assert!(!crate::v8::exposes_gc(&flags(&["---expose-gc"])));
         assert!(!crate::v8::exposes_gc(&flags(&["expose-gc"])));
         assert!(!crate::v8::exposes_gc(&flags(&["--logfile expose-gc"])));
+    }
+
+    #[test]
+    fn off_flags_are_taken_out_of_the_host_flags() {
+        let without = |flags: &[&str]| {
+            crate::v8::without_off_flags(&flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(without(&[]), "");
+        assert_eq!(without(&["--concurrent-sparkplug"]), "");
+        assert_eq!(without(&["--maglev-build-code-on-background"]), "");
+        // every spelling V8 takes, on or off
+        assert_eq!(without(&["--concurrent_sparkplug -concurrent-sparkplug"]), "");
+        assert_eq!(without(&["--no-concurrent-sparkplug --noconcurrent-sparkplug"]), "");
+        assert_eq!(
+            without(&["--no_maglev_build_code_on_background -nomaglev-build_code-on-background"]),
+            ""
+        );
+        // V8 sets a bool flag given a value, reports the value and reads no further
+        assert_eq!(
+            without(&["--expose-gc --concurrent-sparkplug=false --jitless"]),
+            "--expose-gc"
+        );
+        assert_eq!(without(&["--no-concurrent-sparkplug=1", "--jitless"]), "");
+        assert_eq!(without(&["--maglev-build-code-on-background=true"]), "");
+        // nor past a NUL
+        assert_eq!(without(&["--expose-gc\0junk --jitless"]), "--expose-gc");
+        assert_eq!(without(&["--concurrent-sparkplug\0junk"]), "");
+        // the other words stay, in order, with V8's whitespace between words
+        assert_eq!(
+            without(&[
+                "--flag-processing-mode=abort-on-error\t--concurrent-sparkplug\n--expose-gc",
+                " --logfile  log.txt\x0b--maglev-build-code-on-background ",
+            ]),
+            "--flag-processing-mode=abort-on-error --expose-gc --logfile log.txt"
+        );
+        // not these flags
+        assert_eq!(
+            without(&["--concurrent-sparkplug-max-threads=2 --concurrent-sparkplug-high-priority-threads"]),
+            "--concurrent-sparkplug-max-threads=2 --concurrent-sparkplug-high-priority-threads"
+        );
+        assert_eq!(without(&["---concurrent-sparkplug"]), "---concurrent-sparkplug");
+        assert_eq!(without(&["concurrent-sparkplug"]), "concurrent-sparkplug");
+        assert_eq!(without(&["--No-concurrent-sparkplug"]), "--No-concurrent-sparkplug");
     }
 }

@@ -12,7 +12,9 @@ pub struct V8Options {
     /// Start no worker threads. Needed where the process may not create threads.
     pub single_threaded: bool,
     /// Further V8 flags, each as it would be given on a command line. Code objects are built
-    /// on the realm's thread whatever these say (`V8Engine::initialize_with`).
+    /// on the realm's thread whatever these say (`V8Engine::initialize_with`): the engine
+    /// drops `--concurrent-sparkplug` and `--maglev-build-code-on-background`, in any spelling,
+    /// from them and turns both off.
     pub flags: Vec<String>,
 }
 

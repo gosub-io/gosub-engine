@@ -12,7 +12,8 @@ pub struct ProcessOptions {
     /// Further engine flags, each as it would be given on a command line. Engine-specific;
     /// an engine ignores what it does not know. When set, `jitless` and `single_threaded` win
     /// over them: an engine applies those after these. So do flags an engine needs for
-    /// `RealmOptions::heap_limit` to hold (V8: code is built on the realm's thread).
+    /// `RealmOptions::heap_limit` to hold (V8: code is built on the realm's thread), which an
+    /// engine leaves out of these.
     pub flags: Vec<String>,
 }
 
