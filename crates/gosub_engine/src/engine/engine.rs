@@ -9188,9 +9188,18 @@ mod tests {
     /// ended with, as they came.
     #[cfg(feature = "js")]
     async fn page_script_output(javascript_enabled: bool, html: &str) -> Vec<String> {
+        page_script_output_in(script_tab(javascript_enabled).await, javascript_enabled, html).await
+    }
+
+    /// [`page_script_output`] in a tab of [`script_tab`], for an engine set up first.
+    #[cfg(feature = "js")]
+    async fn page_script_output_in(
+        (mut engine, mut events, tab): (GosubEngine, broadcast::Receiver<EngineEvent>, crate::tab::TabHandle),
+        javascript_enabled: bool,
+        html: &str,
+    ) -> Vec<String> {
         use crate::events::{NavigationEvent, TabCommand};
 
-        let (mut engine, mut events, tab) = script_tab(javascript_enabled).await;
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
             base_url: "https://example.test/page.html".into(),
@@ -9272,9 +9281,31 @@ mod tests {
         let html = "<script>Promise.resolve().then(() => console.log('job')); missing()</script>\
                     <script>console.log('next')</script>";
 
+        // the exception is reported before the jobs run, as the forked renderer has it
         assert_eq!(
             page_script_output(true, html).await,
-            ["job", "ReferenceError: missing is not defined @1:51", "next"]
+            ["ReferenceError: missing is not defined @1:51", "job", "next"]
+        );
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_script_that_threw_and_whose_promise_job_ran_away_reports_both() {
+        let tab = script_tab(true).await;
+        tab.0
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+        let html = "<script>Promise.resolve().then(() => { for (;;) {} }); missing()</script>\
+                    <script>console.log('next')</script>";
+
+        assert_eq!(
+            page_script_output_in(tab, true, html).await,
+            [
+                "ReferenceError: missing is not defined @1:48",
+                "script execution was terminated @0:0",
+                "next"
+            ]
         );
     }
 
