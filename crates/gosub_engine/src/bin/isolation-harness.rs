@@ -5502,9 +5502,14 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let places = Arc::new(gosub_engine::places::MemoryPlaces::default());
             let mut events = engine.subscribe_events();
@@ -5684,9 +5689,14 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             // The firehose says what each render was for.
             let mut firehose = gosub_engine::telemetry::subscribe();
@@ -6053,9 +6063,14 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let mut events = engine.subscribe_events();
@@ -9360,6 +9375,11 @@ fn engine_cache_mode() -> i32 {
             return 1;
         };
         tokio::spawn(run);
+        // Without one the fetches below would be the in-process fetcher's, and pass as well.
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("no network process is running");
+            return 1;
+        }
         let services = ZoneServices {
             storage: Arc::new(StorageService::new(
                 Arc::new(InMemoryLocalStore::new()),
@@ -9381,7 +9401,7 @@ fn engine_cache_mode() -> i32 {
 
         let page = format!("http://127.0.0.1:{port}/page");
         let mut next_token = 0;
-        let mut source = async |url: &str, reload: Option<bool>| -> Result<usize, String> {
+        let mut source = async |url: &str, reload: Option<bool>| -> Result<bytes::Bytes, String> {
             next_token += 1;
             let token = SourceToken(next_token);
             tab.send(TabCommand::FetchSource {
@@ -9395,7 +9415,7 @@ fn engine_cache_mode() -> i32 {
                 loop {
                     if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = events.recv().await {
                         if t == token {
-                            return result.map(|body| body.body.len());
+                            return result.map(|body| body.body);
                         }
                     }
                 }
@@ -9412,9 +9432,16 @@ fn engine_cache_mode() -> i32 {
             ("reload ignoring the cache", Some(true), 3),
         ];
         for (what, reload, want) in steps {
-            if let Err(e) = source(&page, reload).await {
-                eprintln!("{what}: {e}");
-                return 1;
+            match source(&page, reload).await {
+                Err(e) => {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+                Ok(body) if body != b"<html><body>page</body></html>"[..] => {
+                    eprintln!("{what}: the source view came back with {body:?}, not the page");
+                    return 1;
+                }
+                Ok(_) => {}
             }
             if asked("/page") != want {
                 eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
@@ -9423,8 +9450,11 @@ fn engine_cache_mode() -> i32 {
         }
         match source(&format!("http://127.0.0.1:{port}/big"), None).await {
             Err(_) => {}
-            Ok(len) => {
-                eprintln!("a {len}-byte source over the 1024-byte document limit was read whole");
+            Ok(body) => {
+                eprintln!(
+                    "a {}-byte source over the 1024-byte document limit was read whole",
+                    body.len()
+                );
                 return 1;
             }
         }
