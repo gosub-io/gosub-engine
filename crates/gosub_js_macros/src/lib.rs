@@ -17,6 +17,9 @@
 //!
 //! - `name`: the interface name; the type's name when left out.
 //! - `extends`: the parent interface, `interface Element : Node`.
+//! - `prototype`: the built-in prototype the interface prototype object inherits from, for
+//!   an interface without `extends`: `prototype = Error` for DOMException, as WebIDL says
+//!   ([`Class::INTRINSIC_PARENT`](gosub_js::Class::INTRINSIC_PARENT)). `Error` is the only one.
 //! - `data`: the [`Class::Data`](gosub_js::Class::Data) type. Without it the data is the
 //!   parent's, or, for an interface without a parent, the type itself (which then
 //!   implements [`Trace`](gosub_js::Trace)). The runtime parameter is `R`:
@@ -264,7 +267,7 @@
 //! callable detached, `const log = console.log; log("x")`. The arguments are `name` and
 //! `data`, as for an interface, and `empty_prototype`
 //! ([`Namespace::EMPTY_PROTOTYPE`](gosub_js::Namespace::EMPTY_PROTOTYPE), which `console`
-//! needs); there is no `extends`.
+//! needs); there is no `extends` or `prototype`.
 //!
 //! The members are those of an interface, less what WebIDL leaves out of a namespace:
 //! `#[operation]`, `#[attribute(readonly)]` and `#[constant]`. A constructor, static

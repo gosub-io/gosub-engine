@@ -6,8 +6,8 @@ use std::ffi::{c_void, CStr};
 use std::rc::Rc;
 
 use gosub_js::{
-    class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, JsResult, Member, NamedProps,
-    Namespace, Scope, Trace,
+    class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, Intrinsic, JsResult, Member,
+    NamedProps, Namespace, Scope, Trace,
 };
 use v8::cppgc::{GarbageCollected, Visitor};
 use v8::{Local, PropertyAttribute};
@@ -184,6 +184,25 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
         let parent = Local::new(s.pin(), &parent.template).get_function(s.pin());
         let parent = s.check(parent)?;
         let set = function.set_prototype(s.pin(), parent.into());
+        s.check(set)?;
+    }
+    if let (None, Some(intrinsic)) = (parent, info.intrinsic_parent) {
+        // WebIDL "create an interface prototype object": a built-in's prototype, as the
+        // realm started with it. `prototype` is an own data property of the function
+        // `get_function` makes, so reading it runs no JS.
+        let state = s.state();
+        let inherited = match intrinsic {
+            Intrinsic::Error => Local::new(s.pin(), &state.error_prototype),
+        };
+        let function = template.get_function(s.pin());
+        let function = s.check(function)?;
+        let key = s.key("prototype")?;
+        let prototype = function.get(s.pin(), key.into());
+        let prototype = s.check(prototype)?;
+        let Ok(prototype) = Local::<v8::Object>::try_from(prototype) else {
+            return Err(s.throw_error(ErrorKind::TypeError, &format!("class {}: no prototype", info.name)));
+        };
+        let set = prototype.set_prototype(s.pin(), inherited);
         s.check(set)?;
     }
 

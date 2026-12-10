@@ -914,6 +914,31 @@ fn a_namespace_has_only_regular_operations_readonly_attributes_and_constants() {
 }
 
 #[test]
+fn an_interface_may_name_a_built_in_prototype() {
+    let out = expansion("prototype = Error", "impl Failure {}");
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(
+        out.contains("const INTRINSIC_PARENT : :: core :: option :: Option < :: gosub_js :: Intrinsic >"),
+        "{out}"
+    );
+    assert!(out.contains(":: gosub_js :: Intrinsic :: Error"), "{out}");
+    let out = expansion("", "impl Failure {}");
+    assert!(!out.contains("INTRINSIC_PARENT"), "{out}");
+    fails(
+        "prototype = Array",
+        "impl Element {}",
+        "unknown built-in prototype `Array`; expected `Error`",
+    );
+    fails("prototype = \"Error\"", "impl Element {}", "expected identifier");
+    fails(
+        "extends = Node, prototype = Error",
+        "impl Element {}",
+        "`prototype` is for an interface without a parent",
+    );
+    namespace_fails("prototype = Error", "impl Element {}", "unknown namespace argument");
+}
+
+#[test]
 fn a_namespace_may_ask_for_an_empty_prototype_and_an_interface_may_not() {
     let out = namespace_expansion("empty_prototype", "impl Console {}");
     assert!(!out.contains("compile_error"), "{out}");

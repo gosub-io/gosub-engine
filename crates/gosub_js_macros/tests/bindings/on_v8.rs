@@ -12,7 +12,7 @@ use gosub_js_v8::V8;
 
 use crate::console::Lines;
 use crate::texts::Texts;
-use crate::{tally_data, Element, Node, NodeData, Tally};
+use crate::{tally_data, Element, Failure, Node, NodeData, Tally};
 
 fn realm<R: Runtime>() -> R::Realm {
     R::init(&ProcessOptions {
@@ -304,6 +304,35 @@ fn check_constructor<R: Runtime>() {
         throws!(
             s,
             "new Element()" => "TypeError: Element constructor: at least 1 argument required",
+        );
+    });
+}
+
+fn check_intrinsic_parent<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        // the page replaces the global before the class is first used
+        check!(
+            s,
+            "globalThis.original = Error; globalThis.Error = function Error() {}; true",
+        );
+        let Ok(failure) = s.constructor::<Failure>() else {
+            panic!("no interface object");
+        };
+        put::<R>(s, "Failure", failure.into());
+        dom::<R>(s);
+        check!(
+            s,
+            "Object.getPrototypeOf(Failure.prototype) === original.prototype",
+            "new Failure('x') instanceof original && new Failure('x') instanceof Failure",
+            "new Failure('x').reason === 'x' && String(new Failure('x')) === 'Error'",
+            "Object.prototype.toString.call(new Failure('x')) === '[object Failure]'",
+            // the interface object is not Error's subclass: WebIDL says so of the prototype only
+            "Object.getPrototypeOf(Failure) === Function.prototype",
+            "(() => { class Custom extends Failure {} const c = new Custom('y'); \
+               return c instanceof original && c instanceof Failure && c.reason === 'y' })()",
+            // the others keep Object.prototype
+            "Object.getPrototypeOf(Node.prototype) === Object.prototype",
+            "!(e instanceof original)",
         );
     });
 }
@@ -2108,6 +2137,11 @@ fn check_console_long_labels_keep_lone_surrogates<R: Runtime>() {
 #[test]
 fn v8_inheritance_and_constants() {
     check_inheritance::<V8>();
+}
+
+#[test]
+fn v8_intrinsic_parent() {
+    check_intrinsic_parent::<V8>();
 }
 
 #[test]
