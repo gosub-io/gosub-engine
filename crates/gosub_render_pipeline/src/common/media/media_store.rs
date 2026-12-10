@@ -283,8 +283,8 @@ impl MediaStore {
     }
 
     /// A document of a shared store is gone for good (a resident renderer's tab moved on to
-    /// another): what was loaded for it goes, as [`MediaStore::begin_document`] has it in a
-    /// tab's store. The other documents keep theirs.
+    /// another, or closed): what was loaded for it goes, as [`MediaStore::begin_document`] has
+    /// it in a tab's store. The other documents keep theirs.
     pub fn drop_partition(&self, partition: u64) {
         let Some(keys) = self.partition_keys.write().remove(&partition) else {
             return;

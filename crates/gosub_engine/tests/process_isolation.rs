@@ -661,7 +661,7 @@ fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
 }
 
 /// A resident renderer keeps a document's decoded images for that document, not for the tab's
-/// next document at the same URL.
+/// next document at the same URL, and lets go of them when the tab closes.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_resident_renderer_keeps_images_per_document() {
