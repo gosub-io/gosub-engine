@@ -30,6 +30,16 @@ impl LocalStore for InMemoryLocalStore {
             .or_insert_with(|| Arc::new(InMemoryLocalArea::default()) as Arc<dyn StorageArea>)
             .clone())
     }
+
+    fn areas(&self, zone: ZoneId) -> Result<Vec<(PartitionKey, url::Origin)>> {
+        Ok(self
+            .areas
+            .lock()
+            .iter()
+            .filter(|((z, _, origin), area)| *z == zone && origin.is_tuple() && !area.is_empty())
+            .map(|((_, part, origin), _)| (part.clone(), origin.clone()))
+            .collect())
+    }
 }
 
 #[derive(Default)]
@@ -138,5 +148,61 @@ mod tests {
         // different zone
         let b_same_part_origin = store.area(zone_b, &part_a, &orig_a).unwrap();
         assert!(b_same_part_origin.get_item("k").is_none());
+    }
+
+    #[test]
+    fn a_zone_lists_the_areas_that_hold_items() {
+        let store = InMemoryLocalStore::new();
+        let zone = ZoneId::new();
+        let top = PartitionKey::TopLevel(o("https://top.test"));
+        store
+            .area(zone, &PartitionKey::None, &o("https://a.test"))
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+        store
+            .area(zone, &top, &o("https://a.test"))
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+        // Handed out only, and emptied again: neither holds anything.
+        store
+            .area(zone, &PartitionKey::None, &o("https://visited.test"))
+            .unwrap();
+        // Opaque: no other store can name it again either.
+        store
+            .area(
+                zone,
+                &PartitionKey::None,
+                &url::Url::parse("data:text/plain,x").unwrap().origin(),
+            )
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+        let emptied = store
+            .area(zone, &PartitionKey::None, &o("https://emptied.test"))
+            .unwrap();
+        emptied.set_item("k", "v").unwrap();
+        emptied.clear().unwrap();
+        store
+            .area(ZoneId::new(), &PartitionKey::None, &o("https://other-zone.test"))
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+
+        let mut areas: Vec<_> = store
+            .areas(zone)
+            .unwrap()
+            .into_iter()
+            .map(|(part, origin)| (part == top, origin.ascii_serialization()))
+            .collect();
+        areas.sort();
+        assert_eq!(
+            areas,
+            [
+                (false, "https://a.test".to_string()),
+                (true, "https://a.test".to_string())
+            ]
+        );
     }
 }

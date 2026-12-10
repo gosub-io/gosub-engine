@@ -405,6 +405,19 @@ fn handle(msg: ToVault, jars: &Jars, snapshots: &Arc<Mutex<EndpointTx>>) -> Opti
                 .unwrap_or_default();
             Some(FromVault::All { tag, cookies })
         }
+        ToVault::List { tag, zone } => {
+            let cookies = jars
+                .lock()
+                .get(&zone)
+                .map(|jar| {
+                    jar.cookies()
+                        .into_iter()
+                        .map(|(url, cookie)| (url.to_string(), cookie))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(FromVault::Listed { tag, cookies })
+        }
         ToVault::Clear { zone } => mutate(jars, snapshots, &zone, |jar| jar.clear()),
         ToVault::Remove { zone, url, name } => mutate(jars, snapshots, &zone, |jar| {
             if let Ok(url) = Url::parse(&url) {
@@ -416,6 +429,9 @@ fn handle(msg: ToVault, jars: &Jars, snapshots: &Arc<Mutex<EndpointTx>>) -> Opti
                 jar.remove_cookies_for_url(&url);
             }
         }),
+        ToVault::RemoveForSite { zone, host } => {
+            mutate(jars, snapshots, &zone, |jar| jar.remove_cookies_for_site(&host))
+        }
         ToVault::PurgeExpired { zone } => mutate(jars, snapshots, &zone, |jar| jar.purge_expired()),
         ToVault::Ping
         | ToVault::Shutdown
@@ -515,6 +531,56 @@ mod tests {
             ..scope
         };
         assert!(!store(&jars, &snapshots, &closed, "https://site.test/", set_cookie));
+    }
+
+    /// The broker's listing carries every attribute, and a site clear changes
+    /// the jar and sends the broker its new state to persist.
+    #[test]
+    fn a_zone_is_listed_with_attributes_and_cleared_per_site() {
+        let jars: Jars = Arc::new(Mutex::new(HashMap::new()));
+        let mut jar = DefaultCookieJar::default();
+        let mut headers = http::HeaderMap::new();
+        headers.append(
+            http::header::SET_COOKIE,
+            "sid=1; Path=/; Secure; HttpOnly; SameSite=Lax".parse().unwrap(),
+        );
+        jar.store_response_cookies(&Url::parse("https://a.site.test/").unwrap(), &headers, None);
+        jar.store_response_cookies(&Url::parse("https://other.test/").unwrap(), &headers, None);
+        jars.lock().insert("z".into(), jar);
+        let (ours, broker) = gosub_ipc::local_pair();
+        let snapshots = Arc::new(Mutex::new(ours.split().0));
+        let mut broker = broker.split().1;
+
+        let Some(FromVault::Listed { tag: 7, cookies }) = handle(
+            ToVault::List {
+                tag: 7,
+                zone: "z".into(),
+            },
+            &jars,
+            &snapshots,
+        ) else {
+            panic!("a listing answers with its tag");
+        };
+        let origins: Vec<&str> = cookies.iter().map(|(origin, _)| origin.as_str()).collect();
+        assert_eq!(origins, ["https://a.site.test/", "https://other.test/"]);
+        assert!(cookies[0].1.http_only && cookies[0].1.secure);
+        assert_eq!(cookies[0].1.same_site.as_deref(), Some("Lax"));
+
+        assert!(handle(
+            ToVault::RemoveForSite {
+                zone: "z".into(),
+                host: "site.test".into(),
+            },
+            &jars,
+            &snapshots,
+        )
+        .is_none());
+        let Ok(FromVault::Snapshot { zone, jar }) = broker.recv::<FromVault>() else {
+            panic!("a site clear sends a snapshot");
+        };
+        assert_eq!(zone, "z");
+        assert_eq!(jar.entries.keys().collect::<Vec<_>>(), ["https://other.test"]);
+        assert_eq!(jars.lock()["z"].entries.len(), 1);
     }
 
     /// The audit lets through a hop a reported redirect explains, its `https`

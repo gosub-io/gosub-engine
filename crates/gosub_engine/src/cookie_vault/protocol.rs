@@ -10,7 +10,7 @@
 //! the `document.cookie` view versus the full set that goes on the wire -
 //! enforced here rather than in whoever asks.
 
-use crate::engine::cookies::DefaultCookieJar;
+use crate::engine::cookies::{Cookie, DefaultCookieJar};
 use serde::{Deserialize, Serialize};
 
 /// The argv role name the broker re-execs itself with.
@@ -86,6 +86,12 @@ pub enum ToVault {
         tag: Tag,
         zone: String,
     },
+    /// Every cookie of a zone with its attributes, `(origin, cookie)`, for the
+    /// embedder API.
+    List {
+        tag: Tag,
+        zone: String,
+    },
     Clear {
         zone: String,
     },
@@ -97,6 +103,11 @@ pub enum ToVault {
     RemoveForUrl {
         zone: String,
         url: String,
+    },
+    /// Drop the cookies of every origin on `host`'s site.
+    RemoveForSite {
+        zone: String,
+        host: String,
     },
     PurgeExpired {
         zone: String,
@@ -145,6 +156,10 @@ pub enum FromVault {
     All {
         tag: Tag,
         cookies: Vec<(String, String)>,
+    },
+    Listed {
+        tag: Tag,
+        cookies: Vec<(String, Cookie)>,
     },
     /// A zone's jar changed: the broker persists this through the zone's
     /// cookie store. The vault itself never touches a file.

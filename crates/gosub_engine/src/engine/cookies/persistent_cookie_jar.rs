@@ -1,6 +1,6 @@
 use crate::engine::cookies::cookie_jar::{DefaultCookieJar, SameSiteContext};
 use crate::engine::cookies::cookies::WeakCookieStore;
-use crate::engine::cookies::{CookieJar, CookieJarHandle, CookieStoreHandle};
+use crate::engine::cookies::{Cookie, CookieJar, CookieJarHandle, CookieStoreHandle};
 use crate::engine::zone::ZoneId;
 use http::HeaderMap;
 use url::Url;
@@ -96,6 +96,17 @@ impl CookieJar for PersistentCookieJar {
     /// Removes all cookies for `url`, then persists the updated state.
     fn remove_cookies_for_url(&mut self, url: &Url) {
         self.inner.write().remove_cookies_for_url(url);
+        self.persist();
+    }
+
+    /// Lists the inner jar's cookies without persisting.
+    fn cookies(&self) -> Vec<(Url, Cookie)> {
+        self.inner.read().cookies()
+    }
+
+    /// Removes the site's cookies, then persists the updated state.
+    fn remove_cookies_for_site(&mut self, host: &str) {
+        self.inner.write().remove_cookies_for_site(host);
         self.persist();
     }
 

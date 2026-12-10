@@ -58,6 +58,10 @@ pub fn serve(mut link: Endpoint, dir: PathBuf) -> i32 {
                 tag,
                 len: area(&a).map(|area| area.len() as u64).unwrap_or(0),
             },
+            ToStorage::Areas { tag, zone } => match store.areas_for(&zone) {
+                Ok(areas) => FromStorage::Areas { tag, areas },
+                Err(e) => done(tag, Err(e)),
+            },
             ToStorage::Audit { tag } => FromStorage::Audit {
                 tag,
                 report: gosub_sandbox::audit::run(gosub_sandbox::audit::Role::Storage, &own),

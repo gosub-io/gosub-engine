@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::engine::storage::area::{LocalStore, StorageArea};
 use crate::engine::storage::sqlite_key::{SqliteConnectionManager, SqliteKey};
-use crate::engine::storage::types::PartitionKey;
+use crate::engine::storage::types::{parse_origin, PartitionKey};
 use crate::zone::ZoneId;
 
 /// How long a statement waits for another connection's lock before failing. Another process
@@ -84,6 +84,31 @@ impl LocalStore for SqliteLocalStore {
             },
             origin: origin.ascii_serialization(),
         }))
+    }
+
+    fn areas(&self, zone: ZoneId) -> Result<Vec<(PartitionKey, url::Origin)>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT partition, origin FROM local_storage WHERE zone=?1")?;
+        let rows = stmt.query_map(params![zone.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut areas = Vec::new();
+        for row in rows {
+            let (partition, origin) = row?;
+            let Some(origin) = parse_origin(&origin) else {
+                continue;
+            };
+            // The inverse of the encoding in `area`.
+            let part = if partition.is_empty() {
+                PartitionKey::None
+            } else if let Some(top) = partition.strip_prefix("top:").and_then(parse_origin) {
+                PartitionKey::TopLevel(top)
+            } else {
+                PartitionKey::Custom(partition)
+            };
+            areas.push((part, origin));
+        }
+        Ok(areas)
     }
 }
 
@@ -173,5 +198,59 @@ impl StorageArea for SqliteLocalArea {
         };
 
         rows.filter_map(Result::ok).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn o(s: &str) -> url::Origin {
+        url::Url::parse(s).expect("valid URL").origin()
+    }
+
+    /// Every partition kind reads back as itself; areas with no items, and other
+    /// zones' areas, are not listed.
+    #[test]
+    fn a_zone_lists_the_areas_that_hold_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteLocalStore::new(dir.path().join("local.db").to_str().unwrap()).unwrap();
+        let zone = ZoneId::new();
+        let parts = [
+            PartitionKey::None,
+            PartitionKey::TopLevel(o("https://top.test:8443")),
+            PartitionKey::Custom("profile".into()),
+            PartitionKey::Custom("top:work".into()),
+            PartitionKey::Custom("top:https://example.com/work".into()),
+        ];
+        for part in &parts {
+            store
+                .area(zone, part, &o("https://a.test"))
+                .unwrap()
+                .set_item("k", "v")
+                .unwrap();
+        }
+        store
+            .area(zone, &PartitionKey::None, &o("https://visited.test"))
+            .unwrap();
+        let emptied = store
+            .area(zone, &PartitionKey::None, &o("https://emptied.test"))
+            .unwrap();
+        emptied.set_item("k", "v").unwrap();
+        emptied.remove_item("k").unwrap();
+        store
+            .area(ZoneId::new(), &PartitionKey::None, &o("https://other-zone.test"))
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+
+        let areas = store.areas(zone).unwrap();
+        assert_eq!(areas.len(), parts.len(), "{areas:?}");
+        for part in &parts {
+            assert!(
+                areas.contains(&(part.clone(), o("https://a.test"))),
+                "{part:?} in {areas:?}"
+            );
+        }
     }
 }

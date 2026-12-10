@@ -127,7 +127,14 @@ engine then falls back in-process and says so.
   holds a `FileLocalStore` is routed through it at zone creation
   (`security.storage_service`, one process per directory); other store kinds
   stay in-process. Area names are stamped by the broker,
-  page keys stay inside the file, values and areas are capped. Session
+  page keys stay inside the file, values and areas are capped. File names
+  are hashes and the service cannot list its directory, so each zone also
+  keeps an index file naming its areas that hold items (an area goes on it
+  with its first item or when the service loads it with items, which is on
+  its first use; off it once empty). The broker lists a zone's areas from
+  it (`Areas`); a site clear lists, then sends `Clear` per area. An index
+  that cannot be read fails only the listing and an area's first item;
+  the areas keep working, and it is read again on the next use. Session
   storage stays in the broker. A service that dies is respawned on the next
   request, which is retried once; its state was on disk all along.
 - **gosub-decoder** is spawned per image, fed bytes, and exits with pixels (or

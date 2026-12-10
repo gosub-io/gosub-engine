@@ -7907,6 +7907,39 @@ fn vault() -> i32 {
         }
         println!("attach/visible/partition views correct");
 
+        // The embedder's listing carries the attributes, and a site clear
+        // reaches the vault's jar.
+        let listed_zone = ZoneId::new();
+        vault.open_zone(listed_zone, None);
+        let mut listed_jar = VaultCookieJar::new(Arc::clone(&vault), listed_zone);
+        for site in ["https://www.gone.test/", "http://gone.test/", "https://kept.test/"] {
+            let Ok(site) = url::Url::parse(site) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            listed_jar.store_response_cookies(&site, &set_cookie(&["sid=1; HttpOnly; Path=/; SameSite=Strict"]), None);
+        }
+        let listed = listed_jar.cookies();
+        let attributes_kept = listed
+            .iter()
+            .all(|(_, c)| c.http_only && c.same_site.as_deref() == Some("Strict") && c.path.as_deref() == Some("/"));
+        if listed.len() != 3 || !attributes_kept {
+            eprintln!("the listing should hold three cookies with their attributes, got {listed:?}");
+            return 1;
+        }
+        listed_jar.remove_cookies_for_site("gone.test");
+        let left: Vec<String> = listed_jar
+            .cookies()
+            .into_iter()
+            .map(|(origin, _)| origin.to_string())
+            .collect();
+        if left != ["https://kept.test/"] {
+            eprintln!("a site clear should leave the other site only, got {left:?}");
+            return 1;
+        }
+        vault.close_zone(listed_zone);
+        println!("listing with attributes and site clear through the vault");
+
         // The network process's line answers granted tickets only, and from
         // the grant's scope - not from what the line claims.
         let (net_vault, net_line) = match CookieVault::spawn(true) {
@@ -9078,7 +9111,9 @@ fn has_child_named(name: &str) -> bool {
 fn storage() -> i32 {
     #[cfg(target_os = "linux")]
     {
-        use gosub_engine::storage::{LocalStore as _, PartitionKey, ServiceLocalStore};
+        use gosub_engine::storage::{
+            InMemorySessionStore, LocalStore as _, PartitionKey, ServiceLocalStore, StorageService,
+        };
         use gosub_engine::zone::ZoneId;
 
         let dir = std::env::temp_dir().join(format!("gosub-storage-{}", std::process::id()));
@@ -9091,7 +9126,7 @@ fn storage() -> i32 {
         let zone = ZoneId::new();
 
         let run = |expect_remote: bool| -> Result<(), String> {
-            let store = ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?;
+            let store = Arc::new(ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?);
             let a = store
                 .area(zone, &PartitionKey::None, &a_origin)
                 .map_err(|e| e.to_string())?;
@@ -9114,6 +9149,33 @@ fn storage() -> i32 {
                 if a.keys() != vec!["k".to_string()] {
                     return Err(format!("keys after remove: {:?}", a.keys()));
                 }
+                // `b` was handed out and never written: not one of the zone's areas.
+                let areas = store.areas(zone).map_err(|e| e.to_string())?;
+                if areas != vec![(PartitionKey::None, a_origin.clone())] {
+                    return Err(format!("the zone's areas through the service: {areas:?}"));
+                }
+                // A site clear through the service: the site's own area and what a
+                // third party stored under it go, the other site stays.
+                let site_zone = ZoneId::new();
+                let under_a = PartitionKey::TopLevel(a_origin.clone());
+                for (part, origin) in [
+                    (&PartitionKey::None, &a_origin),
+                    (&under_a, &b_origin),
+                    (&PartitionKey::None, &b_origin),
+                ] {
+                    store
+                        .area(site_zone, part, origin)
+                        .and_then(|area| area.set_item("k", "1"))
+                        .map_err(|e| e.to_string())?;
+                }
+                let service = StorageService::new(Arc::clone(&store) as _, Arc::new(InMemorySessionStore::new()));
+                service
+                    .clear_local_site(site_zone, "a.test")
+                    .map_err(|e| e.to_string())?;
+                let left = service.local_areas(site_zone).map_err(|e| e.to_string())?;
+                if left != vec![(PartitionKey::None, b_origin.clone())] {
+                    return Err(format!("a site clear through the service left {left:?}"));
+                }
                 let huge = "v".repeat(gosub_engine::storage::file_store::MAX_VALUE_BYTES + 1);
                 if a.set_item("huge", &huge).is_ok() {
                     return Err("an oversize value must be refused".into());
@@ -9126,9 +9188,15 @@ fn storage() -> i32 {
                 if a.get_item("k").as_deref() != Some("1") || a.len() != 1 {
                     return Err(format!("state did not persist across a restart: {:?}", a.keys()));
                 }
+                if store.areas(zone).map_err(|e| e.to_string())?.len() != 1 {
+                    return Err("the zone's areas did not persist across a restart".into());
+                }
                 a.clear().map_err(|e| e.to_string())?;
                 if !a.is_empty() {
                     return Err("clear must empty the area".into());
+                }
+                if !store.areas(zone).map_err(|e| e.to_string())?.is_empty() {
+                    return Err("a cleared area must leave the zone's areas".into());
                 }
                 println!("state persisted across a service restart");
             }
