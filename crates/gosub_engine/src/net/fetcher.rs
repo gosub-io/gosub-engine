@@ -731,6 +731,90 @@ mod fetcher_context_tests {
         }
     }
 
+    /// Two identical requests in flight at once share one fetch. The one that joined the other's
+    /// says so on its own row, and sent nothing; the one that started the fetch did not join.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_shares_a_fetch_is_reported_as_joined() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = hits.clone();
+        // The answer waits until the second request has joined, so both are in flight at once.
+        let joined = Arc::new(tokio::sync::Notify::new());
+        let gate = joined.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), gate.notified()).await;
+                let body = "a{}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/css\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a.css")).unwrap();
+        let (resource_tx, mut resources): (crate::engine::types::ResourceChannel, _) =
+            tokio::sync::broadcast::channel(256);
+        let mut watch = resource_tx.subscribe();
+        tokio::spawn(async move {
+            while let Ok(update) = watch.recv().await {
+                if matches!(update.event, ResourceEvent::Joined { .. }) {
+                    joined.notify_one();
+                    return;
+                }
+            }
+        });
+        let (fetcher, reference) =
+            navigating_tab_on(&url, &url, &[], resource_tx, tokio::sync::broadcast::channel(16).0);
+        let request = || {
+            crate::net::types::FetchRequest::builder(http::Method::GET, url.clone())
+                .with_reference(reference)
+                .with_kind(ResourceKind::Asset)
+                .build()
+        };
+        let (first, second) = tokio::join!(fetcher.fetch(request()), fetcher.fetch(request()));
+        assert!(matches!(first, FetchResult::Buffered { .. }), "{first:?}");
+        assert!(matches!(second, FetchResult::Buffered { .. }), "{second:?}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the two requests shared one fetch"
+        );
+
+        // Per request: whether it said it joined, and whether it sent a request line.
+        let mut rows: HashMap<crate::engine::types::RequestId, (bool, bool)> = HashMap::new();
+        let mut finished = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while finished < 2 {
+            let update = match tokio::time::timeout_at(deadline, resources.recv()).await {
+                Ok(Ok(update)) => update,
+                other => panic!("both requests never finished: {other:?}"),
+            };
+            match update.event {
+                ResourceEvent::Joined { request_id, .. } => rows.entry(request_id).or_default().0 = true,
+                ResourceEvent::RequestSent { request_id, .. } => rows.entry(request_id).or_default().1 = true,
+                ResourceEvent::Finished { request_id, .. } => {
+                    rows.entry(request_id).or_default();
+                    finished += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut seen: Vec<(bool, bool)> = rows.into_values().collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [(false, true), (true, false)],
+            "one request started the fetch and sent it, the other joined it and sent nothing"
+        );
+    }
+
     fn cookies_at(seen: &Seen, path: &str) -> String {
         let request = seen
             .lock()

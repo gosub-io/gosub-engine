@@ -167,6 +167,7 @@ What the network stack did to a request on the way arrives as its own events, pe
 
 | Variant | Notes |
 |---|---|
+| `Joined` | The request shares a fetch another identical request already started. Comes right after the request's `Started`. Of the fetch it gets only `Progress` and the end; everything else the fetch reports (`RequestSent`, `Headers`, `Cache`, connection timings, redirects) goes to the request that started it. |
 | `Cache { outcome }` | `CacheOutcome`: `Hit` (no request went out, so no `RequestSent` or `Headers` for that hop), `Validated` (a `304`), `Stored`, `Invalidated`. |
 | `AuthRequired { target, challenges, retried }` | A `401` (`AuthTarget::Server`) or `407` (`Proxy`), once per challenged response. Each `AuthChallenge` has the `scheme` and `realm` only; nonces and tokens stay in the network stack. `retried: false` means the `401`/`407` is the response. |
 | `SecurityUpgraded { from, to, reason }` | An `http` hop sent as `https`. `UpgradeReason`: `Hsts`, `MixedContent`. |

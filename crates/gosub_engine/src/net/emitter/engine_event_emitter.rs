@@ -203,7 +203,16 @@ impl NetObserver for EngineEventEmitter {
                 });
             }
             // The request's row opens on the first of these; see `open`.
-            NetEvent::Accepted { url, .. } | NetEvent::Started { url } => self.open(&url),
+            NetEvent::Accepted { url, joined } => {
+                self.open(&url);
+                if joined {
+                    self.emit(ResourceEvent::Joined {
+                        request_id: self.req_id,
+                        reference: self.reference,
+                    });
+                }
+            }
+            NetEvent::Started { url } => self.open(&url),
             NetEvent::Redirected { from, to, status } => {
                 self.emit(ResourceEvent::Redirected {
                     request_id: self.req_id,
@@ -542,6 +551,8 @@ mod tests {
             .into_iter()
             .map(|ev| match ev {
                 ResourceEvent::Started { .. } => "started",
+                ResourceEvent::Joined { .. } => "joined",
+                ResourceEvent::Cancelled { .. } => "cancelled",
                 ResourceEvent::Failed { .. } => "failed",
                 ResourceEvent::Finished { .. } => "finished",
                 ResourceEvent::Retrying { .. } => "retrying",
@@ -628,7 +639,7 @@ mod tests {
             received_bytes: 1,
             elapsed: std::time::Duration::ZERO,
         });
-        assert_eq!(names(&mut rx), ["started", "finished"]);
+        assert_eq!(names(&mut rx), ["started", "joined", "finished"]);
 
         let (loaded, mut rx) = emitter();
         loaded.on_event(NetEvent::Started { url: target.clone() });
@@ -638,6 +649,65 @@ mod tests {
             elapsed: std::time::Duration::ZERO,
         });
         assert_eq!(names(&mut rx), ["started", "finished"]);
+    }
+
+    /// A request that joined another's fetch says so on its own row, after its `Started` and
+    /// under its own id: it is the only thing that tells it apart from a request that went out
+    /// and reported nothing.
+    #[test]
+    fn a_joined_request_says_it_joined() {
+        let (emitter, mut rx) = emitter();
+        emitter.on_event(NetEvent::Accepted {
+            url: url("https://example.test/a.css"),
+            joined: true,
+        });
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let ResourceEvent::Joined { request_id, reference } = events[1] else {
+            panic!("expected Joined after Started, got {events:?}");
+        };
+        assert_eq!(request_id, emitter.req_id);
+        assert_eq!(reference, RequestReference::Document(1));
+    }
+
+    /// A joined request that fails or is cancelled still said it joined: the end is the
+    /// fetch's, or the request's own, and comes after.
+    #[test]
+    fn a_joined_request_that_does_not_finish_still_joined() {
+        let target = url("https://example.test/a.css");
+        let (failed, mut rx) = emitter();
+        failed.on_event(NetEvent::Accepted {
+            url: target.clone(),
+            joined: true,
+        });
+        failed.on_event(NetEvent::Failed {
+            url: target.clone(),
+            error: anyhow::anyhow!("connection reset"),
+        });
+        assert_eq!(names(&mut rx), ["started", "joined", "failed"]);
+
+        let (cancelled, mut rx) = emitter();
+        cancelled.on_event(NetEvent::Accepted {
+            url: target.clone(),
+            joined: true,
+        });
+        cancelled.on_event(NetEvent::Cancelled {
+            url: target,
+            reason: "caller went away",
+        });
+        assert_eq!(names(&mut rx), ["started", "joined", "cancelled"]);
+    }
+
+    /// A background revalidation that joined a fetch says so too: its row is its own.
+    #[test]
+    fn a_joined_background_revalidation_says_it_joined() {
+        let (emitter, mut rx) = emitter();
+        let emitter = emitter.in_background();
+        emitter.on_event(NetEvent::Accepted {
+            url: url("https://example.test/a.css"),
+            joined: true,
+        });
+        assert_eq!(names(&mut rx), ["started", "joined"]);
     }
 
     /// Every event the receiver saw, in order.
