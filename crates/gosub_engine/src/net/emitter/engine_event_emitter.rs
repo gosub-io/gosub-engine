@@ -2,7 +2,9 @@ use crate::engine::events::{CancelReason, ResourceEvent};
 use crate::engine::types::{EventChannel, RequestId, ResourceChannel};
 use crate::engine::LoadError;
 use crate::events::{EngineEvent, ResourceUpdate};
-use crate::net::detail::{AuthChallenge, AuthTarget, CacheOutcome, RequestChange, UpgradeReason};
+use crate::net::detail::{
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+};
 use crate::net::emitter::{report_url, NetObserver};
 use crate::net::events::NetEvent;
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
@@ -234,6 +236,15 @@ impl NetObserver for EngineEventEmitter {
                             (name, value)
                         })
                         .collect(),
+                });
+            }
+            NetEvent::ResponseConnection { url, version, peer } => {
+                self.emit(ResourceEvent::ResponseConnection {
+                    request_id: self.req_id,
+                    reference: self.reference,
+                    url: report_url(&url).to_string(),
+                    version: HttpVersion::from_net(version),
+                    peer: ConnectionPeer::from_net(peer),
                 });
             }
             NetEvent::Progress {
@@ -928,5 +939,109 @@ mod tests {
             classify(&anyhow::anyhow!("something went wrong")),
             LoadError::Other { .. }
         ));
+    }
+
+    /// The version and the other end of a response reach the embedder on the request's row,
+    /// in the engine's own types.
+    #[test]
+    fn a_response_connection_is_reported_with_its_version_and_peer() {
+        use gosub_sonar::net::types::ConnectionPeer as P;
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let cases = [
+            (
+                http::Version::HTTP_11,
+                P::Origin(addr),
+                HttpVersion::Http11,
+                ConnectionPeer::Origin(addr),
+            ),
+            (
+                http::Version::HTTP_2,
+                P::Proxy(addr),
+                HttpVersion::Http2,
+                ConnectionPeer::Proxy(addr),
+            ),
+            (
+                http::Version::HTTP_10,
+                P::Unknown,
+                HttpVersion::Http10,
+                ConnectionPeer::Unknown,
+            ),
+        ];
+        for (net_version, net_peer, engine_version, engine_peer) in cases {
+            let (ev, id) = forward(NetEvent::ResponseConnection {
+                url: url("https://example.test/a.css"),
+                version: net_version,
+                peer: net_peer,
+            });
+            let ResourceEvent::ResponseConnection {
+                request_id,
+                reference,
+                url,
+                version,
+                peer,
+            } = ev
+            else {
+                panic!("expected ResponseConnection, got {ev:?}");
+            };
+            assert_eq!(request_id, id);
+            assert_eq!(reference, RequestReference::Document(1));
+            assert_eq!(url, "https://example.test/a.css");
+            assert_eq!(version, engine_version);
+            assert_eq!(peer, engine_peer);
+        }
+    }
+
+    /// Its URL is reported like every other: without credentials.
+    ///
+    /// Relies on the sensitive switch being at its default (off), and does not flip it.
+    #[test]
+    fn a_response_connection_url_carries_no_credentials() {
+        let (ev, _) = forward(NetEvent::ResponseConnection {
+            url: url("https://alice:hunter2@example.test/"),
+            version: http::Version::HTTP_2,
+            peer: gosub_sonar::net::types::ConnectionPeer::Unknown,
+        });
+        let ResourceEvent::ResponseConnection { url, .. } = ev else {
+            panic!("expected ResponseConnection, got {ev:?}");
+        };
+        assert_eq!(url, "https://example.test/");
+    }
+
+    /// Each leg of a redirect chain reports its own connection, after its own headers; a
+    /// background revalidation reports on its own row like its headers do.
+    #[test]
+    fn each_response_reports_its_connection_after_its_headers() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (emitter, mut rx) = emitter();
+        let emitter = emitter.in_background();
+        for (leg, status) in [("http://example.test/", 301), ("https://example.test/", 200)] {
+            emitter.on_event(NetEvent::ResponseHeaders {
+                url: url(leg),
+                status,
+                headers: http::HeaderMap::new(),
+            });
+            emitter.on_event(NetEvent::ResponseConnection {
+                url: url(leg),
+                version: http::Version::HTTP_11,
+                peer: gosub_sonar::net::types::ConnectionPeer::Origin(addr),
+            });
+        }
+        let seen: Vec<String> = drain(&mut rx)
+            .into_iter()
+            .map(|ev| match ev {
+                ResourceEvent::Headers { url, .. } => format!("headers {url}"),
+                ResourceEvent::ResponseConnection { url, .. } => format!("connection {url}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "headers http://example.test/",
+                "connection http://example.test/",
+                "headers https://example.test/",
+                "connection https://example.test/",
+            ]
+        );
     }
 }

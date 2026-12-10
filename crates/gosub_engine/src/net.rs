@@ -96,8 +96,11 @@ pub use decision::decide_handling;
 pub use decision::types::{
     BlockReason, CorsFailure, DecisionOutcome, HandlingDecision, RenderTarget, RequestDestination,
 };
-/// What the network stack did to a request on the way: cache, auth, upgrades, changes, TLS.
-pub use detail::{AuthChallenge, AuthTarget, CacheOutcome, RequestChange, TlsFailureKind, UpgradeReason};
+/// What the network stack did to a request on the way: cache, auth, upgrades, changes, TLS, and
+/// the connection a response came over.
+pub use detail::{
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, TlsFailureKind, UpgradeReason,
+};
 /// Shared, back-pressure-aware streamed body used by fetcher and consumers.
 pub use shared_body::SharedBody;
 

@@ -3241,9 +3241,9 @@ dependencies = [
 
 [[package]]
 name = "gosub-sonar"
-version = "0.18.0"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97b50120329d7a334fabff07920470f3fdb063b49eefd0c9c2b7085bb533adab"
+checksum = "c3e7e1aeba3bd65cf49412ba4787731ec0e98799c8362bc1aa4f18f533021112"
 dependencies = [
  "anyhow",
  "async-compression",

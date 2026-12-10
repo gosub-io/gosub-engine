@@ -173,6 +173,7 @@ What the network stack did to a request on the way arrives as its own events, pe
 | `RequestModified { url, change }` | A policy changed the hop instead of refusing it, one event per change, before its `RequestSent`. `RequestChange`: credentials removed from the URL, `Referer` reduced, `Origin` sent as `null`, credentials withheld, headers stripped on a cross-origin redirect, method downgraded. Most are invisible in the response. |
 | `Retrying { url, attempt, delay, reason }` | The attempt that just ended with `Failed` will be made again after `delay`; a new `Started` follows. |
 | `CorsPreflight { url }` / `CorsPreflightDone { url, elapsed }` | A preflight `OPTIONS` was sent, and its response arrived. A refusal follows as `Failed` with `BlockReason::Cors`. A hop covered by a cached grant sends neither. |
+| `ResponseConnection { url, version, peer }` | Right after each `Headers` of an `http(s)` response, one per response, so each leg of a redirect chain. `HttpVersion`: `Http09`, `Http10`, `Http11`, `Http2`, `Http3`. `ConnectionPeer`: `Origin(addr)` (the host), `Proxy(addr)` (the proxy's address, not the host's) or `Unknown`. None for a cache hit, `file:`, `data:`, gopher, finger or gemini, nor on `wasm32`. New or reused connection is not a field: a new one normally reports `Connected` before the response's `Headers`, but a CORS preflight's connection does too. |
 
 URLs in these events are reported like every other URL: without `user:password@` unless sensitive values are switched on.
 
