@@ -3530,6 +3530,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosub_js_dom"
+version = "0.1.0"
+dependencies = [
+ "gosub_css3",
+ "gosub_html5",
+ "gosub_interface",
+ "gosub_js",
+ "gosub_js_macros",
+ "gosub_js_v8",
+ "gosub_shared",
+]
+
+[[package]]
 name = "gosub_js_host"
 version = "0.1.0"
 dependencies = [

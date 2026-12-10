@@ -1,0 +1,101 @@
+//! `Document` (DOM 4.5, with HTML 3.1's additions) and `DocumentFragment` (DOM 4.7).
+
+use gosub_js::{DomString, JsResult, Runtime};
+use gosub_js_macros::interface;
+
+use crate::node::{Node, NodeData};
+use crate::realm::{read, wrap_opt};
+
+pub struct Document;
+
+// interface Document : Node, with ParentNode and NonElementParentNode
+#[interface(extends = Node)]
+impl Document {
+    #[attribute(readonly)]
+    fn doctype<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let doctype = read::<R, _>(s, |doc| doc.doctype_node())?;
+        wrap_opt::<R>(s, doctype)
+    }
+
+    #[attribute(readonly)]
+    fn document_element<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let element = read::<R, _>(s, |doc| doc.document_element())?;
+        wrap_opt::<R>(s, element)
+    }
+
+    #[attribute(readonly)]
+    fn head<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let head = read::<R, _>(s, |doc| doc.head())?;
+        wrap_opt::<R>(s, head)
+    }
+
+    /// No setter yet: an assignment is ignored, or throws in strict mode.
+    #[attribute(readonly)]
+    fn body<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let body = read::<R, _>(s, |doc| doc.body())?;
+        wrap_opt::<R>(s, body)
+    }
+
+    /// The first element in tree order with id `element_id`. An id that is not valid text
+    /// (a lone surrogate) matches nothing: the document keeps ids as text.
+    #[operation]
+    fn get_element_by_id<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        element_id: DomString,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        let Some(element_id) = element_id.as_str() else {
+            return Ok(None);
+        };
+        let found = read::<R, _>(s, |doc| doc.element_by_id(element_id))?;
+        wrap_opt::<R>(s, found)
+    }
+
+    #[attribute(readonly)]
+    fn first_element_child<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        let child = read::<R, _>(s, |doc| doc.first_element_child(this.id()))?;
+        wrap_opt::<R>(s, child)
+    }
+
+    #[attribute(readonly)]
+    fn last_element_child<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let child = read::<R, _>(s, |doc| doc.last_element_child(this.id()))?;
+        wrap_opt::<R>(s, child)
+    }
+
+    #[attribute(readonly)]
+    fn child_element_count<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
+        let count = read::<R, _>(s, |doc| doc.child_element_count(this.id()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+pub struct DocumentFragment;
+
+// interface DocumentFragment : Node, with ParentNode and NonElementParentNode
+#[interface(extends = Node)]
+impl DocumentFragment {
+    #[attribute(readonly)]
+    fn first_element_child<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        let child = read::<R, _>(s, |doc| doc.first_element_child(this.id()))?;
+        wrap_opt::<R>(s, child)
+    }
+
+    #[attribute(readonly)]
+    fn last_element_child<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let child = read::<R, _>(s, |doc| doc.last_element_child(this.id()))?;
+        wrap_opt::<R>(s, child)
+    }
+
+    #[attribute(readonly)]
+    fn child_element_count<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
+        let count = read::<R, _>(s, |doc| doc.child_element_count(this.id()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}

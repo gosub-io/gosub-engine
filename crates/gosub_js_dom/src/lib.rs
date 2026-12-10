@@ -1,0 +1,118 @@
+//! DOM bindings for page scripts, written once against `gosub_js` and generic over its
+//! runtime.
+//!
+//! The bindings hold no DOM logic and no copy of the document: every member reads or writes
+//! the realm's document through [`DomTree`], and a script sees what the document holds.
+//! [`install`] gives a realm its document: the interface objects, `document`, `window` and
+//! `self` on the global.
+//!
+//! Each node has one wrapper in a realm, made when a script first reaches the node and kept
+//! for the realm's life, so `a.parentNode === b` holds and a property a script set on a
+//! wrapper stays.
+
+mod document;
+mod element;
+mod node;
+mod node_list;
+mod realm;
+mod tree;
+
+use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
+
+pub use document::{Document, DocumentFragment};
+pub use element::{Element, HTMLElement};
+pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
+pub use node_list::{NodeList, NodeListData};
+pub use realm::{DocHandle, DomData, DomRealm};
+pub use tree::DomTree;
+
+/// How WebIDL defines an interface object on the global: writable, not enumerable,
+/// configurable.
+const INTERFACE: PropertyFlags = PropertyFlags {
+    writable: true,
+    enumerable: false,
+    configurable: true,
+};
+
+/// `[LegacyUnforgeable]` on `Window`'s `document` and `window`: neither writable nor
+/// configurable. A data property stands in for the spec's accessor.
+const UNFORGEABLE: PropertyFlags = PropertyFlags {
+    writable: false,
+    enumerable: true,
+    configurable: false,
+};
+
+/// Gives the realm `doc`: its interfaces, `document`, `window` and `self` on the global.
+/// Once per realm, before any page script; a second call throws a `TypeError`.
+pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult<()> {
+    let root = doc.borrow().root();
+    s.new_namespace::<DomRealm>(DomData::new(doc))?;
+
+    let global = s.global();
+    interface::<R, Node>(s, global)?;
+    interface::<R, CharacterData>(s, global)?;
+    interface::<R, Text>(s, global)?;
+    interface::<R, Comment>(s, global)?;
+    interface::<R, DocumentType>(s, global)?;
+    interface::<R, Element>(s, global)?;
+    interface::<R, HTMLElement>(s, global)?;
+    interface::<R, Document>(s, global)?;
+    interface::<R, DocumentFragment>(s, global)?;
+    interface::<R, NodeList>(s, global)?;
+    let node_list = s.constructor::<NodeList>()?;
+    value_iterable::<R>(s, node_list)?;
+
+    let document = realm::wrap::<R>(s, root)?;
+    s.define(global, "document", document.into(), UNFORGEABLE)?;
+    s.define(global, "window", global.into(), UNFORGEABLE)?;
+    // `[Replaceable]`: a page may assign over it
+    s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
+}
+
+/// Puts the interface object of `C` on `global`, under its name.
+fn interface<'s, R: Runtime, C: Class<R>>(s: &mut R::Scope<'s>, global: R::Object<'s>) -> JsResult<()> {
+    let constructor = s.constructor::<C>()?;
+    s.define(global, C::NAME, constructor.into(), INTERFACE)
+}
+
+/// Makes an interface with an indexed getter and a `length` a value iterator (WebIDL
+/// 3.7.9): `@@iterator`, `entries`, `keys`, `values` and `forEach` are `Array.prototype`'s.
+/// Before any page script, so the built-ins are the realm's own.
+fn value_iterable<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'s>) -> JsResult<()> {
+    let global = s.global();
+    let array = s.get(global, "Array")?;
+    let array = as_object::<R>(s, array)?;
+    let array_prototype = s.get(array, "prototype")?;
+    let array_prototype = as_object::<R>(s, array_prototype)?;
+    let prototype = s.get(interface.into(), "prototype")?;
+    let prototype = as_object::<R>(s, prototype)?;
+    for name in ["entries", "keys", "values", "forEach"] {
+        let operation = s.get(array_prototype, name)?;
+        s.define(prototype, name, operation, PropertyFlags::DEFAULT)?;
+    }
+
+    // `gosub_js` has no symbol keys, so `@@iterator` is defined by a script
+    const ITERATOR: &str = "(function (proto, values) {
+        Object.defineProperty(proto, Symbol.iterator,
+            { value: values, writable: true, enumerable: false, configurable: true });
+    })";
+    let origin = ScriptOrigin {
+        url: "gosub:dom".to_owned(),
+        ..Default::default()
+    };
+    let define = s.evaluate(ITERATOR, &origin)?;
+    let Some(define) = s.as_function(define) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "@@iterator could not be defined"));
+    };
+    let values = s.get(array_prototype, "values")?;
+    let undefined = s.undefined();
+    s.call(define, undefined, &[prototype.into(), values])?;
+    Ok(())
+}
+
+fn as_object<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<R::Object<'s>> {
+    match s.as_object(value) {
+        Some(object) => Ok(object),
+        None => Err(s.throw_error(ErrorKind::TypeError, "not an object")),
+    }
+}
