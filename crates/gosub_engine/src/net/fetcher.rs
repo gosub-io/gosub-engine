@@ -739,13 +739,15 @@ mod fetcher_context_tests {
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let served = hits.clone();
+        // The answer waits until the second request has joined, so both are in flight at once.
+        let joined = Arc::new(tokio::sync::Notify::new());
+        let gate = joined.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 8192];
                 let _ = stream.read(&mut buf).await;
                 served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // Slow enough that the second request is taken while the first is in flight.
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), gate.notified()).await;
                 let body = "a{}";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/css\r\n\
@@ -757,7 +759,17 @@ mod fetcher_context_tests {
         });
 
         let url = Url::parse(&format!("http://127.0.0.1:{port}/a.css")).unwrap();
-        let (resource_tx, mut resources) = tokio::sync::broadcast::channel(256);
+        let (resource_tx, mut resources): (crate::engine::types::ResourceChannel, _) =
+            tokio::sync::broadcast::channel(256);
+        let mut watch = resource_tx.subscribe();
+        tokio::spawn(async move {
+            while let Ok(update) = watch.recv().await {
+                if matches!(update.event, ResourceEvent::Joined { .. }) {
+                    joined.notify_one();
+                    return;
+                }
+            }
+        });
         let (fetcher, reference) =
             navigating_tab_on(&url, &url, &[], resource_tx, tokio::sync::broadcast::channel(16).0);
         let request = || {
