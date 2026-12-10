@@ -175,16 +175,31 @@ fn parse_max_age(s: &str) -> Option<i64> {
 /// Returns `true` when two hostnames share the same registrable domain (eTLD+1).
 ///
 /// Uses the compile-time embedded Mozilla Public Suffix List (`psl` crate) for
-/// accurate comparison. Falls back to exact hostname equality for IP addresses,
-/// `localhost`, and other labels not present in the PSL.
+/// accurate comparison. Falls back to host equality for IP addresses,
+/// `localhost`, and other labels not present in the PSL. Hosts are compared
+/// parsed: case does not matter, and an IPv6 address may come with or without
+/// its brackets.
 pub(crate) fn same_site(host_a: &str, host_b: &str) -> bool {
-    let registrable = |host: &str| -> Option<String> {
-        let d = psl::List.domain(host.as_bytes())?;
+    let parse = |host: &str| {
+        url::Host::parse(host)
+            .ok()
+            .or_else(|| host.parse().ok().map(url::Host::Ipv6))
+    };
+    // Only names go through the suffix list: it reads `127.0.0.1` as the domain `0.1`.
+    let registrable = |host: &Option<url::Host>| -> Option<String> {
+        let Some(url::Host::Domain(name)) = host else {
+            return None;
+        };
+        let d = psl::List.domain(name.as_bytes())?;
         std::str::from_utf8(d.as_bytes()).ok().map(str::to_owned)
     };
-    match (registrable(host_a), registrable(host_b)) {
+    let (a, b) = (parse(host_a), parse(host_b));
+    match (registrable(&a), registrable(&b)) {
         (Some(a), Some(b)) => a == b,
-        _ => host_a == host_b,
+        _ => match (a, b) {
+            (Some(a), Some(b)) => a == b,
+            _ => host_a == host_b,
+        },
     }
 }
 
@@ -336,6 +351,15 @@ pub trait CookieJar: Send + Sync {
 
     /// Removes all cookies associated with `url` (bucketed by its origin).
     fn remove_cookies_for_url(&mut self, url: &Url);
+
+    /// Every cookie of a tuple origin with its attributes, paired with the origin it is
+    /// bucketed under; sorted by origin. For inspection (`gosub://zones`, devtools).
+    fn cookies(&self) -> Vec<(Url, Cookie)>;
+
+    /// Removes the cookies of every origin on the same site as `host`: its registrable
+    /// domain, whatever the scheme, port or subdomain. An IP address or a host the public
+    /// suffix list does not know is only its own site.
+    fn remove_cookies_for_site(&mut self, host: &str);
 
     /// Removes all cookies whose expiry timestamp is in the past. Session cookies
     /// (`expires == None`) are never removed.
@@ -963,6 +987,25 @@ impl CookieJar for DefaultCookieJar {
         self.entries.remove(&origin);
     }
 
+    fn cookies(&self) -> Vec<(Url, Cookie)> {
+        let mut origins: Vec<&String> = self.entries.keys().collect();
+        origins.sort();
+        origins
+            .into_iter()
+            .filter_map(|origin| Url::parse(origin).ok().map(|url| (url, &self.entries[origin])))
+            .flat_map(|(url, cookies)| cookies.iter().map(move |c| (url.clone(), c.clone())))
+            .collect()
+    }
+
+    fn remove_cookies_for_site(&mut self, host: &str) {
+        self.entries.retain(|origin, _| {
+            let bucket_host = Url::parse(origin)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned));
+            !bucket_host.is_some_and(|bucket| same_site(&bucket, host))
+        });
+    }
+
     fn purge_expired(&mut self) {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         for cookies in self.entries.values_mut() {
@@ -1010,6 +1053,20 @@ mod tests {
     fn same_site_fallback_for_localhost() {
         assert!(same_site("localhost", "localhost"));
         assert!(!same_site("localhost", "127.0.0.1"));
+    }
+
+    #[test]
+    fn same_site_compares_ip_addresses_whole() {
+        assert!(same_site("127.0.0.1", "127.0.0.1"));
+        assert!(!same_site("127.0.0.1", "10.0.0.1"));
+        assert!(!same_site("[2001:db8::1]", "[2001:db8::2:1]"));
+    }
+
+    #[test]
+    fn same_site_compares_parsed_hosts() {
+        assert!(same_site("::1", "[::1]"));
+        assert!(same_site("LOCALHOST", "localhost"));
+        assert!(same_site("EXAMPLE.com", "www.example.com"));
     }
 
     // ── ThirdPartyCookiePolicy::Allow (default) ───────────────────────────────
@@ -1077,6 +1134,25 @@ mod tests {
         assert!(jar
             .get_request_cookies(&resource, Some(&top), SameSiteContext::CrossSite)
             .is_none());
+    }
+
+    /// Two IP addresses are two sites, for the third-party policy and for a
+    /// request's `SameSite` context alike.
+    #[test]
+    fn another_ip_address_is_a_third_party() {
+        let mut jar = DefaultCookieJar::new().with_policy(ThirdPartyCookiePolicy::Block);
+        let resource = url("http://10.0.0.1/pixel");
+        let top = url("http://127.0.0.1/");
+        jar.store_response_cookies(&resource, &headers(&["blocked=y; Path=/"]), Some(&top));
+        assert!(jar.entries.is_empty(), "not stored as a third party");
+        jar.store_response_cookies(&resource, &headers(&["uid=x; Path=/"]), None);
+        assert!(jar
+            .get_request_cookies(&resource, Some(&top), SameSiteContext::SameSite)
+            .is_none());
+        assert_eq!(
+            request_context(Some(&top), &resource, false),
+            SameSiteContext::CrossSite
+        );
     }
 
     #[test]
@@ -2262,5 +2338,101 @@ mod tests {
                 "SameSite=None without Secure must be blocked everywhere"
             );
         }
+    }
+
+    #[test]
+    fn cookies_are_listed_with_their_attributes() {
+        let mut jar = DefaultCookieJar::new();
+        jar.store_response_cookies(
+            &url("https://www.example.com/app/page"),
+            &headers(&[
+                "sid=abc; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600",
+                "theme=dark",
+            ]),
+            None,
+        );
+        jar.store_response_cookies(&url("http://other.test/"), &headers(&["a=1"]), None);
+
+        let listed = jar.cookies();
+        let origins: Vec<&str> = listed.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(
+            origins,
+            [
+                "http://other.test/",
+                "https://www.example.com/",
+                "https://www.example.com/"
+            ],
+            "sorted by origin"
+        );
+        let sid = &listed.iter().find(|(_, c)| c.name == "sid").unwrap().1;
+        assert_eq!(sid.value, "abc");
+        assert_eq!(sid.domain.as_deref(), Some("example.com"));
+        assert_eq!(sid.path.as_deref(), Some("/"));
+        assert!(sid.secure && sid.http_only);
+        assert_eq!(sid.same_site.as_deref(), Some("Strict"));
+        assert!(sid.expires.is_some());
+        let theme = &listed.iter().find(|(_, c)| c.name == "theme").unwrap().1;
+        assert_eq!(theme.domain, None, "host-only");
+        assert_eq!(theme.path.as_deref(), Some("/app"), "the default path");
+        assert!(!theme.secure && !theme.http_only);
+        assert_eq!(theme.expires, None, "a session cookie");
+    }
+
+    fn jar_with(origins: &[&str]) -> DefaultCookieJar {
+        let mut jar = DefaultCookieJar::new();
+        for origin in origins {
+            jar.store_response_cookies(&url(origin), &headers(&["k=v"]), None);
+        }
+        jar
+    }
+
+    fn origins_of(jar: &DefaultCookieJar) -> Vec<String> {
+        let mut origins: Vec<String> = jar.entries.keys().cloned().collect();
+        origins.sort();
+        origins
+    }
+
+    #[test]
+    fn a_site_clear_takes_every_origin_of_the_registrable_domain() {
+        let mut jar = jar_with(&[
+            "https://example.com/",
+            "http://example.com/",
+            "https://example.com:8443/",
+            "https://a.b.example.com/",
+            "https://example.org/",
+            "https://notexample.com/",
+        ]);
+        jar.remove_cookies_for_site("www.example.com");
+        assert_eq!(origins_of(&jar), ["https://example.org", "https://notexample.com"]);
+    }
+
+    #[test]
+    fn a_site_clear_stops_at_a_public_suffix() {
+        let mut jar = jar_with(&["https://a.github.io/", "https://b.github.io/", "https://x.a.github.io/"]);
+        jar.remove_cookies_for_site("a.github.io");
+        assert_eq!(origins_of(&jar), ["https://b.github.io"]);
+    }
+
+    #[test]
+    fn a_site_clear_of_an_ip_or_localhost_takes_that_host_only() {
+        let mut jar = jar_with(&[
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.2/",
+            "http://10.0.0.1/",
+            "http://[::1]/",
+            "http://localhost:3000/",
+            "http://foo.localhost/",
+        ]);
+        jar.remove_cookies_for_site("127.0.0.1");
+        jar.remove_cookies_for_site("localhost");
+        assert_eq!(
+            origins_of(&jar),
+            [
+                "http://10.0.0.1",
+                "http://127.0.0.2",
+                "http://[::1]",
+                "http://foo.localhost"
+            ]
+        );
     }
 }
