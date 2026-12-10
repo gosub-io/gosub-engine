@@ -4516,6 +4516,110 @@ mod tests {
         );
     }
 
+    /// Two tabs show the same page each under its own media: one as printed in the dark
+    /// scheme, one on the screen in the light one. A tab whose overrides change on a page it
+    /// shows styles that page again.
+    #[tokio::test]
+    async fn two_tabs_style_the_same_page_each_under_its_own_media() {
+        use crate::events::{HitTestToken, TabCommand};
+        use crate::tab::{ColorScheme, MediaOverrides, MediaType};
+
+        // Two rows, each showing one of two links: the hit test says which one is shown.
+        let page = r#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px }
+                #print, #dark { display: none }
+                @media print { #screen { display: none } #print { display: block } }
+                @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+            </style></head><body>
+                <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
+                <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+            </body></html>"#;
+        let base = "http://media.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let plain = drawing_tab(&mut zone).await;
+        let emulated = drawing_tab(&mut zone).await;
+        emulated
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides {
+                    media_type: Some(MediaType::Print),
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                },
+            })
+            .await
+            .expect("overrides");
+        for tab in [&plain, &emulated] {
+            tab.send(TabCommand::LoadHtml {
+                html: page.into(),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+        }
+
+        // The links shown in both rows, asked until they are `want`: the tab styles on its
+        // next frame.
+        let mut token = 0;
+        let mut rows = async |tab: &crate::tab::TabHandle, want: [&str; 2]| {
+            let mut seen = Vec::new();
+            for _ in 0..50 {
+                seen.clear();
+                for y in [20.0, 60.0] {
+                    token += 1;
+                    tab.send(TabCommand::QueryHitTest {
+                        x: 5.0,
+                        y,
+                        token: HitTestToken(token),
+                    })
+                    .await
+                    .expect("hit test");
+                    let link = tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Ok(EngineEvent::HitTestResult { tab_id, token: t, hit }) = events.recv().await {
+                                if tab_id == tab.tab_id && t == HitTestToken(token) {
+                                    return hit.link_url;
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .expect("no HitTestResult");
+                    seen.push(link.unwrap_or_default());
+                }
+                if seen == want.map(|path| format!("{base}{path}")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("expected {want:?}, the rows show {seen:?}");
+        };
+        rows(&plain, ["screen", "light"]).await;
+        rows(&emulated, ["print", "dark"]).await;
+
+        plain
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides {
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                },
+            })
+            .await
+            .expect("overrides");
+        emulated
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides::default(),
+            })
+            .await
+            .expect("cleared");
+        rows(&plain, ["screen", "dark"]).await;
+        rows(&emulated, ["screen", "light"]).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// With its cache disabled a tab asks the server for the page and its stylesheet each
     /// time, fresh copies or not, without validators, and a plain reload does too. What it
     /// fetched is stored: a page first loaded with the cache disabled is answered from the

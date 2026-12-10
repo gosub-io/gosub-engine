@@ -138,7 +138,6 @@ pub fn serve<C: RenderConfiguration>(
                 scripts: script_settings,
             } => {
                 let _ = &url;
-                renderer::apply_media_prefs(dpr, media);
                 gosub_sandbox::set_process_title(&comm, &title());
                 // A new page: what earlier pages decoded is dead weight past
                 // the budget, and this process lives as long as the site's tabs.
@@ -256,6 +255,7 @@ pub fn serve<C: RenderConfiguration>(
                 viewport_width,
                 viewport_height,
                 dpr,
+                media,
                 scroll_x,
                 scroll_y,
                 known_tiles,
@@ -269,7 +269,13 @@ pub fn serve<C: RenderConfiguration>(
                 let (pass, hit_regions) = match pages.get_mut(&tab) {
                     Some(page) => {
                         touch(&mut recent, &tab);
-                        let out = page.resize((viewport_width, viewport_height), dpr, (scroll_x, scroll_y), &known);
+                        let out = page.resize(
+                            (viewport_width, viewport_height),
+                            dpr,
+                            media,
+                            (scroll_x, scroll_y),
+                            &known,
+                        );
                         (out.pass, page.hit_regions.clone())
                     }
                     None => (no_page_pass(), Vec::new()),

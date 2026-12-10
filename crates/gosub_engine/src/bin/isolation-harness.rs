@@ -196,6 +196,7 @@ fn main() {
         "engine-remote-input" => with_font_backend!(engine_remote_input),
         "engine-remote-scripts" => with_font_backend!(engine_remote_scripts),
         "engine-remote-controls" => with_font_backend!(engine_remote_controls),
+        "engine-remote-media" => with_font_backend!(engine_remote_media),
         "renderer-input-tall" => with_font_backend!(renderer_input_tall),
         "renderer-resize" => with_font_backend!(renderer_resize),
         "renderer-input-retained" => with_font_backend!(renderer_input_retained),
@@ -3976,6 +3977,240 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
                     exchanges.last().copied().unwrap_or(0)
                 );
             }
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// Two tabs on the same page in one resident renderer, each under its own media: one as
+/// printed in the dark scheme, one on the screen in the light one. Then the overrides change
+/// on the pages the renderer retains: each is styled again there, by a resize pass at the
+/// size it has, without a navigation.
+fn engine_remote_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, HitTestToken, NavigationEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::tab::{ColorScheme, MediaOverrides, MediaType, TabHandle};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-media needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-media needs a Full-tier font system");
+            return 2;
+        }
+        // Two rows, each showing one of two links: the hit test says which one is shown.
+        let page = br#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px }
+                #print, #dark { display: none }
+                @media print { #screen { display: none } #print { display: block } }
+                @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+            </style></head><body>
+                <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
+                <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+            </body></html>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut tabs = Vec::new();
+            for overrides in [
+                MediaOverrides::default(),
+                MediaOverrides {
+                    media_type: Some(MediaType::Print),
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                },
+            ] {
+                let Ok(tab) = zone.tab_builder().create().await else {
+                    eprintln!("could not create a tab");
+                    return 1;
+                };
+                let _ = tab
+                    .send(TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    })
+                    .await;
+                let _ = tab.send(TabCommand::SetMediaOverrides { overrides }).await;
+                if tab.navigate(url.clone()).await.is_err() {
+                    eprintln!("navigate failed");
+                    return 1;
+                }
+                let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                let tab_id = tab.tab_id;
+                let finished = move |e: &EngineEvent| {
+                    matches!(
+                        e,
+                        EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            tab_id: t,
+                            ..
+                        } if *t == tab_id
+                    )
+                };
+                if let Err(e) = next_engine_event(&mut events, deadline, "the page to load", finished).await {
+                    eprintln!("{e}");
+                    return 1;
+                }
+                // The frame must come from the renderer: tiles over shared memory.
+                loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("timed out waiting for a remotely rendered frame");
+                        return 1;
+                    }
+                    match compositor.frame_for(tab.tab_id) {
+                        Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                }
+                tabs.push(tab);
+            }
+
+            // The links both rows of `tab` show, asked until they are `want`.
+            let mut token = 0;
+            let mut rows = async |tab: &TabHandle, want: [&str; 2]| -> Result<(), String> {
+                let want = want.map(|path| format!("{url}{path}"));
+                let mut seen = Vec::new();
+                for _ in 0..100 {
+                    seen.clear();
+                    for y in [20.0, 60.0] {
+                        token += 1;
+                        let _ = tab
+                            .send(TabCommand::QueryHitTest {
+                                x: 5.0,
+                                y,
+                                token: HitTestToken(token),
+                            })
+                            .await;
+                        let asked = HitTestToken(token);
+                        let tab_id = tab.tab_id;
+                        match next_engine_event(&mut events, deadline, "a hit test", |e| {
+                            matches!(e, EngineEvent::HitTestResult { tab_id: t, token, .. } if *t == tab_id && *token == asked)
+                        })
+                        .await?
+                        {
+                            EngineEvent::HitTestResult { hit, .. } => seen.push(hit.link_url.unwrap_or_default()),
+                            other => return Err(format!("expected a hit test result, got {other:?}")),
+                        }
+                    }
+                    if seen == want {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(format!("expected {want:?}, the rows show {seen:?}"))
+            };
+            let (plain, emulated) = (&tabs[0], &tabs[1]);
+            for (tab, want, what) in [
+                (plain, ["screen", "light"], "the plain tab"),
+                (emulated, ["print", "dark"], "the emulated tab"),
+            ] {
+                if let Err(e) = rows(tab, want).await {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+            }
+            println!("one renderer, two tabs, each in its own media");
+
+            while firehose.try_recv().is_ok() {}
+            let _ = plain
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        color_scheme: Some(ColorScheme::Dark),
+                        ..MediaOverrides::default()
+                    },
+                })
+                .await;
+            let _ = emulated
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides::default(),
+                })
+                .await;
+            for (tab, want, what) in [
+                (plain, ["screen", "dark"], "the plain tab, now dark"),
+                (emulated, ["screen", "light"], "the emulated tab, cleared"),
+            ] {
+                if let Err(e) = rows(tab, want).await {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+            }
+            let mut resizes = 0;
+            loop {
+                match firehose.try_recv() {
+                    Ok(event) if event.kind == "remote.resize" => resizes += 1,
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            if resizes < 2 {
+                eprintln!("the retained pages should have been styled again by resize passes, saw {resizes}");
+                return 1;
+            }
+            println!("new overrides restyled both retained pages ({resizes} resize passes)");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

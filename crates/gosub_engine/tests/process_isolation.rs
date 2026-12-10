@@ -796,6 +796,25 @@ fn input_through_the_engine_covers_every_control() {
     );
 }
 
+/// Two tabs in one renderer process style the same page each under its own media overrides,
+/// and new overrides style the pages the renderer retains again.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_tabs_in_one_renderer_style_the_same_page_each_under_its_own_media() {
+    let out = run("engine-remote-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-media failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// An input that lays a tall page out again far down: the window comes back
 /// by hash and the changed tile is evicted, with the exchange completing.
 #[cfg(target_os = "linux")]

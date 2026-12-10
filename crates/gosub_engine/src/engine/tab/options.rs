@@ -3,6 +3,7 @@
 
 use crate::cookies::CookieJarHandle;
 use crate::storage::{PartitionKey, StorageService};
+use gosub_css3::media_query::{ColorScheme, Contrast, ForcedColors, MediaType, ReducedMotion};
 use gosub_render_pipeline::render::Viewport;
 use std::sync::Arc;
 
@@ -89,4 +90,26 @@ pub enum TabStorageScope {
 
     /// Custom storage service provided by the caller.
     Custom(Arc<StorageService>),
+}
+
+/// What a tab's `@media` queries, `light-dark()` and engine-drawn controls answer to instead of
+/// the user's settings, as developer tools emulate it: a print preview, or two tabs side by side
+/// in different colour schemes. Each field left `None` follows the user's setting.
+///
+/// Set with [`TabCommand::SetMediaOverrides`](crate::events::TabCommand::SetMediaOverrides).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaOverrides {
+    /// `screen` or `print`. Only what `@media` matches: the page is not laid out in pages.
+    pub media_type: Option<MediaType>,
+    /// `prefers-color-scheme`, which `light-dark()` and the engine-drawn controls follow too.
+    pub color_scheme: Option<ColorScheme>,
+    /// `prefers-reduced-motion`.
+    pub reduced_motion: Option<ReducedMotion>,
+    /// `prefers-contrast`. No preference without an override, or custom while forced colors
+    /// are active.
+    pub contrast: Option<Contrast>,
+    /// `forced-colors`. Only what `@media` matches: the page keeps its own colours. None
+    /// without an override. Active, it makes `prefers-contrast` custom unless that is set to
+    /// more or less (Media Queries 5, 12.4).
+    pub forced_colors: Option<ForcedColors>,
 }

@@ -67,28 +67,17 @@ pub fn render_page<C: RenderConfiguration>(
     (pass.summary, pass.tiles, retained.hit_regions)
 }
 
-/// Install what the broker's process-wide render state would have supplied
-/// in-process: the device-pixel ratio and the user's media preferences, which
-/// `@media` queries, `light-dark()` and the engine-drawn controls read. Once
-/// per renderer process, on the thread that renders, before the first page;
-/// `set_layout_viewport` keeps the rest of the environment.
+/// Install what the broker's render state would have supplied in-process:
+/// the device-pixel ratio and the tab's media preferences, which `@media`
+/// queries, `light-dark()` and the engine-drawn controls read. On the thread
+/// that renders, before each page is laid out; `set_layout_viewport` keeps
+/// the rest of the environment.
 pub fn apply_media_prefs(dpr: u32, media: crate::fork_server::protocol::MediaPrefs) {
-    use gosub_css3::media_query::{ColorScheme, ReducedMotion};
     gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.store(dpr, std::sync::atomic::Ordering::Relaxed);
-    gosub_css3::stylesheet::set_prefers_dark(media.prefers_dark);
-    gosub_render_pipeline::common::theme::set_dark(media.prefers_dark);
     let mut env = gosub_css3::media_query::media_environment();
     env.device_pixel_ratio = dpr as f32;
-    env.color_scheme = if media.prefers_dark {
-        ColorScheme::Dark
-    } else {
-        ColorScheme::Light
-    };
-    env.reduced_motion = if media.prefers_reduced_motion {
-        ReducedMotion::Reduce
-    } else {
-        ReducedMotion::NoPreference
-    };
+    media.apply_to(&mut env);
+    gosub_render_pipeline::common::theme::set_dark(env.color_scheme == gosub_css3::media_query::ColorScheme::Dark);
     gosub_css3::media_query::set_media_environment(env);
 }
 
@@ -106,8 +95,8 @@ pub struct PageRequest<'a> {
     /// The DOM node under the pointer, for `:hover` styling.
     pub hovered_node: Option<u64>,
     /// The device-pixel ratio and media preferences the page is laid out
-    /// under (already applied process-wide by the caller); a retained page
-    /// keeps them to lay out again under the same.
+    /// under, applied when it is built; a retained page keeps them for every
+    /// later pass.
     pub dpr: u32,
     pub media: MediaPrefs,
 }
@@ -182,8 +171,8 @@ pub struct RetainedPage<C: RenderConfiguration> {
     page_width: f64,
     page_height: f64,
     /// The device-pixel ratio and media preferences the page was laid out
-    /// under. Both are process-wide, and another tab's navigate in this
-    /// renderer may have moved them since; a re-layout puts them back first.
+    /// under. Another tab's page in this renderer may have installed its own
+    /// since; every pass puts these back first (see `enter`).
     dpr: u32,
     media: MediaPrefs,
     /// The page's hit-test geometry, fixed at layout time.
@@ -339,8 +328,10 @@ impl<C: RenderConfiguration> RetainedPage<C> {
             ..
         } = page;
 
-        // Viewport-relative CSS units resolve against the real viewport; must
-        // precede parse(), which computes styles for display:none filtering.
+        // Viewport-relative CSS units resolve against the real viewport, and
+        // `@media` against the tab's media; must precede parse(), which
+        // computes styles for display:none filtering.
+        apply_media_prefs(dpr, media);
         gosub_css3::stylesheet::set_layout_viewport(viewport_width as f32, viewport_height as f32);
         gosub_css3::stylesheet::set_scripting(parser.scripting_enabled);
 
@@ -454,6 +445,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         if !self.autofocus.pending() {
             return None;
         }
+        self.enter();
         let rendered: HashSet<NodeId> = self
             .layer_list
             .layout_tree
@@ -486,6 +478,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     /// shipped tiles that now lie further than [`EVICT_MARGIN_VIEWPORTS`]
     /// from it are given up and reported as evicted.
     pub fn render(&mut self, scroll: Option<(f64, f64)>, known_tiles: &HashSet<u64>) -> RenderPass {
+        self.enter();
         if let Some((x, y)) = scroll {
             (self.scroll_x, self.scroll_y) = (x, y);
         }
@@ -521,9 +514,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
             }
         }
         self.sync_interaction();
-        // the restyle below answers `@media (scripting)` for this document, not for the
-        // one another tab loaded last
-        gosub_css3::stylesheet::set_scripting(self.doc.scripting_enabled());
+        self.enter();
         self.adapter.invalidate_style_for_nodes(&dirty_nodes);
 
         // Everything either element covers, as laid out.
@@ -562,8 +553,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     /// not survive a layout. What the input asked of the broker travels as
     /// effects.
     pub fn input(&mut self, scroll: (f64, f64), known_tiles: &HashSet<u64>, event: InputEvent) -> InputPass {
-        // as in `hover`: what the input restyles is this document's
-        gosub_css3::stylesheet::set_scripting(self.doc.scripting_enabled());
+        self.enter();
         (self.scroll_x, self.scroll_y) = scroll;
         self.dirty = Dirty::None;
         let focus_before = self.interaction_snapshot().focused_node();
@@ -697,29 +687,31 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         }
     }
 
-    /// The viewport changed size or device pixel ratio: lay the retained page
-    /// out again at the new size and ship the window by hash, as an input that
-    /// moved the boxes would. The one path a window resize takes; nothing is
-    /// parsed or fetched again.
+    /// The viewport changed size or device pixel ratio, or the tab's media
+    /// did: lay the retained page out again at the new size and ship the
+    /// window by hash, as an input that moved the boxes would. The one path a
+    /// window resize takes; nothing is parsed or fetched again.
     pub fn resize(
         &mut self,
         viewport: (f64, f64),
         dpr: u32,
+        media: MediaPrefs,
         scroll: (f64, f64),
         known_tiles: &HashSet<u64>,
     ) -> InputPass {
         self.viewport_width = viewport.0;
         self.viewport_height = viewport.1;
         self.dpr = dpr;
+        // Other media restyle whatever the fingerprint says: it does not see `light-dark()`.
+        let relayout = if media == self.media {
+            Relayout::GeometryIfUnchanged
+        } else {
+            Relayout::Full
+        };
+        self.media = media;
         (self.scroll_x, self.scroll_y) = scroll;
         self.dirty = Dirty::Relayout;
-        let (pass, relayouted) = self.finish_dirty(
-            scroll,
-            known_tiles,
-            "resize",
-            Relayout::GeometryIfUnchanged,
-            RasterBand::Viewport,
-        );
+        let (pass, relayouted) = self.finish_dirty(scroll, known_tiles, "resize", relayout, RasterBand::Viewport);
         InputPass {
             pass,
             effects: Vec::new(),
@@ -753,6 +745,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         relayout: Relayout,
         band: RasterBand,
     ) -> (RenderPass, bool) {
+        self.enter();
         match std::mem::replace(&mut self.dirty, Dirty::None) {
             Dirty::None => (self.empty_pass(), false),
             Dirty::Paint(rect) => (self.pass(Some(scroll), &HashSet::new(), Some(rect), band), false),
@@ -774,6 +767,16 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         }
     }
 
+    /// Make this thread style and paint for this page: its tab's media, its
+    /// viewport and its document's scripting flag. The thread is shared by
+    /// every tab of the site, so each pass starts here, whatever another
+    /// tab's pass left behind.
+    fn enter(&self) {
+        apply_media_prefs(self.dpr, self.media);
+        gosub_css3::stylesheet::set_layout_viewport(self.viewport_width as f32, self.viewport_height as f32);
+        gosub_css3::stylesheet::set_scripting(self.doc.scripting_enabled());
+    }
+
     /// Stages 1-3 again over the retained document. In full, every style is
     /// recomputed: a toggled control restyles its siblings through
     /// `:checked`, and which rules reach where is the cascade's to decide.
@@ -784,10 +787,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
     fn lay_out_again(&mut self, relayout: Relayout) -> (u64, bool) {
         let started = std::time::Instant::now();
         self.sync_interaction();
-        // Process-wide state another tab's navigate may have moved since.
-        apply_media_prefs(self.dpr, self.media);
-        gosub_css3::stylesheet::set_layout_viewport(self.viewport_width as f32, self.viewport_height as f32);
-        gosub_css3::stylesheet::set_scripting(self.doc.scripting_enabled());
+        self.enter();
         // Under the environment the layout is about to use: what the cascade
         // would produce now, against what it produced last time.
         let fingerprint = C::CssSystem::style_environment_fingerprint(self.doc.stylesheets());
@@ -1408,31 +1408,75 @@ fn collect_hit_regions<C: RenderConfiguration>(
 mod tests {
     use super::*;
     use crate::fork_server::protocol::MediaPrefs;
-    use gosub_css3::media_query::{media_environment, ColorScheme, ReducedMotion};
+    use gosub_css3::media_query::{media_environment, ColorScheme, Contrast, ForcedColors, MediaType, ReducedMotion};
 
     /// What the broker sends reaches the environment `@media` reads; the
-    /// viewport setter that follows keeps it. Light scheme, so the
-    /// process-wide colour flags other tests read stay at their default.
+    /// viewport setter that follows keeps it.
     #[test]
     fn media_prefs_reach_the_media_environment() {
         apply_media_prefs(
             2,
             MediaPrefs {
-                prefers_dark: false,
-                prefers_reduced_motion: true,
+                media_type: MediaType::Print,
+                color_scheme: ColorScheme::Dark,
+                reduced_motion: ReducedMotion::Reduce,
+                contrast: Contrast::More,
+                forced_colors: ForcedColors::Active,
             },
         );
         gosub_css3::stylesheet::set_layout_viewport(800.0, 600.0);
         let env = media_environment();
         assert_eq!(env.device_pixel_ratio, 2.0);
-        assert_eq!(env.color_scheme, ColorScheme::Light);
+        assert_eq!(env.media_type, MediaType::Print);
+        assert_eq!(env.color_scheme, ColorScheme::Dark);
         assert_eq!(env.reduced_motion, ReducedMotion::Reduce);
+        assert_eq!(env.contrast, Contrast::More);
+        assert_eq!(env.forced_colors, ForcedColors::Active);
         assert_eq!((env.width, env.height), (800.0, 600.0));
         // The renderer's viewport is the whole screen it is told about, so `device-width`
         // agrees with `width`, as it does in the broker.
         assert_eq!((env.device_width, env.device_height), (800.0, 600.0));
         apply_media_prefs(1, MediaPrefs::default());
     }
+
+    /// A resize that brings other media lays the retained page out under them: a tab's media
+    /// overrides changed while its renderer holds the page.
+    #[test]
+    fn a_resize_with_other_media_restyles_the_retained_page() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<html><head><style>body { margin: 0 } #box { height: 100px } \
+                       @media print { #box { height: 1000px } }</style></head>\
+                       <body><div id=\"box\"></div></body></html>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 50.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        assert_eq!(page.render(Some((0.0, 0.0)), &known).summary.page_height, 100.0);
+
+        let print = MediaPrefs {
+            media_type: MediaType::Print,
+            ..MediaPrefs::default()
+        };
+        let out = page.resize((800.0, 50.0), 1, print, (0.0, 0.0), &known);
+        assert_eq!(out.pass.summary.page_height, 1000.0, "laid out for print");
+        let out = page.resize((800.0, 50.0), 1, MediaPrefs::default(), (0.0, 0.0), &known);
+        assert_eq!(out.pass.summary.page_height, 100.0, "and for the screen again");
+        apply_media_prefs(1, MediaPrefs::default());
+    }
+
     /// A renderer reports the page's parse errors and dropped CSS with its first pass, the
     /// broker having parsed nothing of the page; later passes of the same page do not repeat it.
     #[test]
@@ -1674,6 +1718,149 @@ mod tests {
             without.adapter.computed_style(noscript).box_group.display,
             Display::None
         );
+    }
+
+    /// A resize at the same size with another colour scheme restyles a page whose only use of
+    /// the scheme is `light-dark()`, which no `@media` condition flags.
+    #[test]
+    fn a_resize_with_another_scheme_restyles_light_dark() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        use gosub_interface::style::Color;
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<!DOCTYPE html><style>#t { color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)) }</style>\
+                       <p id=\"t\">x</p>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        page.render(Some((0.0, 0.0)), &known);
+        let color = |page: &RetainedPage<DefaultRenderConfig>| {
+            let t = page.doc.node_by_named_id("t").expect("#t");
+            page.adapter.computed_style(t).inherited.color
+        };
+        assert_eq!(color(&page), Color::rgba(1, 2, 3, 255));
+
+        let dark = MediaPrefs {
+            color_scheme: ColorScheme::Dark,
+            ..MediaPrefs::default()
+        };
+        page.resize((800.0, 600.0), 1, dark, (0.0, 0.0), &known);
+        assert_eq!(color(&page), Color::rgba(4, 5, 6, 255), "dark");
+        assert!(gosub_render_pipeline::common::theme::is_dark());
+        page.resize((800.0, 600.0), 1, MediaPrefs::default(), (0.0, 0.0), &known);
+        assert_eq!(color(&page), Color::rgba(1, 2, 3, 255), "light again");
+        assert!(!gosub_render_pipeline::common::theme::is_dark());
+        apply_media_prefs(1, MediaPrefs::default());
+    }
+
+    /// A one-shot render (a fork server's child, an exec'd renderer) lays the page out under the
+    /// media its request carries.
+    #[test]
+    fn a_one_shot_render_answers_the_requests_media() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let known = HashSet::new();
+        let height = |media: MediaPrefs| {
+            let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+            let (summary, _, _) = render_page::<DefaultRenderConfig>(
+                PageRequest {
+                    html: "<html><head><style>body { margin: 0 } #box { height: 100px } \
+                           @media print { #box { height: 1000px } }</style></head>\
+                           <body><div id=\"box\"></div></body></html>",
+                    page_url: "https://example.test/",
+                    viewport_width: 800.0,
+                    viewport_height: 50.0,
+                    known_tiles: &known,
+                    hovered_node: None,
+                    dpr: 1,
+                    media,
+                },
+                fonts,
+                Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+                Arc::new(crate::net::resource_loader::NoResourceLoader),
+            );
+            summary.page_height
+        };
+        let print = MediaPrefs {
+            media_type: MediaType::Print,
+            ..MediaPrefs::default()
+        };
+        assert_eq!(height(print), 1000.0);
+        assert_eq!(height(MediaPrefs::default()), 100.0);
+    }
+
+    /// Each pass of a retained page runs under its own tab's media, whatever page another tab
+    /// built on the same renderer thread since: a hover restyles, and a scroll paints, as that tab.
+    #[test]
+    fn a_pass_runs_under_the_media_of_its_own_tab() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        use gosub_interface::style::Color;
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let known = HashSet::new();
+        let build = |media: MediaPrefs| {
+            let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+            let mut page = RetainedPage::<DefaultRenderConfig>::build(
+                PageRequest {
+                    html: "<!DOCTYPE html><style>#t { color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)) } \
+                           #t:hover { background: red } @media print { #t { color: rgb(7, 8, 9) } }</style>\
+                           <p id=\"t\">x</p>",
+                    page_url: "https://example.test/",
+                    viewport_width: 800.0,
+                    viewport_height: 600.0,
+                    known_tiles: &known,
+                    hovered_node: None,
+                    dpr: 1,
+                    media,
+                },
+                fonts,
+                Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+                Arc::new(crate::net::resource_loader::NoResourceLoader),
+            );
+            page.render(Some((0.0, 0.0)), &known);
+            page
+        };
+        let color = |page: &RetainedPage<DefaultRenderConfig>| {
+            let t = page.doc.node_by_named_id("t").expect("#t");
+            page.adapter.computed_style(t).inherited.color
+        };
+
+        let mut plain = build(MediaPrefs::default());
+        assert_eq!(color(&plain), Color::rgba(1, 2, 3, 255));
+        let mut other = build(MediaPrefs {
+            media_type: MediaType::Print,
+            color_scheme: ColorScheme::Dark,
+            ..MediaPrefs::default()
+        });
+        assert_eq!(color(&other), Color::rgba(7, 8, 9, 255));
+
+        let t = plain.doc.node_by_named_id("t").expect("#t");
+        plain.hover(Some(t.into()));
+        assert_eq!(color(&plain), Color::rgba(1, 2, 3, 255), "after a hover");
+        assert!(!gosub_render_pipeline::common::theme::is_dark(), "plain draws light");
+
+        other.render(Some((0.0, 0.0)), &known);
+        assert!(
+            gosub_render_pipeline::common::theme::is_dark(),
+            "the other tab draws dark"
+        );
+        plain.render(Some((0.0, 0.0)), &known);
+        assert!(
+            !gosub_render_pipeline::common::theme::is_dark(),
+            "a scroll of plain draws light"
+        );
+        apply_media_prefs(1, MediaPrefs::default());
     }
 
     /// So does a focus change, which restyles without a layout.
