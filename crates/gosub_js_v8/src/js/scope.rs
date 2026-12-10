@@ -567,6 +567,24 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         }
     }
 
+    fn set_prototype(
+        &mut self,
+        object: Local<'s, v8::Object>,
+        prototype: Option<Local<'s, v8::Object>>,
+    ) -> JsResult<bool> {
+        // `Object::SetPrototype` answers a refusal with nothing, as if it had thrown; the
+        // realm's own `Reflect.setPrototypeOf` gives false
+        let prototype = match prototype {
+            Some(prototype) => prototype.into(),
+            None => v8::null(&self.0).into(),
+        };
+        let reflect_set_prototype_of = Local::new(&self.0, &self.state().reflect_set_prototype_of);
+        let receiver = v8::undefined(&self.0).into();
+        let done = reflect_set_prototype_of.call(&self.0, receiver, &[object.into(), prototype]);
+        let done = self.check(done)?;
+        Ok(done.boolean_value(&self.0))
+    }
+
     fn new_function(&mut self, name: &str, length: u32, call: NativeFn<V8>) -> JsResult<Local<'s, v8::Function>> {
         let name = self.key(name)?;
         let data = native::data(&self.0, call);

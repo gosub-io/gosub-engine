@@ -305,6 +305,10 @@ pub trait Scope<'s, R: Runtime> {
     fn delete(&mut self, object: R::Object<'s>, key: &str) -> JsResult<bool>;
     /// Defines a data property, as `Object.defineProperty` with a value would.
     fn define(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>, flags: PropertyFlags) -> JsResult<()>;
+    /// `Reflect.setPrototypeOf(object, prototype)`, `None` being `null`: false when the
+    /// prototype could not be changed (a non-extensible object, a cycle, `Object.prototype`).
+    /// A proxy's trap runs, so it can throw. Nothing a page can replace is called.
+    fn set_prototype(&mut self, object: R::Object<'s>, prototype: Option<R::Object<'s>>) -> JsResult<bool>;
 
     /// A function object that calls `call`. `length` is its `length` property.
     ///
