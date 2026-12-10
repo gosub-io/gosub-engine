@@ -1,7 +1,7 @@
 //! [`PageInput`]: the input layer of a page - focus, click activation, text editing,
 //! `<select>` dropdowns, range sliders, pickers, drags and form submission - written against a
-//! [host](InputHost) that owns the document, the layout and the damage. The tab's
-//! [`BrowsingContext`](crate::engine::context::BrowsingContext) is one host; a renderer
+//! [host](InputHost) that owns the document, the layout and the damage. The document half of a
+//! tab's browsing context (`DocumentState`) is one host; a renderer
 //! process that retains a page can be another, so a page rendered out of process takes its
 //! input where its DOM is.
 //!
@@ -27,8 +27,11 @@ use gosub_render_pipeline::layouter::{ElementContext, FormControl, LayoutElement
 use gosub_shared::node::NodeId;
 use std::sync::Arc;
 
+mod events;
 mod select_ui;
 mod text_ui;
+
+pub(crate) use events::{dispatch_event, EventHost};
 
 /// What the input layer needs from the process that holds the page.
 pub(crate) trait InputHost {
@@ -86,6 +89,8 @@ pub enum KeyOutcome {
 /// A picker input the user activated: the embedder should open its picker over it.
 #[derive(Debug, Clone)]
 pub struct PickerRequest {
+    // the tab answers through `picker_target`; the forms tests check which input asked
+    #[cfg_attr(not(test), allow(dead_code))]
     pub node: NodeId,
     pub kind: PickerKind,
     /// The control's border box in viewport CSS px.

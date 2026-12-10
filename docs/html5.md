@@ -56,4 +56,4 @@ The `testing` module is explicitly allowed to panic/unwrap (see `lib.rs`) — it
 ## Known limitations
 
 -   **Parsing is not incremental.** The whole document must be in memory before parsing starts (`html_compile` takes a `&str`). The TODO in `lib.rs` spells out the plan: a push-driven parser that accepts network chunks, so the engine can start building the DOM and dispatching sub-resource fetches (images, stylesheets) while the HTML response is still downloading.
--   **No script execution during parse.** The parser tracks script nesting and pause state per the spec, but `document.write`-style reentrancy isn't wired to a JS engine — scripts are handled after parsing, not during.
+-   **No `document.write`.** The parser runs classic scripts through the `ScriptHost` it is given (`parser/scripts.rs`), but `document.write`-style reentrancy isn't wired: it tracks script nesting and pause state per the spec, but nothing reads that state for it yet, and scripts get no `document` object to call it on.

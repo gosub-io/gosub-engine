@@ -202,14 +202,12 @@ impl PageScripts {
         self.reports.lock().origin = clip_script_text(origin.url.clone());
         let mut inner = self.inner.borrow_mut();
         let result = inner.execute(limit, source, &origin);
-        // Then its promise jobs, unless it was ended (as the script thread has it), in
-        // what is left of `limit`.
+        // Then its promise jobs, unless it was ended, in what is left of `limit`. Jobs that
+        // are ended report that over the script's own exception. Both as the script thread
+        // has it.
         let result = match result {
             Err(e) if e.kind != ScriptErrorKind::Exception => Err(e),
-            result => {
-                let jobs = inner.jobs();
-                result.and_then(|value| jobs.map(|()| value))
-            }
+            result => inner.jobs().and(result),
         };
         drop(inner);
 

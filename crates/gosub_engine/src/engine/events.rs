@@ -909,8 +909,8 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: Option<String>,
     },
-    /// The cursor shape for what is under the pointer changed (emitted on change only, from
-    /// mouse-move handling; resets to `Default` on navigation).
+    /// The cursor shape for what is under the pointer changed (emitted on change only, after
+    /// pointer moves, presses and releases; resets to `Default` on navigation).
     CursorChanged {
         tab_id: TabId,
         cursor: CursorShape,

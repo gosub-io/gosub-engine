@@ -1,9 +1,11 @@
 //! What the broker does with what an input pass asked for. A renderer is the
 //! process a page exploits, so every effect it sends is a request, judged
 //! here against what produced it and what a page may do, before the tab
-//! worker acts on it. Pure, so the hostile cases are unit tests.
+//! worker acts on it. A page parsed here answers its input with the same
+//! effects and is judged the same way. Pure, so the hostile cases are unit
+//! tests.
 
-use crate::engine::context::{ClipboardChord, InputProvenance};
+use crate::engine::context::{ClipboardChord, InputProvenance, ScrollKey};
 use crate::engine::events::{CursorShape, PickerKind};
 use crate::fork_server::protocol::{Effect, HitCursor, WireRect};
 use http::Method;
@@ -41,6 +43,8 @@ pub(crate) enum Action {
     ClipboardWrite(String),
     PasteRequested,
     Capture(bool),
+    /// Scroll the page as the key asks.
+    ScrollKey(ScrollKey),
 }
 
 /// Judge one effect. `current` is the page the input went to, which a
@@ -128,6 +132,10 @@ pub(crate) fn action_for(
             Ok(Action::PasteRequested)
         }
         Effect::Capture { pointer } => Ok(Action::Capture(pointer)),
+        Effect::KeyNotTaken => provenance
+            .scroll_key
+            .map(Action::ScrollKey)
+            .ok_or("a page scroll from a pass no scrolling key produced"),
     }
 }
 
@@ -299,5 +307,15 @@ mod tests {
                 height: 50.0
             }
         );
+    }
+
+    #[test]
+    fn a_page_scroll_is_held_to_the_key_that_asks_for_it() {
+        const SHIFT: u8 = 0b0001;
+        let scroll = |provenance| action_for(Effect::KeyNotTaken, provenance, Some(&page()), (800.0, 600.0));
+        assert_eq!(scroll(key("ArrowDown", 0)), Ok(Action::ScrollKey(ScrollKey::LineDown)));
+        assert_eq!(scroll(key(" ", SHIFT)), Ok(Action::ScrollKey(ScrollKey::PageUp)));
+        assert!(scroll(key("a", 0)).is_err());
+        assert!(scroll(pointer()).is_err());
     }
 }

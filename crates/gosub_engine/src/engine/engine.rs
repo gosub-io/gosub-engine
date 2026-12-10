@@ -5006,6 +5006,140 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// Pointer input on a page parsed here goes to the document half as events and comes back
+    /// as effects: a click focuses a checkbox, a move over a link shows the pointer cursor and
+    /// a click on it follows it.
+    #[tokio::test]
+    async fn pointer_focus_and_link_activation() {
+        use crate::events::{MouseButton, NavigationEvent, TabCommand};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><title>t</title><body style=\"margin:0\">\
+                        <a href=\"/target\" style=\"display:block;width:200px;height:40px\">go</a>\
+                        <input type=\"checkbox\" style=\"display:block;width:40px;height:40px;margin:0\">\
+                        </body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut event_rx = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .expect("viewport");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }
+            ))
+            .await
+        );
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+
+        // The link shows once the page is laid out: move over it until the hover says so.
+        let hovered = tokio::time::timeout(Duration::from_secs(10), async {
+            for step in 0u8.. {
+                // a point that moves, so each move is tested again
+                let x = 20.0 + f32::from(step % 2);
+                tab.send(TabCommand::MouseMove { x, y: 20.0 }).await.expect("move");
+                let shown = tokio::time::timeout(Duration::from_millis(100), async {
+                    loop {
+                        match event_rx.recv().await {
+                            Ok(EngineEvent::CursorChanged {
+                                cursor: crate::engine::events::CursorShape::Pointer,
+                                ..
+                            }) => return true,
+                            Ok(_) => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                })
+                .await;
+                if shown == Ok(true) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(hovered.is_ok(), "the link never showed the pointer cursor");
+
+        // A click on the checkbox focuses it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 60.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 60.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::FocusChanged {
+                    focused: true,
+                    editable: false,
+                    ..
+                }
+            ))
+            .await,
+            "the click did not focus the checkbox"
+        );
+
+        // A click on the link follows it.
+        tab.send(TabCommand::MouseMove { x: 20.0, y: 20.0 })
+            .await
+            .expect("move");
+        tab.send(TabCommand::MouseDown {
+            x: 20.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        assert!(
+            wait_for(&mut event_rx, |ev| matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                } if url.path() == "/target"
+            ))
+            .await,
+            "the click did not follow the link"
+        );
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Keyboard focus end to end: Tab focuses the first link (FocusChanged), Enter
     /// activates it (a real navigation to its href).
     #[tokio::test]
@@ -9007,6 +9141,11 @@ mod tests {
             script_value(script_answer(&tab, &mut events, "undefined").await),
             json!(null)
         );
+        // JSON has no BigInt: its decimal text, exact
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "2n ** 100n").await),
+            json!("1267650600228229401496703205376")
+        );
 
         engine.shutdown().await.expect("shutdown");
     }
@@ -9308,6 +9447,47 @@ mod tests {
     }
 
     #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_runaway_promise_job_of_a_script_that_threw_is_reported_as_terminated() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); missing()";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn the_promise_jobs_of_a_script_that_was_ended_never_run() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        // one that loops is not charged to the next script
+        let spin = "Promise.resolve().then(() => { for (;;) {} }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, spin).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1 + 1").await), 2.0);
+
+        // nor does one that would change the page run later
+        let mark = "globalThis.seen = 0; Promise.resolve().then(() => { seen = 1 }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, mark).await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1").await), 1.0);
+        assert_eq!(script_value(script_answer(&tab, &mut events, "seen").await), 0.0);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn scripts_run_and_answer_in_the_order_they_were_sent() {
         let (mut engine, mut events, tab) = script_tab(true).await;
@@ -9393,6 +9573,165 @@ mod tests {
             script_value(script_answer(&tab, &mut events, "after").await),
             serde_json::json!(1.0)
         );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_inline_script_that_fills_the_heap_is_ended_and_the_page_loads() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
+            .expect("setting");
+        tab.send(crate::events::TabCommand::LoadHtml {
+            html: "<script>(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()</script>\
+                   <script>var after = 1</script>"
+                .to_owned(),
+            base_url: "https://example.test/".into(),
+        })
+        .await
+        .expect("load");
+
+        let (message, ..) = script_error(
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Ok(ev @ EngineEvent::JavaScriptError { .. }) => return ev,
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the script was not ended"),
+        );
+        assert_eq!(message, "script reached the heap limit");
+        let finished = wait_for(&mut events, |ev| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: crate::events::NavigationEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(finished, "the page did not load");
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "after").await),
+            serde_json::json!(1.0)
+        );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page whose parse is held up by a script is replaced: nothing of the first page is
+    /// left in the one that replaced it, or runs after it. The script is held at a test gate
+    /// until the replacement has started, so no time limit decides the order.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_page_replaced_while_its_script_runs_leaves_nothing_behind() {
+        use crate::engine::script::test_gate;
+        use crate::events::{NavigationEvent, TabCommand};
+
+        const GATE: &str = "a-page-replaced-while-its-script-runs";
+        let _release = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        // far longer than the test: the gate ends the script, not the limit
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(600_000))
+            .expect("setting");
+        tab.send(TabCommand::LoadHtml {
+            html: format!(
+                "<script>var first = 1; console.log('gate:{GATE}')</script>\
+                 <script>console.log('first page')</script>"
+            ),
+            base_url: "https://example.test/first.html".into(),
+        })
+        .await
+        .expect("load");
+        let entered = wait_for(
+            &mut events,
+            |ev| matches!(ev, EngineEvent::ConsoleMessage { text, .. } if *text == format!("gate:{GATE}")),
+        )
+        .await;
+        assert!(entered, "the first page's script did not start");
+
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>var second = 2</script>".to_owned(),
+            base_url: "https://example.test/second.html".into(),
+        })
+        .await
+        .expect("load");
+
+        let mut logged = Vec::new();
+        let mut record = |ev: &EngineEvent| {
+            if let EngineEvent::ConsoleMessage { text, .. } = ev {
+                logged.push(text.clone());
+            }
+        };
+        // the tab sends Started after it cancelled the first navigation
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(ev) => record(&ev),
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not start");
+        test_gate::open(GATE);
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { url, .. },
+                        ..
+                    }) if url.path() == "/second.html" => break,
+                    Ok(ev) => record(&ev),
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the second page did not load");
+        tab.send(TabCommand::ExecuteScript {
+            source: "typeof first + ' ' + second".to_owned(),
+        })
+        .await
+        .expect("send script");
+        let answer = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => return result,
+                    Ok(ev) => record(&ev),
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no answer to the script");
+        assert_eq!(answer, serde_json::json!("undefined 2"));
+
+        // the first page's parse runs nothing after its script. A late line would show up
+        // here; a slow machine only makes the test wait longer, it cannot fail it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while let Ok(ev) = events.try_recv() {
+            record(&ev);
+        }
+        assert_eq!(logged, [] as [&str; 0]);
 
         engine.shutdown().await.expect("shutdown");
     }

@@ -77,13 +77,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     ///
     /// A script that fails does not stop the parse; the host reports its own errors.
     pub(crate) fn run_script(&mut self, script: NodeId) -> bool {
-        if self.script_host.is_none() || !self.scripting_enabled || self.is_fragment_case {
-            return false;
-        }
-        // the contents of a template belong to a document that runs nothing
-        let in_template =
-            |id: &NodeId| node_tag!(self, *id) == "template" && node_ns!(self, *id) == Some(HTML_NAMESPACE);
-        if self.open_elements.iter().any(in_template) {
+        if self.script_host.is_none() || !self.scripts_run_here() {
             return false;
         }
 
@@ -93,6 +87,18 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         self.script_us += spent.duration();
 
         ran
+    }
+
+    /// Whether a script element the parser has just closed can run at all: scripting is on,
+    /// this is not a fragment, and the element is not in the contents of a template.
+    fn scripts_run_here(&self) -> bool {
+        if !self.scripting_enabled || self.is_fragment_case {
+            return false;
+        }
+        // the contents of a template belong to a document that runs nothing
+        let in_template =
+            |id: &NodeId| node_tag!(self, *id) == "template" && node_ns!(self, *id) == Some(HTML_NAMESPACE);
+        !self.open_elements.iter().any(in_template)
     }
 
     fn run_classic_script(&mut self, script: NodeId) -> bool {
@@ -173,6 +179,36 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 log::debug!("promise job failed: {e}");
             }
         }
+    }
+
+    /// Whether an SVG script blocks the parser, and so waits for the stylesheets before it
+    /// (HTML 4.2.7, "a style sheet that is blocking scripts").
+    ///
+    /// "Prepare the script element" (HTML 4.12.1.1) gives up on an empty script, an empty
+    /// `href`, and a parse that runs nothing, before it can block. Of the types it prepares,
+    /// only a classic script blocks: a module runs after parsing and an import map is
+    /// registered at once. One with
+    /// an `href` blocks only without `async` and `defer`. That part is Gecko's: SVG 2 gives
+    /// the element neither attribute, and Blink ignores `defer` on it.
+    pub(crate) fn svg_script_blocks(&self, script: NodeId) -> bool {
+        if !self.scripts_run_here() {
+            return false;
+        }
+        let attributes = self.document.attributes(script);
+        let attribute = |name: &str| attributes.and_then(|a| a.get(name)).map(String::as_str);
+
+        if !is_classic_script_type(attribute("type"), attribute("language")) {
+            return false;
+        }
+        // `href` wins over `xlink:href`, which is stored under its adjusted name
+        if let Some(file) = attribute("href").or_else(|| attribute("xlink href")) {
+            return !file.is_empty() && attribute("async").is_none() && attribute("defer").is_none();
+        }
+
+        self.document
+            .children(script)
+            .iter()
+            .any(|&child| self.document.text_value(child).is_some_and(|text| !text.is_empty()))
     }
 
     /// What there is to run for a script element: `None` when it is not a classic script,
@@ -742,6 +778,14 @@ mod script_tests {
                  <script async src=\"/a.js\"></script><script defer src=\"/d2.js\"></script>{LINK}"
             )),
             ["a1()", "sheets", "d1()", "a()", "d2()"]
+        );
+    }
+
+    #[test]
+    fn an_svg_script_runs_after_the_stylesheets_before_it() {
+        assert_eq!(
+            with_late_sheet("<link rel=\"stylesheet\" href=\"/a.css\"><svg><script>go()</script></svg>"),
+            ["sheets", "go()"]
         );
     }
 

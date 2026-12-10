@@ -1,0 +1,526 @@
+//! `Realm` on V8: an isolate, its cppgc heap and one context.
+
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gosub_js::{InitError, Realm, RealmOptions};
+
+use crate::js::class::ClassEntry;
+use crate::js::scope::V8Scope;
+use crate::js::V8;
+use crate::v8::HeapLimit;
+use crate::{V8Engine, V8Terminator};
+
+static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The realm whose scope is open on this thread, if any.
+    static OPEN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A realm: one isolate with its own heap, limits and termination, and one context in it.
+/// Made with [`Realm::new`] after [`Runtime::init`](gosub_js::Runtime::init).
+pub struct V8Realm {
+    // dropped before the isolate
+    context: v8::Global<v8::Context>,
+    // The context's microtask queue, its own so that it can be dropped (`drop_jobs`).
+    // Dropped before the isolate, whose heap holds it.
+    jobs: v8::MicrotaskQueueHandle,
+    // Never replaced: the realm's state and handles belong to this one.
+    isolate: v8::OwnedIsolate,
+    id: u64,
+}
+
+/// What the realm's scopes share, in an isolate slot.
+pub(crate) struct RealmState {
+    pub(crate) id: u64,
+    /// How many natives are running, one inside the other.
+    pub(crate) in_callback: Cell<usize>,
+    pub(crate) heap: Option<Rc<HeapLimit>>,
+    /// For each class constructor running, innermost last: its class, its depth, and the
+    /// prototype its first instance takes, until that instance is made.
+    pub(crate) constructing: RefCell<Vec<Constructing>>,
+    /// The classes set up so far, by class id.
+    pub(crate) classes: RefCell<HashMap<TypeId, Rc<ClassEntry>>>,
+    /// The namespace objects, by namespace id. Held for the realm's life: their data is
+    /// handed out for as long as a scope is open (`class::namespace`).
+    pub(crate) namespaces: RefCell<HashMap<TypeId, v8::Global<v8::Object>>>,
+    /// `Reflect.set`, as the realm started with it.
+    pub(crate) reflect_set: v8::Global<v8::Function>,
+    /// `Object.prototype`, as the realm started with it.
+    pub(crate) object_prototype: v8::Global<v8::Value>,
+    /// The `valueOf` of each boxed primitive's prototype, as the realm started with it.
+    pub(crate) value_of: ValueOf,
+}
+
+/// The built-in `valueOf` of `Number.prototype`, `String.prototype`, ... Each gives the
+/// primitive in its internal slot and calls nothing (thisNumberValue and the like).
+pub(crate) struct ValueOf {
+    pub(crate) number: v8::Global<v8::Function>,
+    pub(crate) string: v8::Global<v8::Function>,
+    pub(crate) boolean: v8::Global<v8::Function>,
+    pub(crate) big_int: v8::Global<v8::Function>,
+    pub(crate) symbol: v8::Global<v8::Function>,
+}
+
+/// A class constructor that is running, until its first instance takes new.target's
+/// prototype (`class::new_instance`).
+pub(crate) struct Constructing {
+    pub(crate) class: TypeId,
+    /// `in_callback` inside the constructor's native: a native it calls in turn is deeper.
+    pub(crate) depth: usize,
+    pub(crate) pending: Option<v8::Global<v8::Value>>,
+}
+
+impl RealmState {
+    pub(crate) fn of(isolate: &v8::Isolate) -> Rc<Self> {
+        match isolate.get_slot::<Rc<Self>>() {
+            Some(state) => Rc::clone(state),
+            // a scope of this crate is only ever opened on a realm's isolate
+            None => broken("a scope without a realm"),
+        }
+    }
+}
+
+/// An invariant of this crate does not hold: stop, as V8 does in that case.
+pub(crate) fn broken(what: &str) -> ! {
+    log::error!("gosub_js_v8: {what}");
+    std::process::abort()
+}
+
+/// The thread's claim on an open scope, released when the scope ends.
+struct Open;
+
+impl Open {
+    fn claim(realm: u64) -> Self {
+        OPEN.with(|open| {
+            if open.get().is_some_and(|other| other != realm) {
+                // the handles of both realms would be alive, and nothing in their types
+                // tells them apart
+                broken("a realm was entered while a scope of another realm was open");
+            }
+            open.set(Some(realm));
+        });
+        Self
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.with(|open| open.set(None));
+    }
+}
+
+/// The isolate is the thread's current one while this lives.
+///
+/// Holds V8's pointer to the isolate, not a pointer to the realm's `OwnedIsolate`: the
+/// scopes in `enter` borrow that mutably while this lives.
+struct Entered(v8::UnsafeRawIsolatePtr);
+
+impl Entered {
+    fn new(isolate: &mut v8::Isolate) -> Self {
+        // SAFETY: left again in `drop`, in the reverse order of entering
+        unsafe { isolate.enter() };
+        // SAFETY: only turned back into an `Isolate` in `drop`, while the isolate lives
+        Self(unsafe { isolate.as_raw_isolate_ptr() })
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        // SAFETY: entered in `new`; the isolate outlives this guard, which lives in a
+        // function that borrows the realm
+        unsafe { v8::Isolate::from_raw_isolate_ptr(self.0).exit() }
+    }
+}
+
+impl V8Realm {
+    fn make(options: &RealmOptions) -> Result<Self, InitError> {
+        let Some(platform) = V8Engine::platform() else {
+            return Err(InitError("V8 is not initialized: call `V8::init` first".to_owned()));
+        };
+        // marks and sweeps on this thread, inside engine calls, never concurrently
+        let heap = v8::cppgc::Heap::create(
+            platform,
+            v8::cppgc::HeapCreateParams {
+                marking_support: v8::cppgc::MarkingType::Atomic,
+                sweeping_support: v8::cppgc::SweepingType::Atomic,
+            },
+        );
+        let mut params = v8::CreateParams::default().cpp_heap(heap);
+        if let Some(limit) = options.heap_limit {
+            params = params.heap_limits(0, limit);
+        }
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        // jobs run when the host checkpoints (`Scope::run_jobs`), not when a script returns
+        let jobs = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
+
+        let made = {
+            v8::scope!(let scope, &mut isolate);
+            let options = v8::ContextOptions {
+                microtask_queue: Some(std::ptr::from_ref::<v8::MicrotaskQueue>(&jobs).cast_mut()),
+                ..Default::default()
+            };
+            let context = v8::Context::new(scope, options);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let object_prototype = v8::Object::new(scope).get_prototype(scope);
+            let value_of = value_of(scope);
+            reflect_set(scope)
+                .zip(object_prototype)
+                .zip(value_of)
+                .map(|((f, object_prototype), value_of)| {
+                    (
+                        v8::Global::new(scope, context),
+                        v8::Global::new(scope, f),
+                        v8::Global::new(scope, object_prototype),
+                        value_of,
+                    )
+                })
+        };
+        let Some((context, reflect_set, object_prototype, value_of)) = made else {
+            return Err(InitError("the realm's context could not be set up".to_owned()));
+        };
+
+        // installed once nothing can fail, so the state that owns it outlives the callback
+        let heap = options.heap_limit.map(|_| HeapLimit::install(&mut isolate));
+        let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
+        isolate.set_slot(Rc::new(RealmState {
+            id,
+            in_callback: Cell::new(0),
+            heap,
+            constructing: RefCell::new(Vec::new()),
+            classes: RefCell::new(HashMap::new()),
+            namespaces: RefCell::new(HashMap::new()),
+            reflect_set,
+            object_prototype,
+            value_of,
+        }));
+        // V8 enters an isolate when it is made. Left here, and entered for each use:
+        // another realm on this thread may be used in between.
+        // SAFETY: it is the current isolate, having just been made
+        unsafe { isolate.exit() };
+
+        Ok(Self {
+            context,
+            jobs,
+            isolate,
+            id,
+        })
+    }
+}
+
+fn reflect_set<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, "Reflect")?;
+    let reflect: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+    let key = v8::String::new(scope, "set")?;
+    reflect.get(scope, key.into())?.try_into().ok()
+}
+
+fn value_of(scope: &v8::PinScope<'_, '_>) -> Option<ValueOf> {
+    let global = scope.get_current_context().global(scope);
+    let built_in = |name: &str| -> Option<v8::Global<v8::Function>> {
+        let key = v8::String::new(scope, name)?;
+        let constructor: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
+        let key = v8::String::new(scope, "prototype")?;
+        let prototype: v8::Local<v8::Object> = constructor.get(scope, key.into())?.try_into().ok()?;
+        let key = v8::String::new(scope, "valueOf")?;
+        let f: v8::Local<v8::Function> = prototype.get(scope, key.into())?.try_into().ok()?;
+        Some(v8::Global::new(scope, f))
+    };
+    Some(ValueOf {
+        number: built_in("Number")?,
+        string: built_in("String")?,
+        boolean: built_in("Boolean")?,
+        big_int: built_in("BigInt")?,
+        symbol: built_in("Symbol")?,
+    })
+}
+
+impl Realm<V8> for V8Realm {
+    fn new(options: &RealmOptions) -> Result<Self, InitError> {
+        Self::make(options)
+    }
+
+    fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut V8Scope<'s>) -> T) -> T {
+        let _open = Open::claim(self.id);
+        let _entered = Entered::new(&mut self.isolate);
+        // dropped after the scopes below, also when `f` panics
+        // SAFETY: only turned back into an `Isolate` in `Restore::drop`, while the realm lives
+        let _restore = Restore(unsafe { self.isolate.as_raw_isolate_ptr() });
+
+        v8::scope!(let scope, &mut self.isolate);
+        let context = v8::Local::new(scope, &self.context);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let scope: &mut v8::PinScope<'_, '_> = scope;
+        // SAFETY: the realm's context is entered, and its isolate has the realm's state.
+        f(unsafe { V8Scope::from_pin(scope) })
+    }
+
+    fn terminator(&self) -> V8Terminator {
+        V8Terminator::new(&self.isolate)
+    }
+
+    fn forget_termination(&mut self) {
+        // a heap limit that was hit is put back when `enter` ends, so only the request is left
+        self.isolate.cancel_terminate_execution();
+    }
+
+    fn drop_jobs(&mut self) {
+        let _entered = Entered::new(&mut self.isolate);
+        let jobs = v8::MicrotaskQueue::new(&mut self.isolate, v8::MicrotasksPolicy::Explicit);
+        {
+            v8::scope!(let scope, &mut self.isolate);
+            // not entered: V8 does not swap the queue of an entered context
+            let context = v8::Local::new(scope, &self.context);
+            context.set_microtask_queue(&jobs);
+        }
+        // the old queue goes with its jobs, none of them run
+        self.jobs = jobs;
+    }
+}
+
+/// Puts the heap limit back, when `enter` ends, if a script ran into it. A termination
+/// nothing caught is cleared by V8 when the outermost call returns; the limit it raised to
+/// let the script unwind is not. Holds V8's pointer to the isolate, as [`Entered`] does.
+struct Restore(v8::UnsafeRawIsolatePtr);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        // SAFETY: made in `enter` from the realm's isolate, which outlives this; the scopes
+        // that borrowed it are gone, and no JS is on the stack
+        let isolate = &mut unsafe { v8::Isolate::from_raw_isolate_ptr(self.0) };
+        if let Some(heap) = &RealmState::of(isolate).heap {
+            heap.restore(isolate);
+        }
+    }
+}
+
+impl Drop for V8Realm {
+    fn drop(&mut self) {
+        // An isolate is dropped as the current one, which it leaves itself.
+        // SAFETY: not left again; `OwnedIsolate::drop` exits it
+        unsafe { self.isolate.enter() };
+        if let Some(state) = self.isolate.remove_slot::<Rc<RealmState>>() {
+            // the near-heap-limit callback points into the state
+            if let Some(heap) = &state.heap {
+                heap.uninstall(&mut self.isolate);
+            }
+            drop(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use gosub_js::{
+        Args, Caught, Ended, JsResult, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator, Thrown,
+    };
+
+    use super::{RealmState, V8Realm};
+    use crate::js::V8;
+    use crate::V8Engine;
+
+    const FILL: &str =
+        "(function () { const a = []; for (let i = 0; i < 1024; i++) a.push(new Array(4000).fill(i)); })()";
+
+    fn ended<R: Runtime>(s: &mut R::Scope<'_>, code: &str) -> Option<Ended> {
+        match s.try_catch(|s| s.evaluate(code, &ScriptOrigin::default())) {
+            Err(Caught::Terminated(ended)) => Some(ended),
+            _ => None,
+        }
+    }
+
+    thread_local! {
+        static STOP: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
+        static SEEN: Cell<Option<Ended>> = const { Cell::new(None) };
+    }
+
+    /// Asks for its own end, and passes on what its try-catch saw.
+    fn stop_and_spin<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+        STOP.with(|stop| stop.borrow().as_ref().map(|stop| stop()));
+        SEEN.set(ended::<R>(s, "for (;;) {}"));
+        Err(Thrown::pending())
+    }
+
+    #[test]
+    fn the_heap_limit_is_reached_on_the_realms_thread_only() {
+        // a new function each round, called until Sparkplug compiles it: code is built while
+        // the heap is at V8's smallest limit
+        const COMPILE: &str = "(function () { const a = []; for (let i = 0; ; i++) { \
+            const body = 'for (let k = 0; k < 3; k++) s = (s * 31 + k) | 0;'.repeat(20); \
+            const f = new Function('x', 'let s = x;' + body + 'return s + ' + i); \
+            for (let j = 0; j < 10; j++) f(j); \
+            a.push(new Array(200).fill(i)); \
+        } })()";
+
+        V8Engine::initialize();
+        // realms on several threads at once: with one at a time, a worker's compile lands on the
+        // limit only now and then
+        std::thread::scope(|threads| {
+            for _ in 0..16 {
+                threads.spawn(|| {
+                    let mut realm = V8Realm::new(&RealmOptions {
+                        heap_limit: Some(64 * 1024),
+                    })
+                    .unwrap();
+                    for _ in 0..3 {
+                        assert_eq!(realm.enter(|s| ended::<V8>(s, COMPILE)), Some(Ended::OutOfMemory));
+                    }
+                    let state = RealmState::of(&realm.isolate);
+                    assert_eq!(state.heap.as_ref().unwrap().reached_off_thread(), 0);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn the_heap_limit_is_put_back_where_v8_had_it() {
+        // as for a context (v8/control.rs): the realm's state holds the limit, `enter` puts it back
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let limit = |realm: &mut V8Realm| realm.isolate.get_heap_statistics().heap_size_limit();
+        let applied = limit(&mut realm);
+
+        for _ in 0..3 {
+            let ended = realm.enter(|s| match s.try_catch(|s| s.evaluate(FILL, &ScriptOrigin::default())) {
+                Err(Caught::Terminated(ended)) => Some(ended),
+                _ => None,
+            });
+            assert_eq!(ended, Some(Ended::OutOfMemory));
+            assert_eq!(limit(&mut realm), applied);
+
+            // no try-catch: V8 drops the termination, and only `enter` puts the limit back
+            let (failed, raised) = realm.enter(|s| {
+                let failed = s.evaluate(FILL, &ScriptOrigin::default()).is_err();
+                (failed, s.pin().get_heap_statistics().heap_size_limit() > applied)
+            });
+            assert!(failed);
+            assert!(raised);
+            assert_eq!(limit(&mut realm), applied);
+        }
+    }
+
+    /// Has putting the limit back run into it again (`HeapLimit::reach_on_restore`), or stop
+    /// and say how often it did.
+    fn reach_on_restore(realm: &mut V8Realm, reach: bool) -> usize {
+        let state = RealmState::of(&realm.isolate);
+        let heap = state.heap.as_ref().unwrap();
+        if reach {
+            heap.reach_on_restore(&mut realm.isolate);
+            0
+        } else {
+            heap.stop_reaching_on_restore(&mut realm.isolate)
+        }
+    }
+
+    #[test]
+    fn a_limit_reached_while_it_is_put_back_does_not_end_the_next_script() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let limit = |realm: &mut V8Realm| realm.isolate.get_heap_statistics().heap_size_limit();
+        let applied = limit(&mut realm);
+        let origin = ScriptOrigin::default();
+
+        // put back by the try-catch that saw the script end
+        reach_on_restore(&mut realm, true);
+        let first = realm.enter(|s| ended::<V8>(s, FILL));
+        assert!(reach_on_restore(&mut realm, false) > 0);
+        assert_eq!(first, Some(Ended::OutOfMemory));
+        assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
+        assert_eq!(limit(&mut realm), applied);
+
+        // put back when `enter` ends: no try-catch, V8 dropped the termination
+        reach_on_restore(&mut realm, true);
+        let failed = realm.enter(|s| s.evaluate(FILL, &origin).is_err());
+        assert!(reach_on_restore(&mut realm, false) > 0);
+        assert!(failed);
+        assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
+        assert_eq!(limit(&mut realm), applied);
+
+        // the limit still holds
+        assert_eq!(realm.enter(|s| ended::<V8>(s, FILL)), Some(Ended::OutOfMemory));
+    }
+
+    #[test]
+    fn a_stop_made_before_the_limit_is_put_back_ends_the_next_script() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let terminator = realm.terminator();
+        let origin = ScriptOrigin::default();
+
+        // no try-catch: the limit is put back when `enter` ends, with the stop still pending
+        for reach in [false, true] {
+            if reach {
+                reach_on_restore(&mut realm, true);
+            }
+            realm.enter(|s| {
+                assert!(s.evaluate(FILL, &origin).is_err());
+                assert!(terminator.terminate());
+            });
+            if reach {
+                assert!(reach_on_restore(&mut realm, false) > 0);
+            }
+            assert_eq!(
+                realm.enter(|s| ended::<V8>(s, "1 + 1")),
+                Some(Ended::Requested),
+                "{reach}"
+            );
+            assert!(realm.enter(|s| s.evaluate("1 + 1", &origin).is_ok()));
+        }
+    }
+
+    #[test]
+    fn a_stop_after_a_script_ran_out_of_memory_without_a_try_catch_is_requested() {
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(8 * 1024 * 1024),
+        })
+        .unwrap();
+        let (outermost, in_native, heap) = stop_after_out_of_memory::<V8>(&mut realm);
+        assert_eq!(outermost, Some(Ended::Requested));
+        assert_eq!(in_native, Some(Ended::Requested));
+        assert_eq!(heap, Some(Ended::OutOfMemory));
+    }
+
+    /// Ends a script by the heap and lets V8 drop the termination, then: a stop asked for by
+    /// the host, outermost and in a native, and another script that runs out of memory.
+    fn stop_after_out_of_memory<R: Runtime>(realm: &mut R::Realm) -> (Option<Ended>, Option<Ended>, Option<Ended>) {
+        let terminator = realm.terminator();
+        let stop = terminator.clone();
+        STOP.with(|slot| *slot.borrow_mut() = Some(Box::new(move || stop.terminate())));
+
+        realm.enter(|s| {
+            let origin = ScriptOrigin::default();
+            assert!(s.evaluate(FILL, &origin).is_err());
+            assert!(s.evaluate("1 + 1", &origin).is_ok());
+            terminator.terminate();
+            let outermost = ended::<R>(s, "for (;;) {}");
+
+            assert!(s.evaluate(FILL, &origin).is_err());
+            let f = s.new_function("stopAndSpin", 0, stop_and_spin::<R>).unwrap();
+            let global = s.global();
+            s.set(global, "stopAndSpin", f.into()).unwrap();
+            let _ = ended::<R>(s, "stopAndSpin()");
+            let in_native = SEEN.take();
+
+            assert!(s.evaluate(FILL, &origin).is_err());
+            (outermost, in_native, ended::<R>(s, FILL))
+        })
+    }
+}

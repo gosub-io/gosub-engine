@@ -100,23 +100,19 @@ The transport between the broker and its children: byte channels, length-framed 
 
 See [`javascript.md`](javascript.md) for how these crates stack together. Note: the whole scripting stack is currently **built but not wired** — no page script is executed yet.
 
-### gosub_v8
+### gosub_js_v8
 
 Rust bindings to the V8 JavaScript engine.
 
-### gosub_webexecutor
+### gosub_js_host
 
-JavaScript (and future scripting language) execution runtime. Wraps V8 and provides a consistent interface for running scripts inside a browsing context.
+The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with `console` on its global object, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
 
-### gosub_webinterop
-
-Proc-macro crate. Provides macros for easily exposing Rust functions as JavaScript / Wasm / Lua APIs without hand-writing the binding glue.
-
-### gosub_jsapi
+### gosub_js_api
 
 Implementations of browser Web APIs (console, fetch, DOM, etc.) that are callable from JavaScript inside the engine.
 
-### gosub_domjs
+### gosub_js_rquickjs_dom
 
 Test-only DOM bindings over a small JavaScript engine (QuickJS via `rquickjs`), so that
 web-platform-tests can drive the engine's DOM before real scripting lands. Holds no DOM
@@ -165,10 +161,9 @@ flowchart TD
     vello("gosub_renderer_vello")
     dynamic("gosub_renderer_dynamic")
     engine("gosub_engine ★")
-    v8("gosub_v8")
-    webexec("gosub_webexecutor")
-    webinterop("gosub_webinterop")
-    jsapi("gosub_jsapi")
+    v8("gosub_js_v8")
+    jshost("gosub_js_host")
+    jsapi("gosub_js_api")
     webplatform("gosub_web_platform")
     ipc("gosub_ipc")
     sandbox("gosub_sandbox")
@@ -209,10 +204,11 @@ flowchart TD
     ipc --> engine
     sandbox --> engine
 
-    shared --> webexec
-    webexec --> v8
-    webinterop --> v8
     shared --> jsapi
+    interface --> jshost
+    jsapi --> jshost
+    jshost --> engine
+    v8 --> engine
     interface --> webplatform
 ```
 
