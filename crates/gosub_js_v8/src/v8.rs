@@ -52,16 +52,29 @@ fn exposes_gc(flags: &[String]) -> bool {
         })
 }
 
-/// `flags`, joined with spaces, without the words that set one of `OFF_FLAGS`, on or off.
+/// The flags `initialize_with` sets after the host's flags: `OFF_FLAGS`, and `jitless` and
+/// `single-threaded` when `options` ask for them.
+fn flags_set_after_the_host(options: &V8Options) -> Vec<&'static str> {
+    let mut flags = OFF_FLAGS.to_vec();
+    if options.jitless {
+        flags.push("jitless");
+    }
+    if options.single_threaded {
+        flags.push("single-threaded");
+    }
+    flags
+}
+
+/// `flags`, joined with spaces, without the words that set one of `names`, on or off.
 ///
-/// `initialize_with` turns those off after the host's flags. A host flag that sets one of them
-/// too would be a second command-line setting of it, and under
+/// `initialize_with` sets those after the host's flags. A host flag that sets one of them too
+/// would be a second command-line setting of it, and under
 /// `--flag-processing-mode=abort-on-error` (or `exit-on-error`) V8 ends the process when a
 /// flag is set both on and off. A bool flag never takes the next word as its value, so
 /// dropping such a word leaves the others as they were, unless V8 would have read it as the
 /// value of the flag before it. Given a value (`=`), V8 sets the flag, reports the value
 /// and ends its parse there, so the words after it go too; V8 then prints no such report.
-fn without_off_flags(flags: &[String]) -> String {
+fn without_flags(flags: &[String], names: &[&str]) -> String {
     let flags = flags.join(" ");
     // V8 reads the string up to its first NUL
     let flags = flags.split('\0').next().unwrap_or_default();
@@ -69,7 +82,7 @@ fn without_off_flags(flags: &[String]) -> String {
     // split as V8 does (C `isspace`)
     for word in flags.split(|c: char| c.is_ascii_whitespace() || c == '\x0b') {
         match flag_name(word) {
-            Some((name, _)) if OFF_FLAGS.iter().any(|flag| flag_is(name, flag)) => {
+            Some((name, _)) if names.iter().any(|flag| flag_is(name, flag)) => {
                 if word.contains('=') {
                     break;
                 }
@@ -140,7 +153,7 @@ impl V8Engine {
         V8_INITIALIZED.call_once(|| {
             V8_INITIALIZING.store(true, Ordering::SeqCst);
 
-            let flags = without_off_flags(&options.flags);
+            let flags = without_flags(&options.flags, &flags_set_after_the_host(options));
             if !flags.is_empty() {
                 v8::V8::set_flags_from_string(&flags);
             }
@@ -158,7 +171,7 @@ impl V8Engine {
                 // on its own, so that no flag before it can take it as its value
                 v8::V8::set_flags_from_string("--expose-gc");
             }
-            // after the host's flags, which do not set them (`without_off_flags`)
+            // after the host's flags, which do not set them (`without_flags`)
             let off = OFF_FLAGS.iter().map(|flag| format!("--no-{flag}")).collect::<Vec<_>>();
             v8::V8::set_flags_from_string(&off.join(" "));
 
@@ -208,7 +221,7 @@ impl V8Engine {
 
 #[cfg(test)]
 mod tests {
-    use crate::v8::V8_INITIALIZED;
+    use crate::v8::{V8Options, V8_INITIALIZED};
 
     #[test]
     fn v8_engine_initialization() {
@@ -242,7 +255,10 @@ mod tests {
     #[test]
     fn off_flags_are_taken_out_of_the_host_flags() {
         let without = |flags: &[&str]| {
-            crate::v8::without_off_flags(&flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>())
+            crate::v8::without_flags(
+                &flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>(),
+                crate::v8::OFF_FLAGS,
+            )
         };
         assert_eq!(without(&[]), "");
         assert_eq!(without(&["--concurrent-sparkplug"]), "");
@@ -285,5 +301,35 @@ mod tests {
         assert_eq!(without(&["---concurrent-sparkplug"]), "---concurrent-sparkplug");
         assert_eq!(without(&["concurrent-sparkplug"]), "concurrent-sparkplug");
         assert_eq!(without(&["--No-concurrent-sparkplug"]), "--No-concurrent-sparkplug");
+    }
+
+    #[test]
+    fn jitless_and_single_threaded_are_taken_out_when_the_engine_sets_them() {
+        let without = |jitless: bool, single_threaded: bool, flags: &str| {
+            let options = V8Options {
+                jitless,
+                single_threaded,
+                flags: vec![flags.to_owned()],
+            };
+            crate::v8::without_flags(&options.flags, &crate::v8::flags_set_after_the_host(&options))
+        };
+        let flags = "--no-jitless --nojitless --no_single_threaded -single-threaded --expose-gc";
+        assert_eq!(without(true, true, flags), "--expose-gc");
+        assert_eq!(
+            without(true, false, flags),
+            "--no_single_threaded -single-threaded --expose-gc"
+        );
+        assert_eq!(without(false, true, flags), "--no-jitless --nojitless --expose-gc");
+        assert_eq!(without(false, false, flags), flags);
+        // the off flags go either way
+        assert_eq!(without(false, false, "--concurrent-sparkplug --jitless"), "--jitless");
+        // a value ends V8's parse, as for the off flags
+        assert_eq!(
+            without(true, false, "--expose-gc --jitless=false --no-jitless"),
+            "--expose-gc"
+        );
+        // not these flags
+        let flags = "--wasm-jitless --single-threaded-gc --no-single-threaded-gc";
+        assert_eq!(without(true, true, flags), flags);
     }
 }
