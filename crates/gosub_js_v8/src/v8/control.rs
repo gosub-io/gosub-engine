@@ -12,7 +12,10 @@ pub struct V8Options {
     /// Start no worker threads. Needed where the process may not create threads.
     pub single_threaded: bool,
     /// Further V8 flags, each as it would be given on a command line. Code objects are built
-    /// on the realm's thread whatever these say (`V8Engine::initialize_with`).
+    /// on the realm's thread, and Turboshaft does not unroll JS loops, whatever these say
+    /// (`V8Engine::initialize_with`): the engine drops `--concurrent-sparkplug`,
+    /// `--maglev-build-code-on-background` and `--turboshaft-loop-unrolling`, in any spelling,
+    /// from them and turns all three off.
     pub flags: Vec<String>,
 }
 
@@ -118,8 +121,9 @@ impl HeapLimit {
 /// V8 calls this when the heap is about to exceed its limit, and aborts the process if the
 /// limit is not raised. So end the script and raise the limit to let it unwind - but to at
 /// most twice the limit V8 applied. A script that is still allocating by then takes the
-/// process down. Seen with the JIT on, where an optimized allocation loop can run past the
-/// termination request; not seen jitless.
+/// process down. Seen with the JIT on at V8's smallest heap, where an optimized loop sees the
+/// request only when its interrupt budget runs out (not seen jitless), and for one allocation
+/// larger than what is left.
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, initial_limit: usize) -> usize {
     // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
     // or drops the isolate.
