@@ -117,6 +117,10 @@ pub enum ToRenderer {
         tab: String,
         html: String,
         url: String,
+        /// Which of the tab's documents this is. A new value is a new document, which loads its
+        /// images afresh; the same value renders the same document again and keeps what it
+        /// already decoded.
+        document: u64,
         viewport_width: f64,
         viewport_height: f64,
         /// See [`ToForkServer::RenderPage::dpr`]; a retained page keeps it

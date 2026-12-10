@@ -647,6 +647,25 @@ fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
     );
 }
 
+/// A resident renderer keeps a document's decoded images for that document, not for the tab's
+/// next document at the same URL.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resident_renderer_keeps_images_per_document() {
+    let out = run("renderer-document-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "images per document in the resident renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A resident renderer rasterizes around the viewport, extends on scroll and
 /// evicts what falls far behind - the tile budget, out of process.
 #[cfg(target_os = "linux")]
@@ -965,6 +984,25 @@ fn a_disabled_cache_holds_for_a_renderers_loads() {
     assert!(
         out.status.success(),
         "disabled cache through the renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A renderer process asks for a page's images again on the tab's next load of it, so the HTTP
+/// cache decides, as in process: a disabled cache and a `no-store` image reach the server.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reload_in_a_renderer_loads_its_images_again() {
+    let out = run("engine-renderer-reload-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "a reload through the renderer failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

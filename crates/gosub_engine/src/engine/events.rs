@@ -267,9 +267,6 @@ pub enum TabCommand {
     /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
     /// read from the cache and nothing is revalidated; responses are still stored, as in other
     /// browsers. Holds across navigations until cleared or the tab closes. Off for a new tab.
-    ///
-    /// With a renderer process, a tab that loads the same URL again still shows the images that
-    /// page decoded before, without asking for them: the renderer keeps them per tab and URL.
     SetCacheDisabled {
         disabled: bool,
     },

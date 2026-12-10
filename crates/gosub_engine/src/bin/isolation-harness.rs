@@ -189,6 +189,7 @@ fn main() {
         "render-file" => with_font_backend!(render_file),
         "render-file-locked" => with_font_backend!(render_file_locked),
         "renderer-lifecycle" => with_font_backend!(renderer_lifecycle),
+        "renderer-document-media" => with_font_backend!(renderer_document_media),
         "renderer-scroll-window" => with_font_backend!(renderer_scroll_window),
         "renderer-hover" => with_font_backend!(renderer_hover),
         "renderer-input" => with_font_backend!(renderer_input),
@@ -205,6 +206,7 @@ fn main() {
         "engine-renderer-slow-image" => with_font_backend!(engine_renderer_slow_image),
         "engine-renderer-large-image" => with_font_backend!(engine_renderer_large_image),
         "engine-renderer-cache-disabled" => with_font_backend!(engine_renderer_cache_disabled),
+        "engine-renderer-reload-media" => with_font_backend!(engine_renderer_reload_media),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
         "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
@@ -1856,6 +1858,97 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
                 eprintln!("render after shutdown failed: {e}");
                 return 1;
             }
+        }
+
+        pool.shutdown_all();
+        pool.fork_server().lock().shutdown();
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// A resident renderer keeps the images a document decoded for that document only: rendering
+/// it again asks the broker for nothing, while the tab's next document at the same URL, and
+/// another tab's, ask for them again. What a document the tab has left loaded is let go of.
+fn renderer_document_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_engine::fork_server::client::ForkServer;
+        use gosub_engine::fork_server::pool::RendererPool;
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::tab::TabId;
+        use gosub_engine::zone::ZoneId;
+
+        let server = match ForkServer::spawn() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("could not spawn the fork server: {e}");
+                return 1;
+            }
+        };
+        if !matches!(server.confinement(), ConfinementTier::Full) {
+            eprintln!(
+                "renderer-document-media needs the Full tier, got {:?}",
+                server.confinement()
+            );
+            return 2;
+        }
+        let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None);
+        let zone = ZoneId::new();
+        let (tab_a, tab_b) = (TabId::new(), TabId::new());
+        let loader = HarnessResourceLoader::default();
+        let memory = Default::default();
+        let site = "http://harness.invalid";
+        let html = r#"<html><body><img src="/tile.png" width="64" height="64"></body></html>"#;
+        let asked = || loader.paths.lock().iter().filter(|p| p.ends_with("/tile.png")).count();
+
+        let render = |tab: TabId, document: u64| -> Result<(), String> {
+            let renderer = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
+            let mut renderer = renderer.lock();
+            renderer
+                .navigate_with(
+                    html,
+                    &format!("{site}/index.html"),
+                    &tab.to_string(),
+                    document,
+                    (800.0, 600.0),
+                    (0.0, 0.0),
+                    &loader,
+                    &memory,
+                    None,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+
+        let steps = [
+            ("first document", tab_a, 1, 1),
+            ("the same document again", tab_a, 1, 1),
+            ("the next document at the same URL", tab_a, 2, 2),
+            ("another tab", tab_b, 2, 3),
+            // ids do not come back in the engine; one that does shows the first was let go of
+            ("a document the tab has left", tab_a, 1, 4),
+        ];
+        for (what, tab, document, want) in steps {
+            if let Err(e) = render(tab, document) {
+                eprintln!("{what}: render failed: {e}");
+                return 1;
+            }
+            if asked() != want {
+                eprintln!(
+                    "{what}: the image was asked for {} times in all, not {want} (asked: {:?})",
+                    asked(),
+                    loader.paths.lock()
+                );
+                return 1;
+            }
+            println!("{what}: image asked for {want} times in all");
         }
 
         pool.shutdown_all();
@@ -5959,8 +6052,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                 Ok(asked())
             };
 
-            // A tab apiece: the cache is the zone's, and a resident renderer keeps what a tab's
-            // page decoded for that tab's next load of it, which then asks for nothing.
+            // A tab apiece: the cache is the zone's, so another tab finds the image in it.
             let steps = [
                 ("first load", false, 1),
                 ("another tab, from the cache", false, 1),
@@ -5972,6 +6064,218 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                     Ok(n) => {
                         eprintln!(
                             "{what}: the image was asked for {n} times in all, not {want} (asked: {:?})",
+                            seen.lock()
+                        );
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{what}: {e}");
+                        return 1;
+                    }
+                }
+            }
+
+            engine.close_zone(zone).await;
+            if engine.shutdown().await.is_err() {
+                eprintln!("engine shutdown failed");
+                return 1;
+            }
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
+/// A renderer process loads a page's images again for every document of a tab, as in process:
+/// a reload of the same URL in the same tab asks the broker, so the HTTP cache decides - a fresh
+/// image comes from the cache, also on a hard reload, while a `no-store` image and a tab with its
+/// cache disabled go to the server.
+fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-renderer-reload-media needs a Full-tier font system");
+            return 2;
+        }
+        let Ok((port, seen)) = serve_cacheable() else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async {
+            let mut engine: GosubEngine<TileConfig<F>> = GosubEngine::new(
+                None,
+                Arc::new(NullBackend::new()),
+                Arc::new(DefaultCompositor::default()),
+            );
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                eprintln!("the renderer process did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut resources = engine.subscribe_resource_events();
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let tab = match zone.tab_builder().create().await {
+                Ok(tab) => tab,
+                Err(e) => {
+                    eprintln!("could not create a tab: {e:?}");
+                    return 1;
+                }
+            };
+            let id = tab.tab_id;
+            for command in [
+                TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+                TabCommand::ResumeDrawing { fps: 30 },
+            ] {
+                if tab.send(command).await.is_err() {
+                    eprintln!("could not set the tab up");
+                    return 1;
+                }
+            }
+            let page = format!("http://127.0.0.1:{port}/img");
+            let no_store = format!("http://127.0.0.1:{port}/nsimg");
+            // Sends `commands`, then waits for the page to load, for its renderer to load `image`
+            // through the broker (from the server or from the cache), and for the server to have
+            // been asked for `image` `want` times, or for a while when it should not be asked.
+            let mut step = async |commands: Vec<TabCommand>, image: &str, want: usize| -> Result<usize, String> {
+                // what is left of the step before is not this one's
+                while events.try_recv().is_ok() {}
+                while resources.try_recv().is_ok() {}
+                for command in commands {
+                    tab.send(command).await.map_err(|e| format!("send: {e:?}"))?;
+                }
+                let wait = async {
+                    loop {
+                        if let Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) = events.recv().await
+                        {
+                            if tab_id == id {
+                                return;
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                    .await
+                    .map_err(|_| "the page did not load".to_string())?;
+                let loaded = async {
+                    loop {
+                        match resources.recv().await {
+                            Ok(update) if update.tab_id == id => {
+                                if let ResourceEvent::Finished { url, .. } = &update.event {
+                                    if url.path() == image {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), loaded)
+                    .await
+                    .map_err(|_| "the renderer did not ask for the image".to_string())?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while asked(image) < want && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                // room for a request that should not happen to show up
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(asked(image))
+            };
+
+            let navigate = |url: &str| vec![TabCommand::Navigate { url: url.to_string() }];
+            let steps = [
+                ("first load", navigate(&page), "/i.png", 1),
+                ("same URL again, from the cache", navigate(&page), "/i.png", 1),
+                // skips the cache for the page alone (see `TabCommand::SetCacheDisabled`)
+                (
+                    "hard reload, image from the cache",
+                    vec![TabCommand::Reload { ignore_cache: true }],
+                    "/i.png",
+                    1,
+                ),
+                ("an image not to be stored", navigate(&no_store), "/ns.png", 1),
+                ("same URL again, not stored", navigate(&no_store), "/ns.png", 2),
+                (
+                    "cache disabled, same URL",
+                    vec![
+                        TabCommand::SetCacheDisabled { disabled: true },
+                        TabCommand::Navigate { url: page.clone() },
+                    ],
+                    "/i.png",
+                    2,
+                ),
+                (
+                    "cache disabled, reload",
+                    vec![TabCommand::Reload { ignore_cache: false }],
+                    "/i.png",
+                    3,
+                ),
+            ];
+            for (what, commands, image, want) in steps {
+                match step(commands, image, want).await {
+                    Ok(n) if n == want => println!("{what}: {image} asked for {n} times in all"),
+                    Ok(n) => {
+                        eprintln!(
+                            "{what}: {image} was asked for {n} times in all, not {want} (asked: {:?})",
                             seen.lock()
                         );
                         return 1;
@@ -9271,7 +9575,8 @@ fn oversized() -> i32 {
 }
 
 /// A server that answers every request with a page fresh for ten minutes and counts the
-/// requests by path; `/big` is 4 KiB, `/img` shows the image `/i.png`.
+/// requests by path; `/big` is 4 KiB, `/img` shows the image `/i.png`, and `/nsimg` the image
+/// `/ns.png`, which is `no-store`.
 fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -9292,12 +9597,17 @@ fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>
                     "text/html",
                     b"<html><body><img src=\"/i.png\" width=\"8\" height=\"8\"></body></html>".to_vec(),
                 ),
-                "/i.png" => ("image/png", SAMPLE_PNG.to_vec()),
+                "/nsimg" => (
+                    "text/html",
+                    b"<html><body><img src=\"/ns.png\" width=\"8\" height=\"8\"></body></html>".to_vec(),
+                ),
+                "/i.png" | "/ns.png" => ("image/png", SAMPLE_PNG.to_vec()),
                 _ => ("text/html", b"<html><body>page</body></html>".to_vec()),
             };
+            let cache_control = if path == "/ns.png" { "no-store" } else { "max-age=600" };
             log.lock().push(path);
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());

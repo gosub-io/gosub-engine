@@ -101,6 +101,9 @@ pub struct MediaStore {
     /// reaches the source that makes it, so one document's answer must not be another's.
     /// HTML keeps its list of available images per document for the same reason.
     partition: AtomicU64,
+    /// The cache keys `load_media` filed under each partition, so one document's can be let go
+    /// of (see [`MediaStore::drop_partition`]).
+    partition_keys: RwLock<HashMap<u64, Vec<Sha256Hash>>>,
     /// Hashes of resources currently being fetched in the background (dedupes in-flight requests)
     pending: RwLock<HashSet<Sha256Hash>>,
     /// Set whenever a background fetch lands, so the engine knows a reflow is needed
@@ -225,6 +228,7 @@ impl MediaStore {
             synchronous_fetch: AtomicBool::new(false),
             next_id: AtomicU64::new(FIRST_FREE_IMAGE_ID),
             partition: AtomicU64::new(0),
+            partition_keys: RwLock::new(HashMap::new()),
             default_svg,
             default_image,
             decoders,
@@ -252,13 +256,17 @@ impl MediaStore {
     /// set: per document (see [`MediaStore::partition`]) and per initiator (see
     /// [`MediaInitiator::handoff_key`]).
     fn key(&self, src: &str, initiator: MediaInitiator) -> Sha256Hash {
-        let partition = self.partition.load(Ordering::Relaxed);
+        Self::key_in(self.partition.load(Ordering::Relaxed), src, initiator)
+    }
+
+    fn key_in(partition: u64, src: &str, initiator: MediaInitiator) -> Sha256Hash {
         hash_from_string(&format!("{partition} {}", initiator.handoff_key(src)))
     }
 
     /// Answer for the document `partition` names from here on. A store shared by several
     /// documents (a resident renderer's, across its site's tabs) switches before each one
-    /// lays out; what earlier documents loaded stays until [`MediaStore::trim`] lets it go.
+    /// lays out; what earlier documents loaded stays until [`MediaStore::drop_partition`] or
+    /// [`MediaStore::trim`] lets it go.
     pub fn set_partition(&self, partition: u64) {
         self.partition.store(partition, Ordering::Relaxed);
     }
@@ -269,6 +277,27 @@ impl MediaStore {
     pub fn begin_document(&self) {
         self.partition.fetch_add(1, Ordering::Relaxed);
         self.drop_loaded();
+    }
+
+    /// A document of a shared store is gone for good (a resident renderer's tab moved on to
+    /// another): what was loaded for it goes, as [`MediaStore::begin_document`] has it in a
+    /// tab's store. The other documents keep theirs.
+    pub fn drop_partition(&self, partition: u64) {
+        let Some(keys) = self.partition_keys.write().remove(&partition) else {
+            return;
+        };
+        let ids: HashSet<MediaId> = {
+            let mut cache = self.cache.write();
+            keys.iter()
+                .filter_map(|key| cache.remove(key))
+                .filter(|id| *id != DEFAULT_SVG_ID && *id != DEFAULT_IMAGE_ID)
+                .collect()
+        };
+        // One lock at a time: `enforce_decoded_budget` holds several, in its own order.
+        self.entries.write().retain(|id, _| !ids.contains(id));
+        self.encoded.write().retain(|id, _| !ids.contains(id));
+        self.failed_decodes.write().retain(|id, _| !ids.contains(id));
+        self.recent.lock().last_used.retain(|id, _| !ids.contains(id));
     }
 
     /// Non-blocking media load: cached hits return `Ready`, otherwise a background fetch (deduped
@@ -457,6 +486,7 @@ impl MediaStore {
         let mut cache = self.cache.write();
         entries.retain(|id, _| *id == DEFAULT_SVG_ID || *id == DEFAULT_IMAGE_ID);
         cache.clear();
+        self.partition_keys.write().clear();
         self.encoded.write().clear();
         self.failed_decodes.write().clear();
         *self.recent.lock() = Recency::default();
@@ -508,7 +538,8 @@ impl MediaStore {
     /// Loads `src` into the store, caching by src so repeat calls never reload. Fetch/decode
     /// failures cache the placeholder id, so a dead URL skips the network on later calls.
     pub fn load_media(&self, src: &str, initiator: MediaInitiator) -> anyhow::Result<MediaId> {
-        let h = self.key(src, initiator);
+        let partition = self.partition.load(Ordering::Relaxed);
+        let h = Self::key_in(partition, src, initiator);
         let cache = self.cache.read();
         if let Some(media_id) = cache.get(&h) {
             log::debug!("Loading cached media from path: {}", src);
@@ -528,17 +559,22 @@ impl MediaStore {
                 // Cache the failure as the default image placeholder so the same URL is
                 // never re-fetched in this session (avoids repeated blocking I/O).
                 let fallback_id = DEFAULT_IMAGE_ID;
-                let mut cache = self.cache.write();
-                cache.entry(h).or_insert(fallback_id);
+                self.file(partition, h, fallback_id);
                 return Ok(fallback_id);
             }
         };
 
-        let mut cache = self.cache.write();
-        // Another thread may have inserted while we were loading - don't overwrite
-        cache.entry(h).or_insert(media_id);
+        self.file(partition, h, media_id);
 
         Ok(media_id)
+    }
+
+    /// Cache `media_id` under `key`, unless another thread got there while this one was loading.
+    fn file(&self, partition: u64, key: Sha256Hash, media_id: MediaId) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.cache.write().entry(key) {
+            slot.insert(media_id);
+            self.partition_keys.write().entry(partition).or_default().push(key);
+        }
     }
 
     pub fn load_media_from_data(&self, media_type: MediaType, data: &[u8]) -> anyhow::Result<MediaId> {
@@ -1295,6 +1331,58 @@ mod tests {
             );
             tab.load_media(url, MediaInitiator::Plain).expect("loads");
             assert_eq!(source.asked.lock().len(), 2, "asked again for the new document");
+        });
+    }
+
+    /// A document a shared store will never answer for again lets go of what it loaded, a
+    /// failed load included; the others keep theirs.
+    #[test]
+    fn a_dropped_partition_lets_go_of_its_media() {
+        exclusively(|| {
+            let url = "http://example.test/shared.png";
+            let (shared, source) = wired(Some(encode(ImageFormat::Png)));
+            let (broken, _) = wired(None);
+
+            shared.set_partition(1);
+            let gone = shared.load_media(url, MediaInitiator::Plain).expect("loads");
+            shared.set_partition(2);
+            let kept = shared.load_media(url, MediaInitiator::Plain).expect("loads");
+            assert_eq!(source.asked.lock().len(), 2);
+
+            shared.drop_partition(1);
+            assert!(
+                !shared.entries.read().contains_key(&gone),
+                "the dropped document's image is gone"
+            );
+            assert!(!shared.encoded.read().contains_key(&gone), "and its bytes");
+            assert!(
+                shared.entries.read().contains_key(&kept),
+                "the other document keeps its image"
+            );
+            assert_eq!(
+                shared.cache.read().len(),
+                1,
+                "only the other document's answer is cached"
+            );
+            shared.load_media(url, MediaInitiator::Plain).expect("cached");
+            assert_eq!(source.asked.lock().len(), 2, "the other document is not asked again");
+            assert!(
+                shared.entries.read().contains_key(&DEFAULT_IMAGE_ID),
+                "the placeholder stays"
+            );
+
+            // A failed load costs no bytes, so only a drop lets its answer go.
+            broken.set_partition(1);
+            assert_eq!(
+                broken.load_media(url, MediaInitiator::Plain).ok(),
+                Some(DEFAULT_IMAGE_ID)
+            );
+            broken.drop_partition(1);
+            assert!(broken.cache.read().is_empty(), "the failed load's answer is gone");
+            assert!(
+                broken.entries.read().contains_key(&DEFAULT_IMAGE_ID),
+                "the placeholder stays"
+            );
         });
     }
 
