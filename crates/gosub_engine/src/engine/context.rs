@@ -65,6 +65,7 @@ mod document;
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+mod regions;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
 mod webfont_tests;
@@ -2286,7 +2287,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     fn hit_test_unchecked(&self, vp_x: f64, vp_y: f64, base: Option<&Url>) -> HitTestResponse {
         if let Some(page) = self.active_page() {
-            return page.hit_test_unchecked(vp_x, vp_y, base);
+            let regions = page.hit_regions();
+            return regions
+                .as_ref()
+                .and_then(|regions| regions.at(vp_x, vp_y, page.scroll_xy()))
+                .map_or_else(HitTestResponse::default, |region| describe_region(region, base));
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(region) = self
@@ -3102,6 +3107,22 @@ fn kept_tile(tile: crate::fork_server::client::PageTile) -> (u64, crate::fork_se
             KeptTile::from_header(&header, bytes::Bytes::from_owner(mapping)),
         ),
         PageTile::Reused { header, kept } => (header.content_hash, kept),
+    }
+}
+
+/// What a context menu reads off a region of a page parsed here; URLs resolved against `base`.
+fn describe_region(region: &regions::PageRegion, base: Option<&Url>) -> HitTestResponse {
+    let resolve = |raw: &str| {
+        base.and_then(|b| b.join(raw).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw.to_string())
+    };
+    HitTestResponse {
+        link_url: region.facts.link.as_deref().map(resolve),
+        image_url: region.facts.image.as_deref().map(resolve),
+        text: region.text.as_deref().map(str::to_owned),
+        is_editable: region.facts.editable,
+        ..Default::default()
     }
 }
 
@@ -4593,6 +4614,58 @@ mod tests {
             let hit = ctx.hit_test(50.0, 150.0, None);
             assert_eq!(hit.link_url, None);
             assert_eq!(hit.image_url, None);
+        }
+
+        /// The boxes of one text node, a word each in mixed inline content, share its text: one
+        /// copy, however many words.
+        #[test]
+        fn regions_share_a_text_nodes_text() {
+            let html = r#"<html><body style="margin:0"><p>some <b>bold</b> words and more words</p></body></html>"#;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 500,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let regions = ctx.page().hit_regions().expect("regions");
+
+            let words: Vec<&Arc<str>> = regions
+                .list
+                .iter()
+                .filter_map(|r| r.text.as_ref())
+                .filter(|text| text.starts_with("some"))
+                .collect();
+            assert!(words.len() >= 2, "a box per word: {words:?}");
+            assert!(words.iter().all(|text| Arc::ptr_eq(text, words[0])));
+        }
+
+        /// The nodes under one link share its href: one copy, however many boxes it holds.
+        #[test]
+        fn regions_share_a_links_href() {
+            let html = r#"<html><body style="margin:0">
+                <a href="/target"><span style="display:block">one</span><span style="display:block">two</span></a>
+            </body></html>"#;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 500,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let regions = ctx.page().hit_regions().expect("regions");
+
+            let links: Vec<&Arc<str>> = regions.list.iter().filter_map(|r| r.facts.link.as_ref()).collect();
+            assert!(links.len() >= 2, "{links:?}");
+            assert!(links.iter().all(|link| Arc::ptr_eq(link, links[0])));
         }
 
         /// A context menu acts as the user: a link or image the page could not follow
