@@ -104,6 +104,8 @@ pub struct MediaStore {
     /// The cache keys `load_media` filed under each partition, so one document's can be let go
     /// of (see [`MediaStore::drop_partition`]).
     partition_keys: RwLock<HashMap<u64, Vec<Sha256Hash>>>,
+    /// The cache keys of the raster tiles `svg_raster_tile` made of each SVG, so they go with it.
+    tile_keys: RwLock<HashMap<MediaId, Vec<Sha256Hash>>>,
     /// Hashes of resources currently being fetched in the background (dedupes in-flight requests)
     pending: RwLock<HashSet<Sha256Hash>>,
     /// Set whenever a background fetch lands, so the engine knows a reflow is needed
@@ -229,6 +231,7 @@ impl MediaStore {
             next_id: AtomicU64::new(FIRST_FREE_IMAGE_ID),
             partition: AtomicU64::new(0),
             partition_keys: RwLock::new(HashMap::new()),
+            tile_keys: RwLock::new(HashMap::new()),
             default_svg,
             default_image,
             decoders,
@@ -286,13 +289,21 @@ impl MediaStore {
         let Some(keys) = self.partition_keys.write().remove(&partition) else {
             return;
         };
-        let ids: HashSet<MediaId> = {
+        let mut ids: HashSet<MediaId> = {
             let mut cache = self.cache.write();
             keys.iter()
                 .filter_map(|key| cache.remove(key))
                 .filter(|id| *id != DEFAULT_SVG_ID && *id != DEFAULT_IMAGE_ID)
                 .collect()
         };
+        let tiles: Vec<Sha256Hash> = {
+            let mut tile_keys = self.tile_keys.write();
+            ids.iter().filter_map(|id| tile_keys.remove(id)).flatten().collect()
+        };
+        {
+            let mut cache = self.cache.write();
+            ids.extend(tiles.iter().filter_map(|key| cache.remove(key)));
+        }
         // One lock at a time: `enforce_decoded_budget` holds several, in its own order.
         self.entries.write().retain(|id, _| !ids.contains(id));
         self.encoded.write().retain(|id, _| !ids.contains(id));
@@ -487,6 +498,7 @@ impl MediaStore {
         entries.retain(|id, _| *id == DEFAULT_SVG_ID || *id == DEFAULT_IMAGE_ID);
         cache.clear();
         self.partition_keys.write().clear();
+        self.tile_keys.write().clear();
         self.encoded.write().clear();
         self.failed_decodes.write().clear();
         *self.recent.lock() = Recency::default();
@@ -631,6 +643,7 @@ impl MediaStore {
             .write()
             .insert(media_id, Arc::new(Media::image("gosub://svg-tile", image)));
         self.cache.write().insert(key, media_id);
+        self.tile_keys.write().entry(svg_media_id).or_default().push(key);
         Some(media_id)
     }
 
@@ -1183,6 +1196,35 @@ mod tests {
         let tile = store.get_image(tile_id).expect("tile is an image");
         assert_eq!((tile.image.width(), tile.image.height()), (40, 20));
         assert_eq!((tile.image.intrinsic_width(), tile.image.intrinsic_height()), (40, 20));
+    }
+
+    /// The raster tiles made of an SVG go with the document that loaded the SVG.
+    #[test]
+    fn a_dropped_partition_lets_go_of_its_svg_tiles() {
+        let store = MediaStore::new();
+        let svg = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10' fill='blue'/></svg>";
+        store.set_partition(1);
+        let gone = store.load_media(svg, MediaInitiator::Plain).expect("svg loads");
+        let gone_tile = store.svg_raster_tile(gone, 40, 20).expect("tile renders");
+        store.set_partition(2);
+        let kept = store.load_media(svg, MediaInitiator::Plain).expect("svg loads");
+        let kept_tile = store.svg_raster_tile(kept, 40, 20).expect("tile renders");
+        assert_ne!(gone_tile, kept_tile);
+
+        store.drop_partition(1);
+        assert!(
+            !store.entries.read().contains_key(&gone_tile),
+            "the dropped document's tile is gone"
+        );
+        assert!(
+            store.entries.read().contains_key(&kept_tile),
+            "the other document keeps its tile"
+        );
+        assert_eq!(
+            store.cache.read().len(),
+            2,
+            "only the other document's svg and tile are cached"
+        );
     }
 
     /// A source that records what it was asked for and answers with whatever it was given.
