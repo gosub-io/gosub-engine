@@ -69,6 +69,8 @@ pub(crate) struct Interface {
     pub ty: Path,
     pub name: String,
     pub extends: Option<Path>,
+    /// `prototype = Error`: the [`gosub_js::Intrinsic`] variant the prototype inherits from.
+    pub prototype: Option<Ident>,
     pub data: Option<Type>,
     /// One, or more under different `#[cfg]`s, which clash where both are configured in.
     pub constructors: Vec<Method>,
@@ -207,9 +209,13 @@ pub(crate) struct Ret {
 pub(crate) struct InterfaceArgs {
     name: Option<LitStr>,
     extends: Option<Path>,
+    prototype: Option<Ident>,
     data: Option<Type>,
     empty_prototype: bool,
 }
+
+/// The built-in prototypes `prototype = ...` can name: the variants of `gosub_js::Intrinsic`.
+const INTRINSICS: &[&str] = &["Error"];
 
 pub(crate) fn interface_args(definition: Definition, attr: TokenStream) -> syn::Result<InterfaceArgs> {
     let mut args = InterfaceArgs::default();
@@ -218,6 +224,18 @@ pub(crate) fn interface_args(definition: Definition, attr: TokenStream) -> syn::
             args.name = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("extends") && definition == Definition::Interface {
             args.extends = Some(meta.value()?.parse()?);
+        } else if meta.path.is_ident("prototype") && definition == Definition::Interface {
+            let intrinsic: Ident = meta.value()?.parse()?;
+            if !INTRINSICS.iter().any(|name| intrinsic == name) {
+                let expected = INTRINSICS
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let message = format!("unknown built-in prototype `{intrinsic}`; expected {expected}");
+                return Err(Error::new_spanned(&intrinsic, message));
+            }
+            args.prototype = Some(intrinsic);
         } else if meta.path.is_ident("data") {
             args.data = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("empty_prototype") && definition == Definition::Namespace {
@@ -225,11 +243,19 @@ pub(crate) fn interface_args(definition: Definition, attr: TokenStream) -> syn::
         } else if definition == Definition::Namespace {
             return Err(meta.error("unknown namespace argument; expected `name`, `data` or `empty_prototype`"));
         } else {
-            return Err(meta.error("unknown interface argument; expected `name`, `extends` or `data`"));
+            return Err(meta.error("unknown interface argument; expected `name`, `extends`, `prototype` or `data`"));
         }
         Ok(())
     });
     parser.parse2(attr)?;
+    // WebIDL: an interface that inherits gets its parent's prototype; only one without a
+    // parent names a built-in's
+    if let (Some(_), Some(prototype)) = (&args.extends, &args.prototype) {
+        return Err(Error::new_spanned(
+            prototype,
+            "`prototype` is for an interface without a parent; with `extends` the prototype inherits from the parent's",
+        ));
+    }
     Ok(args)
 }
 
@@ -539,6 +565,7 @@ pub(crate) fn interface(definition: Definition, args: InterfaceArgs, block: &mut
         ty,
         name,
         extends: args.extends,
+        prototype: args.prototype,
         data: args.data,
         constructors,
         members,

@@ -34,7 +34,9 @@ pub mod namespace;
 pub mod native;
 pub mod runtime;
 
-pub use class::{class_info, Class, ClassInfo, Constant, Constructor, IndexedProps, Member, MemberFlags, NamedProps};
+pub use class::{
+    class_info, Class, ClassInfo, Constant, Constructor, IndexedProps, Intrinsic, Member, MemberFlags, NamedProps,
+};
 pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Terminator};
 pub use convert::{FromJs, IntoJs};
 pub use dom_string::DomString;

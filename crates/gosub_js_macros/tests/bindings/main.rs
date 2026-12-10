@@ -14,8 +14,8 @@ use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Class, Constant, Constructor, ErrorKind, JsResult, Member, MemberFlags, Namespace, NativeFn, Runtime,
-    Scope, Traced,
+    class_info, Class, Constant, Constructor, ErrorKind, Intrinsic, JsResult, Member, MemberFlags, Namespace, NativeFn,
+    Runtime, Scope, Traced,
 };
 use gosub_js_macros::{interface, namespace, Trace};
 
@@ -1027,6 +1027,33 @@ fn same_object_keeps_what_a_nested_read_cached() {
     assert!(matches!(inner, Some(Val::Obj(_))));
     assert_eq!(outer, inner);
     assert_eq!(s.call_native(get, probe, &[], false).ok(), inner);
+}
+
+/// An interface whose prototype inherits from `Error.prototype`, as DOMException's does.
+#[derive(Trace)]
+pub struct Failure {
+    reason: String,
+}
+
+#[interface(prototype = Error)]
+impl Failure {
+    #[constructor]
+    fn constructor(reason: String) -> Failure {
+        Failure { reason }
+    }
+
+    #[attribute(readonly)]
+    fn reason(&self) -> String {
+        self.reason.clone()
+    }
+}
+
+#[test]
+fn an_interface_names_the_built_in_prototype_it_inherits_from() {
+    assert_eq!(class_info::<Stub, Failure>().intrinsic_parent, Some(Intrinsic::Error));
+    assert!(class_info::<Stub, Failure>().parent.is_none());
+    assert_eq!(class_info::<Stub, Node>().intrinsic_parent, None);
+    assert_eq!(class_info::<Stub, Element>().intrinsic_parent, None);
 }
 
 /// The data of the namespace `tally`, which is not the namespace type.

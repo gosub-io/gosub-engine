@@ -1,9 +1,10 @@
 //! Native classes: JS objects backed by Rust data, with members on a shared prototype.
 //!
-//! A class is a type implementing [`Class`]: a name, an optional parent, and tables of
-//! members. The engine makes its prototype once per realm, on first use, and defines the
-//! members on it: an instance costs nothing per property. The words follow WebIDL
-//! (attribute, operation, constant), so that the macros can say what the spec says.
+//! A class is a type implementing [`Class`]: a name, an optional parent (a class, or a
+//! built-in prototype such as `Error.prototype`), and tables of members. The engine makes
+//! its prototype once per realm, on first use, and defines the members on it: an instance
+//! costs nothing per property. The words follow WebIDL (attribute, operation, constant), so
+//! that the macros can say what the spec says.
 //!
 //! ```
 //! use gosub_js::{Args, Class, ErrorKind, JsResult, Member, Runtime, Scope, Trace};
@@ -88,6 +89,13 @@ pub trait Class<R: Runtime>: 'static {
     /// class's `Data`; the engine refuses the class otherwise (see the trait docs).
     const PARENT: Option<fn() -> ClassInfo<R>> = None;
 
+    /// The built-in prototype this class's prototype inherits from, for a class without a
+    /// `PARENT`: `Some(Intrinsic::Error)` for DOMException. The engine takes it from the
+    /// realm itself when it sets the class up, never from anything a page can replace. With a
+    /// `PARENT` it is ignored: the prototype inherits from the parent's, as WebIDL's "create
+    /// an interface prototype object" checks inheritance first.
+    const INTRINSIC_PARENT: Option<Intrinsic> = None;
+
     /// What `new C(...)` does. A constructor that makes an instance calls
     /// [`Scope::new_instance`](crate::Scope::new_instance) and returns it.
     const CONSTRUCTOR: Constructor<R> = Constructor::<R>::Illegal;
@@ -114,6 +122,7 @@ pub struct ClassInfo<R: Runtime> {
     pub data: TypeId,
     pub name: &'static str,
     pub parent: Option<fn() -> ClassInfo<R>>,
+    pub intrinsic_parent: Option<Intrinsic>,
     pub constructor: Constructor<R>,
     pub members: &'static [Member<R>],
     pub statics: &'static [Member<R>],
@@ -128,12 +137,21 @@ pub fn class_info<R: Runtime, C: Class<R>>() -> ClassInfo<R> {
         data: TypeId::of::<C::Data>(),
         name: C::NAME,
         parent: C::PARENT,
+        intrinsic_parent: C::INTRINSIC_PARENT,
         constructor: C::CONSTRUCTOR,
         members: C::MEMBERS,
         statics: C::STATICS,
         indexed: C::INDEXED,
         named: C::NAMED,
     }
+}
+
+/// A built-in prototype of the realm that a class's prototype can inherit from
+/// ([`Class::INTRINSIC_PARENT`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intrinsic {
+    /// `%Error.prototype%`.
+    Error,
 }
 
 /// What `new C(...)` does.

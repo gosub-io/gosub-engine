@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use gosub_js::{
     class_info, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs,
-    IndexedProps, IntoJs, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass, ProcessOptions,
-    Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced,
-    TracedList, TracedMap, ValueKind, WellKnownSymbol,
+    IndexedProps, IntoJs, Intrinsic, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass,
+    ProcessOptions, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace,
+    Traced, TracedList, TracedMap, ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -966,6 +966,63 @@ fn check_prototypes<R: Runtime>() {
     });
 }
 
+fn check_intrinsic_parents<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        // before any class is set up, the page hides `Error`; the class still gets the
+        // realm's own prototype
+        eval::<R>(
+            s,
+            "globalThis.original = Error; \
+             Object.defineProperty(globalThis, 'Error', { get() { throw new TypeError('read') } })",
+        );
+        // first use through a subclass instance: the parent is set up on the way
+        let sub = s.new_instance::<SubFaulty>(Count::default()).unwrap();
+        put::<R>(s, "sub", sub.into());
+        let faulty = s.constructor::<Faulty>().unwrap();
+        put::<R>(s, "Faulty", faulty.into());
+        let sub_faulty = s.constructor::<SubFaulty>().unwrap();
+        put::<R>(s, "SubFaulty", sub_faulty.into());
+        let instance = s.new_instance::<Faulty>(Count::default()).unwrap();
+        put::<R>(s, "instance", instance.into());
+        check!(
+            s,
+            "Object.getPrototypeOf(Faulty.prototype) === original.prototype",
+            "Object.getPrototypeOf(SubFaulty.prototype) === Faulty.prototype",
+            "instance instanceof original && instance instanceof Faulty",
+            "sub instanceof original && sub instanceof Faulty && sub instanceof SubFaulty",
+            "Object.getPrototypeOf(Faulty) === Function.prototype",
+            "Object.getPrototypeOf(SubFaulty) === Faulty",
+            "Object.prototype.toString.call(instance) === '[object Faulty]'",
+        );
+        assert!(s.unwrap::<Faulty>(instance).is_some());
+        assert!(s.unwrap::<Faulty>(sub).is_some());
+
+        let torn = s.constructor::<Torn>().unwrap();
+        put::<R>(s, "Torn", torn.into());
+        let base = s.constructor::<Base>().unwrap();
+        put::<R>(s, "Base", base.into());
+        let unrelated = s.constructor::<Unrelated>().unwrap();
+        put::<R>(s, "Unrelated", unrelated.into());
+        check!(
+            s,
+            "Object.getPrototypeOf(Torn.prototype) === Base.prototype",
+            "Object.getPrototypeOf(Base.prototype) === Object.prototype",
+            "Object.getPrototypeOf(Unrelated.prototype) === Object.prototype",
+        );
+    });
+
+    // another realm: its own Error.prototype, the class set up again there
+    realm::<R>().enter(|s| {
+        let faulty = s.constructor::<Faulty>().unwrap();
+        put::<R>(s, "Faulty", faulty.into());
+        check!(
+            s,
+            "Object.getPrototypeOf(Faulty.prototype) === Error.prototype",
+            "(() => { try { throw Reflect.construct(Object, [], Faulty) } catch (x) { return x instanceof Error } })()",
+        );
+    });
+}
+
 fn add<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let a = <f64 as FromJs<'_, R>>::from_js(s, args.get(0))?;
     let b = <f64 as FromJs<'_, R>>::from_js(s, args.get(1))?;
@@ -1531,6 +1588,34 @@ struct Unrelated;
 impl<R: Runtime> Class<R> for Unrelated {
     type Data = Count;
     const NAME: &'static str = "Unrelated";
+}
+
+/// Its prototype inherits from `Error.prototype`, as DOMException's does.
+struct Faulty;
+
+impl<R: Runtime> Class<R> for Faulty {
+    type Data = Count;
+    const NAME: &'static str = "Faulty";
+    const INTRINSIC_PARENT: Option<Intrinsic> = Some(Intrinsic::Error);
+}
+
+/// A subclass of `Faulty`: reaches `Error.prototype` through it.
+struct SubFaulty;
+
+impl<R: Runtime> Class<R> for SubFaulty {
+    type Data = Count;
+    const NAME: &'static str = "SubFaulty";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Faulty>);
+}
+
+/// A parent and a built-in prototype both: the parent wins.
+struct Torn;
+
+impl<R: Runtime> Class<R> for Torn {
+    type Data = Count;
+    const NAME: &'static str = "Torn";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Base>);
+    const INTRINSIC_PARENT: Option<Intrinsic> = Some(Intrinsic::Error);
 }
 
 /// Claims `Base` as its parent but carries other data: refused at setup.
@@ -3913,6 +3998,11 @@ fn objects() {
 #[test]
 fn prototypes() {
     check_prototypes::<V8>();
+}
+
+#[test]
+fn intrinsic_parents() {
+    check_intrinsic_parents::<V8>();
 }
 
 #[test]

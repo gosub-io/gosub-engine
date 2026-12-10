@@ -29,6 +29,12 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                 ::core::option::Option::Some(::gosub_js::class_info::<R, #parent>);
         }
     });
+    let intrinsic_parent = interface.prototype.as_ref().map(|intrinsic| {
+        quote! {
+            const INTRINSIC_PARENT: ::core::option::Option<::gosub_js::Intrinsic> =
+                ::core::option::Option::Some(::gosub_js::Intrinsic::#intrinsic);
+        }
+    });
     // the engine checks this too, at class setup; here it is a compile error. Through
     // PhantomData, which no coercion applies to: a `&T` to `&U` would pass a Deref.
     let same_data = match (&interface.data, &interface.extends) {
@@ -272,6 +278,7 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                 type Data = #data;
                 const NAME: &'static str = #name;
                 #parent
+                #intrinsic_parent
                 #(#constructors)*
                 #members
                 #statics

@@ -54,6 +54,8 @@ pub(crate) struct RealmState {
     pub(crate) reflect_set_prototype_of: v8::Global<v8::Function>,
     /// `Object.prototype`, as the realm started with it.
     pub(crate) object_prototype: v8::Global<v8::Value>,
+    /// `%Error.prototype%`, for a class whose prototype inherits from it.
+    pub(crate) error_prototype: v8::Global<v8::Value>,
     /// The `valueOf` of each boxed primitive's prototype, as the realm started with it.
     pub(crate) value_of: ValueOf,
 }
@@ -170,22 +172,29 @@ impl V8Realm {
             let context = v8::Context::new(scope, options);
             let scope = &mut v8::ContextScope::new(scope, context);
             let object_prototype = v8::Object::new(scope).get_prototype(scope);
+            let error_prototype = error_prototype(scope);
             let set = reflect(scope, "set");
             let set_prototype_of = reflect(scope, "setPrototypeOf");
             let value_of = value_of(scope);
-            set.zip(set_prototype_of).zip(object_prototype).zip(value_of).map(
-                |(((set, set_prototype_of), object_prototype), value_of)| {
-                    (
-                        v8::Global::new(scope, context),
-                        v8::Global::new(scope, set),
-                        v8::Global::new(scope, set_prototype_of),
-                        v8::Global::new(scope, object_prototype),
-                        value_of,
-                    )
-                },
-            )
+            set.zip(set_prototype_of)
+                .zip(object_prototype)
+                .zip(error_prototype)
+                .zip(value_of)
+                .map(
+                    |((((set, set_prototype_of), object_prototype), error_prototype), value_of)| {
+                        (
+                            v8::Global::new(scope, context),
+                            v8::Global::new(scope, set),
+                            v8::Global::new(scope, set_prototype_of),
+                            v8::Global::new(scope, object_prototype),
+                            v8::Global::new(scope, error_prototype),
+                            value_of,
+                        )
+                    },
+                )
         };
-        let Some((context, reflect_set, reflect_set_prototype_of, object_prototype, value_of)) = made else {
+        let Some((context, reflect_set, reflect_set_prototype_of, object_prototype, error_prototype, value_of)) = made
+        else {
             return Err(InitError("the realm's context could not be set up".to_owned()));
         };
 
@@ -202,6 +211,7 @@ impl V8Realm {
             reflect_set,
             reflect_set_prototype_of,
             object_prototype,
+            error_prototype,
             value_of,
         }));
         // V8 enters an isolate when it is made. Left here, and entered for each use:
@@ -216,6 +226,15 @@ impl V8Realm {
             id,
         })
     }
+}
+
+/// `%Error.prototype%` of a new context: the prototype of an error V8 makes, without
+/// reading the global `Error`.
+fn error_prototype<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Value>> {
+    let message = v8::String::empty(scope);
+    v8::Exception::error(scope, message)
+        .to_object(scope)?
+        .get_prototype(scope)
 }
 
 /// `Reflect[name]` of a new context, before any script ran in it.
