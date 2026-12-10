@@ -288,6 +288,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn define(&mut self, _: Handle, _: &str, _: Handle, _: PropertyFlags) -> JsResult<()> {
         unused!()
     }
+    fn set_prototype(&mut self, _: Handle, _: Option<Handle>) -> JsResult<bool> {
+        unused!()
+    }
     fn new_function(&mut self, _: &str, _: u32, _: NativeFn<Mock>) -> JsResult<Handle> {
         unused!()
     }

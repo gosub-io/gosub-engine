@@ -884,6 +884,88 @@ fn check_objects<R: Runtime>() {
     });
 }
 
+fn check_prototypes<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let object = s.new_object().unwrap();
+        put::<R>(s, "obj", object.into());
+        let proto = eval::<R>(s, "globalThis.proto = { inherited: 1 }");
+        let proto = s.as_object(proto).unwrap();
+        assert!(s.set_prototype(object, Some(proto)).unwrap());
+        check!(s, "Object.getPrototypeOf(obj) === proto && obj.inherited === 1");
+        assert!(s.set_prototype(object, None).unwrap());
+        check!(s, "Object.getPrototypeOf(obj) === null && !('toString' in obj)");
+
+        // what a page put on the globals is not called
+        eval::<R>(
+            s,
+            "Object.setPrototypeOf = Reflect.setPrototypeOf = () => { throw new Error('replaced') }; \
+             Object.defineProperty(Object.prototype, '__proto__', { set() { throw new Error('replaced') } })",
+        );
+        assert!(s.set_prototype(object, Some(proto)).unwrap());
+        check!(s, "Object.getPrototypeOf(obj) === proto");
+
+        // refused: false, nothing thrown, nothing changed
+        let other = eval::<R>(s, "globalThis.other = {}");
+        let other = s.as_object(other).unwrap();
+        eval::<R>(s, "Object.preventExtensions(obj)");
+        assert!(
+            !s.set_prototype(object, Some(other)).unwrap(),
+            "a non-extensible object"
+        );
+        assert!(s.set_prototype(object, Some(proto)).unwrap(), "the prototype it has");
+        check!(s, "Object.getPrototypeOf(obj) === proto");
+        let cycle = eval::<R>(s, "globalThis.child = Object.create(other)");
+        let cycle = s.as_object(cycle).unwrap();
+        assert!(!s.set_prototype(other, Some(cycle)).unwrap(), "a cycle");
+        check!(s, "Object.getPrototypeOf(other) === Object.prototype");
+        let object_prototype = eval::<R>(s, "Object.prototype");
+        let object_prototype = s.as_object(object_prototype).unwrap();
+        assert!(
+            !s.set_prototype(object_prototype, Some(other)).unwrap(),
+            "Object.prototype's is immutable"
+        );
+
+        // a proxy's trap runs: its answer, or its exception
+        let refusing = eval::<R>(s, "new Proxy({}, { setPrototypeOf() { return false } })");
+        let refusing = s.as_object(refusing).unwrap();
+        assert!(!s.set_prototype(refusing, Some(other)).unwrap());
+        let seen = eval::<R>(
+            s,
+            "new Proxy({}, { setPrototypeOf(t, p) { globalThis.seen = p; return true } })",
+        );
+        let seen = s.as_object(seen).unwrap();
+        assert!(s.set_prototype(seen, Some(other)).unwrap());
+        check!(s, "globalThis.seen === other");
+        let throwing = eval::<R>(
+            s,
+            "new Proxy({}, { setPrototypeOf() { throw new RangeError('trap') } })",
+        );
+        let throwing = s.as_object(throwing).unwrap();
+        let result = s.try_catch(|s| s.set_prototype(throwing, Some(other)));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError")));
+
+        // a class's prototype chained to a built-in's, as DOMException's is to Error's
+        let constructor = s.constructor::<Unrelated>().unwrap();
+        put::<R>(s, "Unrelated", constructor.into());
+        let prototype = s.get(constructor.into(), "prototype").unwrap();
+        let prototype = s.as_object(prototype).unwrap();
+        let error_prototype = eval::<R>(s, "Error.prototype");
+        let error_prototype = s.as_object(error_prototype).unwrap();
+        assert!(s.set_prototype(prototype, Some(error_prototype)).unwrap());
+        let instance = s.new_instance::<Unrelated>(Count::default()).unwrap();
+        put::<R>(s, "instance", instance.into());
+        check!(
+            s,
+            "instance instanceof Unrelated && instance instanceof Error",
+            "Object.getPrototypeOf(Unrelated.prototype) === Error.prototype",
+        );
+        assert!(
+            s.unwrap::<Unrelated>(instance).is_some(),
+            "still an instance of its class"
+        );
+    });
+}
+
 fn add<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let a = <f64 as FromJs<'_, R>>::from_js(s, args.get(0))?;
     let b = <f64 as FromJs<'_, R>>::from_js(s, args.get(1))?;
@@ -3826,6 +3908,11 @@ fn a_sequence_lets_go_of_each_result() {
 #[test]
 fn objects() {
     check_objects::<V8>();
+}
+
+#[test]
+fn prototypes() {
+    check_prototypes::<V8>();
 }
 
 #[test]

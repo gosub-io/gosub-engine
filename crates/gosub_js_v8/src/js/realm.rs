@@ -50,6 +50,8 @@ pub(crate) struct RealmState {
     pub(crate) namespaces: RefCell<HashMap<TypeId, v8::Global<v8::Object>>>,
     /// `Reflect.set`, as the realm started with it.
     pub(crate) reflect_set: v8::Global<v8::Function>,
+    /// `Reflect.setPrototypeOf`, as the realm started with it.
+    pub(crate) reflect_set_prototype_of: v8::Global<v8::Function>,
     /// `Object.prototype`, as the realm started with it.
     pub(crate) object_prototype: v8::Global<v8::Value>,
     /// The `valueOf` of each boxed primitive's prototype, as the realm started with it.
@@ -168,20 +170,22 @@ impl V8Realm {
             let context = v8::Context::new(scope, options);
             let scope = &mut v8::ContextScope::new(scope, context);
             let object_prototype = v8::Object::new(scope).get_prototype(scope);
+            let set = reflect(scope, "set");
+            let set_prototype_of = reflect(scope, "setPrototypeOf");
             let value_of = value_of(scope);
-            reflect_set(scope)
-                .zip(object_prototype)
-                .zip(value_of)
-                .map(|((f, object_prototype), value_of)| {
+            set.zip(set_prototype_of).zip(object_prototype).zip(value_of).map(
+                |(((set, set_prototype_of), object_prototype), value_of)| {
                     (
                         v8::Global::new(scope, context),
-                        v8::Global::new(scope, f),
+                        v8::Global::new(scope, set),
+                        v8::Global::new(scope, set_prototype_of),
                         v8::Global::new(scope, object_prototype),
                         value_of,
                     )
-                })
+                },
+            )
         };
-        let Some((context, reflect_set, object_prototype, value_of)) = made else {
+        let Some((context, reflect_set, reflect_set_prototype_of, object_prototype, value_of)) = made else {
             return Err(InitError("the realm's context could not be set up".to_owned()));
         };
 
@@ -196,6 +200,7 @@ impl V8Realm {
             classes: RefCell::new(HashMap::new()),
             namespaces: RefCell::new(HashMap::new()),
             reflect_set,
+            reflect_set_prototype_of,
             object_prototype,
             value_of,
         }));
@@ -213,11 +218,12 @@ impl V8Realm {
     }
 }
 
-fn reflect_set<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
+/// `Reflect[name]` of a new context, before any script ran in it.
+fn reflect<'s>(scope: &v8::PinScope<'s, '_>, name: &str) -> Option<v8::Local<'s, v8::Function>> {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "Reflect")?;
     let reflect: v8::Local<v8::Object> = global.get(scope, key.into())?.try_into().ok()?;
-    let key = v8::String::new(scope, "set")?;
+    let key = v8::String::new(scope, name)?;
     reflect.get(scope, key.into())?.try_into().ok()
 }
 

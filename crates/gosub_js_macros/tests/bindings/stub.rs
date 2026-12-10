@@ -453,6 +453,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(())
     }
 
+    fn set_prototype(&mut self, _object: Val, _prototype: Option<Val>) -> JsResult<bool> {
+        Ok(true)
+    }
+
     fn new_function(&mut self, _name: &str, _length: u32, call: NativeFn<Stub>) -> JsResult<Val> {
         Ok(self.push(Object {
             function: Some(call),
