@@ -3,13 +3,15 @@
 
 use std::pin::Pin;
 
+use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
-use gosub_js::{JsResult, Runtime, Scope, Traced};
+use gosub_js::{DomString, JsResult, Runtime, Scope, Traced, ValueKind};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{node_of, read, wrap_opt};
+use crate::realm::{node_of, read, throw_dom_error, wrap, wrap_opt, write};
 use crate::tree::DomTree;
 
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
@@ -37,7 +39,7 @@ impl<R: Runtime> NodeData<R> {
 
 pub struct Node;
 
-// interface Node : EventTarget; no events, mutation or comparison members yet
+// interface Node : EventTarget; no events or comparison members yet
 #[interface(data = NodeData<R>)]
 impl Node {
     #[constant]
@@ -152,15 +154,13 @@ impl Node {
         wrap_opt::<R>(s, sibling)
     }
 
-    /// The data of a text node or comment, `null` for the others. No setter yet: an
-    /// assignment is ignored, or throws in strict mode.
-    #[attribute(readonly)]
+    /// The data of a text node or comment, `null` for the others.
+    #[attribute]
     fn node_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
         read::<R, _>(s, |doc| doc.character_data(this.id).map(str::to_owned))
     }
 
-    /// No setter yet: an assignment is ignored, or throws in strict mode.
-    #[attribute(readonly)]
+    #[attribute]
     fn text_content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
         read::<R, _>(s, |doc| doc.text_content(this.id))
     }
@@ -178,6 +178,110 @@ impl Node {
         let other = node_of::<R>(s, other, "Node.contains: the argument")?;
         read::<R, _>(s, |doc| doc.is_inclusive_ancestor(this.id, other))
     }
+
+    /// Setting it on a text node or comment replaces the data; on any other node it does
+    /// nothing. `null` is the empty string.
+    fn set_node_value<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: Option<DomString>,
+    ) -> JsResult<()> {
+        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        write::<R, _>(s, |doc| {
+            if doc.character_data(this.id).is_some() {
+                doc.set_character_data(this.id, &value);
+            }
+        })
+    }
+
+    /// Setting it replaces an element's children with one text node (none for the empty
+    /// string), and a text node's or comment's data; on a document or doctype it does nothing.
+    fn set_text_content<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: Option<DomString>,
+    ) -> JsResult<()> {
+        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        write::<R, _>(s, |doc| match doc.node_type(this.id) {
+            NodeType::ElementNode | NodeType::ShadowRootNode => doc.replace_all_with_text(this.id, &value),
+            NodeType::TextNode | NodeType::CommentNode => doc.set_character_data(this.id, &value),
+            NodeType::DocumentNode | NodeType::DocTypeNode => {}
+        })
+    }
+
+    #[operation]
+    fn append_child<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        node: R::Object<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        let node = node_of::<R>(s, node, "Node.appendChild: the node")?;
+        mutate::<R>(s, |doc| doc.pre_insert(node, this.id, None))
+    }
+
+    #[operation]
+    fn insert_before<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        node: R::Object<'s>,
+        child: Option<R::Object<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let node = node_of::<R>(s, node, "Node.insertBefore: the node")?;
+        let child = match child {
+            Some(child) => Some(node_of::<R>(s, child, "Node.insertBefore: the child")?),
+            None => None,
+        };
+        mutate::<R>(s, |doc| doc.pre_insert(node, this.id, child))
+    }
+
+    #[operation]
+    fn replace_child<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        node: R::Object<'s>,
+        child: R::Object<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        let node = node_of::<R>(s, node, "Node.replaceChild: the node")?;
+        let child = node_of::<R>(s, child, "Node.replaceChild: the child")?;
+        mutate::<R>(s, |doc| doc.replace_child(child, node, this.id))
+    }
+
+    #[operation]
+    fn remove_child<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        child: R::Object<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        let child = node_of::<R>(s, child, "Node.removeChild: the child")?;
+        mutate::<R>(s, |doc| doc.pre_remove(child, this.id))
+    }
+
+    /// A copy of this node, with its descendants when `subtree`. A document cannot be
+    /// copied here: the copy would have to be a document of its own.
+    #[operation]
+    fn clone_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[optional(default = false)] subtree: bool,
+    ) -> JsResult<R::Object<'s>> {
+        let node_type = read::<R, _>(s, |doc| doc.node_type(this.id))?;
+        match node_type {
+            NodeType::ShadowRootNode => Err(dom_exception::throw::<R>(
+                s,
+                ErrorName::NotSupportedError,
+                "a shadow root cannot be cloned",
+            )),
+            NodeType::DocumentNode => Err(dom_exception::throw::<R>(
+                s,
+                ErrorName::NotSupportedError,
+                "cloning a document is not supported",
+            )),
+            _ => {
+                let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
+                wrap::<R>(s, copy)
+            }
+        }
+    }
 }
 
 /// An element's `tagName`: its local name, in upper case for an HTML element (an HTML
@@ -192,9 +296,14 @@ pub(crate) fn tag_name(doc: &dyn DomTree, id: NodeId) -> String {
 
 pub struct DocumentType;
 
-// interface DocumentType : Node
+// interface DocumentType : Node, with ChildNode
 #[interface(extends = Node)]
 impl DocumentType {
+    #[operation]
+    fn remove<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
+        remove_node::<R>(s, this.id)
+    }
+
     #[attribute(readonly)]
     fn name<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
         read::<R, _>(s, |doc| {
@@ -221,13 +330,21 @@ impl DocumentType {
 
 pub struct CharacterData;
 
-// interface CharacterData : Node, with NonDocumentTypeChildNode
+// interface CharacterData : Node, with NonDocumentTypeChildNode and ChildNode
 #[interface(extends = Node)]
 impl CharacterData {
-    /// No setter yet: an assignment is ignored, or throws in strict mode.
-    #[attribute(readonly)]
+    #[attribute]
     fn data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
         read::<R, _>(s, |doc| doc.character_data(this.id).unwrap_or_default().to_owned())
+    }
+
+    /// `[LegacyNullToEmptyString]`, by hand: `null` is the empty string, not "null".
+    fn set_data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
+        let value = match s.kind(value) {
+            ValueKind::Null => String::new(),
+            _ => s.to_dom_string(value)?.to_string_lossy().into_owned(),
+        };
+        write::<R, _>(s, |doc| doc.set_character_data(this.id, &value))
     }
 
     /// In UTF-16 code units, as a JS string counts them.
@@ -256,6 +373,11 @@ impl CharacterData {
         let sibling = read::<R, _>(s, |doc| doc.next_element_sibling(this.id))?;
         wrap_opt::<R>(s, sibling)
     }
+
+    #[operation]
+    fn remove<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
+        remove_node::<R>(s, this.id)
+    }
 }
 
 pub struct Text;
@@ -269,3 +391,25 @@ pub struct Comment;
 // interface Comment : CharacterData
 #[interface(extends = CharacterData)]
 impl Comment {}
+
+/// Runs a mutation and wraps the node it returns, or throws the `DOMException` it refused
+/// with.
+fn mutate<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    f: impl FnOnce(&mut dyn DomTree) -> Result<NodeId, MutationError>,
+) -> JsResult<R::Object<'s>> {
+    match write::<R, _>(s, f)? {
+        Ok(id) => wrap::<R>(s, id),
+        Err(error) => Err(throw_dom_error::<R>(s, error)),
+    }
+}
+
+/// `ChildNode.remove()`: takes the node out of its parent, if it has one.
+pub(crate) fn remove_node<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
+    write::<R, _>(s, |doc| {
+        if let Some(parent) = doc.parent(id) {
+            // its own parent: nothing to refuse
+            let _ = doc.pre_remove(id, parent);
+        }
+    })
+}

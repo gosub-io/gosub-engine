@@ -3537,6 +3537,7 @@ dependencies = [
  "gosub_html5",
  "gosub_interface",
  "gosub_js",
+ "gosub_js_api",
  "gosub_js_macros",
  "gosub_js_v8",
  "gosub_shared",

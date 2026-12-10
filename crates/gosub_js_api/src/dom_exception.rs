@@ -1,7 +1,13 @@
 //! DOMException as described by <https://webidl.spec.whatwg.org/#idl-DOMException>
 
+mod binding;
+
 use std::error::Error;
 use std::fmt;
+
+use gosub_js_macros::Trace;
+
+pub use binding::{install, throw, DOMException};
 
 /// The WebIDL error names table
 /// (<https://webidl.spec.whatwg.org/#dfn-error-names-table>). A `DomException`
@@ -166,7 +172,7 @@ impl fmt::Display for ErrorName {
 /// An exception as thrown by web platform APIs. Holds a name from the error
 /// names table (or any other string, when constructed from script) and a
 /// human-readable message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Trace)]
 pub struct DomException {
     name: String,
     message: String,

@@ -9,12 +9,14 @@ use std::rc::Rc;
 use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
+use gosub_html5::document::mutation::MutationError;
 use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::NodeType;
 use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
 use gosub_js_dom::DocHandle;
 use gosub_js_v8::V8;
 use gosub_shared::attributes::Attributes;
@@ -361,7 +363,17 @@ fn a_second_install_throws() {
         {
             panic!("first install failed");
         }
-        assert!(s.try_catch(|s| gosub_js_dom::install::<V8>(s, doc)).is_err());
+        assert!(s
+            .try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc)))
+            .is_err());
+        // the duplicate is found before the document is borrowed, so a host holding it does
+        // not change the error
+        let held = doc.borrow_mut();
+        match s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc))) {
+            Err(Caught::Exception { message, .. }) => assert!(message.contains("TypeError"), "{message}"),
+            _ => panic!("a second install with the document held went through"),
+        }
+        drop(held);
     });
 }
 
@@ -521,6 +533,10 @@ impl Counting {
     fn inner(&self) -> &dyn gosub_js_dom::DomTree {
         &self.doc
     }
+
+    fn inner_mut(&mut self) -> &mut dyn gosub_js_dom::DomTree {
+        &mut self.doc
+    }
 }
 
 impl gosub_js_dom::DomTree for Counting {
@@ -563,6 +579,36 @@ impl gosub_js_dom::DomTree for Counting {
     }
     fn is_connected(&self, id: NodeId) -> bool {
         self.inner().is_connected(id)
+    }
+    fn has_node(&self, id: NodeId) -> bool {
+        self.inner().has_node(id)
+    }
+    fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
+        self.inner_mut().pre_insert(node, parent, child)
+    }
+    fn replace_child(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
+        self.inner_mut().replace_child(child, node, parent)
+    }
+    fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
+        self.inner_mut().pre_remove(child, parent)
+    }
+    fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
+        self.inner_mut().replace_all_with_text(parent, data);
+    }
+    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
+        self.inner_mut().create_html_element(local_name)
+    }
+    fn create_text(&mut self, data: &str) -> NodeId {
+        self.inner_mut().create_text(data)
+    }
+    fn create_comment(&mut self, data: &str) -> NodeId {
+        self.inner_mut().create_comment(data)
+    }
+    fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
+        self.inner_mut().clone_node(id, subtree)
+    }
+    fn set_character_data(&mut self, id: NodeId, data: &str) {
+        self.inner_mut().set_character_data(id, data);
     }
 }
 
@@ -619,4 +665,325 @@ fn a_shadow_tree_of_a_detached_host_is_not_connected() {
     let span = gosub_js_dom::DomTree::children(&*doc, shadow)[0];
     assert!(!gosub_js_dom::DomTree::is_connected(&*doc, shadow));
     assert!(!gosub_js_dom::DomTree::is_connected(&*doc, span));
+}
+
+/// The DOMException `script` throws, as `name code`, or `none`.
+const THROWN: &str = "(f) => { try { f(); return 'none'; } catch (e) { \
+    return e instanceof DOMException ? e.name + ' ' + e.code : 'not a DOMException: ' + e; } }";
+
+#[test]
+fn mutations_land_in_the_document() {
+    let doc = parse_impl("<body><p id=target></p></body>");
+    check_doc(
+        Rc::clone(&doc) as DocHandle,
+        &["const p = document.getElementById('target'); \
+           p.appendChild(document.createTextNode('hi')) instanceof Text && p.textContent === 'hi'"],
+    );
+    let doc = doc.borrow();
+    let Some(p) = doc.node_by_named_id("target") else {
+        panic!("no p");
+    };
+    assert_eq!(doc.text_value(doc.children(p)[0]), Some("hi"));
+}
+
+#[test]
+fn append_child_moves_the_node_and_keeps_its_wrapper() {
+    check(
+        "<body><div id=a><i id=x></i><b id=y></b></div><div id=b></div></body>",
+        &[
+            "const a = document.getElementById('a'), b = document.getElementById('b'); \
+             const x = document.getElementById('x'), y = document.getElementById('y'); \
+             const list = a.childNodes; a.appendChild(x) === x",
+            "a.firstChild === y && a.lastChild === x && list.length === 2",
+            "b.appendChild(x) === x && x.parentNode === b && list.length === 1 && a.lastChild === y",
+            "a.insertBefore(x, null) === x && a.lastChild === x",
+            "a.insertBefore(x, x) === x && a.lastChild === x && a.childNodes.length === 2",
+            "a.insertBefore(y, x.nextSibling) === y && a.firstChild === x",
+            "a.insertBefore(x, y) === x && a.firstChild === x && a.lastChild === y",
+            "a.insertBefore(y, a.firstChild) === y && a.firstChild === y",
+            // before itself: it stays where it is
+            "a.insertBefore(y, y) === y && a.firstChild === y && a.lastChild === x",
+        ],
+    );
+}
+
+#[test]
+fn an_insertion_that_would_make_a_cycle_throws_and_leaves_the_tree() {
+    check(
+        "<body><div id=outer><p id=inner></p></div></body>",
+        &[
+            &format!(
+                "const t = {THROWN}; const outer = document.getElementById('outer'); \
+                      const inner = document.getElementById('inner'); \
+                      t(() => inner.appendChild(outer)) === 'HierarchyRequestError 3'"
+            ),
+            "t(() => outer.appendChild(outer)) === 'HierarchyRequestError 3'",
+            "t(() => outer.insertBefore(document.body, inner)) === 'HierarchyRequestError 3'",
+            "outer.parentNode === document.body && inner.parentNode === outer",
+            "t(() => outer.appendChild(inner)) === 'none'",
+        ],
+    );
+}
+
+#[test]
+fn a_child_of_another_parent_is_not_found() {
+    check(
+        "<body><div id=a><i id=x></i></div><div id=b></div></body>",
+        &[
+            &format!(
+                "const t = {THROWN}; const a = document.getElementById('a'), b = document.getElementById('b'); \
+                      const x = document.getElementById('x'); \
+                      t(() => b.insertBefore(document.createElement('p'), x)) === 'NotFoundError 8'"
+            ),
+            "t(() => b.removeChild(x)) === 'NotFoundError 8'",
+            "t(() => b.replaceChild(document.createElement('p'), x)) === 'NotFoundError 8'",
+            "x.parentNode === a && b.childNodes.length === 0",
+        ],
+    );
+}
+
+#[test]
+fn a_document_keeps_one_element_after_one_doctype() {
+    check(
+        "<!DOCTYPE html><html></html>",
+        &[
+            &format!("const t = {THROWN}; const html = document.documentElement, dt = document.doctype; \
+                      t(() => document.appendChild(document.createElement('p'))) === 'HierarchyRequestError 3'"),
+            "t(() => document.appendChild(document.createTextNode('x'))) === 'HierarchyRequestError 3'",
+            "t(() => html.appendChild(dt)) === 'HierarchyRequestError 3'",
+            "t(() => document.body.appendChild(document)) === 'HierarchyRequestError 3'",
+            "t(() => dt.appendChild(document.createElement('p'))) === 'HierarchyRequestError 3'",
+            "t(() => document.createTextNode('a').appendChild(document.createElement('p'))) === 'HierarchyRequestError 3'",
+            // the doctype goes before the element, not after it
+            "document.removeChild(dt) === dt && document.doctype === null",
+            "t(() => document.appendChild(dt)) === 'HierarchyRequestError 3'",
+            "document.insertBefore(dt, html) === dt && document.firstChild === dt",
+            "t(() => document.insertBefore(document.createElement('p'), dt)) === 'HierarchyRequestError 3'",
+            // a comment may go anywhere
+            "document.appendChild(document.createComment('c')) instanceof Comment",
+            // the element can be replaced by an element, the doctype by a doctype
+            "const other = document.createElement('html'); document.replaceChild(other, html) === html \
+             && document.documentElement === other && html.parentNode === null",
+            "document.replaceChild(dt, dt) === dt && document.firstChild === dt",
+            "t(() => document.replaceChild(document.createElement('p'), dt)) === 'HierarchyRequestError 3'",
+            "t(() => document.replaceChild(dt, document.lastChild)) === 'HierarchyRequestError 3'",
+            "(dt.remove(), document.doctype === null && dt.parentNode === null)",
+        ],
+    );
+}
+
+#[test]
+fn replace_child_puts_the_node_where_the_child_was() {
+    check(
+        "<body><div id=a><i id=x></i><b id=y></b><u id=z></u></div></body>",
+        &[
+            "const a = document.getElementById('a'); const [x, y, z] = ['x', 'y', 'z'].map(id => document.getElementById(id)); \
+             a.replaceChild(z, x) === x && x.parentNode === null",
+            "a.firstChild === z && a.lastChild === y && a.childNodes.length === 2",
+            "a.replaceChild(y, y) === y && a.lastChild === y",
+            // the node is the child's next sibling
+            "a.replaceChild(y, z) === z && a.firstChild === y && a.childNodes.length === 1",
+        ],
+    );
+}
+
+#[test]
+fn remove_takes_a_node_out_and_keeps_it_alive() {
+    check(
+        "<body><div id=a>text<!--c--><i id=x>kept</i></div></body>",
+        &[
+            "const a = document.getElementById('a'), x = document.getElementById('x'); x.remove(); \
+             x.parentNode === null && a.childNodes.length === 2 && x.textContent === 'kept'",
+            "x.remove(); x.parentNode === null",
+            "a.lastChild.remove(); a.firstChild.remove(); a.childNodes.length === 0",
+            "a.appendChild(x) === x && a.textContent === 'kept'",
+        ],
+    );
+}
+
+#[test]
+fn removing_the_first_of_two_duplicate_ids_finds_the_second() {
+    assert_eq!(
+        eval(
+            "<div id=a></div><p id=a></p>",
+            "document.getElementById('a').remove(); document.getElementById('a').nodeName",
+        ),
+        "P"
+    );
+}
+
+// Pins a known deviation: DOM 4.4 clones a document into a new Document; here it throws
+// NotSupportedError, as the document has no way to copy itself yet.
+#[test]
+fn clone_node_copies_with_or_without_the_subtree() {
+    check(
+        "<body><div id=a class=k>one<i>two</i></div></body>",
+        &[
+            "const a = document.getElementById('a'); const shallow = a.cloneNode(); \
+             shallow !== a && shallow.nodeName === 'DIV' && shallow.childNodes.length === 0 && shallow.parentNode === null",
+            "const deep = a.cloneNode(true); deep.childNodes.length === 2 && deep.textContent === 'onetwo'",
+            "deep.firstChild !== a.firstChild && deep.lastChild.parentNode === deep",
+            "a.firstChild.cloneNode().data === 'one'",
+            &format!("({THROWN})(() => document.cloneNode()) === 'NotSupportedError 9'"),
+            "document.body.appendChild(deep) === deep && document.body.textContent === 'onetwoonetwo'",
+        ],
+    );
+}
+
+#[test]
+fn a_document_the_host_holds_throws_instead_of_panicking() {
+    let doc = parse_impl("<body><p id=p>x</p></body>");
+    let handle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        let run = |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s.try_catch(|s| {
+            let value = s.evaluate(script, &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(Caught::Exception { message, .. }) => format!("threw {message}"),
+            Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+        };
+
+        let shared = doc.borrow();
+        assert_eq!(run(s, "document.getElementById('p').textContent"), "x");
+        assert!(run(s, "document.body.textContent = 'y'").contains("in use"));
+        drop(shared);
+
+        let held = doc.borrow_mut();
+        assert!(run(s, "document.body.firstChild").contains("in use"));
+        drop(held);
+        run(s, "document.body.textContent = 'y'");
+        assert_eq!(run(s, "document.body.textContent"), "y");
+    });
+}
+
+#[test]
+fn a_clone_copies_the_attributes() {
+    let doc = parse_impl("<body><div id=a class=k title=t>one</div></body>");
+    check_doc(
+        Rc::clone(&doc) as DocHandle,
+        &["const a = document.getElementById('a'); \
+           document.body.appendChild(a.cloneNode()).parentNode === document.body && \
+           document.body.appendChild(a.cloneNode(true)).parentNode === document.body"],
+    );
+    let doc = doc.borrow();
+    let Some(body) = doc.children(doc.children(doc.root())[0]).get(1).copied() else {
+        panic!("no body");
+    };
+    let children = doc.children(body);
+    assert_eq!(children.len(), 3);
+    for &copy in &children[1..] {
+        assert_eq!(doc.attribute(copy, "id"), Some("a"));
+        assert_eq!(doc.attribute(copy, "class"), Some("k"));
+        assert_eq!(doc.attribute(copy, "title"), Some("t"));
+    }
+}
+
+#[test]
+fn setting_text_content_detaches_children_rather_than_freeing_them() {
+    assert_eq!(
+        eval(
+            "<div id=host><span id=kid>keep</span></div>",
+            "const kid = document.getElementById('kid'); \
+             document.getElementById('host').textContent = 'replaced'; \
+             kid.textContent + '|' + document.getElementById('host').textContent",
+        ),
+        "keep|replaced"
+    );
+}
+
+#[test]
+fn text_content_node_value_and_data_set_what_they_read() {
+    check(
+        "<!DOCTYPE html><body><div id=a>one<!--c--><i>two</i></div></body>",
+        &[
+            "const a = document.getElementById('a'); const text = a.firstChild, comment = a.childNodes[1]; \
+             (a.textContent = 'x', a.childNodes.length === 1 && a.firstChild instanceof Text && a.textContent === 'x')",
+            "(a.textContent = '', a.childNodes.length === 0)",
+            "const b = a.appendChild(document.createElement('b')); \
+             (a.textContent = null, b.parentNode === null && a.childNodes.length === 0 && a.textContent === '')",
+            "(text.textContent = 't', text.data === 't')",
+            "(comment.textContent = 'cc', comment.data === 'cc')",
+            "(text.nodeValue = 'nv', text.data === 'nv') && (text.nodeValue = null, text.data === '')",
+            "(comment.data = 'd', comment.nodeValue === 'd') && (comment.data = null, comment.data === '')",
+            "(text.data = undefined, text.data === 'undefined')",
+            "(a.nodeValue = 'ignored', a.nodeValue === null && a.childNodes.length === 0)",
+            "(document.textContent = 'ignored', document.documentElement !== null)",
+            "document.doctype !== null && (document.doctype.textContent = 'x', document.doctype.textContent === null)",
+        ],
+    );
+}
+
+#[test]
+fn create_element_lowercases_and_checks_the_name() {
+    check(
+        "",
+        &[
+            "const e = document.createElement('DiV'); e instanceof HTMLElement && e.localName === 'div' && e.tagName === 'DIV'",
+            "e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.parentNode === null && e.ownerDocument === document",
+            &format!("const t = {THROWN}; ['', '1a', 'a b', 'a>', '-x', 'a/b'].every(n => \
+                      t(() => document.createElement(n)) === 'InvalidCharacterError 5')"),
+            "[':a', '_x', 'a-b', '\\u00e9t\\u00e9', 'a:b.c'].every(n => t(() => document.createElement(n)) === 'none')",
+            "document.createElement('\\u00c9X').localName === '\\u00c9x'",
+            "document.createTextNode('t').data === 't' && document.createComment('c').data === 'c'",
+            "document.createTextNode(null).data === 'null'",
+        ],
+    );
+}
+
+#[test]
+fn dom_exception_is_an_error_with_a_name_and_code() {
+    check(
+        "",
+        &[
+            "const e = new DOMException(); e.name === 'Error' && e.message === '' && e.code === 0",
+            "const n = new DOMException('gone', 'NotFoundError'); n.code === 8 && n.message === 'gone'",
+            "n instanceof Error && Object.getPrototypeOf(DOMException.prototype) === Error.prototype",
+            "String(n) === 'NotFoundError: gone' && DOMException.NOT_FOUND_ERR === 8 && n.HIERARCHY_REQUEST_ERR === 3",
+            "new DOMException('m', 'Custom').code === 0",
+            "try { DOMException(); false } catch (e) { e instanceof TypeError }",
+            "!Object.getOwnPropertyDescriptor(globalThis, 'DOMException').enumerable",
+        ],
+    );
+}
+
+/// The class itself inherits from the realm's own Error.prototype: an exception made before
+/// `install`, or after a page replaced the global `Error`, is still an `Error`.
+#[test]
+fn dom_exception_is_an_error_without_install() {
+    realm().enter(|s| {
+        let made = s.try_catch(|s| {
+            s.evaluate("globalThis.Error = function () {}", &origin())?;
+            let exception =
+                s.new_instance::<DOMException>(DomException::with_name(ErrorName::NotFoundError, "gone"))?;
+            let global = s.global();
+            s.set(global, "e", exception.into())?;
+            let value = s.evaluate(
+                "e instanceof Object.getPrototypeOf(RangeError) && String(e) === 'NotFoundError: gone'",
+                &origin(),
+            )?;
+            Ok(s.to_boolean(value))
+        });
+        match made {
+            Ok(ok) => assert!(ok, "the exception is an Error"),
+            Err(Caught::Exception { message, .. }) => panic!("{message}"),
+            Err(Caught::Terminated(ended)) => panic!("{ended}"),
+        }
+    });
+}
+
+#[test]
+fn a_doctype_alone_can_be_replaced_by_the_element() {
+    check(
+        "<!DOCTYPE html>",
+        &[
+            "const dt = document.doctype; document.removeChild(document.documentElement); \
+             document.childNodes.length === 1",
+            "const html = document.createElement('html'); document.replaceChild(html, dt) === dt",
+            "document.documentElement === html && document.doctype === null",
+        ],
+    );
 }

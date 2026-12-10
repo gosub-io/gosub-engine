@@ -3,8 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
-use gosub_js::{ErrorKind, JsResult, Runtime, Scope, TracedMap};
+use gosub_js::{ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
 
@@ -50,25 +52,56 @@ pub(crate) fn dom<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<&'s DomData<
     }
 }
 
-/// Runs `f` on the realm's document. No script runs while it is borrowed.
+/// Runs `f` on the realm's document. No script runs while it is borrowed. A document the
+/// host holds mutably throws an `Error` rather than panic in the callback.
 pub(crate) fn read<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&dyn DomTree) -> T) -> JsResult<T> {
     let dom = dom::<R>(s)?;
-    let doc = dom.doc.borrow();
-    Ok(f(&*doc))
+    match dom.doc.try_borrow() {
+        Ok(doc) => Ok(f(&*doc)),
+        Err(_) => Err(in_use::<R>(s)),
+    }
+}
+
+/// Runs `f` on the realm's document, to change it. No script runs while it is borrowed. A
+/// document the host holds throws an `Error` rather than panic in the callback.
+pub(crate) fn write<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn DomTree) -> T) -> JsResult<T> {
+    let dom = dom::<R>(s)?;
+    match dom.doc.try_borrow_mut() {
+        Ok(mut doc) => Ok(f(&mut *doc)),
+        Err(_) => Err(in_use::<R>(s)),
+    }
+}
+
+pub(crate) fn in_use<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Thrown {
+    s.throw_error(ErrorKind::Error, "the document is in use by the host")
+}
+
+/// Throws the `DOMException` a refused mutation calls for.
+pub(crate) fn throw_dom_error<'s, R: Runtime>(s: &mut R::Scope<'s>, error: MutationError) -> Thrown {
+    match error {
+        MutationError::HierarchyRequest(message) => {
+            dom_exception::throw::<R>(s, ErrorName::HierarchyRequestError, message)
+        }
+        MutationError::NotFound(message) => dom_exception::throw::<R>(s, ErrorName::NotFoundError, message),
+        MutationError::InvalidCharacter(message) => {
+            dom_exception::throw::<R>(s, ErrorName::InvalidCharacterError, message)
+        }
+    }
 }
 
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type
-/// says.
+/// says. A node the document does not hold has none.
 pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
     let dom = dom::<R>(s)?;
     if let Some(object) = dom.wrappers.load(s, &id).and_then(|wrapper| s.as_object(wrapper)) {
         return Ok(object);
     }
 
-    let (node_type, html) = {
-        let doc = dom.doc.borrow();
-        (doc.node_type(id), doc.is_html_element(id))
-    };
+    let (exists, node_type, html) =
+        read::<R, _>(s, |doc| (doc.has_node(id), doc.node_type(id), doc.is_html_element(id)))?;
+    if !exists {
+        return Err(s.throw_error(ErrorKind::TypeError, "the node is no longer in the document"));
+    }
     let data = NodeData::new(id);
     let wrapper = match node_type {
         NodeType::DocumentNode => s.new_instance::<Document>(data),

@@ -4,13 +4,48 @@ use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
-use crate::realm::{read, wrap_opt};
+use crate::realm::{read, throw_dom_error, wrap, wrap_opt, write};
 
 pub struct Document;
 
 // interface Document : Node, with ParentNode and NonElementParentNode
 #[interface(extends = Node)]
 impl Document {
+    /// An HTML element named `local_name` in ASCII lower case (an HTML document is all there
+    /// is). The options argument is not read.
+    #[operation]
+    fn create_element<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        local_name: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        let local_name = local_name.to_string_lossy();
+        match write::<R, _>(s, |doc| doc.create_html_element(&local_name))? {
+            Ok(element) => wrap::<R>(s, element),
+            Err(error) => Err(throw_dom_error::<R>(s, error)),
+        }
+    }
+
+    #[operation]
+    fn create_text_node<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        data: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        let text = write::<R, _>(s, |doc| doc.create_text(&data.to_string_lossy()))?;
+        wrap::<R>(s, text)
+    }
+
+    #[operation]
+    fn create_comment<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        data: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        let comment = write::<R, _>(s, |doc| doc.create_comment(&data.to_string_lossy()))?;
+        wrap::<R>(s, comment)
+    }
+
     #[attribute(readonly)]
     fn doctype<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let doctype = read::<R, _>(s, |doc| doc.doctype_node())?;

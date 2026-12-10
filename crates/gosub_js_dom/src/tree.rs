@@ -8,13 +8,15 @@
 //! method for.
 
 use gosub_html5::document::document_impl::DocumentImpl;
+use gosub_html5::document::mutation::{self, MutationError};
 use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::node::NodeType;
+use gosub_shared::byte_stream::Location;
 use gosub_shared::node::NodeId;
 
-/// A document, read through node ids.
+/// A document, read and changed through node ids.
 pub trait DomTree {
     /// The document node.
     fn root(&self) -> NodeId;
@@ -39,6 +41,29 @@ pub trait DomTree {
     /// Whether `id`'s shadow-including root is the document (DOM 4.2.2, "connected"): a
     /// node in the shadow tree of a connected host is connected.
     fn is_connected(&self, id: NodeId) -> bool;
+    /// Whether `id` is a node of the document, in the tree or not.
+    fn has_node(&self, id: NodeId) -> bool;
+
+    /// "Pre-insert" `node` into `parent` before `child` (DOM 4.2.3), moving it from where it
+    /// was. Returns `node`.
+    fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError>;
+    /// "Replace" `child` with `node` within `parent` (DOM 4.2.3). Returns `child`.
+    fn replace_child(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, MutationError>;
+    /// "Pre-remove" `child` from `parent` (DOM 4.2.3). The child stays in the document, with
+    /// its subtree. Returns `child`.
+    fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError>;
+    /// "String replace all" (DOM 4.2.3): `parent`'s children make way for one text node with
+    /// `data`, or none when `data` is empty.
+    fn replace_all_with_text(&mut self, parent: NodeId, data: &str);
+    /// "createElement" (DOM 4.5): an HTML element named `local_name` in ASCII lower case, not
+    /// in the tree; refused for a name that is not a valid element local name.
+    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError>;
+    fn create_text(&mut self, data: &str) -> NodeId;
+    fn create_comment(&mut self, data: &str) -> NodeId;
+    /// A copy of `id`, not in the tree: with its descendants when `subtree`.
+    fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
+    /// Replaces a text node's or a comment's data.
+    fn set_character_data(&mut self, id: NodeId, data: &str);
 
     fn is_element(&self, id: NodeId) -> bool {
         self.node_type(id) == NodeType::ElementNode
@@ -206,9 +231,57 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     fn is_connected(&self, id: NodeId) -> bool {
         let mut root = self.tree_root(id);
         // a shadow root is not its host's child: go on from the host
-        while let Some(host) = self.shadow_host(root) {
+        while let Some(host) = Document::shadow_host(self, root) {
             root = self.tree_root(host);
         }
         root == Document::root(self)
+    }
+
+    fn has_node(&self, id: NodeId) -> bool {
+        Document::contains(self, id)
+    }
+
+    fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
+        mutation::pre_insert::<C>(self, node, parent, child)
+    }
+
+    fn replace_child(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
+        mutation::replace::<C>(self, child, node, parent)
+    }
+
+    fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
+        mutation::pre_remove::<C>(self, child, parent)
+    }
+
+    fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
+        mutation::replace_all_with_text::<C>(self, parent, data);
+    }
+
+    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
+        mutation::create_html_element::<C>(self, local_name)
+    }
+
+    fn create_text(&mut self, data: &str) -> NodeId {
+        Document::create_text(self, data, Location::default())
+    }
+
+    fn create_comment(&mut self, data: &str) -> NodeId {
+        Document::create_comment(self, data, Location::default())
+    }
+
+    fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
+        if subtree {
+            Document::clone_node(self, id)
+        } else {
+            self.duplicate_node(id)
+        }
+    }
+
+    fn set_character_data(&mut self, id: NodeId, data: &str) {
+        match Document::node_type(self, id) {
+            NodeType::TextNode => self.set_text_value(id, data),
+            NodeType::CommentNode => self.set_comment_value(id, data),
+            _ => {}
+        }
     }
 }
