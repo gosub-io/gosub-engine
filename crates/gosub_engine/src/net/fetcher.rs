@@ -236,7 +236,7 @@ pub(crate) fn observer_for_request(
         _ => None,
     };
     let observer = match role {
-        Some(role) => SecurityRecorder::wrap(observer, tab_id, role, event_tx),
+        Some(role) => SecurityRecorder::wrap(observer, tab_id, role, kind, event_tx),
         None => observer,
     };
 

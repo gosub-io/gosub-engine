@@ -9,19 +9,22 @@
 //!
 //! The outcome of a failed navigation comes from its [`LoadError`], not from the fetch
 //! events: across the network process `TlsFailed` and `Blocked` arrive as a plain `Failed`.
+//! A subresource blocked as mixed content is read the same way.
 
 use crate::engine::events::EngineEvent;
 use crate::engine::types::{EventChannel, NavigationId};
 use crate::engine::LoadError;
 use crate::net::detail::{CacheOutcome, TlsFailureKind, UpgradeReason};
-use crate::net::emitter::NetObserver;
+use crate::net::emitter::{report_url, NetObserver};
 use crate::net::events::NetEvent;
 use crate::net::protocols::{transport, Transport};
+use crate::net::types::ResourceKind;
 use crate::net::BlockReason;
 use crate::tab::TabId;
 use crate::util::spawn_named;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -46,6 +49,46 @@ pub struct SecurityInfo {
     pub source: ResponseSource,
     /// The document's subresources so far.
     pub subresources: SubresourceSummary,
+    /// Subresources the document asked for in cleartext that were blocked or upgraded as
+    /// mixed content, in the order they were refused or rewritten. Only the first
+    /// [`MAX_MIXED_CONTENT`]; `subresources` counts all of them.
+    ///
+    /// Known gap: a load that sonar joins onto the same request already in flight (from
+    /// another tab, say) gets none of its `SecurityUpgraded`, so an upgrade is listed only for
+    /// the load that started the fetch (GOS-722). Blocks are listed for every load.
+    pub mixed_content: Vec<MixedContentFinding>,
+}
+
+/// The most mixed-content findings a document keeps.
+pub const MAX_MIXED_CONTENT: usize = 256;
+
+/// A subresource the document asked for in cleartext, which was not loaded as asked
+/// (Mixed Content section 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MixedContentFinding {
+    /// The insecure URL, as the hop that was refused or rewritten had it, without
+    /// credentials (see [`report_url`]).
+    pub url: Url,
+    /// What the document loaded it as, which decides between the two outcomes (see
+    /// [`ResourceKind::mixed_content`]): an image or media is upgraded, anything else is
+    /// blocked, an image picked from `srcset` or `<picture>` too (Mixed Content section 4.1).
+    pub kind: ResourceKind,
+    /// What was done with it.
+    pub outcome: MixedContentOutcome,
+}
+
+/// What happened to a mixed-content subresource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MixedContentOutcome {
+    /// Not sent.
+    Blocked,
+    /// Sent over `https` instead, to `to`.
+    Upgraded {
+        /// The URL that was fetched.
+        to: Url,
+    },
 }
 
 /// What happened to a navigation's final hop.
@@ -99,6 +142,10 @@ pub struct SubresourceSummary {
     pub failed_tls: u32,
     /// Distinct hosts among all of the above.
     pub hosts: u32,
+    /// Blocked as mixed content.
+    pub mixed_blocked: u32,
+    /// Upgraded to `https` as mixed content.
+    pub mixed_upgraded: u32,
 }
 
 /// Subresource updates are announced at most this often.
@@ -155,6 +202,7 @@ struct Hop {
     source: ResponseSource,
     subresources: SubresourceSummary,
     hosts: HashSet<String>,
+    mixed_content: Vec<MixedContentFinding>,
     /// A redirect on the way turned the request into a GET: a 301, 302 or 303 does that to
     /// a POST (Fetch 4.4), a 307 or 308 keeps the method.
     as_get: bool,
@@ -195,6 +243,7 @@ impl SecuritySlot {
             upgrade: hop.upgrade,
             source: hop.source,
             subresources: hop.subresources,
+            mixed_content: hop.mixed_content,
         });
         state.hosts = hop.hosts;
         state.committed = Some(nav);
@@ -230,6 +279,7 @@ impl SecuritySlot {
             upgrade: hop.upgrade,
             source: hop.source,
             subresources: SubresourceSummary::default(),
+            mixed_content: Vec::new(),
         });
         state.hosts.clear();
         state.committed = Some(nav);
@@ -305,6 +355,29 @@ impl SecuritySlot {
         true
     }
 
+    /// Add a subresource blocked or upgraded as mixed content to the document of navigation
+    /// `nav`, or to the current document when the request names none; kept with the
+    /// navigation before its commit, as [`count_subresource`](Self::count_subresource) does.
+    /// `true` when what the tab shows changed.
+    fn record_mixed_content(&self, nav: Option<NavigationId>, finding: MixedContentFinding) -> bool {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        if let Some((_, hop)) = state.pending.as_mut().filter(|(id, _)| nav == Some(*id)) {
+            add_finding(&mut hop.subresources, &mut hop.mixed_content, finding);
+            return false;
+        }
+        if nav.is_some() && nav != state.committed {
+            return false;
+        }
+        let Some(current) = state.current.clone() else {
+            return false;
+        };
+        let mut info = (*current).clone();
+        add_finding(&mut info.subresources, &mut info.mixed_content, finding);
+        state.current = Some(Arc::new(info));
+        true
+    }
+
     /// Tell the embedder the summary changed, at most once per [`ANNOUNCE_INTERVAL`]; a change
     /// inside the interval is announced when it ends. Without a `runtime` to wait on, every
     /// change is announced at once.
@@ -359,6 +432,17 @@ fn tally(summary: &mut SubresourceSummary, hosts: &mut HashSet<String>, url: &Ur
     true
 }
 
+/// Count `finding` into `summary` and keep it in `list` while there is room.
+fn add_finding(summary: &mut SubresourceSummary, list: &mut Vec<MixedContentFinding>, finding: MixedContentFinding) {
+    match finding.outcome {
+        MixedContentOutcome::Blocked => summary.mixed_blocked += 1,
+        MixedContentOutcome::Upgraded { .. } => summary.mixed_upgraded += 1,
+    }
+    if list.len() < MAX_MIXED_CONTENT {
+        list.push(finding);
+    }
+}
+
 /// Take navigation `nav`'s hop, or an empty one when it had none (nothing was fetched).
 fn take_hop(state: &mut SlotState, nav: NavigationId) -> Hop {
     match state.pending.take() {
@@ -386,6 +470,13 @@ pub(crate) struct SecurityRecorder {
     inner: Arc<dyn NetObserver + Send + Sync>,
     slot: Arc<SecuritySlot>,
     role: Role,
+    /// What the request loads, for its mixed-content finding.
+    kind: ResourceKind,
+    /// In process a mixed-content block is reported twice, as `Blocked` and then as the
+    /// `Failed` that ends the request; across the network process only the `Failed` arrives.
+    blocked: AtomicBool,
+    /// The hops whose upgrade is listed already.
+    upgraded: Mutex<Vec<Url>>,
     tab_id: TabId,
     event_tx: EventChannel,
     /// The runtime the request was made on. Events can arrive off it, on the network
@@ -394,11 +485,13 @@ pub(crate) struct SecurityRecorder {
 }
 
 impl SecurityRecorder {
-    /// Wrap `inner` for a request of `tab_id`'s; `inner` as it is when the tab is gone.
+    /// Wrap `inner` for a request of `tab_id`'s that loads a `kind`; `inner` as it is when
+    /// the tab is gone.
     pub(crate) fn wrap(
         inner: Arc<dyn NetObserver + Send + Sync>,
         tab_id: TabId,
         role: Role,
+        kind: ResourceKind,
         event_tx: &EventChannel,
     ) -> Arc<dyn NetObserver + Send + Sync> {
         let Some(slot) = SECURITY.get(tab_id) else {
@@ -415,9 +508,63 @@ impl SecurityRecorder {
             inner,
             slot,
             role,
+            kind,
+            blocked: AtomicBool::new(false),
+            upgraded: Mutex::new(Vec::new()),
             tab_id,
             event_tx: event_tx.clone(),
             runtime: Handle::try_current().ok(),
+        })
+    }
+
+    /// The mixed-content finding `ev` reports, if it reports one.
+    fn mixed_content(&self, ev: &NetEvent) -> Option<MixedContentFinding> {
+        use gosub_sonar::net::types::{BlockReason as NetBlockReason, UpgradeReason as NetUpgradeReason};
+        let (url, outcome) = match ev {
+            NetEvent::SecurityUpgraded {
+                from,
+                to,
+                reason: NetUpgradeReason::MixedContent,
+            } => {
+                // A retried request runs its hops again and reports the same upgrade again.
+                // A load joined onto another's fetch never gets here: sonar sends this event
+                // to the load that started the fetch only.
+                let mut upgraded = self.upgraded.lock();
+                if upgraded.contains(from) {
+                    return None;
+                }
+                upgraded.push(from.clone());
+                (
+                    from,
+                    MixedContentOutcome::Upgraded {
+                        to: report_url(to).into_owned(),
+                    },
+                )
+            }
+            NetEvent::Blocked {
+                url,
+                reason: NetBlockReason::MixedContent,
+            } => {
+                self.blocked.store(true, Ordering::Relaxed);
+                (url, MixedContentOutcome::Blocked)
+            }
+            NetEvent::Failed { url, error }
+                if !self.blocked.load(Ordering::Relaxed)
+                    && matches!(
+                        LoadError::from(error),
+                        LoadError::Blocked {
+                            reason: BlockReason::MixedContent
+                        }
+                    ) =>
+            {
+                (url, MixedContentOutcome::Blocked)
+            }
+            _ => return None,
+        };
+        Some(MixedContentFinding {
+            url: report_url(url).into_owned(),
+            kind: self.kind,
+            outcome,
         })
     }
 }
@@ -427,7 +574,11 @@ impl NetObserver for SecurityRecorder {
         match self.role {
             Role::Document(nav) => self.slot.record_hop(nav, &ev),
             Role::Subresource(nav) => {
-                if self.slot.count_subresource(nav, &ev) {
+                let changed = match self.mixed_content(&ev) {
+                    Some(finding) => self.slot.record_mixed_content(nav, finding),
+                    None => self.slot.count_subresource(nav, &ev),
+                };
+                if changed {
                     self.slot.announce(self.tab_id, &self.event_tx, self.runtime.as_ref());
                 }
             }
@@ -446,7 +597,7 @@ mod tests {
     use crate::net::emitter::null_emitter::NullEmitter;
     use gosub_sonar::net::cache::CacheOutcome as NetCacheOutcome;
     use gosub_sonar::net::tls::{TlsError, TlsErrorKind};
-    use gosub_sonar::net::types::UpgradeReason as NetUpgradeReason;
+    use gosub_sonar::net::types::{BlockReason as NetBlockReason, UpgradeReason as NetUpgradeReason};
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -461,7 +612,7 @@ mod tests {
             slot.begin(nav);
         }
         let (event_tx, _) = tokio::sync::broadcast::channel(16);
-        let recorder = SecurityRecorder::wrap(Arc::new(NullEmitter), tab_id, role, &event_tx);
+        let recorder = SecurityRecorder::wrap(Arc::new(NullEmitter), tab_id, role, ResourceKind::Other, &event_tx);
         (tab_id, slot, recorder)
     }
 
@@ -652,6 +803,7 @@ mod tests {
             Arc::new(NullEmitter),
             tab_id,
             Role::Document(nav),
+            ResourceKind::Other,
             &tokio::sync::broadcast::channel(1).0,
         );
         rec.on_event(NetEvent::Cache {
@@ -684,6 +836,7 @@ mod tests {
             Arc::new(NullEmitter),
             tab_id,
             Role::Document(nav),
+            ResourceKind::Other,
             &tokio::sync::broadcast::channel(1).0,
         );
         rec.on_event(NetEvent::SecurityUpgraded {
@@ -730,6 +883,7 @@ mod tests {
             Arc::new(NullEmitter),
             tab_id,
             Role::Document(nav),
+            ResourceKind::Other,
             &tokio::sync::broadcast::channel(1).0,
         );
         rec.on_event(accepted("http://site.test/"));
@@ -798,6 +952,7 @@ mod tests {
             Arc::new(NullEmitter),
             tab_id,
             Role::Subresource(Some(shown)),
+            ResourceKind::Other,
             &tokio::sync::broadcast::channel(1).0,
         );
 
@@ -807,6 +962,7 @@ mod tests {
             Arc::new(NullEmitter),
             tab_id,
             Role::Subresource(Some(nav)),
+            ResourceKind::Other,
             &tokio::sync::broadcast::channel(1).0,
         );
         preload.on_event(finished("https://cdn.test/a.css"));
@@ -849,6 +1005,7 @@ mod tests {
                 Arc::new(NullEmitter),
                 tab_id,
                 Role::Subresource(None),
+                ResourceKind::Other,
                 &tokio::sync::broadcast::channel(1).0,
             )
         };
@@ -873,7 +1030,13 @@ mod tests {
         let slot = Arc::new(SecuritySlot::default());
         SECURITY.register(tab_id, Arc::clone(&slot));
         let (event_tx, mut events) = tokio::sync::broadcast::channel(16);
-        let sub = SecurityRecorder::wrap(Arc::new(NullEmitter), tab_id, Role::Subresource(None), &event_tx);
+        let sub = SecurityRecorder::wrap(
+            Arc::new(NullEmitter),
+            tab_id,
+            Role::Subresource(None),
+            ResourceKind::Other,
+            &event_tx,
+        );
         slot.commit(NavigationId::new(), &url("https://site.test/"));
 
         for _ in 0..5 {
@@ -897,7 +1060,13 @@ mod tests {
         let slot = Arc::new(SecuritySlot::default());
         SECURITY.register(tab_id, Arc::clone(&slot));
         let (event_tx, mut events) = tokio::sync::broadcast::channel(16);
-        let sub = SecurityRecorder::wrap(Arc::new(NullEmitter), tab_id, Role::Subresource(None), &event_tx);
+        let sub = SecurityRecorder::wrap(
+            Arc::new(NullEmitter),
+            tab_id,
+            Role::Subresource(None),
+            ResourceKind::Other,
+            &event_tx,
+        );
         slot.commit(NavigationId::new(), &url("https://site.test/"));
 
         std::thread::spawn(move || {
@@ -921,7 +1090,13 @@ mod tests {
     fn without_a_runtime_every_change_is_announced() {
         let (tab_id, slot, _) = tab(Role::Subresource(None));
         let (event_tx, mut events) = tokio::sync::broadcast::channel(16);
-        let sub = SecurityRecorder::wrap(Arc::new(NullEmitter), tab_id, Role::Subresource(None), &event_tx);
+        let sub = SecurityRecorder::wrap(
+            Arc::new(NullEmitter),
+            tab_id,
+            Role::Subresource(None),
+            ResourceKind::Other,
+            &event_tx,
+        );
         slot.commit(NavigationId::new(), &url("https://site.test/"));
 
         for _ in 0..3 {
@@ -933,12 +1108,404 @@ mod tests {
         SECURITY.remove(tab_id);
     }
 
+    /// A recorder for a `kind` loaded by the tab's page.
+    fn load(tab_id: TabId, kind: ResourceKind) -> Arc<dyn NetObserver + Send + Sync> {
+        SecurityRecorder::wrap(
+            Arc::new(NullEmitter),
+            tab_id,
+            Role::Subresource(None),
+            kind,
+            &tokio::sync::broadcast::channel(16).0,
+        )
+    }
+
+    const SCRIPT: ResourceKind = ResourceKind::Script { blocking: true };
+    const IMAGE: ResourceKind = ResourceKind::Image { imageset: false };
+
+    fn blocked(s: &str, reason: NetBlockReason) -> NetEvent {
+        NetEvent::Blocked { url: url(s), reason }
+    }
+
+    /// The `Failed` that ends a blocked request, in process.
+    fn failed_blocked(s: &str, reason: NetBlockReason) -> NetEvent {
+        NetEvent::Failed {
+            url: url(s),
+            error: anyhow::Error::new(crate::net::types::NetError::Blocked { reason, url: url(s) }),
+        }
+    }
+
+    fn upgraded(from: &str, reason: NetUpgradeReason) -> NetEvent {
+        let from = url(from);
+        let mut to = from.clone();
+        to.set_scheme("https").unwrap();
+        NetEvent::SecurityUpgraded { from, to, reason }
+    }
+
+    fn finding(s: &str, kind: ResourceKind, outcome: MixedContentOutcome) -> MixedContentFinding {
+        MixedContentFinding {
+            url: url(s),
+            kind,
+            outcome,
+        }
+    }
+
+    /// `ev` as the broker gets it from the network process.
+    #[cfg(feature = "process-isolation")]
+    fn across(ev: &NetEvent) -> NetEvent {
+        crate::net::process::protocol::NetEventWire::from_net(ev)
+            .and_then(|wire| wire.into_net(0))
+            .expect("crosses the link")
+    }
+
+    fn retrying(s: &str) -> NetEvent {
+        NetEvent::Retrying {
+            url: url(s),
+            attempt: 1,
+            delay: Duration::from_millis(250),
+            reason: "connect failed".into(),
+        }
+    }
+
+    /// A retry runs the request's hops again, and reports their upgrades again: one finding
+    /// per hop. A later hop upgraded on the way is its own.
+    fn retried_upgrade_is_listed_once(cross: impl Fn(NetEvent) -> NetEvent) {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let image = load(tab_id, IMAGE);
+        for ev in [
+            upgraded("http://img.test/a.png", NetUpgradeReason::MixedContent),
+            retrying("https://img.test/a.png"),
+            upgraded("http://img.test/a.png", NetUpgradeReason::MixedContent),
+            upgraded("http://img.test/b.png", NetUpgradeReason::MixedContent),
+        ] {
+            image.on_event(cross(ev));
+        }
+
+        let info = slot.get().unwrap();
+        let listed: Vec<&str> = info.mixed_content.iter().map(|f| f.url.as_str()).collect();
+        assert_eq!(listed, ["http://img.test/a.png", "http://img.test/b.png"]);
+        assert_eq!(info.subresources.mixed_upgraded, 2);
+        SECURITY.remove(tab_id);
+    }
+
+    #[test]
+    fn a_retried_upgrade_is_listed_once() {
+        retried_upgrade_is_listed_once(|ev| ev);
+    }
+
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_retried_upgrade_through_the_network_process_is_listed_once() {
+        retried_upgrade_is_listed_once(|ev| across(&ev));
+    }
+
+    /// An https load redirected to http is refused at that hop; the finding names the hop,
+    /// not the URL the document asked for. In process the block ends with its `Failed`, across
+    /// the link the block crosses as that `Failed`.
+    fn block_on_a_redirect_hop_names_the_hop(cross: impl Fn(NetEvent) -> NetEvent, end: Option<NetEvent>) {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let script = load(tab_id, SCRIPT);
+        for ev in [
+            accepted("https://cdn.test/a.js"),
+            NetEvent::Redirected {
+                from: url("https://cdn.test/a.js"),
+                to: url("http://cdn.test/moved.js"),
+                status: 302,
+            },
+            blocked("http://cdn.test/moved.js", NetBlockReason::MixedContent),
+        ]
+        .into_iter()
+        .chain(end)
+        {
+            script.on_event(cross(ev));
+        }
+
+        assert_eq!(
+            slot.get().unwrap().mixed_content,
+            vec![finding(
+                "http://cdn.test/moved.js",
+                SCRIPT,
+                MixedContentOutcome::Blocked
+            )]
+        );
+        SECURITY.remove(tab_id);
+    }
+
+    #[test]
+    fn a_block_on_a_redirect_hop_names_the_hop() {
+        let end = failed_blocked("http://cdn.test/moved.js", NetBlockReason::MixedContent);
+        block_on_a_redirect_hop_names_the_hop(|ev| ev, Some(end));
+    }
+
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_block_on_a_redirect_hop_through_the_network_process_names_the_hop() {
+        block_on_a_redirect_hop_names_the_hop(|ev| across(&ev), None);
+    }
+
+    /// Credentials in a URL are left out, as they are from every URL the engine reports.
+    fn finding_carries_no_credentials(cross: impl Fn(NetEvent) -> NetEvent) {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        load(tab_id, SCRIPT).on_event(cross(blocked(
+            "http://alice:hunter2@cdn.test/a.js",
+            NetBlockReason::MixedContent,
+        )));
+        load(tab_id, IMAGE).on_event(cross(upgraded(
+            "http://alice:hunter2@img.test/a.png",
+            NetUpgradeReason::MixedContent,
+        )));
+
+        let info = slot.get().unwrap();
+        assert_eq!(info.mixed_content.len(), 2);
+        for f in &info.mixed_content {
+            let to = match &f.outcome {
+                MixedContentOutcome::Upgraded { to } => Some(to),
+                MixedContentOutcome::Blocked => None,
+            };
+            for u in std::iter::once(&f.url).chain(to) {
+                assert_eq!((u.username(), u.password()), ("", None), "{u}");
+            }
+        }
+        SECURITY.remove(tab_id);
+    }
+
+    #[test]
+    fn a_finding_carries_no_credentials() {
+        finding_carries_no_credentials(|ev| ev);
+    }
+
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn a_finding_through_the_network_process_carries_no_credentials() {
+        finding_carries_no_credentials(|ev| across(&ev));
+    }
+
+    /// In process a block arrives as `Blocked` and then as the `Failed` that ends it: one
+    /// finding, named by the hop that was refused.
+    #[test]
+    fn a_script_blocked_as_mixed_content_is_listed_once() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let script = load(tab_id, SCRIPT);
+        script.on_event(accepted("https://site.test/a.js"));
+        script.on_event(blocked("http://cdn.test/a.js", NetBlockReason::MixedContent));
+        script.on_event(failed_blocked("http://cdn.test/a.js", NetBlockReason::MixedContent));
+
+        let info = slot.get().unwrap();
+        assert_eq!(
+            info.mixed_content,
+            vec![finding("http://cdn.test/a.js", SCRIPT, MixedContentOutcome::Blocked)]
+        );
+        assert_eq!(
+            (info.subresources.mixed_blocked, info.subresources.mixed_upgraded),
+            (1, 0)
+        );
+        SECURITY.remove(tab_id);
+    }
+
+    #[test]
+    fn an_image_upgraded_as_mixed_content_is_listed_with_its_target() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let image = load(tab_id, IMAGE);
+        image.on_event(upgraded("http://img.test/a.png", NetUpgradeReason::MixedContent));
+        image.on_event(finished("https://img.test/a.png"));
+
+        let info = slot.get().unwrap();
+        assert_eq!(
+            info.mixed_content,
+            vec![finding(
+                "http://img.test/a.png",
+                IMAGE,
+                MixedContentOutcome::Upgraded {
+                    to: url("https://img.test/a.png")
+                }
+            )]
+        );
+        assert_eq!(
+            (
+                info.subresources.mixed_blocked,
+                info.subresources.mixed_upgraded,
+                info.subresources.over_tls
+            ),
+            (0, 1, 1)
+        );
+        SECURITY.remove(tab_id);
+    }
+
+    /// Across the network process a block is only the `Failed` that ends the request, and an
+    /// upgrade crosses as itself. Both are listed as they are in process.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn mixed_content_through_the_network_process_is_listed() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let block = across(&blocked("http://cdn.test/a.css", NetBlockReason::MixedContent));
+        assert!(matches!(block, NetEvent::Failed { .. }), "{block:?}");
+        load(tab_id, ResourceKind::Stylesheet).on_event(block);
+        load(tab_id, IMAGE).on_event(across(&upgraded(
+            "http://img.test/a.png",
+            NetUpgradeReason::MixedContent,
+        )));
+
+        assert_eq!(
+            slot.get().unwrap().mixed_content,
+            vec![
+                finding(
+                    "http://cdn.test/a.css",
+                    ResourceKind::Stylesheet,
+                    MixedContentOutcome::Blocked
+                ),
+                finding(
+                    "http://img.test/a.png",
+                    IMAGE,
+                    MixedContentOutcome::Upgraded {
+                        to: url("https://img.test/a.png")
+                    }
+                ),
+            ]
+        );
+        SECURITY.remove(tab_id);
+    }
+
+    /// An HSTS upgrade, a block for another reason and any other failure are not mixed
+    /// content.
+    #[test]
+    fn only_mixed_content_is_listed() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        load(tab_id, IMAGE).on_event(upgraded("http://hsts.test/a.png", NetUpgradeReason::Hsts));
+        let refused = load(tab_id, ResourceKind::Fetch);
+        refused.on_event(blocked("http://other.test/api", NetBlockReason::UrlPolicy));
+        refused.on_event(failed_blocked("http://other.test/api", NetBlockReason::UrlPolicy));
+        load(tab_id, SCRIPT).on_event(failed_blocked("http://other.test/b.js", NetBlockReason::BadPort));
+        load(tab_id, SCRIPT).on_event(NetEvent::Failed {
+            url: url("http://down.test/c.js"),
+            error: anyhow::anyhow!("connection refused"),
+        });
+
+        let info = slot.get().unwrap();
+        assert_eq!(info.mixed_content, Vec::new());
+        assert_eq!(
+            (info.subresources.mixed_blocked, info.subresources.mixed_upgraded),
+            (0, 0)
+        );
+        SECURITY.remove(tab_id);
+    }
+
+    /// What the parse ran into before its document committed is that document's; an older
+    /// navigation's late finding is not, and each document starts from an empty list.
+    #[test]
+    fn mixed_content_goes_with_its_document() {
+        let shown = NavigationId::new();
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(shown, &url("https://old.test/"));
+        let wrap = |nav| {
+            SecurityRecorder::wrap(
+                Arc::new(NullEmitter),
+                tab_id,
+                Role::Subresource(Some(nav)),
+                SCRIPT,
+                &tokio::sync::broadcast::channel(1).0,
+            )
+        };
+        let old = wrap(shown);
+
+        let nav = NavigationId::new();
+        slot.begin(nav);
+        wrap(nav).on_event(blocked("http://cdn.test/early.js", NetBlockReason::MixedContent));
+        assert_eq!(
+            slot.get().unwrap().mixed_content,
+            Vec::new(),
+            "the page still shown is unchanged"
+        );
+
+        let info = slot.commit(nav, &url("https://site.test/"));
+        assert_eq!(
+            info.mixed_content,
+            vec![finding(
+                "http://cdn.test/early.js",
+                SCRIPT,
+                MixedContentOutcome::Blocked
+            )]
+        );
+        assert_eq!(info.subresources.mixed_blocked, 1);
+
+        old.on_event(blocked("http://late.test/old.js", NetBlockReason::MixedContent));
+        assert_eq!(
+            slot.get().unwrap().mixed_content.len(),
+            1,
+            "the old page's late block is not this page's"
+        );
+
+        let info = slot.commit(NavigationId::new(), &url("https://site.test/next"));
+        assert_eq!(info.mixed_content, Vec::new());
+        assert_eq!(info.subresources.mixed_blocked, 0);
+
+        let next = NavigationId::new();
+        slot.begin(next);
+        wrap(next).on_event(blocked("http://cdn.test/early.js", NetBlockReason::MixedContent));
+        let error = LoadError::Connect {
+            message: "refused".into(),
+        };
+        let info = slot.fail(next, &url("https://gone.test/"), &error).unwrap();
+        assert_eq!(info.mixed_content, Vec::new(), "an error page has no subresources");
+        SECURITY.remove(tab_id);
+    }
+
+    /// The list keeps the first findings; the counters keep counting.
+    #[test]
+    fn the_list_is_bounded_and_the_count_is_not() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let script = load(tab_id, SCRIPT);
+        for n in 0..MAX_MIXED_CONTENT + 10 {
+            script.on_event(blocked(
+                &format!("http://cdn.test/{n}.js"),
+                NetBlockReason::MixedContent,
+            ));
+        }
+        let info = slot.get().unwrap();
+        assert_eq!(info.mixed_content.len(), MAX_MIXED_CONTENT);
+        assert_eq!(info.mixed_content[0].url, url("http://cdn.test/0.js"));
+        assert_eq!(info.subresources.mixed_blocked as usize, MAX_MIXED_CONTENT + 10);
+        SECURITY.remove(tab_id);
+    }
+
+    /// A finding in the shown page is announced like any other change.
+    #[test]
+    fn a_finding_is_announced() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        let (event_tx, mut events) = tokio::sync::broadcast::channel(16);
+        let script = SecurityRecorder::wrap(
+            Arc::new(NullEmitter),
+            tab_id,
+            Role::Subresource(None),
+            SCRIPT,
+            &event_tx,
+        );
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        script.on_event(blocked("http://cdn.test/a.js", NetBlockReason::MixedContent));
+        assert!(matches!(events.try_recv(), Ok(EngineEvent::SecurityChanged { .. })));
+        script.on_event(failed_blocked("http://cdn.test/a.js", NetBlockReason::MixedContent));
+        assert!(events.try_recv().is_err(), "the request's end is not a second finding");
+        SECURITY.remove(tab_id);
+    }
+
     /// A request of a tab that is gone is reported as before, and recorded nowhere.
     #[test]
     fn a_closed_tab_gets_no_recorder() {
         let (event_tx, _) = tokio::sync::broadcast::channel(1);
         let inner: Arc<dyn NetObserver + Send + Sync> = Arc::new(NullEmitter);
-        let wrapped = SecurityRecorder::wrap(Arc::clone(&inner), TabId::new(), Role::Subresource(None), &event_tx);
+        let wrapped = SecurityRecorder::wrap(
+            Arc::clone(&inner),
+            TabId::new(),
+            Role::Subresource(None),
+            ResourceKind::Other,
+            &event_tx,
+        );
         assert!(Arc::ptr_eq(&inner, &wrapped));
     }
 }
