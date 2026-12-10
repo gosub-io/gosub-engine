@@ -627,6 +627,16 @@ pub enum ResourceEvent {
         kind: ResourceKind,
         initiator: Initiator,
     },
+    /// The request shares a fetch another request for the same resource already started, and
+    /// sends nothing of its own. Comes right after its `Started`. Of the fetch it gets only
+    /// `Progress` and the end; everything else the fetch reports (`RequestSent`, `Headers`,
+    /// `Cache`, connection timings, redirects) goes to the request that started it.
+    Joined {
+        /// Request this belongs to
+        request_id: RequestId,
+        /// What initiated it
+        reference: RequestReference,
+    },
     /// Resource responded by a redirection to another resource (will trigger a new "Started")
     Redirected {
         request_id: RequestId,
