@@ -9,7 +9,9 @@
 use crate::cookies::Cookie;
 use crate::engine::errors::LoadError;
 use crate::engine::types::{NavigationId, RequestId};
-use crate::net::detail::{AuthChallenge, AuthTarget, CacheOutcome, RequestChange, UpgradeReason};
+use crate::net::detail::{
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+};
 use crate::net::req_ref_tracker::RequestReference;
 #[cfg(feature = "unstable-api")]
 use crate::net::types::Priority;
@@ -734,6 +736,27 @@ pub enum ResourceEvent {
         content_length: Option<u64>,
         content_type: Option<String>,
         headers: Vec<(String, String)>,
+    },
+    /// The HTTP connection a response came over: right after each `Headers` of an `http(s)`
+    /// response, so a redirect chain reports each leg. None for a cache hit, for `file:`,
+    /// `data:` and the schemes the engine fetches itself (gopher, finger, gemini), nor on
+    /// `wasm32`.
+    ///
+    /// Whether the connection was new or reused is not a field: a new one normally reports
+    /// `Connected` before this response's `Headers`, but a CORS preflight's connection is
+    /// reported there too, and a connect that finished can still lose the request to a pooled
+    /// connection that became free.
+    ResponseConnection {
+        /// Request this belongs to
+        request_id: RequestId,
+        /// What initiated it
+        reference: RequestReference,
+        /// URL the response came from
+        url: String,
+        /// HTTP version the response was read with
+        version: HttpVersion,
+        /// The host, the proxy, or unknown
+        peer: ConnectionPeer,
     },
     /// What the HTTP cache did with a hop. A [`CacheOutcome::Hit`] means no request went out:
     /// no `RequestSent` or `Headers` follow it for that hop.

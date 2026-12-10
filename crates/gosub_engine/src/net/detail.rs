@@ -1,5 +1,6 @@
 //! What the network stack did to a request on the way, beyond sending it: the cache, an auth
-//! challenge, an `https` upgrade, a policy that changed the request, a retry, a TLS failure.
+//! challenge, an `https` upgrade, a policy that changed the request, a retry, a TLS failure,
+//! and the connection a response came over.
 //!
 //! The engine's own copies of gosub-sonar's types, carried by the matching
 //! [`ResourceEvent`](crate::engine::events::ResourceEvent) variants and by
@@ -301,6 +302,85 @@ impl Display for TlsFailureKind {
     }
 }
 
+/// The HTTP version a response was read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum HttpVersion {
+    /// HTTP/0.9
+    Http09,
+    /// HTTP/1.0
+    Http10,
+    /// HTTP/1.1
+    Http11,
+    /// HTTP/2
+    Http2,
+    /// HTTP/3
+    Http3,
+    /// A version this build does not know.
+    Other,
+}
+
+impl HttpVersion {
+    /// Map the network layer's version into the engine's vocabulary.
+    pub fn from_net(version: http::Version) -> Self {
+        match version {
+            http::Version::HTTP_09 => Self::Http09,
+            http::Version::HTTP_10 => Self::Http10,
+            http::Version::HTTP_11 => Self::Http11,
+            http::Version::HTTP_2 => Self::Http2,
+            http::Version::HTTP_3 => Self::Http3,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Display for HttpVersion {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Http09 => "HTTP/0.9",
+            Self::Http10 => "HTTP/1.0",
+            Self::Http11 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2",
+            Self::Http3 => "HTTP/3",
+            Self::Other => "another HTTP version",
+        })
+    }
+}
+
+/// The other end of the connection a response was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum ConnectionPeer {
+    /// The host itself: the request was not proxied.
+    Origin(std::net::SocketAddr),
+    /// The proxy (http, https or socks) the request went through. The address is the proxy's
+    /// and says nothing about the host's.
+    Proxy(std::net::SocketAddr),
+    /// The network stack has no address for it, or cannot say whether the request was proxied.
+    Unknown,
+}
+
+impl ConnectionPeer {
+    /// Map the network layer's peer into the engine's vocabulary.
+    pub fn from_net(peer: sonar_types::ConnectionPeer) -> Self {
+        match peer {
+            sonar_types::ConnectionPeer::Origin(addr) => Self::Origin(addr),
+            sonar_types::ConnectionPeer::Proxy(addr) => Self::Proxy(addr),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Display for ConnectionPeer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Origin(addr) => write!(f, "{addr}"),
+            Self::Proxy(addr) => write!(f, "via proxy {addr}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +555,36 @@ mod tests {
                 realm: None,
             }
         );
+    }
+
+    /// Every version `http` names has its own engine version, and reads as it is written.
+    #[test]
+    fn every_http_version_has_its_own_engine_version() {
+        let pairs = [
+            (http::Version::HTTP_09, HttpVersion::Http09, "HTTP/0.9"),
+            (http::Version::HTTP_10, HttpVersion::Http10, "HTTP/1.0"),
+            (http::Version::HTTP_11, HttpVersion::Http11, "HTTP/1.1"),
+            (http::Version::HTTP_2, HttpVersion::Http2, "HTTP/2"),
+            (http::Version::HTTP_3, HttpVersion::Http3, "HTTP/3"),
+        ];
+        for (net, engine, shown) in pairs {
+            assert_eq!(HttpVersion::from_net(net), engine);
+            assert_eq!(engine.to_string(), shown);
+        }
+    }
+
+    /// The address is kept for the host and for the proxy alike; which of the two it is, is
+    /// the case, and a proxy says so when shown.
+    #[test]
+    fn a_peer_keeps_its_address_and_whether_it_is_a_proxy() {
+        use sonar_types::ConnectionPeer as P;
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(ConnectionPeer::from_net(P::Origin(addr)), ConnectionPeer::Origin(addr));
+        assert_eq!(ConnectionPeer::from_net(P::Proxy(addr)), ConnectionPeer::Proxy(addr));
+        assert_eq!(ConnectionPeer::from_net(P::Unknown), ConnectionPeer::Unknown);
+        assert_eq!(ConnectionPeer::Origin(addr).to_string(), "127.0.0.1:8080");
+        assert_eq!(ConnectionPeer::Proxy(addr).to_string(), "via proxy 127.0.0.1:8080");
+        let v6: std::net::SocketAddr = "[::1]:443".parse().unwrap();
+        assert_eq!(ConnectionPeer::Origin(v6).to_string(), "[::1]:443");
     }
 }

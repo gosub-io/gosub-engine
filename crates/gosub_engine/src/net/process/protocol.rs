@@ -602,6 +602,11 @@ pub enum NetEventWire {
         status: u16,
         headers: HeaderList,
     },
+    ResponseConnection {
+        url: String,
+        version: crate::net::detail::HttpVersion,
+        peer: crate::net::detail::ConnectionPeer,
+    },
     Progress {
         received_bytes: u64,
         expected_length: Option<u64>,
@@ -709,6 +714,11 @@ impl NetEventWire {
                 url: url.to_string(),
                 status: *status,
                 headers: without_cookie_values(flatten_headers(headers), http::header::SET_COOKIE),
+            },
+            NetEvent::ResponseConnection { url, version, peer } => Self::ResponseConnection {
+                url: url.to_string(),
+                version: detail::HttpVersion::from_net(*version),
+                peer: detail::ConnectionPeer::from_net(*peer),
             },
             NetEvent::Progress {
                 received_bytes,
@@ -869,6 +879,24 @@ impl NetEventWire {
                 url: url(u)?,
                 status,
                 headers: headers(h),
+            },
+            Self::ResponseConnection { url: u, version, peer } => NetEvent::ResponseConnection {
+                url: url(u)?,
+                version: match version {
+                    detail::HttpVersion::Http09 => http::Version::HTTP_09,
+                    detail::HttpVersion::Http10 => http::Version::HTTP_10,
+                    detail::HttpVersion::Http11 => http::Version::HTTP_11,
+                    detail::HttpVersion::Http2 => http::Version::HTTP_2,
+                    detail::HttpVersion::Http3 => http::Version::HTTP_3,
+                    // Only a child built against another `http` sends a version this
+                    // build has no name for.
+                    detail::HttpVersion::Other => return None,
+                },
+                peer: match peer {
+                    detail::ConnectionPeer::Origin(addr) => types::ConnectionPeer::Origin(addr),
+                    detail::ConnectionPeer::Proxy(addr) => types::ConnectionPeer::Proxy(addr),
+                    detail::ConnectionPeer::Unknown => types::ConnectionPeer::Unknown,
+                },
             },
             Self::Progress {
                 received_bytes,
@@ -1361,6 +1389,38 @@ mod tests {
         }
     }
 
+    /// The version and the peer of a response reach the broker's observer as the
+    /// child saw them: host or proxy, with its address, or neither.
+    #[test]
+    fn response_connection_crosses_the_link() {
+        use crate::net::events::NetEvent;
+        use gosub_sonar::net::types::ConnectionPeer;
+        let site = url::Url::parse("https://site.test/a.css").unwrap();
+        let v4: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:3128".parse().unwrap();
+        let cases = [
+            (http::Version::HTTP_11, ConnectionPeer::Origin(v4)),
+            (http::Version::HTTP_2, ConnectionPeer::Proxy(v6)),
+            (http::Version::HTTP_10, ConnectionPeer::Unknown),
+            (http::Version::HTTP_09, ConnectionPeer::Origin(v6)),
+            (http::Version::HTTP_3, ConnectionPeer::Proxy(v4)),
+        ];
+        for (version, peer) in cases {
+            match across(&NetEvent::ResponseConnection {
+                url: site.clone(),
+                version,
+                peer,
+            }) {
+                Some(NetEvent::ResponseConnection {
+                    url,
+                    version: v,
+                    peer: p,
+                }) => assert_eq!((url, v, p), (site.clone(), version, peer)),
+                other => panic!("not a connection event: {other:?}"),
+            }
+        }
+    }
+
     /// What the network stack did to a request on the way - a retry, an upgrade,
     /// a policy's change, a preflight, a challenge, the cache - reaches the
     /// broker's observer as it happened.
@@ -1664,6 +1724,16 @@ mod tests {
             NetEventWire::Cache {
                 url: "not a url".into(),
                 outcome: detail::CacheOutcome::Hit,
+            },
+            NetEventWire::ResponseConnection {
+                url: "not a url".into(),
+                version: detail::HttpVersion::Http11,
+                peer: detail::ConnectionPeer::Unknown,
+            },
+            NetEventWire::ResponseConnection {
+                url: url(),
+                version: detail::HttpVersion::Other,
+                peer: detail::ConnectionPeer::Unknown,
             },
         ];
         for event in unreadable {

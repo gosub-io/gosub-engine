@@ -46,8 +46,8 @@ fn a_request_completes_through_the_network_process() {
 }
 
 /// A request through the network process reports the events an in-process
-/// fetch would - start, request, headers, end - in order, and ends exactly
-/// once however it ends.
+/// fetch would - start, request, headers, connection, end - in order, and ends
+/// exactly once however it ends.
 #[test]
 fn a_request_through_the_network_process_reports_its_events() {
     let out = run("net-events");
@@ -59,11 +59,24 @@ fn a_request_through_the_network_process_reports_its_events() {
 }
 
 /// A navigation through the network process shows up on the embedder's
-/// resource stream: the document request starts and finishes.
+/// resource stream: the document request starts, reports the HTTP version and
+/// address it was answered over, and finishes.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_navigation_through_the_network_process_reports_its_requests() {
     let out = run("engine-net-events");
+    assert!(
+        out.status.success(),
+        "the document request was not reported:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The same navigation fetched in process reports the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_process_navigation_reports_its_requests() {
+    let out = run_with_backend("engine-net-events", "in-process");
     assert!(
         out.status.success(),
         "the document request was not reported:\n{}",

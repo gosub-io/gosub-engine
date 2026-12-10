@@ -8917,6 +8917,7 @@ fn net_events() -> i32 {
                 NetEvent::Started { .. } => "Started",
                 NetEvent::Redirected { .. } => "Redirected",
                 NetEvent::ResponseHeaders { .. } => "ResponseHeaders",
+                NetEvent::ResponseConnection { .. } => "ResponseConnection",
                 NetEvent::Progress { .. } => "Progress",
                 NetEvent::Finished { .. } => "Finished",
                 NetEvent::Failed { .. } => "Failed",
@@ -8996,7 +8997,13 @@ fn net_events() -> i32 {
     recorder.wait_for_terminal();
     let names = recorder.names();
     println!("buffered: {}", names.join(" "));
-    let order = ["Started", "RequestSent", "ResponseHeaders", "Finished"];
+    let order = [
+        "Started",
+        "RequestSent",
+        "ResponseHeaders",
+        "ResponseConnection",
+        "Finished",
+    ];
     let positions: Vec<Option<usize>> = order.iter().map(|w| position(&names, w)).collect();
     if positions.iter().any(Option::is_none) || positions.windows(2).any(|w| w[0] >= w[1]) {
         eprintln!("expected {} in order, got {}", order.join(" < "), names.join(" "));
@@ -9764,10 +9771,12 @@ fn engine() -> i32 {
 }
 
 /// A navigation through the network process reaches the embedder's resource
-/// stream like an in-process one: the document request starts, and ends.
+/// stream like an in-process one: the document request starts, says what it
+/// was answered over, and ends. argv[2] `in-process` runs the same navigation
+/// without the network process.
 fn engine_net_events() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent};
+    use gosub_engine::events::{ConnectionPeer, EngineEvent, HttpVersion, NavigationEvent, ResourceEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
@@ -9775,6 +9784,7 @@ fn engine_net_events() -> i32 {
     use gosub_render_pipeline::render::DefaultCompositor;
     use std::collections::HashMap;
 
+    let in_process = std::env::args().nth(2).as_deref() == Some("in-process");
     let Ok((port, server)) = serve_once() else {
         eprintln!("could not start the test server");
         return 1;
@@ -9793,8 +9803,11 @@ fn engine_net_events() -> i32 {
             Arc::new(NullBackend::new()),
             Arc::new(DefaultCompositor::default()),
         );
-        if let Err(e) = engine.settings().set("security.network_process", Setting::Bool(true)) {
-            eprintln!("could not enable the network process: {e}");
+        if let Err(e) = engine
+            .settings()
+            .set("security.network_process", Setting::Bool(!in_process))
+        {
+            eprintln!("could not set the network process: {e}");
             return 1;
         }
         let mut events = engine.subscribe_events();
@@ -9864,11 +9877,23 @@ fn engine_net_events() -> i32 {
         // how it ended.
         let mut started: HashMap<String, String> = HashMap::new();
         let mut ended: HashMap<String, &'static str> = HashMap::new();
+        let mut connections: HashMap<String, Vec<(HttpVersion, ConnectionPeer)>> = HashMap::new();
         loop {
             match tokio::time::timeout(std::time::Duration::from_millis(500), resources.recv()).await {
                 Ok(Ok(update)) => match &update.event {
                     ResourceEvent::Started { request_id, url, .. } => {
                         started.insert(format!("{request_id:?}"), url.clone());
+                    }
+                    ResourceEvent::ResponseConnection {
+                        request_id,
+                        version,
+                        peer,
+                        ..
+                    } => {
+                        connections
+                            .entry(format!("{request_id:?}"))
+                            .or_default()
+                            .push((*version, *peer));
                     }
                     ResourceEvent::Finished { request_id, .. } => {
                         ended.insert(format!("{request_id:?}"), "finished");
@@ -9898,6 +9923,15 @@ fn engine_net_events() -> i32 {
         };
         if ended.get(&document).copied() != Some("finished") {
             eprintln!("the document request did not finish: {:?}", ended.get(&document));
+            return 1;
+        }
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let expected = [(HttpVersion::Http11, ConnectionPeer::Origin(server_addr))];
+        if connections.get(&document).map(Vec::as_slice) != Some(&expected[..]) {
+            eprintln!(
+                "the document request should report one HTTP/1.1 response from {server_addr}, got {:?}",
+                connections.get(&document)
+            );
             return 1;
         }
         if let Some((id, u)) = started.iter().find(|(id, _)| !ended.contains_key(*id)) {
