@@ -80,7 +80,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     /// A script that is ended (time or memory) takes the promise jobs queued since the last
     /// checkpoint with it, unrun: there is no telling what they would do, and the next
     /// checkpoint, the next script's, would run them. A reaction to a promise that is still
-    /// pending is not queued yet, so it stays, and runs once a later script settles it.
+    /// pending is not queued yet, so it stays: whatever settles the promise later (a script,
+    /// host code) queues it, and it runs in that checkpoint, on that one's time. Dropping the
+    /// queue is the host's own step; keeping a pending promise's reactions is HTML's (aborting
+    /// a script empties only its stack, 8.1.4.5), and V8 cannot skip a single job.
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
@@ -481,6 +484,71 @@ mod tests {
         assert_eq!(host.microtask_checkpoint(), Ok(()));
         assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(0.0)));
         assert!(lines.lock().is_empty());
+    }
+
+    /// Runs `work` while another thread asks the host to end it, until it has ended.
+    fn ended_by_time<T>(host: &mut JsHost<V8>, work: impl FnOnce(&mut JsHost<V8>) -> T) -> T {
+        let terminator = host.terminator();
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        let stopper = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                terminator.terminate();
+            }
+        });
+        let result = work(host);
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        stopper.join().unwrap();
+        // the stopper may have asked once more after the work ended
+        host.forget_termination();
+        result
+    }
+
+    #[test]
+    fn a_reaction_of_an_ended_script_to_a_pending_promise_is_charged_to_what_settles_it() {
+        let mut host = host();
+
+        let script = "globalThis.p = new Promise(r => { globalThis.settle = r }); \
+                      p.then(() => { for (;;) {} }); for (;;) {}";
+        let error = ended_by_time(&mut host, |host| host.execute(script, &origin()).unwrap_err());
+        assert_eq!(error.kind, ScriptErrorKind::Terminated);
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+
+        // the next script settles it, and its checkpoint is charged for the reaction
+        assert_eq!(host.execute("settle()", &origin()), Ok(ScriptValue::Undefined));
+        let error = ended_by_time(&mut host, |host| host.microtask_checkpoint().unwrap_err());
+        assert_eq!(error.kind, ScriptErrorKind::Terminated);
+        assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+    }
+
+    #[test]
+    fn the_reactions_of_an_ended_script_to_pending_promises_run_once_they_are_settled() {
+        let mut host = host();
+
+        // fulfilled, rejected, awaited, and a chain; then ended by the heap limit
+        let hoard = "globalThis.seen = []; globalThis.settle = {}; \
+                     const pending = name => new Promise((resolve, reject) => settle[name] = { resolve, reject }); \
+                     pending('then').then(v => seen.push('then ' + v)); \
+                     pending('catch').catch(e => seen.push('catch ' + e)); \
+                     (async () => { seen.push('await ' + await pending('await')) })(); \
+                     pending('chain').then(v => v + 1).then(v => seen.push('chain ' + v)); \
+                     (function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        assert_eq!(
+            host.execute(hoard, &origin()).unwrap_err().kind,
+            ScriptErrorKind::OutOfMemory
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(host.execute("seen.length", &origin()), Ok(ScriptValue::Number(0.0)));
+
+        let later = "settle.then.resolve(1); settle.catch.reject(2); settle.await.resolve(3); \
+                     settle.chain.resolve(4)";
+        host.execute(later, &origin()).unwrap();
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("then 1,catch 2,await 3,chain 5".to_owned()))
+        );
     }
 
     #[test]

@@ -124,7 +124,8 @@ pub trait Realm<R: Runtime>: Sized {
     /// Drops the queued jobs without running any of them: all of them, whoever queued them
     /// since the last [`Scope::run_jobs`]. For the host, after a script that was ended: there
     /// is no telling what its jobs would do. Jobs queued after this run at the next
-    /// checkpoint.
+    /// checkpoint, and so does a reaction to a promise that is settled after this: it is
+    /// queued only then.
     ///
     /// Engines: V8 has no call that empties a queue. Give the context a microtask queue of
     /// its own and replace it (`Context::SetMicrotaskQueue`). A checkpoint with a

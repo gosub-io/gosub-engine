@@ -9340,6 +9340,26 @@ mod tests {
     }
 
     #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_reaction_of_a_script_that_was_ended_runs_on_the_time_of_the_script_that_settles_it() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(200))
+            .expect("setting");
+
+        let pending = "globalThis.p = new Promise(r => { globalThis.settle = r }); \
+                       p.then(() => { for (;;) {} }); for (;;) {}";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, pending).await);
+        assert_eq!(message, "script execution was terminated");
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "settle()").await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1 + 1").await), 2.0);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn scripts_run_and_answer_in_the_order_they_were_sent() {
         let (mut engine, mut events, tab) = script_tab(true).await;

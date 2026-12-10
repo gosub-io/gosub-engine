@@ -3294,6 +3294,18 @@ fn check_dropped_jobs<R: Runtime>() {
     // with nothing queued
     realm.drop_jobs();
     realm.enter(|s| s.run_jobs().unwrap());
+
+    // a reaction to a promise still pending is not queued, so it stays: settled later, by a
+    // host task, it runs
+    let pending = realm.enter(|s| rooted_pending::<R>(s, "late"));
+    realm.drop_jobs();
+    realm.enter(|s| {
+        let resolver = s.rooted_resolver(&pending).unwrap();
+        let value = s.number(1.0);
+        s.resolve(resolver, value).unwrap();
+        s.run_jobs().unwrap();
+        check!(s, "late === 'got 1'");
+    });
 }
 
 /// Ends whatever the realm runs, shortly after it started.
