@@ -110,7 +110,10 @@ pub fn serve<C: RenderConfiguration>(
             ToRenderer::OpenTab { .. } => {}
             ToRenderer::CloseTab { tab } => {
                 pages.remove(&tab);
-                documents.remove(&tab);
+                // Closed, or moved to another site's renderer: nothing here shows its document again.
+                if let Some(partition) = documents.remove(&tab) {
+                    media_store.drop_partition(partition);
+                }
                 scripts.remove(&tab);
                 recent.retain(|t| t != &tab);
             }

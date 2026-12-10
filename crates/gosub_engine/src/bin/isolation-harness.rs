@@ -1873,7 +1873,9 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
 
 /// A resident renderer keeps the images a document decoded for that document only: rendering
 /// it again asks the broker for nothing, while the tab's next document at the same URL, and
-/// another tab's, ask for them again. What a document the tab has left loaded is let go of.
+/// another tab's, ask for them again. What a document the tab has left loaded is let go of, and
+/// so is what a closed tab's document loaded, failed loads included; the site's other tabs keep
+/// theirs and the same renderer.
 fn renderer_document_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -1900,55 +1902,118 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
         }
         let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None);
         let zone = ZoneId::new();
-        let (tab_a, tab_b) = (TabId::new(), TabId::new());
+        let (tab_a, tab_b, tab_c, tab_d, tab_e) =
+            (TabId::new(), TabId::new(), TabId::new(), TabId::new(), TabId::new());
         let loader = HarnessResourceLoader::default();
         let memory = Default::default();
         let site = "http://harness.invalid";
+        let other_site = "http://other.invalid";
         let html = r#"<html><body><img src="/tile.png" width="64" height="64"></body></html>"#;
-        let asked = || loader.paths.lock().iter().filter(|p| p.ends_with("/tile.png")).count();
+        let no_images = r#"<html><body><p>no images</p></body></html>"#;
+        let broken = r#"<html><body><img src="/missing.png" width="64" height="64"></body></html>"#;
+        let asked = || {
+            let paths = loader.paths.lock();
+            let count = |name: &str| paths.iter().filter(|p| p.ends_with(name)).count();
+            (count("/tile.png"), count("/missing.png"))
+        };
+        let pid = || pool.snapshot().into_iter().find(|r| r.key.site == site).map(|r| r.pid);
 
-        let render = |tab: TabId, document: u64| -> Result<(), String> {
-            let renderer = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
-            let mut renderer = renderer.lock();
-            renderer
-                .navigate_with(
-                    html,
-                    &format!("{site}/index.html"),
-                    &tab.to_string(),
-                    document,
-                    (800.0, 600.0),
-                    (0.0, 0.0),
-                    &loader,
-                    &memory,
-                    None,
-                    None,
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+        enum Step {
+            Render(TabId, &'static str, &'static str, u64),
+            Close(TabId),
+            // placed in the site's renderer without rendering anything
+            Open(TabId),
+        }
+        use Step::{Close, Open, Render};
+
+        let run = |step: &Step| -> Result<(), String> {
+            match *step {
+                Render(tab, at, page, document) => {
+                    let renderer = pool.renderer_for(zone, at, tab).map_err(|e| e.to_string())?;
+                    let mut renderer = renderer.lock();
+                    renderer
+                        .navigate_with(
+                            page,
+                            &format!("{at}/index.html"),
+                            &tab.to_string(),
+                            document,
+                            (800.0, 600.0),
+                            (0.0, 0.0),
+                            &loader,
+                            &memory,
+                            None,
+                            None,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                Close(tab) => {
+                    pool.release(tab);
+                    Ok(())
+                }
+                Open(tab) => pool
+                    .renderer_for(zone, site, tab)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            }
         };
 
+        // (what, step, times the image and the missing image were asked for in all)
         let steps = [
-            ("first document", tab_a, 1, 1),
-            ("the same document again", tab_a, 1, 1),
-            ("the next document at the same URL", tab_a, 2, 2),
-            ("another tab", tab_b, 2, 3),
+            ("first document", Render(tab_a, site, html, 1), (1, 0)),
+            ("the same document again", Render(tab_a, site, html, 1), (1, 0)),
+            (
+                "the next document at the same URL",
+                Render(tab_a, site, html, 2),
+                (2, 0),
+            ),
+            ("another tab", Render(tab_b, site, html, 2), (3, 0)),
             // ids do not come back in the engine; one that does shows the first was let go of
-            ("a document the tab has left", tab_a, 1, 4),
+            ("a document the tab has left", Render(tab_a, site, html, 1), (4, 0)),
+            ("a tab with images closes", Close(tab_a), (4, 0)),
+            ("another tab at the same URL", Render(tab_b, site, html, 2), (4, 0)),
+            // nor do closed tabs come back; one that does shows its document was let go of
+            ("the closed tab's document", Render(tab_a, site, html, 1), (5, 0)),
+            ("a tab with no images", Render(tab_c, site, no_images, 1), (5, 0)),
+            ("a tab with no images closes", Close(tab_c), (5, 0)),
+            ("the other tab after it", Render(tab_b, site, html, 2), (5, 0)),
+            ("a tab that never rendered", Open(tab_d), (5, 0)),
+            ("a tab that never rendered closes", Close(tab_d), (5, 0)),
+            ("the other tab after that", Render(tab_b, site, html, 2), (5, 0)),
+            ("a failed load", Render(tab_e, site, broken, 1), (5, 1)),
+            ("the same failed load again", Render(tab_e, site, broken, 1), (5, 1)),
+            ("a tab with a failed load closes", Close(tab_e), (5, 1)),
+            ("the closed tab's failed load", Render(tab_e, site, broken, 1), (5, 2)),
+            // the tab leaves the site's renderer the way a closed one does
+            (
+                "a tab moves to another site",
+                Render(tab_a, other_site, html, 1),
+                (6, 2),
+            ),
+            ("the tab back at the first site", Render(tab_a, site, html, 1), (7, 2)),
         ];
-        for (what, tab, document, want) in steps {
-            if let Err(e) = render(tab, document) {
-                eprintln!("{what}: render failed: {e}");
+        let mut first_pid = None;
+        for (what, step, want) in &steps {
+            if let Err(e) = run(step) {
+                eprintln!("{what}: failed: {e}");
                 return 1;
             }
-            if asked() != want {
+            if asked() != *want {
                 eprintln!(
-                    "{what}: the image was asked for {} times in all, not {want} (asked: {:?})",
+                    "{what}: the image and the missing image were asked for {:?} times in all, not {want:?} (asked: {:?})",
                     asked(),
                     loader.paths.lock()
                 );
                 return 1;
             }
-            println!("{what}: image asked for {want} times in all");
+            // a respawned renderer would ask again for everything, whatever it was told
+            let now = pid();
+            if now.is_none() || (first_pid.is_some() && now != first_pid) {
+                eprintln!("{what}: the site's renderer went from {first_pid:?} to {now:?}");
+                return 1;
+            }
+            first_pid = first_pid.or(now);
+            println!("{what}: image and missing image asked for {want:?} times in all");
         }
 
         pool.shutdown_all();
