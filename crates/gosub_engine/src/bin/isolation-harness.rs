@@ -2717,6 +2717,11 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             "<html><body><script>Promise.resolve('job of an ended script').then(console.log); \
              for (;;) {}</script><script>console.log('after')</script></body></html>",
         );
+        let threw = html(
+            "<html><body><script>Promise.resolve().then(() => console.log('job')); missing()</script>\
+             <script>Promise.resolve().then(() => { for (;;) {} }); missing()</script>\
+             <script>console.log('after')</script></body></html>",
+        );
         // Tall only where the noscript elements' contents are markup (the stylesheet in the
         // head) and shown (the paragraph it sizes): parsed and styled without scripting.
         let noscript = html(
@@ -2730,6 +2735,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             ("/quiet", quiet.0, quiet.1, quiet.2),
             ("/other", other.0, other.1, other.2),
             ("/ended", ended.0, ended.1, ended.2),
+            ("/threw", threw.0, threw.1, threw.2),
             ("/noscript", noscript.0, noscript.1, noscript.2),
             (
                 "/tall.css",
@@ -3064,6 +3070,25 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             expect_said!(
                 "a page whose script was ended with promise jobs queued",
                 ["error: script execution was terminated", "after", "value: 1.0"]
+            );
+            // Scripts of the parse that threw: the exception is reported before their promise
+            // jobs run, and jobs that are ended report that as well, as in the script thread.
+            if undrawn.navigate(format!("http://127.0.0.1:{port}/threw")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            finished!(undrawn);
+            run_script!(undrawn, "1");
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                [
+                    "error: ReferenceError: missing is not defined",
+                    "job",
+                    "error: ReferenceError: missing is not defined",
+                    "error: script execution was terminated",
+                    "after",
+                    "value: 1.0"
+                ]
             );
             // and back, for what follows
             if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(3000)) {

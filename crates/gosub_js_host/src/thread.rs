@@ -27,7 +27,8 @@ const MIN_WAIT: Duration = Duration::from_millis(10);
 type ScriptResult = Result<ScriptValue, ScriptError>;
 /// Makes the host of a page, on its script thread.
 pub type HostFactory = Box<dyn FnOnce() -> Result<Box<dyn ScriptHost>, ScriptError> + Send>;
-/// Where the scripts of a parse that fail are reported.
+/// Where the scripts of a parse that fail are reported. Called on the script thread while the
+/// script still counts as running, so it must not block: its time is the script's.
 pub type ErrorSink = Arc<dyn Fn(&ScriptError) + Send + Sync>;
 /// The parse of a document, run on its script thread with the page's host.
 pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
@@ -293,7 +294,8 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     for work in incoming {
         match work {
             Work::Script(job) => {
-                let result = run_script(&host, shared, job.id, false, &job.source, &job.origin);
+                // the reply is the script's one answer
+                let result = run_script(&host, shared, job.id, false, &job.source, &job.origin, &|_| {});
                 (job.reply)(result);
             }
             Work::Parse(job) => {
@@ -308,7 +310,8 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     }
 }
 
-/// Runs one script on the script thread, marked as running while it does.
+/// Runs one script on the script thread, marked as running while it does. `report` gets
+/// each failure as it happens, see [`run`].
 fn run_script(
     host: &RefCell<Host>,
     shared: &Shared,
@@ -316,6 +319,7 @@ fn run_script(
     by_parse: bool,
     source: &str,
     origin: &ScriptOrigin,
+    report: &dyn Fn(&ScriptError),
 ) -> ScriptResult {
     let mut host = host.borrow_mut();
     let host = host.get(shared);
@@ -332,16 +336,26 @@ fn run_script(
         by_parse,
     });
     let result = match host {
-        Ok(host) => run(host.as_mut(), source, origin),
-        Err(e) => Err(e.clone()),
+        Ok(host) => run(host.as_mut(), source, origin, report),
+        Err(e) => {
+            report(e);
+            Err(e.clone())
+        }
     };
     *shared.running.lock() = None;
 
     result
 }
 
-fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin) -> ScriptResult {
+/// Runs `source`, then the promise jobs it queued. `report` gets the script's error before
+/// its jobs run (HTML 8.1.4.4, "run a classic script": the exception is reported, then the
+/// checkpoint), and then the ending of the jobs, so a script that threw and whose jobs were
+/// ended reports both.
+fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin, report: &dyn Fn(&ScriptError)) -> ScriptResult {
     let result = host.execute(source, origin);
+    if let Err(e) = &result {
+        report(e);
+    }
     // A script that threw still has the promise jobs it queued run now, before the next
     // script. One that was ended does not: there is no telling what its jobs would do. The
     // host dropped them with it.
@@ -349,9 +363,12 @@ fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin) -> Script
     if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
         return result;
     }
-    // Only an ending (time or memory) fails the checkpoint. It is reported over the script's
+    // Only an ending (time or memory) fails the checkpoint. It is returned over the script's
     // own exception: it is how the caller learns that the script was ended.
-    host.microtask_checkpoint()?;
+    if let Err(e) = host.microtask_checkpoint() {
+        report(&e);
+        return Err(e);
+    }
 
     result
 }
@@ -367,12 +384,7 @@ struct ParseHost {
 impl ScriptHost for ParseHost {
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> ScriptResult {
         let id = self.shared.next_id();
-        let result = run_script(&self.host, &self.shared, id, true, source, origin);
-        if let Err(e) = &result {
-            (self.on_error)(e);
-        }
-
-        result
+        run_script(&self.host, &self.shared, id, true, source, origin, &*self.on_error)
     }
 
     /// Nothing to do: a script's promise jobs run right after it.
@@ -864,6 +876,47 @@ mod tests {
         assert_eq!(late.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
         assert_eq!(checkpoints.load(Ordering::SeqCst), 0);
         assert_eq!(failures.load(Ordering::SeqCst), 1);
+    }
+
+    /// The kind of each failure `on_error` got, with the number of checkpoints that had run
+    /// when it came.
+    type Reported = Arc<Mutex<Vec<(ScriptErrorKind, usize)>>>;
+
+    /// A parse on a stub thread that keeps what its `on_error` gets.
+    fn reported_parse() -> (DocumentScripts, Reported) {
+        let (thread, checkpoints) = stub_thread();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&reported);
+        let source = DocumentScripts {
+            thread: Arc::new(thread),
+            limit: LONG,
+            on_error: Arc::new(move |e| kept.lock().push((e.kind, checkpoints.load(Ordering::SeqCst)))),
+        };
+
+        (source, reported)
+    }
+
+    #[tokio::test]
+    async fn a_script_of_a_parse_that_threw_and_whose_promise_jobs_were_ended_reports_both() {
+        let (source, reported) = reported_parse();
+
+        let thrown = parse_with(&source, |host| host.execute("throw late", &ScriptOrigin::default())).await;
+        // the answer is the ending, as for a script sent to the page
+        assert_eq!(thrown.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        assert_eq!(
+            *reported.lock(),
+            [(ScriptErrorKind::Exception, 0), (ScriptErrorKind::Terminated, 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_of_a_parse_that_threw_is_reported_before_its_promise_jobs_run() {
+        let (source, reported) = reported_parse();
+
+        let thrown = parse_with(&source, |host| host.execute("throw", &ScriptOrigin::default())).await;
+        assert_eq!(thrown.map_err(|e| e.kind), Err(ScriptErrorKind::Exception));
+        // no checkpoint had run when it was reported; its jobs ran after and failed nothing
+        assert_eq!(*reported.lock(), [(ScriptErrorKind::Exception, 0)]);
     }
 
     #[tokio::test]
