@@ -3,7 +3,7 @@ use gosub_interface::document::Document;
 use gosub_interface::node::NodeType;
 use gosub_shared::node::NodeId;
 
-use crate::node::HTML_NAMESPACE;
+use crate::node::{HTML_NAMESPACE, SVG_NAMESPACE, XLINK_NAMESPACE};
 
 /// Iterative HTML serialization and XML-compatible output for inline SVG consumers.
 pub struct DocumentWriter;
@@ -139,6 +139,36 @@ enum Step {
     CloseShadowRoot,
 }
 
+/// Check whether the root element needs namespace declarations for XML parsing.
+/// HTML parsing can adjust foreign attributes without retaining their declarations.
+fn missing_xml_namespaces<C: HasDocument>(root: NodeId, doc: &C::Document) -> (bool, bool) {
+    let mut pending = vec![root];
+    let mut xlink_used = false;
+    let mut root_xlink_declared = false;
+    let mut root_default_declared = false;
+
+    while let Some(id) = pending.pop() {
+        if let Some(attributes) = doc.attributes(id) {
+            for (name, _) in attributes {
+                if name.starts_with("xlink ") || name.starts_with("xlink:") {
+                    xlink_used = true;
+                }
+                if id == root && (name == "xmlns xlink" || name == "xmlns:xlink") {
+                    root_xlink_declared = true;
+                }
+                if id == root && (name == "xmlns " || name == "xmlns") {
+                    root_default_declared = true;
+                }
+            }
+        }
+        pending.extend(doc.children(id).iter().copied());
+    }
+
+    let needs_svg_namespace = doc.namespace(root) == Some(SVG_NAMESPACE) && !root_default_declared;
+    let needs_xlink_namespace = xlink_used && !root_xlink_declared;
+    (needs_svg_namespace, needs_xlink_namespace)
+}
+
 /// Append a subtree in the selected format using a heap work stack to keep deep trees stack-safe.
 /// Shadow roots are emitted as declarative templates before their host's light children.
 fn write_node<C: HasDocument>(
@@ -149,6 +179,12 @@ fn write_node<C: HasDocument>(
     buf: &mut String,
 ) {
     let mut stack = vec![Step::Enter(root)];
+    let (add_svg_namespace, add_xlink_namespace) =
+        if format == Format::Xml && doc.node_type(root) == NodeType::ElementNode {
+            missing_xml_namespaces(root, doc)
+        } else {
+            (false, false)
+        };
 
     while let Some(step) = stack.pop() {
         let id = match step {
@@ -242,6 +278,16 @@ fn write_node<C: HasDocument>(
                     buf.push_str(attr_name);
                     buf.push_str("=\"");
                     write_escaped(attr_value, true, format, buf);
+                    buf.push('"');
+                }
+                if id == root && add_svg_namespace {
+                    buf.push_str(" xmlns=\"");
+                    buf.push_str(SVG_NAMESPACE);
+                    buf.push('"');
+                }
+                if id == root && add_xlink_namespace {
+                    buf.push_str(" xmlns:xlink=\"");
+                    buf.push_str(XLINK_NAMESPACE);
                     buf.push('"');
                 }
                 buf.push('>');
