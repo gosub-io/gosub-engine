@@ -903,7 +903,8 @@ fn text_content_node_value_and_data_set_what_they_read() {
             "const a = document.getElementById('a'); const text = a.firstChild, comment = a.childNodes[1]; \
              (a.textContent = 'x', a.childNodes.length === 1 && a.firstChild instanceof Text && a.textContent === 'x')",
             "(a.textContent = '', a.childNodes.length === 0)",
-            "(a.textContent = null, a.childNodes.length === 0 && a.textContent === '')",
+            "const b = a.appendChild(document.createElement('b')); \
+             (a.textContent = null, b.parentNode === null && a.childNodes.length === 0 && a.textContent === '')",
             "(text.textContent = 't', text.data === 't')",
             "(comment.textContent = 'cc', comment.data === 'cc')",
             "(text.nodeValue = 'nv', text.data === 'nv') && (text.nodeValue = null, text.data === '')",
