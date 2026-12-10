@@ -323,6 +323,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// `ps`/`pstree`. Empty until a remote renderer is installed.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_tab: String,
+    /// Counts the documents this tab has shown, for the renderer: a new one there loads its
+    /// images afresh, as [`MediaStore::begin_document`] has them here.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    remote_document: u64,
     /// The remote page's layers back to front, from its last summary: what
     /// orders tiles gathered over several passes for the compositor.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -507,6 +511,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_renderer: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_tab: String::new(),
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            remote_document: 0,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_layer_order: Vec::new(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -760,6 +766,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         {
             self.supersede_remote_passes();
+            self.remote_document = self.remote_document.wrapping_add(1);
             self.remote_media.clear();
             self.remote_document_meta = None;
             self.remote_diagnostics = None;
@@ -1549,6 +1556,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     source,
                     &page_url,
                     &self.remote_tab,
+                    self.remote_document,
                     viewport,
                     (self.scroll_x, self.scroll_y),
                     &resources,

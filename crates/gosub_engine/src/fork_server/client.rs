@@ -1438,7 +1438,9 @@ impl ResidentRenderer {
     /// and have the renderer retain the page for later [`Self::scroll`]s.
     /// Any failure marks the renderer dead: the exchange strictly alternates,
     /// so a broken one leaves the link in no state a later request could
-    /// rely on.
+    /// rely on. Calls for one `url` are the same document of the tab, which
+    /// keeps the images it decoded until the tab shows another;
+    /// [`Self::navigate_with`] can start a new one at the same `url`.
     #[allow(clippy::too_many_arguments)] // one wire message, spelled out
     pub fn navigate(
         &mut self,
@@ -1455,6 +1457,7 @@ impl ResidentRenderer {
             html,
             url,
             tab,
+            0,
             viewport,
             (scroll_x, scroll_y),
             loader,
@@ -1464,14 +1467,16 @@ impl ResidentRenderer {
         )
     }
 
-    /// [`Self::navigate`] for a tab with JavaScript on: the renderer runs the document's
-    /// scripts within `scripts`, and what they report comes back with the page.
+    /// [`Self::navigate`] for `document` of the tab (see [`ToRenderer::Navigate::document`]).
+    /// With JavaScript on, the renderer runs the document's scripts within `scripts`, and what
+    /// they report comes back with the page.
     #[allow(clippy::too_many_arguments)] // one wire message, spelled out
     pub fn navigate_with(
         &mut self,
         html: &str,
         url: &str,
         tab: &str,
+        document: u64,
         viewport: (f64, f64),
         (scroll_x, scroll_y): (f64, f64),
         loader: &dyn RenderResources,
@@ -1484,6 +1489,7 @@ impl ResidentRenderer {
             tab: tab.to_string(),
             html: html.to_string(),
             url: url.to_string(),
+            document,
             viewport_width: viewport.0,
             viewport_height: viewport.1,
             dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
