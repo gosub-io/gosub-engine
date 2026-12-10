@@ -4,7 +4,7 @@ use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
-use crate::realm::{read, throw_dom_error, wrap, wrap_opt, write};
+use crate::realm::{change, read, wrap, wrap_opt, write};
 
 pub struct Document;
 
@@ -20,10 +20,8 @@ impl Document {
         local_name: DomString,
     ) -> JsResult<R::Object<'s>> {
         let local_name = local_name.to_string_lossy();
-        match write::<R, _>(s, |doc| doc.create_html_element(&local_name))? {
-            Ok(element) => wrap::<R>(s, element),
-            Err(error) => Err(throw_dom_error::<R>(s, error)),
-        }
+        let element = change::<R, _>(s, |doc| doc.create_html_element(&local_name))?;
+        wrap::<R>(s, element)
     }
 
     #[operation]

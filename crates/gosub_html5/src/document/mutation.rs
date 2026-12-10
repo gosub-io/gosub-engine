@@ -20,6 +20,28 @@ pub enum MutationError {
     HierarchyRequest(&'static str),
     NotFound(&'static str),
     InvalidCharacter(&'static str),
+    Syntax(&'static str),
+}
+
+/// A name or token a script compares against what the document holds. A script's string may
+/// not be valid text (a lone surrogate): it is checked, and stored, as its lossy text, and
+/// matches nothing held, since the document holds text.
+#[derive(Clone, Copy, Debug)]
+pub enum Probe<'a> {
+    Text(&'a str),
+    NotText { lossy: &'a str },
+}
+
+impl Probe<'_> {
+    pub(crate) fn checked(&self) -> &str {
+        match self {
+            Probe::Text(text) | Probe::NotText { lossy: text } => text,
+        }
+    }
+
+    pub(crate) fn is(&self, held: &str) -> bool {
+        matches!(self, Probe::Text(text) if *text == held)
+    }
 }
 
 /// Whether `node` is `of` or one of its host-including ancestors (DOM 4.2.2): parents, and

@@ -7,8 +7,10 @@
 //! DOM's definitions written over them (DOM section 4), for the reads `Document` has no
 //! method for.
 
+use gosub_html5::document::attributes;
 use gosub_html5::document::document_impl::DocumentImpl;
-use gosub_html5::document::mutation::{self, MutationError};
+use gosub_html5::document::mutation::{self, MutationError, Probe};
+use gosub_html5::document::token_list;
 use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
@@ -64,6 +66,35 @@ pub trait DomTree {
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
     fn set_character_data(&mut self, id: NodeId, data: &str);
+
+    /// The value of element `id`'s attribute `name` (DOM 4.9 "getAttribute": the name is
+    /// lower-cased for an HTML element).
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str>;
+    /// Element `id`'s attribute names, in order.
+    fn attribute_names(&self, id: NodeId) -> Vec<String>;
+    fn has_attributes(&self, id: NodeId) -> bool;
+    /// "setAttribute"; refused for a name that is not a valid attribute local name.
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError>;
+    /// "removeAttribute".
+    fn remove_attribute(&mut self, id: NodeId, name: &str);
+    /// "toggleAttribute": whether the attribute is there afterwards.
+    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError>;
+    /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String>;
+    /// The document's change count: while it stays the same, so does every token list.
+    fn changes(&self) -> u64;
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError>;
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError>;
+    /// Whether the token is there afterwards.
+    fn toggle_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        token: Probe<'_>,
+        force: Option<bool>,
+    ) -> Result<bool, MutationError>;
+    /// False, and nothing changed, when `old` is not there.
+    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError>;
 
     fn is_element(&self, id: NodeId) -> bool {
         self.node_type(id) == NodeType::ElementNode
@@ -283,5 +314,59 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
             NodeType::CommentNode => self.set_comment_value(id, data),
             _ => {}
         }
+    }
+
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        attributes::get_attribute::<C>(self, id, name)
+    }
+
+    fn attribute_names(&self, id: NodeId) -> Vec<String> {
+        attributes::attribute_names::<C>(self, id)
+    }
+
+    fn has_attributes(&self, id: NodeId) -> bool {
+        Document::attributes(self, id).is_some_and(|attributes| !attributes.is_empty())
+    }
+
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError> {
+        attributes::set_attribute::<C>(self, id, name, value)
+    }
+
+    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        attributes::remove_attribute::<C>(self, id, name);
+    }
+
+    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
+        attributes::toggle_attribute::<C>(self, id, name, force)
+    }
+
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
+        token_list::tokens::<C>(self, id, attribute)
+    }
+
+    fn changes(&self) -> u64 {
+        DocumentImpl::changes(self)
+    }
+
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError> {
+        token_list::add::<C>(self, id, attribute, tokens)
+    }
+
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError> {
+        token_list::remove::<C>(self, id, attribute, tokens)
+    }
+
+    fn toggle_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        token: Probe<'_>,
+        force: Option<bool>,
+    ) -> Result<bool, MutationError> {
+        token_list::toggle::<C>(self, id, attribute, token, force)
+    }
+
+    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
+        token_list::replace::<C>(self, id, attribute, old, new)
     }
 }

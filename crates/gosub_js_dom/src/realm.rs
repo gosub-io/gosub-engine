@@ -13,6 +13,7 @@ use gosub_shared::node::NodeId;
 use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
+use crate::token_list::{DOMTokenList, DOMTokenListData};
 use crate::tree::DomTree;
 
 /// The document a realm's scripts see.
@@ -28,6 +29,9 @@ pub struct DomData<R: Runtime> {
     /// One wrapper per node, made on first use, so that `a.parentNode === b` holds. Kept
     /// for the realm's life: a wrapper may carry properties a script set on it.
     wrappers: TracedMap<NodeId, R>,
+    /// Each element's `classList`, which is `[SameObject]`: made on first use, here rather
+    /// than in every wrapper's data.
+    class_lists: TracedMap<NodeId, R>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -35,6 +39,7 @@ impl<R: Runtime> DomData<R> {
         Self {
             doc,
             wrappers: TracedMap::new(),
+            class_lists: TracedMap::new(),
         }
     }
 }
@@ -86,7 +91,30 @@ pub(crate) fn throw_dom_error<'s, R: Runtime>(s: &mut R::Scope<'s>, error: Mutat
         MutationError::InvalidCharacter(message) => {
             dom_exception::throw::<R>(s, ErrorName::InvalidCharacterError, message)
         }
+        MutationError::Syntax(message) => dom_exception::throw::<R>(s, ErrorName::SyntaxError, message),
     }
+}
+
+/// [`write`] for a change the document may refuse: a refusal throws its `DOMException`.
+pub(crate) fn change<'s, R: Runtime, T>(
+    s: &mut R::Scope<'s>,
+    f: impl FnOnce(&mut dyn DomTree) -> Result<T, MutationError>,
+) -> JsResult<T> {
+    match write::<R, _>(s, f)? {
+        Ok(value) => Ok(value),
+        Err(error) => Err(throw_dom_error::<R>(s, error)),
+    }
+}
+
+/// Element `id`'s `classList`: the one made before, or a new one.
+pub(crate) fn class_list<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.class_lists.load(s, &id).and_then(|list| s.as_object(list)) {
+        return Ok(object);
+    }
+    let list = s.new_instance::<DOMTokenList>(DOMTokenListData::new(id, "class"))?;
+    dom.class_lists.insert(s, id, list.into());
+    Ok(list)
 }
 
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type
@@ -97,11 +125,13 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         return Ok(object);
     }
 
-    let (exists, node_type, html) =
-        read::<R, _>(s, |doc| (doc.has_node(id), doc.node_type(id), doc.is_html_element(id)))?;
-    if !exists {
+    // `node_type` only answers for a node the document holds, so `has_node` goes first
+    let kind = read::<R, _>(s, |doc| {
+        doc.has_node(id).then(|| (doc.node_type(id), doc.is_html_element(id)))
+    })?;
+    let Some((node_type, html)) = kind else {
         return Err(s.throw_error(ErrorKind::TypeError, "the node is no longer in the document"));
-    }
+    };
     let data = NodeData::new(id);
     let wrapper = match node_type {
         NodeType::DocumentNode => s.new_instance::<Document>(data),

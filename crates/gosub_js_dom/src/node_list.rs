@@ -66,10 +66,7 @@ fn length<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<
 fn item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     if args.is_empty() {
-        return Err(s.throw_error(
-            ErrorKind::TypeError,
-            "NodeList.item: 1 argument required, but only 0 present",
-        ));
+        return Err(s.throw_error(ErrorKind::TypeError, "NodeList.item: at least 1 argument required"));
     }
     let index = <u32 as FromJs<R>>::from_js(s, args.get(0))?;
     let node = at::<R>(s, list, index)?;

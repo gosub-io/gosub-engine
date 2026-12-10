@@ -15,6 +15,7 @@ mod element;
 mod node;
 mod node_list;
 mod realm;
+mod token_list;
 mod tree;
 
 use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
@@ -24,6 +25,7 @@ pub use element::{Element, HTMLElement};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{DocHandle, DomData, DomRealm};
+pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
@@ -67,8 +69,11 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
     interface::<R, NodeList>(s, global)?;
+    interface::<R, DOMTokenList>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
+    let token_list = s.constructor::<DOMTokenList>()?;
+    value_iterable::<R>(s, token_list)?;
 
     let document = realm::wrap::<R>(s, root)?;
     s.define(global, "document", document.into(), UNFORGEABLE)?;
