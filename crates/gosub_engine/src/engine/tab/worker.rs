@@ -243,6 +243,9 @@ struct ActiveNav {
     pub history: HistoryIntent,
     /// A POST: the entry it commits is marked, so a restored session can tell.
     pub post: bool,
+    /// The shell's page for the failed load the tab shows (see `load_html`): it keeps that
+    /// failure's security state.
+    pub error_page: bool,
 }
 
 /// What a navigation does to the tab's session history once it commits.
@@ -938,8 +941,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     return;
                 }
                 let as_get = self.sink.security.redirected_to_get(nav_id);
-                // Before the document is handed on: its subresources count into this.
-                self.sink.security.commit(nav_id, &final_url);
+                let error_page = self.active_nav.as_ref().is_some_and(|a| a.error_page);
+                if error_page {
+                    self.sink.security.abandon(nav_id);
+                } else {
+                    // Before the document is handed on: its subresources count into this.
+                    self.sink.security.commit(nav_id, &final_url);
+                }
                 // The I/O side judges this document's loads by where this
                 // navigation's response came from - before a renderer is handed
                 // the document and can ask for anything.
@@ -1089,7 +1097,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         title: self.title.clone(),
                     });
                 }
-                self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                if !error_page {
+                    self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                }
                 self.send_event(EngineEvent::Navigation {
                     tab_id: self.tab_id,
                     event: NavigationEvent::Finished { nav_id, url: final_url },
@@ -2892,6 +2902,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: method == Method::POST,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -3157,12 +3168,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// images are still discovered and fetched, resolved against `base_url`) and
     /// completes through the same navigation path as `navigate_to`.
     /// `TabCommand::LoadHtml`: caller-supplied HTML as a fresh navigation to `base_url`.
+    /// HTML at the address of the failed load the tab shows is the shell's page for that
+    /// failure: the tab's security state stays the failure's, as nothing came over the network.
     fn load_html(&mut self, html: String, base_url: String) {
         let url = match self.parse_url(base_url) {
             Ok(u) => u,
             Err(_) => return,
         };
+        let error_page = self.sink.security.shows_failure_at(&url);
         self.begin_local_load(HtmlSource::Text(html), url);
+        if let Some(active) = self.active_nav.as_mut() {
+            active.error_page = error_page;
+        }
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
@@ -3316,6 +3333,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: false,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 

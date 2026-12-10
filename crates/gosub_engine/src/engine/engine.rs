@@ -3929,6 +3929,221 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A local port nothing listens on: a connection to it is refused.
+    fn unused_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// Load a page of HTML into `tab` at `base_url` and return the security state it shows
+    /// once the load finished, with whether `SecurityChanged` came before that.
+    async fn security_after_html(
+        tab: &crate::tab::TabHandle,
+        events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+        base_url: String,
+    ) -> (bool, Option<Arc<crate::events::SecurityInfo>>) {
+        use crate::events::{NavigationEvent, TabCommand};
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
+            base_url,
+        })
+        .await
+        .expect("load html");
+        let mut changed = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::SecurityChanged { tab_id }) if tab_id == tab.tab_id => changed = true,
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return,
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => panic!("the html failed to load: {error}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the html");
+        (changed, tab.security())
+    }
+
+    /// The shell's page for a failed load, loaded at the failed address, keeps the failure's
+    /// state: a handshake failure that is no certificate error, a blocked port, a refused
+    /// connection, and a redirect whose hop failed. Loaded a second time it still does; the
+    /// next page that loads has its own state again.
+    #[tokio::test]
+    async fn the_error_page_of_a_failed_load_keeps_its_security_state() {
+        use crate::events::SecurityOutcome;
+        use crate::net::protocols::Transport;
+        use crate::net::{BlockReason, TlsFailureKind};
+
+        let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+        let http = serve_head(page.into()).await;
+        // Answers a ClientHello with plain HTTP: the handshake fails.
+        let not_tls = serve_head(page.into()).await;
+        let redirect = serve_head(format!(
+            "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{not_tls}/landing\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let refused = format!("http://127.0.0.1:{}/", unused_port());
+        // A port Fetch blocks.
+        let blocked = "http://127.0.0.1:25/".to_string();
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let handshake = format!("https://127.0.0.1:{not_tls}/");
+        let failed = security_after(&tab, &mut events, handshake.clone()).await;
+        assert!(
+            matches!(
+                &failed.outcome,
+                SecurityOutcome::TlsFailed { kind, .. } if !kind.is_certificate_error()
+            ),
+            "{:?}",
+            failed.outcome
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, handshake.clone()).await;
+        assert_eq!(shown, Some(Arc::clone(&failed)), "the handshake failure's error page");
+        assert!(!changed, "the error page announced a security change");
+        let (changed, shown) = security_after_html(&tab, &mut events, handshake).await;
+        assert_eq!(shown, Some(failed), "the error page loaded again");
+        assert!(!changed, "the error page loaded again announced a security change");
+
+        let failed = security_after(&tab, &mut events, blocked.clone()).await;
+        assert_eq!(
+            failed.outcome,
+            SecurityOutcome::Blocked {
+                reason: BlockReason::BadPort
+            }
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, blocked).await;
+        assert_eq!(shown, Some(failed), "the blocked load's error page");
+        assert!(!changed);
+
+        let failed = security_after(&tab, &mut events, refused.clone()).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, shown) = security_after_html(&tab, &mut events, refused).await;
+        assert_eq!(shown, Some(failed), "the refused load's error page");
+        assert!(!changed);
+
+        // The shell's page goes at the address it asked for, not at the hop that failed.
+        let asked = format!("http://127.0.0.1:{redirect}/");
+        let failed = security_after(&tab, &mut events, asked.clone()).await;
+        assert_eq!(failed.url.as_str(), format!("https://127.0.0.1:{not_tls}/landing"));
+        assert!(matches!(
+            failed.outcome,
+            SecurityOutcome::TlsFailed {
+                kind: TlsFailureKind::Handshake | TlsFailureKind::Other,
+                ..
+            }
+        ));
+        let (changed, shown) = security_after_html(&tab, &mut events, asked).await;
+        assert_eq!(shown, Some(failed), "the failed redirect's error page");
+        assert!(!changed);
+
+        let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await;
+        assert_eq!(info.outcome, SecurityOutcome::Loaded);
+        assert_eq!(info.transport, Some(Transport::Cleartext));
+        assert_eq!(info.url.as_str(), format!("http://127.0.0.1:{http}/"));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A certificate error's page keeps the error, and a page that loads after it has its own
+    /// state.
+    #[cfg(feature = "gemini")]
+    #[tokio::test]
+    async fn the_error_page_of_a_certificate_error_keeps_it() {
+        use crate::events::SecurityOutcome;
+        use crate::net::gemini::testing::{serve, A};
+        use crate::net::protocols::Transport;
+
+        // A self-signed certificate, which the client does not trust.
+        let (untrusted, _server) = serve(&[A, A, A], b"", false).await;
+        let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+        let http = serve_head(page.into()).await;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let address = format!("https://127.0.0.1:{untrusted}/");
+        let failed = security_after(&tab, &mut events, address.clone()).await;
+        assert!(
+            matches!(&failed.outcome, SecurityOutcome::TlsFailed { kind, .. } if kind.is_certificate_error()),
+            "{:?}",
+            failed.outcome
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, address).await;
+        assert_eq!(shown, Some(failed), "the certificate error's page");
+        assert!(!changed, "the error page announced a security change");
+
+        let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await;
+        assert_eq!(info.outcome, SecurityOutcome::Loaded);
+        assert_eq!(info.transport, Some(Transport::Cleartext));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// HTML loaded with no failed load behind it, at another address than the one that failed,
+    /// or at an address whose failure a later page replaced, is a page of its own: loaded, with
+    /// its address's transport.
+    #[tokio::test]
+    async fn html_loaded_at_another_address_is_its_own_page() {
+        use crate::events::SecurityOutcome;
+        use crate::net::protocols::Transport;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let (changed, shown) = security_after_html(&tab, &mut events, "https://site.test/".into()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed);
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.transport, Some(Transport::Encrypted));
+
+        let failed = security_after(&tab, &mut events, format!("http://127.0.0.1:{}/", unused_port())).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, shown) = security_after_html(&tab, &mut events, "https://other.test/".into()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed);
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.url.as_str(), "https://other.test/");
+
+        // The failure is no longer what the tab shows once another page loaded.
+        let address = format!("http://127.0.0.1:{}/", unused_port());
+        let failed = security_after(&tab, &mut events, address.clone()).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, _) = security_after_html(&tab, &mut events, "https://other.test/".into()).await;
+        assert!(changed);
+        let (changed, shown) = security_after_html(&tab, &mut events, address.clone()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed, "html at an address whose failure is gone announced no change");
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.url.as_str(), address);
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A cookie a redirect sets reaches the jar before the redirect is
     /// followed, and rides on the next hop: the login shape, where a `302`
     /// hands out the session and sends the browser to the page that needs it.
