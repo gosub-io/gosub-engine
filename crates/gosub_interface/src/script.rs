@@ -114,7 +114,9 @@ impl fmt::Debug for ScriptTerminator {
 /// A script engine with one global scope: what one document's scripts run in.
 pub trait ScriptHost {
     /// Runs a classic script to completion. A script that is ended (terminated, or out of
-    /// memory) takes the promise jobs queued since the last checkpoint with it, unrun.
+    /// memory) takes the promise jobs queued since the last checkpoint with it, unrun. Its
+    /// reactions to promises still pending stay, and run in the checkpoint of whatever
+    /// settles them, on its time.
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError>;
 
     /// Runs the promise jobs the scripts so far have queued.
