@@ -21,13 +21,14 @@ pub(crate) struct PageRegion {
     pub(crate) facts: NodeFacts,
 }
 
-/// What a node and its ancestors make of a point on it.
+/// What a node and its ancestors make of a point on it. The URLs are shared with the node that
+/// set them and every node below it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NodeFacts {
     /// The `href` of the nearest enclosing `<a href>`, as written.
-    pub(crate) link: Option<String>,
+    pub(crate) link: Option<Arc<str>>,
     /// The URL the nearest enclosing `<img>` fetched, as written.
-    pub(crate) image: Option<String>,
+    pub(crate) image: Option<Arc<str>>,
     /// Inside a text-editable control.
     pub(crate) editable: bool,
 }
@@ -106,7 +107,7 @@ fn facts_of<C: RenderConfiguration>(
     for current in chain.into_iter().rev() {
         if doc.tag_name(current) == Some("a") {
             if let Some(href) = doc.attribute(current, "href") {
-                facts.link = Some(href.to_string());
+                facts.link = Some(Arc::from(href));
             }
         }
         if doc.tag_name(current) == Some("img") {
@@ -114,7 +115,7 @@ fn facts_of<C: RenderConfiguration>(
             if let Some(selected) =
                 gosub_render_pipeline::common::media::image_source::select_in_document::<C>(doc, current)
             {
-                facts.image = Some(selected.url);
+                facts.image = Some(Arc::from(selected.url));
             }
         }
         facts.editable |= is_text_input(doc, current);
