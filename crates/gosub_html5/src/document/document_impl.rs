@@ -148,6 +148,8 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
                 // walks every copied ancestor per node, which is quadratic down a deep chain.
                 if let Some(parent) = self.arena.node_ref_mut(copy) {
                     parent.push(child_copy);
+                    let last = parent.children.len() - 1;
+                    self.link_siblings_at(copy, last);
                 }
                 if let Some(node) = self.arena.node_ref_mut(child_copy) {
                     node.parent = Some(copy);
@@ -1003,14 +1005,17 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         // the parent walk in `would_cycle` no longer sees every ancestor.
         self.detach_node(node_id);
         if let Some(parent_node) = self.arena.node_ref_mut(parent_id) {
-            match position {
+            let index = match position {
                 Some(position) if position <= parent_node.children().len() => {
                     parent_node.insert(node_id, position);
+                    position
                 }
                 _ => {
                     parent_node.push(node_id);
+                    parent_node.children.len() - 1
                 }
-            }
+            };
+            self.link_siblings_at(parent_id, index);
         }
         let Some(node) = self.arena.node_ref_mut(node_id) else {
             return Err(AttachError::MissingNode);
@@ -1115,12 +1120,18 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             return;
         };
         if let Some(parent_id) = parent {
-            if let Some(parent_node) = self.arena.node_ref_mut(parent_id) {
-                parent_node.remove(node_id);
+            let removed_at = self
+                .arena
+                .node_ref_mut(parent_id)
+                .and_then(|parent_node| parent_node.remove(node_id));
+            if let Some(index) = removed_at {
+                self.link_siblings_at(parent_id, index);
             }
 
             if let Some(node) = self.arena.node_ref_mut(node_id) {
                 node.set_parent(None);
+                node.previous_sibling = None;
+                node.next_sibling = None;
                 self.refresh_named_ids(node_id, None);
             }
             self.refresh_options(node_id);
@@ -1162,8 +1173,12 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             return;
         };
         if let Some(parent_id) = parent {
-            if let Some(parent_node) = self.arena.node_ref_mut(parent_id) {
-                parent_node.remove(node_id);
+            let removed_at = self
+                .arena
+                .node_ref_mut(parent_id)
+                .and_then(|parent_node| parent_node.remove(node_id));
+            if let Some(index) = removed_at {
+                self.link_siblings_at(parent_id, index);
             }
         }
         // The node and everything below it leave the document tree, so `getElementById` must
@@ -1181,8 +1196,8 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         }
     }
 
-    /// Clear the parent link of `node_id`'s children before its slot goes. The arena keeps them,
-    /// and a parent link to a deleted slot would make that slot their tree root.
+    /// Clear the parent and sibling links of `node_id`'s children before its slot goes. The
+    /// arena keeps them, and a parent link to a deleted slot would make that slot their tree root.
     fn orphan_children(&mut self, node_id: NodeId) {
         let children = self
             .arena
@@ -1192,22 +1207,40 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         for child in children {
             if let Some(node) = self.arena.node_ref_mut(child) {
                 node.set_parent(None);
+                node.previous_sibling = None;
+                node.next_sibling = None;
             }
         }
     }
 
-    pub fn get_next_sibling(&self, reference_node: NodeId) -> Option<NodeId> {
-        let node = self.node_by_id(reference_node)?;
-        let parent = self.node_by_id(node.parent_id()?)?;
-        let idx = parent
-            .children()
-            .iter()
-            .position(|&child_id| child_id == reference_node)?;
-        let next_idx = idx + 1;
-        if parent.children().len() > next_idx {
-            return Some(parent.children()[next_idx]);
+    /// Set the sibling links around `index` of `parent_id`'s children, after a child was put
+    /// there or taken from there: between the child before `index`, the child at it and the
+    /// child after it.
+    fn link_siblings_at(&mut self, parent_id: NodeId, index: usize) {
+        let Some(children) = self.arena.node_ref(parent_id).map(|n| &n.children) else {
+            return;
+        };
+        let before = index.checked_sub(1).and_then(|i| children.get(i).copied());
+        let at = children.get(index).copied();
+        let after = children.get(index + 1).copied();
+        if let Some(node) = before.and_then(|id| self.arena.node_ref_mut(id)) {
+            node.next_sibling = at;
         }
-        None
+        if let Some(node) = at.and_then(|id| self.arena.node_ref_mut(id)) {
+            node.previous_sibling = before;
+            node.next_sibling = after;
+        }
+        if let Some(node) = after.and_then(|id| self.arena.node_ref_mut(id)) {
+            node.previous_sibling = at;
+        }
+    }
+
+    pub fn get_next_sibling(&self, reference_node: NodeId) -> Option<NodeId> {
+        self.node_by_id(reference_node)?.next_sibling
+    }
+
+    pub fn get_previous_sibling(&self, reference_node: NodeId) -> Option<NodeId> {
+        self.node_by_id(reference_node)?.previous_sibling
     }
 
     /// Iterate over all registered nodes with their ids.
@@ -1951,6 +1984,166 @@ mod tests {
         // Unoptimized, a quadratic lookup takes about 6 s here and one pass about 30 ms. The
         // deadline sits far from both, so a slow or busy machine does not trip it.
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// Checks the sibling links of every node against its parent's `children`.
+    fn assert_siblings_match_children(doc: &DocumentImpl<Config>) {
+        for (id, node) in doc.nodes() {
+            let Some(parent) = node.parent_id() else {
+                assert_eq!(doc.next_sibling(id), None, "{id} has no parent");
+                assert_eq!(doc.get_previous_sibling(id), None, "{id} has no parent");
+                continue;
+            };
+            let children = doc.children(parent);
+            let index = children.iter().position(|&c| c == id).unwrap();
+            assert_eq!(doc.next_sibling(id), children.get(index + 1).copied(), "{id}");
+            let before = index.checked_sub(1).map(|i| children[i]);
+            assert_eq!(doc.get_previous_sibling(id), before, "{id}");
+        }
+    }
+
+    #[test]
+    fn sibling_links_follow_the_children_of_a_parsed_tree() {
+        // Text before the table is foster parented in front of it, the misnested `b` goes
+        // through the adoption agency, and the templates hold contents and a shadow root.
+        let doc = crate::html_compile::<Config>(
+            "<!DOCTYPE html><html><head><title>t</title></head><body>\
+             <p>a<b>b</b>c<!--x--></p>\
+             <table><tr><td>1</td></tr>foster<tr><td>2</td></tr></table>\
+             <p>1<b>2<p>3</b>4</p>\
+             <template><i>t</i><u>u</u></template>\
+             <div><template shadowrootmode=open><span>s</span><em>e</em></template>light<s>x</s></div>\
+             </body></html>",
+        );
+        let foster = doc
+            .nodes()
+            .find(|&(id, _)| doc.text_value(id) == Some("foster"))
+            .unwrap()
+            .0;
+        assert_eq!(doc.next_sibling(foster).and_then(|n| doc.tag_name(n)), Some("table"));
+        let table = doc.next_sibling(foster).unwrap();
+        assert_eq!(doc.get_previous_sibling(table), Some(foster));
+        let shadow = doc
+            .nodes()
+            .find(|(_, n)| n.type_of() == NodeType::ShadowRootNode)
+            .unwrap()
+            .0;
+        assert_eq!(doc.children(shadow).len(), 2);
+        assert_siblings_match_children(&doc);
+    }
+
+    #[test]
+    fn sibling_links_follow_the_children_through_every_mutation() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let parent = element(&mut doc, "div", root);
+        let other = element(&mut doc, "div", root);
+        let kids: Vec<NodeId> = (0..6).map(|_| element(&mut doc, "span", parent)).collect();
+        assert_siblings_match_children(&doc);
+
+        type Step<'a> = Box<dyn Fn(&mut DocumentImpl<Config>) + 'a>;
+        let steps: Vec<Step> = vec![
+            // inserted first, in the middle, last, and past the end
+            Box::new(|d| {
+                let text = d.create_text("a", Location::default());
+                d.attach_node(text, parent, Some(0)).unwrap();
+            }),
+            Box::new(|d| {
+                let text = d.create_text("b", Location::default());
+                d.attach_node(text, parent, Some(3)).unwrap();
+            }),
+            Box::new(|d| {
+                let comment = d.create_comment("c", Location::default());
+                let len = d.children(parent).len();
+                d.attach_node(comment, parent, Some(len)).unwrap();
+            }),
+            Box::new(|d| {
+                let text = d.create_text("d", Location::default());
+                d.attach_node(text, parent, Some(99)).unwrap();
+            }),
+            // moved within the parent, forward and back, and to the end
+            Box::new(|d| d.attach_node(kids[0], parent, Some(5)).unwrap()),
+            Box::new(|d| d.attach_node(kids[4], parent, Some(1)).unwrap()),
+            Box::new(|d| d.relocate_node(kids[1], parent)),
+            // moved to another parent
+            Box::new(|d| d.attach_node(kids[2], other, None).unwrap()),
+            Box::new(|d| d.attach_node(kids[3], other, Some(0)).unwrap()),
+            // detached first, in the middle and last
+            Box::new(|d| d.detach_node(d.children(parent)[0])),
+            Box::new(|d| d.detach_node(d.children(parent)[2])),
+            Box::new(|d| d.detach_node(*d.children(parent).last().unwrap())),
+            // deleted from the middle; its id is gone from the arena
+            Box::new(|d| {
+                let child = d.children(parent)[1];
+                Document::remove(d, child);
+                assert_eq!(d.next_sibling(child), None);
+                assert_eq!(d.get_previous_sibling(child), None);
+            }),
+            // a deep copy, linked without `attach_node`
+            Box::new(|d| {
+                let copy = d.clone_node(parent);
+                d.attach_node(copy, root, Some(1)).unwrap();
+            }),
+            // a deleted parent leaves its children without one
+            Box::new(|d| Document::remove(d, other)),
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            step(&mut doc);
+            assert_siblings_match_children(&doc);
+            assert!(doc.children(parent).len() > 1, "step {i} left too few children to test");
+        }
+    }
+
+    /// A document with one parent holding `n` text children.
+    fn many_children(n: usize) -> (DocumentImpl<Config>, NodeId) {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let parent = element(&mut doc, "div", root);
+        for _ in 0..n {
+            let text = doc.create_text("x", Location::default());
+            doc.attach_node(text, parent, None).unwrap();
+        }
+        (doc, parent)
+    }
+
+    /// A `nextSibling` walk over a parent's children takes one step per child.
+    #[test]
+    fn a_next_sibling_walk_over_many_children_is_linear() {
+        const N: usize = 100_000;
+        let (doc, parent) = many_children(N);
+
+        let start = std::time::Instant::now();
+        let mut count = 0;
+        let mut child = doc.children(parent).first().copied();
+        while let Some(current) = child {
+            count += 1;
+            child = doc.next_sibling(current);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(count, N);
+        // Searching the parent's children on each step takes about 10 s here in a debug build
+        // and 0.9 s in release; one step per child about 3 ms. The deadline sits far from both.
+        assert!(elapsed < std::time::Duration::from_millis(250), "{elapsed:?}");
+    }
+
+    /// A `previousSibling` walk from the last child takes one step per child.
+    #[test]
+    fn a_previous_sibling_walk_over_many_children_is_linear() {
+        const N: usize = 100_000;
+        let (doc, parent) = many_children(N);
+
+        let start = std::time::Instant::now();
+        let mut count = 0;
+        let mut child = doc.children(parent).last().copied();
+        while let Some(current) = child {
+            count += 1;
+            child = doc.get_previous_sibling(current);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(count, N);
+        // Searching the parent's children on each step takes about 13 s here in a debug build
+        // and 1 s in release; one step per child about 3 ms. The deadline sits far from both.
+        assert!(elapsed < std::time::Duration::from_millis(250), "{elapsed:?}");
     }
 
     #[test]

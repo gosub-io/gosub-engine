@@ -28,6 +28,13 @@ pub struct NodeImpl {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// The child before this one in its parent's `children`. See `next_sibling`.
+    pub(crate) previous_sibling: Option<NodeId>,
+    /// The child after this one in its parent's `children`, so a sibling walk does not search
+    /// the list. Both links are set by `DocumentImpl` where it changes a child list; a
+    /// `children` change made another way (`push`, `insert`, `remove` through `node_by_id_mut`)
+    /// leaves them stale, and `get_next_sibling` and `get_previous_sibling` answer from them.
+    pub(crate) next_sibling: Option<NodeId>,
     pub data: NodeDataTypeInternal,
     pub registered: bool,
     pub location: Location,
@@ -55,6 +62,8 @@ impl Clone for NodeImpl {
             id: self.id,
             parent: self.parent,
             children: self.children.clone(),
+            previous_sibling: self.previous_sibling,
+            next_sibling: self.next_sibling,
             data: self.data.clone(),
             registered: self.registered,
             location: self.location,
@@ -69,6 +78,8 @@ impl NodeImpl {
             id: NodeId::default(),
             parent: None,
             children: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
             data,
             registered: false,
             location,
@@ -127,6 +138,8 @@ impl NodeImpl {
             id: NodeId::default(),
             parent: None,
             children: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
             data,
             registered: false,
             location: org_node.location,
@@ -237,12 +250,13 @@ impl NodeImpl {
         None
     }
 
-    pub fn remove(&mut self, node_id: NodeId) {
+    /// Remove `node_id` from the children and return the position it had.
+    pub fn remove(&mut self, node_id: NodeId) -> Option<usize> {
         // A node is in a child list at most once: `attach_node` detaches before it inserts.
         // Searched from the end, where the parser takes nodes from.
-        if let Some(idx) = self.children.iter().rposition(|&x| x == node_id) {
-            self.children.remove(idx);
-        }
+        let idx = self.children.iter().rposition(|&x| x == node_id)?;
+        self.children.remove(idx);
+        Some(idx)
     }
 
     pub fn insert(&mut self, node_id: NodeId, idx: usize) {
