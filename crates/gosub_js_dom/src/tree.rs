@@ -35,6 +35,7 @@ pub trait DomTree {
     /// The first element in tree order whose id is `id`.
     fn element_by_id(&self, id: &str) -> Option<NodeId>;
     fn next_sibling(&self, id: NodeId) -> Option<NodeId>;
+    fn previous_sibling(&self, id: NodeId) -> Option<NodeId>;
     /// Whether `id`'s shadow-including root is the document (DOM 4.2.2, "connected"): a
     /// node in the shadow tree of a connected host is connected.
     fn is_connected(&self, id: NodeId) -> bool;
@@ -53,22 +54,12 @@ pub trait DomTree {
         self.text(id).or_else(|| self.comment(id))
     }
 
-    fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let siblings = self.children(self.parent(id)?);
-        let at = siblings.iter().position(|&s| s == id)?;
-        at.checked_sub(1).map(|before| siblings[before])
-    }
-
     fn previous_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let siblings = self.children(self.parent(id)?);
-        let at = siblings.iter().position(|&s| s == id)?;
-        siblings[..at].iter().rev().copied().find(|&s| self.is_element(s))
+        std::iter::successors(self.previous_sibling(id), |&s| self.previous_sibling(s)).find(|&s| self.is_element(s))
     }
 
     fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let siblings = self.children(self.parent(id)?);
-        let at = siblings.iter().position(|&s| s == id)?;
-        siblings[at + 1..].iter().copied().find(|&s| self.is_element(s))
+        std::iter::successors(self.next_sibling(id), |&s| self.next_sibling(s)).find(|&s| self.is_element(s))
     }
 
     fn first_element_child(&self, id: NodeId) -> Option<NodeId> {
@@ -206,6 +197,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
         Document::next_sibling(self, id)
+    }
+
+    fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.get_previous_sibling(id)
     }
 
     fn is_connected(&self, id: NodeId) -> bool {

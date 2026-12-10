@@ -222,6 +222,25 @@ fn siblings_end_in_null_and_element_siblings_skip_other_nodes() {
     );
 }
 
+/// A sibling walk takes the links between siblings, not a search of the parent's children.
+#[test]
+fn a_sibling_walk_is_linear() {
+    let html = format!("<body>{}</body>", "<i></i>x".repeat(25000));
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const walk = (from, step) => { let n = 0; for (let k = from; k; k = k[step]) n++; return n; }; true",
+            "walk(document.body.lastChild, 'previousSibling') === 50000",
+            "walk(document.body.firstChild, 'nextSibling') === 50000",
+            "walk(document.body.lastElementChild, 'previousElementSibling') === 25000",
+            "walk(document.body.firstElementChild, 'nextElementSibling') === 25000",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
 #[test]
 fn child_nodes_is_live_and_the_same_object() {
     check(
@@ -539,13 +558,16 @@ impl gosub_js_dom::DomTree for Counting {
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
         self.inner().next_sibling(id)
     }
+    fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().previous_sibling(id)
+    }
     fn is_connected(&self, id: NodeId) -> bool {
         self.inner().is_connected(id)
     }
 }
 
 #[test]
-fn an_element_sibling_is_found_with_one_look_at_the_siblings() {
+fn an_element_sibling_is_found_without_listing_the_siblings() {
     use gosub_js_dom::DomTree as _;
 
     let html = format!("<body><p id=a></p>{}<p id=b></p></body>", "<!--c-->".repeat(50));
@@ -560,9 +582,8 @@ fn an_element_sibling_is_found_with_one_look_at_the_siblings() {
         panic!("no a or b");
     };
     assert_eq!(tree.next_element_sibling(a), Some(b));
-    assert_eq!(tree.lists.get(), 1);
     assert_eq!(tree.previous_element_sibling(b), Some(a));
-    assert_eq!(tree.lists.get(), 2);
+    assert_eq!(tree.lists.get(), 0);
 }
 
 #[test]
