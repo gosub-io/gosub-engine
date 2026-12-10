@@ -3,14 +3,19 @@
 use gosub_js::{JsResult, Runtime};
 use gosub_js_macros::interface;
 
-use crate::node::{tag_name, Node, NodeData};
+use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::realm::{read, wrap_opt};
 
 pub struct Element;
 
-// interface Element : Node, with ParentNode and NonDocumentTypeChildNode
+// interface Element : Node, with ParentNode, NonDocumentTypeChildNode and ChildNode
 #[interface(extends = Node)]
 impl Element {
+    #[operation]
+    fn remove<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
+        remove_node::<R>(s, this.id())
+    }
+
     #[attribute(readonly, name = "namespaceURI")]
     fn namespace_uri<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
         read::<R, _>(s, |doc| doc.namespace(this.id()).map(str::to_owned))

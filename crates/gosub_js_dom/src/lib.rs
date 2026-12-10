@@ -42,10 +42,18 @@ const UNFORGEABLE: PropertyFlags = PropertyFlags {
     configurable: false,
 };
 
-/// Gives the realm `doc`: its interfaces, `document`, `window` and `self` on the global.
-/// Once per realm, before any page script; a second call throws a `TypeError`.
+/// Gives the realm `doc`: its interfaces and `DOMException`, `document`, `window` and `self`
+/// on the global.
+/// Once per realm, before any page script; a second call throws a `TypeError`. After an
+/// error the realm is half set up and cannot be installed again: discard it.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult<()> {
-    let root = doc.borrow().root();
+    if s.namespace::<DomRealm>().is_some() {
+        return Err(s.throw_error(ErrorKind::TypeError, "the realm already has a document"));
+    }
+    let Ok(root) = doc.try_borrow().map(|doc| doc.root()) else {
+        return Err(realm::in_use::<R>(s));
+    };
+    gosub_js_api::dom_exception::install::<R>(s)?;
     s.new_namespace::<DomRealm>(DomData::new(doc))?;
 
     let global = s.global();

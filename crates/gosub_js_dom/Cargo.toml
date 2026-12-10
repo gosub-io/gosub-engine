@@ -10,6 +10,7 @@ description = "DOM bindings written against gosub_js, over the gosub document"
 gosub_html5 = { version = "0.1.1", registry = "gosub", path = "../gosub_html5" }
 gosub_interface = { version = "0.1.2", registry = "gosub", path = "../gosub_interface" }
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
+gosub_js_api = { version = "0.1.1", registry = "gosub", path = "../gosub_js_api" }
 gosub_js_macros = { version = "0.1.0", registry = "gosub", path = "../gosub_js_macros" }
 gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared" }
 

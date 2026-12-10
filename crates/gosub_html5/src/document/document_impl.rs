@@ -418,6 +418,15 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         }
     }
 
+    fn set_comment_value(&mut self, id: NodeId, value: &str) {
+        let Some(node) = self.arena.node_ref_mut(id) else {
+            return;
+        };
+        if let NodeDataTypeInternal::Comment(ref mut c) = node.data {
+            c.value = value.to_owned();
+        }
+    }
+
     fn doctype_name(&self, id: NodeId) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
             NodeDataTypeInternal::DocType(ref d) => Some(d.name.as_str()),
@@ -2895,5 +2904,22 @@ mod tests {
         }
         let entry = size_of::<(String, String)>();
         assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
+    }
+
+    #[test]
+    fn setting_a_comment_value_changes_only_comments() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let comment = doc.create_comment("old", Location::default());
+        doc.attach_node(comment, root, None).unwrap();
+        let text = doc.create_text("text", Location::default());
+        doc.attach_node(text, root, None).unwrap();
+
+        doc.set_comment_value(comment, "new");
+        assert_eq!(doc.comment_value(comment), Some("new"));
+
+        doc.set_comment_value(text, "not a comment");
+        assert_eq!(doc.text_value(text), Some("text"));
+        assert_eq!(doc.comment_value(text), None);
     }
 }

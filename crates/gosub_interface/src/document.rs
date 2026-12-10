@@ -185,6 +185,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     }
 
     fn comment_value(&self, id: NodeId) -> Option<&str>;
+    /// Replaces a comment's data. Does nothing to a node that is not a comment.
+    fn set_comment_value(&mut self, id: NodeId, value: &str);
 
     fn doctype_name(&self, id: NodeId) -> Option<&str>;
     fn doctype_public_id(&self, id: NodeId) -> Option<&str>;
