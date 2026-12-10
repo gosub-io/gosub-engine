@@ -14,8 +14,9 @@ pub(crate) struct PageRegion {
     /// What a hit on the box hovers: the node laid out into it, or for a `::before`/`::after`
     /// box the element that generated it.
     pub(crate) leaf: NodeId,
-    /// The text of the node laid out into the box, trimmed, when it is a text node with any.
-    pub(crate) text: Option<String>,
+    /// The text of the node laid out into the box, trimmed, when it is a text node with any:
+    /// one copy per node, shared by its boxes (a word each, in mixed inline content).
+    pub(crate) text: Option<Arc<str>>,
     /// What that node and its ancestors make of it.
     pub(crate) facts: NodeFacts,
 }
@@ -34,15 +35,25 @@ pub(crate) struct NodeFacts {
 /// The regions of `layer_list`, topmost first, described from `doc`.
 pub(crate) fn collect<C: RenderConfiguration>(layer_list: &LayerList, doc: &EngineDocument<C>) -> Vec<PageRegion> {
     let mut facts = HashMap::new();
+    let mut texts: HashMap<NodeId, Option<Arc<str>>> = HashMap::new();
     layer_list
         .hit_targets()
         .into_iter()
         .filter_map(|target| {
             let node = layer_list.layout_tree.get_node_by_id(target.element)?.dom_node_id;
-            let text = (doc.node_type(node) == NodeType::TextNode)
-                .then(|| doc.text_value(node).map(|t| t.trim().to_string()))
-                .flatten()
-                .filter(|t| !t.is_empty());
+            let text = texts
+                .entry(node)
+                .or_insert_with(|| {
+                    (doc.node_type(node) == NodeType::TextNode)
+                        .then(|| {
+                            doc.text_value(node)
+                                .map(|t| t.trim())
+                                .filter(|t| !t.is_empty())
+                                .map(Arc::from)
+                        })
+                        .flatten()
+                })
+                .clone();
             Some(PageRegion {
                 target,
                 leaf: pseudo_owner(node).unwrap_or(node),

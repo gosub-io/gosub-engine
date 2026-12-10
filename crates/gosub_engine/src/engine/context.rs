@@ -3120,7 +3120,7 @@ fn describe_region(region: &regions::PageRegion, base: Option<&Url>) -> HitTestR
     HitTestResponse {
         link_url: region.facts.link.as_deref().map(resolve),
         image_url: region.facts.image.as_deref().map(resolve),
-        text: region.text.clone(),
+        text: region.text.as_deref().map(str::to_owned),
         is_editable: region.facts.editable,
         ..Default::default()
     }
@@ -4614,6 +4614,34 @@ mod tests {
             let hit = ctx.hit_test(50.0, 150.0, None);
             assert_eq!(hit.link_url, None);
             assert_eq!(hit.image_url, None);
+        }
+
+        /// The boxes of one text node, a word each in mixed inline content, share its text: one
+        /// copy, however many words.
+        #[test]
+        fn regions_share_a_text_nodes_text() {
+            let html = r#"<html><body style="margin:0"><p>some <b>bold</b> words and more words</p></body></html>"#;
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 500,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let regions = ctx.page().hit_regions().expect("regions");
+
+            let words: Vec<&Arc<str>> = regions
+                .list
+                .iter()
+                .filter_map(|r| r.text.as_ref())
+                .filter(|text| text.starts_with("some"))
+                .collect();
+            assert!(words.len() >= 2, "a box per word: {words:?}");
+            assert!(words.iter().all(|text| Arc::ptr_eq(text, words[0])));
         }
 
         /// A context menu acts as the user: a link or image the page could not follow
