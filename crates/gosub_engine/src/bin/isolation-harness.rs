@@ -9394,7 +9394,7 @@ fn engine_cache_mode() -> i32 {
 
         let page = format!("http://127.0.0.1:{port}/page");
         let mut next_token = 0;
-        let mut source = async |url: &str, reload: Option<bool>| -> Result<usize, String> {
+        let mut source = async |url: &str, reload: Option<bool>| -> Result<bytes::Bytes, String> {
             next_token += 1;
             let token = SourceToken(next_token);
             tab.send(TabCommand::FetchSource {
@@ -9408,7 +9408,7 @@ fn engine_cache_mode() -> i32 {
                 loop {
                     if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = events.recv().await {
                         if t == token {
-                            return result.map(|body| body.body.len());
+                            return result.map(|body| body.body);
                         }
                     }
                 }
@@ -9430,8 +9430,8 @@ fn engine_cache_mode() -> i32 {
                     eprintln!("{what}: {e}");
                     return 1;
                 }
-                Ok(len) if len != "<html><body>page</body></html>".len() => {
-                    eprintln!("{what}: the source view came back with {len} bytes, not the page");
+                Ok(body) if body != b"<html><body>page</body></html>"[..] => {
+                    eprintln!("{what}: the source view came back with {body:?}, not the page");
                     return 1;
                 }
                 Ok(_) => {}
@@ -9443,8 +9443,11 @@ fn engine_cache_mode() -> i32 {
         }
         match source(&format!("http://127.0.0.1:{port}/big"), None).await {
             Err(_) => {}
-            Ok(len) => {
-                eprintln!("a {len}-byte source over the 1024-byte document limit was read whole");
+            Ok(body) => {
+                eprintln!(
+                    "a {}-byte source over the 1024-byte document limit was read whole",
+                    body.len()
+                );
                 return 1;
             }
         }
