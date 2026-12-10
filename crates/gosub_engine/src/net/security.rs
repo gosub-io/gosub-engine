@@ -212,9 +212,14 @@ impl SecuritySlot {
     }
 
     /// Navigation `nav` to `url` failed with `error`: the tab shows its error page. `None`
-    /// for a cancelled one, which leaves the tab where it was.
+    /// for a cancelled one, and for one a newer navigation replaced, which leave the tab where
+    /// it was.
     pub(crate) fn fail(&self, nav: NavigationId, url: &Url, error: &LoadError) -> Option<Arc<SecurityInfo>> {
         let mut state = self.state.lock();
+        // Its result can come in after the next navigation began, the shell's error page too.
+        if state.pending.as_ref().is_some_and(|(id, _)| *id != nav) {
+            return None;
+        }
         let hop = take_hop(&mut state, nav);
         let outcome = match error {
             LoadError::Cancelled { .. } => return None,
@@ -644,6 +649,30 @@ mod tests {
         let error = LoadError::Cancelled { message: "new".into() };
         assert_eq!(slot.fail(next, &url("http://other.test/"), &error), None);
         assert_eq!(slot.get(), Some(shown));
+        SECURITY.remove(tab_id);
+    }
+
+    /// A navigation that fails after the shell's error page began loading does not take the
+    /// place of the failure the page is for.
+    #[test]
+    fn a_replaced_navigation_failing_late_changes_nothing() {
+        let failed = NavigationId::new();
+        let (tab_id, slot, rec) = tab(Role::Document(failed));
+        rec.on_event(accepted("https://bad.test/"));
+        let shown = slot
+            .fail(failed, &url("https://bad.test/"), &tls_error("bad.test"))
+            .expect("a failure is shown");
+        let replaced = NavigationId::new();
+        slot.begin(replaced);
+        let page = NavigationId::new();
+        slot.begin(page);
+        let error = LoadError::Connect {
+            message: "refused".into(),
+        };
+        assert_eq!(slot.fail(replaced, &url("https://bad.test/"), &error), None);
+        slot.abandon(page);
+        assert_eq!(slot.get(), Some(shown));
+        assert!(slot.shows_failure_at(&url("https://bad.test/")));
         SECURITY.remove(tab_id);
     }
 
