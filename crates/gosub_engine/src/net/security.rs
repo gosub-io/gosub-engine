@@ -70,8 +70,9 @@ pub const MAX_MIXED_CONTENT: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MixedContentFinding {
-    /// The insecure URL, as the hop that was refused or rewritten had it, without
-    /// credentials (see [`report_url`]).
+    /// The insecure URL, as the hop that was refused or rewritten had it. As every URL the
+    /// embedder is told about: without its username and password, unless the embedder lets
+    /// sensitive values through when the finding is made (see [`report_url`]).
     pub url: Url,
     /// What the document loaded it as, which decides between the two outcomes (see
     /// [`ResourceKind::mixed_content`]): an image or media is upgraded, anything else is
@@ -89,7 +90,7 @@ pub enum MixedContentOutcome {
     Blocked,
     /// Sent over `https` instead, to `to`.
     Upgraded {
-        /// The URL that was fetched.
+        /// The URL that was fetched, credentials as for [`MixedContentFinding::url`].
         to: Url,
     },
 }
