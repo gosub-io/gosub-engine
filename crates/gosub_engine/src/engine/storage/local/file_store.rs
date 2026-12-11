@@ -103,6 +103,9 @@ struct IndexState {
     /// Areas with items that were loaded or written while the file could not
     /// be read; they go on it with the first read that works.
     pending: BTreeSet<IndexEntry>,
+    /// `entries` differ from the file: a write failed. Every later use of the
+    /// index tries again.
+    unsaved: bool,
 }
 
 impl ZoneIndex {
@@ -113,42 +116,49 @@ impl ZoneIndex {
         }
     }
 
-    /// The entries, read from the file if they are not yet.
+    /// The entries, read from the file if they are not yet, with `pending`
+    /// moved onto them.
     fn loaded<'a>(&self, state: &'a mut IndexState) -> Result<&'a mut BTreeSet<IndexEntry>> {
         let entries = match state.entries.take() {
             Some(entries) => entries,
-            None => self.read(&mut state.pending)?,
+            None => {
+                let mut entries = self.read()?;
+                let before = entries.len();
+                entries.append(&mut state.pending);
+                state.unsaved |= entries.len() > before;
+                entries
+            }
         };
         Ok(state.entries.insert(entries))
     }
 
-    /// The file's entries, with `pending` moved onto it.
-    fn read(&self, pending: &mut BTreeSet<IndexEntry>) -> Result<BTreeSet<IndexEntry>> {
-        let mut entries = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    fn read(&self) -> Result<BTreeSet<IndexEntry>> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 log::warn!("area index {} is damaged ({e}); starting it over", self.path.display());
                 BTreeSet::new()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-            Err(e) => return Err(anyhow!("area index {} cannot be read: {e}", self.path.display())),
-        };
-        let before = entries.len();
-        entries.append(pending);
-        if entries.len() > before {
-            // Not written, they stay in memory: the next change writes them out.
-            if let Err(e) = self.write(&entries) {
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Err(e) => Err(anyhow!("area index {} cannot be read: {e}", self.path.display())),
+        }
+    }
+
+    /// Writes the loaded entries out; until that works, `unsaved` stays set.
+    fn save(&self, state: &mut IndexState) -> Result<()> {
+        let written = write_whole(&self.path, &serde_json::to_vec(self.loaded(state)?)?);
+        state.unsaved = written.is_err();
+        written
+    }
+
+    /// The entries; ones the file does not hold yet are written out first.
+    fn entries(&self) -> Result<Vec<IndexEntry>> {
+        let mut state = self.state.lock();
+        self.loaded(&mut state)?;
+        if state.unsaved {
+            if let Err(e) = self.save(&mut state) {
                 log::warn!("area index {} not updated: {e}", self.path.display());
             }
         }
-        Ok(entries)
-    }
-
-    fn write(&self, entries: &BTreeSet<IndexEntry>) -> Result<()> {
-        write_whole(&self.path, &serde_json::to_vec(entries)?)
-    }
-
-    fn entries(&self) -> Result<Vec<IndexEntry>> {
-        let mut state = self.state.lock();
         Ok(self.loaded(&mut state)?.iter().cloned().collect())
     }
 
@@ -156,14 +166,13 @@ impl ZoneIndex {
     /// take its first item, or it would hold data no listing finds.
     fn add(&self, entry: &IndexEntry) -> Result<()> {
         let mut state = self.state.lock();
-        let entries = self.loaded(&mut state)?;
-        if entries.contains(entry) {
+        let added = self.loaded(&mut state)?.insert(entry.clone());
+        if !added && !state.unsaved {
             return Ok(());
         }
-        entries.insert(entry.clone());
-        let written = self.write(entries);
-        if written.is_err() {
-            entries.remove(entry);
+        let written = self.save(&mut state);
+        if written.is_err() && added {
+            self.loaded(&mut state)?.remove(entry);
         }
         written
     }
@@ -185,21 +194,21 @@ impl ZoneIndex {
     }
 
     /// A failed read or write leaves the area listed, empty: the listing skips
-    /// it, and the next change of the index writes it out.
+    /// it, and the next use of the index writes it out.
     fn remove(&self, entry: &IndexEntry) {
         let mut state = self.state.lock();
         state.pending.remove(entry);
-        let entries = match self.loaded(&mut state) {
-            Ok(entries) => entries,
+        let removed = match self.loaded(&mut state) {
+            Ok(entries) => entries.remove(entry),
             Err(e) => {
                 log::warn!("{e}");
                 return;
             }
         };
-        if !entries.remove(entry) {
+        if !removed && !state.unsaved {
             return;
         }
-        if let Err(e) = self.write(entries) {
+        if let Err(e) = self.save(&mut state) {
             log::warn!("area index {} not updated: {e}", self.path.display());
         }
     }
@@ -983,6 +992,50 @@ mod tests {
         );
         fresh.set_item("k", "v").expect("set once the index reads");
         assert_eq!(listed(&store, zone).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Areas loaded while the index could not be read, and that the first read
+    /// then failed to write out, are written out by a later use of the index.
+    #[cfg(unix)]
+    #[test]
+    fn pending_areas_that_fail_to_write_are_written_later() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("index-pending-unsaved");
+        let zone = ZoneId::new();
+        {
+            let store = FileLocalStore::open(&dir).expect("open");
+            for o in ["https://kept.test", "https://old.test"] {
+                store
+                    .area(zone, &PartitionKey::None, &origin(o))
+                    .expect("area")
+                    .set_item("k", "v")
+                    .expect("set");
+            }
+        }
+        let index = dir.join(index_file_name(&zone.to_string()));
+        std::fs::write(&index, br#"[["none","https://kept.test"]]"#).expect("write");
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&index).is_ok() {
+            // Root reads it anyway.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let store = FileLocalStore::open(&dir).expect("reopen");
+        let _old = store
+            .area(zone, &PartitionKey::None, &origin("https://old.test"))
+            .expect("area");
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        // The staging file's name taken by a directory: the index cannot be written.
+        let staging = index.with_extension("json.new");
+        std::fs::create_dir(&staging).expect("block staging");
+        assert_eq!(listed(&store, zone).len(), 2);
+        assert!(!std::fs::read_to_string(&index).expect("index").contains("old.test"));
+
+        std::fs::remove_dir(&staging).expect("unblock staging");
+        assert_eq!(listed(&store, zone).len(), 2);
+        let on_disk = std::fs::read_to_string(&index).expect("index");
+        assert!(on_disk.contains("old.test"), "written once it can be: {on_disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
