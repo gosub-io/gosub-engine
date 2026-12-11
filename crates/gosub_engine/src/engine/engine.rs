@@ -3971,7 +3971,7 @@ mod tests {
         })
         .await
         .expect("the stylesheet and the image never ended");
-        let findings: Vec<MixedContentFinding> = tab.security().expect("security state").mixed_content.clone();
+        let findings: Vec<MixedContentFinding> = tab.security().expect("security state").mixed_content.to_vec();
         let outcome = |at: &str| {
             findings
                 .iter()

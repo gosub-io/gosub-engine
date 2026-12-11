@@ -56,7 +56,10 @@ pub struct SecurityInfo {
     /// Known gap: a load that sonar joins onto the same request already in flight (from
     /// another tab, say) gets none of its `SecurityUpgraded`, so an upgrade is listed only for
     /// the load that started the fetch (GOS-722). Blocks are listed for every load.
-    pub mixed_content: Vec<MixedContentFinding>,
+    ///
+    /// Shared between the states a tab goes through: a change to anything else, or a finding
+    /// past the cap, does not copy it.
+    pub mixed_content: Arc<Vec<MixedContentFinding>>,
 }
 
 /// The most mixed-content findings a document keeps.
@@ -202,7 +205,7 @@ struct Hop {
     source: ResponseSource,
     subresources: SubresourceSummary,
     hosts: HashSet<String>,
-    mixed_content: Vec<MixedContentFinding>,
+    mixed_content: Arc<Vec<MixedContentFinding>>,
     /// A redirect on the way turned the request into a GET: a 301, 302 or 303 does that to
     /// a POST (Fetch 4.4), a 307 or 308 keeps the method.
     as_get: bool,
@@ -279,7 +282,7 @@ impl SecuritySlot {
             upgrade: hop.upgrade,
             source: hop.source,
             subresources: SubresourceSummary::default(),
-            mixed_content: Vec::new(),
+            mixed_content: Arc::default(),
         });
         state.hosts.clear();
         state.committed = Some(nav);
@@ -433,13 +436,18 @@ fn tally(summary: &mut SubresourceSummary, hosts: &mut HashSet<String>, url: &Ur
 }
 
 /// Count `finding` into `summary` and keep it in `list` while there is room.
-fn add_finding(summary: &mut SubresourceSummary, list: &mut Vec<MixedContentFinding>, finding: MixedContentFinding) {
+fn add_finding(
+    summary: &mut SubresourceSummary,
+    list: &mut Arc<Vec<MixedContentFinding>>,
+    finding: MixedContentFinding,
+) {
     match finding.outcome {
         MixedContentOutcome::Blocked => summary.mixed_blocked += 1,
         MixedContentOutcome::Upgraded { .. } => summary.mixed_upgraded += 1,
     }
     if list.len() < MAX_MIXED_CONTENT {
-        list.push(finding);
+        // A copy only while the list is shared with a state the tab already showed.
+        Arc::make_mut(list).push(finding);
     }
 }
 
@@ -1222,7 +1230,7 @@ mod tests {
         }
 
         assert_eq!(
-            slot.get().unwrap().mixed_content,
+            *slot.get().unwrap().mixed_content,
             vec![finding(
                 "http://cdn.test/moved.js",
                 SCRIPT,
@@ -1259,7 +1267,7 @@ mod tests {
 
         let info = slot.get().unwrap();
         assert_eq!(info.mixed_content.len(), 2);
-        for f in &info.mixed_content {
+        for f in info.mixed_content.iter() {
             let to = match &f.outcome {
                 MixedContentOutcome::Upgraded { to } => Some(to),
                 MixedContentOutcome::Blocked => None,
@@ -1295,7 +1303,7 @@ mod tests {
 
         let info = slot.get().unwrap();
         assert_eq!(
-            info.mixed_content,
+            *info.mixed_content,
             vec![finding("http://cdn.test/a.js", SCRIPT, MixedContentOutcome::Blocked)]
         );
         assert_eq!(
@@ -1315,7 +1323,7 @@ mod tests {
 
         let info = slot.get().unwrap();
         assert_eq!(
-            info.mixed_content,
+            *info.mixed_content,
             vec![finding(
                 "http://img.test/a.png",
                 IMAGE,
@@ -1351,7 +1359,7 @@ mod tests {
         )));
 
         assert_eq!(
-            slot.get().unwrap().mixed_content,
+            *slot.get().unwrap().mixed_content,
             vec![
                 finding(
                     "http://cdn.test/a.css",
@@ -1387,7 +1395,7 @@ mod tests {
         });
 
         let info = slot.get().unwrap();
-        assert_eq!(info.mixed_content, Vec::new());
+        assert_eq!(*info.mixed_content, Vec::new());
         assert_eq!(
             (info.subresources.mixed_blocked, info.subresources.mixed_upgraded),
             (0, 0)
@@ -1417,14 +1425,14 @@ mod tests {
         slot.begin(nav);
         wrap(nav).on_event(blocked("http://cdn.test/early.js", NetBlockReason::MixedContent));
         assert_eq!(
-            slot.get().unwrap().mixed_content,
+            *slot.get().unwrap().mixed_content,
             Vec::new(),
             "the page still shown is unchanged"
         );
 
         let info = slot.commit(nav, &url("https://site.test/"));
         assert_eq!(
-            info.mixed_content,
+            *info.mixed_content,
             vec![finding(
                 "http://cdn.test/early.js",
                 SCRIPT,
@@ -1441,7 +1449,7 @@ mod tests {
         );
 
         let info = slot.commit(NavigationId::new(), &url("https://site.test/next"));
-        assert_eq!(info.mixed_content, Vec::new());
+        assert_eq!(*info.mixed_content, Vec::new());
         assert_eq!(info.subresources.mixed_blocked, 0);
 
         let next = NavigationId::new();
@@ -1451,7 +1459,7 @@ mod tests {
             message: "refused".into(),
         };
         let info = slot.fail(next, &url("https://gone.test/"), &error).unwrap();
-        assert_eq!(info.mixed_content, Vec::new(), "an error page has no subresources");
+        assert_eq!(*info.mixed_content, Vec::new(), "an error page has no subresources");
         SECURITY.remove(tab_id);
     }
 
@@ -1471,6 +1479,36 @@ mod tests {
         assert_eq!(info.mixed_content.len(), MAX_MIXED_CONTENT);
         assert_eq!(info.mixed_content[0].url, url("http://cdn.test/0.js"));
         assert_eq!(info.subresources.mixed_blocked as usize, MAX_MIXED_CONTENT + 10);
+        SECURITY.remove(tab_id);
+    }
+
+    /// A count that moves and a finding past the cap leave the list as it was, shared, not
+    /// copied: a page with many findings and many loads would copy it on every load.
+    #[test]
+    fn the_list_is_not_copied_when_it_does_not_change() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        let script = load(tab_id, SCRIPT);
+        for n in 0..MAX_MIXED_CONTENT {
+            script.on_event(blocked(
+                &format!("http://cdn.test/{n}.js"),
+                NetBlockReason::MixedContent,
+            ));
+        }
+        let full = slot.get().unwrap();
+
+        load(tab_id, IMAGE).on_event(finished("https://site.test/a.png"));
+        let counted = slot.get().unwrap();
+        assert_eq!(counted.subresources.over_tls, full.subresources.over_tls + 1);
+        assert!(Arc::ptr_eq(&counted.mixed_content, &full.mixed_content));
+
+        script.on_event(blocked("http://cdn.test/more.js", NetBlockReason::MixedContent));
+        let past_cap = slot.get().unwrap();
+        assert_eq!(
+            past_cap.subresources.mixed_blocked,
+            counted.subresources.mixed_blocked + 1
+        );
+        assert!(Arc::ptr_eq(&past_cap.mixed_content, &full.mixed_content));
         SECURITY.remove(tab_id);
     }
 
