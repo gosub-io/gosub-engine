@@ -11784,11 +11784,16 @@ a client certificate asked for and presented"
 /// and loaded, and a failed handshake, on the first hop or on the one a redirect leads to,
 /// names the hop that failed. The failure crosses the link as a string, so it is a plain
 /// `Failed` here, not `TlsFailed`; GOS-219 types it. The shell's page for a failure, loaded
-/// at the failed address, keeps the failure's state.
+/// at the failed address, keeps the failure's state. A loopback page's http stylesheet and
+/// image on another host are listed as blocked and upgraded mixed content.
 fn engine_security() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityInfo, SecurityOutcome, TabCommand};
+    use gosub_engine::events::{
+        EngineEvent, MixedContentOutcome, NavigationEvent, ResourceEvent, ResourceUpdate, SecurityInfo,
+        SecurityOutcome, TabCommand,
+    };
     use gosub_engine::net::protocols::Transport;
+    use gosub_engine::net::types::ResourceKind;
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
@@ -11833,6 +11838,16 @@ fn engine_security() -> i32 {
             eprintln!("could not start the redirecting server");
             return 1;
         };
+        let body = r#"<!DOCTYPE html><link rel="stylesheet" href="http://mixed.test/a.css"><img src="http://mixed.test/b.png">"#;
+        let Some(mixed) = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+        else {
+            eprintln!("could not start the mixed-content server");
+            return 1;
+        };
 
         let mut engine: GosubEngine = GosubEngine::new(
             None,
@@ -11846,6 +11861,7 @@ fn engine_security() -> i32 {
             }
         }
         let mut events = engine.subscribe_events();
+        let mut resources = engine.subscribe_resource_events();
         let Ok(run) = engine.start() else {
             eprintln!("engine failed to start");
             return 1;
@@ -11957,6 +11973,41 @@ fn engine_security() -> i32 {
                 || info.outcome != SecurityOutcome::Failed
             {
                 return Err(format!("the failed redirect hop: {info:?}"));
+            }
+            security_after(&tab, &mut events, format!("http://127.0.0.1:{mixed}/")).await?;
+            // Both loads end first: an upgraded image whose host has no https is retried, and
+            // each attempt reports its upgrade again.
+            let mut ended = [false; 2];
+            while ended != [true, true] {
+                match tokio::time::timeout(Duration::from_secs(20), resources.recv()).await {
+                    Ok(Ok(ResourceUpdate {
+                        event: ResourceEvent::Failed { url, .. },
+                        ..
+                    })) => {
+                        ended[0] |= url.contains("mixed.test/a.css");
+                        ended[1] |= url.contains("mixed.test/b.png");
+                    }
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(_)) => return Err("resource channel closed".into()),
+                    Err(_) => return Err(format!("the mixed-content loads never ended: {ended:?}")),
+                }
+            }
+            let findings = tab.security().map(|info| info.mixed_content.clone()).unwrap_or_default();
+            let outcome = |at: &str| {
+                findings
+                    .iter()
+                    .find(|f| f.url.as_str() == at)
+                    .map(|f| (f.kind, f.outcome.clone()))
+            };
+            let stylesheet_blocked =
+                outcome("http://mixed.test/a.css") == Some((ResourceKind::Stylesheet, MixedContentOutcome::Blocked));
+            let image_upgraded = matches!(
+                outcome("http://mixed.test/b.png"),
+                Some((ResourceKind::Image { .. }, MixedContentOutcome::Upgraded { to }))
+                    if to.as_str() == "https://mixed.test/b.png"
+            );
+            if findings.len() != 2 || !stylesheet_blocked || !image_upgraded {
+                return Err(format!("the mixed-content page: {findings:?}"));
             }
             Ok(())
         };

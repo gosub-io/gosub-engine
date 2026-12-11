@@ -141,8 +141,8 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
 }
 
 /// A tab's security state with the network process fetching: an http page, a failed
-/// handshake and its error page, which keeps the failure, and one failed on a redirect hop,
-/// which the state names.
+/// handshake and its error page, which keeps the failure, one failed on a redirect hop,
+/// which the state names, and a page's mixed content, listed as blocked and upgraded.
 #[test]
 fn a_tabs_security_state_through_the_network_process() {
     let out = run("engine-security");

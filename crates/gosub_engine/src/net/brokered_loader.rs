@@ -14,7 +14,7 @@ use crate::engine::types::IoChannel;
 use crate::engine::types::{NavigationId, RequestId};
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
 use crate::net::resource_loader::{LoadError, LoadedResource, ResourceLoader};
-use crate::net::types::{FetchHandle, FetchRequest, FetchResult, ResourceKind, SubresourceOf};
+use crate::net::types::{FetchHandle, FetchRequest, FetchResult, Initiator, ResourceKind, SubresourceOf};
 use crate::tab::TabId;
 use crate::zone::ZoneId;
 use gosub_sonar::ReferrerPolicy;
@@ -54,6 +54,8 @@ pub struct BrokeredLoader {
     navigation: Option<NavigationId>,
     /// The tab's `Accept-Language`, as the in-process fetches send it.
     accept_language: Option<String>,
+    /// How long a load waits for its reply: [`BROKER_REPLY_TIMEOUT`], shorter in tests.
+    reply_timeout: Duration,
     /// What this loader's requests say they are for: a document reference of
     /// its own, one per loader (so one per tab), shared by the per-document
     /// loaders cloned from it. The I/O side records which tab it belongs to,
@@ -84,6 +86,7 @@ impl BrokeredLoader {
             document: None,
             navigation: None,
             accept_language: None,
+            reply_timeout: BROKER_REPLY_TIMEOUT,
             reference: next_document_reference(),
         }
     }
@@ -137,7 +140,9 @@ impl BrokeredLoader {
     /// applies the private-network and opaque-response policies to it. A
     /// `Document` here would read as a navigation there, which reaches
     /// loopback and skips the opaque-response filter, and the renderer is
-    /// the one naming it. `kind` only picks the mixed-content handling.
+    /// the one naming it. `kind` picks the mixed-content handling, and is
+    /// what the tab's records (network log, mixed-content findings) call the
+    /// load, as for an in-process one.
     fn request(&self, url: &Url, kind: ResourceKind, document: Option<(Url, ReferrerPolicy)>) -> FetchRequest {
         let mut headers = http::HeaderMap::new();
         if let Some(langs) = &self.accept_language {
@@ -146,6 +151,8 @@ impl BrokeredLoader {
             }
         }
         let req_id = RequestId::new();
+        // The initiator is what the network's `Application` maps back to.
+        REF_REGISTRY.register_request(req_id, kind, Initiator::Parser);
         if let Some(nav) = self.navigation {
             REF_REGISTRY.register_navigation(req_id, nav);
         }
@@ -181,7 +188,19 @@ impl BrokeredLoader {
             return Err(LoadError::UnsupportedUrl(url.to_string()));
         }
         warn_if_current_thread_runtime();
-        let req = self.request(url, kind, document);
+        self.fetch(self.request(url, kind, document))
+    }
+
+    /// Send `req` to the I/O runtime and wait for its reply.
+    ///
+    /// What [`request`](Self::request) registered for it is dropped once the I/O side is done
+    /// with the request: it answered, or dropped the reply, which is how it reports a fetch it
+    /// cancelled, queued or running. Not when the wait runs out: a load still queued reads its
+    /// navigation when the I/O side starts it, and would count under the page committed by then.
+    /// The I/O side does not drop it itself for a load no tab owns, nor for one cancelled
+    /// before it started.
+    fn fetch(&self, req: FetchRequest) -> Result<FetchResult, LoadError> {
+        let url = req.url.clone();
         let req_id = req.req_id;
 
         let cancel = self.cancel.child_token();
@@ -199,7 +218,9 @@ impl BrokeredLoader {
         // With neither there is nothing to run it on, which is an error, not a
         // panic in `tokio::spawn`.
         let relay = async move {
-            if let Ok(result) = io_rx.await {
+            let reply = io_rx.await;
+            REF_REGISTRY.forget_request(req_id);
+            if let Ok(result) = reply {
                 let _ = reply_tx.send(result);
             }
         };
@@ -216,6 +237,8 @@ impl BrokeredLoader {
             }
         }
 
+        // A refused send drops the command, so the relay settles too; dropped here as well,
+        // so it is gone by the time the error is.
         self.io_tx
             .send(IoCommand::Fetch {
                 zone_id: self.zone_id,
@@ -236,7 +259,7 @@ impl BrokeredLoader {
         // `block_in_place` hands the core (and that slot) to another thread
         // for the duration. Outside a multi-thread runtime worker there is no
         // core to hand over, and a plain blocking wait is correct.
-        let wait = || reply_rx.recv_timeout(BROKER_REPLY_TIMEOUT);
+        let wait = || reply_rx.recv_timeout(self.reply_timeout);
         let result = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(wait)
@@ -244,7 +267,10 @@ impl BrokeredLoader {
             _ => wait(),
         };
         result.map_err(|_| {
-            log::warn!("brokered load of {url} produced no reply within {BROKER_REPLY_TIMEOUT:?}");
+            log::warn!(
+                "brokered load of {url} produced no reply within {:?}",
+                self.reply_timeout
+            );
             // Nobody is waiting anymore: free the in-flight slot and the child's work.
             cancel.cancel();
             LoadError::TimedOut
@@ -467,5 +493,164 @@ mod tests {
 
         let req = loader.request(&url, ResourceKind::Stylesheet, None);
         assert_eq!(REF_REGISTRY.request_navigation(req.req_id), None);
+    }
+
+    /// A load drops what its request registered once the reply is in, also when no tab owns
+    /// it and no observer would.
+    #[test]
+    fn a_load_without_a_tab_leaves_nothing_registered() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (event_tx, _events) = tokio::sync::broadcast::channel(16);
+        let ctx = Arc::new(crate::engine::EngineContext {
+            event_tx,
+            ..Default::default()
+        });
+        let io = crate::net::io_runtime::spawn_io_thread(ctx);
+        let loader = BrokeredLoader::new(ZoneId::new(), None, io.subscribe());
+        let bound = BrokeredLoader {
+            navigation: Some(NavigationId::new()),
+            ..loader
+        };
+
+        let req = bound.request(
+            &Url::parse("data:text/plain,hello").unwrap(),
+            ResourceKind::Stylesheet,
+            None,
+        );
+        let req_id = req.req_id;
+        assert!(REF_REGISTRY.request_meta(req_id).is_some());
+        assert!(matches!(bound.fetch(req), Ok(FetchResult::Buffered { .. })));
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
+    }
+
+    /// A load that timed out may still be queued on the I/O side, which reads its navigation
+    /// when it starts it: the load keeps what it registered, so it does not count under the
+    /// page committed by then. Once the I/O side lets go of it unanswered, which is all it does
+    /// with a load cancelled before it started, the registration goes too.
+    #[test]
+    fn a_timed_out_load_keeps_its_navigation_until_the_io_side_lets_go() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        // Nothing reads the channel until the loads have timed out.
+        let (io_tx, mut io_rx) = tokio::sync::mpsc::unbounded_channel::<IoCommand>();
+        let url = Url::parse("http://cdn.test/a.css").unwrap();
+
+        let mut timed_out = Vec::new();
+        for tab_id in [Some(TabId::new()), None] {
+            let nav = NavigationId::new();
+            let loader = BrokeredLoader {
+                navigation: Some(nav),
+                reply_timeout: Duration::from_millis(20),
+                ..BrokeredLoader::new(ZoneId::new(), tab_id, io_tx.clone())
+            };
+            let req = loader.request(&url, ResourceKind::Stylesheet, None);
+            let req_id = req.req_id;
+            assert!(matches!(loader.fetch(req), Err(LoadError::TimedOut)));
+            assert_eq!(REF_REGISTRY.request_navigation(req_id), Some(nav));
+            assert_eq!(
+                REF_REGISTRY.request_meta(req_id),
+                Some((ResourceKind::Stylesheet, Initiator::Parser))
+            );
+            timed_out.push(req_id);
+        }
+
+        // The I/O side takes the cancelled loads and drops them without a reply or an event.
+        while let Ok(command) = io_rx.try_recv() {
+            drop(command);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let registered = |id| REF_REGISTRY.request_meta(id).is_some() || REF_REGISTRY.request_navigation(id).is_some();
+        while timed_out.iter().any(|&id| registered(id)) {
+            assert!(std::time::Instant::now() < deadline, "the registrations stay");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A tab's load the I/O side never got drops what it registered at once.
+    #[test]
+    fn a_load_the_io_side_never_got_leaves_nothing_registered() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (io_tx, io_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(io_rx);
+        let loader = BrokeredLoader {
+            navigation: Some(NavigationId::new()),
+            ..BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx)
+        };
+
+        let req = loader.request(
+            &Url::parse("http://cdn.test/a.css").unwrap(),
+            ResourceKind::Stylesheet,
+            None,
+        );
+        let req_id = req.req_id;
+        assert!(matches!(loader.fetch(req), Err(LoadError::Failed(_))));
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+    }
+
+    /// The I/O side reports a fetch it cancelled by dropping the reply: it is done with the
+    /// request, so a tab's load drops what it registered too, before its wait runs out.
+    #[test]
+    fn a_load_the_io_side_cancelled_leaves_nothing_registered() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (io_tx, mut io_rx) = tokio::sync::mpsc::unbounded_channel::<IoCommand>();
+        rt.spawn(async move {
+            while let Some(command) = io_rx.recv().await {
+                drop(command);
+            }
+        });
+        let loader = BrokeredLoader {
+            navigation: Some(NavigationId::new()),
+            ..BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx)
+        };
+
+        let req = loader.request(
+            &Url::parse("http://cdn.test/a.css").unwrap(),
+            ResourceKind::Stylesheet,
+            None,
+        );
+        let req_id = req.req_id;
+        assert!(matches!(loader.fetch(req), Err(LoadError::TimedOut)));
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+    }
+
+    /// The network kind is `Asset` whatever the renderer named, so the kind it named is
+    /// registered per request: the tab's records (a mixed-content finding, the network log)
+    /// read it there, as for an in-process load.
+    #[test]
+    fn a_request_registers_the_kind_the_renderer_named() {
+        let (io_tx, _io_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loader = BrokeredLoader::new(ZoneId::new(), None, io_tx);
+        let page = Url::parse("https://a.test/").unwrap();
+        let url = Url::parse("http://cdn.test/a.css").unwrap();
+        let image = ResourceKind::Image { imageset: false };
+
+        for kind in [ResourceKind::Stylesheet, image, ResourceKind::Document] {
+            let req = loader.request(&url, kind, Some((page.clone(), ReferrerPolicy::default())));
+            assert_eq!(req.kind, gosub_sonar::net::types::ResourceKind::Asset);
+            assert_eq!(REF_REGISTRY.request_meta(req.req_id), Some((kind, Initiator::Parser)));
+            REF_REGISTRY.forget_request(req.req_id);
+        }
     }
 }

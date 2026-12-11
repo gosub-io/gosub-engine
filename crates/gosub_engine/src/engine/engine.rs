@@ -4165,6 +4165,77 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A page on a potentially trustworthy origin (loopback) that asks for a stylesheet and an
+    /// image over http on another host: the stylesheet is blocked and the image upgraded, and
+    /// the tab's security state lists both.
+    #[tokio::test]
+    async fn a_tab_lists_the_mixed_content_of_its_page() {
+        use crate::events::{MixedContentFinding, MixedContentOutcome};
+
+        let body = r#"<!DOCTYPE html><link rel="stylesheet" href="http://mixed.test/a.css"><img src="http://mixed.test/b.png">"#;
+        let page = serve_head(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let mut resources = engine.subscribe_resource_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{page}/")).await;
+        // Wait for both loads to end: an upgraded image whose host has no https is retried,
+        // and each attempt reports its upgrade again.
+        let mut ended = [false; 2];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while ended != [true, true] {
+                match resources.recv().await {
+                    Ok(crate::events::ResourceUpdate {
+                        event: crate::events::ResourceEvent::Failed { url, .. },
+                        ..
+                    }) => {
+                        ended[0] |= url.contains("mixed.test/a.css");
+                        ended[1] |= url.contains("mixed.test/b.png");
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("resource stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the stylesheet and the image never ended");
+        let findings: Vec<MixedContentFinding> = tab.security().expect("security state").mixed_content.to_vec();
+        let outcome = |at: &str| {
+            findings
+                .iter()
+                .find(|f| f.url.as_str() == at)
+                .map(|f| (f.kind, f.outcome.clone()))
+        };
+        assert_eq!(
+            outcome("http://mixed.test/a.css"),
+            Some((
+                crate::net::types::ResourceKind::Stylesheet,
+                MixedContentOutcome::Blocked
+            )),
+            "{findings:?}"
+        );
+        assert!(
+            matches!(
+                outcome("http://mixed.test/b.png"),
+                Some((crate::net::types::ResourceKind::Image { .. }, MixedContentOutcome::Upgraded { to }))
+                    if to.as_str() == "https://mixed.test/b.png"
+            ),
+            "{findings:?}"
+        );
+        assert_eq!(findings.len(), 2, "one finding per load: {findings:?}");
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A cookie a redirect sets reaches the jar before the redirect is
     /// followed, and rides on the next hop: the login shape, where a `302`
     /// hands out the session and sends the browser to the page that needs it.
