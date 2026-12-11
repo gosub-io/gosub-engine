@@ -9,7 +9,7 @@
 //! Since a name cannot be turned back into its tuple and the directory cannot
 //! be listed, each zone keeps an index file of its areas that hold items.
 
-use crate::engine::storage::types::parse_origin;
+use crate::engine::storage::types::{parse_origin, parse_top_level};
 use crate::storage::{LocalStore, PartitionKey, StorageArea};
 use crate::zone::ZoneId;
 use anyhow::{anyhow, Result};
@@ -310,7 +310,7 @@ pub fn partition_from_name(name: &str) -> Option<PartitionKey> {
         return Some(PartitionKey::None);
     }
     if let Some(top) = name.strip_prefix("top:") {
-        return parse_origin(top).map(PartitionKey::TopLevel);
+        return parse_top_level(top).map(PartitionKey::TopLevel);
     }
     name.strip_prefix("custom:")
         .map(|s| PartitionKey::Custom(s.to_string()))

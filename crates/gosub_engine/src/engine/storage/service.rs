@@ -300,6 +300,8 @@ mod tests {
             (PartitionKey::None, o("http://www.example.com:8080")),
             (under("https://example.org"), o("https://cdn.example.com")),
             (under("https://www.example.com"), o("https://ads.test")),
+            // Under an opaque top-level page (a `data:` URL).
+            (under("data:text/plain,x"), o("https://cdn.example.com")),
         ];
         for (part, origin) in kept.iter().chain(&cleared) {
             service
@@ -314,6 +316,15 @@ mod tests {
             .unwrap()
             .set_item("k", "v")
             .unwrap();
+        let listed = service.local_areas(zone).unwrap();
+        assert_eq!(listed.len(), kept.len() + cleared.len(), "{listed:?}");
+        assert!(
+            listed.iter().any(|(part, origin)| {
+                matches!(part, PartitionKey::TopLevel(top) if !top.is_tuple())
+                    && *origin == o("https://cdn.example.com")
+            }),
+            "listed under an opaque top-level origin: {listed:?}"
+        );
 
         service.clear_local_site(zone, "example.com").unwrap();
 

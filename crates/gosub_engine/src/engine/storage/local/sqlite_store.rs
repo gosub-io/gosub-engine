@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::engine::storage::area::{LocalStore, StorageArea};
 use crate::engine::storage::sqlite_key::{SqliteConnectionManager, SqliteKey};
-use crate::engine::storage::types::{parse_origin, PartitionKey};
+use crate::engine::storage::types::{parse_origin, parse_top_level, PartitionKey};
 use crate::zone::ZoneId;
 
 /// How long a statement waits for another connection's lock before failing. Another process
@@ -101,7 +101,7 @@ impl LocalStore for SqliteLocalStore {
             // The inverse of the encoding in `area`.
             let part = if partition.is_empty() {
                 PartitionKey::None
-            } else if let Some(top) = partition.strip_prefix("top:").and_then(parse_origin) {
+            } else if let Some(top) = partition.strip_prefix("top:").and_then(parse_top_level) {
                 PartitionKey::TopLevel(top)
             } else {
                 PartitionKey::Custom(partition)
