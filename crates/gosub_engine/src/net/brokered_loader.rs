@@ -14,7 +14,7 @@ use crate::engine::types::IoChannel;
 use crate::engine::types::{NavigationId, RequestId};
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
 use crate::net::resource_loader::{LoadError, LoadedResource, ResourceLoader};
-use crate::net::types::{FetchHandle, FetchRequest, FetchResult, ResourceKind, SubresourceOf};
+use crate::net::types::{FetchHandle, FetchRequest, FetchResult, Initiator, ResourceKind, SubresourceOf};
 use crate::tab::TabId;
 use crate::zone::ZoneId;
 use gosub_sonar::ReferrerPolicy;
@@ -137,7 +137,9 @@ impl BrokeredLoader {
     /// applies the private-network and opaque-response policies to it. A
     /// `Document` here would read as a navigation there, which reaches
     /// loopback and skips the opaque-response filter, and the renderer is
-    /// the one naming it. `kind` only picks the mixed-content handling.
+    /// the one naming it. `kind` picks the mixed-content handling, and is
+    /// what the tab's records (network log, mixed-content findings) call the
+    /// load, as for an in-process one.
     fn request(&self, url: &Url, kind: ResourceKind, document: Option<(Url, ReferrerPolicy)>) -> FetchRequest {
         let mut headers = http::HeaderMap::new();
         if let Some(langs) = &self.accept_language {
@@ -146,6 +148,8 @@ impl BrokeredLoader {
             }
         }
         let req_id = RequestId::new();
+        // The initiator is what the network's `Application` maps back to.
+        REF_REGISTRY.register_request(req_id, kind, Initiator::Parser);
         if let Some(nav) = self.navigation {
             REF_REGISTRY.register_navigation(req_id, nav);
         }
@@ -181,7 +185,21 @@ impl BrokeredLoader {
             return Err(LoadError::UnsupportedUrl(url.to_string()));
         }
         warn_if_current_thread_runtime();
-        let req = self.request(url, kind, document);
+        self.fetch(self.request(url, kind, document))
+    }
+
+    /// Send `req` to the I/O runtime and wait for its reply, then drop what
+    /// [`request`](Self::request) registered for it: an observer reads that when the fetch
+    /// starts, and the observer of a load no tab owns never drops it.
+    fn fetch(&self, req: FetchRequest) -> Result<FetchResult, LoadError> {
+        let req_id = req.req_id;
+        let result = self.exchange(req);
+        REF_REGISTRY.forget_request(req_id);
+        result
+    }
+
+    fn exchange(&self, req: FetchRequest) -> Result<FetchResult, LoadError> {
+        let url = req.url.clone();
         let req_id = req.req_id;
 
         let cancel = self.cancel.child_token();
@@ -210,10 +228,7 @@ impl BrokeredLoader {
             Some(handle) => {
                 handle.spawn(relay);
             }
-            None => {
-                REF_REGISTRY.forget_request(req_id);
-                return Err(LoadError::Failed("no runtime to relay the reply on".into()));
-            }
+            None => return Err(LoadError::Failed("no runtime to relay the reply on".into())),
         }
 
         self.io_tx
@@ -224,10 +239,7 @@ impl BrokeredLoader {
                 handle,
                 reply_tx: io_tx,
             })
-            .map_err(|_| {
-                REF_REGISTRY.forget_request(req_id);
-                LoadError::Failed("the I/O runtime has shut down".into())
-            })?;
+            .map_err(|_| LoadError::Failed("the I/O runtime has shut down".into()))?;
 
         // The blocking wait must not hold this worker's scheduler core: the
         // send above has just woken the I/O task into this worker's LIFO slot,
@@ -467,5 +479,58 @@ mod tests {
 
         let req = loader.request(&url, ResourceKind::Stylesheet, None);
         assert_eq!(REF_REGISTRY.request_navigation(req.req_id), None);
+    }
+
+    /// A load drops what its request registered once the reply is in, also when no tab owns
+    /// it and no observer would.
+    #[test]
+    fn a_load_without_a_tab_leaves_nothing_registered() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (event_tx, _events) = tokio::sync::broadcast::channel(16);
+        let ctx = Arc::new(crate::engine::EngineContext {
+            event_tx,
+            ..Default::default()
+        });
+        let io = crate::net::io_runtime::spawn_io_thread(ctx);
+        let loader = BrokeredLoader::new(ZoneId::new(), None, io.subscribe());
+        let bound = BrokeredLoader {
+            navigation: Some(NavigationId::new()),
+            ..loader
+        };
+
+        let req = bound.request(
+            &Url::parse("data:text/plain,hello").unwrap(),
+            ResourceKind::Stylesheet,
+            None,
+        );
+        let req_id = req.req_id;
+        assert!(REF_REGISTRY.request_meta(req_id).is_some());
+        assert!(matches!(bound.fetch(req), Ok(FetchResult::Buffered { .. })));
+        assert_eq!(REF_REGISTRY.request_meta(req_id), None);
+        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
+    }
+
+    /// The network kind is `Asset` whatever the renderer named, so the kind it named is
+    /// registered per request: the tab's records (a mixed-content finding, the network log)
+    /// read it there, as for an in-process load.
+    #[test]
+    fn a_request_registers_the_kind_the_renderer_named() {
+        let (io_tx, _io_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loader = BrokeredLoader::new(ZoneId::new(), None, io_tx);
+        let page = Url::parse("https://a.test/").unwrap();
+        let url = Url::parse("http://cdn.test/a.css").unwrap();
+        let image = ResourceKind::Image { imageset: false };
+
+        for kind in [ResourceKind::Stylesheet, image, ResourceKind::Document] {
+            let req = loader.request(&url, kind, Some((page.clone(), ReferrerPolicy::default())));
+            assert_eq!(req.kind, gosub_sonar::net::types::ResourceKind::Asset);
+            assert_eq!(REF_REGISTRY.request_meta(req.req_id), Some((kind, Initiator::Parser)));
+            REF_REGISTRY.forget_request(req.req_id);
+        }
     }
 }
