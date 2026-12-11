@@ -2820,9 +2820,22 @@ async fn next_engine_event(
     }
 }
 
+/// The text of the next console line, if it comes before `deadline`.
+async fn next_console_line(
+    console: &mut tokio::sync::broadcast::Receiver<gosub_engine::events::ConsoleMessage>,
+    deadline: tokio::time::Instant,
+    what: &str,
+) -> Result<String, String> {
+    match tokio::time::timeout_at(deadline, console.recv()).await {
+        Ok(Ok(line)) => Ok(line.text),
+        Ok(Err(e)) => Err(format!("console stream: {e} while waiting for {what}")),
+        Err(_) => Err(format!("timed out waiting for {what}")),
+    }
+}
+
 /// Page scripts in a resident renderer, through the engine: the document's inline,
 /// external and deferred scripts run where it is parsed, under the renderer's
-/// confinement, and their console lines and errors come back as events. Then
+/// confinement, and their console lines and errors come back to the embedder. Then
 /// `ExecuteScript`: values, an exception, the order of the answers, and a script that
 /// never ends - which is ended without the renderer or the page's globals going with it.
 /// Then a tab that never draws, a script whose page is replaced under it, and a page
@@ -2912,6 +2925,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             let mut events = engine.subscribe_events();
+            let mut console = engine.subscribe_console_events();
             let Ok(run) = engine.start() else {
                 eprintln!("engine failed to start");
                 return 1;
@@ -2955,34 +2969,46 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
-            // What scripts say, in the order it comes: console lines as their text,
-            // errors as `error: <message>`, values as `value: <json>`.
+            // What scripts answer, as it comes: errors as `error: <message>`, values as
+            // `value: <json>`. Console lines come on a stream of their own, as their text.
             let said = |event: &EngineEvent| match event {
-                EngineEvent::ConsoleMessage { text, .. } => Some(text.clone()),
                 EngineEvent::JavaScriptError { message, .. } => Some(format!("error: {message}")),
                 EngineEvent::ScriptResult { result, .. } => Some(format!("value: {result}")),
                 _ => None,
             };
-            macro_rules! next {
+            macro_rules! next_answer {
                 ($what:expr) => {
                     next_engine_event(&mut events, deadline, $what, |e| said(e).is_some())
                         .await
                         .map(|event| said(&event).unwrap_or_default())
                 };
             }
+            macro_rules! next_line {
+                ($what:expr) => {
+                    next_console_line(&mut console, deadline, $what).await
+                };
+            }
+            // A line a script wrote before the answer that came: it is on its stream by then.
+            macro_rules! line_before_answer {
+                ($what:expr) => {
+                    console
+                        .try_recv()
+                        .map(|line| line.text)
+                        .map_err(|e| format!("no console line ahead of {}: {e}", $what))
+                };
+            }
 
             // The page's own scripts, run by the renderer while it parsed the page.
-            let page_said = [
-                "inline 2",
-                "external",
-                "error: ReferenceError: missing is not defined",
-                "body 2",
-                "job",
-                "last 0",
-                "deferred 2",
-            ];
+            match next_answer!("the page's scripts") {
+                Ok(line) if line == "error: ReferenceError: missing is not defined" => {}
+                other => {
+                    eprintln!("the page's scripts ended with {other:?}");
+                    return 1;
+                }
+            }
+            let page_said = ["inline 2", "external", "body 2", "job", "last 0", "deferred 2"];
             for expected in page_said {
-                match next!("the page's scripts") {
+                match next_line!("the page's scripts") {
                     Ok(line) if line == expected => {}
                     Ok(line) => {
                         eprintln!("the page's scripts said {line:?} where {expected:?} was due");
@@ -3017,15 +3043,21 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 ("seen * 21", vec!["value: 42.0"]),
                 (
                     "console.log('from a command'); ({ a: [1, 'x'], b: null })",
-                    vec!["from a command", r#"value: {"a":[1,"x"],"b":null}"#],
+                    vec![r#"value: {"a":[1,"x"],"b":null}"#, "from a command"],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
+            // the answer, then the lines the script wrote ahead of it
             for (source, expected) in &exchanges {
                 run_script!(source);
-                for expected in expected {
-                    match next!("a script's answer") {
+                for (n, expected) in expected.iter().enumerate() {
+                    let got = if n == 0 {
+                        next_answer!("a script's answer")
+                    } else {
+                        line_before_answer!("a script's answer")
+                    };
+                    match got {
                         Ok(line) if line == *expected => {}
                         Ok(line) => {
                             eprintln!("{source:?} said {line:?} where {expected:?} was due");
@@ -3043,7 +3075,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             for n in 0..20 {
                 let expected = format!("value: {n}.0");
-                match next!("twenty answers") {
+                match next_answer!("twenty answers") {
                     Ok(line) if line == expected => {}
                     other => {
                         eprintln!("answer {n} of twenty was {other:?}");
@@ -3051,6 +3083,40 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     }
                 }
             }
+
+            // A script that logs more than the engine's event bus holds costs console
+            // lines only: an engine receiver that read nothing meanwhile lost no event.
+            let mut idle = engine.subscribe_events();
+            run_script!("for (let i = 0; i < 2000; i++) console.log(i); 'flooded'");
+            match next_answer!("the answer of a script that floods the console") {
+                Ok(line) if line == r#"value: "flooded""# => {}
+                other => {
+                    eprintln!("a script that floods the console answered {other:?}");
+                    return 1;
+                }
+            }
+            loop {
+                match idle.try_recv() {
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        eprintln!("console output pushed {n} events off the engine's event bus");
+                        return 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            // what the renderer passed on of it ends with a notice that the rest was dropped
+            loop {
+                match line_before_answer!("the flood's answer") {
+                    Ok(line) if line == "more script output of this page was dropped" => break,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                }
+            }
+            println!("a script that flooded the console left the engine's event bus alone");
 
             // A script that never ends is ended by the renderer, which lives on: the
             // globals of the page are still there for the next script.
@@ -3067,7 +3133,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 "error: script execution was terminated",
                 r#"value: "kept 2""#,
             ] {
-                match next!("the answer after a runaway script") {
+                match next_answer!("the answer after a runaway script") {
                     Ok(line) if line == expected => {}
                     other => {
                         eprintln!("after a runaway script: {other:?} where {expected:?} was due");
@@ -3095,7 +3161,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 "const t = Date.now(); while (Date.now() - t < 2000) {} \
                  Promise.resolve().then(() => { for (;;) {} }); 1"
             );
-            match next!("the answer of a script with runaway promise jobs") {
+            match next_answer!("the answer of a script with runaway promise jobs") {
                 Ok(line) if line == "error: script execution was terminated" => {}
                 other => {
                     eprintln!("runaway promise jobs: {other:?}");
@@ -3109,17 +3175,25 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             println!("a script and its promise jobs shared one time limit ({took:?})");
 
+            // A script's answer, then the console lines that came ahead of it.
             macro_rules! expect_said {
-                ($what:expr, $expected:expr) => {
-                    for expected in $expected {
-                        match next!($what) {
-                            Ok(line) if line == expected => {}
+                ($what:expr, $answer:expr $(, $line:expr)*) => {
+                    match next_answer!($what) {
+                        Ok(answer) if answer == $answer => {}
+                        other => {
+                            eprintln!("{}: {other:?} where {:?} was due", $what, $answer);
+                            return 1;
+                        }
+                    }
+                    $(
+                        match line_before_answer!($what) {
+                            Ok(line) if line == $line => {}
                             other => {
-                                eprintln!("{}: {other:?} where {expected:?} was due", $what);
+                                eprintln!("{}: {other:?} where {:?} was due", $what, $line);
                                 return 1;
                             }
                         }
-                    }
+                    )*
                 };
             }
             macro_rules! finished {
@@ -3148,7 +3222,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             finished!(undrawn);
             run_script!(undrawn, "q + 1");
-            expect_said!("a script in a tab that does not draw", ["quiet", "value: 6.0"]);
+            expect_said!("a script in a tab that does not draw", "value: 6.0", "quiet");
 
             // A script still running when its page is replaced answers with an error,
             // not with what it made of the old page; the new page takes scripts.
@@ -3163,10 +3237,10 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             expect_said!(
                 "the answer of a script whose page was replaced",
-                ["error: the page was replaced while the script ran"]
+                "error: the page was replaced while the script ran"
             );
             run_script!(undrawn, "q");
-            expect_said!("a script in the page that replaced it", ["other", "value: 50.0"]);
+            expect_said!("a script in the page that replaced it", "value: 50.0", "other");
 
             // JavaScript off: the renderer parses without scripting (a noscript element's
             // contents are markup, here a stylesheet and the paragraph it makes tall), shows
@@ -3197,7 +3271,12 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     }
                     run_script!("1");
                 }
-                match next!("the page with a noscript element") {
+                let got = if on {
+                    next_line!("the page with a noscript element")
+                } else {
+                    next_answer!("the page with a noscript element")
+                };
+                match got {
                     Ok(line) if line.starts_with(expected) => {}
                     other => {
                         eprintln!("JavaScript {on}: {other:?} where {expected:?} was due");
@@ -3234,21 +3313,21 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 }
                 finished!(tab);
                 run_script!(tab, "q + 1");
-                expect_said!("a script in one more tab", ["quiet", "value: 6.0"]);
+                expect_said!("a script in one more tab", "value: 6.0", "quiet");
                 crowd.push(tab);
             }
             run_script!(undrawn, "q");
             expect_said!(
                 "a script for a page the renderer let go of",
-                ["error: the page is no longer loaded in its renderer"]
+                "error: the page is no longer loaded in its renderer"
             );
             run_script!(undrawn, "q");
-            expect_said!("the script after it", ["other", "value: 50.0"]);
+            expect_said!("the script after it", "value: 50.0", "other");
 
             // Which page goes is the one used longest ago, and a script is use: of the two
             // crowd tabs still there, the older one runs a script and outlives the newer.
             run_script!(crowd[1], "q = 7; q");
-            expect_said!("a script in the older tab", ["value: 7.0"]);
+            expect_said!("a script in the older tab", "value: 7.0");
             let Ok(extra) = zone.tab_builder().create().await else {
                 eprintln!("could not create one more tab");
                 return 1;
@@ -3259,9 +3338,9 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             finished!(extra);
             run_script!(extra, "q + 1");
-            expect_said!("a script in the tab that pushed a page out", ["quiet", "value: 6.0"]);
+            expect_said!("a script in the tab that pushed a page out", "value: 6.0", "quiet");
             run_script!(crowd[1], "q");
-            expect_said!("a script in the tab that ran one last", ["value: 7.0"]);
+            expect_said!("a script in the tab that ran one last", "value: 7.0");
             drop(extra);
             drop(crowd);
 
