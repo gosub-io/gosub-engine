@@ -5,7 +5,8 @@
 //! scripts of a parse run there with no thread between them and the parser. A script runs
 //! for as long as it likes, which a tab worker cannot afford to wait for. The worker hands
 //! over source text and gets the result back as data; a script that runs past its time
-//! limit is terminated from here.
+//! limit is terminated from here. The engine runs tasks there too, in turn with the
+//! scripts, on what it keeps on the thread for the page ([`Slot`]).
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -32,6 +33,11 @@ pub type HostFactory = Box<dyn FnOnce() -> Result<Box<dyn ScriptHost>, ScriptErr
 pub type ErrorSink = Arc<dyn Fn(&ScriptError) + Send + Sync>;
 /// The parse of a document, run on its script thread with the page's host.
 pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
+/// What a page keeps on its script thread from one task to the next. Never leaves the thread,
+/// and goes with it.
+pub type Slot = Option<Box<dyn std::any::Any>>;
+/// Work on what the page keeps on its script thread, run there in turn with its scripts.
+pub type Task = Box<dyn FnOnce(&mut Slot) + Send>;
 
 /// A script that could not be run, and why.
 pub fn unavailable(why: &str) -> ScriptError {
@@ -56,6 +62,7 @@ struct ParseJob {
 enum Work {
     Script(Job),
     Parse(ParseJob),
+    Task(Task),
 }
 
 /// The script the thread is running.
@@ -129,11 +136,11 @@ enum Queue {
     Started(mpsc::Sender<Work>),
 }
 
-/// The script thread of one page: it parses the page's document and runs its scripts. It
-/// starts with the parse or the first script, makes the host for the first script, and stays
+/// The script thread of one page: it parses the page's document and runs its scripts and
+/// tasks. It starts with the first work queued, makes the host for the first script, and stays
 /// for as long as the page: a script after the parse runs where the parse did. Dropping this
 /// ends the thread once the work queued before has run: queued scripts still run and get
-/// their reply.
+/// their reply, queued tasks still run.
 pub struct ScriptThread {
     queue: Mutex<Queue>,
     shared: Arc<Shared>,
@@ -205,6 +212,13 @@ impl ScriptThread {
         Ok(async move {
             let _ = ended.await;
         })
+    }
+
+    /// Queues `task`, which runs on the script thread with the page's [`Slot`], after the work
+    /// queued before it and before what is queued after it, scripts and parse included. It is
+    /// not a script: no time limit ends it.
+    pub fn run_task(&self, task: Task) -> Result<(), ScriptError> {
+        self.queue(Work::Task(task))
     }
 
     /// Queues the parse of the page's document: `parse` runs on the script thread with the
@@ -290,6 +304,9 @@ impl Host {
 
 fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     let host = Rc::new(RefCell::new(Host { made: None }));
+    // Declared after the host, so dropped before it: what the page keeps may hold values of the
+    // host's engine, which have to go before the engine does.
+    let mut slot: Slot = None;
 
     for work in incoming {
         match work {
@@ -306,6 +323,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
                 }));
                 drop(job.finished);
             }
+            Work::Task(task) => task(&mut slot),
         }
     }
 }
@@ -1239,5 +1257,136 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst));
         drop(source);
         assert_goes(&dropped);
+    }
+
+    #[test]
+    fn a_task_runs_in_turn_with_the_scripts() {
+        let (thread, _) = stub_thread();
+        let (order, received) = mpsc::channel();
+
+        for n in 0..3usize {
+            let scripts = order.clone();
+            thread
+                .submit(
+                    "x".repeat(n),
+                    ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = scripts.send(format!("script {result:?}"));
+                    }),
+                )
+                .unwrap();
+            let tasks = order.clone();
+            thread
+                .run_task(Box::new(move |_| {
+                    let _ = tasks.send(format!("task {n}"));
+                }))
+                .unwrap();
+        }
+
+        drop(order);
+        let seen: Vec<String> = received.iter().collect();
+        assert_eq!(
+            seen,
+            [
+                "script Ok(Number(0.0))",
+                "task 0",
+                "script Ok(Number(1.0))",
+                "task 1",
+                "script Ok(Number(2.0))",
+                "task 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_slot_is_kept_from_one_task_to_the_next() {
+        let (thread, _) = stub_thread();
+        let (answer, received) = mpsc::channel();
+
+        thread
+            .run_task(Box::new(|slot| *slot = Some(Box::new(Rc::new(41u32)))))
+            .unwrap();
+        thread
+            .run_task(Box::new(move |slot| {
+                let kept = slot.as_ref().and_then(|kept| kept.downcast_ref::<Rc<u32>>());
+                let _ = answer.send(kept.map(|n| **n + 1));
+            }))
+            .unwrap();
+
+        assert_eq!(received.recv_timeout(LONG), Ok(Some(42)));
+    }
+
+    #[test]
+    fn the_slot_goes_with_the_page_on_its_thread() {
+        struct Kept(Arc<AtomicBool>, mpsc::Sender<Option<String>>);
+
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                let _ = self.1.send(std::thread::current().name().map(str::to_owned));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (thread, _) = stub_thread();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        let (dropped_on, thread_name) = mpsc::channel();
+        thread
+            .run_task(Box::new(move |slot| *slot = Some(Box::new(Kept(flag, dropped_on)))))
+            .unwrap();
+        drop(thread);
+        assert_goes(&dropped);
+        assert_eq!(thread_name.recv_timeout(LONG), Ok(Some("gosub-script".to_owned())));
+    }
+
+    #[test]
+    fn a_task_runs_after_the_parse_queued_before_it() {
+        let (thread, _) = stub_thread();
+        let (order, received) = mpsc::channel();
+
+        let parsed = order.clone();
+        let _watch = thread
+            .parse_on_thread(
+                Box::new(move |_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = parsed.send("parse");
+                }),
+                LONG,
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        let task = order.clone();
+        thread
+            .run_task(Box::new(move |_| {
+                let _ = task.send("task");
+            }))
+            .unwrap();
+
+        drop(order);
+        let seen: Vec<&str> = received.iter().collect();
+        assert_eq!(seen, ["parse", "task"]);
+    }
+
+    #[test]
+    fn a_task_makes_no_host() {
+        let made = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&made);
+        let thread = ScriptThread::new(
+            Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Err(unavailable("not asked for"))
+            }),
+            Arc::default(),
+        );
+        let (ran, done) = mpsc::channel();
+
+        thread
+            .run_task(Box::new(move |_| {
+                let _ = ran.send(());
+            }))
+            .unwrap();
+
+        assert_eq!(done.recv_timeout(LONG), Ok(()));
+        assert!(!made.load(Ordering::SeqCst));
     }
 }

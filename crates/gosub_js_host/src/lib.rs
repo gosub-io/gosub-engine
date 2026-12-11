@@ -13,4 +13,4 @@ mod thread;
 
 pub use console::ConsoleSink;
 pub use host::{JsHost, ScriptLimits};
-pub use thread::{unavailable, DocumentParse, ErrorSink, HostFactory, ScriptThread};
+pub use thread::{unavailable, DocumentParse, ErrorSink, HostFactory, ScriptThread, Slot, Task};
