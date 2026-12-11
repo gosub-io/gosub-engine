@@ -257,6 +257,9 @@ pub enum TabCommand {
     },
     /// Load caller-supplied HTML directly into the tab, bypassing the network.
     /// `base_url` becomes the document URL and is used to resolve relative subresources.
+    /// HTML at the URL of the failed navigation the tab shows (the `url` of its
+    /// `NavigationEvent::Failed`) is taken as the shell's error page: the tab's security state
+    /// stays that failure's, and no `SecurityChanged` is sent for it.
     LoadHtml {
         html: String,
         base_url: String,

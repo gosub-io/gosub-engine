@@ -5713,13 +5713,13 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
 
 /// A restored entry whose load fails, then the shell's error page at its URL, rendered
 /// remotely: the page stands in for the entry, so the entry keeps its own title while the
-/// tab shows the error page's.
+/// tab shows the error page's, and the tab's security state stays the failed load's.
 fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
     {
         use gosub_config::settings::Setting;
-        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityOutcome, TabCommand};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -5809,6 +5809,7 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                 eprintln!("the restored load did not fail");
                 return 1;
             }
+            let failure = tab.security();
             let titled = wait(&mut events, "Problem loading page");
             let _ = tab
                 .send(TabCommand::LoadHtml {
@@ -5827,6 +5828,11 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
             let entry = history.current_entry();
             if history.len() != 1 || entry.map(|e| e.title.as_deref()) != Some(Some("Dead")) {
                 eprintln!("the stand-in changed its entry: {history:?}");
+                return 1;
+            }
+            let security = tab.security();
+            if failure.as_ref().is_none_or(|s| s.outcome == SecurityOutcome::Loaded) || security != failure {
+                eprintln!("the error page took a security state of its own: {failure:?} -> {security:?}");
                 return 1;
             }
             println!("the entry under a remotely rendered stand-in keeps its title");
@@ -11698,10 +11704,11 @@ a client certificate asked for and presented"
 /// A tab's security state with the network process fetching: a page over http is cleartext
 /// and loaded, and a failed handshake, on the first hop or on the one a redirect leads to,
 /// names the hop that failed. The failure crosses the link as a string, so it is a plain
-/// `Failed` here, not `TlsFailed`; GOS-219 types it.
+/// `Failed` here, not `TlsFailed`; GOS-219 types it. The shell's page for a failure, loaded
+/// at the failed address, keeps the failure's state.
 fn engine_security() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityInfo, SecurityOutcome};
+    use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityInfo, SecurityOutcome, TabCommand};
     use gosub_engine::net::protocols::Transport;
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
@@ -11817,14 +11824,54 @@ fn engine_security() -> i32 {
             tab.security().ok_or_else(|| format!("no security state after {url}"))
         }
 
+        // The state the tab shows once an error page loaded at `url` finished, and whether a
+        // `SecurityChanged` came before that.
+        async fn security_after_error_page(
+            tab: &gosub_engine::tab::TabHandle,
+            events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+            url: String,
+        ) -> Result<(bool, Option<Arc<SecurityInfo>>), String> {
+            tab.send(TabCommand::LoadHtml {
+                html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
+                base_url: url.clone(),
+            })
+            .await
+            .map_err(|e| format!("load html at {url}: {e}"))?;
+            let mut changed = false;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+                    Ok(Ok(EngineEvent::SecurityChanged { tab_id })) if tab_id == tab.tab_id => changed = true,
+                    Ok(Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    })) => break,
+                    Ok(Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    })) => return Err(format!("the error page at {url} failed: {error}")),
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(_)) => return Err("event channel closed".into()),
+                    Err(_) => return Err(format!("timed out waiting for the error page at {url}")),
+                }
+            }
+            Ok((changed, tab.security()))
+        }
+
         let checks = async {
             let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await?;
             if info.transport != Some(Transport::Cleartext) || info.outcome != SecurityOutcome::Loaded {
                 return Err(format!("the http page: {info:?}"));
             }
-            let info = security_after(&tab, &mut events, format!("https://127.0.0.1:{not_tls}/")).await?;
+            let handshake = format!("https://127.0.0.1:{not_tls}/");
+            let info = security_after(&tab, &mut events, handshake.clone()).await?;
             if info.transport != Some(Transport::Encrypted) || info.outcome != SecurityOutcome::Failed {
                 return Err(format!("the failed handshake: {info:?}"));
+            }
+            let (changed, shown) = security_after_error_page(&tab, &mut events, handshake).await?;
+            if changed || shown.as_ref() != Some(&info) {
+                return Err(format!(
+                    "the failed handshake's error page (changed: {changed}): {shown:?}"
+                ));
             }
             let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{redirect}/")).await?;
             if info.url.as_str() != format!("https://127.0.0.1:{not_tls}/landing")
