@@ -414,6 +414,9 @@ struct InflightPass {
     generation: u64,
     /// The scroll position `(x, y)` the pass was asked for: what its window covers.
     scroll: (f64, f64),
+    /// The height of the viewport the page is laid out in for this pass. A resize that comes
+    /// meanwhile changes the tab's viewport, not the layout the pass answers with.
+    viewport_height: f64,
     page_url: String,
     rx: std::sync::mpsc::Receiver<(
         anyhow::Result<crate::fork_server::client::RenderedPage>,
@@ -1035,7 +1038,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// window rastered there then holds nothing. An offset that still fits is kept. True when
     /// the offset moved.
     fn clamp_scroll_to(&mut self, page_height: f64) -> bool {
-        let max_y = (page_height - self.viewport.height as f64).max(0.0);
+        self.clamp_scroll_within(page_height, self.viewport.height as f64)
+    }
+
+    /// `clamp_scroll_to` for a page laid out in a viewport `viewport_height` tall, which a
+    /// resize may have left behind since.
+    fn clamp_scroll_within(&mut self, page_height: f64, viewport_height: f64) -> bool {
+        let max_y = (page_height - viewport_height).max(0.0);
         if self.scroll_y <= max_y {
             return false;
         }
@@ -1962,6 +1971,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             RemotePass::Input(_, scroll) => *scroll,
             _ => (self.scroll_x, self.scroll_y),
         };
+        let viewport_height = match &what {
+            RemotePass::Resize((_, height)) => *height,
+            _ => self.viewport.height as f64,
+        };
         let hovered = self.hover_leaf.map(|id| id.into());
         let url = page_url.clone();
         // A pass that lays the page out again ships it by content hash against what this
@@ -2023,6 +2036,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             what: kind,
             generation: started_for,
             scroll,
+            viewport_height,
             page_url,
             rx,
         });
@@ -2125,7 +2139,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                             cache.page_width = page_width;
                             cache.fragment_targets = fragment_targets;
                         }
-                        self.clamp_scroll_to(page_height);
+                        self.clamp_scroll_within(page_height, inflight.viewport_height);
                         self.recheck_viewport();
                     }
                     self.remote_effects = effects;
@@ -2145,8 +2159,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     self.adopt_remote_page(page);
                     // Before the window is noted: its recheck asks for the window at an
                     // offset moved onto a page that came back shorter.
+                    // Against the viewport it was laid out in: a size that came meanwhile is laid
+                    // out next, and clamps against its own page.
                     if let Some(page_height) = self.active_page_height() {
-                        self.clamp_scroll_to(page_height);
+                        self.clamp_scroll_within(page_height, inflight.viewport_height);
                     }
                     self.tile_budget.note_full_raster();
                     if matches!(inflight.what, PassKind::Resize) {
@@ -4132,7 +4148,8 @@ mod tests {
             assert!(ctx.remote_page_ready());
         }
 
-        /// A context waiting on `what`, answered with `page`.
+        /// A context waiting on `what`, answered with `page`, laid out 600px tall unless `what`
+        /// is a resize.
         fn answered(
             what: RemotePass,
             scroll_y: f64,
@@ -4141,10 +4158,15 @@ mod tests {
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send((Ok(page), std::time::Duration::ZERO)).unwrap();
+            let viewport_height = match &what {
+                RemotePass::Resize((_, height)) => *height,
+                _ => 600.0,
+            };
             ctx.remote_inflight = Some(InflightPass {
                 what: what.kind(),
                 generation: ctx.remote_epoch.load(std::sync::atomic::Ordering::Acquire),
                 scroll: (0.0, scroll_y),
+                viewport_height,
                 page_url: "https://site.test/".into(),
                 rx,
             });
@@ -4337,6 +4359,48 @@ mod tests {
                 ctx.poll_remote_passes();
                 assert_eq!(ctx.scroll_xy(), (0.0, 1000.0), "{name}");
                 assert!(!ctx.take_scroll_clamped(), "{name}");
+            }
+        }
+
+        /// A pass laid the page out in the 600px viewport it started in; a taller one that came
+        /// meanwhile is laid out next. The offset is held against the page the pass answers
+        /// with in the viewport it was laid out in, not in the newer one: 5000 fits a 6000px
+        /// page under 600px. A page too short for the offset in either still pulls it in.
+        #[test]
+        fn a_pass_clamps_against_the_viewport_it_was_laid_out_in() {
+            let input = || {
+                RemotePass::Input(
+                    crate::fork_server::protocol::InputEvent::PointerMove { x: 0.0, y: 0.0 },
+                    (0.0, 5000.0),
+                )
+            };
+            // What `set_layout_viewport` does with a pass in flight on a resident renderer: the
+            // tab's viewport changes now, the size waits for the pass.
+            let taller = |ctx: &mut BrowsingContext<DefaultRenderConfig>| {
+                ctx.viewport.height = 1200;
+                ctx.remote_resize_pending = Some((400.0, 1200.0));
+            };
+            for (what, name) in [
+                (RemotePass::Resize((400.0, 600.0)), "resize"),
+                (RemotePass::Media, "media"),
+                (input(), "input"),
+            ] {
+                let mut ctx = shrinking(what, 5000.0, 6000.0);
+                taller(&mut ctx);
+                ctx.poll_remote_passes();
+                assert_eq!(ctx.scroll_xy(), (0.0, 5000.0), "{name}");
+                assert!(!ctx.take_scroll_clamped(), "{name}");
+            }
+            for (what, name) in [
+                (RemotePass::Resize((400.0, 600.0)), "resize"),
+                (RemotePass::Media, "media"),
+                (input(), "input"),
+            ] {
+                let mut ctx = shrinking(what, 5000.0, 100.0);
+                taller(&mut ctx);
+                ctx.poll_remote_passes();
+                assert_eq!(ctx.scroll_xy(), (0.0, 0.0), "{name}");
+                assert!(ctx.take_scroll_clamped(), "{name}");
             }
         }
 
