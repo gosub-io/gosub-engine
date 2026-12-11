@@ -4352,36 +4352,45 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 return 1;
             }
 
-            // Wait until the frame is at `want` with tiles under the viewport's top, and the
-            // tab's history holds the same offset.
-            let shown_at = async |want: i32| -> Result<(), String> {
+            // Wait until the frame is at `want` with tiles under the viewport's top, from the
+            // screen layout taller than the 600px viewport when `tall`, else from the print
+            // layout that fits in it, and the tab's history holds the same offset.
+            let shown_at = async |want: i32, tall: bool| -> Result<(), String> {
                 let mut seen = None;
                 loop {
                     let history = tab.history().current_entry().map(|e| e.scroll);
-                    if let Some(ExternalHandle::TileCache { scroll_y, tiles, .. }) = compositor.frame_for(tab.tab_id) {
+                    if let Some(ExternalHandle::TileCache {
+                        scroll_y,
+                        tiles,
+                        page_height,
+                        ..
+                    }) = compositor.frame_for(tab.tab_id)
+                    {
                         let top = scroll_y;
                         let covered = tiles
                             .iter()
                             .any(|t| t.page_y <= top && top < t.page_y + t.height as f32);
-                        if scroll_y == want as f32 && covered && history == Some((0, want)) {
+                        let laid_out = (page_height > 600.0) == tall;
+                        if scroll_y == want as f32 && covered && laid_out && history == Some((0, want)) {
                             return Ok(());
                         }
-                        seen = Some((scroll_y, covered, history));
+                        seen = Some((scroll_y, covered, page_height, history));
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        let layout = if tall { "the screen" } else { "the print" };
                         return Err(format!(
-                            "timed out waiting for a frame at {want} with tiles there; last (scroll_y, tiles there, history): {seen:?}"
+                            "timed out waiting for a frame of {layout} layout at {want} with tiles there; last (scroll_y, tiles there, page_height, history): {seen:?}"
                         ));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             };
-            if let Err(e) = shown_at(0).await {
+            if let Err(e) = shown_at(0, true).await {
                 eprintln!("first frame: {e}");
                 return 1;
             }
             let _ = tab.set_scroll(0, 3000).await;
-            if let Err(e) = shown_at(3000).await {
+            if let Err(e) = shown_at(3000, true).await {
                 eprintln!("scrolled: {e}");
                 return 1;
             }
@@ -4443,7 +4452,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                     },
                 })
                 .await;
-            if let Err(e) = shown_at(0).await {
+            if let Err(e) = shown_at(0, false).await {
                 eprintln!("printed: {e}");
                 return 1;
             }
