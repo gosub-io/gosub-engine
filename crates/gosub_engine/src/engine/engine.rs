@@ -2,10 +2,10 @@
 //! [`EngineCommand`]/[`EngineEvent`] bus.
 
 use crate::cookies::CookieStoreHandle;
-use crate::engine::events::{EngineCommand, EngineEvent, ResourceUpdate};
+use crate::engine::events::{ConsoleMessage, EngineCommand, EngineEvent, ResourceUpdate};
 use crate::engine::internal_pages::InternalPages;
-use crate::engine::types::{EventChannel, IoChannel, ResourceChannel};
-use crate::engine::{DEFAULT_CHANNEL_CAPACITY, RESOURCE_CHANNEL_CAPACITY};
+use crate::engine::types::{ConsoleChannel, EventChannel, IoChannel, ResourceChannel};
+use crate::engine::{CONSOLE_CHANNEL_CAPACITY, DEFAULT_CHANNEL_CAPACITY, RESOURCE_CHANNEL_CAPACITY};
 use crate::html::RenderConfiguration;
 use crate::net::req_ref_tracker::RequestReferenceMap;
 use crate::net::tab_identity::TabIdentityRegistry;
@@ -89,6 +89,8 @@ pub struct EngineContext {
     pub event_tx: EventChannel,
     /// Event sender for the high-volume resource stream.
     pub resource_tx: ResourceChannel,
+    /// Event sender for the console lines of page scripts.
+    pub console_tx: ConsoleChannel,
     /// Global engine configuration
     pub config: Arc<EngineConfig>,
     /// Per-engine settings store (key/value config with persistence and change subscriptions).
@@ -146,6 +148,7 @@ impl Default for EngineContext {
         Self {
             event_tx: broadcast::channel::<EngineEvent>(DEFAULT_CHANNEL_CAPACITY).0,
             resource_tx: broadcast::channel::<ResourceUpdate>(RESOURCE_CHANNEL_CAPACITY).0,
+            console_tx: broadcast::channel::<ConsoleMessage>(CONSOLE_CHANNEL_CAPACITY).0,
             config: Arc::new(EngineConfig::default()),
             config_store: crate::engine::settings_store::default_config(),
             io_tx: OnceLock::new(),
@@ -201,14 +204,17 @@ impl<C: RenderConfiguration> GosubEngine<C> {
         // Command channel on which to send and receive engine commands from the UA.
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(DEFAULT_CHANNEL_CAPACITY);
 
-        // Separate buses so per-chunk resource progress cannot evict control events.
+        // Separate buses so per-chunk resource progress and page console output cannot evict
+        // control events.
         let (event_tx, _first_rx) = broadcast::channel::<EngineEvent>(DEFAULT_CHANNEL_CAPACITY);
         let (resource_tx, _first_res_rx) = broadcast::channel::<ResourceUpdate>(RESOURCE_CHANNEL_CAPACITY);
+        let (console_tx, _first_console_rx) = broadcast::channel::<ConsoleMessage>(CONSOLE_CHANNEL_CAPACITY);
 
         Self {
             context: Arc::new(EngineContext {
                 event_tx: event_tx.clone(),
                 resource_tx,
+                console_tx,
                 config: Arc::new(resolved_config),
                 config_store: crate::engine::settings_store::default_config(),
                 io_tx: OnceLock::new(),
@@ -635,8 +641,9 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     /// Return a receiver for engine events.
     ///
     /// The control bus: navigation, tab and zone lifecycle, downloads, input feedback,
-    /// crashes. Per-resource detail is on its own stream - see
-    /// [`subscribe_resource_events`](Self::subscribe_resource_events).
+    /// crashes. Per-resource detail and page console output are on streams of their own - see
+    /// [`subscribe_resource_events`](Self::subscribe_resource_events) and
+    /// [`subscribe_console_events`](Self::subscribe_console_events).
     ///
     /// Bounded: a receiver that falls behind gets
     /// [`RecvError::Lagged`](broadcast::error::RecvError::Lagged) and loses the oldest
@@ -654,6 +661,20 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     /// a shell that shows no per-resource detail never subscribes.
     pub fn subscribe_resource_events(&self) -> broadcast::Receiver<ResourceUpdate> {
         self.context.resource_tx.subscribe()
+    }
+
+    /// Return a receiver for what page scripts write to their console: one
+    /// [`ConsoleMessage`] per `console.*` call.
+    ///
+    /// Separate from [`subscribe_events`](Self::subscribe_events) because a page that logs in
+    /// a loop would otherwise evict control events from a bounded buffer. A receiver that falls
+    /// behind loses the oldest lines. A line is sent before the
+    /// [`ScriptResult`](EngineEvent::ScriptResult) or
+    /// [`JavaScriptError`](EngineEvent::JavaScriptError) that follows it, so it is in this
+    /// stream by the time that event arrives, unless the receiver lagged past it. The order
+    /// between the two streams is not kept otherwise.
+    pub fn subscribe_console_events(&self) -> broadcast::Receiver<ConsoleMessage> {
+        self.context.console_tx.subscribe()
     }
 
     /// The `gosub://` page registry. Register a provider to add an internal page or override
@@ -9252,37 +9273,18 @@ mod tests {
         use gosub_interface::script::ConsoleLevel;
 
         let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
         load_html(&tab, &mut events, "<html><body></body></html>").await;
 
-        tab.send(crate::events::TabCommand::ExecuteScript {
-            source: "console.log('a', 1); console.warn('careful'); 7".to_owned(),
-        })
-        .await
-        .expect("send script");
+        let source = "console.log('a', 1); console.warn('careful'); 7";
+        let result = script_value(script_answer(&tab, &mut events, source).await);
 
-        // the lines come before the result of the script that wrote them
+        // the lines are on their stream by the time the result of the script that wrote them is
         let mut seen = Vec::new();
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage {
-                        tab_id,
-                        level,
-                        text,
-                        origin,
-                    }) => {
-                        assert_eq!(tab_id, tab.tab_id);
-                        seen.push((level, text, origin));
-                    }
-                    Ok(EngineEvent::ScriptResult { result, .. }) => return result,
-                    Ok(EngineEvent::JavaScriptError { message, .. }) => panic!("script failed: {message}"),
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
-                }
-            }
-        })
-        .await
-        .expect("no answer to the script");
+        while let Ok(line) = console.try_recv() {
+            assert_eq!(line.tab_id, tab.tab_id);
+            seen.push((line.level, line.text, line.origin));
+        }
 
         assert_eq!(result, serde_json::json!(7.0));
         let origin = "https://example.test/".to_owned();
@@ -9297,13 +9299,85 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
-    /// Loads `html` and returns what its scripts wrote to the console and the errors they
-    /// ended with, as they came.
+    /// A page that logs more than the console stream holds loses console lines, not control
+    /// events: an engine receiver that read nothing while the page ran still has its
+    /// navigation from the start.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn console_flood_does_not_evict_control_events() {
+        use crate::events::{NavigationEvent, TabCommand};
+        use broadcast::error::{RecvError, TryRecvError};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut idle = engine.subscribe_events();
+        let mut console = engine.subscribe_console_events();
+        let lines = CONSOLE_CHANNEL_CAPACITY + 1000;
+        tab.send(TabCommand::LoadHtml {
+            html: format!("<script>for (let i = 0; i < {lines}; i++) console.log(i)</script>"),
+            base_url: "https://example.test/".into(),
+        })
+        .await
+        .expect("load");
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+
+        let mut control = Vec::new();
+        loop {
+            match idle.try_recv() {
+                Ok(event) => control.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(e) => panic!("the control bus lost events to console output: {e}"),
+            }
+        }
+        let navigation = |want: fn(&NavigationEvent) -> bool| {
+            control
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Navigation { event, .. } if want(event)))
+        };
+        assert!(
+            navigation(|e| matches!(e, NavigationEvent::Started { .. })),
+            "no navigation start on the control bus: {control:?}"
+        );
+        assert!(
+            navigation(|e| matches!(e, NavigationEvent::Finished { .. })),
+            "no navigation end on the control bus: {control:?}"
+        );
+
+        // the console stream dropped its oldest lines and kept the newest
+        assert!(
+            matches!(console.try_recv(), Err(TryRecvError::Lagged(_))),
+            "{lines} lines fit in the console stream"
+        );
+        let mut last = None;
+        while let Ok(line) = console.try_recv() {
+            last = Some(line.text);
+        }
+        assert_eq!(last, Some((lines - 1).to_string()));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Loads `html` and returns what its scripts wrote to the console, then the errors they
+    /// ended with, each in the order they came.
     #[cfg(feature = "js")]
     async fn page_script_output(javascript_enabled: bool, html: &str) -> Vec<String> {
         use crate::events::{NavigationEvent, TabCommand};
 
         let (mut engine, mut events, tab) = script_tab(javascript_enabled).await;
+        let mut console = engine.subscribe_console_events();
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
             base_url: "https://example.test/page.html".into(),
@@ -9311,17 +9385,13 @@ mod tests {
         .await
         .expect("load");
 
-        let mut output = Vec::new();
+        let mut errors = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
-                        assert_eq!(origin, "https://example.test/page.html");
-                        output.push(text);
-                    }
                     Ok(EngineEvent::JavaScriptError {
                         message, line, column, ..
-                    }) => output.push(format!("{message} @{line}:{column}")),
+                    }) => errors.push(format!("{message} @{line}:{column}")),
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Finished { .. },
                         ..
@@ -9333,6 +9403,13 @@ mod tests {
         })
         .await
         .expect("the page did not load");
+
+        let mut output = Vec::new();
+        while let Ok(line) = console.try_recv() {
+            assert_eq!(line.origin, "https://example.test/page.html");
+            output.push(line.text);
+        }
+        output.append(&mut errors);
 
         // what the scripts left behind is what a later ExecuteScript sees
         if javascript_enabled {
@@ -9366,7 +9443,7 @@ mod tests {
 
         assert_eq!(
             page_script_output(true, html).await,
-            ["ReferenceError: missing is not defined @4:3", "after"]
+            ["after", "ReferenceError: missing is not defined @4:3"]
         );
     }
 
@@ -9387,7 +9464,7 @@ mod tests {
 
         assert_eq!(
             page_script_output(true, html).await,
-            ["job", "ReferenceError: missing is not defined @1:51", "next"]
+            ["job", "next", "ReferenceError: missing is not defined @1:51"]
         );
     }
 
@@ -9544,23 +9621,14 @@ mod tests {
         });
 
         let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
         tab.navigate(format!("http://127.0.0.1:{port}/"))
             .await
             .expect("navigate");
 
-        let mut output = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
-                        // a line is from the script that wrote it
-                        let file = origin.rsplit('/').next().unwrap_or_default();
-                        assert!(
-                            file.is_empty() || file == format!("{text}.js"),
-                            "{text} logged from {origin}"
-                        );
-                        output.push(text);
-                    }
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Finished { .. },
                         ..
@@ -9572,6 +9640,18 @@ mod tests {
         })
         .await
         .expect("the page did not load");
+
+        let mut output = Vec::new();
+        while let Ok(line) = console.try_recv() {
+            // a line is from the script that wrote it
+            let (text, origin) = (line.text, line.origin);
+            let file = origin.rsplit('/').next().unwrap_or_default();
+            assert!(
+                file.is_empty() || file == format!("{text}.js"),
+                "{text} logged from {origin}"
+            );
+            output.push(text);
+        }
 
         engine.shutdown().await.expect("shutdown");
         let requests = requests.lock().clone();

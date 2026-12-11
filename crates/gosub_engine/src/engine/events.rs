@@ -607,6 +607,23 @@ pub struct ResourceUpdate {
     pub event: ResourceEvent,
 }
 
+/// A line a script in a tab's page wrote to its console.
+///
+/// Delivered on its own stream, not the main event bus - see
+/// [`subscribe_console_events`](crate::GosubEngine::subscribe_console_events).
+#[derive(Debug, Clone)]
+pub struct ConsoleMessage {
+    /// The tab whose page wrote the line.
+    pub tab_id: TabId,
+    /// Which `console` method wrote it.
+    pub level: gosub_interface::script::ConsoleLevel,
+    /// The arguments, stringified and joined with spaces.
+    pub text: String,
+    /// The URL of the script that wrote the line: the document's for an inline script and for
+    /// [`TabCommand::ExecuteScript`].
+    pub origin: String,
+}
+
 /// Events triggered by load resources for a main document. Note that resources can trigger other
 /// resources. @TODO: how do we see this?
 ///
@@ -1226,13 +1243,6 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: Url,
         message: String,
-    },
-    /// A script in the tab's page wrote to its console. `origin` is the URL of the document.
-    ConsoleMessage {
-        tab_id: TabId,
-        level: gosub_interface::script::ConsoleLevel,
-        text: String,
-        origin: String,
     },
     /// A [`TabCommand::ExecuteScript`] that did not run to its end: it threw, did not
     /// compile, was terminated, or there was nothing to run it. `line` and `column` are

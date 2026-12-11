@@ -47,5 +47,8 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 512;
 /// `Progress` per chunk per subresource: a heavy page can produce thousands of these while a
 /// shell is busy, and dropping them matters far less than dropping a crash notification.
 const RESOURCE_CHANNEL_CAPACITY: usize = 4096;
+/// Buffer for the console stream. A page that logs in a loop fills it at script speed; off the
+/// control bus, a shell that falls behind loses console lines, not a navigation or a crash.
+const CONSOLE_CHANNEL_CAPACITY: usize = 4096;
 
 pub mod resource_pipeline;

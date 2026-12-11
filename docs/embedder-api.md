@@ -100,7 +100,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 
 ## Events out: `EngineEvent`
 
-`subscribe_events()` gives each listener its own receiver on the **control bus**: lifecycle, navigation, downloads, input feedback, crashes. Per-resource detail is not on it - see [Two streams](#two-streams).
+`subscribe_events()` gives each listener its own receiver on the **control bus**: lifecycle, navigation, downloads, input feedback, crashes. Per-resource detail and page console output are not on it - see [Three streams](#three-streams).
 
 | Event | Notes |
 |---|---|
@@ -181,20 +181,20 @@ URLs in these events are reported like every other URL: without `user:password@`
 
 ------------------------------------------------------------------------
 
-## Two streams
+## Three streams
 
-Events arrive on two independent broadcast channels. They differ in volume, and in what it costs to miss one.
+Events arrive on three independent broadcast channels. They differ in volume, and in what it costs to miss one.
 
-| | `subscribe_events()` | `subscribe_resource_events()` |
-|---|---|---|
-| Carries | `EngineEvent` - lifecycle, navigation, downloads, input feedback, crashes | `ResourceUpdate { tab_id, event }` |
-| Volume | A handful per navigation | Network rate: one `Progress` per chunk, per subresource |
-| Buffer | 512 | 4096 |
-| Missing one | Can matter - `TabCrashed` and `DownloadRequested` are on here; `tab.pending_downloads()` recovers the latter | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" |
+| | `subscribe_events()` | `subscribe_resource_events()` | `subscribe_console_events()` |
+|---|---|---|---|
+| Carries | `EngineEvent` - lifecycle, navigation, downloads, input feedback, crashes | `ResourceUpdate { tab_id, event }` | `ConsoleMessage { tab_id, level, text, origin }` |
+| Volume | A handful per navigation | Network rate: one `Progress` per chunk, per subresource | Script rate: one per `console.*` call, unbounded for a page that logs in a loop |
+| Buffer | 512 | 4096 | 4096 |
+| Missing one | Can matter - `TabCrashed` and `DownloadRequested` are on here; `tab.pending_downloads()` recovers the latter | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" | The oldest console lines are gone; nothing else is |
 
-On a shared bus, a page pulling a hundred subresources can push a `TabCrashed` out of the buffer before a busy shell reads it. Keeping them apart also means a shell that shows no per-resource detail never subscribes to the second channel.
+On a shared bus, a page pulling a hundred subresources, or a script logging in a loop, can push a `TabCrashed` out of the buffer before a busy shell reads it. Keeping them apart also means a shell that shows no per-resource detail or console never subscribes to those channels.
 
-Both are bounded, so both can still lag - see [Contracts](#contracts). Nothing is ordered *between* the two streams; a `ResourceUpdate` and a `NavigationEvent` from the same load have no defined relative order.
+All three are bounded, so all three can still lag - see [Contracts](#contracts). Nothing is ordered *between* the streams; a `ResourceUpdate` and a `NavigationEvent` from the same load have no defined relative order. One rule does hold: a console line is in the console stream before the `ScriptResult` or `JavaScriptError` that follows it is sent, so once that event arrives the line can be read without waiting - unless the receiver lagged and the line was already dropped from the 4096-line buffer. Console lines and `JavaScriptError`s are not otherwise ordered against each other.
 
 ------------------------------------------------------------------------
 
@@ -303,7 +303,7 @@ Subscribe to events instead when you need the moment something changes, or detai
 -   **`ResumeDrawing` before anything paints.** See [Lifecycle](#lifecycle-and-ordering) step 7.
 -   **Tokens are yours to mint.** `HitTestToken` and `DownloadId` are chosen by the embedder and echoed back. Uniqueness is your responsibility; the engine does not check.
 -   **`TabCrashed` means the tab is gone.** Stop sending to that handle and recreate the tab.
--   **Handle `Lagged`.** Both streams are bounded, so `broadcast::Receiver::recv` returns `Err(Lagged(n))` when your consumer fell behind and `n` messages were dropped. Continue the loop; treating it as `Closed` and breaking kills your event handling on the first busy page. Lagging the control bus is worth logging - it means something like a `TabCrashed` may have gone missing.
+-   **Handle `Lagged`.** All three streams are bounded, so `broadcast::Receiver::recv` returns `Err(Lagged(n))` when your consumer fell behind and `n` messages were dropped. Continue the loop; treating it as `Closed` and breaking kills your event handling on the first busy page. Lagging the control bus is worth logging - it means something like a `TabCrashed` may have gone missing.
 -   **Zone services are the isolation boundary.** Two zones sharing a `StorageService` or cookie jar are not isolated, whatever their `ZoneId`s say.
 
 ------------------------------------------------------------------------
