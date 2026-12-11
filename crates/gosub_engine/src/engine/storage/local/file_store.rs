@@ -178,17 +178,23 @@ impl ZoneIndex {
     }
 
     /// [`Self::add`] for an area that holds items already: one the file cannot
-    /// take now goes on it once the file can be read again.
+    /// take now goes on it once the file can be read again, and one it cannot
+    /// write stays listed and is written by a later use of the index.
     fn keep(&self, entry: &IndexEntry) {
         let mut state = self.state.lock();
-        if let Err(e) = self.loaded(&mut state) {
-            if state.pending.insert(entry.clone()) {
-                log::warn!("{e}; an area goes on it once it can be");
+        let added = match self.loaded(&mut state) {
+            Ok(entries) => entries.insert(entry.clone()),
+            Err(e) => {
+                if state.pending.insert(entry.clone()) {
+                    log::warn!("{e}; an area goes on it once it can be");
+                }
+                return;
             }
+        };
+        if !added && !state.unsaved {
             return;
         }
-        drop(state);
-        if let Err(e) = self.add(entry) {
+        if let Err(e) = self.save(&mut state) {
             log::warn!("area index {} not updated: {e}", self.path.display());
         }
     }
@@ -1036,6 +1042,41 @@ mod tests {
         assert_eq!(listed(&store, zone).len(), 2);
         let on_disk = std::fs::read_to_string(&index).expect("index");
         assert!(on_disk.contains("old.test"), "written once it can be: {on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An area with items loaded while the index cannot be written is still
+    /// listed, and goes on the file once it can be written.
+    #[test]
+    fn an_area_the_index_fails_to_take_is_still_listed() {
+        let dir = scratch("index-keep-unsaved");
+        let zone = ZoneId::new();
+        {
+            let store = FileLocalStore::open(&dir).expect("open");
+            store
+                .area(zone, &PartitionKey::None, &origin("https://old.test"))
+                .expect("area")
+                .set_item("k", "v")
+                .expect("set");
+        }
+        let index = dir.join(index_file_name(&zone.to_string()));
+        // As an area from before the index.
+        std::fs::remove_file(&index).expect("lose the index");
+        let staging = index.with_extension("json.new");
+        std::fs::create_dir(&staging).expect("block staging");
+        let store = FileLocalStore::open(&dir).expect("reopen");
+        let _old = store
+            .area(zone, &PartitionKey::None, &origin("https://old.test"))
+            .expect("area");
+        assert_eq!(
+            listed(&store, zone),
+            vec![(PartitionKey::None, origin("https://old.test"))]
+        );
+
+        std::fs::remove_dir(&staging).expect("unblock staging");
+        assert_eq!(listed(&store, zone).len(), 1);
+        let on_disk = std::fs::read_to_string(&index).expect("index");
+        assert!(on_disk.contains("old.test"), "{on_disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
