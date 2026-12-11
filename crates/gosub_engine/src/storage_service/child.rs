@@ -4,7 +4,7 @@
 
 use crate::storage::file_store::FileLocalStore;
 use crate::storage::StorageArea as _;
-use crate::storage_service::protocol::{AreaKey, FromStorage, ToStorage};
+use crate::storage_service::protocol::{AreaKey, FromStorage, Tag, ToStorage};
 use gosub_ipc::Endpoint;
 use std::path::PathBuf;
 
@@ -58,10 +58,7 @@ pub fn serve(mut link: Endpoint, dir: PathBuf) -> i32 {
                 tag,
                 len: area(&a).map(|area| area.len() as u64).unwrap_or(0),
             },
-            ToStorage::Areas { tag, zone } => match store.areas_for(&zone) {
-                Ok(areas) => FromStorage::Areas { tag, areas },
-                Err(e) => done(tag, Err(e)),
-            },
+            ToStorage::Areas { tag, zone } => areas(&store, tag, &zone),
             ToStorage::Audit { tag } => FromStorage::Audit {
                 tag,
                 report: gosub_sandbox::audit::run(gosub_sandbox::audit::Role::Storage, &own),
@@ -72,4 +69,59 @@ pub fn serve(mut link: Endpoint, dir: PathBuf) -> i32 {
         }
     }
     0
+}
+
+/// The zone's areas, or `Done` with an error when they cannot be listed or the
+/// listing does not fit one frame: sent anyway, the send would fail and end
+/// the service.
+fn areas(store: &FileLocalStore, tag: Tag, zone: &str) -> FromStorage {
+    let reply = match store.areas_for(zone) {
+        Ok(areas) => FromStorage::Areas { tag, areas },
+        Err(e) => {
+            return FromStorage::Done {
+                tag,
+                error: Some(e.to_string()),
+            }
+        }
+    };
+    if gosub_ipc::frame_len(&reply).is_ok_and(|len| len <= u64::from(gosub_ipc::MAX_FRAME_LEN)) {
+        return reply;
+    }
+    FromStorage::Done {
+        tag,
+        error: Some("the zone's area listing does not fit one frame".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listing past one frame is answered with an error instead.
+    #[test]
+    fn a_listing_past_a_frame_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileLocalStore::open(dir.path()).unwrap();
+        for name in ["a", "b"] {
+            let partition = format!("custom:{}", name.repeat(9 * 1024 * 1024));
+            store
+                .area_for("zone", &partition, "https://a.test")
+                .unwrap()
+                .set_item("k", "v")
+                .unwrap();
+        }
+        let whole = FromStorage::Areas {
+            tag: 7,
+            areas: store.areas_for("zone").unwrap(),
+        };
+        assert!(gosub_ipc::frame_len(&whole).unwrap() > u64::from(gosub_ipc::MAX_FRAME_LEN));
+
+        let FromStorage::Done { tag: 7, error: Some(_) } = areas(&store, 7, "zone") else {
+            panic!("an error, not a reply the link cannot send");
+        };
+        let FromStorage::Areas { tag: 7, areas } = areas(&store, 7, "other") else {
+            panic!("a listing that fits is sent");
+        };
+        assert!(areas.is_empty());
+    }
 }

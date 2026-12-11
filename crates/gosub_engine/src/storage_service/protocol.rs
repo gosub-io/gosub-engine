@@ -48,7 +48,7 @@ pub enum ToStorage {
         area: AreaKey,
     },
     /// The zone's areas that hold items; answered with `Done` and an error when
-    /// they cannot be listed.
+    /// they cannot be listed or the listing does not fit one frame.
     Areas {
         tag: Tag,
         zone: String,
