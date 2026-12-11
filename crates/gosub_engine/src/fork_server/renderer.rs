@@ -68,10 +68,11 @@ pub fn render_page<C: RenderConfiguration>(
 }
 
 /// Install what the broker's render state would have supplied in-process:
-/// the device-pixel ratio and the tab's media preferences, which `@media`
-/// queries, `light-dark()` and the engine-drawn controls read. On the thread
-/// that renders, before each page is laid out; `set_layout_viewport` keeps
-/// the rest of the environment.
+/// the device-pixel ratio tiles are drawn at and the tab's media preferences,
+/// which `@media` queries, `light-dark()` and the engine-drawn controls read.
+/// The page sees `dpr` too, unless the tab overrides the ratio it sees. On the
+/// thread that renders, before each page is laid out; `set_layout_viewport`
+/// keeps the rest of the environment.
 pub fn apply_media_prefs(dpr: u32, media: crate::fork_server::protocol::MediaPrefs) {
     gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.store(dpr, std::sync::atomic::Ordering::Relaxed);
     let mut env = gosub_css3::media_query::media_environment();
@@ -1422,6 +1423,7 @@ mod tests {
                 reduced_motion: ReducedMotion::Reduce,
                 contrast: Contrast::More,
                 forced_colors: ForcedColors::Active,
+                device_pixel_ratio: None,
             },
         );
         gosub_css3::stylesheet::set_layout_viewport(800.0, 600.0);
@@ -1436,6 +1438,61 @@ mod tests {
         // The renderer's viewport is the whole screen it is told about, so `device-width`
         // agrees with `width`, as it does in the broker.
         assert_eq!((env.device_width, env.device_height), (800.0, 600.0));
+        apply_media_prefs(1, MediaPrefs::default());
+    }
+
+    /// The page sees the tab's ratio override, fractional too; without one it sees the
+    /// request's.
+    #[test]
+    fn a_ratio_override_is_what_the_page_sees() {
+        let at = |dpr: Option<f32>| MediaPrefs {
+            device_pixel_ratio: dpr,
+            ..MediaPrefs::default()
+        };
+        apply_media_prefs(1, at(Some(2.0)));
+        assert_eq!(media_environment().device_pixel_ratio, 2.0);
+        apply_media_prefs(2, at(Some(1.5)));
+        assert_eq!(media_environment().device_pixel_ratio, 1.5);
+        apply_media_prefs(2, at(None));
+        assert_eq!(media_environment().device_pixel_ratio, 2.0, "the request's without one");
+        apply_media_prefs(1, MediaPrefs::default());
+    }
+
+    /// A resize that brings another ratio override lays the retained page out under it, at the
+    /// same raster ratio.
+    #[test]
+    fn a_resize_with_another_ratio_override_restyles_the_retained_page() {
+        use crate::html::{DefaultRenderConfig, RenderConfiguration};
+        type Fonts = <DefaultRenderConfig as RenderConfiguration>::FontSystem;
+        let fonts: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(Fonts::default()));
+        let known = HashSet::new();
+        let mut page = RetainedPage::<DefaultRenderConfig>::build(
+            PageRequest {
+                html: "<html><head><style>body { margin: 0 } #box { height: 100px } \
+                       @media (min-resolution: 1.5dppx) { #box { height: 1000px } }</style></head>\
+                       <body><div id=\"box\"></div></body></html>",
+                page_url: "https://example.test/",
+                viewport_width: 800.0,
+                viewport_height: 50.0,
+                known_tiles: &known,
+                hovered_node: None,
+                dpr: 1,
+                media: MediaPrefs::default(),
+            },
+            fonts,
+            Arc::new(gosub_render_pipeline::common::media::MediaStore::new()),
+            Arc::new(crate::net::resource_loader::NoResourceLoader),
+        );
+        assert_eq!(page.render(Some((0.0, 0.0)), &known).summary.page_height, 100.0);
+
+        let hidpi = MediaPrefs {
+            device_pixel_ratio: Some(1.5),
+            ..MediaPrefs::default()
+        };
+        let out = page.resize((800.0, 50.0), 1, hidpi, (0.0, 0.0), &known);
+        assert_eq!(out.pass.summary.page_height, 1000.0, "laid out at 1.5");
+        let out = page.resize((800.0, 50.0), 1, MediaPrefs::default(), (0.0, 0.0), &known);
+        assert_eq!(out.pass.summary.page_height, 100.0, "and at the request's 1 again");
         apply_media_prefs(1, MediaPrefs::default());
     }
 

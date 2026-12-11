@@ -3990,9 +3990,9 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
 }
 
 /// Two tabs on the same page in one resident renderer, each under its own media: one as
-/// printed in the dark scheme, one on the screen in the light one. Then the overrides change
-/// on the pages the renderer retains: each is styled again there, by a resize pass at the
-/// size it has, without a navigation.
+/// printed in the dark scheme at an emulated 2.5 device pixel ratio, one on the screen in the
+/// light one at the host's. Then the overrides change on the pages the renderer retains: each
+/// is styled again there, by a resize pass at the size it has, without a navigation.
 fn engine_remote_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -4019,12 +4019,14 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
         // Two rows, each showing one of two links: the hit test says which one is shown.
         let page = br#"<html><head><style>
                 body { margin: 0 } a { display: block; height: 40px }
-                #print, #dark { display: none }
+                #print, #dark, #hi { display: none }
                 @media print { #screen { display: none } #print { display: block } }
                 @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+                @media (min-resolution: 2.5dppx) { #lo { display: none } #hi { display: block } }
             </style></head><body>
                 <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
                 <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+                <div><a id="lo" href="/lo">l</a><a id="hi" href="/hi">h</a></div>
             </body></html>"#
             .to_vec();
         let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
@@ -4074,13 +4076,16 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
             let url = format!("http://127.0.0.1:{port}/");
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut tabs = Vec::new();
-            for overrides in [
-                MediaOverrides::default(),
-                MediaOverrides {
-                    media_type: Some(MediaType::Print),
-                    color_scheme: Some(ColorScheme::Dark),
-                    ..MediaOverrides::default()
-                },
+            for (overrides, dpr) in [
+                (MediaOverrides::default(), None),
+                (
+                    MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        color_scheme: Some(ColorScheme::Dark),
+                        ..MediaOverrides::default()
+                    },
+                    Some(2.5),
+                ),
             ] {
                 let Ok(tab) = zone.tab_builder().create().await else {
                     eprintln!("could not create a tab");
@@ -4095,6 +4100,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                     })
                     .await;
                 let _ = tab.send(TabCommand::SetMediaOverrides { overrides }).await;
+                let _ = tab.send(TabCommand::SetDevicePixelRatio { dpr }).await;
                 if tab.navigate(url.clone()).await.is_err() {
                     eprintln!("navigate failed");
                     return 1;
@@ -4129,14 +4135,14 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 tabs.push(tab);
             }
 
-            // The links both rows of `tab` show, asked until they are `want`.
+            // The links the rows of `tab` show, asked until they are `want`.
             let mut token = 0;
-            let mut rows = async |tab: &TabHandle, want: [&str; 2]| -> Result<(), String> {
+            let mut rows = async |tab: &TabHandle, want: [&str; 3]| -> Result<(), String> {
                 let want = want.map(|path| format!("{url}{path}"));
                 let mut seen = Vec::new();
                 for _ in 0..100 {
                     seen.clear();
-                    for y in [20.0, 60.0] {
+                    for y in [20.0, 60.0, 100.0] {
                         token += 1;
                         let _ = tab
                             .send(TabCommand::QueryHitTest {
@@ -4165,8 +4171,8 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
             };
             let (plain, emulated) = (&tabs[0], &tabs[1]);
             for (tab, want, what) in [
-                (plain, ["screen", "light"], "the plain tab"),
-                (emulated, ["print", "dark"], "the emulated tab"),
+                (plain, ["screen", "light", "lo"], "the plain tab"),
+                (emulated, ["print", "dark", "hi"], "the emulated tab"),
             ] {
                 if let Err(e) = rows(tab, want).await {
                     eprintln!("{what}: {e}");
@@ -4184,14 +4190,16 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                     },
                 })
                 .await;
+            let _ = plain.send(TabCommand::SetDevicePixelRatio { dpr: Some(2.5) }).await;
             let _ = emulated
                 .send(TabCommand::SetMediaOverrides {
                     overrides: MediaOverrides::default(),
                 })
                 .await;
+            let _ = emulated.send(TabCommand::SetDevicePixelRatio { dpr: None }).await;
             for (tab, want, what) in [
-                (plain, ["screen", "dark"], "the plain tab, now dark"),
-                (emulated, ["screen", "light"], "the emulated tab, cleared"),
+                (plain, ["screen", "dark", "hi"], "the plain tab, now dark at 2.5"),
+                (emulated, ["screen", "light", "lo"], "the emulated tab, cleared"),
             ] {
                 if let Err(e) = rows(tab, want).await {
                     eprintln!("{what}: {e}");

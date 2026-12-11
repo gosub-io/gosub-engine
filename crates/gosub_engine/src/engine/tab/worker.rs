@@ -1882,6 +1882,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
+            TabCommand::SetDevicePixelRatio { dpr } => {
+                self.context.set_device_pixel_ratio(dpr);
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
             TabCommand::PinchZoom {
                 focus_x,
                 focus_y,

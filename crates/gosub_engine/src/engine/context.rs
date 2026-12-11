@@ -200,6 +200,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// What this tab's media environment answers instead of the user's settings
     /// ([`TabCommand::SetMediaOverrides`](crate::events::TabCommand::SetMediaOverrides)).
     media_overrides: crate::tab::MediaOverrides,
+    /// The device pixel ratio the page sees instead of the host's
+    /// ([`TabCommand::SetDevicePixelRatio`](crate::events::TabCommand::SetDevicePixelRatio)).
+    /// Finite and above 0; raster keeps the host's.
+    dpr_override: Option<f32>,
 
     /// Counts the passes that laid the page out anew, so tiles painted from an older layout can
     /// tell they are out of date. A repaint drops only the zoom tiles under its damage, and a
@@ -473,6 +477,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             raster_dirty: false,
             cache_dpr: None,
             media_overrides: crate::tab::MediaOverrides::default(),
+            dpr_override: None,
             content_generation: 0,
             scroll_scale: 1.0,
             zoom_tiles: None,
@@ -928,6 +933,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return;
         }
         self.media_overrides = overrides;
+        self.restyle_for_media();
+    }
+
+    /// Let the page see `dpr` as its device pixel ratio from now on instead of the host's, and
+    /// style it again under it. `None`, or a ratio that is not finite or not above 0, goes back
+    /// to the host's. Tiles are still drawn at the host's ratio.
+    pub fn set_device_pixel_ratio(&mut self, dpr: Option<f32>) {
+        let dpr = dpr.filter(|dpr| dpr.is_finite() && *dpr > 0.0);
+        if self.dpr_override == dpr {
+            return;
+        }
+        self.dpr_override = dpr;
+        self.restyle_for_media();
+    }
+
+    /// Style the page again under the tab's media environment, which just changed. A page a
+    /// resident renderer retains is styled again there, as for a resize at the size it has.
+    fn restyle_for_media(&mut self) {
         if self.document.is_none() && self.document_source.is_none() {
             return;
         }
@@ -1062,10 +1085,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 ReducedMotion::NoPreference
             }
         });
-        // The live ratio the rasterizer draws at, which the embedder stores on every scale
-        // change. Note this is process-wide today, so `resolution` follows the most recently
-        // updated window when several are open at different scales.
-        let dpr = gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed);
+        // The tab's override, else the live ratio the rasterizer draws at, which the embedder
+        // stores on every scale change. Note the latter is process-wide today, so `resolution`
+        // follows the most recently updated window when several are open at different scales.
+        let dpr = self.dpr_override.unwrap_or_else(|| {
+            gosub_render_pipeline::render::DEVICE_PIXEL_RATIO
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1) as f32
+        });
 
         let forced_colors = overrides.forced_colors.unwrap_or(ForcedColors::None);
         // With forced colors, `prefers-contrast` must match more, less or custom (Media
@@ -1080,7 +1107,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             height: self.viewport.height as f32,
             device_width: self.device_viewport.width as f32,
             device_height: self.device_viewport.height as f32,
-            device_pixel_ratio: dpr.max(1) as f32,
+            device_pixel_ratio: dpr,
             media_type: overrides.media_type.unwrap_or(MediaType::Screen),
             color_scheme,
             reduced_motion,
@@ -1834,7 +1861,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         crate::fork_server::client::TabResources {
             loader: self.loader_for_document(),
             media: Arc::clone(&self.remote_media),
-            prefs: crate::fork_server::protocol::MediaPrefs::of(&self.media_environment()),
+            prefs: crate::fork_server::protocol::MediaPrefs {
+                device_pixel_ratio: self.dpr_override,
+                ..crate::fork_server::protocol::MediaPrefs::of(&self.media_environment())
+            },
         }
     }
 
@@ -2688,6 +2718,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let Some(lei) = layer_list.find_element_at(vp_x, vp_y, self.scroll_x, self.scroll_y) else {
             return out;
         };
+        // The `<img>` candidate is chosen against the thread's environment, which another tab
+        // on this thread may have installed since this one styled.
+        install_media_environment(self.media_environment());
         let Some(leaf) = layer_list.layout_tree.get_node_by_id(lei).map(|el| el.dom_node_id) else {
             return out;
         };
@@ -4765,6 +4798,184 @@ mod tests {
             assert_eq!(ctx.fragment_target_y("section-2"), None);
             // Top-of-document needs no layout.
             assert_eq!(ctx.fragment_target_y(""), Some(0.0));
+        }
+    }
+
+    mod device_pixel_ratio {
+        use super::super::*;
+        use crate::engine::settings_store;
+        use crate::html::DefaultRenderConfig;
+        use gosub_css3::system::Css3System;
+
+        // Tests elsewhere in this binary set the host ratio to 1 or 2 for a moment, so the
+        // overrides here are 3 and 2.5, which no host ratio in a test matches.
+
+        /// One block per query, 0px tall unless it holds, so the page height adds up which
+        /// ones did.
+        const PAGE: &str = r#"<html><head><style>
+                body { margin: 0 } div { display: block; height: 0 }
+                @media (min-resolution: 3dppx) { #three { height: 10px } }
+                @media (resolution: 2.5dppx) { #frac { height: 20px } }
+                @media (-webkit-min-device-pixel-ratio: 3) { #webkit { height: 40px } }
+            </style></head><body><div id="three"></div><div id="frac"></div><div id="webkit"></div></body></html>"#;
+
+        fn context_on(page: &str, dpr: Option<f32>) -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 100,
+            });
+            ctx.set_device_pixel_ratio(dpr);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(page);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx
+        }
+
+        /// `resolution`, fractional too, and the prefixed form answer the tab's ratio.
+        #[test]
+        fn resolution_queries_answer_the_tabs_ratio() {
+            assert_eq!(context_on(PAGE, Some(3.0)).page_height(), 10.0 + 40.0);
+            assert_eq!(context_on(PAGE, Some(2.5)).page_height(), 20.0);
+            assert_eq!(context_on(PAGE, None).page_height(), 0.0);
+        }
+
+        /// Two tabs on one thread each see their own ratio, and a new ratio, or none, styles a
+        /// laid-out page again.
+        #[test]
+        fn two_tabs_each_see_their_own_ratio() {
+            let mut plain = context_on(PAGE, None);
+            let mut emulated = context_on(PAGE, Some(3.0));
+            assert_eq!(plain.page_height(), 0.0);
+            assert_eq!(emulated.page_height(), 50.0);
+
+            plain.set_device_pixel_ratio(Some(2.5));
+            emulated.set_device_pixel_ratio(None);
+            plain.rebuild_pipeline_cache_if_needed();
+            emulated.rebuild_pipeline_cache_if_needed();
+            assert_eq!(plain.page_height(), 20.0);
+            assert_eq!(emulated.page_height(), 0.0);
+        }
+
+        /// A ratio that is not finite or not above 0 goes back to the host's.
+        #[test]
+        fn an_invalid_ratio_is_the_hosts() {
+            for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut ctx = context_on(PAGE, Some(3.0));
+                ctx.set_device_pixel_ratio(Some(bad));
+                assert_eq!(ctx.dpr_override, None, "{bad}");
+                ctx.rebuild_pipeline_cache_if_needed();
+                assert_eq!(ctx.page_height(), 0.0, "{bad}");
+                assert_ne!(ctx.media_environment().device_pixel_ratio, 3.0, "{bad}");
+            }
+        }
+
+        /// The same ratio again owes nothing.
+        #[test]
+        fn the_same_ratio_again_restyles_nothing() {
+            let mut ctx = context_on(PAGE, None);
+            ctx.set_device_pixel_ratio(Some(3.0));
+            assert_eq!(ctx.damage.level(), DamageLevel::Style);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 50.0);
+            ctx.set_device_pixel_ratio(Some(3.0));
+            assert_eq!(ctx.damage.level(), DamageLevel::None);
+        }
+
+        /// The `<img>` the hit test reports, which is the one layout fetched.
+        fn image_at(page: &str, dpr: Option<f32>) -> Option<String> {
+            let ctx = context_on(page, dpr);
+            let base = Url::parse("https://example.com/").unwrap();
+            ctx.hit_test(10.0, 10.0, Some(&base)).image_url
+        }
+
+        /// `srcset` density and width descriptors, and a `<picture>` source on a `resolution`
+        /// condition, are chosen for the tab's ratio.
+        #[test]
+        fn image_sources_are_chosen_for_the_tabs_ratio() {
+            const STYLE: &str = "<style>body { margin: 0 } img { display: block; width: 50px; height: 50px }</style>";
+            let density = format!(r#"{STYLE}<img srcset="/a.png 1x, /b.png 2x, /c.png 3x">"#);
+            assert_eq!(
+                image_at(&density, Some(3.0)).as_deref(),
+                Some("https://example.com/c.png")
+            );
+            assert_ne!(image_at(&density, None).as_deref(), Some("https://example.com/c.png"));
+
+            let width = format!(r#"{STYLE}<img sizes="400px" srcset="/s.png 400w, /m.png 800w, /l.png 1200w">"#);
+            assert_eq!(
+                image_at(&width, Some(3.0)).as_deref(),
+                Some("https://example.com/l.png")
+            );
+            assert_ne!(image_at(&width, None).as_deref(), Some("https://example.com/l.png"));
+
+            let picture = format!(
+                r#"{STYLE}<picture><source media="(min-resolution: 3dppx)" srcset="/p.png"><img src="/i.png"></picture>"#
+            );
+            assert_eq!(
+                image_at(&picture, Some(3.0)).as_deref(),
+                Some("https://example.com/p.png")
+            );
+            assert_eq!(image_at(&picture, None).as_deref(), Some("https://example.com/i.png"));
+        }
+
+        /// The hit test reports the `<img>` candidate of its own tab after another tab styled on
+        /// the thread: for the ratio, and for a `<source media>` under a media override.
+        #[test]
+        fn the_hit_test_chooses_the_image_under_its_own_tabs_environment() {
+            use crate::tab::{MediaOverrides, MediaType};
+            const STYLE: &str = "<style>body { margin: 0 } img { display: block; width: 50px; height: 50px }</style>";
+            let base = Url::parse("https://example.com/").unwrap();
+
+            let density = format!(r#"{STYLE}<img srcset="/a.png 1x, /b.png 2x, /c.png 3x">"#);
+            let emulated = context_on(&density, Some(3.0));
+            let _other = context_on(&density, None);
+            assert_eq!(
+                emulated.hit_test(10.0, 10.0, Some(&base)).image_url.as_deref(),
+                Some("https://example.com/c.png")
+            );
+
+            let picture =
+                format!(r#"{STYLE}<picture><source media="print" srcset="/p.png"><img src="/i.png"></picture>"#);
+            let mut printed = context_on(&picture, None);
+            printed.set_media_overrides(MediaOverrides {
+                media_type: Some(MediaType::Print),
+                ..MediaOverrides::default()
+            });
+            printed.rebuild_pipeline_cache_if_needed();
+            let _other = context_on(&picture, None);
+            assert_eq!(
+                printed.hit_test(10.0, 10.0, Some(&base)).image_url.as_deref(),
+                Some("https://example.com/p.png")
+            );
+        }
+
+        /// A `hairline` border is one device pixel at the ratio the page sees.
+        #[test]
+        fn a_hairline_is_one_device_pixel_at_the_tabs_ratio() {
+            let page = r#"<style>body { margin: 0 } div { height: 0; border-top: hairline solid }</style><div></div>"#;
+            let height = context_on(page, Some(2.5)).page_height();
+            assert!((height - 0.4).abs() < 1e-3, "{height}");
+        }
+
+        /// What a render in a renderer process carries is the tab's override, and none without.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        #[test]
+        fn a_remote_render_carries_the_tabs_ratio() {
+            use crate::fork_server::client::RenderResources as _;
+            assert_eq!(
+                context_on(PAGE, Some(2.5))
+                    .tab_resources()
+                    .media_prefs()
+                    .device_pixel_ratio,
+                Some(2.5)
+            );
+            assert_eq!(
+                context_on(PAGE, None).tab_resources().media_prefs().device_pixel_ratio,
+                None
+            );
         }
     }
 

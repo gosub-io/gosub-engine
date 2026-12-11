@@ -385,6 +385,15 @@ pub enum TabCommand {
     SetDisplayScale {
         scale: f32,
     },
+    /// The developer tools' device pixel ratio emulation: the ratio the page sees instead of
+    /// the host's, in `resolution` media queries, `srcset` and `<picture>` source choice and
+    /// the `hairline` border width. Only what the page sees: tiles are still drawn at the
+    /// host's ratio. `None` goes back to the host's; so does a ratio that is not finite or not
+    /// above 0. The page is styled again at once, in process or in its renderer process. Holds
+    /// across navigations until cleared or the tab closes. None for a new tab.
+    SetDevicePixelRatio {
+        dpr: Option<f32>,
+    },
     /// Zoom the page by `factor` about the screen point (`focus_x`, `focus_y`), screen CSS px:
     /// one step of a pinch, the factor being how much the fingers' distance changed since the
     /// last one. The page point under the focus stays under it. Clamped to the zoom range the

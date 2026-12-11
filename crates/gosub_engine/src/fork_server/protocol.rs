@@ -647,17 +647,21 @@ pub const MAX_HIT_TEXT_TOTAL: usize = 4 * 1024 * 1024;
 /// The media environment a render answers `@media` queries and `light-dark()`
 /// with, apart from what the render knows itself (viewport, DPR, scripting):
 /// the user's settings with the tab's media overrides over them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaPrefs {
     pub media_type: gosub_css3::media_query::MediaType,
     pub color_scheme: gosub_css3::media_query::ColorScheme,
     pub reduced_motion: gosub_css3::media_query::ReducedMotion,
     pub contrast: gosub_css3::media_query::Contrast,
     pub forced_colors: gosub_css3::media_query::ForcedColors,
+    /// The device pixel ratio the page sees instead of the render's own `dpr`, which tiles
+    /// are still drawn at: the tab's override, finite and above 0. `None` sees `dpr`.
+    pub device_pixel_ratio: Option<f32>,
 }
 
 impl MediaPrefs {
-    /// The part of `env` a render request carries.
+    /// The part of `env` a render request carries. No ratio override: `env` cannot tell an
+    /// override from the host's ratio, so the tab sets that itself.
     pub fn of(env: &gosub_css3::media_query::MediaEnvironment) -> Self {
         Self {
             media_type: env.media_type,
@@ -665,6 +669,7 @@ impl MediaPrefs {
             reduced_motion: env.reduced_motion,
             contrast: env.contrast,
             forced_colors: env.forced_colors,
+            device_pixel_ratio: None,
         }
     }
 
@@ -675,6 +680,9 @@ impl MediaPrefs {
         env.reduced_motion = self.reduced_motion;
         env.contrast = self.contrast;
         env.forced_colors = self.forced_colors;
+        if let Some(dpr) = self.device_pixel_ratio {
+            env.device_pixel_ratio = dpr;
+        }
     }
 }
 
