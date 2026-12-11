@@ -1,18 +1,22 @@
-//! Colour-scheme preference for engine-drawn UI (native controls, dropdown popup). The CSS side
-//! has its own copy of the preference (`gosub_css3::stylesheet::set_prefers_dark`); the engine sets
-//! both from one setting.
+//! Colour scheme for engine-drawn UI (native controls, dropdown popup). Per thread, like the
+//! CSS side's media environment (`gosub_css3::media_query::set_media_environment`), which
+//! `light-dark()` reads: the engine sets both from the tab's environment before each pass, so
+//! two tabs drawn at once each get their own.
 
 use crate::painter::commands::color::Color;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
-static DARK: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static DARK: Cell<bool> = const { Cell::new(false) };
+}
 
+/// Draw engine controls on this thread in the dark scheme, or the light one.
 pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+    DARK.with(|cell| cell.set(dark));
 }
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    DARK.with(Cell::get)
 }
 
 /// Dropdown tokens from the design guide (light) and their dark counterparts.
@@ -74,5 +78,24 @@ pub fn select_theme() -> SelectTheme {
             icon_muted: "#bbbbbb",
             check: "#111111",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_theme, set_dark};
+
+    /// Each thread draws in the scheme of the tab it draws, so two tabs drawn at once can differ.
+    #[test]
+    fn the_theme_is_per_thread() {
+        set_dark(false);
+        let dark = std::thread::spawn(|| {
+            set_dark(true);
+            select_theme().check
+        })
+        .join()
+        .expect("the dark thread");
+        assert_eq!(dark, "#eeeeee");
+        assert_eq!(select_theme().check, "#111111");
     }
 }

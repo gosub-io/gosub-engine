@@ -1810,6 +1810,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.announce_cache_disabled(disabled);
                 ControlFlow::Continue
             }
+            TabCommand::SetMediaOverrides { overrides } => {
+                self.context.set_media_overrides(overrides);
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
             TabCommand::GoBack => {
                 self.save_scroll();
                 if let Some(entry) = self.history.go_back() {

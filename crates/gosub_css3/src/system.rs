@@ -1315,10 +1315,12 @@ fn resolve_value(
                 Some(attr(args)?)
             } else if name.eq_ignore_ascii_case("light-dark") || name.eq_ignore_ascii_case("-internal-light-dark") {
                 // Unresolved, the whole declaration fails validation - the UA sheet uses it on
-                // form controls.
+                // form controls. The scheme is the tab's, from the environment it is styled in.
+                let dark =
+                    crate::media_query::media_environment().color_scheme == crate::media_query::ColorScheme::Dark;
                 Some(
                     args.split(|v| matches!(v, CssValue::Comma))
-                        .nth(usize::from(crate::stylesheet::prefers_dark()))
+                        .nth(usize::from(dark))
                         .map_or_else(Vec::new, <[CssValue]>::to_vec),
                 )
             } else {

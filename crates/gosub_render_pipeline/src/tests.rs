@@ -5153,6 +5153,37 @@ mod rendertree_from_engine {
         );
     }
 
+    /// `light-dark()` picks the branch of the scheme the thread styles under, so two tabs styled
+    /// at the same time in different schemes each get their own.
+    #[test]
+    fn light_dark_follows_the_thread_environment() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_css3::media_query::{set_media_environment, ColorScheme, MediaEnvironment};
+        use gosub_interface::style::Color;
+
+        let color_in = |scheme: ColorScheme| {
+            std::thread::spawn(move || {
+                set_media_environment(MediaEnvironment {
+                    color_scheme: scheme,
+                    ..MediaEnvironment::default()
+                });
+                let html = r#"<html><head><style>
+                        #t { color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)); }
+                    </style></head><body><div id="t">x</div></body></html>"#;
+                let mut doc = html_compile::<Config>(html);
+                doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+                let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+                let root = adapter.doc.root();
+                let id = find_node_by_id_attr(&adapter.doc, root, "t").expect("#t");
+                adapter.computed_style(id).inherited.color
+            })
+            .join()
+            .expect("the styling thread")
+        };
+        assert_eq!(color_in(ColorScheme::Dark), Color::rgba(4, 5, 6, 255));
+        assert_eq!(color_in(ColorScheme::Light), Color::rgba(1, 2, 3, 255));
+    }
+
     /// Lay `html` out in an 800x600 viewport and return the border box of each element whose
     /// `id` is in `ids`, in that order.
     fn border_boxes(html: &str, ids: &[&str]) -> Vec<crate::common::geo::Rect> {

@@ -67,6 +67,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `LoadHtml { html, base_url }` | Bypasses the network; `base_url` resolves relative subresources. |
 | `Reload { ignore_cache }` | Always refetches, fragment or not. |
 | `SetCacheDisabled { disabled }` | Devtools "Disable cache": while set, every request of the tab skips the HTTP cache (no read, no revalidation; responses are still stored), with or without the network process. Per tab, off for a new tab. |
+| `SetMediaOverrides { overrides }` | Devtools media emulation: what the tab's `@media`, `light-dark()` and engine-drawn controls answer to instead of the user's settings, per feature (media type incl. `print`, `prefers-color-scheme`, `prefers-reduced-motion`, `prefers-contrast`, `forced-colors`; `None` follows the setting). Replaces the earlier set; the page is styled again at once, in process or in its renderer process. Per tab, none for a new tab. `print` and `forced-colors: active` only change what `@media` matches. |
 | `CancelNavigation` | |
 | `GoBack` / `GoForward { entry }` / `GoToHistoryEntry { entry }` | History is a tree rather than a stack. `GoForward { None }` takes the most recently visited child. Entry ids come from `NavigationEvent::HistoryChanged`. |
 | `RestoreHistory { history }` | Replace the tab's history with one saved from `tab.history()` and load its current entry at its saved scroll offset. Entries that answer a POST stay in the tree but are not loaded again; back and forward pass them by. |

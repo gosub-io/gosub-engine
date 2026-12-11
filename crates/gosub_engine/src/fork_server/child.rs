@@ -464,7 +464,6 @@ fn fork_and_render<C: RenderConfiguration>(
                 gosub_sandbox::exit_now(1);
             };
             let shared: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(owned));
-            renderer::apply_media_prefs(dpr, media);
             let (summary, tiles, hit_regions) = renderer::render_page::<C>(
                 renderer::PageRequest {
                     html,

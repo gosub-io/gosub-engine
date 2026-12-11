@@ -20,26 +20,6 @@ pub const RENDERER_DATA_LIMIT: u64 = 1024 * 1024 * 1024;
 /// rasterizes sequentially, so this is the fork-bomb bound, not a budget.
 pub const RENDERER_MAX_TASKS: u32 = 256;
 
-/// The user's media preferences as last set by [`set_media_prefs`]. The
-/// in-process pipeline treats them as process-wide (one colour scheme per
-/// engine, like the device-pixel ratio); every render request carries them to
-/// the renderer, which has no settings of its own to read.
-static MEDIA_PREFS: parking_lot::Mutex<MediaPrefs> = parking_lot::Mutex::new(MediaPrefs {
-    prefers_dark: false,
-    prefers_reduced_motion: false,
-});
-
-/// Record the preferences a render request should carry; the tab sets them
-/// from its settings before each remote render.
-pub fn set_media_prefs(prefs: MediaPrefs) {
-    *MEDIA_PREFS.lock() = prefs;
-}
-
-/// What the next render request carries - see [`set_media_prefs`].
-pub fn media_prefs() -> MediaPrefs {
-    *MEDIA_PREFS.lock()
-}
-
 /// Remove the scratch directory a child claimed (`claim_scratch_dir`), once it
 /// has exited. The child cannot: its lockdown has no `unlinkat`.
 pub(crate) fn remove_scratch_dir(role: &str, pid: u32) {
@@ -102,6 +82,12 @@ pub trait RenderResources {
     fn load_deferred(&self, url: &url::Url, kind: ResourceKind) -> Result<LoadedResource, LoadError> {
         self.load(url, kind)
     }
+    /// The media preferences of the tab the render is for, which the request
+    /// carries to the renderer. The default is a light screen with no
+    /// preferences, as a fresh engine has.
+    fn media_prefs(&self) -> MediaPrefs {
+        MediaPrefs::default()
+    }
 }
 
 impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources for T {
@@ -114,6 +100,9 @@ impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources fo
 pub struct TabResources {
     pub loader: std::sync::Arc<dyn crate::net::resource_loader::ResourceLoader>,
     pub media: std::sync::Arc<RemoteMediaCache>,
+    /// The tab's media environment, taken on the tab's thread when the
+    /// resources were.
+    pub prefs: MediaPrefs,
 }
 
 impl RenderResources for TabResources {
@@ -124,6 +113,10 @@ impl RenderResources for TabResources {
     fn load_deferred(&self, url: &url::Url, kind: ResourceKind) -> Result<LoadedResource, LoadError> {
         self.media
             .lookup_or_fetch(url, kind, std::sync::Arc::clone(&self.loader))
+    }
+
+    fn media_prefs(&self) -> MediaPrefs {
+        self.prefs
     }
 }
 
@@ -1204,7 +1197,7 @@ impl ForkServer {
             viewport_width: viewport.0,
             viewport_height: viewport.1,
             dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
-            media: media_prefs(),
+            media: loader.media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,
         };
@@ -1493,7 +1486,7 @@ impl ResidentRenderer {
             viewport_width: viewport.0,
             viewport_height: viewport.1,
             dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
-            media: media_prefs(),
+            media: loader.media_prefs(),
             scroll_x,
             scroll_y,
             known_tiles: known_tiles.hashes(),
@@ -1569,7 +1562,8 @@ impl ResidentRenderer {
         self.exchange(loader, known_tiles)
     }
 
-    /// The viewport of `tab`'s retained page changed size: the page laid out
+    /// The viewport of `tab`'s retained page changed size, or the tab's media
+    /// did (`loader`'s [`RenderResources::media_prefs`]): the page laid out
     /// again, its window shipped by hash against what the broker holds.
     pub fn resize(
         &mut self,
@@ -1584,6 +1578,7 @@ impl ResidentRenderer {
             viewport_width: viewport.0,
             viewport_height: viewport.1,
             dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            media: loader.media_prefs(),
             scroll_x,
             scroll_y,
             known_tiles: known_tiles.hashes(),

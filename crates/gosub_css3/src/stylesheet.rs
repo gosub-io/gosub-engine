@@ -52,18 +52,6 @@ pub fn set_scripting(enabled: bool) {
     set_media_environment(env);
 }
 
-static PREFERS_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set the user's colour-scheme preference, consumed by `light-dark()` and by rules under
-/// `@media (prefers-color-scheme: …)`. Process-wide, like the rest of the UA preferences.
-pub fn set_prefers_dark(dark: bool) {
-    PREFERS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn prefers_dark() -> bool {
-    PREFERS_DARK.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Severity of a CSS error
 #[derive(Debug, PartialEq)]
 pub enum Severity {

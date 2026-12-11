@@ -272,6 +272,14 @@ pub enum TabCommand {
     SetCacheDisabled {
         disabled: bool,
     },
+    /// The developer tools' media emulation: what the tab's `@media` queries, `light-dark()`
+    /// and engine-drawn controls answer to, field by field instead of the user's settings. It
+    /// replaces the overrides sent before; `MediaOverrides::default()` clears them. The page
+    /// is styled again at once, in process or in its renderer process. Holds across
+    /// navigations until cleared or the tab closes. None for a new tab.
+    SetMediaOverrides {
+        overrides: crate::tab::MediaOverrides,
+    },
     /// Cancel the current navigation
     CancelNavigation,
     /// Session history: go to the previous entry (nearest navigable ancestor). No-op at the root.
