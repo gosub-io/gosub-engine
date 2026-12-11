@@ -190,6 +190,9 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// True when the scroll moved far enough that the raster window must be extended.
     /// Cheaper than a content rebuild: extending re-uses the cached layout.
     raster_dirty: bool,
+    /// A relayout made the page shorter than the scroll offset reached, and the offset was
+    /// pulled back onto it. Taken by the worker, which keeps its own copy of the offset.
+    scroll_clamped: bool,
 
     /// Device-pixel ratio the cached tiles were rasterized at, or `None` before the first
     /// render. The DPR lives in a process-wide atomic the host writes directly (page zoom
@@ -474,6 +477,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             scroll_x: 0.0,
             scroll_y: 0.0,
             scroll_dirty: false,
+            scroll_clamped: false,
             raster_dirty: false,
             cache_dpr: None,
             media_overrides: crate::tab::MediaOverrides::default(),
@@ -1026,6 +1030,25 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
     }
 
+    /// Pull the scroll offset back onto a page laid out `page_height` tall, as `set_scroll`
+    /// would have clamped it: a relayout can make the page shorter than the offset, and the
+    /// window rastered there then holds nothing. An offset that still fits is kept. True when
+    /// the offset moved.
+    fn clamp_scroll_to(&mut self, page_height: f64) -> bool {
+        let max_y = (page_height - self.viewport.height as f64).max(0.0);
+        if self.scroll_y <= max_y {
+            return false;
+        }
+        self.scroll_y = max_y;
+        self.scroll_clamped = true;
+        true
+    }
+
+    /// Whether a relayout moved the scroll offset since the last call: see `clamp_scroll_to`.
+    pub fn take_scroll_clamped(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_clamped)
+    }
+
     /// The viewport in page space, at the current scroll position.
     fn page_view(&self) -> PipelineRect {
         self.view_at(self.scroll_x, self.scroll_y)
@@ -1329,17 +1352,26 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.content_generation = self.content_generation.wrapping_add(1);
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if self.remote_render_active() {
+            let rendered_at = (self.scroll_x, self.scroll_y);
             match self.try_remote_pipeline() {
                 Ok(()) => {
                     // Every tile is live again; an earlier in-process render may have evicted some.
                     // Remote pages are otherwise unbudgeted: their pixels are shared with the
                     // tile memory that makes re-renders incremental, so evicting here frees nothing.
                     self.tile_budget.note_full_raster();
-                    // A resident renderer rasterized only the window around the
-                    // viewport; scrolling past it asks for more (`try_remote_scroll`).
-                    self.note_rastered_window();
                     self.raster_dirty = false;
                     self.damage = Damage::none();
+                    // A resident renderer rasterized only the window around the
+                    // viewport; scrolling past it asks for more (`try_remote_scroll`).
+                    // A page that came back shorter than the offset it was rendered
+                    // at moves the offset onto it, and the window there is asked for.
+                    // A one-shot renderer drew the whole page.
+                    let resident = matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
+                    if self.active_page_height().is_some_and(|h| self.clamp_scroll_to(h)) && resident {
+                        self.note_pass_window(rendered_at);
+                    } else {
+                        self.note_rastered_window();
+                    }
                     return;
                 }
                 // Isolation is on: page content does not get to run in this
@@ -1378,6 +1410,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             .unwrap_or_default();
 
         if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+            // Before the window is chosen: it is rastered around the offset.
+            self.clamp_scroll_to(page_height);
             self.pipeline_cache = Some(pipeline_build_cache(
                 layer_list,
                 page_height,
@@ -2091,6 +2125,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                             cache.page_width = page_width;
                             cache.fragment_targets = fragment_targets;
                         }
+                        self.clamp_scroll_to(page_height);
                         self.recheck_viewport();
                     }
                     self.remote_effects = effects;
@@ -2108,6 +2143,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         exchange,
                     );
                     self.adopt_remote_page(page);
+                    // Before the window is noted: its recheck asks for the window at an
+                    // offset moved onto a page that came back shorter.
+                    if let Some(page_height) = self.active_page_height() {
+                        self.clamp_scroll_to(page_height);
+                    }
                     self.tile_budget.note_full_raster();
                     if matches!(inflight.what, PassKind::Resize) {
                         self.note_resize_band(inflight.scroll);
@@ -2431,6 +2471,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             // own cache first for the same reason.
             self.scene_cache = None;
             if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+                self.clamp_scroll_to(page_height);
                 self.scene_cache = Some(pipeline_build_scene(
                     layer_list,
                     page_height,
@@ -4223,6 +4264,82 @@ mod tests {
             assert!(ctx.raster_dirty, "the viewport moved past what the pass rendered");
         }
 
+        /// A context at `scroll_y` in a 400x600 viewport on a remote page 5000px tall, waiting
+        /// on `what`, answered with a page `page_height` tall.
+        fn shrinking(what: RemotePass, scroll_y: f64, page_height: f64) -> BrowsingContext<DefaultRenderConfig> {
+            let mut page = empty_page();
+            page.summary.page_height = page_height;
+            if matches!(what, RemotePass::Input(..)) {
+                // An input pass that laid the page out again ships its hit regions.
+                page.hit_regions = vec![crate::fork_server::protocol::HitRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    node_id: 1,
+                    anchor: crate::fork_server::protocol::TileWireAnchor::Scroll,
+                    link: None,
+                    image: None,
+                    cursor: Default::default(),
+                    editable: false,
+                    link_referrer_policy: None,
+                }];
+            }
+            let mut ctx = answered(what, scroll_y, page);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 600,
+            });
+            let mut tall = empty_page();
+            tall.summary.page_height = 5000.0;
+            ctx.adopt_remote_page(tall);
+            ctx.scroll_y = scroll_y;
+            // What the last pass rendered there.
+            ctx.note_rastered_window();
+            ctx.raster_dirty = false;
+            ctx
+        }
+
+        /// A pass that lays the page out again and comes back shorter than the offset moves the
+        /// offset onto it, and asks for the window there: the renderer rasterized the window
+        /// at the old offset, which holds nothing. An offset that still fits is kept.
+        #[test]
+        fn a_pass_that_shortens_the_page_pulls_the_offset_onto_it() {
+            let input = || {
+                RemotePass::Input(
+                    crate::fork_server::protocol::InputEvent::PointerMove { x: 0.0, y: 0.0 },
+                    (0.0, 3000.0),
+                )
+            };
+            for (what, name) in [
+                (RemotePass::Resize((400.0, 600.0)), "resize"),
+                (RemotePass::Media, "media"),
+                (input(), "input"),
+            ] {
+                let mut ctx = shrinking(what, 3000.0, 100.0);
+                ctx.poll_remote_passes();
+                assert_eq!(ctx.active_page_height(), Some(100.0), "{name}");
+                assert_eq!(ctx.scroll_xy(), (0.0, 0.0), "{name}");
+                assert!(ctx.take_scroll_clamped(), "{name}");
+                assert!(
+                    ctx.raster_dirty,
+                    "{name}: the window at the new offset was not asked for"
+                );
+            }
+            for (what, name) in [
+                (RemotePass::Resize((400.0, 600.0)), "resize"),
+                (RemotePass::Media, "media"),
+                (input(), "input"),
+            ] {
+                let mut ctx = shrinking(what, 1000.0, 2000.0);
+                ctx.poll_remote_passes();
+                assert_eq!(ctx.scroll_xy(), (0.0, 1000.0), "{name}");
+                assert!(!ctx.take_scroll_clamped(), "{name}");
+            }
+        }
+
         /// A resize pass answers with the whole page at its new size, like a
         /// media pass: what came back replaces the tab's geometry.
         #[test]
@@ -4798,6 +4915,152 @@ mod tests {
             assert_eq!(ctx.fragment_target_y("section-2"), None);
             // Top-of-document needs no layout.
             assert_eq!(ctx.fragment_target_y(""), Some(0.0));
+        }
+    }
+
+    mod scroll_after_relayout {
+        use super::super::*;
+        use crate::engine::settings_store;
+        use crate::html::DefaultRenderConfig;
+        use crate::tab::{MediaOverrides, MediaType};
+        use gosub_css3::system::Css3System;
+
+        const PRINT: MediaOverrides = MediaOverrides {
+            media_type: Some(MediaType::Print),
+            color_scheme: None,
+            reduced_motion: None,
+            contrast: None,
+            forced_colors: None,
+        };
+
+        /// A page `tall` px high on the screen, and `short` px high under the condition `when`.
+        fn page(tall: u32, short: u32, when: &str) -> String {
+            format!(
+                r#"<html><head><style>
+                    body {{ margin: 0 }} #block {{ height: {tall}px }}
+                    @media {when} {{ #block {{ height: {short}px }} }}
+                </style></head><body><div id="block">block</div></body></html>"#
+            )
+        }
+
+        /// A 800x600 context on `html`, laid out and scrolled to `y`.
+        fn scrolled(html: &str, y: f64) -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            });
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, y);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.scroll_xy(), (0.0, y), "scrolled before the relayout");
+            assert!(!ctx.take_scroll_clamped());
+            ctx
+        }
+
+        /// Whether the pipeline holds tiles for the top of the viewport: what the next frame
+        /// composites.
+        fn tiles_under_view(ctx: &BrowsingContext<DefaultRenderConfig>) -> bool {
+            let top = ctx.scroll_xy().1;
+            let tile_list = ctx.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
+            tile_list.is_some_and(|tiles| tiles.tiled_rows().values().any(|&(lo, hi)| lo <= top && top < hi))
+        }
+
+        /// Printing makes the page shorter than the offset: the offset moves onto the page,
+        /// is reported once, and the window is rastered there.
+        #[test]
+        fn a_media_override_pulls_the_offset_onto_a_shorter_page() {
+            let mut ctx = scrolled(&page(5000, 100, "print"), 3000.0);
+            ctx.set_media_overrides(PRINT);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 100.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
+            assert!(ctx.take_scroll_clamped());
+            assert!(!ctx.take_scroll_clamped(), "reported once");
+        }
+
+        /// A page still taller than the viewport keeps its last screenful in view, also when the
+        /// viewport grows. An offset the shorter page still reaches is kept, and so is one on a
+        /// page that grew.
+        #[test]
+        fn the_offset_stops_at_the_last_screenful_and_one_that_fits_is_kept() {
+            let mut ctx = scrolled(&page(5000, 1000, "print"), 3000.0);
+            ctx.set_media_overrides(PRINT);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.scroll_xy(), (0.0, 400.0));
+            assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
+
+            let mut ctx = scrolled(&page(5000, 2000, "print"), 1000.0);
+            ctx.set_media_overrides(PRINT);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 2000.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 1000.0));
+            assert!(!ctx.take_scroll_clamped());
+
+            let mut ctx = scrolled(&page(2000, 5000, "print"), 1400.0);
+            ctx.set_media_overrides(PRINT);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.scroll_xy(), (0.0, 1400.0));
+            assert!(!ctx.take_scroll_clamped());
+            // A taller viewport on the same page moves the last screenful up.
+            let mut ctx = scrolled(&page(5000, 5000, "print"), 4400.0);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 1000,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.scroll_xy(), (0.0, 4000.0));
+            assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
+        }
+
+        /// The same for a `resolution` query flipped by the tab's device pixel ratio. 3 is no
+        /// host's ratio in this test binary.
+        #[test]
+        fn a_device_pixel_ratio_override_pulls_the_offset_onto_a_shorter_page() {
+            let mut ctx = scrolled(&page(5000, 100, "(min-resolution: 3dppx)"), 3000.0);
+            ctx.set_device_pixel_ratio(Some(3.0));
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 100.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
+            assert!(ctx.take_scroll_clamped());
+        }
+
+        /// The same for a window made narrower than a `max-width` breakpoint.
+        #[test]
+        fn a_resize_across_a_breakpoint_pulls_the_offset_onto_a_shorter_page() {
+            let mut ctx = scrolled(&page(5000, 100, "(max-width: 500px)"), 3000.0);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 100.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(tiles_under_view(&ctx), "no tiles where the viewport is");
+            assert!(ctx.take_scroll_clamped());
+        }
+
+        /// The GPU scene path lays the page out on its own.
+        #[test]
+        fn the_scene_path_pulls_the_offset_onto_a_shorter_page() {
+            let mut ctx = scrolled(&page(5000, 100, "print"), 3000.0);
+            ctx.set_media_overrides(PRINT);
+            ctx.pipeline_cache = None;
+            ctx.rebuild_scene_cache_if_needed();
+            assert_eq!(ctx.page_height(), 100.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(ctx.take_scroll_clamped());
         }
     }
 

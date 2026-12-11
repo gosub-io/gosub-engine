@@ -197,6 +197,8 @@ fn main() {
         "engine-remote-scripts" => with_font_backend!(engine_remote_scripts),
         "engine-remote-controls" => with_font_backend!(engine_remote_controls),
         "engine-remote-media" => with_font_backend!(engine_remote_media),
+        "engine-remote-scroll-clamp" => with_font_backend!(engine_remote_scroll_clamp),
+        "engine-remote-scroll-clamp-lost" => with_font_backend!(engine_remote_scroll_clamp_lost),
         "renderer-input-tall" => with_font_backend!(renderer_input_tall),
         "renderer-resize" => with_font_backend!(renderer_resize),
         "renderer-input-retained" => with_font_backend!(renderer_input_retained),
@@ -4219,6 +4221,233 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             println!("new overrides restyled both retained pages ({resizes} resize passes)");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// A page a resident renderer retains, scrolled far down, that printing makes shorter than the
+/// offset: the tab moves the offset onto the page, its history says so, and the next frames
+/// hold the page's tiles there.
+fn engine_remote_scroll_clamp<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(false)
+}
+
+/// The same for a page the renderer let go of first (three more tabs on the site push it past
+/// the retention cap): printing renders it again in full, and that render comes back shorter.
+fn engine_remote_scroll_clamp_lost<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(true)
+}
+
+fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::tab::{MediaOverrides, MediaType};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-scroll-clamp needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-scroll-clamp needs a Full-tier font system");
+            return 2;
+        }
+        let page = br#"<html><head><style>
+                body { margin: 0 } #block { height: 5000px; background: #36c }
+                @media print { #block { height: 100px } }
+            </style></head><body><div id="block"></div></body></html>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                })
+                .await;
+            if tab.navigate(url.clone()).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            let tab_id = tab.tab_id;
+            let finished = move |e: &EngineEvent| {
+                matches!(
+                    e,
+                    EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        tab_id: t,
+                        ..
+                    } if *t == tab_id
+                )
+            };
+            if let Err(e) = next_engine_event(&mut events, deadline, "the page to load", finished).await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            // Wait until the frame is at `want` with tiles under the viewport's top, and the
+            // tab's history holds the same offset.
+            let shown_at = async |want: i32| -> Result<(), String> {
+                let mut seen = None;
+                loop {
+                    let history = tab.history().current_entry().map(|e| e.scroll);
+                    if let Some(ExternalHandle::TileCache { scroll_y, tiles, .. }) = compositor.frame_for(tab.tab_id) {
+                        let top = scroll_y;
+                        let covered = tiles
+                            .iter()
+                            .any(|t| t.page_y <= top && top < t.page_y + t.height as f32);
+                        if scroll_y == want as f32 && covered && history == Some((0, want)) {
+                            return Ok(());
+                        }
+                        seen = Some((scroll_y, covered, history));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for a frame at {want} with tiles there; last (scroll_y, tiles there, history): {seen:?}"
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            if let Err(e) = shown_at(0).await {
+                eprintln!("first frame: {e}");
+                return 1;
+            }
+            let _ = tab.set_scroll(0, 3000).await;
+            if let Err(e) = shown_at(3000).await {
+                eprintln!("scrolled: {e}");
+                return 1;
+            }
+            println!("scrolled to 3000 on the 5000px page");
+            let mut others = Vec::new();
+            if lost {
+                for _ in 0..3 {
+                    let Ok(other) = zone.tab_builder().create().await else {
+                        eprintln!("could not create a tab");
+                        return 1;
+                    };
+                    let _ = other
+                        .send(TabCommand::SetViewport {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                        })
+                        .await;
+                    if other.navigate(url.clone()).await.is_err() {
+                        eprintln!("navigate failed");
+                        return 1;
+                    }
+                    let _ = other.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                    let other_id = other.tab_id;
+                    let finished = move |e: &EngineEvent| {
+                        matches!(
+                            e,
+                            EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { .. },
+                                tab_id: t,
+                                ..
+                            } if *t == other_id
+                        )
+                    };
+                    if let Err(e) = next_engine_event(&mut events, deadline, "another tab to load", finished).await {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                    loop {
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!("timed out waiting for another tab's frame");
+                            return 1;
+                        }
+                        match compositor.frame_for(other.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    }
+                    others.push(other);
+                }
+                println!("three more tabs on the site: the first page is let go of");
+            }
+            let _ = tab
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        ..MediaOverrides::default()
+                    },
+                })
+                .await;
+            if let Err(e) = shown_at(0).await {
+                eprintln!("printed: {e}");
+                return 1;
+            }
+            println!("printed, the 100px page is shown at 0");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

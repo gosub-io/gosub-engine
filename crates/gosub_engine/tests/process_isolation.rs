@@ -815,6 +815,44 @@ fn two_tabs_in_one_renderer_style_the_same_page_each_under_its_own_media() {
     );
 }
 
+/// A retained page scrolled far down that printing makes shorter than the offset is shown at
+/// an offset on the page, with its tiles there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_retained_page_made_shorter_than_its_scroll_offset_is_shown_on_the_page() {
+    let out = run("engine-remote-scroll-clamp");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-scroll-clamp failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The same for a page the renderer let go of before it was printed: the full render that
+/// brings it back is shorter than the offset.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_let_go_of_and_rendered_shorter_than_its_scroll_offset_is_shown_on_the_page() {
+    let out = run("engine-remote-scroll-clamp-lost");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-scroll-clamp-lost failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// An input that lays a tall page out again far down: the window comes back
 /// by hash and the changed tile is evicted, with the exchange completing.
 #[cfg(target_os = "linux")]
