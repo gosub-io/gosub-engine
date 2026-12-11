@@ -86,8 +86,9 @@ pub enum ToVault {
         tag: Tag,
         zone: String,
     },
-    /// Every cookie of a zone with its attributes, `(origin, cookie)`, for the
-    /// embedder API.
+    /// Every cookie of a zone with its attributes, for the embedder API.
+    /// Answered with [`FromVault::Listed`], or [`FromVault::Refused`] when the
+    /// listing would not fit one frame.
     List {
         tag: Tag,
         zone: String,
@@ -157,9 +158,11 @@ pub enum FromVault {
         tag: Tag,
         cookies: Vec<(String, String)>,
     },
+    /// `(origin, its cookies)`: each origin once, as in a snapshot, so a listing
+    /// is no larger than the jar's snapshot.
     Listed {
         tag: Tag,
-        cookies: Vec<(String, Cookie)>,
+        cookies: Vec<(String, Vec<Cookie>)>,
     },
     /// A zone's jar changed: the broker persists this through the zone's
     /// cookie store. The vault itself never touches a file.

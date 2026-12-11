@@ -21,7 +21,7 @@
 //! never through the broker.
 
 use crate::cookie_vault::protocol::{CookieScope, FromVault, Ticket, ToVault};
-use crate::engine::cookies::{request_context, CookieJar as _, DefaultCookieJar, SameSiteContext};
+use crate::engine::cookies::{request_context, Cookie, CookieJar as _, DefaultCookieJar, SameSiteContext};
 use gosub_ipc::{Endpoint, EndpointTx};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -406,17 +406,22 @@ fn handle(msg: ToVault, jars: &Jars, snapshots: &Arc<Mutex<EndpointTx>>) -> Opti
             Some(FromVault::All { tag, cookies })
         }
         ToVault::List { tag, zone } => {
-            let cookies = jars
-                .lock()
-                .get(&zone)
-                .map(|jar| {
-                    jar.cookies()
-                        .into_iter()
-                        .map(|(url, cookie)| (url.to_string(), cookie))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(FromVault::Listed { tag, cookies })
+            // `cookies()` comes sorted by origin, so an origin's cookies are adjacent.
+            let mut cookies: Vec<(String, Vec<Cookie>)> = Vec::new();
+            for (url, cookie) in jars.lock().get(&zone).map(|jar| jar.cookies()).unwrap_or_default() {
+                let url = url.to_string();
+                match cookies.last_mut() {
+                    Some((last, bucket)) if *last == url => bucket.push(cookie),
+                    _ => cookies.push((url, vec![cookie])),
+                }
+            }
+            let reply = FromVault::Listed { tag, cookies };
+            // Sent anyway, the send would fail and end the loop.
+            if !gosub_ipc::frame_len(&reply).is_ok_and(|len| len <= u64::from(gosub_ipc::MAX_FRAME_LEN)) {
+                eprintln!("[vault] the cookie listing of a zone does not fit one frame; refused");
+                return Some(FromVault::Refused { tag });
+            }
+            Some(reply)
         }
         ToVault::Clear { zone } => mutate(jars, snapshots, &zone, |jar| jar.clear()),
         ToVault::Remove { zone, url, name } => mutate(jars, snapshots, &zone, |jar| {
@@ -563,8 +568,8 @@ mod tests {
         };
         let origins: Vec<&str> = cookies.iter().map(|(origin, _)| origin.as_str()).collect();
         assert_eq!(origins, ["https://a.site.test/", "https://other.test/"]);
-        assert!(cookies[0].1.http_only && cookies[0].1.secure);
-        assert_eq!(cookies[0].1.same_site.as_deref(), Some("Lax"));
+        assert!(cookies[0].1[0].http_only && cookies[0].1[0].secure);
+        assert_eq!(cookies[0].1[0].same_site.as_deref(), Some("Lax"));
 
         assert!(handle(
             ToVault::RemoveForSite {
@@ -581,6 +586,58 @@ mod tests {
         assert_eq!(zone, "z");
         assert_eq!(jar.entries.keys().collect::<Vec<_>>(), ["https://other.test"]);
         assert_eq!(jars.lock()["z"].entries.len(), 1);
+    }
+
+    /// A jar under `origins` hosts of 100 000 bytes each (the URL parser takes
+    /// them; the jar's budgets do not count origins), `per_origin` cookies each.
+    fn jar_of_long_origins(origins: usize, per_origin: usize) -> Jars {
+        let mut jar = DefaultCookieJar::default();
+        let mut headers = http::HeaderMap::new();
+        for i in 0..per_origin {
+            headers.append(http::header::SET_COOKIE, format!("c{i}=v").parse().unwrap());
+        }
+        for o in 0..origins {
+            let host = format!("{o}{}.test", "a".repeat(100_000));
+            jar.store_response_cookies(&Url::parse(&format!("https://{host}/")).unwrap(), &headers, None);
+        }
+        assert_eq!(jar.cookies().len(), origins * per_origin);
+        Arc::new(Mutex::new(HashMap::from([("z".to_string(), jar)])))
+    }
+
+    fn list(jars: &Jars) -> FromVault {
+        let (ours, _broker) = gosub_ipc::local_pair();
+        let snapshots = Arc::new(Mutex::new(ours.split().0));
+        handle(
+            ToVault::List {
+                tag: 7,
+                zone: "z".into(),
+            },
+            jars,
+            &snapshots,
+        )
+        .expect("a listing is answered")
+    }
+
+    /// A listing names each origin once, as the jar's snapshot does, so a full
+    /// origin with a long name still fits one frame.
+    #[test]
+    fn a_listing_names_each_origin_once() {
+        let reply = list(&jar_of_long_origins(1, 180));
+        assert!(gosub_ipc::frame_len(&reply).unwrap() <= u64::from(gosub_ipc::MAX_FRAME_LEN));
+        let FromVault::Listed { tag: 7, cookies } = reply else {
+            panic!("a listing that fits is sent");
+        };
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].1.len(), 180);
+    }
+
+    /// A listing past one frame is refused rather than sent: the send would
+    /// fail and end the vault's loop.
+    #[test]
+    fn a_listing_past_a_frame_is_refused() {
+        let reply = list(&jar_of_long_origins(170, 1));
+        assert!(matches!(reply, FromVault::Refused { tag: 7 }));
+        assert!(gosub_ipc::frame_len(&reply).unwrap() <= u64::from(gosub_ipc::MAX_FRAME_LEN));
     }
 
     /// The audit lets through a hop a reported redirect explains, its `https`

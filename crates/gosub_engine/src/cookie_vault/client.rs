@@ -28,7 +28,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 enum Reply {
     Cookies(Option<String>),
     All(Vec<(String, String)>),
-    Listed(Vec<(String, Cookie)>),
+    Listed(Vec<(String, Vec<Cookie>)>),
     Granted(bool),
     Audit(gosub_sandbox::audit::AuditReport),
     Revoked(Vec<String>),
@@ -570,7 +570,7 @@ impl CookieVault {
         }
     }
 
-    fn list(&self, zone: &str) -> Vec<(String, Cookie)> {
+    fn list(&self, zone: &str) -> Vec<(String, Vec<Cookie>)> {
         match self.ask(|tag| ToVault::List {
             tag,
             zone: zone.to_string(),
@@ -790,7 +790,8 @@ impl CookieJar for VaultCookieJar {
         self.vault
             .list(&self.zone)
             .into_iter()
-            .filter_map(|(url, cookie)| Url::parse(&url).ok().map(|url| (url, cookie)))
+            .filter_map(|(url, cookies)| Url::parse(&url).ok().map(|url| (url, cookies)))
+            .flat_map(|(url, cookies)| cookies.into_iter().map(move |cookie| (url.clone(), cookie)))
             .collect()
     }
 
