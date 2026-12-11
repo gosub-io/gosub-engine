@@ -4444,6 +4444,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 }
                 println!("three more tabs on the site: the first page is let go of");
             }
+            let mut firehose = gosub_engine::telemetry::subscribe();
             let _ = tab
                 .send(TabCommand::SetMediaOverrides {
                     overrides: MediaOverrides {
@@ -4454,6 +4455,33 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 .await;
             if let Err(e) = shown_at(0, false).await {
                 eprintln!("printed: {e}");
+                return 1;
+            }
+            // Which path printed the page: a retained page is laid out again by a resize pass,
+            // one let go of answers that pass with no page and is rendered again in full.
+            let tab_name = tab.tab_id.to_string();
+            let mut path = Vec::new();
+            loop {
+                match firehose.try_recv() {
+                    Ok(event) if event.data["tab"] == tab_name.as_str() => match event.kind.as_str() {
+                        "remote.resize" | "remote.navigate" => path.push(event.kind.clone()),
+                        "remote.resize.ended" => path.push(format!(
+                            "remote.resize.ended {}",
+                            event.data["outcome"].as_str().unwrap_or("")
+                        )),
+                        _ => {}
+                    },
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            let want: &[&str] = if lost {
+                &["remote.resize.ended no_page", "remote.navigate"]
+            } else {
+                &["remote.resize"]
+            };
+            if path != want {
+                eprintln!("printed: the passes for the tab were {path:?}, not {want:?}");
                 return 1;
             }
             println!("printed, the 100px page is shown at 0");
