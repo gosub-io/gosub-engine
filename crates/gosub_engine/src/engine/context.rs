@@ -28,7 +28,7 @@ use gosub_render_pipeline::tile_budget::TileBudget;
 use std::sync::Arc;
 
 use crate::html::RenderConfiguration;
-use gosub_css3::media_query::{ColorScheme, MediaEnvironment, MediaType, ReducedMotion};
+use gosub_css3::media_query::{ColorScheme, Contrast, ForcedColors, MediaEnvironment, MediaType, ReducedMotion};
 use gosub_interface::css3::{CssSystem, HoverFingerprints};
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
@@ -196,6 +196,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// changes it), so it can move without any command reaching this context - see
     /// `invalidate_raster_if_dpr_changed`.
     cache_dpr: Option<u32>,
+
+    /// What this tab's media environment answers instead of the user's settings
+    /// ([`TabCommand::SetMediaOverrides`](crate::events::TabCommand::SetMediaOverrides)).
+    media_overrides: crate::tab::MediaOverrides,
 
     /// Counts the passes that laid the page out anew, so tiles painted from an older layout can
     /// tell they are out of date. A repaint drops only the zoom tiles under its damage, and a
@@ -468,6 +472,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             scroll_dirty: false,
             raster_dirty: false,
             cache_dpr: None,
+            media_overrides: crate::tab::MediaOverrides::default(),
             content_generation: 0,
             scroll_scale: 1.0,
             zoom_tiles: None,
@@ -687,7 +692,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if !self.deferred_fonts.take_landed() {
             return false;
         }
-        gosub_css3::media_query::set_media_environment(self.media_environment());
+        install_media_environment(self.media_environment());
         self.register_deferred_fonts()
     }
 
@@ -915,6 +920,31 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
     }
 
+    /// Answer `@media`, `light-dark()` and the engine-drawn controls with `overrides` over the
+    /// user's settings from now on, and style the page again under them. A page a resident
+    /// renderer retains is styled again there, as for a resize at the size it has.
+    pub fn set_media_overrides(&mut self, overrides: crate::tab::MediaOverrides) {
+        if self.media_overrides == overrides {
+            return;
+        }
+        self.media_overrides = overrides;
+        if self.document.is_none() && self.document_source.is_none() {
+            return;
+        }
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.try_remote_resize() {
+            self.note_invalidate("media");
+            return;
+        }
+        // A restyle whatever the fingerprint says: it does not see `light-dark()`.
+        self.damage.escalate(DamageLevel::Style);
+        self.note_invalidate("media");
+        self.pipeline_cache = None;
+        self.scene_cache = None;
+        self.tile_budget.reset();
+        self.raster_dirty = false;
+    }
+
     /// The layout viewport for the current screen and document.
     ///
     /// Only a document parsed here has its `<meta>` read; a page a renderer process lays out
@@ -1014,26 +1044,36 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// the right answer for a maximised window and a harmless one otherwise. With mobile viewport
     /// handling the two differ, as on a phone: a page laid out at 980px still sees the screen's
     /// 360 as its `device-width`.
+    ///
+    /// The user's preferences come from the settings, with the tab's
+    /// [`MediaOverrides`](crate::tab::MediaOverrides) over them.
     pub(crate) fn media_environment(&self) -> MediaEnvironment {
-        let color_scheme = match self.config_store.get_string("renderer.prefers_color_scheme").as_str() {
-            "dark" => ColorScheme::Dark,
-            _ => ColorScheme::Light,
-        };
-        // `light-dark()` resolution and the engine-drawn controls (dropdowns, text fields) read
-        // the scheme from process-wide flags rather than through the environment; a change is
-        // still a restyle because the scheme is part of `style_environment_fingerprint`.
-        let dark = matches!(color_scheme, ColorScheme::Dark);
-        gosub_css3::stylesheet::set_prefers_dark(dark);
-        gosub_render_pipeline::common::theme::set_dark(dark);
-        let reduced_motion = if self.config_store.get_bool("renderer.prefers_reduced_motion") {
-            ReducedMotion::Reduce
-        } else {
-            ReducedMotion::NoPreference
-        };
+        let overrides = self.media_overrides;
+        let color_scheme = overrides.color_scheme.unwrap_or_else(|| {
+            match self.config_store.get_string("renderer.prefers_color_scheme").as_str() {
+                "dark" => ColorScheme::Dark,
+                _ => ColorScheme::Light,
+            }
+        });
+        let reduced_motion = overrides.reduced_motion.unwrap_or_else(|| {
+            if self.config_store.get_bool("renderer.prefers_reduced_motion") {
+                ReducedMotion::Reduce
+            } else {
+                ReducedMotion::NoPreference
+            }
+        });
         // The live ratio the rasterizer draws at, which the embedder stores on every scale
         // change. Note this is process-wide today, so `resolution` follows the most recently
         // updated window when several are open at different scales.
         let dpr = gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed);
+
+        let forced_colors = overrides.forced_colors.unwrap_or(ForcedColors::None);
+        // With forced colors, `prefers-contrast` must match more, less or custom (Media
+        // Queries 5, 12.4); a palette nothing says more about is custom.
+        let contrast = match (overrides.contrast.unwrap_or(Contrast::NoPreference), forced_colors) {
+            (Contrast::NoPreference, ForcedColors::Active) => Contrast::Custom,
+            (contrast, _) => contrast,
+        };
 
         MediaEnvironment {
             width: self.viewport.width as f32,
@@ -1041,9 +1081,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             device_width: self.device_viewport.width as f32,
             device_height: self.device_viewport.height as f32,
             device_pixel_ratio: dpr.max(1) as f32,
-            media_type: MediaType::Screen,
+            media_type: overrides.media_type.unwrap_or(MediaType::Screen),
             color_scheme,
             reduced_motion,
+            contrast,
+            forced_colors,
             // the document's own flag, not the tab's setting now: it is what the parser went by
             scripting: self.document.as_ref().is_some_and(|doc| doc.scripting_enabled()),
         }
@@ -1089,7 +1131,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// before it computes anything.
     fn style_environment_fingerprint(&self) -> Option<u64> {
         let doc = self.document.as_ref()?;
-        gosub_css3::media_query::set_media_environment(self.media_environment());
+        install_media_environment(self.media_environment());
         <C::CssSystem as CssSystem>::style_environment_fingerprint(doc.stylesheets())
     }
 
@@ -1181,7 +1223,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // Install the environment that `@media` conditions and viewport-relative CSS units
         // (vw/vh/vmin/vmax, incl. inside clamp()) resolve against. Must precede parse(), which
         // computes styles for display:none filtering.
-        gosub_css3::media_query::set_media_environment(media_env);
+        install_media_environment(media_env);
         // Before anything is measured: a web font whose condition now holds is set in from here.
         let _ = self.register_deferred_fonts();
         self.invalidate_damaged_styles();
@@ -1529,17 +1571,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let viewport = (self.viewport.width as f64, self.viewport.height as f64);
         let started = std::time::Instant::now();
         // What the in-process pipeline would have found in this process: the
-        // document the subresource loads are for, and the user's media
+        // document the subresource loads are for, and this tab's media
         // preferences, which the renderer has no settings of its own to read.
-        let env = self.media_environment();
-        crate::fork_server::client::set_media_prefs(crate::fork_server::protocol::MediaPrefs {
-            prefers_dark: matches!(env.color_scheme, gosub_css3::media_query::ColorScheme::Dark),
-            prefers_reduced_motion: matches!(env.reduced_motion, gosub_css3::media_query::ReducedMotion::Reduce),
-        });
-        let resources = crate::fork_server::client::TabResources {
-            loader: self.loader_for_document(),
-            media: Arc::clone(&self.remote_media),
-        };
+        let resources = self.tab_resources();
         // The whole exchange blocks on the renderer's socket (and, relaying its
         // subresource requests, on the I/O runtime). Blocking a runtime worker
         // while holding its scheduler core can trap tasks woken into this
@@ -1689,10 +1723,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let epoch = Arc::clone(&self.remote_epoch);
         let started_for = epoch.load(std::sync::atomic::Ordering::Acquire);
         let remote_tab = self.remote_tab.clone();
-        let resources = crate::fork_server::client::TabResources {
-            loader: self.loader_for_document(),
-            media: Arc::clone(&self.remote_media),
-        };
+        let resources = self.tab_resources();
         let lost = Arc::clone(&self.remote_page_lost);
         let job: RemoteScriptJob = Box::new(move || {
             let result = (|| {
@@ -1796,8 +1827,20 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.try_remote_pass(RemotePass::Hover)
     }
 
-    /// The viewport of a page a resident renderer retains changed size: have
-    /// the renderer lay it out again at the new size and ship what changed.
+    /// What a render in a renderer process gets from this tab: its subresource
+    /// loads, and its media environment, taken here on the tab's thread.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fn tab_resources(&self) -> crate::fork_server::client::TabResources {
+        crate::fork_server::client::TabResources {
+            loader: self.loader_for_document(),
+            media: Arc::clone(&self.remote_media),
+            prefs: crate::fork_server::protocol::MediaPrefs::of(&self.media_environment()),
+        }
+    }
+
+    /// The viewport of a page a resident renderer retains changed size, or its
+    /// media did: have the renderer lay it out again at the current size, under
+    /// the tab's current media, and ship what changed.
     /// Sizes that arrive while a pass is in flight keep only the latest.
     /// False when this tab holds no remotely rendered page, so the caller
     /// takes the in-process path.
@@ -1848,10 +1891,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let epoch = Arc::clone(&self.remote_epoch);
         let started_for = epoch.load(std::sync::atomic::Ordering::Acquire);
         let remote_tab = self.remote_tab.clone();
-        let resources = crate::fork_server::client::TabResources {
-            loader: self.loader_for_document(),
-            media: Arc::clone(&self.remote_media),
-        };
+        let resources = self.tab_resources();
         let scroll = match &what {
             // Measured against the viewport the event was sent for, which the
             // page may have scrolled away from since.
@@ -2209,6 +2249,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// [`Self::rebuild_render_list_if_needed`] so both backends make the same choice.
     fn refresh_pipeline_cache(&mut self) {
         self.sync_interaction();
+        // The tiers that paint without styling (a repaint, a window extension) still draw
+        // engine controls in the tab's colour scheme, which they read off this thread.
+        install_media_environment(self.media_environment());
         let level = self.damage.level();
         if level.needs_geometry() {
             self.rebuild_full_pipeline();
@@ -2576,6 +2619,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 zoom_tiles::ZoomTiles::new(view.scale, generation)
             }
         };
+        // Engine controls are drawn in the tab's colour scheme, read off this thread.
+        install_media_environment(self.media_environment());
         changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state);
         self.zoom_tiles = Some(zoom);
         changed
@@ -3827,6 +3872,14 @@ fn pipeline_repaint_damaged(
     }
 }
 
+/// Style and draw on this thread under `env`, the media environment of the tab about to be
+/// styled or drawn: what `@media` and `light-dark()` read, and the scheme engine controls are
+/// drawn in.
+fn install_media_environment(env: MediaEnvironment) {
+    gosub_render_pipeline::common::theme::set_dark(env.color_scheme == ColorScheme::Dark);
+    gosub_css3::media_query::set_media_environment(env);
+}
+
 /// Stage 5: paint every dirty tile. Callers steer the work through tile state - carried-over
 /// (`Ready`) and out-of-window (`Deferred`) tiles are skipped.
 fn paint_dirty_tiles(
@@ -4795,6 +4848,346 @@ mod tests {
                 "after narrowing: expected ~100, got {}",
                 ctx.page_height()
             );
+        }
+    }
+
+    /// A tab's media overrides: what its `@media` queries answer instead of the user's settings.
+    mod media_overrides {
+        use super::super::*;
+        use crate::engine::settings_store;
+        use crate::html::DefaultRenderConfig;
+        use crate::tab::{ColorScheme, Contrast, ForcedColors, MediaOverrides, MediaType, ReducedMotion};
+        use gosub_config::settings::Setting;
+        use gosub_css3::system::Css3System;
+
+        /// One block per feature, 0px tall unless its query holds, so the page height adds up
+        /// which ones did.
+        const PAGE: &str = r#"<html><head><style>
+                body { margin: 0 } div { display: block; height: 0 }
+                @media print { #print { height: 10px } }
+                @media (prefers-color-scheme: dark) { #dark { height: 20px } }
+                @media (prefers-reduced-motion: reduce) { #motion { height: 40px } }
+                @media (prefers-contrast: more) { #contrast { height: 80px } }
+                @media (forced-colors: active) { #forced { height: 160px } }
+                @media screen { #screen { height: 320px } }
+            </style></head><body>
+                <div id="print"></div><div id="dark"></div><div id="motion"></div>
+                <div id="contrast"></div><div id="forced"></div><div id="screen"></div>
+            </body></html>"#;
+        const SCREEN: f64 = 320.0;
+        const ALL: MediaOverrides = MediaOverrides {
+            media_type: Some(MediaType::Print),
+            color_scheme: Some(ColorScheme::Dark),
+            reduced_motion: Some(ReducedMotion::Reduce),
+            contrast: Some(Contrast::More),
+            forced_colors: Some(ForcedColors::Active),
+        };
+
+        fn context(config: gosub_config::Config, overrides: MediaOverrides) -> BrowsingContext<DefaultRenderConfig> {
+            context_on(config, overrides, PAGE)
+        }
+
+        fn context_on(
+            config: gosub_config::Config,
+            overrides: MediaOverrides,
+            page: &str,
+        ) -> BrowsingContext<DefaultRenderConfig> {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(config);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 100,
+            });
+            ctx.set_media_overrides(overrides);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(page);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx
+        }
+
+        /// Two tabs on one thread style the same page each under its own overrides, and a
+        /// change of overrides styles a laid-out page again.
+        #[test]
+        fn two_tabs_style_the_same_page_each_under_its_own_media() {
+            let mut plain = context(settings_store::default_config(), MediaOverrides::default());
+            let mut emulated = context(settings_store::default_config(), ALL);
+            assert_eq!(plain.page_height(), SCREEN);
+            assert_eq!(emulated.page_height(), 10.0 + 20.0 + 40.0 + 80.0 + 160.0);
+
+            plain.set_media_overrides(ALL);
+            emulated.set_media_overrides(MediaOverrides::default());
+            plain.rebuild_pipeline_cache_if_needed();
+            emulated.rebuild_pipeline_cache_if_needed();
+            assert_eq!(plain.page_height(), 310.0);
+            assert_eq!(emulated.page_height(), SCREEN);
+        }
+
+        /// Each override stands alone; the features left `None` follow the settings.
+        #[test]
+        fn each_override_answers_its_own_feature() {
+            let one = |overrides: MediaOverrides| context(settings_store::default_config(), overrides).page_height();
+            assert_eq!(
+                one(MediaOverrides {
+                    media_type: Some(MediaType::Print),
+                    ..MediaOverrides::default()
+                }),
+                10.0,
+                "print, and no longer screen"
+            );
+            assert_eq!(
+                one(MediaOverrides {
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                }),
+                SCREEN + 20.0
+            );
+            assert_eq!(
+                one(MediaOverrides {
+                    reduced_motion: Some(ReducedMotion::Reduce),
+                    ..MediaOverrides::default()
+                }),
+                SCREEN + 40.0
+            );
+            assert_eq!(
+                one(MediaOverrides {
+                    contrast: Some(Contrast::More),
+                    ..MediaOverrides::default()
+                }),
+                SCREEN + 80.0
+            );
+            assert_eq!(
+                one(MediaOverrides {
+                    forced_colors: Some(ForcedColors::Active),
+                    ..MediaOverrides::default()
+                }),
+                SCREEN + 160.0
+            );
+        }
+
+        /// An override wins over the user's setting, and clearing it goes back to the setting.
+        #[test]
+        fn a_cleared_override_follows_the_settings_again() {
+            let config = settings_store::default_config();
+            config
+                .set("renderer.prefers_color_scheme", Setting::String("dark".into()))
+                .expect("dark");
+            config
+                .set("renderer.prefers_reduced_motion", Setting::Bool(true))
+                .expect("reduce");
+            let light = MediaOverrides {
+                color_scheme: Some(ColorScheme::Light),
+                reduced_motion: Some(ReducedMotion::NoPreference),
+                ..MediaOverrides::default()
+            };
+            let mut ctx = context(config, light);
+            assert_eq!(ctx.page_height(), SCREEN);
+            ctx.set_media_overrides(MediaOverrides::default());
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), SCREEN + 20.0 + 40.0);
+        }
+
+        /// A control whose colour is `light-dark()`: what the cascade and the engine-drawn
+        /// controls say about the scheme, where `@media` says nothing.
+        const SCHEME_PAGE: &str = r#"<!DOCTYPE html><style>
+                #t { color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)) }
+            </style><input id="t">"#;
+        const DARK: MediaOverrides = MediaOverrides {
+            media_type: None,
+            color_scheme: Some(ColorScheme::Dark),
+            reduced_motion: None,
+            contrast: None,
+            forced_colors: None,
+        };
+
+        /// The colour `light-dark()` gave `#t`, and whether this thread draws controls dark.
+        fn scheme(ctx: &BrowsingContext<DefaultRenderConfig>) -> (gosub_interface::style::Color, bool) {
+            let doc = ctx.document.as_ref().expect("a document");
+            let t = doc.node_by_named_id("t").expect("#t");
+            let adapter = ctx.document_adapter.as_ref().expect("an adapter after a pass");
+            (
+                adapter.computed_style(t).inherited.color,
+                gosub_render_pipeline::common::theme::is_dark(),
+            )
+        }
+
+        /// Two tabs on one thread each style and draw in their own scheme: after a full pass,
+        /// and after a repaint that follows the other tab's pass.
+        #[test]
+        fn each_tab_styles_and_draws_in_its_own_scheme() {
+            use gosub_interface::style::Color;
+            let light_colour = Color::rgba(1, 2, 3, 255);
+            let dark_colour = Color::rgba(4, 5, 6, 255);
+
+            let mut light = context_on(settings_store::default_config(), MediaOverrides::default(), SCHEME_PAGE);
+            assert_eq!(scheme(&light), (light_colour, false));
+            let mut dark = context_on(settings_store::default_config(), DARK, SCHEME_PAGE);
+            assert_eq!(scheme(&dark), (dark_colour, true));
+
+            // A focus change is a repaint: no layout, the focused control restyled.
+            let t = |ctx: &BrowsingContext<DefaultRenderConfig>| {
+                ctx.document
+                    .as_ref()
+                    .and_then(|doc| doc.node_by_named_id("t"))
+                    .expect("#t")
+            };
+            let id = t(&light);
+            assert!(light.set_focus(Some(id), true));
+            assert_eq!(light.damage.level(), DamageLevel::Paint);
+            light.rebuild_pipeline_cache_if_needed();
+            assert_eq!(scheme(&light), (light_colour, false), "a repaint of the light tab");
+            let id = t(&dark);
+            assert!(dark.set_focus(Some(id), true));
+            dark.rebuild_pipeline_cache_if_needed();
+            assert_eq!(scheme(&dark), (dark_colour, true), "a repaint of the dark tab");
+
+            // Swapped on the laid-out pages.
+            light.set_media_overrides(DARK);
+            dark.set_media_overrides(MediaOverrides::default());
+            light.rebuild_pipeline_cache_if_needed();
+            assert_eq!(scheme(&light), (dark_colour, true));
+            dark.rebuild_pipeline_cache_if_needed();
+            assert_eq!(scheme(&dark), (light_colour, false));
+        }
+
+        /// A light override wins over a dark setting for `light-dark()` and the controls too.
+        #[test]
+        fn a_light_override_draws_light_under_a_dark_setting() {
+            let config = settings_store::default_config();
+            config
+                .set("renderer.prefers_color_scheme", Setting::String("dark".into()))
+                .expect("dark");
+            let light = MediaOverrides {
+                color_scheme: Some(ColorScheme::Light),
+                ..MediaOverrides::default()
+            };
+            let ctx = context_on(config, light, SCHEME_PAGE);
+            assert_eq!(scheme(&ctx), (gosub_interface::style::Color::rgba(1, 2, 3, 255), false));
+        }
+
+        /// Tiles for a zoomed-in page are painted in the scheme of their own tab, after another
+        /// tab drew on the thread.
+        #[test]
+        fn zoom_tiles_are_drawn_in_the_tabs_scheme() {
+            use gosub_render_pipeline::common::texture::{GpuTile, TextureId};
+            use gosub_render_pipeline::common::texture_store::TextureStore;
+            use gosub_render_pipeline::render::backend::PixelFormat;
+            use gosub_render_pipeline::tiler::Tile;
+
+            /// GPU tiles, and whether the thread drew dark when each was made.
+            struct SchemeRecorder {
+                dark: Arc<parking_lot::Mutex<Vec<bool>>>,
+            }
+            impl Rasterable for SchemeRecorder {
+                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
+                    self.rasterize_at(tile, 1.0, store, media)
+                }
+                fn rasterize_at(
+                    &self,
+                    tile: &Tile,
+                    scale: f64,
+                    store: &mut TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<TextureId> {
+                    let mut dark = self.dark.lock();
+                    dark.push(gosub_render_pipeline::common::theme::is_dark());
+                    let px = |v: f64| (v * scale).round() as usize;
+                    let gpu = GpuTile::untracked(dark.len() as u64);
+                    Some(store.add_gpu(px(tile.rect.width), px(tile.rect.height), gpu, PixelFormat::Rgba8))
+                }
+            }
+
+            let dark = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_rasterizer(
+                Box::new(SchemeRecorder {
+                    dark: Arc::clone(&dark),
+                }),
+                RasterStrategy::Sequential,
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 512,
+                height: 512,
+            });
+            ctx.set_media_overrides(DARK);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(SCHEME_PAGE);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            // Another tab draws light on this thread meanwhile.
+            let _light = context_on(settings_store::default_config(), MediaOverrides::default(), SCHEME_PAGE);
+            dark.lock().clear();
+            let zoomed = CompositeView {
+                scroll: (0.0, 0.0),
+                origin: (0.0, 0.0),
+                size: (128.0, 128.0),
+                scale: 4.0,
+            };
+            assert!(ctx.update_zoom_tiles(&zoomed, true), "tiles at the zoom");
+            let drawn = dark.lock().clone();
+            assert!(!drawn.is_empty() && drawn.iter().all(|d| *d), "{drawn:?}");
+        }
+
+        /// Forced colors bring `prefers-contrast: custom` with them, unless the overrides say
+        /// more or less (Media Queries 5, 12.4).
+        #[test]
+        fn forced_colors_prefer_a_custom_contrast() {
+            let forced = |contrast| {
+                let ctx = context(
+                    settings_store::default_config(),
+                    MediaOverrides {
+                        forced_colors: Some(ForcedColors::Active),
+                        contrast,
+                        ..MediaOverrides::default()
+                    },
+                );
+                ctx.media_environment().contrast
+            };
+            assert_eq!(forced(None), Contrast::Custom);
+            assert_eq!(forced(Some(Contrast::NoPreference)), Contrast::Custom);
+            assert_eq!(forced(Some(Contrast::More)), Contrast::More);
+            assert_eq!(forced(Some(Contrast::Less)), Contrast::Less);
+        }
+
+        /// What a render in a renderer process carries is this tab's environment, overrides
+        /// included.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        #[test]
+        fn a_remote_render_carries_the_tabs_overrides() {
+            use crate::fork_server::client::RenderResources as _;
+            use crate::fork_server::protocol::MediaPrefs;
+            let ctx = context(settings_store::default_config(), ALL);
+            let prefs = ctx.tab_resources().media_prefs();
+            assert_eq!(prefs, MediaPrefs::of(&ctx.media_environment()));
+            assert_eq!(prefs.media_type, MediaType::Print);
+            assert_eq!(prefs.color_scheme, ColorScheme::Dark);
+            assert_eq!(prefs.forced_colors, ForcedColors::Active);
+            let plain = context(settings_store::default_config(), MediaOverrides::default());
+            assert_eq!(plain.tab_resources().media_prefs(), MediaPrefs::default());
+        }
+
+        /// A change of overrides restyles even where no `@media` condition flips: `light-dark()`
+        /// and the engine-drawn controls read the scheme too.
+        #[test]
+        fn new_overrides_restyle_the_page() {
+            let mut ctx = context(settings_store::default_config(), MediaOverrides::default());
+            ctx.set_media_overrides(MediaOverrides {
+                contrast: Some(Contrast::Less),
+                ..MediaOverrides::default()
+            });
+            assert_eq!(ctx.damage.level(), DamageLevel::Style);
+            ctx.rebuild_pipeline_cache_if_needed();
+            // The same overrides again are no change.
+            ctx.set_media_overrides(MediaOverrides {
+                contrast: Some(Contrast::Less),
+                ..MediaOverrides::default()
+            });
+            assert_eq!(ctx.damage.level(), DamageLevel::None);
         }
     }
 

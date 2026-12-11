@@ -89,9 +89,11 @@ process: V8 is initialized once, and an embedder that starts it first with other
 | `scripting.heap_limit_bytes` | Heap size per page at which a script is ended. |
 
 `console` is on the global object: `gosub_jsapi`'s console, bound in `script/console.rs`
-by hand against the `gosub_webexecutor` traits. Each line goes out as
-`EngineEvent::ConsoleMessage` (level, text, URL of the document) and into the engine's log
-under the target `console`. Arguments are stringified as `String(value)` does it. One
+by hand against the `gosub_webexecutor` traits. Each line goes out as a `ConsoleMessage`
+(level, text, URL of the script that wrote it) on the engine's console stream
+(`GosubEngine::subscribe_console_events`, not the event bus, so a page that logs in a loop
+cannot push navigation or crash events out of it) and into the engine's log under the target
+`console`. Arguments are stringified as `String(value)` does it. One
 call passes on at most 64 KiB of text: the argument that goes over is cut and ends in
 `... (cut)`, and the arguments after it are left out.
 
@@ -125,9 +127,10 @@ With process isolation the page lives in a resident renderer, and so do its scri
 and parses it with that host and with a `ScriptSource` that fetches through the broker.
 `ToRenderer::ExecuteScript` runs a script in the document a tab shows. What scripts say
 comes back as `FromRenderer::Script` messages ahead of the closing `Rendered` - console
-lines, errors, a result as JSON text - and the tab worker raises the same events as for a
-page it parsed itself. They are a renderer's claims: bounded in number and size
-(`MAX_SCRIPT_REPORTS`, `MAX_SCRIPT_TEXT`) and passed on as data.
+lines, errors, a result as JSON text - and the tab worker passes them on as it does for a
+page it parsed itself: console lines on the console stream, the rest as events. They are
+a renderer's claims: bounded in number and size (`MAX_SCRIPT_REPORTS`, `MAX_SCRIPT_TEXT`)
+and passed on as data.
 
 Differences from a page parsed in the broker:
 

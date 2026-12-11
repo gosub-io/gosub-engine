@@ -190,6 +190,8 @@ struct SlotState {
     current: Option<Arc<SecurityInfo>>,
     /// The navigation whose document (or error page) `current` describes.
     committed: Option<NavigationId>,
+    /// The address of the failed navigation `current` describes; `None` while it is a document.
+    failed_at: Option<Url>,
     /// Hosts the current document's subresources came from.
     hosts: HashSet<String>,
     /// When a subresource update was last announced, and whether one is waiting.
@@ -251,14 +253,26 @@ impl SecuritySlot {
         });
         state.hosts = hop.hosts;
         state.committed = Some(nav);
+        state.failed_at = None;
         state.current = Some(Arc::clone(&info));
         info
     }
 
+    /// Whether the tab shows the failure of a navigation to `url`: HTML the shell loads at
+    /// that address is its page for the failure, not a document of its own.
+    pub(crate) fn shows_failure_at(&self, url: &Url) -> bool {
+        self.state.lock().failed_at.as_ref() == Some(url)
+    }
+
     /// Navigation `nav` to `url` failed with `error`: the tab shows its error page. `None`
-    /// for a cancelled one, which leaves the tab where it was.
+    /// for a cancelled one, and for one a newer navigation replaced, which leave the tab where
+    /// it was.
     pub(crate) fn fail(&self, nav: NavigationId, url: &Url, error: &LoadError) -> Option<Arc<SecurityInfo>> {
         let mut state = self.state.lock();
+        // Its result can come in after the next navigation began, the shell's error page too.
+        if state.pending.as_ref().is_some_and(|(id, _)| *id != nav) {
+            return None;
+        }
         let hop = take_hop(&mut state, nav);
         let outcome = match error {
             LoadError::Cancelled { .. } => return None,
@@ -275,6 +289,7 @@ impl SecuritySlot {
             LoadError::Blocked { reason } => SecurityOutcome::Blocked { reason: *reason },
             _ => SecurityOutcome::Failed,
         };
+        state.failed_at = Some(url.clone());
         let url = hop.url.unwrap_or_else(|| url.clone());
         let info = Arc::new(SecurityInfo {
             transport: transport(&url),
@@ -291,7 +306,10 @@ impl SecuritySlot {
         Some(info)
     }
 
-    /// Navigation `nav` ended without changing what the tab shows (a download, a cancel).
+    /// Navigation `nav` ended without changing what the tab shows (a download, a cancel), or
+    /// committed the shell's page for the failure it shows: the state stays the failure's, and
+    /// the loads made for that page do not count into it. A load that names no navigation
+    /// still counts into whatever the tab shows.
     pub(crate) fn abandon(&self, nav: NavigationId) {
         take_hop(&mut self.state.lock(), nav);
     }
@@ -791,6 +809,30 @@ mod tests {
         let error = LoadError::Cancelled { message: "new".into() };
         assert_eq!(slot.fail(next, &url("http://other.test/"), &error), None);
         assert_eq!(slot.get(), Some(shown));
+        SECURITY.remove(tab_id);
+    }
+
+    /// A navigation that fails after the shell's error page began loading does not take the
+    /// place of the failure the page is for.
+    #[test]
+    fn a_replaced_navigation_failing_late_changes_nothing() {
+        let failed = NavigationId::new();
+        let (tab_id, slot, rec) = tab(Role::Document(failed));
+        rec.on_event(accepted("https://bad.test/"));
+        let shown = slot
+            .fail(failed, &url("https://bad.test/"), &tls_error("bad.test"))
+            .expect("a failure is shown");
+        let replaced = NavigationId::new();
+        slot.begin(replaced);
+        let page = NavigationId::new();
+        slot.begin(page);
+        let error = LoadError::Connect {
+            message: "refused".into(),
+        };
+        assert_eq!(slot.fail(replaced, &url("https://bad.test/"), &error), None);
+        slot.abandon(page);
+        assert_eq!(slot.get(), Some(shown));
+        assert!(slot.shows_failure_at(&url("https://bad.test/")));
         SECURITY.remove(tab_id);
     }
 

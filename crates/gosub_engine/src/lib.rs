@@ -6,7 +6,8 @@
 //! Gosub is a work-in-progress, embeddable browser engine for building your own User Agent (UA).
 //! It uses **async channels** and **handles**:
 //! - `EngineEvent` flows from the engine → UA over a control event channel; high-volume
-//!   per-resource detail has its own opt-in stream (`subscribe_resource_events`).
+//!   per-resource detail has its own opt-in stream (`subscribe_resource_events`), and so has
+//!   page console output (`subscribe_console_events`).
 //! - You control tabs via `TabCommand`; the engine itself via methods on [`GosubEngine`].
 //! - The engine owns a **render backend** (e.g., Null, Cairo, Vello) that you provide.
 //! - The engine is built around a **multi-zone** model, where each zone represents a separate profile.
@@ -297,11 +298,11 @@ pub use crate::engine::cookies::ThirdPartyCookiePolicy;
 
 /// Public `events` namespace with the enums/structs:
 pub mod events {
+    pub use crate::engine::events::{ConsoleMessage, NavigationEvent, ResourceEvent, ResourceUpdate};
     pub use crate::engine::events::{
         CursorShape, DownloadId, DownloadOfferId, EngineEvent, HitTestResponse, HitTestToken, Modifiers, MouseButton,
         PendingDownload, PickerKind, SourceBody, SourceToken, TabCommand,
     };
-    pub use crate::engine::events::{NavigationEvent, ResourceEvent, ResourceUpdate};
     pub use crate::engine::types::RequestId;
     pub use crate::engine::LoadError;
     pub use crate::net::req_ref_tracker::RequestReference;

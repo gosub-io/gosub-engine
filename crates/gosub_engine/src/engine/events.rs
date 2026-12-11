@@ -257,6 +257,9 @@ pub enum TabCommand {
     },
     /// Load caller-supplied HTML directly into the tab, bypassing the network.
     /// `base_url` becomes the document URL and is used to resolve relative subresources.
+    /// HTML at the URL of the failed navigation the tab shows (the `url` of its
+    /// `NavigationEvent::Failed`) is taken as the shell's error page: the tab's security state
+    /// stays that failure's, and no `SecurityChanged` is sent for it.
     LoadHtml {
         html: String,
         base_url: String,
@@ -271,6 +274,14 @@ pub enum TabCommand {
     /// browsers. Holds across navigations until cleared or the tab closes. Off for a new tab.
     SetCacheDisabled {
         disabled: bool,
+    },
+    /// The developer tools' media emulation: what the tab's `@media` queries, `light-dark()`
+    /// and engine-drawn controls answer to, field by field instead of the user's settings. It
+    /// replaces the overrides sent before; `MediaOverrides::default()` clears them. The page
+    /// is styled again at once, in process or in its renderer process. Holds across
+    /// navigations until cleared or the tab closes. None for a new tab.
+    SetMediaOverrides {
+        overrides: crate::tab::MediaOverrides,
     },
     /// Cancel the current navigation
     CancelNavigation,
@@ -597,6 +608,23 @@ pub struct ResourceUpdate {
     pub tab_id: TabId,
     /// What happened.
     pub event: ResourceEvent,
+}
+
+/// A line a script in a tab's page wrote to its console.
+///
+/// Delivered on its own stream, not the main event bus - see
+/// [`subscribe_console_events`](crate::GosubEngine::subscribe_console_events).
+#[derive(Debug, Clone)]
+pub struct ConsoleMessage {
+    /// The tab whose page wrote the line.
+    pub tab_id: TabId,
+    /// Which `console` method wrote it.
+    pub level: gosub_interface::script::ConsoleLevel,
+    /// The arguments, stringified and joined with spaces.
+    pub text: String,
+    /// The URL of the script that wrote the line: the document's for an inline script and for
+    /// [`TabCommand::ExecuteScript`].
+    pub origin: String,
 }
 
 /// Events triggered by load resources for a main document. Note that resources can trigger other
@@ -1218,13 +1246,6 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: Url,
         message: String,
-    },
-    /// A script in the tab's page wrote to its console. `origin` is the URL of the document.
-    ConsoleMessage {
-        tab_id: TabId,
-        level: gosub_interface::script::ConsoleLevel,
-        text: String,
-        origin: String,
     },
     /// A [`TabCommand::ExecuteScript`] that did not run to its end: it threw, did not
     /// compile, was terminated, or there was nothing to run it. `line` and `column` are

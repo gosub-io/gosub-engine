@@ -141,8 +141,8 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
 }
 
 /// A tab's security state with the network process fetching: an http page, a failed
-/// handshake, one failed on a redirect hop, which the state names, and a page's mixed
-/// content, listed as blocked and upgraded.
+/// handshake and its error page, which keeps the failure, one failed on a redirect hop,
+/// which the state names, and a page's mixed content, listed as blocked and upgraded.
 #[test]
 fn a_tabs_security_state_through_the_network_process() {
     let out = run("engine-security");
@@ -662,7 +662,7 @@ fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
 }
 
 /// A resident renderer keeps a document's decoded images for that document, not for the tab's
-/// next document at the same URL.
+/// next document at the same URL, and lets go of them when the tab closes.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_resident_renderer_keeps_images_per_document() {
@@ -792,6 +792,25 @@ fn input_through_the_engine_covers_every_control() {
     assert!(
         out.status.success(),
         "engine-remote-controls failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Two tabs in one renderer process style the same page each under its own media overrides,
+/// and new overrides style the pages the renderer retains again.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_tabs_in_one_renderer_style_the_same_page_each_under_its_own_media() {
+    let out = run("engine-remote-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-media failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -949,7 +968,7 @@ fn a_remote_page_titles_its_history_entry() {
 }
 
 /// The shell's error page standing in for a restored entry, rendered remotely, leaves the
-/// entry's title alone.
+/// entry's title and the failed load's security state alone.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_remote_stand_in_keeps_its_entrys_title() {

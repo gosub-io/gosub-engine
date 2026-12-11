@@ -1,7 +1,7 @@
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
-use crate::engine::events::{CursorShape, EngineEvent, NavigationEvent};
+use crate::engine::events::{ConsoleMessage, CursorShape, EngineEvent, NavigationEvent};
 use crate::engine::events::{DownloadOfferId, PendingDownload, SourceBody};
 use crate::engine::internal_pages::{InternalPages, TabView};
 use crate::engine::resource_pipeline::ResourcePipelines;
@@ -243,6 +243,9 @@ struct ActiveNav {
     pub history: HistoryIntent,
     /// A POST: the entry it commits is marked, so a restored session can tell.
     pub post: bool,
+    /// The shell's page for the failed load the tab shows (see `load_html`): it keeps that
+    /// failure's security state.
+    pub error_page: bool,
 }
 
 /// What a navigation does to the tab's session history once it commits.
@@ -938,8 +941,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     return;
                 }
                 let as_get = self.sink.security.redirected_to_get(nav_id);
-                // Before the document is handed on: its subresources count into this.
-                self.sink.security.commit(nav_id, &final_url);
+                let error_page = self.active_nav.as_ref().is_some_and(|a| a.error_page);
+                if error_page {
+                    self.sink.security.abandon(nav_id);
+                } else {
+                    // Before the document is handed on: its subresources count into this.
+                    self.sink.security.commit(nav_id, &final_url);
+                }
                 // The I/O side judges this document's loads by where this
                 // navigation's response came from - before a renderer is handed
                 // the document and can ask for anything.
@@ -1089,7 +1097,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         title: self.title.clone(),
                     });
                 }
-                self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                if !error_page {
+                    self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                }
                 self.send_event(EngineEvent::Navigation {
                     tab_id: self.tab_id,
                     event: NavigationEvent::Finished { nav_id, url: final_url },
@@ -1810,6 +1820,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.announce_cache_disabled(disabled);
                 ControlFlow::Continue
             }
+            TabCommand::SetMediaOverrides { overrides } => {
+                self.context.set_media_overrides(overrides);
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
             TabCommand::GoBack => {
                 self.save_scroll();
                 if let Some(entry) = self.history.go_back() {
@@ -2179,12 +2194,51 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// What the document's scripts reported while its renderer loaded it, as events.
+    /// Pass on what the document's scripts reported while its renderer loaded it.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn publish_remote_script_reports(&mut self) {
         for report in self.context.take_remote_script_reports() {
-            self.send_event(script_report_event(self.tab_id, report));
+            self.publish_script_report(report);
         }
+    }
+
+    /// Pass on what a script in a renderer reported: a console line on the console stream,
+    /// an error or a value as an event. The report is the renderer's claim and is passed on
+    /// as data; a result that is not JSON is an error.
+    fn publish_script_report(&self, report: crate::fork_server::protocol::ScriptReport) {
+        use crate::fork_server::protocol::ScriptReport;
+
+        let tab_id = self.tab_id;
+        let event = match report {
+            ScriptReport::Console { level, text, origin } => {
+                let level = level.into();
+                crate::engine::script::log_console(level, &text);
+                let line = ConsoleMessage {
+                    tab_id,
+                    level,
+                    text,
+                    origin,
+                };
+                let _ = self.zone_context.engine_context.console_tx.send(line);
+                return;
+            }
+            ScriptReport::Error { message, line, column } => EngineEvent::JavaScriptError {
+                tab_id,
+                message,
+                line,
+                column,
+            },
+            ScriptReport::Result { json } => match serde_json::from_str(&json) {
+                Ok(result) => EngineEvent::ScriptResult { tab_id, result },
+                Err(e) => EngineEvent::JavaScriptError {
+                    tab_id,
+                    message: format!("the renderer answered with a value that is not JSON: {e}"),
+                    line: 0,
+                    column: 0,
+                },
+            },
+        };
+        self.send_event(event);
     }
 
     /// A script sent to the renderer has its answer. Answers go out in the order the
@@ -2200,7 +2254,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             match result {
                 Ok(reports) => {
                     for report in reports {
-                        self.send_event(script_report_event(self.tab_id, report));
+                        self.publish_script_report(report);
                     }
                 }
                 Err(why) => {
@@ -2260,13 +2314,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             single_threaded: false,
         };
         let tab_id = self.tab_id;
-        let event_tx = self.zone_context.event_tx.clone();
+        let console_tx = self.zone_context.engine_context.console_tx.clone();
         // the thread keeps this at the URL of the script that is running
         let origin = Arc::new(parking_lot::Mutex::new(String::new()));
         let running = Arc::clone(&origin);
         let console: script::ConsoleSink = Arc::new(move |level, text| {
             script::log_console(level, &text);
-            let _ = event_tx.send(EngineEvent::ConsoleMessage {
+            let _ = console_tx.send(ConsoleMessage {
                 tab_id,
                 level,
                 text,
@@ -2892,6 +2946,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: method == Method::POST,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -3157,12 +3212,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// images are still discovered and fetched, resolved against `base_url`) and
     /// completes through the same navigation path as `navigate_to`.
     /// `TabCommand::LoadHtml`: caller-supplied HTML as a fresh navigation to `base_url`.
+    /// HTML at the address of the failed load the tab shows is the shell's page for that
+    /// failure: the tab's security state stays the failure's, as nothing came over the network.
     fn load_html(&mut self, html: String, base_url: String) {
         let url = match self.parse_url(base_url) {
             Ok(u) => u,
             Err(_) => return,
         };
+        let error_page = self.sink.security.shows_failure_at(&url);
         self.begin_local_load(HtmlSource::Text(html), url);
+        if let Some(active) = self.active_nav.as_mut() {
+            active.error_page = error_page;
+        }
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
@@ -3316,6 +3377,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: false,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -4291,40 +4353,6 @@ type RemoteScriptReply = (
     u64,
     Result<Vec<crate::fork_server::protocol::ScriptReport>, String>,
 );
-
-/// The event for what a script in a renderer reported. The report is the renderer's
-/// claim and is passed on as data; a result that is not JSON is an error.
-fn script_report_event(tab_id: TabId, report: crate::fork_server::protocol::ScriptReport) -> EngineEvent {
-    use crate::fork_server::protocol::ScriptReport;
-
-    match report {
-        ScriptReport::Console { level, text, origin } => {
-            let level = level.into();
-            crate::engine::script::log_console(level, &text);
-            EngineEvent::ConsoleMessage {
-                tab_id,
-                level,
-                text,
-                origin,
-            }
-        }
-        ScriptReport::Error { message, line, column } => EngineEvent::JavaScriptError {
-            tab_id,
-            message,
-            line,
-            column,
-        },
-        ScriptReport::Result { json } => match serde_json::from_str(&json) {
-            Ok(result) => EngineEvent::ScriptResult { tab_id, result },
-            Err(e) => EngineEvent::JavaScriptError {
-                tab_id,
-                message: format!("the renderer answered with a value that is not JSON: {e}"),
-                line: 0,
-                column: 0,
-            },
-        },
-    }
-}
 
 fn script_error_event(tab_id: TabId, error: ScriptError) -> EngineEvent {
     EngineEvent::JavaScriptError {

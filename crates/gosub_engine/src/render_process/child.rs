@@ -167,7 +167,6 @@ pub fn serve<C: RenderConfiguration>(link: Endpoint) -> i32 {
     gosub_sandbox::set_process_title(&comm, &format!("gosub: {comm}"));
 
     let shared: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(fonts));
-    renderer::apply_media_prefs(dpr, media);
     let (summary, tiles, hit_regions) = renderer::render_page::<C>(
         renderer::PageRequest {
             html: &html,
