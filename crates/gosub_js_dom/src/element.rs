@@ -4,7 +4,8 @@ use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
 use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
-use crate::realm::{change, class_list, read, wrap, wrap_opt, write};
+use crate::parent_node;
+use crate::realm::{self, change, class_list, read, wrap, wrap_opt, write};
 use crate::token_list::probe;
 
 pub struct Element;
@@ -185,6 +186,47 @@ impl Element {
     ) -> JsResult<Option<R::Object<'s>>> {
         let sibling = read::<R, _>(s, |doc| doc.next_element_sibling(this.id()))?;
         wrap_opt::<R>(s, sibling)
+    }
+
+    #[attribute(readonly)]
+    fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::children::<R>(s, this.id())
+    }
+
+    #[operation]
+    fn query_selector<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        parent_node::query_selector::<R>(s, this.id(), &selectors)
+    }
+
+    #[operation]
+    fn query_selector_all<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::query_selector_all::<R>(s, this.id(), &selectors)
+    }
+
+    #[operation]
+    fn get_elements_by_tag_name<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        qualified_name: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::elements_by_tag_name::<R>(s, this.id(), &qualified_name)
+    }
+
+    #[operation]
+    fn get_elements_by_class_name<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        class_names: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::elements_by_class_name::<R>(s, this.id(), &class_names)
     }
 }
 

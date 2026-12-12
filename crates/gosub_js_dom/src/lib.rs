@@ -12,8 +12,10 @@
 
 mod document;
 mod element;
+mod html_collection;
 mod node;
 mod node_list;
+mod parent_node;
 mod realm;
 mod token_list;
 mod tree;
@@ -22,6 +24,7 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement};
+pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{DocHandle, DomData, DomRealm};
@@ -69,11 +72,14 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
     interface::<R, NodeList>(s, global)?;
+    interface::<R, HTMLCollection>(s, global)?;
     interface::<R, DOMTokenList>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
     let token_list = s.constructor::<DOMTokenList>()?;
     value_iterable::<R>(s, token_list)?;
+    let collection = s.constructor::<HTMLCollection>()?;
+    array_iterator::<R>(s, collection)?;
 
     let document = realm::wrap::<R>(s, root)?;
     s.define(global, "document", document.into(), UNFORGEABLE)?;
@@ -88,8 +94,9 @@ fn interface<'s, R: Runtime, C: Class<R>>(s: &mut R::Scope<'s>, global: R::Objec
     s.define(global, C::NAME, constructor.into(), INTERFACE)
 }
 
-/// Makes an interface with an indexed getter and a `length` a value iterator (WebIDL
-/// 3.7.9): `@@iterator`, `entries`, `keys`, `values` and `forEach` are `Array.prototype`'s.
+/// Makes an `iterable<V>` interface with an indexed getter and a `length` a value iterator
+/// (WebIDL 3.7.9): `@@iterator`, `entries`, `keys`, `values` and `forEach` are
+/// `Array.prototype`'s.
 /// Before any page script, so the built-ins are the realm's own.
 fn value_iterable<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'s>) -> JsResult<()> {
     let global = s.global();
@@ -103,6 +110,19 @@ fn value_iterable<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'
         let operation = s.get(array_prototype, name)?;
         s.define(prototype, name, operation, PropertyFlags::DEFAULT)?;
     }
+    array_iterator::<R>(s, interface)
+}
+
+/// `@@iterator` as `%Array.prototype.values%`, which WebIDL 3.7.9 gives an interface with an
+/// indexed getter and a `length` (`HTMLCollection`), and `iterable<V>` adds to its methods.
+fn array_iterator<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'s>) -> JsResult<()> {
+    let global = s.global();
+    let array = s.get(global, "Array")?;
+    let array = as_object::<R>(s, array)?;
+    let array_prototype = s.get(array, "prototype")?;
+    let array_prototype = as_object::<R>(s, array_prototype)?;
+    let prototype = s.get(interface.into(), "prototype")?;
+    let prototype = as_object::<R>(s, prototype)?;
 
     // `gosub_js` has no symbol keys, so `@@iterator` is defined by a script
     const ITERATOR: &str = "(function (proto, values) {

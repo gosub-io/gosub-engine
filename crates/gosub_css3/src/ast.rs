@@ -853,6 +853,20 @@ fn drop_here(dropped: &mut Vec<CssDropped>, kind: CssDroppedKind, subject: impl 
     );
 }
 
+/// The selectors of a selector list, as one [`CssSelector`]. An error when a member is invalid,
+/// which invalidates the whole list. An empty prelude (e.g. `/*.a, .b*/`, where the whole list
+/// is commented out) fails as an empty selector; one with no selector node at all is `None`.
+pub(crate) fn convert_selectors(selectors: Vec<CssNode>, cx: &SelectorContext) -> CssResult<Option<CssSelector>> {
+    let mut parts = FlatSelectors::default();
+    for node in selectors {
+        let NodeType::Selector { children } = node.node_type else {
+            continue;
+        };
+        convert_selector_children(children, &mut parts, false, cx)?;
+    }
+    Ok(parts.into_selector())
+}
+
 #[allow(clippy::too_many_arguments, reason = "one fact per argument")]
 fn collect_rule(
     pool: &mut ValuePool,
@@ -869,24 +883,16 @@ fn collect_rule(
         return None;
     };
 
-    let mut parts = FlatSelectors::default();
-    for node in selectors {
-        let NodeType::Selector { children } = node.node_type else {
-            continue;
-        };
-
-        if let Err(err) = convert_selector_children(children, &mut parts, false, cx) {
+    let selector = match convert_selectors(selectors, cx) {
+        Ok(selector) => selector?,
+        Err(err) => {
             // One member of a selector list being invalid invalidates the whole list, and so
             // this rule - but only this rule.
             log::debug!("Rule dropped: {err}");
             drop_here(dropped, CssDroppedKind::InvalidSelector, err.to_string(), line);
             return None;
         }
-    }
-
-    // An empty prelude (e.g. `/*.a, .b*/{ ... }`, where the whole selector list is commented
-    // out) failed above as an empty selector; one with no selector node at all ends here.
-    let selector = parts.into_selector()?;
+    };
 
     let mut rule = CssRule::new(selector, vec![], media.cloned(), layer);
     rule.line = line;
