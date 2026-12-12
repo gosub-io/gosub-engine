@@ -968,11 +968,14 @@ fn columns<'s, R: Runtime>(s: &mut R::Scope<'s>, properties: R::Value<'s>) -> Js
             }
             return Ok(());
         }
-        let mut text = s.to_string(value)?;
-        // a row is read by the whole key
-        let key = match s.as_string(value) {
-            Some(_) => value,
-            None => s.string(&text)?.into(),
+        // a row is read by the whole key, lone surrogates included
+        let (key, mut text) = match s.as_string(value) {
+            Some(_) => (value, s.to_string(value)?),
+            None => {
+                let units = s.to_dom_string(value)?;
+                let key = s.dom_string(&units)?.into();
+                (key, units.to_string_lossy().into_owned())
+            }
         };
         // the same key twice is one column, as in Node
         for seen in &keys {
