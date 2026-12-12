@@ -265,6 +265,10 @@ pub trait Scope<'s, R: Runtime> {
     fn get_symbol(&mut self, object: R::Object<'s>, symbol: WellKnownSymbol) -> JsResult<R::Value<'s>>;
     /// `object[key] = value`, setters included. Fails where strict-mode code would throw.
     fn set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<()>;
+    /// `Reflect.set(object, key, value)`: false where the write is refused (a read-only
+    /// property, a getter without a setter), as sloppy-mode code would ignore it. Setters and
+    /// proxy traps that throw still fail.
+    fn try_set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<bool>;
     fn get_index(&mut self, object: R::Object<'s>, index: u32) -> JsResult<R::Value<'s>>;
     fn set_index(&mut self, object: R::Object<'s>, index: u32, value: R::Value<'s>) -> JsResult<()>;
     /// `Object.keys(object)`: an array of its own enumerable string keys. A proxy's traps

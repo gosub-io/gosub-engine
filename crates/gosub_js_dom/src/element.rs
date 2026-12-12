@@ -1,10 +1,10 @@
 //! `Element` (DOM 4.9) and `HTMLElement` (HTML 3.2.8).
 
-use gosub_js::{DomString, JsResult, Runtime, Scope};
+use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
 use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
-use crate::realm::{change, class_list, read, wrap_opt, write};
+use crate::realm::{change, class_list, read, wrap, wrap_opt, write};
 use crate::token_list::probe;
 
 pub struct Element;
@@ -59,8 +59,17 @@ impl Element {
         class_list::<R>(s, this.id())
     }
 
-    fn set_class_list<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
-        set::<R>(s, this, "class", &value)
+    /// `[PutForwards=value]` (WebIDL 3.7.6): `this.classList.value = value`, through whatever
+    /// getter and setter a script put there, with the value as it came. A refused write is
+    /// ignored, as in sloppy mode.
+    fn set_class_list<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
+        let element = wrap::<R>(s, this.id())?;
+        let list = s.get(element, "classList")?;
+        let Some(list) = s.as_object(list) else {
+            return Err(s.throw_error(ErrorKind::TypeError, "Element.classList is not an object"));
+        };
+        s.try_set(list, "value", value)?;
+        Ok(())
     }
 
     #[operation]

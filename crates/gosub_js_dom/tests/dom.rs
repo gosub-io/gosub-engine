@@ -1195,6 +1195,29 @@ fn the_value_setter_called_without_a_value_sets_undefined() {
     );
 }
 
+/// `[PutForwards=value]`: assigning to `classList` reads `classList` and sets its `value`,
+/// both through what a script put there, and passes the value on unconverted.
+#[test]
+fn class_list_assignment_goes_through_the_lists_value() {
+    check(
+        "<body><div id=d class=a></div><p id=p class=b></p></body>",
+        &[
+            "const d = document.getElementById('d'), p = document.getElementById('p'); let seen; \
+             Object.defineProperty(d.classList, 'value', { set(v) { seen = v; } }); \
+             (d.classList = 5, seen === 5 && d.className === 'a')",
+            "Object.defineProperty(p.classList, 'value', { get() { return 'b'; }, configurable: true }); \
+             (p.classList = 'v', p.className === 'b')",
+            &format!("({THROWN})(() => {{ 'use strict'; p.classList = 'v'; }}) === 'none'"),
+            "(delete p.classList.value, true)",
+            "(p.classList = { toString() { return 'w'; } }, p.className === 'w')",
+            "const pl = p.classList; Object.defineProperty(Element.prototype, 'classList', { get() { return pl; } }); \
+             (d.classList = 'z', p.className === 'z' && d.className === 'a')",
+            "Object.defineProperty(Element.prototype, 'classList', { get() { return 1; } }); true",
+            &format!("({THROWN})(() => {{ d.classList = 'y'; }}).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
 #[test]
 fn a_bad_token_throws_before_anything_changes() {
     check(

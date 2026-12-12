@@ -396,6 +396,10 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(())
     }
 
+    fn try_set(&mut self, _object: Val, _key: &str, _value: Val) -> JsResult<bool> {
+        Ok(true)
+    }
+
     fn get_index(&mut self, _object: Val, _index: u32) -> JsResult<Val> {
         Ok(Val::Undefined)
     }
