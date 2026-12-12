@@ -54,8 +54,9 @@ pub fn add<C: HasDocument>(
         check_token(token)?;
     }
     let mut set = tokens::<C>(doc, element, attribute);
+    let mut held: HashSet<String> = set.iter().cloned().collect();
     for token in new {
-        if !set.iter().any(|t| t == token) {
+        if held.insert((*token).to_owned()) {
             set.push((*token).to_owned());
         }
     }
@@ -73,8 +74,16 @@ pub fn remove<C: HasDocument>(
     for token in gone {
         check_token(token.checked())?;
     }
+    // a token that is not text matches nothing, so it is left out
+    let gone: HashSet<&str> = gone
+        .iter()
+        .filter_map(|token| match token {
+            Probe::Text(text) => Some(*text),
+            Probe::NotText { .. } => None,
+        })
+        .collect();
     let mut set = tokens::<C>(doc, element, attribute);
-    set.retain(|t| !gone.iter().any(|g| g.is(t)));
+    set.retain(|t| !gone.contains(t.as_str()));
     update::<C>(doc, element, attribute, &set);
     Ok(())
 }
@@ -202,6 +211,23 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(set.len(), 50_000);
         // a quadratic split takes seconds here; the bound leaves room for a slow, loaded machine
+        assert!(took < std::time::Duration::from_millis(1500), "took {took:?}");
+    }
+
+    #[test]
+    fn adding_and_removing_many_classes_is_linear() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let e = element(&mut doc, None);
+        let classes: Vec<String> = (0..50_000).map(|n| format!("c{n}")).collect();
+        let new: Vec<&str> = classes.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(add::<Config>(&mut doc, e, "class", &new), Ok(()));
+        assert_eq!(tokens::<Config>(&doc, e, "class").len(), 50_000);
+        assert_eq!(remove::<Config>(&mut doc, e, "class", &texts(&new)), Ok(()));
+        let took = started.elapsed();
+        assert_eq!(class(&doc, e), Some(""));
+        // a quadratic add or remove takes seconds here; the bound leaves room for a slow,
+        // loaded machine
         assert!(took < std::time::Duration::from_millis(1500), "took {took:?}");
     }
 
