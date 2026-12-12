@@ -134,8 +134,13 @@ engine then falls back in-process and says so.
   its first use; off it once empty). The broker lists a zone's areas from
   it (`Areas`); a site clear lists, then sends `Clear` per area. An index
   that cannot be read fails only the listing and an area's first item;
-  the areas keep working, and it is read again on the next use. Session
-  storage stays in the broker. A service that dies is respawned on the next
+  the areas keep working, and it is read again on the next use. A zone
+  takes at most 10 000 areas and 4 MiB of area names, and a partition name
+  at most 1 KiB, so a listing fits one frame; past that an area's first
+  item is refused, as one past the area quota is (every local store kind
+  applies these caps). Areas stored before the caps still go on the index
+  when loaded; a listing past one frame is then an error. Session storage
+  stays in the broker. A service that dies is respawned on the next
   request, which is retried once; its state was on disk all along.
 - **gosub-decoder** is spawned per image, fed bytes, and exits with pixels (or
   an intrinsic size, when only that was asked). SVG is rasterized there at its

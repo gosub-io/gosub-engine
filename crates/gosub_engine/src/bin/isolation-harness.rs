@@ -9228,6 +9228,19 @@ fn storage() -> i32 {
                 if a.get_item("k").as_deref() != Some("1") {
                     return Err("the service must survive a refused write".into());
                 }
+                // A partition name past its cap takes no first item: a zone's
+                // listing must fit one frame.
+                let long =
+                    PartitionKey::Custom("p".repeat(gosub_engine::storage::file_store::MAX_PARTITION_NAME_BYTES));
+                let refused = store
+                    .area(site_zone, &long, &a_origin)
+                    .and_then(|area| area.set_item("k", "1"));
+                if refused.is_ok() {
+                    return Err("a partition name past its cap must be refused".into());
+                }
+                if service.local_areas(site_zone).map_err(|e| e.to_string())? != left {
+                    return Err("a refused partition must not be listed".into());
+                }
                 println!("set/get/keys/remove/quota through the service ok");
             } else {
                 if a.get_item("k").as_deref() != Some("1") || a.len() != 1 {

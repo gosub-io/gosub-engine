@@ -96,19 +96,20 @@ fn areas(store: &FileLocalStore, tag: Tag, zone: &str) -> FromStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::file_store::area_file_name;
 
-    /// A listing past one frame is answered with an error instead.
+    /// A listing past one frame is answered with an error instead. A zone's
+    /// caps keep a page from getting there; areas from before them, loaded
+    /// with their items, still go on the index.
     #[test]
     fn a_listing_past_a_frame_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileLocalStore::open(dir.path()).unwrap();
         for name in ["a", "b"] {
             let partition = format!("custom:{}", name.repeat(9 * 1024 * 1024));
-            store
-                .area_for("zone", &partition, "https://a.test")
-                .unwrap()
-                .set_item("k", "v")
-                .unwrap();
+            let file = area_file_name("zone", &partition, "https://a.test");
+            std::fs::write(dir.path().join(file), br#"{"k":"v"}"#).unwrap();
+            store.area_for("zone", &partition, "https://a.test").unwrap();
         }
         let whole = FromStorage::Areas {
             tag: 7,
@@ -123,5 +124,25 @@ mod tests {
             panic!("a listing that fits is sent");
         };
         assert!(areas.is_empty());
+    }
+
+    /// A zone at both caps, every name as long as the byte cap allows, still
+    /// lists in one frame.
+    #[test]
+    fn a_listing_at_the_zones_caps_fits_a_frame() {
+        use crate::storage::file_store::{MAX_ZONE_AREAS, MAX_ZONE_AREA_NAME_BYTES};
+        let per_area = MAX_ZONE_AREA_NAME_BYTES / MAX_ZONE_AREAS;
+        let rest = MAX_ZONE_AREA_NAME_BYTES % MAX_ZONE_AREAS;
+        let areas: Vec<(String, String)> = (0..MAX_ZONE_AREAS)
+            .map(|i| {
+                let origin = format!("https://{i:05}.test");
+                let len = per_area + if i == 0 { rest } else { 0 } - 7 - origin.len();
+                (format!("custom:{}", "p".repeat(len)), origin)
+            })
+            .collect();
+        let bytes: usize = areas.iter().map(|(p, o)| p.len() + o.len()).sum();
+        assert_eq!(bytes, MAX_ZONE_AREA_NAME_BYTES);
+        let reply = FromStorage::Areas { tag: u64::MAX, areas };
+        assert!(gosub_ipc::frame_len(&reply).unwrap() <= u64::from(gosub_ipc::MAX_FRAME_LEN));
     }
 }

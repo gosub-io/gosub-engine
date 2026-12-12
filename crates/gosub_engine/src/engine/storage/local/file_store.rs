@@ -4,7 +4,8 @@
 //! `openat`, the rename that replaces a file whole, and not much else (no
 //! locks, no directory listing). Filenames are hex-encoded tuples, so
 //! page-controlled strings never reach a path; keys live inside the file.
-//! Per-value and per-area size caps, and a cap on areas kept loaded.
+//! Per-value and per-area size caps, caps on a zone's areas, and a cap on
+//! areas kept loaded.
 //!
 //! Since a name cannot be turned back into its tuple and the directory cannot
 //! be listed, each zone keeps an index file of its areas that hold items.
@@ -27,6 +28,21 @@ pub const MAX_AREA_BYTES: usize = 10 * 1024 * 1024;
 /// never let go of (its handle is the live copy), and a let-go area reloads
 /// from its file on next use.
 pub const MAX_LOADED_AREAS: usize = 64;
+/// Areas with items a zone keeps, in every local store kind. A listing of the
+/// zone's areas goes to the broker in one 16 MiB frame, and the zone's index
+/// file is rewritten whole on each area's first item. Pages name areas by
+/// origin and top-level origin, a few hundred bytes at most. Shared by every
+/// site in the zone: one site that names enough subdomains fills it for the
+/// others until areas are cleared.
+pub const MAX_ZONE_AREAS: usize = 10_000;
+/// ...and the bytes of their names (partition name and origin): a listing of
+/// a full zone stays near a quarter of a frame.
+pub const MAX_ZONE_AREA_NAME_BYTES: usize = 4 * 1024 * 1024;
+/// A partition name as [`partition_name`] writes it. Only an embedder names a
+/// custom partition; a page's top-level origin is far below this. An area
+/// stored under a longer name before this cap keeps working until it is
+/// emptied; then it takes no first item again.
+pub const MAX_PARTITION_NAME_BYTES: usize = 1024;
 
 /// Loaded areas by file path.
 type AreaMap = Mutex<HashMap<PathBuf, Arc<FileArea>>>;
@@ -162,11 +178,17 @@ impl ZoneIndex {
         Ok(self.loaded(&mut state)?.iter().cloned().collect())
     }
 
-    /// Fails when the index cannot be read or written; the area must then not
-    /// take its first item, or it would hold data no listing finds.
+    /// Fails when the index cannot be read or written, or is full; the area
+    /// must then not take its first item, or it would hold data no listing
+    /// finds.
     fn add(&self, entry: &IndexEntry) -> Result<()> {
         let mut state = self.state.lock();
-        let added = self.loaded(&mut state)?.insert(entry.clone());
+        let entries = self.loaded(&mut state)?;
+        if !entries.contains(entry) {
+            let name_bytes = entries.iter().map(|(p, o)| p.len() + o.len()).sum();
+            within_zone_quota(entries.len(), name_bytes, &entry.0, &entry.1)?;
+        }
+        let added = entries.insert(entry.clone());
         if !added && !state.unsaved {
             return Ok(());
         }
@@ -218,6 +240,28 @@ impl ZoneIndex {
             log::warn!("area index {} not updated: {e}", self.path.display());
         }
     }
+}
+
+/// Refuses a new area named `partition` (as [`partition_name`] writes it) and
+/// `origin` in a zone whose areas with items number `areas` and have
+/// `name_bytes` of names, past the caps on a zone and on a partition name.
+/// Every local store kind applies it to an area's first item.
+pub(crate) fn within_zone_quota(areas: usize, name_bytes: usize, partition: &str, origin: &str) -> Result<()> {
+    if partition.len() > MAX_PARTITION_NAME_BYTES {
+        return Err(anyhow!(
+            "partition name of {} bytes exceeds the {MAX_PARTITION_NAME_BYTES}-byte limit",
+            partition.len()
+        ));
+    }
+    if areas >= MAX_ZONE_AREAS {
+        return Err(anyhow!("storage quota of {MAX_ZONE_AREAS} areas per zone exceeded"));
+    }
+    if name_bytes + partition.len() + origin.len() > MAX_ZONE_AREA_NAME_BYTES {
+        return Err(anyhow!(
+            "storage quota of {MAX_ZONE_AREA_NAME_BYTES} bytes of area names per zone exceeded"
+        ));
+    }
+    Ok(())
 }
 
 impl FileLocalStore {
@@ -321,7 +365,7 @@ pub fn partition_from_name(name: &str) -> Option<PartitionKey> {
 /// and a path component past `NAME_MAX` (255) cannot be created. Each field is
 /// length-prefixed before hashing, so two different tuples never feed the hash
 /// the same bytes.
-fn area_file_name(zone: &str, partition: &str, origin: &str) -> String {
+pub(crate) fn area_file_name(zone: &str, partition: &str, origin: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for field in [zone, partition, origin] {
@@ -829,6 +873,89 @@ mod tests {
         assert!(area.set_item("k", &quotes).is_err());
         let index = std::fs::read_to_string(dir.join(index_file_name(&zone.to_string()))).unwrap_or_default();
         assert!(!index.contains("refused.test"), "{index}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `entries` as the zone's index, as a zone that holds them would have.
+    fn plant_index(dir: &Path, zone: ZoneId, entries: &BTreeSet<IndexEntry>) {
+        std::fs::create_dir_all(dir).expect("dir");
+        let bytes = serde_json::to_vec(entries).expect("json");
+        std::fs::write(dir.join(index_file_name(&zone.to_string())), bytes).expect("write");
+    }
+
+    /// A zone at its cap of areas refuses a new area's first item, as an area
+    /// refuses one past its quota. Its areas keep taking items, and one
+    /// cleared makes room.
+    #[test]
+    fn a_full_zone_refuses_a_new_area() {
+        let dir = scratch("zone-full");
+        let zone = ZoneId::new();
+        let full: BTreeSet<IndexEntry> = (0..MAX_ZONE_AREAS)
+            .map(|i| ("none".to_string(), format!("https://s{i}.test")))
+            .collect();
+        plant_index(&dir, zone, &full);
+        let store = FileLocalStore::open(&dir).expect("open");
+        let new = store
+            .area(zone, &PartitionKey::None, &origin("https://new.test"))
+            .expect("area");
+        let refused = new.set_item("k", "v").expect_err("the zone is full");
+        assert!(refused.to_string().contains("quota"), "{refused}");
+        assert!(new.is_empty());
+        let index = std::fs::read_to_string(dir.join(index_file_name(&zone.to_string()))).expect("index");
+        assert!(!index.contains("new.test"));
+
+        let indexed = store
+            .area(zone, &PartitionKey::None, &origin("https://s0.test"))
+            .expect("area");
+        indexed.set_item("k", "v").expect("an area on the index takes items");
+        indexed.clear().expect("clear");
+        new.set_item("k", "v").expect("the cleared area made room");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names of a zone's areas are capped in bytes too: a listing of them
+    /// goes to the broker in one frame.
+    #[test]
+    fn a_new_area_past_the_zones_name_bytes_is_refused() {
+        let dir = scratch("zone-name-bytes");
+        let zone = ZoneId::new();
+        let big_origin = "https://big.test".to_string();
+        let big = "custom:".to_string() + &"x".repeat(MAX_ZONE_AREA_NAME_BYTES - 18 - 7 - big_origin.len());
+        plant_index(&dir, zone, &BTreeSet::from([(big, big_origin)]));
+        let store = FileLocalStore::open(&dir).expect("open");
+        // 4 + 14 bytes: exactly at the cap.
+        store
+            .area(zone, &PartitionKey::None, &origin("https://a.test"))
+            .and_then(|area| area.set_item("k", "v"))
+            .expect("at the bytes");
+        // Any new area is past it.
+        let area = store
+            .area(zone, &PartitionKey::None, &origin("https://b.test"))
+            .expect("area");
+        let refused = area.set_item("k", "v").expect_err("past the bytes");
+        assert!(refused.to_string().contains("quota"), "{refused}");
+        assert!(area.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partition name past its cap takes no items; one at the cap does.
+    #[test]
+    fn a_partition_name_past_its_cap_is_refused() {
+        let dir = scratch("partition-name");
+        let zone = ZoneId::new();
+        let store = FileLocalStore::open(&dir).expect("open");
+        let o = origin("https://a.test");
+        // `custom:` is 7 bytes of the name.
+        let at_cap = PartitionKey::Custom("p".repeat(MAX_PARTITION_NAME_BYTES - 7));
+        let past_cap = PartitionKey::Custom("p".repeat(MAX_PARTITION_NAME_BYTES - 6));
+        store
+            .area(zone, &at_cap, &o)
+            .and_then(|area| area.set_item("k", "v"))
+            .expect("at the cap");
+        let area = store.area(zone, &past_cap, &o).expect("area");
+        assert!(area.set_item("k", "v").is_err());
+        assert!(area.is_empty());
+        assert_eq!(listed(&store, zone), vec![(at_cap, o)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
