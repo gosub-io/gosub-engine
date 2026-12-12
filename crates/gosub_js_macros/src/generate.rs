@@ -23,10 +23,20 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
         (None, Some(parent)) => quote! { <#parent as ::gosub_js::Class<R>>::Data },
         (None, None) => quote! { Self },
     };
+    // the data holds the parent's, or is it (`Embeds` for every type to itself): a compile
+    // error otherwise, at the `data` argument where there is one
     let parent = interface.extends.as_ref().map(|parent| {
+        let span = interface
+            .data
+            .as_ref()
+            .map_or_else(|| parent.span(), |data| data.span());
+        let upcast = quote_spanned! {span=>
+            ::core::option::Option::Some(::gosub_js::upcast::<R, Self, #parent>)
+        };
         quote! {
             const PARENT: ::core::option::Option<fn() -> ::gosub_js::ClassInfo<R>> =
                 ::core::option::Option::Some(::gosub_js::class_info::<R, #parent>);
+            const UPCAST: ::core::option::Option<::gosub_js::Upcast> = #upcast;
         }
     });
     let intrinsic_parent = interface.prototype.as_ref().map(|intrinsic| {
@@ -35,20 +45,6 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
                 ::core::option::Option::Some(::gosub_js::Intrinsic::#intrinsic);
         }
     });
-    // the engine checks this too, at class setup; here it is a compile error. Through
-    // PhantomData, which no coercion applies to: a `&T` to `&U` would pass a Deref.
-    let same_data = match (&interface.data, &interface.extends) {
-        (Some(data), Some(parent)) => Some(quote_spanned! {data.span()=>
-            // never called: it only has to type-check
-            #[allow(dead_code)]
-            fn same_data_as_parent<R: ::gosub_js::Runtime>(
-                data: ::core::marker::PhantomData<<#parent as ::gosub_js::Class<R>>::Data>,
-            ) -> ::core::marker::PhantomData<<#ty as ::gosub_js::Class<R>>::Data> {
-                data
-            }
-        }),
-        _ => None,
-    };
 
     let mut natives = Vec::new();
     let mut defaults = Vec::new();
@@ -311,7 +307,6 @@ pub(crate) fn generate(interface: &Interface) -> TokenStream {
             #definition
 
             #unforgeable
-            #same_data
             #receiver
             #(#natives)*
         };

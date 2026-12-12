@@ -35,7 +35,8 @@ pub mod native;
 pub mod runtime;
 
 pub use class::{
-    class_info, Class, ClassInfo, Constant, Constructor, IndexedProps, Intrinsic, Member, MemberFlags, NamedProps,
+    class_info, upcast, Class, ClassInfo, Constant, Constructor, Embeds, IndexedProps, Intrinsic, Member, MemberFlags,
+    NamedProps, Upcast,
 };
 pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Terminator};
 pub use convert::{FromJs, IntoJs};

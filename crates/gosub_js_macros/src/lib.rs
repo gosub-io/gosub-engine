@@ -23,34 +23,42 @@
 //! - `data`: the [`Class::Data`](gosub_js::Class::Data) type. Without it the data is the
 //!   parent's, or, for an interface without a parent, the type itself (which then
 //!   implements [`Trace`](gosub_js::Trace)). The runtime parameter is `R`:
-//!   `data = NodeData<R>`. With `extends` too, it must be the parent's: checked at compile
-//!   time:
+//!   `data = NodeData<R>`. With `extends` too, it is the parent's, or holds it and says so
+//!   with [`Embeds`](gosub_js::Embeds); the class then gets
+//!   [`UPCAST`](gosub_js::Class::UPCAST), so the parent's members find their data in it.
+//!   Checked at compile time:
 //!
 //!   ```
-//!   # use gosub_js::{Runtime, Trace};
-//!   # use gosub_js_macros::interface;
-//!   pub struct Inner;
-//!   pub struct Outer(Inner);
-//!   impl std::ops::Deref for Outer {
-//!       type Target = Inner;
-//!       fn deref(&self) -> &Inner { &self.0 }
+//!   # use gosub_js::Embeds;
+//!   # use gosub_js_macros::{interface, Trace};
+//!   #[derive(Trace)]
+//!   pub struct TargetData;
+//!   #[derive(Trace)]
+//!   pub struct NodeData {
+//!       target: TargetData,
 //!   }
-//!   # unsafe impl<R: Runtime> Trace<R> for Inner { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
-//!   # unsafe impl<R: Runtime> Trace<R> for Outer { const SLOTS: bool = false; fn trace(&self, _: &mut R::Tracer<'_>) {} }
-//!   pub struct Parent;
-//!   pub struct Child;
+//!   impl Embeds<TargetData> for NodeData {
+//!       fn parent_data(&self) -> &TargetData { &self.target }
+//!   }
+//!   pub struct EventTarget;
+//!   pub struct Node;
+//!   pub struct Element;
 //!
-//!   #[interface(data = Inner)]
-//!   impl Parent {}
+//!   #[interface(data = TargetData)]
+//!   impl EventTarget {}
 //!
-//!   #[interface(extends = Parent, data = Inner)]
-//!   impl Child {}
+//!   #[interface(extends = EventTarget, data = NodeData)]
+//!   impl Node {}
+//!
+//!   // the parent's data
+//!   #[interface(extends = Node, data = NodeData)]
+//!   impl Element {}
 //!   ```
 //!
-//!   The same type, that is, not one the parent's derefs to (stable rustdoc does not check
-//!   the error code; this differs from the one above in the parent's `data` only):
+//!   A `Deref` to the parent's data is not enough (stable rustdoc does not check the error
+//!   code):
 //!
-//!   ```compile_fail,E0308
+//!   ```compile_fail,E0277
 //!   # use gosub_js_macros::{interface, Trace};
 //!   #[derive(Trace)]
 //!   pub struct Inner;
@@ -63,10 +71,10 @@
 //!   pub struct Parent;
 //!   pub struct Child;
 //!
-//!   #[interface(data = Outer)]
+//!   #[interface(data = Inner)]
 //!   impl Parent {}
 //!
-//!   #[interface(extends = Parent, data = Inner)]
+//!   #[interface(extends = Parent, data = Outer)]
 //!   impl Child {}
 //!   ```
 //!

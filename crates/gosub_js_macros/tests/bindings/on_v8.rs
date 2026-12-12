@@ -12,7 +12,7 @@ use gosub_js_v8::V8;
 
 use crate::console::Lines;
 use crate::texts::Texts;
-use crate::{tally_data, Element, Failure, Node, NodeData, Tally};
+use crate::{tally_data, Doohickey, Element, Failure, Gadget, Gizmo, Node, NodeData, Tally, Widget};
 
 fn realm<R: Runtime>() -> R::Realm {
     R::init(&ProcessOptions {
@@ -304,6 +304,42 @@ fn check_constructor<R: Runtime>() {
         throws!(
             s,
             "new Element()" => "TypeError: Element constructor: at least 1 argument required",
+        );
+    });
+}
+
+fn check_embedded_parent_data<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        let (Ok(gadget), Ok(widget), Ok(gizmo), Ok(doohickey)) = (
+            s.constructor::<Gadget>(),
+            s.constructor::<Widget>(),
+            s.constructor::<Gizmo>(),
+            s.constructor::<Doohickey>(),
+        ) else {
+            panic!("no interface objects");
+        };
+        put::<R>(s, "Gadget", gadget.into());
+        put::<R>(s, "Widget", widget.into());
+        put::<R>(s, "Gizmo", gizmo.into());
+        put::<R>(s, "Doohickey", doohickey.into());
+        check!(
+            s,
+            "Object.getPrototypeOf(Widget.prototype) === Gadget.prototype",
+            "(() => { const w = new Widget('w'); \
+               return w instanceof Gadget && w.click() === 1 && w.click() === 2 && w.label === 'w' })()",
+            "(() => { const g = new Gadget(), w = new Widget('x'); \
+               return Gadget.prototype.click.call(w) === 1 && g.click() === 1 && w.click() === 2 })()",
+            "(() => { class Custom extends Widget {} const c = new Custom('c'); \
+               return c.click() === 1 && c.label === 'c' })()",
+            // below the class whose data changes, with its data implied and named
+            "(() => { const z = new Gizmo('z'), d = new Doohickey('d'); \
+               return z.click() === 1 && z.label === 'z' && d instanceof Gizmo && d.click() === 1 && d.label === 'd' })()",
+            // a value kept in the parent's part of the data
+            "(() => { const d = new Doohickey('k'), v = {}; d.keep(v); return d.kept === v })()",
+        );
+        throws!(
+            s,
+            "Object.getOwnPropertyDescriptor(Widget.prototype, 'label').get.call(new Gadget())" => "TypeError: Illegal invocation",
         );
     });
 }
@@ -2167,6 +2203,11 @@ fn v8_errors_statics_and_same_object() {
 #[test]
 fn v8_constructor() {
     check_constructor::<V8>();
+}
+
+#[test]
+fn v8_embedded_parent_data() {
+    check_embedded_parent_data::<V8>();
 }
 
 #[test]
