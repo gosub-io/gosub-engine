@@ -12,12 +12,19 @@
 //! argument. Keeping the two apart means a plain element never looks at the sheet's
 //! pseudo-element rules, of which a real-world sheet has thousands.
 //!
+//! Type selectors are bucketed by their ASCII-lowercased name, since one matches an HTML element
+//! case-insensitively. Ids and classes are bucketed as written, which is how they match outside
+//! quirks mode. A quirks-mode document, where they match case-insensitively, also needs the ones
+//! written with a capital filed lowercased; those buckets are built at its first lookup, so a
+//! sheet only ever used by no-quirks documents never pays for them.
+//!
 //! [`match_selector`]: crate::matcher::styling
 
 use crate::stylesheet::{CssRule, CssSelectorPart};
 use cow_utils::CowUtils as _;
 use gosub_shared::attributes::Attributes;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// How many bucket slices the merge keeps on the stack. An element falls into one bucket per
 /// class, one per attribute and three more, so this is far above what any page reaches; past
@@ -36,10 +43,14 @@ pub struct SelectorIndex {
 }
 
 /// One set of buckets: the rules of a sheet, filed by what their rightmost compound needs.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Buckets {
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
+    /// The ids and classes of `by_id` and `by_class` that have an ASCII capital, lowercased.
+    /// Only a quirks-mode lookup reads them, and the first one builds them.
+    folded: OnceLock<Folded>,
+    /// Keyed by the ASCII-lowercased type.
     by_tag: HashMap<String, Vec<usize>>,
     /// Keyed by attribute name, lowercased on both sides so the bucket can only ever be
     /// wider than the matcher's own (case-sensitive) attribute lookup.
@@ -47,10 +58,61 @@ struct Buckets {
     universal: Vec<usize>,
 }
 
+// `folded` is left out: it is built from the rest on the first quirks-mode lookup, so two sets
+// that file the same rules are equal whether or not one of them was looked up that way.
+impl PartialEq for Buckets {
+    fn eq(&self, other: &Self) -> bool {
+        self.by_id == other.by_id
+            && self.by_class == other.by_class
+            && self.by_tag == other.by_tag
+            && self.by_attr == other.by_attr
+            && self.universal == other.universal
+    }
+}
+
+/// The lowercased id and class buckets of [`Buckets::folded`].
+#[derive(Debug, Default, PartialEq)]
+struct Folded {
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+}
+
+impl Folded {
+    fn build(buckets: &Buckets) -> Self {
+        Self {
+            by_id: fold(&buckets.by_id),
+            by_class: fold(&buckets.by_class),
+        }
+    }
+}
+
+/// The keys of `plain` that have an ASCII capital, lowercased. Two keys can fold into one, so
+/// their buckets are merged back into ascending order.
+fn fold(plain: &HashMap<String, Vec<usize>>) -> HashMap<String, Vec<usize>> {
+    let mut folded: HashMap<String, Vec<usize>> = HashMap::new();
+    for (name, rules) in plain {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            folded
+                .entry(name.cow_to_ascii_lowercase().into_owned())
+                .or_default()
+                .extend_from_slice(rules);
+        }
+    }
+    for rules in folded.values_mut() {
+        rules.sort_unstable();
+        rules.dedup();
+    }
+    folded
+}
+
 impl gosub_shared::memory::HeapSize for Buckets {
     fn heap_size(&self, walk: &mut gosub_shared::memory::Walk) {
         self.by_id.heap_size(walk);
         self.by_class.heap_size(walk);
+        if let Some(folded) = self.folded.get() {
+            folded.by_id.heap_size(walk);
+            folded.by_class.heap_size(walk);
+        }
         self.by_tag.heap_size(walk);
         self.by_attr.heap_size(walk);
         self.universal.heap_size(walk);
@@ -73,6 +135,8 @@ pub struct ElementKeys<'a> {
     pub attributes: Option<&'a Attributes>,
     /// The pseudo-element the cascade is being asked for, if any.
     pub pseudo: Option<&'a str>,
+    /// Whether the document is in quirks mode, where ids and classes match case-insensitively.
+    pub quirks: bool,
 }
 
 impl SelectorIndex {
@@ -134,7 +198,7 @@ impl Buckets {
         let bucket = match key {
             Key::Id(name) => self.by_id.entry((*name).to_string()).or_default(),
             Key::Class(name) => self.by_class.entry((*name).to_string()).or_default(),
-            Key::Tag(name) => self.by_tag.entry((*name).to_string()).or_default(),
+            Key::Tag(name) => self.by_tag.entry(name.to_string()).or_default(),
             Key::Attr(name) => self.by_attr.entry(name.to_string()).or_default(),
             Key::Universal => &mut self.universal,
         };
@@ -148,12 +212,26 @@ impl Buckets {
     /// union the cascade needs without ever sorting. A rule can sit in two buckets (one per
     /// selector of a list), so emitting a value steps every source that held it.
     fn gather(&self, keys: &ElementKeys<'_>, out: &mut Vec<usize>) {
-        let id = keys.id.and_then(|id| self.by_id.get(id));
-        let tag = keys.tag.and_then(|tag| self.by_tag.get(tag));
+        // In quirks mode a name is looked up lowercased, in the buckets of the rules that wrote it
+        // lowercase and in the folded ones of the rules that wrote a capital.
+        let folded = keys.quirks.then(|| self.folded.get_or_init(|| Folded::build(self)));
+        let quirks = folded.is_some();
+        let id = keys.id.and_then(|id| self.by_id.get(as_looked_up(id, quirks).as_ref()));
+        let id_folded = folded
+            .zip(keys.id)
+            .and_then(|(folded, id)| folded.by_id.get(id.cow_to_ascii_lowercase().as_ref()));
+        let tag = keys
+            .tag
+            .and_then(|tag| self.by_tag.get(tag.cow_to_ascii_lowercase().as_ref()));
         let classes = keys
             .classes
             .split_ascii_whitespace()
-            .filter_map(|class| self.by_class.get(class));
+            .filter_map(|class| self.by_class.get(as_looked_up(class, quirks).as_ref()));
+        let classes_folded = folded.into_iter().flat_map(|folded| {
+            keys.classes
+                .split_ascii_whitespace()
+                .filter_map(|class| folded.by_class.get(class.cow_to_ascii_lowercase().as_ref()))
+        });
         // Skipped entirely for the usual sheet that keys nothing by attribute, which saves
         // walking the element's attributes at all.
         let attrs = keys
@@ -164,7 +242,9 @@ impl Buckets {
             .filter_map(|name| self.by_attr.get(name.cow_to_lowercase().as_ref()));
         let mut lists = id
             .into_iter()
+            .chain(id_folded)
             .chain(classes)
+            .chain(classes_folded)
             .chain(tag)
             .chain(attrs)
             .chain(std::iter::once(&self.universal))
@@ -225,10 +305,20 @@ impl Buckets {
     }
 }
 
+/// `name` lowercased in quirks mode, as written otherwise.
+fn as_looked_up(name: &str, quirks: bool) -> std::borrow::Cow<'_, str> {
+    if quirks {
+        name.cow_to_ascii_lowercase()
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 enum Key<'a> {
     Id(&'a str),
     Class(&'a str),
-    Tag(&'a str),
+    /// A type, already lowercased.
+    Tag(std::borrow::Cow<'a, str>),
     /// An attribute name, already lowercased.
     Attr(std::borrow::Cow<'a, str>),
     Universal,
@@ -237,6 +327,8 @@ enum Key<'a> {
 /// The most selective simple selector of the rightmost compound (everything after the last
 /// combinator). Anything unexpected degrades to the universal bucket, never to a miss.
 fn rightmost_key(complex: &[CssSelectorPart]) -> Key<'_> {
+    // The namespace combinator counts as a boundary too: the namespace of `svg|rect` is held as
+    // a type before it, and the compound's own type is the one after it.
     let start = complex
         .iter()
         .rposition(|p| matches!(p, CssSelectorPart::Combinator(_)))
@@ -272,7 +364,7 @@ fn rightmost_key(complex: &[CssSelectorPart]) -> Key<'_> {
         return Key::Class(name);
     }
     if let Some(name) = tag {
-        return Key::Tag(name);
+        return Key::Tag(name.cow_to_ascii_lowercase());
     }
     if let Some(name) = attr {
         return Key::Attr(name.cow_to_lowercase());
@@ -311,6 +403,7 @@ mod tests {
             tag,
             attributes: None,
             pseudo: None,
+            quirks: false,
         }
     }
 
@@ -462,6 +555,32 @@ mod tests {
 
         // Rule 2 is filed under its tag, so it reaches a `<p>` with or without the attribute.
         assert_eq!(candidates(&index, &keys(None, "", Some("p"))), vec![2]);
+    }
+
+    /// A type is filed lowercased, since it matches an HTML element whatever its case. An id or a
+    /// class finds a rule written in another case only in quirks mode.
+    #[test]
+    fn case_folds_where_the_matcher_does() {
+        use CssSelectorPart::*;
+        let rules = [
+            rule(vec![vec![Type("DIV".into())]]),  // 0
+            rule(vec![vec![Class("Foo".into())]]), // 1
+            rule(vec![vec![Id("Bar".into())]]),    // 2
+            rule(vec![vec![Class("foo".into())]]), // 3
+        ];
+        let index = SelectorIndex::build(&rules);
+        assert_eq!(candidates(&index, &keys(None, "", Some("div"))), vec![0]);
+        assert_eq!(candidates(&index, &keys(Some("bar"), "FOO", None)), Vec::<usize>::new());
+        assert_eq!(candidates(&index, &keys(Some("Bar"), "Foo", None)), vec![1, 2]);
+
+        let mut quirks = keys(Some("bar"), "FOO", None);
+        quirks.quirks = true;
+        assert_eq!(candidates(&index, &quirks), vec![1, 2, 3]);
+        assert_eq!(
+            index,
+            SelectorIndex::build(&rules),
+            "a quirks-mode lookup changes nothing the index holds"
+        );
     }
 
     #[test]
