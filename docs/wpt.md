@@ -65,10 +65,12 @@ With a checkout in `wpt/` (or `WPT_ROOT` set), these wrap the commands above:
 | | |
 |---|---|
 | `make wpt` | check the gate against `tests/wpt/expectations.txt` |
+| `make wpt-v8` | the same suites on V8 (`--engine v8`) against `tests/wpt/expectations-v8.txt` |
+| `make wpt-compare` | the subtests QuickJS passes and V8 does not, from the two baselines |
 | `make wpt-css` | check the CSS component against `tests/wpt/expectations-css.txt` |
 | `make wpt-css-parsing` | check property parsing (`css/*/parsing`) against `tests/wpt/expectations-css-parsing.txt` |
 | `make wpt-shortlist` | what to work on (`DIR=dom/events` to pick the subtree) |
-| `make wpt-update` | regenerate both baselines after a fix |
+| `make wpt-update` | regenerate the baselines after a fix |
 
 Each checks that the checkout actually holds the directories it reads, and prints the
 `sparse-checkout add` line if not. That matters because the sparse set is as much a part of a
@@ -247,8 +249,10 @@ made things worse, so the cause is still open.
 
 - **`wpt`** (`ci.yaml`, every push and PR) - runs the gate against
   `tests/wpt/expectations.txt` at the commit in `tests/wpt/wpt-commit.txt`, and fails if
-  the results move in either direction. Also uploads a coverage report. Without `WPT_ROOT`
-  the test skips, so an ordinary `cargo test` needs no checkout.
+  the results move in either direction. Then the same suites on V8 (`--engine v8`, the
+  `gosub_js_dom` bindings the browser runs) against `tests/wpt/expectations-v8.txt`, under
+  the same rule. Also uploads a coverage report of the QuickJS run. Without `WPT_ROOT` the
+  test skips, so an ordinary `cargo test` needs no checkout.
 - **`wpt-full`** (`nightly.yaml`, 02:00 UTC) - every testharness suite at wpt HEAD, no
   baseline, report as an artifact. A failing subtest cannot turn it red.
 - **`wpt-reftests`** (`wpt-reftests.yaml`, manual) - takes a subtree and a settle value as
@@ -422,6 +426,16 @@ Form controls are **not** covered here. That work lives on its own branch and ne
 modules (`edit`, `form`, `focus`) that are not on main yet.
 
 It exists to find bugs, not to run websites.
+
+`--engine v8` runs the same suites on V8 with `gosub_js_dom`, the bindings the browser runs,
+against their own baseline, `tests/wpt/expectations-v8.txt`. That side has no timers yet:
+`setTimeout` is undefined, so testharness falls back to waiting through promise jobs, and a
+test that waits for something that never comes would keep them running. The driver ends any
+script or run of the jobs after 10 seconds, and the harness then reports the test as timed out.
+A panic in a binding aborts a V8 run instead of becoming a `CRASH` record: V8 does not let it
+unwind to the runner.
+`make wpt-compare` lists what QuickJS passes and V8 does not: the work before
+`gosub_js_rquickjs_dom` can go.
 
 ### The one rule
 
