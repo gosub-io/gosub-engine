@@ -1,6 +1,6 @@
 //! Broker side: the service process and the [`LocalStore`] that forwards to it.
 
-use crate::storage::file_store::{partition_name, FileLocalStore};
+use crate::storage::file_store::{partition_name, typed_areas, FileLocalStore};
 use crate::storage::{LocalStore, PartitionKey, StorageArea};
 use crate::storage_service::protocol::{AreaKey, FromStorage, Tag, ToStorage, STORAGE_ROLE};
 use crate::zone::ZoneId;
@@ -162,6 +162,7 @@ impl StorageProcess {
             | FromStorage::Done { tag, .. }
             | FromStorage::Keys { tag, .. }
             | FromStorage::Len { tag, .. }
+            | FromStorage::Areas { tag, .. }
             | FromStorage::Audit { tag, .. } => Some(*tag),
             FromStorage::Pong => None,
         };
@@ -302,6 +303,20 @@ impl LocalStore for ServiceLocalStore {
                     origin: origin.ascii_serialization(),
                 },
             })),
+        }
+    }
+
+    fn areas(&self, zone: ZoneId) -> Result<Vec<(PartitionKey, url::Origin)>> {
+        match self.backend() {
+            Backend::Local(store) => store.areas(zone),
+            Backend::Remote(process) => match process.ask(|tag| ToStorage::Areas {
+                tag,
+                zone: zone.to_string(),
+            })? {
+                FromStorage::Areas { areas, .. } => Ok(typed_areas(areas)),
+                FromStorage::Done { error: Some(e), .. } => Err(anyhow!(e)),
+                _ => Err(anyhow!("unexpected reply to an area listing")),
+            },
         }
     }
 }

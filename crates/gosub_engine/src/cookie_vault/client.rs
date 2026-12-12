@@ -3,7 +3,9 @@
 //! engine that expects one.
 
 use crate::cookie_vault::protocol::{CookieScope, FromVault, SameSite, Tag, ToVault, VAULT_ROLE};
-use crate::engine::cookies::{CookieJar, CookieJarHandle, CookieStoreHandle, DefaultCookieJar, SameSiteContext};
+use crate::engine::cookies::{
+    Cookie, CookieJar, CookieJarHandle, CookieStoreHandle, DefaultCookieJar, SameSiteContext,
+};
 use crate::engine::zone::ZoneId;
 use gosub_ipc::{Endpoint, EndpointTx};
 use parking_lot::Mutex;
@@ -26,6 +28,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 enum Reply {
     Cookies(Option<String>),
     All(Vec<(String, String)>),
+    Listed(Vec<(String, Vec<Cookie>)>),
     Granted(bool),
     Audit(gosub_sandbox::audit::AuditReport),
     Revoked(Vec<String>),
@@ -189,6 +192,11 @@ fn start_reader(
                     FromVault::All { tag, cookies } => {
                         if let Some(waiter) = waiters.lock().remove(&tag) {
                             let _ = waiter.send(Reply::All(cookies));
+                        }
+                    }
+                    FromVault::Listed { tag, cookies } => {
+                        if let Some(waiter) = waiters.lock().remove(&tag) {
+                            let _ = waiter.send(Reply::Listed(cookies));
                         }
                     }
                     FromVault::Granted { tag } => {
@@ -459,7 +467,7 @@ impl CookieVault {
             safe_method: true,
         })? {
             Reply::Cookies(header) => header,
-            Reply::All(_) | Reply::Granted(_) | Reply::Audit(_) | Reply::Revoked(_) => None,
+            Reply::All(_) | Reply::Listed(_) | Reply::Granted(_) | Reply::Audit(_) | Reply::Revoked(_) => None,
         }
     }
 
@@ -562,12 +570,27 @@ impl CookieVault {
         }
     }
 
+    /// Fails when the vault refuses the listing (it does not fit one frame)
+    /// or does not answer.
+    fn list(&self, zone: &str) -> anyhow::Result<Vec<(String, Vec<Cookie>)>> {
+        match self.ask(|tag| ToVault::List {
+            tag,
+            zone: zone.to_string(),
+        }) {
+            Some(Reply::Listed(cookies)) => Ok(cookies),
+            Some(Reply::Granted(false)) => anyhow::bail!("the cookie vault refused the cookie listing of zone {zone}"),
+            Some(_) => anyhow::bail!("unexpected reply to a cookie listing"),
+            None => anyhow::bail!("the cookie vault did not answer a cookie listing"),
+        }
+    }
+
     /// A mutation on the broker's link (every `tell` is one).
     fn tell(&self, msg: ToVault) {
         self.ensure_alive();
         if let ToVault::Clear { zone }
         | ToVault::Remove { zone, .. }
         | ToVault::RemoveForUrl { zone, .. }
+        | ToVault::RemoveForSite { zone, .. }
         | ToVault::PurgeExpired { zone } = &msg
         {
             let zone = zone.clone();
@@ -764,6 +787,23 @@ impl CookieJar for VaultCookieJar {
         self.vault.tell(ToVault::RemoveForUrl {
             zone: self.zone.clone(),
             url: url.to_string(),
+        });
+    }
+
+    fn cookies(&self) -> anyhow::Result<Vec<(Url, Cookie)>> {
+        Ok(self
+            .vault
+            .list(&self.zone)?
+            .into_iter()
+            .filter_map(|(url, cookies)| Url::parse(&url).ok().map(|url| (url, cookies)))
+            .flat_map(|(url, cookies)| cookies.into_iter().map(move |cookie| (url.clone(), cookie)))
+            .collect())
+    }
+
+    fn remove_cookies_for_site(&mut self, host: &str) {
+        self.vault.tell(ToVault::RemoveForSite {
+            zone: self.zone.clone(),
+            host: host.to_string(),
         });
     }
 

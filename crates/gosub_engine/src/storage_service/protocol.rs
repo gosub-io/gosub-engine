@@ -47,6 +47,12 @@ pub enum ToStorage {
         tag: Tag,
         area: AreaKey,
     },
+    /// The zone's areas that hold items; answered with `Done` and an error when
+    /// they cannot be listed or the listing does not fit one frame.
+    Areas {
+        tag: Tag,
+        zone: String,
+    },
     /// Run the escape audit in the service and report it.
     Audit {
         tag: Tag,
@@ -74,6 +80,11 @@ pub enum FromStorage {
     Len {
         tag: Tag,
         len: u64,
+    },
+    /// `(partition, origin)` in their [`AreaKey`] form.
+    Areas {
+        tag: Tag,
+        areas: Vec<(String, String)>,
     },
     Audit {
         tag: Tag,

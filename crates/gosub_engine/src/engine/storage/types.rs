@@ -34,6 +34,23 @@ impl PartitionKey {
     }
 }
 
+/// An origin as `ascii_serialization` wrote it; `None` for an opaque one, or for
+/// anything else that is not exactly such a serialization (a URL with a path).
+pub(crate) fn parse_origin(s: &str) -> Option<Origin> {
+    let origin = Url::parse(s).ok()?.origin();
+    (origin.is_tuple() && origin.ascii_serialization() == s).then_some(origin)
+}
+
+/// The origin of a stored `TopLevel` partition. Every opaque top-level origin is
+/// written as `null`; it reads back as a new opaque origin, which writes as `null`
+/// again and so names the same area.
+pub(crate) fn parse_top_level(s: &str) -> Option<Origin> {
+    if s == "null" {
+        return Some(Origin::new_opaque());
+    }
+    parse_origin(s)
+}
+
 /// Partitioning policy for determining how to compute the partition key.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum PartitionPolicy {

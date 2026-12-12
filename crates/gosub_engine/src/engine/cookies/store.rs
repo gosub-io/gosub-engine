@@ -228,6 +228,34 @@ mod tests {
         assert!(jar.read().get_all_cookies().iter().any(|(_, c)| c.contains("id=2")));
     }
 
+    /// A site clear through a persisting jar is written through: the store
+    /// reopened lists only the other site's cookies, with their attributes.
+    #[test]
+    fn a_site_clear_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.sqlite");
+        let zone = ZoneId::new();
+        {
+            let store = SqliteCookieStore::new(path.clone()).unwrap();
+            let jar = store.jar_for(zone).expect("a jar");
+            let mut headers = http::HeaderMap::new();
+            headers.append(
+                http::header::SET_COOKIE,
+                "id=1; Max-Age=3600; HttpOnly".parse().unwrap(),
+            );
+            for site in ["https://www.gone.test/", "https://kept.test/"] {
+                jar.write()
+                    .store_response_cookies(&Url::parse(site).unwrap(), &headers, None);
+            }
+            jar.write().remove_cookies_for_site("gone.test");
+        }
+        let store = SqliteCookieStore::new(path).unwrap();
+        let listed = store.jar_for(zone).expect("a jar").read().cookies().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].0.as_str(), "https://kept.test/");
+        assert!(listed[0].1.http_only);
+    }
+
     #[test]
     fn a_sqlite_store_drops_with_a_jar_still_out() {
         let dir = tempfile::tempdir().unwrap();

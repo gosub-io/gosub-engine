@@ -8566,6 +8566,79 @@ fn vault() -> i32 {
         }
         println!("attach/visible/partition views correct");
 
+        // The embedder's listing carries the attributes, and a site clear
+        // reaches the vault's jar.
+        let listed_zone = ZoneId::new();
+        vault.open_zone(listed_zone, None);
+        let mut listed_jar = VaultCookieJar::new(Arc::clone(&vault), listed_zone);
+        for site in ["https://www.gone.test/", "http://gone.test/", "https://kept.test/"] {
+            let Ok(site) = url::Url::parse(site) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            listed_jar.store_response_cookies(&site, &set_cookie(&["sid=1; HttpOnly; Path=/; SameSite=Strict"]), None);
+        }
+        let listed = match listed_jar.cookies() {
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("the listing failed: {e}");
+                return 1;
+            }
+        };
+        let attributes_kept = listed
+            .iter()
+            .all(|(_, c)| c.http_only && c.same_site.as_deref() == Some("Strict") && c.path.as_deref() == Some("/"));
+        if listed.len() != 3 || !attributes_kept {
+            eprintln!("the listing should hold three cookies with their attributes, got {listed:?}");
+            return 1;
+        }
+        listed_jar.remove_cookies_for_site("gone.test");
+        let left: Vec<String> = match listed_jar.cookies() {
+            Ok(listed) => listed.into_iter().map(|(origin, _)| origin.to_string()).collect(),
+            Err(e) => {
+                eprintln!("the listing after a site clear failed: {e}");
+                return 1;
+            }
+        };
+        if left != ["https://kept.test/"] {
+            eprintln!("a site clear should leave the other site only, got {left:?}");
+            return 1;
+        }
+        vault.close_zone(listed_zone);
+        println!("listing with attributes and site clear through the vault");
+
+        // A listing the vault refuses (past one frame: the jar's budgets leave
+        // out origins, so long hosts get it there) is an error, not an empty
+        // jar; an empty zone still lists as empty.
+        let empty_zone = ZoneId::new();
+        vault.open_zone(empty_zone, None);
+        let empty = VaultCookieJar::new(Arc::clone(&vault), empty_zone).cookies();
+        vault.close_zone(empty_zone);
+        if !empty.as_ref().is_ok_and(Vec::is_empty) {
+            eprintln!("an empty zone should list as empty, got {empty:?}");
+            return 1;
+        }
+        let refused_zone = ZoneId::new();
+        vault.open_zone(refused_zone, None);
+        let mut refused_jar = VaultCookieJar::new(Arc::clone(&vault), refused_zone);
+        for o in 0..17 {
+            let Ok(site) = url::Url::parse(&format!("https://{o}{}.test/", "a".repeat(1_000_000))) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            refused_jar.store_response_cookies(&site, &set_cookie(&["c=v"]), None);
+        }
+        let refused = refused_jar.cookies();
+        vault.close_zone(refused_zone);
+        if refused.is_ok() {
+            eprintln!(
+                "a listing past one frame should be an error, got {} cookies",
+                refused.map_or(0, |l| l.len())
+            );
+            return 1;
+        }
+        println!("a refused listing is an error, an empty zone lists as empty");
+
         // The network process's line answers granted tickets only, and from
         // the grant's scope - not from what the line claims.
         let (net_vault, net_line) = match CookieVault::spawn(true) {
@@ -8864,8 +8937,13 @@ fn vault() -> i32 {
             .and_then(|jar| jar.read().get_request_cookies(&url, None, SameSiteContext::SameSite))
             .unwrap_or_default();
         vault.shutdown();
+        let after_shutdown = jar.cookies();
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+        if after_shutdown.is_ok() {
+            eprintln!("a listing from a vault that is gone should be an error, got {after_shutdown:?}");
+            return 1;
+        }
         if !(back.contains("durable=1") && back.contains("late=1")) {
             eprintln!("the cookie did not reach the store through the broker, got {back:?}");
             return 1;
@@ -9737,7 +9815,9 @@ fn has_child_named(name: &str) -> bool {
 fn storage() -> i32 {
     #[cfg(target_os = "linux")]
     {
-        use gosub_engine::storage::{LocalStore as _, PartitionKey, ServiceLocalStore};
+        use gosub_engine::storage::{
+            InMemorySessionStore, LocalStore as _, PartitionKey, ServiceLocalStore, StorageService,
+        };
         use gosub_engine::zone::ZoneId;
 
         let dir = std::env::temp_dir().join(format!("gosub-storage-{}", std::process::id()));
@@ -9750,7 +9830,7 @@ fn storage() -> i32 {
         let zone = ZoneId::new();
 
         let run = |expect_remote: bool| -> Result<(), String> {
-            let store = ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?;
+            let store = Arc::new(ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?);
             let a = store
                 .area(zone, &PartitionKey::None, &a_origin)
                 .map_err(|e| e.to_string())?;
@@ -9773,6 +9853,33 @@ fn storage() -> i32 {
                 if a.keys() != vec!["k".to_string()] {
                     return Err(format!("keys after remove: {:?}", a.keys()));
                 }
+                // `b` was handed out and never written: not one of the zone's areas.
+                let areas = store.areas(zone).map_err(|e| e.to_string())?;
+                if areas != vec![(PartitionKey::None, a_origin.clone())] {
+                    return Err(format!("the zone's areas through the service: {areas:?}"));
+                }
+                // A site clear through the service: the site's own area and what a
+                // third party stored under it go, the other site stays.
+                let site_zone = ZoneId::new();
+                let under_a = PartitionKey::TopLevel(a_origin.clone());
+                for (part, origin) in [
+                    (&PartitionKey::None, &a_origin),
+                    (&under_a, &b_origin),
+                    (&PartitionKey::None, &b_origin),
+                ] {
+                    store
+                        .area(site_zone, part, origin)
+                        .and_then(|area| area.set_item("k", "1"))
+                        .map_err(|e| e.to_string())?;
+                }
+                let service = StorageService::new(Arc::clone(&store) as _, Arc::new(InMemorySessionStore::new()));
+                service
+                    .clear_local_site(site_zone, "a.test")
+                    .map_err(|e| e.to_string())?;
+                let left = service.local_areas(site_zone).map_err(|e| e.to_string())?;
+                if left != vec![(PartitionKey::None, b_origin.clone())] {
+                    return Err(format!("a site clear through the service left {left:?}"));
+                }
                 let huge = "v".repeat(gosub_engine::storage::file_store::MAX_VALUE_BYTES + 1);
                 if a.set_item("huge", &huge).is_ok() {
                     return Err("an oversize value must be refused".into());
@@ -9780,14 +9887,33 @@ fn storage() -> i32 {
                 if a.get_item("k").as_deref() != Some("1") {
                     return Err("the service must survive a refused write".into());
                 }
+                // A partition name past its cap takes no first item: a zone's
+                // listing must fit one frame.
+                let long =
+                    PartitionKey::Custom("p".repeat(gosub_engine::storage::file_store::MAX_PARTITION_NAME_BYTES));
+                let refused = store
+                    .area(site_zone, &long, &a_origin)
+                    .and_then(|area| area.set_item("k", "1"));
+                if refused.is_ok() {
+                    return Err("a partition name past its cap must be refused".into());
+                }
+                if service.local_areas(site_zone).map_err(|e| e.to_string())? != left {
+                    return Err("a refused partition must not be listed".into());
+                }
                 println!("set/get/keys/remove/quota through the service ok");
             } else {
                 if a.get_item("k").as_deref() != Some("1") || a.len() != 1 {
                     return Err(format!("state did not persist across a restart: {:?}", a.keys()));
                 }
+                if store.areas(zone).map_err(|e| e.to_string())?.len() != 1 {
+                    return Err("the zone's areas did not persist across a restart".into());
+                }
                 a.clear().map_err(|e| e.to_string())?;
                 if !a.is_empty() {
                     return Err("clear must empty the area".into());
+                }
+                if !store.areas(zone).map_err(|e| e.to_string())?.is_empty() {
+                    return Err("a cleared area must leave the zone's areas".into());
                 }
                 println!("state persisted across a service restart");
             }
