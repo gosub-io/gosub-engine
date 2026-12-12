@@ -166,8 +166,9 @@ Every hop of every request is judged on its own (`TabIdentity::cookie_context`):
         `get_request_cookies(url, top_level, samesite)`, `clear()`,
         `get_all_cookies()` (diagnostics), `remove_cookie(url, name)`,
         `remove_cookies_for_url(url)`, `purge_expired()`, `cookies()` (every cookie with
-        its attributes, by origin), `remove_cookies_for_site(host)` (every origin of the
-        host's registrable domain).
+        its attributes, by origin; an error, not an empty list, when the cookie vault
+        refuses the listing or does not answer), `remove_cookies_for_site(host)` (every
+        origin of the host's registrable domain).
     -   Accessed via `CookieJarHandle = Arc<RwLock<Box<dyn CookieJar + Send + Sync>>>`.
 -   `CookieStore` (persistence/factory trait)
     -   `jar_for(zone)`, `persist_zone_from_snapshot(zone, snap)`,

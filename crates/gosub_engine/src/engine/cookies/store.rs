@@ -250,7 +250,7 @@ mod tests {
             jar.write().remove_cookies_for_site("gone.test");
         }
         let store = SqliteCookieStore::new(path).unwrap();
-        let listed = store.jar_for(zone).expect("a jar").read().cookies();
+        let listed = store.jar_for(zone).expect("a jar").read().cookies().unwrap();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].0.as_str(), "https://kept.test/");
         assert!(listed[0].1.http_only);

@@ -354,7 +354,9 @@ pub trait CookieJar: Send + Sync {
 
     /// Every cookie of a tuple origin with its attributes, paired with the origin it is
     /// bucketed under; sorted by origin. For inspection (`gosub://zones`, devtools).
-    fn cookies(&self) -> Vec<(Url, Cookie)>;
+    /// Fails when the jar lives elsewhere and its listing cannot be had (the cookie vault
+    /// refused it or did not answer): not the same as an empty jar.
+    fn cookies(&self) -> anyhow::Result<Vec<(Url, Cookie)>>;
 
     /// Removes the cookies of every origin on the same site as `host`: its registrable
     /// domain, whatever the scheme, port or subdomain. An IP address or a host the public
@@ -987,14 +989,14 @@ impl CookieJar for DefaultCookieJar {
         self.entries.remove(&origin);
     }
 
-    fn cookies(&self) -> Vec<(Url, Cookie)> {
+    fn cookies(&self) -> anyhow::Result<Vec<(Url, Cookie)>> {
         let mut origins: Vec<&String> = self.entries.keys().collect();
         origins.sort();
-        origins
+        Ok(origins
             .into_iter()
             .filter_map(|origin| Url::parse(origin).ok().map(|url| (url, &self.entries[origin])))
             .flat_map(|(url, cookies)| cookies.iter().map(move |c| (url.clone(), c.clone())))
-            .collect()
+            .collect())
     }
 
     fn remove_cookies_for_site(&mut self, host: &str) {
@@ -2353,7 +2355,7 @@ mod tests {
         );
         jar.store_response_cookies(&url("http://other.test/"), &headers(&["a=1"]), None);
 
-        let listed = jar.cookies();
+        let listed = jar.cookies().unwrap();
         let origins: Vec<&str> = listed.iter().map(|(u, _)| u.as_str()).collect();
         assert_eq!(
             origins,

@@ -100,7 +100,7 @@ impl CookieJar for PersistentCookieJar {
     }
 
     /// Lists the inner jar's cookies without persisting.
-    fn cookies(&self) -> Vec<(Url, Cookie)> {
+    fn cookies(&self) -> anyhow::Result<Vec<(Url, Cookie)>> {
         self.inner.read().cookies()
     }
 

@@ -7919,7 +7919,13 @@ fn vault() -> i32 {
             };
             listed_jar.store_response_cookies(&site, &set_cookie(&["sid=1; HttpOnly; Path=/; SameSite=Strict"]), None);
         }
-        let listed = listed_jar.cookies();
+        let listed = match listed_jar.cookies() {
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("the listing failed: {e}");
+                return 1;
+            }
+        };
         let attributes_kept = listed
             .iter()
             .all(|(_, c)| c.http_only && c.same_site.as_deref() == Some("Strict") && c.path.as_deref() == Some("/"));
@@ -7928,17 +7934,51 @@ fn vault() -> i32 {
             return 1;
         }
         listed_jar.remove_cookies_for_site("gone.test");
-        let left: Vec<String> = listed_jar
-            .cookies()
-            .into_iter()
-            .map(|(origin, _)| origin.to_string())
-            .collect();
+        let left: Vec<String> = match listed_jar.cookies() {
+            Ok(listed) => listed.into_iter().map(|(origin, _)| origin.to_string()).collect(),
+            Err(e) => {
+                eprintln!("the listing after a site clear failed: {e}");
+                return 1;
+            }
+        };
         if left != ["https://kept.test/"] {
             eprintln!("a site clear should leave the other site only, got {left:?}");
             return 1;
         }
         vault.close_zone(listed_zone);
         println!("listing with attributes and site clear through the vault");
+
+        // A listing the vault refuses (past one frame: the jar's budgets leave
+        // out origins, so long hosts get it there) is an error, not an empty
+        // jar; an empty zone still lists as empty.
+        let empty_zone = ZoneId::new();
+        vault.open_zone(empty_zone, None);
+        let empty = VaultCookieJar::new(Arc::clone(&vault), empty_zone).cookies();
+        vault.close_zone(empty_zone);
+        if !empty.as_ref().is_ok_and(Vec::is_empty) {
+            eprintln!("an empty zone should list as empty, got {empty:?}");
+            return 1;
+        }
+        let refused_zone = ZoneId::new();
+        vault.open_zone(refused_zone, None);
+        let mut refused_jar = VaultCookieJar::new(Arc::clone(&vault), refused_zone);
+        for o in 0..17 {
+            let Ok(site) = url::Url::parse(&format!("https://{o}{}.test/", "a".repeat(1_000_000))) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            refused_jar.store_response_cookies(&site, &set_cookie(&["c=v"]), None);
+        }
+        let refused = refused_jar.cookies();
+        vault.close_zone(refused_zone);
+        if refused.is_ok() {
+            eprintln!(
+                "a listing past one frame should be an error, got {} cookies",
+                refused.map_or(0, |l| l.len())
+            );
+            return 1;
+        }
+        println!("a refused listing is an error, an empty zone lists as empty");
 
         // The network process's line answers granted tickets only, and from
         // the grant's scope - not from what the line claims.
@@ -8238,8 +8278,13 @@ fn vault() -> i32 {
             .and_then(|jar| jar.read().get_request_cookies(&url, None, SameSiteContext::SameSite))
             .unwrap_or_default();
         vault.shutdown();
+        let after_shutdown = jar.cookies();
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+        if after_shutdown.is_ok() {
+            eprintln!("a listing from a vault that is gone should be an error, got {after_shutdown:?}");
+            return 1;
+        }
         if !(back.contains("durable=1") && back.contains("late=1")) {
             eprintln!("the cookie did not reach the store through the broker, got {back:?}");
             return 1;

@@ -407,8 +407,15 @@ fn handle(msg: ToVault, jars: &Jars, snapshots: &Arc<Mutex<EndpointTx>>) -> Opti
         }
         ToVault::List { tag, zone } => {
             // `cookies()` comes sorted by origin, so an origin's cookies are adjacent.
+            let listed = match jars.lock().get(&zone).map(|jar| jar.cookies()).transpose() {
+                Ok(listed) => listed.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("[vault] the cookie listing of a zone failed ({e}); refused");
+                    return Some(FromVault::Refused { tag });
+                }
+            };
             let mut cookies: Vec<(String, Vec<Cookie>)> = Vec::new();
-            for (url, cookie) in jars.lock().get(&zone).map(|jar| jar.cookies()).unwrap_or_default() {
+            for (url, cookie) in listed {
                 let url = url.to_string();
                 match cookies.last_mut() {
                     Some((last, bucket)) if *last == url => bucket.push(cookie),
@@ -600,7 +607,7 @@ mod tests {
             let host = format!("{o}{}.test", "a".repeat(100_000));
             jar.store_response_cookies(&Url::parse(&format!("https://{host}/")).unwrap(), &headers, None);
         }
-        assert_eq!(jar.cookies().len(), origins * per_origin);
+        assert_eq!(jar.cookies().unwrap().len(), origins * per_origin);
         Arc::new(Mutex::new(HashMap::from([("z".to_string(), jar)])))
     }
 

@@ -570,13 +570,17 @@ impl CookieVault {
         }
     }
 
-    fn list(&self, zone: &str) -> Vec<(String, Vec<Cookie>)> {
+    /// Fails when the vault refuses the listing (it does not fit one frame)
+    /// or does not answer.
+    fn list(&self, zone: &str) -> anyhow::Result<Vec<(String, Vec<Cookie>)>> {
         match self.ask(|tag| ToVault::List {
             tag,
             zone: zone.to_string(),
         }) {
-            Some(Reply::Listed(cookies)) => cookies,
-            _ => Vec::new(),
+            Some(Reply::Listed(cookies)) => Ok(cookies),
+            Some(Reply::Granted(false)) => anyhow::bail!("the cookie vault refused the cookie listing of zone {zone}"),
+            Some(_) => anyhow::bail!("unexpected reply to a cookie listing"),
+            None => anyhow::bail!("the cookie vault did not answer a cookie listing"),
         }
     }
 
@@ -786,13 +790,14 @@ impl CookieJar for VaultCookieJar {
         });
     }
 
-    fn cookies(&self) -> Vec<(Url, Cookie)> {
-        self.vault
-            .list(&self.zone)
+    fn cookies(&self) -> anyhow::Result<Vec<(Url, Cookie)>> {
+        Ok(self
+            .vault
+            .list(&self.zone)?
             .into_iter()
             .filter_map(|(url, cookies)| Url::parse(&url).ok().map(|url| (url, cookies)))
             .flat_map(|(url, cookies)| cookies.into_iter().map(move |cookie| (url.clone(), cookie)))
-            .collect()
+            .collect())
     }
 
     fn remove_cookies_for_site(&mut self, host: &str) {
