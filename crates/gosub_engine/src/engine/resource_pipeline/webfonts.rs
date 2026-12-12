@@ -8,6 +8,7 @@
 //! rather than a tab.
 
 use crate::html::{EngineDocument, RenderConfiguration};
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
 use crate::net::resource_loader::Fetched;
 use gosub_interface::css3::CssStylesheet as _;
 use gosub_interface::document::Document as _;

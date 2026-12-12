@@ -231,6 +231,7 @@ impl std::error::Error for LoadError {}
 impl LoadError {
     /// The same error with `f` applied to its message. `Blocked` and `ProxyAuthRequired`
     /// carry none, and `ClientCertificate` keeps the server's own, which is shown as it is.
+    #[cfg(feature = "process-isolation")]
     pub(crate) fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
         use LoadError::*;
         match self {

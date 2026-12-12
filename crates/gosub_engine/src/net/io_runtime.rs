@@ -3,6 +3,7 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
+#[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
 use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReference, REF_REGISTRY};
@@ -550,22 +551,6 @@ type CookieScope = crate::net::process::protocol::CookieScope;
 #[cfg(not(feature = "process-isolation"))]
 type CookieScope = std::convert::Infallible;
 
-#[cfg(not(feature = "process-isolation"))]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_to_net_process(
-    _net: std::convert::Infallible,
-    _req: FetchRequest,
-    _reach: AddressSpace,
-    _grant: Option<Grant>,
-    _pins: Option<Arc<RequestPins>>,
-    _client_identity: Option<ClientIdentity>,
-    _linked: Option<(String, Option<url::Url>)>,
-    _cancel: tokio_util::sync::CancellationToken,
-    _reply_tx: oneshot::Sender<FetchResult>,
-    _observer: Option<Arc<dyn crate::net::emitter::NetObserver + Send + Sync>>,
-) {
-}
-
 /// The scope a request carries instead of a cookie header: only when the
 /// network process has its own line to the vault *and* this tab's jar is a
 /// vault jar (an embedder-supplied jar stays the broker's business).
@@ -641,7 +626,7 @@ async fn grant_scope(identity: Option<&TabIdentity>, scope: CookieScope) -> Opti
     Some(Grant { vault, scope })
 }
 
-#[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+#[cfg(all(feature = "process-isolation", not(target_os = "linux")))]
 async fn grant_scope(_identity: Option<&TabIdentity>, _scope: CookieScope) -> Option<Grant> {
     None
 }
@@ -1018,7 +1003,8 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 let document = policy_document(&req, identity.as_ref());
                                 // The vault must hold the grant before the network process
                                 // can ask under it; a refused grant means no cookies at all.
-                                let grant = match cookie_scope {
+                                let grant: Option<Grant> = match cookie_scope {
+                                    #[cfg(feature = "process-isolation")]
                                     Some(scope) => grant_scope(identity.as_ref(), scope).await,
                                     None => None,
                                 };
@@ -1117,6 +1103,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 };
 
                                 match (net, fetchers) {
+                                    #[cfg(feature = "process-isolation")]
                                     (Some(net), _) => dispatch_to_net_process(
                                         net,
                                         req,
@@ -1127,10 +1114,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                         linked,
                                         handle.cancel.clone(),
                                         reply_tx,
-                                        #[cfg(feature = "process-isolation")]
                                         observer,
-                                        #[cfg(not(feature = "process-isolation"))]
-                                        None,
                                     ),
                                     (None, Some(fetchers)) => match protocol {
                                         Some((protocol, observer)) => {
