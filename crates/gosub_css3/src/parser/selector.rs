@@ -1,8 +1,10 @@
 use crate::node::{Node, NodeType};
+use crate::parser::pseudo::{is_known_pseudo_class, is_known_pseudo_element};
 use crate::tokenizer::TokenType;
 use crate::Css3;
 use compact_str::CompactString;
 use cow_utils::CowUtils;
+use gosub_interface::css3::CssOrigin;
 use gosub_shared::errors::CssError;
 use gosub_shared::errors::CssResult;
 
@@ -52,7 +54,14 @@ impl Css3<'_> {
 
         self.consume(TokenType::Delim('.'))?;
 
-        let value = self.consume_any_ident()?;
+        // Only an identifier: `consume_any_ident` would take `..x` as the class `.x`.
+        let t = self.tokenizer.consume();
+        let TokenType::Ident(value) = t.token_type else {
+            return Err(CssError::with_location(
+                format!("Expected a class name, got {t:?}").as_str(),
+                t.location,
+            ));
+        };
 
         Ok(Node::new(NodeType::ClassSelector { value }, loc))
     }
@@ -87,34 +96,26 @@ impl Css3<'_> {
         log::trace!("parse_type_selector");
 
         let loc = self.tokenizer.current_location();
-        let mut value = CompactString::default();
 
-        if self.tokenizer.lookahead(0).token_type == TokenType::Delim('|') {
+        // `|p` has the empty prefix. The prefix and the name are kept apart as they are read: an
+        // escaped `\|` is part of an identifier, so the text cannot be split again afterwards.
+        let (namespace, value) = if self.tokenizer.lookahead(0).token_type == TokenType::Delim('|') {
             self.tokenizer.consume();
-            value.push('|');
-            value.push_str(self.parse_type_selector_ident_or_asterisk()?.as_str());
+            (
+                Some(CompactString::default()),
+                self.parse_type_selector_ident_or_asterisk()?,
+            )
         } else {
-            value.push_str(self.parse_type_selector_ident_or_asterisk()?.as_str());
-
+            let first = self.parse_type_selector_ident_or_asterisk()?;
             if self.tokenizer.lookahead(0).token_type == TokenType::Delim('|') {
                 self.tokenizer.consume();
-                value.push('|');
-                value.push_str(self.parse_type_selector_ident_or_asterisk()?.as_str());
+                (Some(first), self.parse_type_selector_ident_or_asterisk()?)
+            } else {
+                (None, first)
             }
-        }
-
-        let (namespace, ident) = match value.split_once('|') {
-            Some((namespace, ident)) => (Some(namespace.into()), ident.into()),
-            None => (None, value),
         };
 
-        Ok(Node::new(
-            NodeType::TypeSelector {
-                namespace,
-                value: ident,
-            },
-            loc,
-        ))
+        Ok(Node::new(NodeType::TypeSelector { namespace, value }, loc))
     }
 
     fn parse_attribute_selector(&mut self) -> CssResult<Node> {
@@ -132,38 +133,43 @@ impl Css3<'_> {
         let name = self.consume_any_ident()?;
         self.consume_whitespace_comments();
 
-        let t = self.tokenizer.lookahead(0);
-        if t.token_type != TokenType::RBracket {
-            if !t.is_ident() {
-                let op = self.parse_attribute_operator()?;
-                matcher = Some(Box::new(op));
-
-                self.consume_whitespace_comments();
-
-                let t = self.tokenizer.lookahead(0);
-                if t.is_string() {
-                    value = self.consume_any_string()?;
-                } else if t.is_ident() {
-                    value = self.consume_any_ident()?;
-                } else {
-                    return Err(CssError::with_location(
-                        format!("Unexpected token {t:?}").as_str(),
-                        self.tokenizer.current_location(),
-                    ));
-                }
-            }
+        // `[a b]` is no attribute selector: after the name comes `]` or an operator.
+        if self.tokenizer.lookahead(0).token_type != TokenType::RBracket {
+            let op = self.parse_attribute_operator()?;
+            matcher = Some(Box::new(op));
 
             self.consume_whitespace_comments();
 
             let t = self.tokenizer.lookahead(0);
+            if t.is_string() {
+                value = self.consume_any_string()?;
+            } else if t.is_ident() {
+                value = self.consume_any_ident()?;
+            } else {
+                return Err(CssError::with_location(
+                    format!("Unexpected token {t:?}").as_str(),
+                    self.tokenizer.current_location(),
+                ));
+            }
+
+            self.consume_whitespace_comments();
+
+            // The only modifiers are `i` and `s` (Selectors L4 §6.3); `[a=b x]` is invalid.
+            let t = self.tokenizer.lookahead(0);
             if t.is_ident() {
                 flags = self.consume_any_ident()?;
+                if !flags.eq_ignore_ascii_case("i") && !flags.eq_ignore_ascii_case("s") {
+                    return Err(CssError::with_location(
+                        format!("Unknown attribute selector modifier {flags}").as_str(),
+                        self.tokenizer.current_location(),
+                    ));
+                }
                 self.consume_whitespace_comments();
             }
         }
 
+        // The whitespace after `]` is left alone: in `[a] b` it is a descendant combinator.
         self.consume(TokenType::RBracket)?;
-        self.consume_whitespace_comments();
 
         Ok(Node::new(
             NodeType::AttributeSelector {
@@ -207,12 +213,26 @@ impl Css3<'_> {
 
         let t = self.tokenizer.consume();
         let value = match t.token_type {
-            TokenType::Ident(value) => value,
+            TokenType::Ident(value) => {
+                if !self.pseudo_name_is_valid(is_known_pseudo_element(&value)) {
+                    return Err(CssError::with_location(
+                        format!("Unknown pseudo-element ::{value}").as_str(),
+                        t.location,
+                    ));
+                }
+                value
+            }
             TokenType::Function(name) => {
                 // Functional pseudo-element, e.g. `::part(foo)`, `::slotted(span)`,
                 // `::highlight(name)`. Parse and consume the arguments so the stream advances
                 // past the `)`.
                 let lower = name.cow_to_lowercase();
+                if !matches!(lower.as_ref(), "slotted" | "part" | "highlight") {
+                    return Err(CssError::with_location(
+                        format!("Unknown pseudo-element ::{name}()").as_str(),
+                        t.location,
+                    ));
+                }
                 let args = self.parse_pseudo_function(lower.as_ref())?;
                 self.consume(TokenType::RParen)?;
 
@@ -253,9 +273,24 @@ impl Css3<'_> {
 
         let t = self.tokenizer.consume();
         let value = match t.token_type {
-            TokenType::Ident(value) => Node::new(NodeType::Ident { value }, t.location),
+            TokenType::Ident(value) => {
+                if !self.pseudo_name_is_valid(is_known_pseudo_class(&value)) {
+                    return Err(CssError::with_location(
+                        format!("Unknown pseudo-class :{value}").as_str(),
+                        t.location,
+                    ));
+                }
+                Node::new(NodeType::Ident { value }, t.location)
+            }
             TokenType::Function(name) => {
                 let name = name.cow_to_lowercase();
+                // These three are pseudo-elements; the parser below knows them for `::`.
+                if matches!(name.as_ref(), "slotted" | "part" | "highlight") {
+                    return Err(CssError::with_location(
+                        format!("Unknown pseudo-class :{name}()").as_str(),
+                        t.location,
+                    ));
+                }
                 let args = self.parse_pseudo_function(name.as_ref())?;
                 self.consume(TokenType::RParen)?;
 
@@ -278,6 +313,13 @@ impl Css3<'_> {
         Ok(Node::new(NodeType::PseudoClassSelector { value: Box::new(value) }, loc))
     }
 
+    /// Whether a pseudo-class or pseudo-element name may stand, given whether it is `known`. The
+    /// user-agent sheet is the browser's own and names the `-internal-` pseudos it was written
+    /// for; they match nothing here, but it is no reason to drop the rules that hold them.
+    fn pseudo_name_is_valid(&self, known: bool) -> bool {
+        known || self.origin == CssOrigin::UserAgent
+    }
+
     /// Parses a selector, commas included: `a, b` comes back as one node with a comma in it.
     pub fn parse_selector(&mut self) -> CssResult<Node> {
         self.parse_selector_until(false)
@@ -295,9 +337,11 @@ impl Css3<'_> {
         let loc = self.tokenizer.current_location();
         log::trace!("loc: {loc:?}");
 
-        let mut children = vec![];
+        let mut children: Vec<Node> = vec![];
 
         // When true, we have encountered a space which means we need to emit a descendant combinator
+        // if a compound follows it. Whitespace at the start, at the end, or next to a comma or
+        // another combinator is not one.
         let mut space = false;
         let mut whitespace_location = loc;
 
@@ -328,7 +372,14 @@ impl Css3<'_> {
                     self.tokenizer.reconsume(t);
                     self.parse_attribute_selector()?
                 }
-                TokenType::Hash(value) => Node::new(NodeType::IdSelector { value }, t.location),
+                TokenType::IdHash(value) => Node::new(NodeType::IdSelector { value }, t.location),
+                // `#1a` is a hash, but not one an identifier could be, so it is no ID selector.
+                TokenType::Hash(value) => {
+                    return Err(CssError::with_location(
+                        format!("#{value} is not a valid ID selector").as_str(),
+                        t.location,
+                    ));
+                }
                 TokenType::Colon => {
                     if self.tokenizer.lookahead(0).token_type == TokenType::Colon {
                         self.tokenizer.reconsume(t);
@@ -337,6 +388,11 @@ impl Css3<'_> {
                         self.tokenizer.reconsume(t);
                         self.parse_pseudo_selector()?
                     }
+                }
+                // `svg|rect`: the identifier is a namespace prefix.
+                TokenType::Ident(_) if self.tokenizer.lookahead(0).token_type == TokenType::Delim('|') => {
+                    self.tokenizer.reconsume(t);
+                    self.parse_type_selector()?
                 }
                 TokenType::Ident(value) => Node::new(NodeType::Ident { value }, t.location),
 
@@ -375,6 +431,7 @@ impl Css3<'_> {
                     break;
                 }
                 TokenType::Comma => {
+                    space = false;
                     skip_space = true;
 
                     Node::new(NodeType::Comma, t.location)
@@ -385,7 +442,10 @@ impl Css3<'_> {
                 }
             };
 
-            if space {
+            let follows_compound = children
+                .last()
+                .is_some_and(|last| !matches!(last.node_type, NodeType::Comma | NodeType::Combinator { .. }));
+            if space && follows_compound {
                 // Detected a space previously, so we need to emit a descendant combinator
                 let node = Node::new(
                     NodeType::Combinator {
@@ -395,8 +455,8 @@ impl Css3<'_> {
                 );
                 // insert before the last added node
                 children.push(node);
-                space = false;
             }
+            space = false;
 
             children.push(child);
         }

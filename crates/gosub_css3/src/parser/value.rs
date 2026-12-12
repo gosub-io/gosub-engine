@@ -68,7 +68,7 @@ impl Css3<'_> {
 
         let t = self.consume_any()?;
         match t.token_type {
-            TokenType::Hash(value) => {
+            TokenType::Hash(value) | TokenType::IdHash(value) => {
                 let node = Node::new(NodeType::Hash { value }, t.location);
                 Ok(Some(node))
             }

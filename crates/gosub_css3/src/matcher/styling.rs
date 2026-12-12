@@ -11,7 +11,7 @@ use gosub_interface::css3;
 use gosub_interface::css3::{CssOrigin, CssPropertyMap};
 use gosub_interface::document::Document;
 use gosub_interface::interaction::InteractionSnapshot;
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_interface::style::ComputedStyle;
 use gosub_shared::node::NodeId;
 
@@ -25,7 +25,30 @@ use crate::stylesheet::{Combinator, CssSelector, CssSelectorPart, CssValue, Matc
 use crate::system::Css3System;
 use crate::tokenizer::NumberKind;
 
-// Matches a complete selector (all parts) against the given node(id).
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+/// Whether element `node_id` matches `selector`, with `:scope` standing for `scoping_root`: the
+/// element `querySelector()` and its kind are called on (DOM §4.2.6). With no scoping root
+/// `:scope` is `:root`, as it is in a stylesheet (Selectors L4 §8.4).
+pub fn match_selector_in_scope<C: HasDocument>(
+    document: &C::Document,
+    ix: &InteractionSnapshot,
+    node_id: NodeId,
+    selector: &CssSelector,
+    scoping_root: Option<NodeId>,
+) -> bool {
+    if document.node_type(node_id) != NodeType::ElementNode {
+        return false;
+    }
+    let scope = ScopeContext {
+        scoping_root,
+        ..ScopeContext::plain()
+    };
+    match_selector::<C>(document, ix, node_id, selector, None, scope, None).0
+}
+
+// Matches a complete selector (all parts) against the element `node_id`; the caller makes sure it
+// is an element.
 //
 // `pseudo` selects what we are matching against:
 //   * `None`           - match the element itself. Any selector containing a `::pseudo-element`
@@ -105,24 +128,77 @@ pub(crate) struct ScopeContext {
     /// The shadow root whose tree the sheet was parsed into, if any. `:host` needs it to find
     /// the host, `::slotted()` to find the slot.
     pub(crate) tree: Option<NodeId>,
+    /// The element `:scope` matches. `None` makes it `:root`.
+    pub(crate) scoping_root: Option<NodeId>,
 }
 
 impl ScopeContext {
-    /// An unscoped context, for matching the inner selector of `:not()`, `:host()` or
-    /// `::slotted()` - those arguments are plain compounds and cannot nest scope-crossing parts.
+    /// An unscoped context with no scoping root.
     pub(crate) fn plain() -> Self {
         Self {
             mode: ScopeMatch::Same,
             tree: None,
+            scoping_root: None,
         }
     }
+
+    /// The context for the inner selectors of `:not()`, `:is()`, `:has()`, `:host()`,
+    /// `::slotted()` and `of S`: unscoped, as those arguments cannot nest scope-crossing parts,
+    /// but `:scope` in them is still the same element.
+    fn inner(self) -> Self {
+        Self {
+            scoping_root: self.scoping_root,
+            ..Self::plain()
+        }
+    }
+}
+
+/// Whether `node` is in the HTML namespace. The documents here are always HTML documents, so
+/// such an element is matched by the HTML rules: type selectors and attribute names compare
+/// ASCII case-insensitively (HTML §4.16.2 "case-sensitivity of selectors").
+fn is_html_element<C: HasDocument>(doc: &C::Document, node: NodeId) -> bool {
+    doc.namespace(node) == Some(HTML_NAMESPACE)
+}
+
+/// Whether `name` has an ASCII capital letter.
+fn has_ascii_capital(name: &str) -> bool {
+    name.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+/// Whether `name` from a selector, ASCII-lowercased, is `actual`.
+fn eq_lowercased(actual: &str, name: &str) -> bool {
+    actual.len() == name.len()
+        && actual
+            .bytes()
+            .zip(name.bytes())
+            .all(|(a, n)| a == n.to_ascii_lowercase())
+}
+
+/// Class and ID selectors match ASCII case-insensitively in quirks mode (Selectors L4 §6.6, §6.7).
+fn in_quirks_mode<C: HasDocument>(doc: &C::Document) -> bool {
+    doc.quirks_mode() == QuirksMode::Quirks
+}
+
+/// The document's root element: an element whose parent is the Document node. The top of a
+/// detached subtree has no parent and is no root element.
+fn is_root<C: HasDocument>(doc: &C::Document, node: NodeId) -> bool {
+    doc.node_type(node) == NodeType::ElementNode
+        && doc
+            .parent(node)
+            .is_some_and(|p| doc.node_type(p) == NodeType::DocumentNode)
+}
+
+/// Whether `part` is a combinator between two compounds. The namespace combinator is not one: in
+/// `svg|rect` it joins the namespace to the type it qualifies, within one compound.
+fn ends_compound(part: &CssSelectorPart) -> bool {
+    matches!(part, CssSelectorPart::Combinator(combinator) if *combinator != Combinator::Namespace)
 }
 
 /// Which way a selector reaches, read from its *subject* - the rightmost compound, i.e. the
 /// thing the rule actually styles. `:host p` styles `p` inside the tree; `:host(.a)` styles the
 /// host; `::slotted(p)` styles a projected node.
 fn subject_reach(parts: &[CssSelectorPart]) -> ScopeMatch {
-    let subject = match parts.iter().rposition(|p| matches!(p, CssSelectorPart::Combinator(_))) {
+    let subject = match parts.iter().rposition(ends_compound) {
         Some(i) => &parts[i + 1..],
         None => parts,
     };
@@ -163,7 +239,7 @@ fn match_compound<C: HasDocument>(
     if let Some(inner) = inner {
         if !inner
             .iter()
-            .any(|compound| match_selector_parts::<C>(doc, ix, host, compound, None, ScopeContext::plain()))
+            .any(|compound| match_selector_parts::<C>(doc, ix, host, compound, None, scope.inner()))
         {
             return false;
         }
@@ -233,10 +309,13 @@ fn consume<'a, T>(this: &mut &'a [T]) -> Option<&'a T> {
 /// Whether `node` sits at an `An+B` position among the siblings an `:nth-*()` counts: element
 /// siblings only, of the node's own type for the `-of-type` pair, and matching `S` for `of S` -
 /// which the node itself must match too (Selectors L4 §14.4).
-fn match_nth<C: HasDocument>(doc: &C::Document, ix: &InteractionSnapshot, node: NodeId, nth: &NthSelector) -> bool {
-    let Some(parent) = doc.parent(node) else {
-        return false;
-    };
+fn match_nth<C: HasDocument>(
+    doc: &C::Document,
+    ix: &InteractionSnapshot,
+    node: NodeId,
+    nth: &NthSelector,
+    scope: ScopeContext,
+) -> bool {
     // An element's type is its local name and its namespace (Selectors L4 §5.1).
     let element_type = |id: NodeId| (doc.tag_name(id), doc.namespace(id));
     let own_type = element_type(node);
@@ -245,14 +324,16 @@ fn match_nth<C: HasDocument>(doc: &C::Document, ix: &InteractionSnapshot, node: 
             && (!nth.kind.of_type() || element_type(id) == own_type)
             && nth.of.as_ref().is_none_or(|of| {
                 of.iter()
-                    .any(|complex| match_selector_parts::<C>(doc, ix, id, complex, None, ScopeContext::plain()))
+                    .any(|complex| match_selector_parts::<C>(doc, ix, id, complex, None, scope))
             })
     };
     if !counts(node) {
         return false;
     }
 
-    let siblings = doc.children(parent);
+    // without a parent an element is the one element of its sibling list
+    let alone = [node];
+    let siblings = doc.parent(node).map_or(&alone[..], |parent| doc.children(parent));
     let Some(position) = siblings.iter().position(|&id| id == node) else {
         return false;
     };
@@ -272,14 +353,12 @@ fn match_relative<C: HasDocument>(
     ix: &InteractionSnapshot,
     anchor: NodeId,
     relative: &[CssSelectorPart],
+    scope: ScopeContext,
 ) -> bool {
     let Some((CssSelectorPart::Combinator(combinator), rest)) = relative.split_first() else {
         return false;
     };
-    let end = rest
-        .iter()
-        .position(|p| matches!(p, CssSelectorPart::Combinator(_)))
-        .unwrap_or(rest.len());
+    let end = rest.iter().position(ends_compound).unwrap_or(rest.len());
     let (compound, tail) = rest.split_at(end);
     if compound.is_empty() {
         return false;
@@ -287,8 +366,8 @@ fn match_relative<C: HasDocument>(
 
     let try_candidate = |candidate: NodeId| {
         doc.node_type(candidate) == NodeType::ElementNode
-            && match_selector_parts::<C>(doc, ix, candidate, compound, None, ScopeContext::plain())
-            && (tail.is_empty() || match_relative::<C>(doc, ix, candidate, tail))
+            && match_selector_parts::<C>(doc, ix, candidate, compound, None, scope)
+            && (tail.is_empty() || match_relative::<C>(doc, ix, candidate, tail, scope))
     };
 
     match combinator {
@@ -311,8 +390,8 @@ fn match_relative<C: HasDocument>(
                 later.any(try_candidate)
             }
         }
-        // Descendant, and the namespace and column combinators this engine has no tree for:
-        // search the subtree, depth first.
+        // Descendant, and the column combinator this engine has no tree for: search the
+        // subtree, depth first. A namespace combinator never leads, it sits inside a compound.
         _ => {
             let mut stack: Vec<NodeId> = doc.children(anchor).iter().rev().copied().collect();
             while let Some(node) = stack.pop() {
@@ -434,6 +513,11 @@ fn language_range_matches(range: &str, tag: &str) -> bool {
 }
 
 /// Returns true when the given node matches the part(s)
+///
+/// `node_id` has to be an element: only an element matches a selector. Every combinator moves on
+/// to elements alone, so the nodes it reaches from there are elements too - the Document node at
+/// the top of the chain and a shadow root are no parent element. An element with no parent is
+/// still one: the top of a detached subtree.
 fn match_selector_parts<C: HasDocument>(
     doc: &C::Document,
     ix: &InteractionSnapshot,
@@ -448,10 +532,6 @@ fn match_selector_parts<C: HasDocument>(
         let Some(current_id) = next_current_id else {
             return false;
         };
-
-        if doc.parent(current_id).is_none() {
-            return false;
-        }
 
         if !match_selector_part::<C>(
             part,
@@ -488,15 +568,15 @@ fn match_selector_part<C: HasDocument>(
         // tree - `:not()` takes a compound, and a compound never crosses a combinator.
         CssSelectorPart::Not(inner) => !inner
             .iter()
-            .any(|compound| match_selector_parts::<C>(doc, ix, current_id, compound, pseudo, ScopeContext::plain())),
-        CssSelectorPart::Nth(nth) => match_nth::<C>(doc, ix, current_id, nth),
+            .any(|compound| match_selector_parts::<C>(doc, ix, current_id, compound, pseudo, scope.inner())),
+        CssSelectorPart::Nth(nth) => match_nth::<C>(doc, ix, current_id, nth, scope.inner()),
         // `:is()` and `:where()` match when any argument does. Unlike `:not()`'s compounds, an
         // argument may be a complex selector (`:is(nav a)`); its rightmost compound is matched
         // against this element and its combinators walk the document from here, as the
         // argument would on its own (Selectors L4 §4.2).
         CssSelectorPart::Is(inner) | CssSelectorPart::Where(inner) => inner
             .iter()
-            .any(|complex| match_selector_parts::<C>(doc, ix, current_id, complex, pseudo, ScopeContext::plain())),
+            .any(|complex| match_selector_parts::<C>(doc, ix, current_id, complex, pseudo, scope.inner())),
         // `:has()` matches when some element, related to this one as its relative selector says,
         // matches it - a descendant, a child, the next sibling or a later one.
         //
@@ -505,10 +585,7 @@ fn match_selector_part<C: HasDocument>(
         // rest of this compound goes first instead: it is a conjunction, so asking it early
         // changes nothing but the cost.
         CssSelectorPart::Has(inner) => {
-            let start = parts
-                .iter()
-                .rposition(|p| matches!(p, CssSelectorPart::Combinator(_)))
-                .map_or(0, |i| i + 1);
+            let start = parts.iter().rposition(ends_compound).map_or(0, |i| i + 1);
             let others = &parts[start..];
             if !others.is_empty()
                 && !others.iter().any(|p| matches!(p, CssSelectorPart::Has(_)))
@@ -518,7 +595,7 @@ fn match_selector_part<C: HasDocument>(
             }
             inner
                 .iter()
-                .any(|relative| match_relative::<C>(doc, ix, current_id, relative))
+                .any(|relative| match_relative::<C>(doc, ix, current_id, relative, scope.inner()))
         }
         CssSelectorPart::Lang(ranges) => matches_lang::<C>(doc, current_id, ranges),
         // `:host` is only meaningful as the leftmost part, where `match_compound` handles it.
@@ -534,7 +611,7 @@ fn match_selector_part<C: HasDocument>(
             // argument is matched against this element and nothing is walked.
             if !inner
                 .iter()
-                .any(|compound| match_selector_parts::<C>(doc, ix, current_id, compound, None, ScopeContext::plain()))
+                .any(|compound| match_selector_parts::<C>(doc, ix, current_id, compound, None, scope.inner()))
             {
                 return false;
             }
@@ -544,19 +621,45 @@ fn match_selector_part<C: HasDocument>(
             true
         }
         CssSelectorPart::Type(name) => {
-            doc.node_type(current_id) == NodeType::ElementNode && doc.tag_name(current_id).is_some_and(|t| t == name)
+            doc.node_type(current_id) == NodeType::ElementNode
+                && doc.tag_name(current_id).is_some_and(|t| {
+                    // For an HTML element the selector is lowercased first, any other one
+                    // takes it as written (HTML §4.16.2). Asked in this order, the namespace is
+                    // looked up only when the selector has a capital.
+                    if t == name {
+                        !has_ascii_capital(name) || !is_html_element::<C>(doc, current_id)
+                    } else {
+                        eq_lowercased(t, name) && is_html_element::<C>(doc, current_id)
+                    }
+                })
         }
-        CssSelectorPart::Class(name) => doc.has_class(current_id, name),
+        CssSelectorPart::Class(name) => {
+            doc.has_class(current_id, name)
+                || (in_quirks_mode::<C>(doc)
+                    && doc
+                        .attribute(current_id, "class")
+                        .is_some_and(|classes| classes.split_ascii_whitespace().any(|c| c.eq_ignore_ascii_case(name))))
+        }
         CssSelectorPart::Id(name) => {
             doc.node_type(current_id) == NodeType::ElementNode
-                && doc.attribute(current_id, "id").is_some_and(|v| v == name)
+                && doc
+                    .attribute(current_id, "id")
+                    .is_some_and(|v| v == name || (in_quirks_mode::<C>(doc) && v.eq_ignore_ascii_case(name)))
         }
         CssSelectorPart::Attribute(attr) => {
             if doc.node_type(current_id) != NodeType::ElementNode {
                 return false;
             }
 
-            let Some(got_raw) = doc.attribute(current_id, &attr.name) else {
+            // An HTML element's attribute names are lowercase, and so is the name a selector
+            // asks it for, however it was written. Most are written lowercase, which spares
+            // the namespace lookup.
+            let name = if has_ascii_capital(&attr.name) && is_html_element::<C>(doc, current_id) {
+                attr.name.cow_to_ascii_lowercase()
+            } else {
+                std::borrow::Cow::Borrowed(attr.name.as_str())
+            };
+            let Some(got_raw) = doc.attribute(current_id, &name) else {
                 return false;
             };
 
@@ -611,7 +714,8 @@ fn match_selector_part<C: HasDocument>(
             "visited" => false,
             // Structural pseudo-classes count element siblings only (selectors-4 §14): the
             // whitespace text before the first tag of a pretty-printed list is not a child that
-            // `:first-child` should lose to.
+            // `:first-child` should lose to. An element without a parent counts as well, as the
+            // one element of its list.
             "first-child" => {
                 if let Some(parent_id) = doc.parent(current_id) {
                     doc.children(parent_id)
@@ -619,7 +723,7 @@ fn match_selector_part<C: HasDocument>(
                         .find(|&&id| doc.node_type(id) == NodeType::ElementNode)
                         .is_some_and(|&id| id == current_id)
                 } else {
-                    false
+                    true
                 }
             }
             "last-child" => {
@@ -629,7 +733,7 @@ fn match_selector_part<C: HasDocument>(
                         .rfind(|&&id| doc.node_type(id) == NodeType::ElementNode)
                         .is_some_and(|&id| id == current_id)
                 } else {
-                    false
+                    true
                 }
             }
             "first-of-type" => {
@@ -640,7 +744,7 @@ fn match_selector_part<C: HasDocument>(
                         .find(|&&id| doc.tag_name(id) == Some(tag))
                         .is_some_and(|&id| id == current_id)
                 } else {
-                    false
+                    doc.parent(current_id).is_none()
                 }
             }
             "last-of-type" => {
@@ -652,7 +756,7 @@ fn match_selector_part<C: HasDocument>(
                         .last()
                         .is_some_and(|&id| id == current_id)
                 } else {
-                    false
+                    doc.parent(current_id).is_none()
                 }
             }
             "only-child" => {
@@ -665,7 +769,7 @@ fn match_selector_part<C: HasDocument>(
                         .collect();
                     elem_siblings.len() == 1 && elem_siblings[0] == current_id
                 } else {
-                    false
+                    true
                 }
             }
             "only-of-type" => {
@@ -677,23 +781,21 @@ fn match_selector_part<C: HasDocument>(
                         .count()
                         == 1
                 } else {
-                    false
+                    doc.parent(current_id).is_none()
                 }
             }
-            // The document's root element (`<html>`): an element whose parent is absent or is
-            // the Document node. Checking `parent().is_none()` alone fails because `<html>`'s
-            // parent is the Document node, so `:root` would match nothing and
-            // `:root { --custom: … }` custom properties would never be collected.
+            // The document's root element (`<html>`): an element whose parent is the Document
+            // node. Checking `parent().is_none()` fails because `<html>`'s parent is the
+            // Document node, so `:root` would match nothing and `:root { --custom: ... }` custom
+            // properties would never be collected.
             //
             // The parent must be the Document *specifically*, not merely a non-element: a
             // shadow tree's top-level elements hang off a shadow root, which is not an element
             // either, and a shadow tree has no root element at all for `:root` to select.
-            "root" => {
-                doc.node_type(current_id) == NodeType::ElementNode
-                    && doc
-                        .parent(current_id)
-                        .is_none_or(|p| doc.node_type(p) == NodeType::DocumentNode)
-            }
+            "root" => is_root::<C>(doc, current_id),
+            "scope" => scope
+                .scoping_root
+                .map_or_else(|| is_root::<C>(doc, current_id), |root| root == current_id),
             "checked" => ix.is_checked::<C>(doc, current_id),
             "disabled" => doc.attribute(current_id, "disabled").is_some(),
             "enabled" => {
@@ -752,9 +854,14 @@ fn match_selector_part<C: HasDocument>(
                 false
             }
             Combinator::Child => {
+                // The parent has to be an element: `* > html` does not match, and neither does
+                // `* > p` for the top of a shadow tree.
                 let Some(parent_id) = doc.parent(current_id) else {
                     return false;
                 };
+                if doc.node_type(parent_id) != NodeType::ElementNode {
+                    return false;
+                }
 
                 let Some(last) = consume(parts) else {
                     return false;
@@ -839,7 +946,8 @@ fn match_selector_part<C: HasDocument>(
                     return false;
                 };
 
-                doc.namespace(current_id).is_some_and(|ns| ns == namespace)
+                // The empty namespace of `|p` is an element in none.
+                doc.namespace(current_id).unwrap_or("") == namespace
             }
             Combinator::Column => false,
         },
@@ -2286,6 +2394,9 @@ impl CssProperties {
         self.ancestors.as_ref()
     }
 }
+
+#[cfg(test)]
+mod selector_tests;
 
 #[cfg(test)]
 mod tests {
