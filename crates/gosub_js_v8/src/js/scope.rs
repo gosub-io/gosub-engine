@@ -170,16 +170,25 @@ impl<'s> V8Scope<'s> {
 
     /// `Reflect.set(object, key, value)`, which says when the assignment failed.
     /// `Object::Set` succeeds where sloppy-mode code would, which is not what `set` promises.
+    fn reflect_set(
+        &mut self,
+        object: Local<'s, v8::Object>,
+        key: Local<'s, v8::Value>,
+        value: Local<'s, v8::Value>,
+    ) -> JsResult<bool> {
+        let reflect_set = Local::new(&self.0, &self.state().reflect_set);
+        let receiver = v8::undefined(&self.0).into();
+        let done = self.check(reflect_set.call(&self.0, receiver, &[object.into(), key, value]))?;
+        Ok(done.boolean_value(&self.0))
+    }
+
     fn assign(
         &mut self,
         object: Local<'s, v8::Object>,
         key: Local<'s, v8::Value>,
         value: Local<'s, v8::Value>,
     ) -> JsResult<()> {
-        let reflect_set = Local::new(&self.0, &self.state().reflect_set);
-        let receiver = v8::undefined(&self.0).into();
-        let done = self.check(reflect_set.call(&self.0, receiver, &[object.into(), key, value]))?;
-        if done.boolean_value(&self.0) {
+        if self.reflect_set(object, key, value)? {
             return Ok(());
         }
         let key = key.to_rust_string_lossy(&self.0);
@@ -413,6 +422,11 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     fn set(&mut self, object: Local<'s, v8::Object>, key: &str, value: Local<'s, v8::Value>) -> JsResult<()> {
         let key = self.key(key)?;
         self.assign(object, key.into(), value)
+    }
+
+    fn try_set(&mut self, object: Local<'s, v8::Object>, key: &str, value: Local<'s, v8::Value>) -> JsResult<bool> {
+        let key = self.key(key)?;
+        self.reflect_set(object, key.into(), value)
     }
 
     fn get_index(&mut self, object: Local<'s, v8::Object>, index: u32) -> JsResult<Local<'s, v8::Value>> {

@@ -512,6 +512,18 @@ fn check_objects<R: Runtime>() {
         // `set` fails where strict code would throw
         let result = s.try_catch(|s| s.set(object, "fixed", one));
         assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("TypeError")));
+        // `try_set` says so instead, and fails only where a setter throws
+        assert!(matches!(s.try_set(object, "fixed", one), Ok(false)));
+        check!(s, "obj.fixed === 2");
+        assert!(matches!(s.try_set(object, "c", one), Ok(true)));
+        check!(s, "obj.c === 1");
+        assert!(matches!(s.try_set(object, "bad", one), Ok(false)), "a getter without a setter");
+        eval::<R>(
+            s,
+            "Object.defineProperty(obj, 'thrower', { set(v) { throw new RangeError('setter') } })",
+        );
+        let result = s.try_catch(|s| s.try_set(object, "thrower", one));
+        assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError")));
         // redefining a constant fails as Object.defineProperty does
         let result = s.try_catch(|s| s.define(object, "fixed", one, gosub_js::PropertyFlags::DEFAULT));
         assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("TypeError")));

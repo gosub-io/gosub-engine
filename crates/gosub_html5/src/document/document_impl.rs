@@ -53,6 +53,10 @@ pub struct DocumentImpl<C: HasDocument> {
     /// The errors the HTML parser reported building this document, for whoever wants to show
     /// them; see [`DocumentImpl::set_parse_errors`].
     parse_errors: Vec<ParseError>,
+    /// Bumped by every change to the tree, an attribute or the quirks mode, so a reader that
+    /// keeps a result (a live collection) can tell whether it still holds. See
+    /// [`DocumentImpl::changes`].
+    changes: u64,
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -85,6 +89,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             stylesheets: Vec::new(),
             pending_stylesheets: Vec::new(),
             parse_errors: Vec::new(),
+            changes: 0,
         };
         let root = NodeImpl::new_document(Location::default());
         doc.arena.register_node(root);
@@ -159,6 +164,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         }
         // Linked by hand above, so the options of a copied select join it here.
         self.refresh_options(root);
+        self.changed();
         root
     }
 
@@ -246,6 +252,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+        self.changed();
         let had = self.attribute(id, name).is_some();
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
@@ -259,6 +266,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        self.changed();
         let had = self.attribute(id, name).is_some();
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
@@ -290,6 +298,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn add_class(&mut self, id: NodeId, class: &str) {
+        self.changed();
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
@@ -332,6 +341,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_template_contents(&mut self, id: NodeId, fragment: NodeId) {
+        self.changed();
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
@@ -345,6 +355,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     // shadow trees
 
     fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit, location: Location) -> Option<NodeId> {
+        self.changed();
         // The eligibility half of the spec's "attach a shadow root"; failing it is the
         // NotSupportedError the caller is expected to recover from.
         let host_node = self.arena.node_ref(host)?;
@@ -459,6 +470,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        self.changed();
         self.quirks_mode = mode;
     }
 
@@ -949,12 +961,25 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         path
     }
 
+    /// How many changes the document has had: equal counts mean no tree, attribute or quirks
+    /// mode change in between. Text and comment data do not count.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+    }
+
     /// Fetch a node reference by id (internal - not in the Document trait)
     pub fn node_by_id(&self, node_id: NodeId) -> Option<&NodeImpl> {
         self.arena.node_ref(node_id)
     }
 
+    /// Counts as a change: the caller may change anything about the node.
     pub fn node_by_id_mut(&mut self, node_id: NodeId) -> Option<&mut NodeImpl> {
+        self.changed();
         self.arena.node_ref_mut(node_id)
     }
 
@@ -996,6 +1021,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         parent_id: NodeId,
         position: Option<usize>,
     ) -> Result<(), AttachError> {
+        self.changed();
         // Checked before anything moves: a missing node would otherwise be pushed into the
         // parent's children first and only then be found missing.
         if self.arena.node_ref(node_id).is_none() || self.arena.node_ref(parent_id).is_none() {
@@ -1125,6 +1151,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     }
 
     pub fn detach_node(&mut self, node_id: NodeId) {
+        self.changed();
         let Some(parent) = self.node_by_id(node_id).map(NodeImpl::parent_id) else {
             return;
         };
@@ -1158,6 +1185,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     /// each the root of its own detached tree, and the ids below `node_id` leave the document's
     /// registry.
     pub fn delete_node_by_id(&mut self, node_id: NodeId) {
+        self.changed();
         // The host and its shadow root each name the other, so deleting either clears the link
         // the other way round. Done here and not in `Document::remove` because this inherent
         // method is public.
@@ -2921,5 +2949,55 @@ mod tests {
         doc.set_comment_value(text, "not a comment");
         assert_eq!(doc.text_value(text), Some("text"));
         assert_eq!(doc.comment_value(text), None);
+    }
+
+    #[test]
+    fn every_tree_attribute_and_quirks_change_counts() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let text = doc.create_text("t", Location::default());
+        let mut last = doc.changes();
+        let mut changed = |doc: &DocumentImpl<Config>, what: &str| {
+            assert_ne!(doc.changes(), last, "{what}");
+            last = doc.changes();
+        };
+        doc.attach_node(p, root, None).unwrap();
+        changed(&doc, "attach");
+        doc.attach_node(text, p, None).unwrap();
+        changed(&doc, "attach text");
+        doc.set_attribute(p, "class", "a");
+        changed(&doc, "set attribute");
+        doc.add_class(p, "b");
+        changed(&doc, "add class");
+        doc.remove_attribute(p, "class");
+        changed(&doc, "remove attribute");
+        doc.set_quirks_mode(QuirksMode::Quirks);
+        changed(&doc, "quirks mode");
+        doc.detach_node(text);
+        changed(&doc, "detach");
+        doc.relocate_node(p, root);
+        changed(&doc, "relocate");
+        doc.delete_node_by_id(text);
+        changed(&doc, "delete");
+        doc.clone_node(p);
+        changed(&doc, "clone");
+        let template = doc.create_element("template", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        Document::set_template_contents(&mut doc, template, template);
+        changed(&doc, "template contents");
+        doc.attach_shadow_root(p, ShadowRootInit::new(ShadowRootMode::Open), Location::default())
+            .expect("a p takes a shadow root");
+        changed(&doc, "shadow root");
+        doc.node_by_id_mut(p);
+        changed(&doc, "node by id mut");
+
+        let before = doc.changes();
+        let text = doc.create_text("t", Location::default());
+        doc.set_text_value(text, "u");
+        assert_eq!(
+            doc.changes(),
+            before,
+            "making a node or changing text is no tree change"
+        );
     }
 }

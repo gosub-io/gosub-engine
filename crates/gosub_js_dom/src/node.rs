@@ -11,7 +11,7 @@ use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{node_of, read, throw_dom_error, wrap, wrap_opt, write};
+use crate::realm::{change, node_of, read, wrap, wrap_opt, write};
 use crate::tree::DomTree;
 
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
@@ -398,10 +398,8 @@ fn mutate<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     f: impl FnOnce(&mut dyn DomTree) -> Result<NodeId, MutationError>,
 ) -> JsResult<R::Object<'s>> {
-    match write::<R, _>(s, f)? {
-        Ok(id) => wrap::<R>(s, id),
-        Err(error) => Err(throw_dom_error::<R>(s, error)),
-    }
+    let id = change::<R, _>(s, f)?;
+    wrap::<R>(s, id)
 }
 
 /// `ChildNode.remove()`: takes the node out of its parent, if it has one.

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
-use gosub_html5::document::mutation::MutationError;
+use gosub_html5::document::mutation::{MutationError, Probe};
 use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
@@ -527,6 +527,9 @@ fn arguments_and_writes_are_checked_as_webidl_says() {
 struct Counting {
     doc: DocumentImpl<Config>,
     lists: std::cell::Cell<usize>,
+    /// A node the document is made to not hold: `has_node` denies it and `node_type` refuses
+    /// it, as a document that answers only for its own nodes would.
+    gone: Option<NodeId>,
 }
 
 impl Counting {
@@ -544,6 +547,11 @@ impl gosub_js_dom::DomTree for Counting {
         self.inner().root()
     }
     fn node_type(&self, id: NodeId) -> NodeType {
+        assert_ne!(
+            Some(id),
+            self.gone,
+            "node_type asked for a node the document does not hold"
+        );
         self.inner().node_type(id)
     }
     fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -581,7 +589,7 @@ impl gosub_js_dom::DomTree for Counting {
         self.inner().is_connected(id)
     }
     fn has_node(&self, id: NodeId) -> bool {
-        self.inner().has_node(id)
+        Some(id) != self.gone && self.inner().has_node(id)
     }
     fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
         self.inner_mut().pre_insert(node, parent, child)
@@ -594,6 +602,48 @@ impl gosub_js_dom::DomTree for Counting {
     }
     fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
         self.inner_mut().replace_all_with_text(parent, data);
+    }
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.inner().get_attribute(id, name)
+    }
+    fn attribute_names(&self, id: NodeId) -> Vec<String> {
+        self.inner().attribute_names(id)
+    }
+    fn has_attributes(&self, id: NodeId) -> bool {
+        self.inner().has_attributes(id)
+    }
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError> {
+        self.inner_mut().set_attribute(id, name, value)
+    }
+    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        self.inner_mut().remove_attribute(id, name);
+    }
+    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
+        self.inner_mut().toggle_attribute(id, name, force)
+    }
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
+        self.inner().tokens(id, attribute)
+    }
+    fn changes(&self) -> u64 {
+        self.inner().changes()
+    }
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError> {
+        self.inner_mut().add_tokens(id, attribute, tokens)
+    }
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError> {
+        self.inner_mut().remove_tokens(id, attribute, tokens)
+    }
+    fn toggle_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        token: Probe<'_>,
+        force: Option<bool>,
+    ) -> Result<bool, MutationError> {
+        self.inner_mut().toggle_token(id, attribute, token, force)
+    }
+    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
+        self.inner_mut().replace_token(id, attribute, old, new)
     }
     fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
         self.inner_mut().create_html_element(local_name)
@@ -623,6 +673,7 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
     let tree = Counting {
         doc: doc.into_inner(),
         lists: std::cell::Cell::new(0),
+        gone: None,
     };
     let (Some(a), Some(b)) = (tree.element_by_id("a"), tree.element_by_id("b")) else {
         panic!("no a or b");
@@ -630,6 +681,28 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
     assert_eq!(tree.next_element_sibling(a), Some(b));
     assert_eq!(tree.previous_element_sibling(b), Some(a));
     assert_eq!(tree.lists.get(), 0);
+}
+
+#[test]
+fn a_node_the_document_does_not_hold_is_not_asked_its_type() {
+    let Ok(doc) = Rc::try_unwrap(parse_impl("<body><p id=p></p></body>")) else {
+        panic!("document still shared");
+    };
+    let doc = doc.into_inner();
+    let Some(p) = doc.node_by_named_id("p") else {
+        panic!("no p");
+    };
+    let tree = Counting {
+        doc,
+        lists: std::cell::Cell::new(0),
+        gone: Some(p),
+    };
+    check_doc(
+        Rc::new(RefCell::new(tree)),
+        &[&format!(
+            "({THROWN})(() => document.body.firstChild) === 'not a DOMException: TypeError: the node is no longer in the document'"
+        )],
+    );
 }
 
 #[test]
@@ -676,14 +749,18 @@ fn mutations_land_in_the_document() {
     let doc = parse_impl("<body><p id=target></p></body>");
     check_doc(
         Rc::clone(&doc) as DocHandle,
-        &["const p = document.getElementById('target'); \
-           p.appendChild(document.createTextNode('hi')) instanceof Text && p.textContent === 'hi'"],
+        &[
+            "const p = document.getElementById('target'); \
+           p.appendChild(document.createTextNode('hi')) instanceof Text && p.textContent === 'hi'",
+            "p.setAttribute('data-x', '1') === undefined",
+        ],
     );
     let doc = doc.borrow();
     let Some(p) = doc.node_by_named_id("target") else {
         panic!("no p");
     };
     assert_eq!(doc.text_value(doc.children(p)[0]), Some("hi"));
+    assert_eq!(doc.attribute(p, "data-x"), Some("1"));
 }
 
 #[test]
@@ -986,4 +1063,241 @@ fn a_doctype_alone_can_be_replaced_by_the_element() {
             "document.documentElement === html && document.doctype === null",
         ],
     );
+}
+
+#[test]
+fn get_attribute_lower_cases_the_name_of_an_html_element_only() {
+    check(
+        "<body><div id=d data-X=1></div><svg id=s viewBox='0 0 1 1'></svg></body>",
+        &[
+            "const d = document.getElementById('d'), svg = document.getElementById('s'); \
+             d.getAttribute('DATA-x') === '1' && d.getAttribute('missing') === null",
+            "svg.getAttribute('viewBox') === '0 0 1 1' && svg.getAttribute('viewbox') === null",
+            "d.hasAttribute('Data-X') && !d.hasAttribute('nope') && d.hasAttributes()",
+            "(d.setAttribute('Title', 't'), d.getAttribute('title') === 't')",
+            "(svg.setAttribute('fooBar', 'b'), svg.getAttribute('fooBar') === 'b' && svg.getAttribute('foobar') === null)",
+            "!document.createElement('p').hasAttributes()",
+        ],
+    );
+}
+
+#[test]
+fn set_attribute_appends_a_new_name_and_keeps_the_place_of_an_old_one() {
+    check(
+        "<body><div id=d a=1 b=2></div></body>",
+        &[
+            "const d = document.getElementById('d'); \
+             (d.setAttribute('c', '3'), d.setAttribute('a', '4'), d.getAttributeNames().join() === 'id,a,b,c')",
+            "d.getAttribute('a') === '4'",
+            "(d.removeAttribute('a'), d.removeAttribute('missing'), d.getAttributeNames().join() === 'id,b,c')",
+            "Array.isArray(d.getAttributeNames()) && d.getAttributeNames() !== d.getAttributeNames()",
+            "(d.setAttribute('e', ''), d.getAttribute('e') === '' && d.hasAttribute('e'))",
+            "(d.setAttribute('n', null), d.getAttribute('n') === 'null')",
+        ],
+    );
+}
+
+#[test]
+fn an_invalid_attribute_name_throws_and_changes_nothing() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            "const d = document.getElementById('d'); true",
+            &format!("({THROWN})(() => d.setAttribute('', 'v')) === 'InvalidCharacterError 5'"),
+            &format!("({THROWN})(() => d.setAttribute('a b', 'v')) === 'InvalidCharacterError 5'"),
+            &format!("({THROWN})(() => d.setAttribute('a=b', 'v')) === 'InvalidCharacterError 5'"),
+            &format!("({THROWN})(() => d.toggleAttribute('a>b')) === 'InvalidCharacterError 5'"),
+            "d.getAttributeNames().join() === 'id'",
+            "(d.setAttribute('1-x', 'v'), d.getAttribute('1-x') === 'v')",
+            &format!("({THROWN})(() => d.setAttribute('x')).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
+#[test]
+fn toggle_attribute_adds_or_removes_unless_forced() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            "const d = document.getElementById('d'); d.toggleAttribute('hidden') === true && d.getAttribute('hidden') === ''",
+            "d.toggleAttribute('hidden', true) === true && d.hasAttribute('hidden')",
+            "d.toggleAttribute('HIDDEN') === false && !d.hasAttribute('hidden')",
+            "d.toggleAttribute('hidden', false) === false && !d.hasAttribute('hidden')",
+            "d.toggleAttribute('hidden', undefined) === true && d.toggleAttribute('hidden', 0) === false",
+        ],
+    );
+}
+
+#[test]
+fn id_and_class_name_reflect_their_attributes() {
+    check(
+        "<body><div id=d class='a b'></div><p></p></body>",
+        &[
+            "const d = document.getElementById('d'), p = document.body.lastChild; \
+             d.id === 'd' && d.className === 'a b' && p.id === '' && p.className === ''",
+            "(d.id = 'e', document.getElementById('d') === null && document.getElementById('e') === d)",
+            "d.getAttribute('id') === 'e'",
+            "(p.id = 'e', document.getElementById('e') === d)",
+            "(d.removeAttribute('id'), document.getElementById('e') === p && d.id === '')",
+            "(d.className = 'x', d.getAttribute('class') === 'x' && d.classList.contains('x'))",
+            "(p.className = '', p.getAttribute('class') === '')",
+        ],
+    );
+}
+
+#[test]
+fn class_list_is_one_live_list_per_element() {
+    check(
+        "<body><div id=d class=' a  b a '></div><p id=p></p></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             list === d.classList && list instanceof DOMTokenList && list !== document.getElementById('p').classList",
+            "list.length === 2 && list[0] === 'a' && list[1] === 'b' && list[2] === undefined",
+            "list.item(1) === 'b' && list.item(2) === null && list.value === ' a  b a ' && String(list) === ' a  b a '",
+            "[...list].join() === 'a,b' && list.contains('a') && !list.contains('c')",
+            "(d.setAttribute('class', 'z'), list.length === 1 && list[0] === 'z')",
+            "Object.keys(list).join() === '0'",
+            "typeof list.forEach === 'function' && list.entries().next().value.join() === '0,z'",
+        ],
+    );
+}
+
+#[test]
+fn class_list_changes_write_the_attribute_back() {
+    check(
+        "<body><div id=d class='a  b'></div><p id=p></p></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             (list.add('c', 'a', 'c'), d.className === 'a b c')",
+            "(list.remove('a', 'x'), d.className === 'b c')",
+            "list.toggle('b') === false && list.toggle('d') === true && d.className === 'c d'",
+            "list.toggle('c', true) === true && list.toggle('e', false) === false && d.className === 'c d'",
+            "list.replace('x', 'y') === false && list.replace('c', 'y') === true && d.className === 'y d'",
+            "list.replace('y', 'd') === true && d.className === 'd'",
+            "list.toggle('u', undefined) === true && list.toggle('u', undefined) === false && d.className === 'd'",
+            "(list.value = ' q  r ', d.getAttribute('class') === ' q  r ' && list.length === 2)",
+            "(d.classList = 's t', d.className === 's t' && d.classList === list)",
+            "const p = document.getElementById('p'); (p.classList.remove('a'), p.classList.toggle('a', false), !p.hasAttribute('class'))",
+            "(p.classList.add(), !p.hasAttribute('class'))",
+        ],
+    );
+}
+
+#[test]
+fn the_value_setter_called_without_a_value_sets_undefined() {
+    check(
+        "<body><div id=d class=a></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             (Object.getOwnPropertyDescriptor(DOMTokenList.prototype, 'value').set.call(list), d.className === 'undefined')",
+            "(Object.getOwnPropertyDescriptor(Element.prototype, 'classList').set.call(d), d.className === 'undefined')",
+        ],
+    );
+}
+
+/// `[PutForwards=value]`: assigning to `classList` reads `classList` and sets its `value`,
+/// both through what a script put there, and passes the value on unconverted.
+#[test]
+fn class_list_assignment_goes_through_the_lists_value() {
+    check(
+        "<body><div id=d class=a></div><p id=p class=b></p></body>",
+        &[
+            "const d = document.getElementById('d'), p = document.getElementById('p'); let seen; \
+             Object.defineProperty(d.classList, 'value', { set(v) { seen = v; } }); \
+             (d.classList = 5, seen === 5 && d.className === 'a')",
+            "Object.defineProperty(p.classList, 'value', { get() { return 'b'; }, configurable: true }); \
+             (p.classList = 'v', p.className === 'b')",
+            &format!("({THROWN})(() => {{ 'use strict'; p.classList = 'v'; }}) === 'none'"),
+            "(delete p.classList.value, true)",
+            "(p.classList = { toString() { return 'w'; } }, p.className === 'w')",
+            "const pl = p.classList; Object.defineProperty(Element.prototype, 'classList', { get() { return pl; } }); \
+             (d.classList = 'z', p.className === 'z' && d.className === 'a')",
+            "Object.defineProperty(Element.prototype, 'classList', { get() { return 1; } }); true",
+            &format!("({THROWN})(() => {{ d.classList = 'y'; }}).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
+#[test]
+fn a_bad_token_throws_before_anything_changes() {
+    check(
+        "<body><div id=d class=a></div></body>",
+        &[
+            "const list = document.getElementById('d').classList; true",
+            &format!("({THROWN})(() => list.add('b', '')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => list.add('b', 'c d')) === 'InvalidCharacterError 5'"),
+            &format!("({THROWN})(() => list.remove('a', '')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => list.toggle('a b')) === 'InvalidCharacterError 5'"),
+            &format!("({THROWN})(() => list.replace('a b', '')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => list.replace('a', 'b\\tc')) === 'InvalidCharacterError 5'"),
+            "list.value === 'a'",
+            &format!("({THROWN})(() => list.supports('a')).startsWith('not a DOMException: TypeError')"),
+            &format!("({THROWN})(() => list.toggle()).startsWith('not a DOMException: TypeError')"),
+            &format!("({THROWN})(() => DOMTokenList.prototype.add.call({{}}, 'a')).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
+#[test]
+fn a_name_or_token_that_is_not_text_matches_nothing_stored() {
+    check(
+        "<body><div id=d data-\u{fffd}=v class='\u{fffd} k'></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
+            "!list.contains('\\ud800') && list.contains('\\ufffd')",
+            "(list.remove('\\ud800'), d.className === '\\ufffd k')",
+            "list.replace('\\ud800', 'x') === false && d.className === '\\ufffd k'",
+            "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd,class')",
+            "list.toggle('\\ud800', false) === false && d.className === '\\ufffd k'",
+            "list.toggle('\\ud800') === true && d.className === '\\ufffd k'",
+            "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
+            "d.toggleAttribute('data-\\ud800') === true && d.getAttributeNames().join() === 'id,data-\\ufffd,class' && d.getAttribute('data-\\ufffd') === 'v'",
+        ],
+    );
+}
+
+#[test]
+fn an_id_set_on_a_detached_element_is_found_once_it_is_inserted() {
+    check(
+        "<body><p id=x></p></body>",
+        &[
+            "const e = document.createElement('div'); (e.id = 'y', document.getElementById('y') === null)",
+            "(document.body.appendChild(e), document.getElementById('y') === e)",
+            "(e.id = 'x', document.getElementById('x') === document.body.firstChild)",
+            "(document.body.insertBefore(e, document.body.firstChild), document.getElementById('x') === e)",
+        ],
+    );
+}
+
+#[test]
+fn class_list_works_on_svg_and_on_a_removed_element() {
+    check(
+        "<body><svg id=s class=a></svg><div id=d class=b></div></body>",
+        &[
+            "const svg = document.getElementById('s'), d = document.getElementById('d'), list = d.classList; \
+             (svg.classList.add('c'), svg.getAttribute('class') === 'a c' && svg.classList[1] === 'c')",
+            "(d.remove(), list.add('z'), d.className === 'b z' && d.classList === list)",
+        ],
+    );
+}
+
+/// An index loop that only reads a token list splits the attribute once, not once per
+/// `length` and `[i]`.
+#[test]
+fn an_index_loop_over_a_token_list_is_linear() {
+    let classes: Vec<String> = (0..5000).map(|n| format!("c{n}")).collect();
+    let html = format!("<body><p id=p class='{}'></p></body>", classes.join(" "));
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const list = document.getElementById('p').classList; true",
+            "(() => { let n = 0; for (let i = 0; i < list.length; i++) if (list[i] && list.item(i)) n++; return n; })() === 5000",
+            "(list.add('x'), list.length === 5001 && list[5000] === 'x')",
+            "(document.getElementById('p').className = 'a b', list.length === 2 && list[1] === 'b')",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
 }

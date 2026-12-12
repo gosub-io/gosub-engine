@@ -243,6 +243,9 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn set(&mut self, _: Handle, _: &str, _: Handle) -> JsResult<()> {
         unused!()
     }
+    fn try_set(&mut self, _: Handle, _: &str, _: Handle) -> JsResult<bool> {
+        unused!()
+    }
     fn get_index(&mut self, _: Handle, _: u32) -> JsResult<Handle> {
         unused!()
     }
