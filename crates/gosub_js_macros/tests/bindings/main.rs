@@ -14,8 +14,8 @@ use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 
 use gosub_js::{
-    class_info, Class, Constant, Constructor, ErrorKind, Intrinsic, JsResult, Member, MemberFlags, Namespace, NativeFn,
-    Runtime, Scope, Traced,
+    class_info, Class, Constant, Constructor, Embeds, ErrorKind, Intrinsic, JsResult, Member, MemberFlags, Namespace,
+    NativeFn, Runtime, Scope, Traced,
 };
 use gosub_js_macros::{interface, namespace, Trace};
 
@@ -59,6 +59,104 @@ impl Node {
     #[operation]
     fn has_attributes<R: Runtime>(this: &NodeData<R>) -> bool {
         !this.attributes.borrow().is_empty()
+    }
+}
+
+/// What a `Gadget` carries; a `Widget`'s data holds it.
+#[derive(Trace)]
+pub struct GadgetData<R: Runtime> {
+    clicks: Cell<u32>,
+    /// What `keep` was last given.
+    kept: Pin<Box<Traced<R>>>,
+}
+
+impl<R: Runtime> GadgetData<R> {
+    fn new() -> Self {
+        Self {
+            clicks: Cell::new(0),
+            kept: Traced::boxed(),
+        }
+    }
+}
+
+#[derive(Trace)]
+pub struct WidgetData<R: Runtime> {
+    label: String,
+    gadget: GadgetData<R>,
+}
+
+impl<R: Runtime> WidgetData<R> {
+    fn new(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            gadget: GadgetData::new(),
+        }
+    }
+}
+
+impl<R: Runtime> Embeds<GadgetData<R>> for WidgetData<R> {
+    fn parent_data(&self) -> &GadgetData<R> {
+        &self.gadget
+    }
+}
+
+pub struct Gadget;
+pub struct Widget;
+pub struct Gizmo;
+pub struct Doohickey;
+
+#[interface(data = GadgetData<R>)]
+impl Gadget {
+    #[constructor]
+    fn constructor<R: Runtime>() -> GadgetData<R> {
+        GadgetData::new()
+    }
+
+    #[operation]
+    fn click<R: Runtime>(this: &GadgetData<R>) -> u32 {
+        this.clicks.set(this.clicks.get() + 1);
+        this.clicks.get()
+    }
+
+    #[operation]
+    fn keep<'s, R: Runtime>(this: &GadgetData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) {
+        s.store(this.kept.as_ref(), Some(value));
+    }
+
+    #[attribute(readonly)]
+    fn kept<'s, R: Runtime>(this: &GadgetData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.load(this.kept.as_ref()).unwrap_or_else(|| s.undefined())
+    }
+}
+
+// interface Widget : Gadget, with data of its own that holds Gadget's
+#[interface(extends = Gadget, data = WidgetData<R>)]
+impl Widget {
+    #[constructor]
+    fn constructor<R: Runtime>(label: String) -> WidgetData<R> {
+        WidgetData::new(&label)
+    }
+
+    #[attribute(readonly)]
+    fn label<R: Runtime>(this: &WidgetData<R>) -> String {
+        this.label.clone()
+    }
+}
+
+// below Widget, with its data, once implied and once named
+#[interface(extends = Widget)]
+impl Gizmo {
+    #[constructor]
+    fn constructor<R: Runtime>(label: String) -> WidgetData<R> {
+        WidgetData::new(&label)
+    }
+}
+
+#[interface(extends = Gizmo, data = WidgetData<R>)]
+impl Doohickey {
+    #[constructor]
+    fn constructor<R: Runtime>(label: String) -> WidgetData<R> {
+        WidgetData::new(&label)
     }
 }
 
@@ -643,6 +741,35 @@ fn an_interface_can_be_its_own_data() {
         s.call_native(increment, counter, &[Val::Num(5.0)], false),
         Ok(Val::Num(6.0))
     ));
+}
+
+#[test]
+fn a_child_with_data_that_holds_the_parents() {
+    let gadget = class_info::<Stub, Gadget>();
+    let widget = class_info::<Stub, Widget>();
+    assert!(widget.parent.is_some_and(|parent| parent().name == "Gadget"));
+    assert_ne!(widget.data, gadget.data);
+    assert!(widget.upcast.is_some());
+
+    let mut s = StubScope::new();
+    let w = s.instance::<Widget>(WidgetData::new("w"));
+    let g = s.instance::<Gadget>(GadgetData::new());
+    let d = s.instance::<Doohickey>(WidgetData::new("d"));
+    let (_, click, _) = operation(<Gadget as Class<Stub>>::MEMBERS, "click");
+    let (label, _, _) = attribute(<Widget as Class<Stub>>::MEMBERS, "label");
+
+    // the parent's member works on the child, on the part of its data that is the parent's
+    assert!(matches!(s.call_native(click, w, &[], false), Ok(Val::Num(1.0))));
+    assert!(matches!(s.call_native(click, w, &[], false), Ok(Val::Num(2.0))));
+    assert!(matches!(s.call_native(click, g, &[], false), Ok(Val::Num(1.0))));
+    assert_eq!(s.call_text(label, w, &[], false), "w");
+    assert!(s.unwrap::<Widget>(w).is_some_and(|data| data.gadget.clicks.get() == 2));
+    assert!(matches!(s.call_native(click, d, &[], false), Ok(Val::Num(1.0))));
+    assert_eq!(s.call_text(label, d, &[], false), "d");
+
+    // a parent instance has no child's data
+    assert!(s.call_native(label, g, &[], false).is_err());
+    assert_eq!(s.error_message(), Some("Illegal invocation"));
 }
 
 #[test]

@@ -533,11 +533,19 @@ impl<'s> Scope<'s, Stub> for StubScope {
             return None;
         };
         let object = self.objects.get(i)?;
+        let mut data: &'static dyn Any = object.data?;
         let mut class = object.class;
         while let Some(info) = class.map(|f| f()) {
             if info.id == TypeId::of::<C>() {
-                let data: &'static dyn Any = object.data?;
                 return data.downcast_ref::<C::Data>();
+            }
+            // up to the parent's part of the data, where it differs
+            let parent_data = info.parent.map(|parent| parent().data);
+            if let Some(upcast) = info
+                .upcast
+                .filter(|_| parent_data.is_some_and(|parent| parent != info.data))
+            {
+                data = upcast(data)?;
             }
             class = info.parent;
         }

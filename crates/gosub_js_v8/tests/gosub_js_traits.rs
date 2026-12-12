@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gosub_js::{
-    class_info, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Ended, ErrorKind, FromJs,
-    IndexedProps, IntoJs, Intrinsic, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn, ObjectClass,
-    ProcessOptions, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace,
-    Traced, TracedList, TracedMap, ValueKind, WellKnownSymbol,
+    class_info, upcast, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Embeds, Ended, ErrorKind,
+    FromJs, IndexedProps, IntoJs, Intrinsic, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn,
+    ObjectClass, ProcessOptions, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator,
+    Thrown, Trace, Traced, TracedList, TracedMap, ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -1631,7 +1631,7 @@ impl<R: Runtime> Class<R> for Torn {
     const INTRINSIC_PARENT: Option<Intrinsic> = Some(Intrinsic::Error);
 }
 
-/// Claims `Base` as its parent but carries other data: refused at setup.
+/// Claims `Base` as its parent but carries other data, with no `UPCAST`: refused at setup.
 struct Mismatched;
 
 impl<R: Runtime> Class<R> for Mismatched {
@@ -2018,7 +2018,7 @@ fn check_classes<R: Runtime>() {
             assert!(message.contains("Illegal invocation"), "{code}: {message}");
         }
 
-        // a class whose data is not its parent's is refused at setup
+        // a class whose data is not its parent's, and does not say it holds it, is refused at setup
         let result = s.try_catch(|s| s.new_instance::<Mismatched>(Pt { x: 0.0, y: 0.0 }));
         assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("TypeError")));
         assert!(s.try_catch(|s| s.constructor::<Mismatched>()).is_err());
@@ -3150,6 +3150,227 @@ fn check_derived_trace<R: Runtime + Collect>() {
     });
 }
 
+/// What an event target carries: the parent's data in the classes below.
+#[derive(Trace)]
+struct TargetData<R: Runtime> {
+    #[trace(skip)]
+    hits: Cell<u32>,
+    slot: Pin<Box<Traced<R>>>,
+}
+
+impl<R: Runtime> TargetData<R> {
+    fn new() -> Self {
+        Self {
+            hits: Cell::new(0),
+            slot: Traced::boxed(),
+        }
+    }
+}
+
+/// Holds `TargetData`, the way a node's data holds its event target's.
+#[derive(Trace)]
+struct Tagged<R: Runtime> {
+    #[trace(skip)]
+    tag: u32,
+    target: TargetData<R>,
+}
+
+impl<R: Runtime> Embeds<TargetData<R>> for Tagged<R> {
+    fn parent_data(&self) -> &TargetData<R> {
+        &self.target
+    }
+}
+
+/// Holds `Tagged`: a second change of data down one chain.
+#[derive(Trace)]
+struct Wrapped<R: Runtime> {
+    #[trace(skip)]
+    _first: u64,
+    tagged: Tagged<R>,
+}
+
+impl<R: Runtime> Embeds<Tagged<R>> for Wrapped<R> {
+    fn parent_data(&self) -> &Tagged<R> {
+        &self.tagged
+    }
+}
+
+fn hit<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this_as::<R, Listener>(s, args)?;
+    data.hits.set(data.hits.get() + 1);
+    Ok(s.number(f64::from(data.hits.get())))
+}
+
+fn tag<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this_as::<R, TaggedTarget>(s, args)?;
+    Ok(s.number(f64::from(data.tag)))
+}
+
+struct Listener;
+
+impl<R: Runtime> Class<R> for Listener {
+    type Data = TargetData<R>;
+    const NAME: &'static str = "Listener";
+    const MEMBERS: &'static [Member<R>] = &[Member::operation("hit", 0, hit::<R>)];
+}
+
+/// Extends `Listener` with data that holds `Listener`'s.
+struct TaggedTarget;
+
+impl<R: Runtime> Class<R> for TaggedTarget {
+    type Data = Tagged<R>;
+    const NAME: &'static str = "TaggedTarget";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, Listener>);
+    const UPCAST: Option<gosub_js::Upcast> = Some(upcast::<R, TaggedTarget, Listener>);
+    const MEMBERS: &'static [Member<R>] = &[Member::readonly_attribute("tag", tag::<R>)];
+}
+
+/// Below `TaggedTarget`, with its data.
+struct SubTagged;
+
+impl<R: Runtime> Class<R> for SubTagged {
+    type Data = Tagged<R>;
+    const NAME: &'static str = "SubTagged";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, TaggedTarget>);
+}
+
+/// Below `SubTagged`, with data that holds `Tagged`.
+struct WrappedTarget;
+
+impl<R: Runtime> Class<R> for WrappedTarget {
+    type Data = Wrapped<R>;
+    const NAME: &'static str = "WrappedTarget";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, SubTagged>);
+    const UPCAST: Option<gosub_js::Upcast> = Some(upcast::<R, WrappedTarget, SubTagged>);
+}
+
+/// Claims to hold `TaggedTarget`'s data, but its `UPCAST` leads elsewhere: accepted at setup,
+/// as nothing can tell before there is an instance.
+struct Misled;
+
+impl<R: Runtime> Class<R> for Misled {
+    type Data = Wrapped<R>;
+    const NAME: &'static str = "Misled";
+    const PARENT: Option<fn() -> gosub_js::ClassInfo<R>> = Some(class_info::<R, TaggedTarget>);
+    const UPCAST: Option<gosub_js::Upcast> = Some(upcast::<R, Listener, Listener>);
+}
+
+/// A class whose data holds its parent's: each class of the chain unwraps to its own part of
+/// the instance's data, the parent's members work on it, and a slot in that part is traced.
+fn check_embedded_data<R: Runtime + Collect>() {
+    realm::<R>().enter(|s| {
+        for (name, constructor) in [
+            ("Listener", s.constructor::<Listener>().unwrap()),
+            ("TaggedTarget", s.constructor::<TaggedTarget>().unwrap()),
+            ("SubTagged", s.constructor::<SubTagged>().unwrap()),
+            ("WrappedTarget", s.constructor::<WrappedTarget>().unwrap()),
+        ] {
+            put::<R>(s, name, constructor.into());
+        }
+        install::<R>(s, "isTarget", 1, is::<R, Listener>);
+        install::<R>(s, "isTagged", 1, is::<R, TaggedTarget>);
+        install::<R>(s, "isSubTagged", 1, is::<R, SubTagged>);
+        install::<R>(s, "isWrapped", 1, is::<R, WrappedTarget>);
+
+        let tagged = s
+            .new_instance::<TaggedTarget>(Tagged {
+                tag: 7,
+                target: TargetData::new(),
+            })
+            .unwrap();
+        let sub = s
+            .new_instance::<SubTagged>(Tagged {
+                tag: 8,
+                target: TargetData::new(),
+            })
+            .unwrap();
+        let wrapped = s
+            .new_instance::<WrappedTarget>(Wrapped {
+                _first: 1,
+                tagged: Tagged {
+                    tag: 9,
+                    target: TargetData::new(),
+                },
+            })
+            .unwrap();
+        let target = s.new_instance::<Listener>(TargetData::new()).unwrap();
+        put::<R>(s, "tagged", tagged.into());
+        put::<R>(s, "sub", sub.into());
+        put::<R>(s, "wrapped", wrapped.into());
+        put::<R>(s, "target", target.into());
+
+        // the parent's member finds its part of the data, the class's its own
+        check!(
+            s,
+            "tagged.hit() === 1 && tagged.hit() === 2 && tagged.tag === 7",
+            "sub.hit() === 1 && sub.tag === 8 && wrapped.hit() === 1 && wrapped.tag === 9",
+            "target.hit() === 1 && target.tag === undefined",
+            "tagged instanceof Listener && wrapped instanceof TaggedTarget && wrapped instanceof SubTagged",
+            "isTarget(tagged) && isTagged(tagged) && !isSubTagged(tagged) && !isWrapped(tagged)",
+            "isTarget(sub) && isTagged(sub) && isSubTagged(sub) && !isWrapped(sub)",
+            "isTarget(wrapped) && isTagged(wrapped) && isSubTagged(wrapped) && isWrapped(wrapped)",
+            "isTarget(target) && !isTagged(target)",
+        );
+        // and a parent instance has no child's part
+        let message = thrown::<R>(
+            s,
+            "Object.getOwnPropertyDescriptor(TaggedTarget.prototype, 'tag').get.call(target)",
+        );
+        assert!(message.contains("Illegal invocation"), "{message}");
+
+        // each class reaches the part of the one instance's data that is its own
+        let own = s.unwrap::<WrappedTarget>(wrapped).unwrap();
+        let tagged_part = s.unwrap::<SubTagged>(wrapped).unwrap();
+        assert!(std::ptr::eq(tagged_part, &own.tagged));
+        assert!(std::ptr::eq(s.unwrap::<TaggedTarget>(wrapped).unwrap(), &own.tagged));
+        assert!(std::ptr::eq(s.unwrap::<Listener>(wrapped).unwrap(), &own.tagged.target));
+        let own = s.unwrap::<SubTagged>(sub).unwrap();
+        assert!(std::ptr::eq(s.unwrap::<Listener>(sub).unwrap(), &own.target));
+        assert_eq!(own.target.hits.get(), 1);
+        assert!(s.unwrap::<TaggedTarget>(target).is_none());
+
+        // an UPCAST that leads elsewhere: the parent's part is not found, never cast to
+        let misled = s
+            .new_instance::<Misled>(Wrapped {
+                _first: 2,
+                tagged: Tagged {
+                    tag: 10,
+                    target: TargetData::new(),
+                },
+            })
+            .unwrap();
+        assert!(s.unwrap::<Misled>(misled).is_some());
+        assert!(s.unwrap::<TaggedTarget>(misled).is_none());
+        assert!(s.unwrap::<Listener>(misled).is_none());
+        put::<R>(s, "misled", misled.into());
+        check!(
+            s,
+            "misled instanceof TaggedTarget && !isTagged(misled) && !isTarget(misled)"
+        );
+        for code in ["misled.tag", "misled.hit()"] {
+            let message = thrown::<R>(s, code);
+            assert!(message.contains("Illegal invocation"), "{code}: {message}");
+        }
+
+        // a slot in the parent's part is reported with the rest of the data
+        let part = s.unwrap::<Listener>(wrapped).unwrap();
+        s.nested(|s| {
+            let value = eval::<R>(
+                s,
+                "globalThis.weak = new WeakRef(globalThis.kept = { n: 3 }); delete globalThis.kept; weak.deref()",
+            );
+            s.store(part.slot.as_ref(), Some(value));
+        });
+        s.run_jobs().unwrap();
+        R::collect(s);
+        R::collect(s);
+        check!(s, "weak.deref() !== undefined");
+        let value = s.load(part.slot.as_ref()).unwrap();
+        put::<R>(s, "value", value);
+        check!(s, "value.n === 3");
+    });
+}
+
 fn check_traced_changes<R: Runtime + Collect>() {
     realm::<R>().enter(|s| {
         install::<R>(s, "makeTarget", 0, make_target::<R>);
@@ -4053,6 +4274,11 @@ fn nested_scope_handles() {
 #[test]
 fn classes() {
     check_classes::<V8>();
+}
+
+#[test]
+fn embedded_parent_data() {
+    check_embedded_data::<V8>();
 }
 
 #[test]
