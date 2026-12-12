@@ -17,11 +17,12 @@ use crate::matcher::styling::{
 use crate::property_registry::PropertyRegistry;
 use crate::stylesheet::{reduce_function, CssDeclaration, CssSelectorPart, CssStylesheet, CssValue, Specificity};
 use crate::{load_default_useragent_stylesheet, load_quirks_useragent_stylesheet, Css3};
+use cow_utils::CowUtils as _;
 use gosub_interface::config::HasDocument;
 use gosub_interface::css3::{CssOrigin, CssPropertyMap, CssSystem, HoverFingerprints};
 use gosub_interface::document::Document;
 use gosub_interface::interaction::InteractionSnapshot;
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_shared::config::ParserConfig;
 use gosub_shared::errors::CssResult;
 use gosub_shared::node::NodeId;
@@ -333,7 +334,9 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
     // the sheets say. That used to work because the presentational attributes were applied to
     // the computed style after the cascade had run, so an element with no map at all still got
     // them.
-    let matches_rules = pseudo.is_some() || !node_is_unrenderable::<C>(doc, id);
+    // Only an element matches a selector; the matcher takes that as given.
+    let matches_rules =
+        doc.node_type(id) == NodeType::ElementNode && (pseudo.is_some() || !node_is_unrenderable::<C>(doc, id));
     if !matches_rules && hint_sheet.is_none() {
         return None;
     }
@@ -349,6 +352,7 @@ fn compute_properties<C: HasDocument<CssSystem = Css3System>>(
         tag: doc.tag_name(id),
         attributes: doc.attributes(id),
         pseudo,
+        quirks: doc.quirks_mode() == QuirksMode::Quirks,
     };
     // The `style` attribute, parsed as a one-rule stylesheet so it can join the cascade as a
     // rule like any other. Declared before `matched` so it outlives the borrows taken of it.
@@ -1000,6 +1004,8 @@ fn hover_fingerprints_impl(sheets: &[CssStylesheet]) -> HoverFingerprints {
 /// `:is(:hover)` borrows the outer compound's names; a compound further left in the argument
 /// sits on another element and cannot.
 fn fingerprint_complex(parts: &[CssSelectorPart], outer: &[&CssSelectorPart], fp: &mut HoverFingerprints) -> bool {
+    // Split at the namespace combinator too: in `svg|a:hover` the part before it is the
+    // namespace, held as a type, and is no name of the hovered element.
     let mut compounds = parts.split(|p| matches!(p, CssSelectorPart::Combinator(_))).peekable();
     while let Some(compound) = compounds.next() {
         let rightmost = compounds.peek().is_none();
@@ -1051,7 +1057,11 @@ fn record_hover_compound<'a>(
     let mut specific = false;
     for part in compound {
         match part {
+            // `DIV:hover` matches an HTML `div`, and the fingerprint is looked up by the
+            // element's own name, so the lowercased name goes in too. As written it is still
+            // needed for an SVG `foreignObject`.
             CssSelectorPart::Type(t) => {
+                fp.types.insert(t.cow_to_ascii_lowercase().into());
                 fp.types.insert(t.as_str().into());
                 specific = true;
             }
@@ -1199,6 +1209,7 @@ fn sheet_scope_for<C: HasDocument>(
         return Some(ScopeContext {
             mode: ScopeMatch::Same,
             tree: sheet.scope,
+            scoping_root: None,
         });
     }
 
@@ -1211,6 +1222,7 @@ fn sheet_scope_for<C: HasDocument>(
         return Some(ScopeContext {
             mode: ScopeMatch::Host,
             tree: Some(tree),
+            scoping_root: None,
         });
     }
     // A slottable is a direct child of the host. Whether it was actually assigned is left to
@@ -1219,6 +1231,7 @@ fn sheet_scope_for<C: HasDocument>(
         return Some(ScopeContext {
             mode: ScopeMatch::Slotted,
             tree: Some(tree),
+            scoping_root: None,
         });
     }
     None
@@ -1609,6 +1622,19 @@ mod tests {
 
         let fp = fingerprints("li:not(.x:hover) { color: red }");
         assert!(fp.classes.contains("x") && !fp.has_universal);
+    }
+
+    /// A type is looked up by the element's own name: lowercase for an HTML element, which
+    /// `DIV:hover` matches, and as written for an SVG one.
+    #[test]
+    fn hover_types_are_fingerprinted_lowercased_and_as_written() {
+        let fp = fingerprints("DIV:hover, foreignObject:hover { color: red }");
+        assert!(!fp.has_universal);
+        assert!(fp.types.contains("div"));
+        assert!(fp.types.contains("foreignObject"));
+
+        let fp = fingerprints(":HOVER { color: red }");
+        assert!(fp.has_universal, "a pseudo-class name is case-insensitive");
     }
 
     /// With nothing to narrow it, a nested `:hover` makes every node sensitive - including one

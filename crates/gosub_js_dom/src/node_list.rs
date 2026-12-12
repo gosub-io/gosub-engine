@@ -1,4 +1,5 @@
-//! `NodeList` (DOM 4.2.10.1): a live list of a node's children.
+//! `NodeList` (DOM 4.2.10.1): a live list of a node's children (`childNodes`), or a static one
+//! (`querySelectorAll`).
 //!
 //! Written without `#[interface]`, which has no indexed properties: `list[0]` is a WebIDL
 //! indexed property getter.
@@ -9,16 +10,30 @@ use gosub_shared::node::NodeId;
 
 use crate::realm::{read, wrap, wrap_opt};
 
-/// Whose children the list shows. Holds a node id, not the nodes: the list is live.
+/// What the list shows: a node's children, read from the document on each access, or the
+/// nodes it was made with.
 #[derive(Trace)]
 pub struct NodeListData {
     #[trace(skip)]
-    parent: NodeId,
+    nodes: Nodes,
+}
+
+enum Nodes {
+    ChildrenOf(NodeId),
+    Fixed(Vec<NodeId>),
 }
 
 impl NodeListData {
     pub(crate) fn children_of(parent: NodeId) -> Self {
-        Self { parent }
+        Self {
+            nodes: Nodes::ChildrenOf(parent),
+        }
+    }
+
+    pub(crate) fn fixed(nodes: Vec<NodeId>) -> Self {
+        Self {
+            nodes: Nodes::Fixed(nodes),
+        }
     }
 }
 
@@ -47,13 +62,19 @@ fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'
 }
 
 fn len<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &NodeListData) -> JsResult<u32> {
-    let len = read::<R, _>(s, |doc| doc.children(list.parent).len())?;
+    let len = match &list.nodes {
+        Nodes::ChildrenOf(parent) => read::<R, _>(s, |doc| doc.children(*parent).len())?,
+        Nodes::Fixed(nodes) => nodes.len(),
+    };
     Ok(u32::try_from(len).unwrap_or(u32::MAX))
 }
 
 fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &NodeListData, index: u32) -> JsResult<Option<NodeId>> {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
-    read::<R, _>(s, |doc| doc.children(list.parent).get(index).copied())
+    match &list.nodes {
+        Nodes::ChildrenOf(parent) => read::<R, _>(s, |doc| doc.children(*parent).get(index).copied()),
+        Nodes::Fixed(nodes) => Ok(nodes.get(index).copied()),
+    }
 }
 
 fn length<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {

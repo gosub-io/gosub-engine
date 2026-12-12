@@ -10,6 +10,7 @@ use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
 use gosub_html5::document::mutation::{MutationError, Probe};
+use gosub_html5::document::query::Collection;
 use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
@@ -620,6 +621,18 @@ impl gosub_js_dom::DomTree for Counting {
     }
     fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
         self.inner_mut().toggle_attribute(id, name, force)
+    }
+    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
+        self.inner().query_selector_all(root, selectors)
+    }
+    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
+        self.inner().query_selector(root, selectors)
+    }
+    fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {
+        self.inner().collection(root, collection)
+    }
+    fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
+        self.inner().named_item(elements, key)
     }
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
         self.inner().tokens(id, attribute)
@@ -1280,6 +1293,270 @@ fn class_list_works_on_svg_and_on_a_removed_element() {
             "(d.remove(), list.add('z'), d.className === 'b z' && d.classList === list)",
         ],
     );
+}
+
+const QUERY_PAGE: &str = "<!DOCTYPE html><body><div id=a class='x y'><p id=p1 class=x>one</p>\
+    <span id=s1><p id=p2 class='y x'></p></span>text</div><p id=p3 name=n3></p>\
+    <svg id=svg><foreignObject id=fo></foreignObject></svg><x\u{FFFD}></x\u{FFFD}></body>";
+
+/// The ids of a list's items, joined.
+const IDS: &str = "(list) => Array.from(list, (e) => e.id).join(' ')";
+
+#[test]
+fn query_selector_finds_descendants_in_tree_order() {
+    check(
+        QUERY_PAGE,
+        &[
+            &format!("({IDS})(document.querySelectorAll('p, div')) === 'a p1 p2 p3'"),
+            &format!("({IDS})(document.getElementById('a').querySelectorAll('div, .x')) === 'p1 p2'"),
+            "document.getElementById('a').querySelectorAll('div p').length === 2",
+            "document.querySelector('span > p.x').id === 'p2'",
+            "document.querySelector('.x:not(div)').id === 'p1'",
+            "document.querySelector('#nosuch') === null",
+            "document.querySelector('p:nth-child(2)').id === 'p3'",
+            "document.querySelector('[name=n3]').id === 'p3'",
+            "document.getElementById('a').querySelector('#a') === null",
+            "document.querySelectorAll('p') instanceof NodeList",
+        ],
+    );
+}
+
+#[test]
+fn a_selector_that_does_not_parse_is_a_syntax_error() {
+    check(
+        QUERY_PAGE,
+        &[
+            &format!("({THROWN})(() => document.querySelector('')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelectorAll('p,')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.body.querySelector('p >')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.body.querySelectorAll('[a')) === 'SyntaxError 12'"),
+        ],
+    );
+}
+
+#[test]
+fn query_selector_all_is_static() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const found = document.querySelectorAll('p'); \
+             document.body.appendChild(document.createElement('p')); \
+             document.getElementById('p1').remove(); \
+             found.length === 3 && found[0].id === 'p1' && found.item(2).id === 'p3' && found.item(3) === null",
+            "document.querySelectorAll('p') !== document.querySelectorAll('p')",
+        ],
+    );
+}
+
+#[test]
+fn children_is_live_the_same_object_and_only_elements() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const a = document.getElementById('a'), kids = a.children; true",
+            "kids === a.children && kids instanceof HTMLCollection",
+            &format!("({IDS})(kids) === 'p1 s1' && kids.length === 2 && a.childNodes.length === 3"),
+            "kids[1].id === 's1' && kids.item(0).id === 'p1' && kids[2] === undefined && kids.item(2) === null",
+            "kids.namedItem('s1').id === 's1' && kids.namedItem('') === null && kids.namedItem('nosuch') === null",
+            &format!("(a.appendChild(document.createElement('i')), a.firstChild.remove(), ({IDS})(kids) === 's1 ')"),
+            "document.children.length === 1 && document.children[0] === document.documentElement",
+        ],
+    );
+}
+
+#[test]
+fn named_item_takes_the_id_then_the_name_of_an_html_element() {
+    check(
+        "<body><p name=k id=first></p><svg name=k2></svg><b id=k></b><em id='' name=''></em></body>",
+        &[
+            "document.body.children.namedItem('') === null",
+            "document.body.children.namedItem('k').id === 'first'",
+            "document.body.children.namedItem('first').id === 'first'",
+            "document.body.children.namedItem('k2') === null",
+        ],
+    );
+}
+
+#[test]
+fn get_elements_by_tag_name_is_live_and_lower_cases_for_html() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const ps = document.getElementsByTagName('P'); true",
+            &format!("({IDS})(ps) === 'p1 p2 p3' && ps instanceof HTMLCollection"),
+            "(document.getElementById('p2').remove(), ps.length === 2)",
+            "(document.body.appendChild(document.createElement('p')), ps.length === 3)",
+            "document.getElementsByTagName('foreignObject')[0].id === 'fo'",
+            "document.getElementsByTagName('FOREIGNOBJECT').length === 0",
+            &format!("({IDS})(document.getElementById('a').getElementsByTagName('*')) === 'p1 s1'"),
+            "document.getElementsByTagName('x\\uFFFD').length === 1 && document.getElementsByTagName('x\\uD800').length === 0",
+        ],
+    );
+}
+
+#[test]
+fn get_elements_by_class_name_needs_every_class_and_is_live() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const xy = document.getElementsByClassName(' y x  y'); true",
+            &format!("({IDS})(xy) === 'a p2'"),
+            &format!("({IDS})(document.getElementById('a').getElementsByClassName('x')) === 'p1 p2'"),
+            "document.getElementsByClassName('').length === 0 && document.getElementsByClassName(' \\t').length === 0",
+            &format!("(document.getElementById('p1').className = 'y x', ({IDS})(xy) === 'a p1 p2')"),
+            "document.getElementsByClassName('X').length === 0",
+            "document.getElementsByClassName('x \\uD800').length === 0",
+            "(document.getElementById('p3').className = '\\uD800', document.getElementsByClassName('\\uFFFD').length === 1)",
+            "document.getElementsByClassName('\\uD800').length === 0",
+        ],
+    );
+}
+
+/// Ported from the rquickjs bindings.
+#[test]
+fn a_removed_class_attribute_stops_class_selectors_matching() {
+    let value = eval(
+        "<div id=d class='x y'></div>",
+        "var d = document.getElementById('d'); \
+         d.removeAttribute('class'); \
+         String(document.querySelector('.x')) + ' ' + String(document.querySelector('.y'))",
+    );
+    assert_eq!(value, "null null");
+}
+
+#[test]
+fn a_query_does_not_look_into_a_shadow_tree() {
+    check(
+        "<body><div id=h><template shadowrootmode=open><p class=x id=in></p></template></div>\
+         <p class=x id=out></p></body>",
+        &[
+            &format!("({IDS})(document.querySelectorAll('p')) === 'out'"),
+            &format!("({IDS})(document.getElementsByClassName('x')) === 'out'"),
+            &format!("({IDS})(document.getElementsByTagName('p')) === 'out'"),
+            "document.getElementById('h').children.length === 0",
+        ],
+    );
+}
+
+/// No script can reach a fragment yet (there is no createDocumentFragment), so its members are
+/// only checked to be there.
+#[test]
+fn a_fragment_has_the_parent_node_members() {
+    check(
+        PAGE,
+        &[
+            "['children', 'querySelector', 'querySelectorAll'].every((m) => m in DocumentFragment.prototype)",
+            "!('getElementsByTagName' in DocumentFragment.prototype)",
+            "['getElementsByTagName', 'getElementsByClassName'].every((m) => m in Element.prototype && m in Document.prototype)",
+        ],
+    );
+}
+
+#[test]
+fn an_html_collection_iterates_like_an_array() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const kids = document.getElementById('a').children; true",
+            "typeof kids[Symbol.iterator] === 'function' && kids[Symbol.iterator] === Array.prototype.values",
+            "[...kids].map((e) => e.id).join(' ') === 'p1 s1'",
+            "(() => { const seen = []; for (const e of document.getElementsByTagName('p')) seen.push(e.id); \
+             return seen.join(' ') === 'p1 p2 p3'; })()",
+            "!('forEach' in kids) && !('entries' in kids)",
+        ],
+    );
+}
+
+#[test]
+fn whitespace_round_a_comma_and_scope_in_a_selector() {
+    check(
+        QUERY_PAGE,
+        &[
+            &format!("({IDS})(document.querySelectorAll('p , div')) === 'a p1 p2 p3'"),
+            &format!("({IDS})(document.querySelectorAll('p\\n,div')) === 'a p1 p2 p3'"),
+            "const a = document.getElementById('a'); true",
+            &format!("({IDS})(a.querySelectorAll(':scope > p')) === 'p1'"),
+            &format!("({IDS})(a.querySelectorAll(':scope p')) === 'p1 p2'"),
+            "a.querySelector(':scope') === null",
+            // on the document `:scope` is the root element
+            "document.querySelector(':scope') === document.documentElement",
+            "document.querySelectorAll(':scope').length === 1",
+            "document.querySelector(':scope > body') === document.body",
+            "document.querySelectorAll(':scope > body, :scope > head').length === 2",
+            &format!("({IDS})(document.body.querySelectorAll(':scope > p')) === 'p3'"),
+        ],
+    );
+}
+
+#[test]
+fn query_selector_follows_the_html_case_rules_and_refuses_invalid_selectors() {
+    check(
+        QUERY_PAGE,
+        &[
+            &format!("({IDS})(document.querySelectorAll('P.x, DIV')) === 'a p1 p2'"),
+            "document.querySelector('[NAME=n3]').id === 'p3'",
+            &format!("({IDS})(document.querySelectorAll('[class] p')) === 'p1 p2'"),
+            &format!("({IDS})(document.getElementById('a').querySelectorAll(':SCOPE > P')) === 'p1'"),
+            "document.querySelector('FOREIGNOBJECT') === null && document.querySelector('foreignObject').id === 'fo'",
+            &format!("({THROWN})(() => document.querySelector(':nosuch')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelector('p > > span')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelector('..x')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelector('#1a')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelector('svg|p')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelector(':not()')) === 'SyntaxError 12'"),
+        ],
+    );
+}
+
+#[test]
+fn query_selector_in_quirks_mode_and_in_a_detached_subtree() {
+    check(
+        "<body><div id=a class='x Y'><p id=B class=x></p></div></body>",
+        &[
+            &format!("({IDS})(document.querySelectorAll('.X')) === 'a B'"),
+            "document.querySelector('#b').id === 'B' && document.querySelector('.y').id === 'a'",
+            "const d = document.createElement('div'), s = document.createElement('span'), p = document.createElement('p'); \
+             d.appendChild(s); s.appendChild(p); true",
+            // the root's own ancestors and the root itself count for matching
+            "d.querySelector('div p') === p && d.querySelector('div span p') === p && d.querySelector('div > span > p') === p",
+            "const top = document.createElement('section'); top.appendChild(d); true",
+            "top.querySelector('div p') === p && top.querySelector('div span p') === p && top.querySelector('div > span > p') === p",
+            "(document.getElementById('a').remove(), document.querySelector('.x') === null)",
+        ],
+    );
+}
+
+#[test]
+fn class_names_compare_without_case_in_quirks_mode() {
+    check(
+        "<body><div id=a class='x Y'><p id=b class=x></p></div></body>",
+        &[
+            "document.compatMode === undefined || document.compatMode === 'BackCompat'",
+            &format!("({IDS})(document.getElementsByClassName('X y')) === 'a'"),
+            &format!("({IDS})(document.getElementsByClassName('X')) === 'a b'"),
+        ],
+    );
+}
+
+/// An index loop that only reads a live collection walks the tree once, not once per `length`
+/// and `[i]`.
+#[test]
+fn an_index_loop_over_a_live_collection_is_linear() {
+    let html = format!("<body>{}</body>", "<div class=c><span></span></div>".repeat(5000));
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const walk = (c) => { let n = 0; for (let i = 0; i < c.length; i++) if (c[i]) n++; return n; }; true",
+            "walk(document.getElementsByTagName('*')) === 10003",
+            "walk(document.getElementsByClassName('c')) === 5000",
+            "walk(document.body.children) === 5000",
+            "(() => { const c = document.getElementsByClassName('c'); const n = c.length; \
+             c[0].className = 'd'; return c.length === n - 1 && walk(c) === n - 1; })()",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
 }
 
 /// An index loop that only reads a token list splits the attribute once, not once per

@@ -10,6 +10,7 @@
 use gosub_html5::document::attributes;
 use gosub_html5::document::document_impl::DocumentImpl;
 use gosub_html5::document::mutation::{self, MutationError, Probe};
+use gosub_html5::document::query::{self, Collection};
 use gosub_html5::document::token_list;
 use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
@@ -79,9 +80,19 @@ pub trait DomTree {
     fn remove_attribute(&mut self, id: NodeId, name: &str);
     /// "toggleAttribute": whether the attribute is there afterwards.
     fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError>;
+    /// The elements below `root` that match `selectors`, in tree order (DOM 4.2.6); a
+    /// `SyntaxError` for a string that is not a selector list.
+    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError>;
+    /// The first of those, without looking for the rest.
+    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError>;
+    /// The elements `collection` holds under `root`, in tree order.
+    fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId>;
+    /// The first of `elements` with id, or HTML name, `key`.
+    fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId>;
     /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String>;
-    /// The document's change count: while it stays the same, so does every token list.
+    /// The document's change count: while it stays the same, so does every token list and
+    /// collection.
     fn changes(&self) -> u64;
     fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError>;
     fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError>;
@@ -368,5 +379,21 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
         token_list::replace::<C>(self, id, attribute, old, new)
+    }
+
+    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
+        query::query_selector_all::<C>(self, root, selectors)
+    }
+
+    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
+        query::query_selector::<C>(self, root, selectors)
+    }
+
+    fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {
+        collection.elements::<C>(self, root).collect()
+    }
+
+    fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
+        query::named_item::<C>(self, elements, key)
     }
 }

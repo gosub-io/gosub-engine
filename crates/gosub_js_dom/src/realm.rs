@@ -12,6 +12,7 @@ use gosub_shared::node::NodeId;
 
 use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement};
+use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
 use crate::tree::DomTree;
@@ -32,6 +33,8 @@ pub struct DomData<R: Runtime> {
     /// Each element's `classList`, which is `[SameObject]`: made on first use, here rather
     /// than in every wrapper's data.
     class_lists: TracedMap<NodeId, R>,
+    /// Each element's, document's and fragment's `children`, `[SameObject]` as well.
+    children: TracedMap<NodeId, R>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -40,6 +43,7 @@ impl<R: Runtime> DomData<R> {
             doc,
             wrappers: TracedMap::new(),
             class_lists: TracedMap::new(),
+            children: TracedMap::new(),
         }
     }
 }
@@ -114,6 +118,17 @@ pub(crate) fn class_list<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> Js
     }
     let list = s.new_instance::<DOMTokenList>(DOMTokenListData::new(id, "class"))?;
     dom.class_lists.insert(s, id, list.into());
+    Ok(list)
+}
+
+/// Node `id`'s `children`: the collection made before, or a new one.
+pub(crate) fn children<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.children.load(s, &id).and_then(|list| s.as_object(list)) {
+        return Ok(object);
+    }
+    let list = s.new_instance::<HTMLCollection>(HTMLCollectionData::children(id))?;
+    dom.children.insert(s, id, list.into());
     Ok(list)
 }
 

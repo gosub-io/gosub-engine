@@ -25,7 +25,7 @@ impl Css3<'_> {
         let t = self.consume_any()?;
         match t.token_type {
             TokenType::Ident(value) => Ok(value),
-            TokenType::Hash(value) => Ok(value),
+            TokenType::Hash(value) | TokenType::IdHash(value) => Ok(value),
             _ => Err(CssError::with_location(
                 format!("Unexpected token {t:?}").as_str(),
                 self.tokenizer.current_location(),

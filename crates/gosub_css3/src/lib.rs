@@ -3,7 +3,7 @@
 //! This parser is heavily based on the MIT-licensed `CssTree` parser written by Roman Dvornov
 //! (<https://github.com/lahmatiy>). The original can be found at <https://github.com/csstree/csstree>.
 
-use crate::ast::{convert_node_into, note_viewport_units};
+use crate::ast::{convert_node_into, note_viewport_units, SelectorContext};
 use crate::stylesheet::CssStylesheet;
 use crate::tokenizer::Tokenizer;
 use crate::value_pool::ValuePool;
@@ -142,8 +142,10 @@ impl<'stream> Css3<'stream> {
         // One pool for the sheet: a value written by fifty rules is allocated once. It is
         // dropped when the parse ends; what it handed out lives on in the sheet.
         let mut pool = ValuePool::default();
-        let emitted =
-            self.parse_stylesheet_streaming(|node| convert_node_into(node, &mut sheet, &mut layers, &mut pool));
+        let mut selectors = SelectorContext::new(self.origin);
+        let emitted = self.parse_stylesheet_streaming(|node| {
+            convert_node_into(node, &mut sheet, &mut layers, &mut pool, &mut selectors)
+        });
 
         timing_stop!(t_id);
 
@@ -218,6 +220,29 @@ pub fn parse_length_px(text: &str) -> Option<f32> {
     (px.is_finite() && px >= 0.0).then_some(px as f32)
 }
 
+/// `text` as one selector list, as `querySelector` takes it (DOM 4.2.6, "parse a
+/// selector"): the whole string, converted as a style rule's prelude is.
+///
+/// `None` when it is not a valid selector list, which the DOM turns into a `SyntaxError`.
+#[must_use]
+pub fn parse_selector_list(text: &str) -> Option<stylesheet::CssSelector> {
+    use crate::node::NodeType;
+
+    let mut stream = ByteStream::from_str(text, Encoding::UTF8);
+    let mut parser = Css3::new(&mut stream, ParserConfig::default(), CssOrigin::Author, "selector");
+    parser.consume_whitespace_comments();
+    let list = parser.parse_selector_list().ok()?;
+    parser.consume_whitespace_comments();
+    if parser.tokenizer.consume().token_type != tokenizer::TokenType::Eof {
+        return None;
+    }
+    let NodeType::SelectorList { selectors } = list.node_type else {
+        return None;
+    };
+    // a selector string has no `@namespace` rules, so it declares no prefix
+    ast::convert_selectors(selectors, &ast::SelectorContext::new(CssOrigin::Author)).ok()?
+}
+
 /// Parse the body of a `calc()` from text into the values it is made of.
 ///
 /// This is the one way to get from CSS text to a math expression, and it goes through the real
@@ -279,6 +304,15 @@ pub fn load_quirks_useragent_stylesheet() -> CssStylesheet {
 mod tests {
     use super::*;
     use simple_logger::SimpleLogger;
+
+    #[test]
+    fn a_selector_string_is_the_whole_text_as_one_list() {
+        let plain = parse_selector_list("p,div").expect("valid");
+        assert_eq!(parse_selector_list(" p , div "), Some(plain));
+        for text in ["", " ", "p {}", "p)", "<p>", "p, {}"] {
+            assert_eq!(parse_selector_list(text), None, "{text:?}");
+        }
+    }
 
     #[test]
     fn a_source_size_resolves_to_px() {

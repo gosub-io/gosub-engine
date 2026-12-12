@@ -4,7 +4,8 @@ use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
-use crate::realm::{change, read, wrap, wrap_opt, write};
+use crate::parent_node;
+use crate::realm::{self, change, read, wrap, wrap_opt, write};
 
 pub struct Document;
 
@@ -104,6 +105,47 @@ impl Document {
         let count = read::<R, _>(s, |doc| doc.child_element_count(this.id()))?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
+
+    #[attribute(readonly)]
+    fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::children::<R>(s, this.id())
+    }
+
+    #[operation]
+    fn query_selector<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        parent_node::query_selector::<R>(s, this.id(), &selectors)
+    }
+
+    #[operation]
+    fn query_selector_all<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::query_selector_all::<R>(s, this.id(), &selectors)
+    }
+
+    #[operation]
+    fn get_elements_by_tag_name<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        qualified_name: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::elements_by_tag_name::<R>(s, this.id(), &qualified_name)
+    }
+
+    #[operation]
+    fn get_elements_by_class_name<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        class_names: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::elements_by_class_name::<R>(s, this.id(), &class_names)
+    }
 }
 
 pub struct DocumentFragment;
@@ -130,5 +172,28 @@ impl DocumentFragment {
     fn child_element_count<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
         let count = read::<R, _>(s, |doc| doc.child_element_count(this.id()))?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    #[attribute(readonly)]
+    fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::children::<R>(s, this.id())
+    }
+
+    #[operation]
+    fn query_selector<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        parent_node::query_selector::<R>(s, this.id(), &selectors)
+    }
+
+    #[operation]
+    fn query_selector_all<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        parent_node::query_selector_all::<R>(s, this.id(), &selectors)
     }
 }

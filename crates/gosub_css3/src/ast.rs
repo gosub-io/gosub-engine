@@ -79,86 +79,13 @@ fn is_legacy_pseudo_element(name: &str) -> bool {
         || name.eq_ignore_ascii_case("first-letter")
 }
 
-/// Pseudo-classes a stylesheet may name: Selectors L4, the HTML standard and the newer drafts,
-/// plus the prefixed names browsers still take. A name outside this list makes its selector
-/// invalid. Most are not matched yet, but they are valid, so they still count toward
-/// specificity; this list is about validity, not support.
-const KNOWN_PSEUDO_CLASSES: &[&str] = &[
-    "active",
-    "active-view-transition",
-    "any-link",
-    "autofill",
-    "blank",
-    "buffering",
-    "checked",
-    "closed",
-    "current",
-    "default",
-    "defined",
-    "disabled",
-    "empty",
-    "enabled",
-    "first-child",
-    "first-of-type",
-    "focus",
-    "focus-visible",
-    "focus-within",
-    "fullscreen",
-    "future",
-    "has-slotted",
-    "host",
-    "hover",
-    "in-range",
-    "indeterminate",
-    "invalid",
-    "last-child",
-    "last-of-type",
-    "link",
-    "local-link",
-    "modal",
-    "muted",
-    "only-child",
-    "only-of-type",
-    "open",
-    "optional",
-    "out-of-range",
-    "past",
-    "paused",
-    "picture-in-picture",
-    "placeholder-shown",
-    "playing",
-    "popover-open",
-    "read-only",
-    "read-write",
-    "required",
-    "root",
-    "scope",
-    "seeking",
-    "stalled",
-    "target",
-    "target-within",
-    "user-invalid",
-    "user-valid",
-    "valid",
-    "visited",
-    "volume-locked",
-    "-moz-any-link",
-    "-moz-focusring",
-    "-webkit-any-link",
-    "-webkit-autofill",
-];
-
-/// Whether `parts` is a valid argument of a forgiving selector list. An unknown pseudo-class
-/// invalidates it, and so does a pseudo-element, which `:is()` cannot represent (Selectors L4
-/// §4.2). The lists of `:not()`, `:has()` and `of S` are not forgiving, so one invalid member
-/// there invalidates the argument that holds them. Nested `:is()` and `:where()` lists were
-/// filtered when they were converted.
+/// Whether `parts` is a valid argument of a forgiving selector list. A pseudo-element
+/// invalidates it, as `:is()` cannot represent one (Selectors L4 §4.2); an unknown pseudo-class
+/// already failed to parse. The lists of `:not()`, `:has()` and `of S` are not forgiving, so one
+/// invalid member there invalidates the argument that holds them. Nested `:is()` and `:where()`
+/// lists were filtered when they were converted.
 fn is_valid_forgiving_argument(parts: &[CssSelectorPart]) -> bool {
     parts.iter().all(|part| match part {
-        // A functional pseudo-class only gets here if the parser knew its name.
-        CssSelectorPart::PseudoClass(name) => {
-            name.contains('(') || KNOWN_PSEUDO_CLASSES.iter().any(|k| k.eq_ignore_ascii_case(name))
-        }
         CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_) => false,
         CssSelectorPart::Not(list) | CssSelectorPart::Has(list) => {
             list.iter().all(|complex| is_valid_forgiving_argument(complex))
@@ -175,7 +102,7 @@ fn is_valid_forgiving_argument(parts: &[CssSelectorPart]) -> bool {
 /// Converts the arguments of `:is()` or `:where()`, leaving out the invalid ones: the list is
 /// forgiving, so they drop alone, and they count toward neither matching nor specificity. Each
 /// member converts on its own, so one that fails here (`:nth-of-type(1 of .x)`) drops alone too.
-fn convert_forgiving_selector_list(arguments: Vec<CssNode>) -> Vec<Vec<CssSelectorPart>> {
+fn convert_forgiving_selector_list(arguments: Vec<CssNode>, cx: &SelectorContext) -> Vec<Vec<CssSelectorPart>> {
     let mut list = vec![];
     for argument in arguments {
         let members = match argument.node_type {
@@ -183,7 +110,7 @@ fn convert_forgiving_selector_list(arguments: Vec<CssNode>) -> Vec<Vec<CssSelect
             other => vec![CssNode::new(other, argument.location)],
         };
         for member in members {
-            if let Ok(converted) = convert_selector_list(vec![member]) {
+            if let Ok(converted) = convert_selector_list(vec![member], false, cx) {
                 list.extend(
                     converted
                         .into_iter()
@@ -276,15 +203,20 @@ fn math_spacing_is_valid(node: &CssNode, in_math: bool) -> bool {
 }
 
 /// Convert a functional pseudo-class's selector-list argument (as `:not()` takes) into one
-/// compound per comma-separated selector.
-fn convert_selector_list(arguments: Vec<CssNode>) -> CssResult<Vec<Vec<CssSelectorPart>>> {
+/// compound per comma-separated selector. `relative` lets each open with a combinator, as the
+/// relative selectors of `:has()` do.
+fn convert_selector_list(
+    arguments: Vec<CssNode>,
+    relative: bool,
+    cx: &SelectorContext,
+) -> CssResult<Vec<Vec<CssSelectorPart>>> {
     let mut out = FlatSelectors::default();
     for argument in arguments {
         let selectors = match argument.node_type {
             NodeType::SelectorList { selectors } => selectors,
             // A single selector with no comma parses as a bare `Selector`.
             NodeType::Selector { children } => {
-                convert_selector_children(children, &mut out)?;
+                convert_selector_children(children, &mut out, relative, cx)?;
                 continue;
             }
             _ => continue,
@@ -292,8 +224,7 @@ fn convert_selector_list(arguments: Vec<CssNode>) -> CssResult<Vec<Vec<CssSelect
         // Each selector of the list is a complex selector of its own.
         for selector in selectors {
             if let NodeType::Selector { children } = selector.node_type {
-                out.next_complex();
-                convert_selector_children(children, &mut out)?;
+                convert_selector_children(children, &mut out, relative, cx)?;
             }
         }
     }
@@ -303,7 +234,7 @@ fn convert_selector_list(arguments: Vec<CssNode>) -> CssResult<Vec<Vec<CssSelect
 
 /// Converts the argument of an `:nth-*()` pseudo-class: `An+B` (or a bare integer), and for
 /// `:nth-child()` and `:nth-last-child()` an optional `of S`.
-fn convert_nth(kind: NthKind, arguments: Vec<CssNode>) -> CssResult<NthSelector> {
+fn convert_nth(kind: NthKind, arguments: Vec<CssNode>, cx: &SelectorContext) -> CssResult<NthSelector> {
     let Some(NodeType::Nth { nth, selector }) = arguments.into_iter().next().map(|node| node.node_type) else {
         return Err(CssError::new(&format!(":{}() without an argument", kind.name())));
     };
@@ -329,7 +260,13 @@ fn convert_nth(kind: NthKind, arguments: Vec<CssNode>) -> CssResult<NthSelector>
     // `of S` is defined for the child-counting pair only (Selectors L4 §14.4).
     let of = match selector {
         Some(_) if kind.of_type() => return Err(CssError::new(&format!(":{}() takes no `of`", kind.name()))),
-        Some(selector) => Some(convert_selector_list(vec![*selector])?),
+        Some(selector) => {
+            let list = convert_selector_list(vec![*selector], false, cx)?;
+            if holds_pseudo_element(&list) {
+                return Err(CssError::new(&format!(":{}() of a pseudo-element", kind.name())));
+            }
+            Some(list)
+        }
         None => None,
     };
 
@@ -337,33 +274,310 @@ fn convert_nth(kind: NthKind, arguments: Vec<CssNode>) -> CssResult<NthSelector>
 }
 
 /// Normalises the arguments of `:has()` into relative selectors that each open with exactly one
-/// combinator. The parser hands over the space after `(` or a comma as a descendant combinator,
-/// so `( > img)` arrives as two; the written one wins, and a selector with none gets the
-/// descendant combinator the grammar implies (Selectors L4 §3.4). A combinator left dangling at
-/// the end is dropped.
+/// combinator: a selector written without one gets the descendant combinator the grammar implies
+/// (Selectors L4 §3.4).
 fn relative_selectors(list: Vec<Vec<CssSelectorPart>>) -> Vec<Vec<CssSelectorPart>> {
     list.into_iter()
         .map(|mut parts| {
-            while matches!(parts.last(), Some(CssSelectorPart::Combinator(_))) {
-                parts.pop();
+            if !matches!(parts.first(), Some(CssSelectorPart::Combinator(_))) {
+                parts.insert(0, CssSelectorPart::Combinator(Combinator::Descendant));
             }
-            let leading = parts
-                .iter()
-                .take_while(|p| matches!(p, CssSelectorPart::Combinator(_)))
-                .count();
-            let combinator = parts[..leading]
-                .iter()
-                .rev()
-                .find_map(|p| match p {
-                    CssSelectorPart::Combinator(c) if *c != Combinator::Descendant => Some(c.clone()),
-                    _ => None,
-                })
-                .unwrap_or(Combinator::Descendant);
-            parts.splice(..leading, [CssSelectorPart::Combinator(combinator)]);
             parts
         })
-        .filter(|parts| parts.len() > 1)
         .collect()
+}
+
+/// Whether a complex selector of `list` has a pseudo-element, which `:not()`, `:has()` and
+/// `of S` cannot represent any more than `:is()` can. One nested deeper failed already.
+fn holds_pseudo_element(list: &[Vec<CssSelectorPart>]) -> bool {
+    list.iter()
+        .flatten()
+        .any(|part| matches!(part, CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_)))
+}
+
+/// Whether `parts` has a `:has()`, also inside a `:not()` or an `of S`. The forgiving lists of
+/// `:is()` and `:where()` are not looked into.
+fn holds_has(parts: &[CssSelectorPart]) -> bool {
+    parts.iter().any(|part| match part {
+        CssSelectorPart::Has(_) => true,
+        CssSelectorPart::Not(list) => list.iter().any(|complex| holds_has(complex)),
+        CssSelectorPart::Nth(nth) => nth.of.iter().flatten().any(|complex| holds_has(complex)),
+        _ => false,
+    })
+}
+
+/// The argument of `:host()` and `::slotted()`, which is one compound selector: `p q` and
+/// `p, q` are invalid (css-scoping-1 §3.2.1, §3.3).
+fn one_compound(list: Vec<Vec<CssSelectorPart>>) -> CssResult<Vec<Vec<CssSelectorPart>>> {
+    let compound = |parts: &[CssSelectorPart]| {
+        !parts
+            .iter()
+            .any(|part| matches!(part, CssSelectorPart::Combinator(combinator) if *combinator != Combinator::Namespace))
+    };
+    match list.as_slice() {
+        [parts] if compound(parts) => Ok(list),
+        _ => Err(CssError::new("Invalid selector: expected one compound selector")),
+    }
+}
+
+/// What converting a sheet's selectors needs to know of the sheet: the namespace prefixes its
+/// `@namespace` rules declare, and whether it is the user-agent sheet.
+pub(crate) struct SelectorContext {
+    /// Each prefix and the URL it stands for. Prefixes are case-sensitive (css-namespaces-3 §2.1).
+    namespaces: Vec<(CompactString, CompactString)>,
+    /// Whether an `@namespace` rule may still come: only `@charset`, `@import`, layer statements
+    /// and other `@namespace` rules may precede one (css-namespaces-3 §2.1).
+    namespaces_open: bool,
+    /// Whether an `@import` or `@namespace` rule was kept; a layer statement after one closes
+    /// the `@namespace` window like any other rule.
+    seen_import_or_namespace: bool,
+    /// The user-agent sheet is the browser's own, written for an engine that puts classes and
+    /// attributes after its internal pseudo-elements (`::-internal-reveal.reveal`). Those match
+    /// nothing here, but it is no reason to drop the rules that hold them.
+    user_agent: bool,
+}
+
+impl SelectorContext {
+    pub(crate) fn new(origin: CssOrigin) -> Self {
+        Self {
+            namespaces: Vec::new(),
+            namespaces_open: true,
+            seen_import_or_namespace: false,
+            user_agent: origin == CssOrigin::UserAgent,
+        }
+    }
+
+    /// Declare `prefix`; a later declaration of a prefix replaces the earlier one.
+    fn declare(&mut self, prefix: CompactString, url: CompactString) {
+        match self.namespaces.iter_mut().find(|(known, _)| *known == prefix) {
+            Some((_, known)) => *known = url,
+            None => self.namespaces.push((prefix, url)),
+        }
+    }
+
+    fn url(&self, prefix: &str) -> Option<&CompactString> {
+        self.namespaces
+            .iter()
+            .find(|(known, _)| known == prefix)
+            .map(|(_, url)| url)
+    }
+}
+
+/// The user-action pseudo-classes, which may follow any pseudo-element (Selectors L4 §3.6.3).
+const USER_ACTION_PSEUDO_CLASSES: [&str; 5] = ["active", "focus", "focus-visible", "focus-within", "hover"];
+
+/// The pseudo-classes Blink takes after its scrollbar pseudo-elements.
+const SCROLLBAR_PSEUDO_CLASSES: [&str; 15] = [
+    "active",
+    "corner-present",
+    "decrement",
+    "disabled",
+    "double-button",
+    "enabled",
+    "end",
+    "horizontal",
+    "hover",
+    "increment",
+    "no-button",
+    "single-button",
+    "start",
+    "vertical",
+    "window-inactive",
+];
+
+/// The pseudo-elements that stand for an element of their own, and so take any pseudo-class after
+/// them (css-pseudo-4 §5).
+/// `::-webkit-file-upload-button` is the older name of `::file-selector-button`.
+const ELEMENT_BACKED_PSEUDO_ELEMENTS: [&str; 4] = [
+    "details-content",
+    "file-selector-button",
+    "part",
+    "-webkit-file-upload-button",
+];
+
+fn pseudo_element_name(element: &CssSelectorPart) -> &str {
+    match element {
+        CssSelectorPart::PseudoElement(name) => name.as_str(),
+        _ => "",
+    }
+}
+
+/// Whether `part` may follow the pseudo-element `element` in a compound (Selectors L4 §3.6.3,
+/// css-pseudo-4 §5).
+///
+/// Another pseudo-element always may. After an element-backed one (`::part()`,
+/// `::file-selector-button`, `::details-content`) any pseudo-class may, `:not()`, `:is()` and
+/// `:where()` of anything included. After any other one only a user-action pseudo-class, a
+/// pseudo-class the pseudo-element defines for itself, and `:not()`, `:is()` and `:where()` of
+/// those alone; [`prune_after_pseudo_elements`] has already taken the rest out of an `:is()` or
+/// a `:where()`. The only pseudo-elements known here to define pseudo-classes are the ones Blink
+/// has: `::-webkit-scrollbar*` and `::-webkit-resizer` take the scrollbar ones, `::selection`
+/// takes `:window-inactive`.
+fn may_follow_pseudo_element(element: &CssSelectorPart, part: &CssSelectorPart) -> bool {
+    let name = pseudo_element_name(element);
+    if ELEMENT_BACKED_PSEUDO_ELEMENTS
+        .iter()
+        .any(|backed| name.eq_ignore_ascii_case(backed))
+    {
+        return matches!(
+            part,
+            CssSelectorPart::PseudoElement(_)
+                | CssSelectorPart::Slotted(_)
+                | CssSelectorPart::PseudoClass(_)
+                | CssSelectorPart::Not(_)
+                | CssSelectorPart::Is(_)
+                | CssSelectorPart::Where(_)
+                | CssSelectorPart::Nth(_)
+                | CssSelectorPart::Lang(_)
+                | CssSelectorPart::Has(_)
+                | CssSelectorPart::Host(_)
+        );
+    }
+    let own = own_pseudo_classes(name);
+    match part {
+        CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_) => true,
+        _ => is_state_after_pseudo_element(part, own),
+    }
+}
+
+/// The pseudo-classes the pseudo-element `name` defines for itself.
+fn own_pseudo_classes(name: &str) -> &'static [&'static str] {
+    let scrollbar = name
+        .get(..17)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("-webkit-scrollbar"))
+        || name.eq_ignore_ascii_case("-webkit-resizer");
+    if scrollbar {
+        &SCROLLBAR_PSEUDO_CLASSES
+    } else if name.eq_ignore_ascii_case("selection") {
+        &["window-inactive"]
+    } else {
+        &[]
+    }
+}
+
+/// Take out of each `:is()` and `:where()` that follows a pseudo-element the arguments that may
+/// not follow it, at any depth: inside one another and inside a `:not()`, innermost first. Both
+/// take a forgiving list, so an argument that is invalid there is dropped alone and the rule
+/// stays; what is left decides the specificity. `:not()` is not forgiving: its own arguments are
+/// left to [`check_complex`].
+fn prune_after_pseudo_elements(parts: &mut [CssSelectorPart]) {
+    let mut own: Option<&'static [&'static str]> = None;
+    for part in parts {
+        match part {
+            CssSelectorPart::Combinator(_) => own = None,
+            CssSelectorPart::PseudoElement(name) => {
+                let backed = ELEMENT_BACKED_PSEUDO_ELEMENTS
+                    .iter()
+                    .any(|backed| name.eq_ignore_ascii_case(backed));
+                own = (!backed).then(|| own_pseudo_classes(name));
+            }
+            CssSelectorPart::Slotted(_) => own = Some(&[]),
+            _ => {
+                if let Some(own) = own {
+                    prune_after_pseudo_element(part, own);
+                }
+            }
+        }
+    }
+}
+
+/// [`prune_after_pseudo_elements`] for one part that follows a pseudo-element taking the
+/// pseudo-classes `own`.
+fn prune_after_pseudo_element(part: &mut CssSelectorPart, own: &[&str]) {
+    match part {
+        CssSelectorPart::Is(list) | CssSelectorPart::Where(list) => {
+            list.iter_mut()
+                .flatten()
+                .for_each(|inner| prune_after_pseudo_element(inner, own));
+            list.retain(|complex| complex.iter().all(|inner| is_state_after_pseudo_element(inner, own)));
+        }
+        CssSelectorPart::Not(list) => list
+            .iter_mut()
+            .flatten()
+            .for_each(|inner| prune_after_pseudo_element(inner, own)),
+        _ => {}
+    }
+}
+
+/// Whether `part` is a user-action pseudo-class, one of `own`, or a logical combination of
+/// those. Pseudo-class names were lowercased when they were converted.
+fn is_state_after_pseudo_element(part: &CssSelectorPart, own: &[&str]) -> bool {
+    match part {
+        CssSelectorPart::PseudoClass(name) => {
+            USER_ACTION_PSEUDO_CLASSES.contains(&name.as_str()) || own.contains(&name.as_str())
+        }
+        CssSelectorPart::Not(list) | CssSelectorPart::Is(list) | CssSelectorPart::Where(list) => list
+            .iter()
+            .flatten()
+            .all(|inner| is_state_after_pseudo_element(inner, own)),
+        _ => false,
+    }
+}
+
+/// Checks the shape of one complex selector (Selectors L4 §3.1): compounds joined by single
+/// combinators, with none at either end - a relative selector may open with one - and at most
+/// one type selector per compound, written first, and after a pseudo-element only what
+/// [`may_follow_pseudo_element`] allows. The parser lets all of these through, so `p >`,
+/// `p > > q`, `div/**/p`, `::before p` and an empty member of a list (`p,,q`) are caught here.
+fn check_complex(parts: &[CssSelectorPart], relative: bool, user_agent: bool) -> CssResult<()> {
+    let invalid = |why: &str| Err(CssError::new(format!("Invalid selector: {why}").as_str()));
+    if parts.is_empty() {
+        return invalid("empty selector");
+    }
+
+    // Parts of the current compound seen so far.
+    let mut compound = 0;
+    // The last pseudo-element of the current compound, if it has one. No combinator may follow
+    // it; the user-agent sheet is let off the rest of `may_follow_pseudo_element`.
+    let mut pseudo_element = None;
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(element) = pseudo_element {
+            let may_follow = match part {
+                CssSelectorPart::Combinator(_) => false,
+                _ if user_agent => true,
+                _ => may_follow_pseudo_element(element, part),
+            };
+            if !may_follow {
+                return invalid("a selector after a pseudo-element");
+            }
+        }
+        match part {
+            // `svg|p` is kept as `<url> | p`, and `|p` as `"" | p`: a namespace, then the type
+            // it qualifies, all one compound.
+            CssSelectorPart::Combinator(Combinator::Namespace) => {
+                let qualifies = |part: Option<&CssSelectorPart>| {
+                    matches!(part, Some(CssSelectorPart::Type(_) | CssSelectorPart::Universal))
+                };
+                if compound != 1 || !qualifies(parts.get(i - 1)) || !qualifies(parts.get(i + 1)) {
+                    return invalid("a namespace that does not qualify a type selector");
+                }
+                continue;
+            }
+            CssSelectorPart::Combinator(_) => {
+                if i == 0 && !relative {
+                    return invalid("starts with a combinator");
+                }
+                if i > 0 && compound == 0 {
+                    return invalid("two combinators in a row");
+                }
+                compound = 0;
+                continue;
+            }
+            CssSelectorPart::Type(_) | CssSelectorPart::Universal => {
+                let after_namespace = i > 0 && parts[i - 1] == CssSelectorPart::Combinator(Combinator::Namespace);
+                if compound > 0 && !after_namespace {
+                    return invalid("a type selector that is not first in its compound");
+                }
+            }
+            CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_) => pseudo_element = Some(part),
+            _ => {}
+        }
+        compound += 1;
+    }
+    if compound == 0 {
+        return invalid("ends with a combinator");
+    }
+    Ok(())
 }
 
 /// The language ranges of a `:lang()`, each as written (ident or string).
@@ -388,32 +602,32 @@ struct FlatSelectors {
     parts: Vec<CssSelectorPart>,
     /// Where each complex selector after the first begins in `parts`.
     starts: Vec<usize>,
+    /// Where the complex selector being built begins in `parts`.
+    open: usize,
 }
 
 impl FlatSelectors {
-    /// Start the next complex selector. An empty one is not kept: a compound with no parts
-    /// matches every element vacuously, so the parts that follow go into it instead.
-    fn next_complex(&mut self) {
-        if self.parts.len() > self.starts.last().copied().unwrap_or(0) {
-            self.starts.push(self.parts.len());
+    /// End the complex selector being built, which has to be a valid one: an empty one, as in
+    /// `p,,q`, makes the whole list invalid (a compound with no parts would match every element
+    /// vacuously).
+    fn close(&mut self, relative: bool, user_agent: bool) -> CssResult<()> {
+        if !user_agent {
+            prune_after_pseudo_elements(&mut self.parts[self.open..]);
         }
+        check_complex(&self.parts[self.open..], relative, user_agent)?;
+        if self.open > 0 {
+            self.starts.push(self.open);
+        }
+        self.open = self.parts.len();
+        Ok(())
     }
 
-    /// Drop a trailing empty complex selector.
-    fn trim(&mut self) {
-        if self.starts.last() == Some(&self.parts.len()) {
-            self.starts.pop();
-        }
-    }
-
-    /// `None` when no complex selector has any parts.
-    fn into_selector(mut self) -> Option<CssSelector> {
-        self.trim();
+    /// `None` when there is no complex selector at all.
+    fn into_selector(self) -> Option<CssSelector> {
         (!self.parts.is_empty()).then(|| CssSelector::from_flat(self.parts, &self.starts))
     }
 
     fn into_lists(mut self) -> Vec<Vec<CssSelectorPart>> {
-        self.trim();
         if self.parts.is_empty() {
             return vec![];
         }
@@ -427,9 +641,14 @@ impl FlatSelectors {
     }
 }
 
-/// Convert the children of one `Selector` AST node into selector parts, appending to the compound
-/// currently being built in `out`. A comma starts a new compound.
-fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) -> CssResult<()> {
+/// Convert the children of one `Selector` AST node into complex selectors, appended to `out`. A
+/// comma ends one and starts the next. An error when any of them is invalid.
+fn convert_selector_children(
+    children: Vec<CssNode>,
+    out: &mut FlatSelectors,
+    relative: bool,
+    cx: &SelectorContext,
+) -> CssResult<()> {
     // One part per node but the commas, so the list is sized here rather than doubled into
     // place: `CssSelector` keeps this vector as it is given it, and the slots a doubling claimed
     // would stay unused for as long as the sheet is loaded.
@@ -456,7 +675,34 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
                 CssSelectorPart::Combinator(combinator)
             }
             NodeType::IdSelector { value } => CssSelectorPart::Id(value),
-            NodeType::TypeSelector { value, .. } if value == "*" => CssSelectorPart::Universal,
+            NodeType::TypeSelector { namespace, value } => {
+                // A namespace is kept as a type holding its URL, then the namespace combinator,
+                // ahead of the type it qualifies; the matcher compares the URL with the
+                // element's. The empty one of `|p` is no namespace at all.
+                let url = match namespace.as_deref() {
+                    // `*|p` is `p` in any namespace, and so is a bare `p`: the default namespace
+                    // an `@namespace` rule can set is not read.
+                    None | Some("*") => None,
+                    Some("") => Some(CompactString::default()),
+                    // A prefix means only what an `@namespace` rule declares it to, so an
+                    // undeclared one is invalid (Selectors L4 §5.3).
+                    Some(prefix) => match cx.url(prefix) {
+                        Some(url) => Some(url.clone()),
+                        None => return Err(CssError::new(format!("Undeclared namespace prefix: {prefix}").as_str())),
+                    },
+                };
+                if let Some(url) = url {
+                    out.parts.extend([
+                        CssSelectorPart::Type(url),
+                        CssSelectorPart::Combinator(Combinator::Namespace),
+                    ]);
+                }
+                if value == "*" {
+                    CssSelectorPart::Universal
+                } else {
+                    CssSelectorPart::Type(value)
+                }
+            }
             // CSS2 spelled the pseudo-*elements* with a single colon, and that is still
             // what most older stylesheets use (`.container:after` for the clearfix
             // idiom). The tokenizer can only see one colon and reports a pseudo-class,
@@ -469,21 +715,33 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
                 // nothing.
                 if let NodeType::Function { name, arguments } = value.node_type {
                     if name.eq_ignore_ascii_case("not") {
-                        CssSelectorPart::Not(convert_selector_list(arguments)?)
+                        let list = convert_selector_list(arguments, false, cx)?;
+                        if holds_pseudo_element(&list) {
+                            return Err(CssError::new("Invalid selector: :not() of a pseudo-element"));
+                        }
+                        CssSelectorPart::Not(list)
                     } else if let Some(kind) = NthKind::from_name(&name) {
-                        CssSelectorPart::Nth(Box::new(convert_nth(kind, arguments)?))
+                        CssSelectorPart::Nth(Box::new(convert_nth(kind, arguments, cx)?))
                     } else if name.eq_ignore_ascii_case("lang") {
                         CssSelectorPart::Lang(convert_lang_ranges(arguments)?)
                     } else if name.eq_ignore_ascii_case("is") || name.eq_ignore_ascii_case("matches") {
-                        CssSelectorPart::Is(convert_forgiving_selector_list(arguments))
+                        CssSelectorPart::Is(convert_forgiving_selector_list(arguments, cx))
                     } else if name.eq_ignore_ascii_case("where") {
-                        CssSelectorPart::Where(convert_forgiving_selector_list(arguments))
+                        CssSelectorPart::Where(convert_forgiving_selector_list(arguments, cx))
                     } else if name.eq_ignore_ascii_case("has") {
-                        CssSelectorPart::Has(relative_selectors(convert_selector_list(arguments)?))
+                        let list = convert_selector_list(arguments, true, cx)?;
+                        // Neither a pseudo-element nor another `:has()` may be inside one
+                        // (Selectors L4 §4.5).
+                        if holds_pseudo_element(&list) || list.iter().any(|complex| holds_has(complex)) {
+                            return Err(CssError::new(
+                                "Invalid selector: :has() of a pseudo-element or a :has()",
+                            ));
+                        }
+                        CssSelectorPart::Has(relative_selectors(list))
                     } else if name.eq_ignore_ascii_case("host") {
                         // `:host(<selector>)` - the condition is matched against the host
                         // element itself, so it has to stay structured like `:not()`'s.
-                        CssSelectorPart::Host(Some(convert_selector_list(arguments)?))
+                        CssSelectorPart::Host(Some(one_compound(convert_selector_list(arguments, false, cx)?)?))
                     } else {
                         // Any other functional pseudo-class keeps its serialized form, which is
                         // what the matcher's name-based arms expect.
@@ -498,7 +756,9 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
                     } else if name.eq_ignore_ascii_case("host") {
                         CssSelectorPart::Host(None)
                     } else {
-                        CssSelectorPart::PseudoClass(name)
+                        // Pseudo-class names are ASCII case-insensitive; the matcher compares
+                        // them lowercased.
+                        CssSelectorPart::PseudoClass(name.cow_to_ascii_lowercase().into())
                     }
                 }
             }
@@ -507,12 +767,11 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
                 // pseudo-element is still matched by name alone.
                 match arguments {
                     Some(args) if value.eq_ignore_ascii_case("slotted") => {
-                        CssSelectorPart::Slotted(convert_selector_list(vec![*args])?)
+                        CssSelectorPart::Slotted(one_compound(convert_selector_list(vec![*args], false, cx)?)?)
                     }
                     _ => CssSelectorPart::PseudoElement(value),
                 }
             }
-            NodeType::TypeSelector { value, .. } => CssSelectorPart::Type(value),
             NodeType::AttributeSelector {
                 name,
                 value,
@@ -551,7 +810,7 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
                 }))
             }
             NodeType::Comma => {
-                out.next_complex();
+                out.close(relative, cx.user_agent)?;
                 continue;
             }
             other => {
@@ -566,7 +825,7 @@ fn convert_selector_children(children: Vec<CssNode>, out: &mut FlatSelectors) ->
         out.parts.push(part);
     }
 
-    Ok(())
+    out.close(relative, cx.user_agent)
 }
 
 /// Build one style rule from its prelude and block, or `None` when the rule is invalid.
@@ -594,9 +853,25 @@ fn drop_here(dropped: &mut Vec<CssDropped>, kind: CssDroppedKind, subject: impl 
     );
 }
 
+/// The selectors of a selector list, as one [`CssSelector`]. An error when a member is invalid,
+/// which invalidates the whole list. An empty prelude (e.g. `/*.a, .b*/`, where the whole list
+/// is commented out) fails as an empty selector; one with no selector node at all is `None`.
+pub(crate) fn convert_selectors(selectors: Vec<CssNode>, cx: &SelectorContext) -> CssResult<Option<CssSelector>> {
+    let mut parts = FlatSelectors::default();
+    for node in selectors {
+        let NodeType::Selector { children } = node.node_type else {
+            continue;
+        };
+        convert_selector_children(children, &mut parts, false, cx)?;
+    }
+    Ok(parts.into_selector())
+}
+
+#[allow(clippy::too_many_arguments, reason = "one fact per argument")]
 fn collect_rule(
     pool: &mut ValuePool,
     dropped: &mut Vec<CssDropped>,
+    cx: &SelectorContext,
     line: u32,
     prelude: Option<Box<CssNode>>,
     block: Option<Box<CssNode>>,
@@ -608,27 +883,16 @@ fn collect_rule(
         return None;
     };
 
-    let mut parts = FlatSelectors::default();
-    for node in selectors {
-        let NodeType::Selector { children } = node.node_type else {
-            continue;
-        };
-
-        if let Err(err) = convert_selector_children(children, &mut parts) {
+    let selector = match convert_selectors(selectors, cx) {
+        Ok(selector) => selector?,
+        Err(err) => {
             // One member of a selector list being invalid invalidates the whole list, and so
             // this rule - but only this rule.
             log::debug!("Rule dropped: {err}");
             drop_here(dropped, CssDroppedKind::InvalidSelector, err.to_string(), line);
             return None;
         }
-    }
-
-    // A compound with no parts matches every element vacuously, so an empty prelude
-    // (e.g. `/*.a, .b*/{ ... }`, where the whole selector list is commented out) would
-    // apply its declarations to the entire document. Per CSS Syntax a style rule with an
-    // invalid or empty prelude is invalid and must be dropped, so drop the empty compounds
-    // and the rule with them if nothing is left.
-    let selector = parts.into_selector()?;
+    };
 
     let mut rule = CssRule::new(selector, vec![], media.cloned(), layer);
     rule.line = line;
@@ -872,6 +1136,7 @@ struct SheetParts<'a> {
     imports: &'a mut Vec<ImportRule>,
     property_rules: &'a mut Vec<PropertyRule>,
     layers: &'a mut Vec<String>,
+    selectors: &'a mut SelectorContext,
 }
 
 /// Walk a stylesheet's top-level nodes, flattening at-rules into a single rule list.
@@ -888,17 +1153,32 @@ fn collect_rules(sheet: &mut SheetParts<'_>, nodes: Vec<CssNode>, media: Option<
 /// One node of [`collect_rules`]; called directly for a top-level node, which comes alone.
 fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaConditions>, layer: Option<u32>) {
     let line = line_of(&node.location);
-    match node.node_type {
+    // Whether this node is a rule that has to follow every `@namespace` rule. One that is
+    // dropped as invalid does not count, as it is ignored (css-syntax-3 §5.4.1, css-namespaces-3
+    // §2.1).
+    let ends_namespaces = match node.node_type {
         NodeType::Rule { prelude, block } => {
-            if let Some(rule) = collect_rule(sheet.pool, sheet.dropped, line, prelude, block, media, layer) {
-                sheet.rules.push(rule);
-            }
+            let rule = collect_rule(
+                sheet.pool,
+                sheet.dropped,
+                sheet.selectors,
+                line,
+                prelude,
+                block,
+                media,
+                layer,
+            );
+            let kept = rule.is_some();
+            sheet.rules.extend(rule);
+            kept
         }
         NodeType::AtRule {
             name,
             prelude,
             block: Some(block),
         } if name.eq_ignore_ascii_case("media") => {
+            // Closed before the block is walked: an `@namespace` inside it is out of place too.
+            sheet.selectors.namespaces_open = false;
             if let NodeType::Block { children } = block.node_type {
                 // A missing or unparseable prelude yields an empty (always-matching) list,
                 // so the block's sheet.rules stay visible rather than disappearing.
@@ -910,6 +1190,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
                     .collect();
                 collect_rules(sheet, children, Some(&inner), layer);
             }
+            true
         }
         NodeType::AtRule {
             name,
@@ -922,17 +1203,20 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             if sheet.rules.is_empty() {
                 if let Some(import) = collect_import(&prelude) {
                     sheet.imports.push(import);
+                    sheet.selectors.seen_import_or_namespace = true;
                 }
             } else {
                 warn!("Ignoring @import that follows a style rule");
                 drop_here(sheet.dropped, CssDroppedKind::UnsupportedAtRule, "@import", line);
             }
+            false
         }
         NodeType::AtRule {
             name,
             prelude,
             block: Some(block),
         } if name.eq_ignore_ascii_case("supports") => {
+            sheet.selectors.namespaces_open = false;
             // A supports condition asks about the engine, never the device, so it can be
             // settled here: a false block contributes no sheet.rules at all, and a true one
             // flattens away exactly like `@layer`.
@@ -949,6 +1233,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
                     collect_rules(sheet, children, media, layer);
                 }
             }
+            true
         }
         // `@layer name { ... }`, or an anonymous `@layer { ... }`. The block's sheet.rules are
         // flattened into the sheet like any other conditional group, but they carry the
@@ -959,6 +1244,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             prelude,
             block: Some(block),
         } if name.eq_ignore_ascii_case("layer") => {
+            sheet.selectors.namespaces_open = false;
             // A nested `@layer b` inside `@layer a` is the layer `a.b`.
             let outer = layer.and_then(|index| sheet.layers.get(index as usize)).cloned();
             let declared = prelude.as_deref().map_or_else(Vec::new, layer_names);
@@ -973,6 +1259,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             if let NodeType::Block { children } = block.node_type {
                 collect_rules(sheet, children, media, Some(inner));
             }
+            true
         }
         // `@layer a, b;` sets the order of sheet.layers before either is filled in. It carries no
         // sheet.rules; naming them here is its whole purpose.
@@ -985,6 +1272,9 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             for declared in prelude.as_deref().map_or_else(Vec::new, layer_names) {
                 register_layer(sheet.layers, &qualify_layer(outer.as_deref(), &declared));
             }
+            // Layer statements may come before `@import` rules (css-cascade-5), and Blink takes
+            // them before `@namespace` rules too; after either they are ordinary rules.
+            sheet.selectors.seen_import_or_namespace
         }
         NodeType::AtRule {
             name,
@@ -996,6 +1286,7 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
                     sheet.font_faces.push(face);
                 }
             }
+            true
         }
         NodeType::AtRule {
             name,
@@ -1003,23 +1294,99 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             block: Some(block),
         } if name.eq_ignore_ascii_case("property") => {
             match collect_property(prelude.map(|node| *node), *block, media) {
-                Some(rule) => sheet.property_rules.push(rule),
-                None => drop_here(sheet.dropped, CssDroppedKind::InvalidValue, "@property", line),
+                Some(rule) => {
+                    sheet.property_rules.push(rule);
+                    true
+                }
+                None => {
+                    drop_here(sheet.dropped, CssDroppedKind::InvalidValue, "@property", line);
+                    false
+                }
             }
         }
+        NodeType::AtRule {
+            name,
+            prelude,
+            block: None,
+        } if name.eq_ignore_ascii_case("namespace") => {
+            match prelude.as_deref().and_then(namespace_declaration) {
+                Some((prefix, url)) if sheet.selectors.namespaces_open => {
+                    match prefix {
+                        Some(prefix) => sheet.selectors.declare(prefix, url),
+                        // The default namespace is not read: a type without a prefix stays one
+                        // in any namespace. The rule is still a valid one where it stands.
+                        None => drop_here(sheet.dropped, CssDroppedKind::UnsupportedAtRule, "@namespace", line),
+                    }
+                    sheet.selectors.seen_import_or_namespace = true;
+                }
+                // One out of place or malformed.
+                _ => drop_here(sheet.dropped, CssDroppedKind::UnsupportedAtRule, "@namespace", line),
+            }
+            false
+        }
         // `@charset` only ever named the encoding, which is settled before CSS is parsed.
-        NodeType::AtRule { name, .. } if name.eq_ignore_ascii_case("charset") => {}
+        NodeType::AtRule { name, .. } if name.eq_ignore_ascii_case("charset") => false,
         // An at-rule this engine does not implement (`@keyframes`, `@page`, `@container`),
         // or a known one in a shape it cannot use (`@media` with no block).
-        NodeType::AtRule { name, .. } => {
+        NodeType::AtRule { name, prelude, block } => {
             drop_here(
                 sheet.dropped,
                 CssDroppedKind::UnsupportedAtRule,
                 format!("@{name}"),
                 line,
             );
+            // A browser keeps the ones it implements, so they still close the window; one
+            // nobody knows (`@foo;`) is ignored, and so is a known one without the block or the
+            // prelude it needs (`@page;`, `@keyframes {}`).
+            let has_prelude = prelude.as_deref().is_some_and(|prelude| match &prelude.node_type {
+                NodeType::Container { children } => !children.is_empty(),
+                _ => true,
+            });
+            block.is_some() && is_known_at_rule(&name, has_prelude)
         }
-        _ => {}
+        // `<!--` and `-->` at the top level are ignored as well.
+        _ => false,
+    };
+    if ends_namespaces {
+        sheet.selectors.namespaces_open = false;
+    }
+}
+
+/// The at-rules browsers implement that this engine reads no further than the name of. Either
+/// way they are rules, so a later `@namespace` is out of place. The first ones are only valid
+/// with a prelude (a name or a condition), so without one they are not rules at all.
+fn is_known_at_rule(name: &str, has_prelude: bool) -> bool {
+    let known = |list: &[&str]| list.iter().any(|known| name.eq_ignore_ascii_case(known));
+    let needs_prelude = known(&[
+        "container",
+        "counter-style",
+        "font-feature-values",
+        "font-palette-values",
+        "function",
+        "keyframes",
+        "position-try",
+        "-webkit-keyframes",
+    ]);
+    (needs_prelude && has_prelude) || known(&["page", "scope", "starting-style", "view-transition"])
+}
+
+/// The prefix and URL of an `@namespace` rule's prelude, `[<prefix>] <url>|<string>`; no prefix
+/// for the default namespace. `None` when the prelude is not of that shape.
+fn namespace_declaration(prelude: &CssNode) -> Option<(Option<CompactString>, CompactString)> {
+    let NodeType::Container { children } = &prelude.node_type else {
+        return None;
+    };
+    let (prefix, url) = match children.as_slice() {
+        [url] => (None, url),
+        [CssNode {
+            node_type: NodeType::Ident { value },
+            ..
+        }, url] => (Some(value.clone()), url),
+        _ => return None,
+    };
+    match &url.node_type {
+        NodeType::Url { url } | NodeType::String { value: url } => Some((prefix, url.clone())),
+        _ => None,
     }
 }
 
@@ -1289,13 +1656,14 @@ fn collect_src_entries(value: &CssValue, out: &mut Vec<SrcEntry>) {
 /// The streaming counterpart of [`convert_ast_to_stylesheet`]: the parser hands over each rule
 /// as it finishes it, the rule's nodes are converted here, and the caller drops them before the
 /// next rule is parsed. `rules` accumulates across calls, which is what keeps `@import`'s "only
-/// before any style rule" check honest, and so does `layers`. A top-level node starts outside
-/// every `@media`.
+/// before any style rule" check honest, and so do `layers` and the `@namespace` prefixes in
+/// `selectors`. A top-level node starts outside every `@media`.
 pub(crate) fn convert_node_into(
     node: CssNode,
     sheet: &mut CssStylesheet,
     layers: &mut Vec<String>,
     pool: &mut ValuePool,
+    selectors: &mut SelectorContext,
 ) {
     let mut parts = SheetParts {
         pool,
@@ -1305,6 +1673,7 @@ pub(crate) fn convert_node_into(
         imports: &mut sheet.imports,
         property_rules: &mut sheet.property_rules,
         layers,
+        selectors,
     };
     collect_node(&mut parts, node, None, None);
 }
@@ -1336,6 +1705,7 @@ pub fn convert_ast_to_stylesheet(css_ast: CssNode, origin: CssOrigin, url: &str)
         imports: &mut sheet.imports,
         property_rules: &mut sheet.property_rules,
         layers: &mut layers,
+        selectors: &mut SelectorContext::new(origin),
     };
     collect_rules(&mut parts, children, None, None);
     sheet.layers = layers;
@@ -1646,15 +2016,420 @@ mod tests {
         );
     }
 
+    /// The selector of a style rule whose prelude is `text`, or `None` when the rule is dropped.
+    fn prelude(text: &str, origin: CssOrigin) -> Option<Vec<Vec<CssSelectorPart>>> {
+        let config = ParserConfig {
+            ignore_errors: true,
+            ..Default::default()
+        };
+        let sheet = Css3::parse_str(&format!("{text} {{ color: red }} x {{}}"), config, origin, "test.css").ok()?;
+        let rule = sheet.rules.iter().find(|rule| !rule.declarations().is_empty())?;
+        Some(rule.selector().complexes().map(<[_]>::to_vec).collect())
+    }
+
+    /// An invalid selector makes its whole list invalid, which drops the rule (Selectors L4 §3.9).
+    /// The valid look-alikes stay.
     #[test]
-    fn flat_selectors_keep_no_empty_complex() {
+    fn invalid_selectors_drop_their_rule() {
+        for text in [
+            ":nosuch",
+            "p:nosuch",
+            "a, :foo",
+            "::nosuch",
+            "::-moz-selection",
+            "::-webkitfoo",
+            "::slotted",
+            "::not(p)",
+            ":slotted(p)",
+            "..x",
+            "p..x",
+            "#1a",
+            "p#1a",
+            "p > > q",
+            "p + ~ q",
+            "p >> span",
+            "div/**/p",
+            "p*",
+            "a|b|c",
+            "svg|p",
+            "svg|*",
+            ".a|p",
+            ":has()",
+            ":not()",
+            ":not(p >)",
+            ":not(> p)",
+            ":has(p >)",
+            ":has(> > p)",
+            "p:nth-child(2 of q >)",
+            "p,",
+            ",p",
+            "p,,div",
+            "p, ,div",
+            "p >",
+            "> p",
+            "p ~",
+            "::before.a",
+            "::before:first-child",
+            "::-webkit-file-upload-button.a",
+            "::before:nth-child(1)",
+            "::before:lang(en)",
+            "::before:not(.a)",
+            "::before:horizontal",
+            "::before:not(:not(.a))",
+            "::before:not(.a, :hover)",
+            "::marker:window-inactive",
+            "p:hover::before:checked",
+            "::before#a",
+            "::before[a]",
+            "::before p",
+            "::before > p",
+            "::before *",
+            ":before.a",
+            "::slotted(p).a",
+            ":not(::before)",
+            ":not(p::before)",
+            ":not(:before)",
+            ":has(::before)",
+            ":has(> p::after)",
+            ":has(:has(p))",
+            ":has(:not(:has(p)))",
+            "p:nth-child(1 of ::before)",
+            "[a]/**/p",
+            "[a b]",
+            "[a=b x]",
+            "[a=b ii]",
+            "[a i]",
+            ":host(p q)",
+            ":host(p > q)",
+            ":host(p, q)",
+            "::slotted(p q)",
+            "::slotted(p, q)",
+            "::part()",
+            "SVG|p",
+        ] {
+            assert_eq!(prelude(text, CssOrigin::Author), None, "{text}");
+        }
+
+        for text in [
+            "p",
+            "P",
+            "*|p",
+            "|p",
+            "|*",
+            "*|*",
+            "#a1",
+            "#-a",
+            "#\\31 a",
+            ".a.b",
+            "p > q",
+            "p ~ q",
+            "p + q",
+            "p q",
+            ":is()",
+            ":is(p >, q)",
+            ":where(:nosuch)",
+            ":has(> p, + q, ~ r, s)",
+            ":not( p )",
+            "::-webkit-scrollbar",
+            "::-WeBkIt-x",
+            ":-webkit-autofill",
+            "p::before",
+            "p:before",
+            ":scope > p",
+            ":SCOPE > p",
+            ":First-Child",
+            "[a=b i]",
+            "[a=b S]",
+            "[a=\"b\"i]",
+            "[a] b",
+            "::before:hover",
+            "::before:HOVER:Focus",
+            "::before:not(:hover)",
+            "::before:is(:focus, :active):where(:focus-visible)",
+            "::before::marker:focus-within",
+            "::selection:window-inactive",
+            "::-WEBKIT-SCROLLBAR:vertical",
+            "::-webkit-scrollbar-thumb:window-inactive:enabled",
+            "::-webkit-resizer:corner-present",
+            "::before::marker",
+            "::-webkit-scrollbar-thumb:horizontal:hover",
+            "::-webkit-scrollbar-button:vertical:decrement",
+            "input:unchecked",
+            "video:-webkit-full-screen",
+            ":host(p.a)",
+            "::slotted(p.a)",
+            "::part(a b)",
+            ":has(:is(p))",
+            "::part(foo):disabled",
+            "::part(foo):first-child",
+            "::part(foo):not(.a)",
+            "::file-selector-button:disabled",
+            "::file-selector-button:not(:disabled)",
+            "::details-content:first-child",
+            "::before:is(:hover, .a)",
+            "::before:is(.a)",
+            "::before:where(:hover, #x)",
+            "::before:is(:hover, :first-child)",
+            "::-webkit-file-upload-button:disabled",
+            "::before:not(:not(:hover))",
+        ] {
+            assert!(prelude(text, CssOrigin::Author).is_some(), "{text}");
+        }
+        assert_eq!(
+            prelude(":is(:nosuch, p)", CssOrigin::Author),
+            prelude(":is(p)", CssOrigin::Author),
+            "a forgiving list drops the invalid argument alone"
+        );
+        assert_eq!(
+            prelude("::before:is(:hover, .a)", CssOrigin::Author),
+            prelude("::before:is(:hover)", CssOrigin::Author),
+            "after a pseudo-element, a forgiving list drops what may not follow it"
+        );
+        // At any depth, a `:not()`'s arguments included; what is left is judged as written.
+        for (text, pruned) in [
+            ("::before:not(:is(.a, :hover))", "::before:not(:is(:hover))"),
+            ("::before:not(:where(.a, :hover))", "::before:not(:where(:hover))"),
+            ("::before:not(:is(.a))", "::before:not(:is())"),
+            ("::before:is(:is(.a, :hover))", "::before:is(:is(:hover))"),
+            (
+                "::before:is(:where(.a, :hover), :focus)",
+                "::before:is(:where(:hover), :focus)",
+            ),
+            ("::before:where(:is(#x, :hover))", "::before:where(:is(:hover))"),
+            ("::before:is(:not(:is(.a, :hover)))", "::before:is(:not(:is(:hover)))"),
+            ("::before:is(:not(.a), :hover)", "::before:is(:hover)"),
+        ] {
+            let parts = prelude(text, CssOrigin::Author);
+            assert!(parts.is_some(), "{text}");
+            assert_eq!(parts, prelude(pruned, CssOrigin::Author), "{text}");
+        }
+        for text in ["::before:not(:is(.a, :hover))", "::before:is(:is(.a, :hover))"] {
+            let sheet = Css3::parse_str(
+                &format!("{text} {{}}"),
+                ParserConfig::default(),
+                CssOrigin::Author,
+                "t.css",
+            )
+            .expect("the sheet parses");
+            assert_eq!(
+                sheet.rules[0].selector().specificity_at(0),
+                Specificity::new(0, 1, 1),
+                "{text}"
+            );
+        }
+        let user_agent = prelude("::before:is(.a)", CssOrigin::UserAgent).expect("the rule is kept");
+        assert_ne!(
+            Some(user_agent),
+            prelude("::before:is(.a)", CssOrigin::Author),
+            "the user-agent sheet is not pruned"
+        );
+    }
+
+    /// The user-agent sheet names pseudos of the browser it was written for
+    /// (`:-internal-list-box`). They match nothing here, but their rules stay; a page's sheet gets
+    /// no such pass.
+    #[test]
+    fn only_the_user_agent_sheet_may_name_unknown_pseudos() {
+        for text in [
+            "select:-internal-list-box",
+            "input::-internal-input-suggested",
+            "body:-webkit-full-page-media",
+            "input::-internal-reveal.reveal",
+            "input::-webkit-datetime-edit-year-field[disabled]",
+        ] {
+            assert!(prelude(text, CssOrigin::UserAgent).is_some(), "{text}");
+            assert_eq!(prelude(text, CssOrigin::Author), None, "{text}");
+        }
+        for text in ["p >", "::before p", "::before > p"] {
+            assert_eq!(
+                prelude(text, CssOrigin::UserAgent),
+                None,
+                "its structure is checked all the same: {text}"
+            );
+        }
+    }
+
+    /// Whitespace before a comma, or at either end of a list member, is no descendant combinator.
+    #[test]
+    fn whitespace_next_to_a_comma_is_not_a_combinator() {
+        let author = |text| prelude(text, CssOrigin::Author);
+        for text in ["p , div", "p\n,div", "p /**/, div", "p\t,\tdiv"] {
+            assert_eq!(author(text), author("p,div"), "{text:?}");
+        }
+        for (spaced, tight) in [
+            (":not( p , div )", ":not(p,div)"),
+            (":is( p , div )", ":is(p,div)"),
+            (":has( > p , div )", ":has(>p,div)"),
+            ("p:nth-child(1 of p , div )", "p:nth-child(1 of p,div)"),
+        ] {
+            assert_eq!(author(spaced), author(tight), "{spaced}");
+        }
+    }
+
+    /// The whitespace after `]` is a descendant combinator: `[a] b` is two compounds.
+    #[test]
+    fn an_attribute_selector_ends_at_its_bracket() {
+        let combinators = |text: &str| {
+            prelude(text, CssOrigin::Author).map(|list| {
+                list.iter()
+                    .map(|complex| {
+                        complex
+                            .iter()
+                            .filter(|part| **part == CssSelectorPart::Combinator(Combinator::Descendant))
+                            .count()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (text, expected) in [
+            ("[a] b", vec![1]),
+            ("p[a] q, r", vec![1, 0]),
+            ("[a] .b", vec![1]),
+            ("[a=b i] p", vec![1]),
+            ("[a] #x", vec![1]),
+            ("[a] :hover", vec![1]),
+            ("[ a ] p", vec![1]),
+            ("[a] [b]", vec![1]),
+            ("[a] > p", vec![0]),
+            ("[a] , p", vec![0, 0]),
+            ("[a]", vec![0]),
+        ] {
+            assert_eq!(combinators(text), Some(expected), "{text}");
+        }
+    }
+
+    /// Pseudo-class names are kept lowercased, which is how the matcher compares them.
+    #[test]
+    fn pseudo_class_names_are_lowercased() {
+        assert_eq!(
+            prelude("a:HOVER:First-Child", CssOrigin::Author),
+            prelude("a:hover:first-child", CssOrigin::Author)
+        );
+    }
+
+    fn rules_of(css: &str) -> Vec<Vec<Vec<CssSelectorPart>>> {
+        let config = ParserConfig {
+            ignore_errors: true,
+            ..Default::default()
+        };
+        let sheet = Css3::parse_str(&format!("{css} x {{}}"), config, CssOrigin::Author, "test.css").unwrap();
+        sheet
+            .rules
+            .iter()
+            .map(|rule| rule.selector().complexes().map(<[_]>::to_vec).collect())
+            .collect()
+    }
+
+    /// A prefix stands for the namespace an `@namespace` rule gives it, as long as that rule comes
+    /// before every style rule. An undeclared prefix makes its selector invalid.
+    #[test]
+    fn namespace_prefixes_are_the_ones_declared() {
+        const SVG: &str = "http://www.w3.org/2000/svg";
+        let svg_rect = vec![
+            CssSelectorPart::Type(SVG.into()),
+            CssSelectorPart::Combinator(Combinator::Namespace),
+            CssSelectorPart::Type("rect".into()),
+        ];
+        let x = vec![vec![CssSelectorPart::Type("x".into())]];
+        let dot = vec![CssSelectorPart::Class("dot".into())];
+
+        for css in [
+            format!("@namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@namespace svg url('{SVG}'); svg|rect, .dot {{}}"),
+            format!("@namespace svg \"{SVG}\"; svg|rect, .dot {{}}"),
+            format!("@charset \"utf-8\"; @import url(a.css); @namespace svg '{SVG}'; svg|rect, .dot {{}}"),
+            format!("@namespace svg 'x'; @namespace svg '{SVG}'; svg|rect, .dot {{}}"),
+            // What is ignored leaves the window open.
+            format!("<!-- @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("--> @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@foo; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("p > > q {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@layer a; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@layer a; @import url(a.css); @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            // A known at-rule without its block is invalid, and ignored as well.
+            format!("@keyframes k; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@page; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            // So is one without the name or condition it needs.
+            format!("@keyframes {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@container {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+        ] {
+            assert_eq!(
+                rules_of(&css),
+                [vec![svg_rect.clone(), dot.clone()], x.clone()],
+                "{css}"
+            );
+        }
+
+        for css in [
+            "svg|rect, .dot {}".to_string(),
+            format!("@namespace SVG url({SVG}); svg|rect, .dot {{}}"),
+            format!("p {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@media all {{ @namespace svg url({SVG}); }} svg|rect, .dot {{}}"),
+            format!("@keyframes k {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@import url(a.css); @layer a; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@layer a {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@function --f() {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@page {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@starting-style {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            // A default namespace is a namespace rule all the same, so a layer statement after
+            // it is an ordinary rule.
+            format!("@namespace url(y); @layer a; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@namespace url({SVG}); svg|rect, .dot {{}}"),
+        ] {
+            let rules = rules_of(&css);
+            assert!(!rules.iter().any(|rule| rule.contains(&dot)), "{css}");
+        }
+
+        // An escaped `|` belongs to the prefix or the name it is written in.
+        assert_eq!(
+            rules_of(&format!("@namespace a\\|b url({SVG}); a\\|b|rect {{}}")),
+            [vec![svg_rect.clone()], x.clone()]
+        );
+        assert_eq!(
+            rules_of(&format!("@namespace a url({SVG}); a|b\\|c {{}}")),
+            [
+                vec![vec![
+                    CssSelectorPart::Type(SVG.into()),
+                    CssSelectorPart::Combinator(Combinator::Namespace),
+                    CssSelectorPart::Type("b|c".into()),
+                ]],
+                x.clone()
+            ]
+        );
+
+        // A known gap, not what the spec asks: the default namespace is not read yet, so a type
+        // without a prefix still matches in any namespace. This pins where it stands.
+        let rect = vec![vec![CssSelectorPart::Type("rect".into())]];
+        assert_eq!(
+            rules_of(&format!("@namespace url({SVG}); rect {{}}")),
+            [rect, x],
+            "the default namespace is not read yet"
+        );
+    }
+
+    /// `|p` keeps its type and adds no specificity of its own.
+    #[test]
+    fn a_type_in_no_namespace_counts_as_one_type() {
+        let parts = prelude("|p", CssOrigin::Author).unwrap();
+        assert_eq!(
+            parts,
+            [vec![
+                CssSelectorPart::Type("".into()),
+                CssSelectorPart::Combinator(Combinator::Namespace),
+                CssSelectorPart::Type("p".into())
+            ]]
+        );
+        assert_eq!(Specificity::from(parts[0].as_slice()), Specificity::new(0, 0, 1));
+    }
+
+    #[test]
+    fn flat_selectors_refuse_an_empty_complex() {
         let mut flat = FlatSelectors::default();
-        flat.next_complex();
         flat.parts.push(CssSelectorPart::Class("a".into()));
-        flat.next_complex();
-        flat.next_complex();
+        flat.close(false, false).unwrap();
+        assert!(flat.close(false, false).is_err(), "an empty member of a list");
         flat.parts.push(CssSelectorPart::Class("b".into()));
-        flat.next_complex();
+        flat.close(false, false).unwrap();
         assert_eq!(
             flat.into_lists(),
             [
@@ -1663,9 +2438,7 @@ mod tests {
             ]
         );
 
-        let mut flat = FlatSelectors::default();
-        flat.next_complex();
-        assert!(flat.into_selector().is_none());
+        assert!(FlatSelectors::default().into_selector().is_none());
     }
 
     #[test]
