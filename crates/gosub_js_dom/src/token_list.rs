@@ -218,8 +218,8 @@ fn value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R
 }
 
 fn set_value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    // no count check: a setter called without a value sets it from undefined (WebIDL 3.7.6)
     let list = this::<R>(s, args)?;
-    require::<R>(s, args, 1, "value setter")?;
     let value = string::<R>(s, args, 0)?.to_string_lossy().into_owned();
     change::<R, _>(s, |doc| doc.set_attribute(list.element, list.attribute, &value))?;
     Ok(s.undefined())

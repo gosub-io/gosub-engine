@@ -1184,6 +1184,18 @@ fn class_list_changes_write_the_attribute_back() {
 }
 
 #[test]
+fn the_value_setter_called_without_a_value_sets_undefined() {
+    check(
+        "<body><div id=d class=a></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             (Object.getOwnPropertyDescriptor(DOMTokenList.prototype, 'value').set.call(list), d.className === 'undefined')",
+            "(Object.getOwnPropertyDescriptor(Element.prototype, 'classList').set.call(d), d.className === 'undefined')",
+        ],
+    );
+}
+
+#[test]
 fn a_bad_token_throws_before_anything_changes() {
     check(
         "<body><div id=d class=a></div></body>",
