@@ -301,6 +301,7 @@ pub struct TabWorker<C: RenderConfiguration> {
     local_script_replies: tokio::sync::mpsc::UnboundedSender<LocalScriptReply>,
     local_script_inbox: tokio::sync::mpsc::UnboundedReceiver<LocalScriptReply>,
     /// Answers of the scripts sent to the renderer, from the threads that waited for them.
+    #[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
     remote_script_replies: tokio::sync::mpsc::UnboundedSender<RemoteScriptReply>,
     remote_script_inbox: tokio::sync::mpsc::UnboundedReceiver<RemoteScriptReply>,
     /// The number of the next script sent to the renderer, and of the next answer to
