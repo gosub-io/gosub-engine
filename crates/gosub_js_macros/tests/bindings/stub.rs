@@ -388,10 +388,6 @@ impl<'s> Scope<'s, Stub> for StubScope {
         Ok(Val::Undefined)
     }
 
-    fn get_symbol(&mut self, _object: Val, _symbol: WellKnownSymbol) -> JsResult<Val> {
-        Ok(Val::Undefined)
-    }
-
     fn set(&mut self, _object: Val, _key: &str, _value: Val) -> JsResult<()> {
         Ok(())
     }
