@@ -1152,6 +1152,76 @@ fn check_console_table<R: Runtime>() {
 | 0       | 1 |
 +---------+---+",
             ),
+            // a property that is no string is read at the string ToString gives, lone
+            // surrogates kept, and heads its column with that text
+            (
+                "console.table([{ '\\uD800': 1, '\\uFFFD': 2 }], [{ toString() { return '\\uD800' } }])",
+                "\
++---------+---+
+| (index) | \u{FFFD} |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            (
+                "console.table([{ '\\uD800': 1, '\\uFFFD': 2 }], [{ toString() { return '\\uFFFD' } }])",
+                "\
++---------+---+
+| (index) | \u{FFFD} |
++---------+---+
+| 0       | 2 |
++---------+---+",
+            ),
+            (
+                "console.table([{ '\\uD800': 1, '\\uFFFD': 2 }], [new String('\\uD800')])",
+                "\
++---------+---+
+| (index) | \u{FFFD} |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // ... so two that print alike are two columns
+            (
+                "console.table([{ '\\uD800': 1, '\\uFFFD': 2 }], \
+                   [{ toString() { return '\\uD800' } }, { toString() { return '\\uFFFD' } }])",
+                "\
++---------+---+---+
+| (index) | \u{FFFD} | \u{FFFD} |
++---------+---+---+
+| 0       | 1 | 2 |
++---------+---+---+",
+            ),
+            // ... and one column with the string it gives
+            (
+                "console.table([{ '\\uD800': 1 }], [{ toString() { return '\\uD800' } }, '\\uD800'])",
+                "\
++---------+---+
+| (index) | \u{FFFD} |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // a string property is the key as it is
+            (
+                "console.table([{ '\\uD800': 1, '\\uFFFD': 2 }], ['\\uD800'])",
+                "\
++---------+---+
+| (index) | \u{FFFD} |
++---------+---+
+| 0       | 1 |
++---------+---+",
+            ),
+            // a number is read at its text
+            (
+                "console.table([{ 1: 'x' }], [1])",
+                "\
++---------+-----+
+| (index) | 1   |
++---------+-----+
+| 0       | 'x' |
++---------+-----+",
+            ),
             // ... also a row that is no plain object or array
             (
                 "(() => { const e = new Error('m'); for (let i = 0; i < 200; i++) e['k' + i] = i; \
@@ -1793,6 +1863,14 @@ fn check_console_table<R: Runtime>() {
                try { console.table([{ a: 1 }], names()) } catch (x) { return x instanceof TypeError && !closed } })()",
         );
         assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+        // each element is converted once
+        check!(
+            s,
+            "(() => { let calls = 0; \
+               console.table([{ a: 1 }], [{ toString() { calls++; return 'a' } }, { toString() { calls++; return '\\uD800' } }]); \
+               return calls === 2 })()"
+        );
+        lines.borrow_mut().clear();
 
         // wide columns, from the data or from properties: the header, a row and the count fit
         for code in [
