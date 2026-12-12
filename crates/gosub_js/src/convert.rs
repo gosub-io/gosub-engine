@@ -159,7 +159,8 @@ fn open<'s, R: Runtime>(
         return Err(s.throw_error(ErrorKind::TypeError, &not_a_sequence));
     };
     // GetMethod: undefined and null are no method, anything else is called
-    let method = s.get_symbol(object, WellKnownSymbol::Iterator)?;
+    let key = s.symbol(WellKnownSymbol::Iterator);
+    let method = s.get_key(object, key)?;
     if matches!(s.kind(method), ValueKind::Undefined | ValueKind::Null) {
         return Err(s.throw_error(ErrorKind::TypeError, &not_a_sequence));
     }

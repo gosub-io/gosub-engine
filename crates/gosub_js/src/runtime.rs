@@ -177,7 +177,7 @@ pub enum ObjectClass {
     Other,
 }
 
-/// A symbol every realm has, which [`Scope::symbol`] gives and [`Scope::get_symbol`] reads.
+/// A symbol every realm has, which [`Scope::symbol`] gives and [`Scope::get_key`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WellKnownSymbol {
     /// `Symbol.iterator`.
@@ -261,8 +261,6 @@ pub trait Scope<'s, R: Runtime> {
     fn new_array(&mut self, values: &[R::Value<'s>]) -> JsResult<R::Object<'s>>;
     /// `object[key]`, getters and proxies included.
     fn get(&mut self, object: R::Object<'s>, key: &str) -> JsResult<R::Value<'s>>;
-    /// `object[symbol]`, getters and proxies included.
-    fn get_symbol(&mut self, object: R::Object<'s>, symbol: WellKnownSymbol) -> JsResult<R::Value<'s>>;
     /// `object[key] = value`, setters included. Fails where strict-mode code would throw.
     fn set(&mut self, object: R::Object<'s>, key: &str, value: R::Value<'s>) -> JsResult<()>;
     fn get_index(&mut self, object: R::Object<'s>, index: u32) -> JsResult<R::Value<'s>>;

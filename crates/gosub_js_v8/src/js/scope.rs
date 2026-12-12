@@ -410,12 +410,6 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         self.check(value)
     }
 
-    fn get_symbol(&mut self, object: Local<'s, v8::Object>, symbol: WellKnownSymbol) -> JsResult<Local<'s, v8::Value>> {
-        let key = self.symbol(symbol);
-        let value = object.get(&self.0, key);
-        self.check(value)
-    }
-
     fn set(&mut self, object: Local<'s, v8::Object>, key: &str, value: Local<'s, v8::Value>) -> JsResult<()> {
         let key = self.key(key)?;
         self.assign(object, key.into(), value)

@@ -360,17 +360,18 @@ fn check_sequences<R: Runtime>() {
         }
 
         // Symbol.iterator, through a getter and a proxy's trap
+        let iterator = s.symbol(WellKnownSymbol::Iterator);
         let object = eval::<R>(s, "({ get [Symbol.iterator]() { return 'getter' } })");
         let object = s.as_object(object).unwrap();
-        let value = s.get_symbol(object, WellKnownSymbol::Iterator).unwrap();
+        let value = s.get_key(object, iterator).unwrap();
         assert_eq!(s.to_string(value).unwrap(), "getter");
         let proxy = eval::<R>(s, "new Proxy({}, { get: (_, key) => key === Symbol.iterator ? 'trap' : 'other' })");
         let proxy = s.as_object(proxy).unwrap();
-        let value = s.get_symbol(proxy, WellKnownSymbol::Iterator).unwrap();
+        let value = s.get_key(proxy, iterator).unwrap();
         assert_eq!(s.to_string(value).unwrap(), "trap");
         let object = eval::<R>(s, "({ get [Symbol.iterator]() { throw new RangeError('no') } })");
         let object = s.as_object(object).unwrap();
-        let result = s.try_catch(|s| s.get_symbol(object, WellKnownSymbol::Iterator));
+        let result = s.try_catch(|s| s.get_key(object, iterator));
         assert!(matches!(result, Err(Caught::Exception { message, .. }) if message.contains("RangeError: no")));
 
         // sequence<T>: any iterable, each element converted

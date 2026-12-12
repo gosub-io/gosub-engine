@@ -240,9 +240,6 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn get(&mut self, _: Handle, _: &str) -> JsResult<Handle> {
         unused!()
     }
-    fn get_symbol(&mut self, _: Handle, _: WellKnownSymbol) -> JsResult<Handle> {
-        unused!()
-    }
     fn set(&mut self, _: Handle, _: &str, _: Handle) -> JsResult<()> {
         unused!()
     }
