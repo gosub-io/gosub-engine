@@ -197,6 +197,8 @@ fn main() {
         "engine-remote-scripts" => with_font_backend!(engine_remote_scripts),
         "engine-remote-controls" => with_font_backend!(engine_remote_controls),
         "engine-remote-media" => with_font_backend!(engine_remote_media),
+        "engine-remote-scroll-clamp" => with_font_backend!(engine_remote_scroll_clamp),
+        "engine-remote-scroll-clamp-lost" => with_font_backend!(engine_remote_scroll_clamp_lost),
         "renderer-input-tall" => with_font_backend!(renderer_input_tall),
         "renderer-resize" => with_font_backend!(renderer_resize),
         "renderer-input-retained" => with_font_backend!(renderer_input_retained),
@@ -4134,9 +4136,9 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
 }
 
 /// Two tabs on the same page in one resident renderer, each under its own media: one as
-/// printed in the dark scheme, one on the screen in the light one. Then the overrides change
-/// on the pages the renderer retains: each is styled again there, by a resize pass at the
-/// size it has, without a navigation.
+/// printed in the dark scheme at an emulated 2.5 device pixel ratio, one on the screen in the
+/// light one at the host's. Then the overrides change on the pages the renderer retains: each
+/// is styled again there, by a resize pass at the size it has, without a navigation.
 fn engine_remote_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -4163,12 +4165,14 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
         // Two rows, each showing one of two links: the hit test says which one is shown.
         let page = br#"<html><head><style>
                 body { margin: 0 } a { display: block; height: 40px }
-                #print, #dark { display: none }
+                #print, #dark, #hi { display: none }
                 @media print { #screen { display: none } #print { display: block } }
                 @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+                @media (min-resolution: 2.5dppx) { #lo { display: none } #hi { display: block } }
             </style></head><body>
                 <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
                 <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+                <div><a id="lo" href="/lo">l</a><a id="hi" href="/hi">h</a></div>
             </body></html>"#
             .to_vec();
         let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
@@ -4218,13 +4222,16 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
             let url = format!("http://127.0.0.1:{port}/");
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut tabs = Vec::new();
-            for overrides in [
-                MediaOverrides::default(),
-                MediaOverrides {
-                    media_type: Some(MediaType::Print),
-                    color_scheme: Some(ColorScheme::Dark),
-                    ..MediaOverrides::default()
-                },
+            for (overrides, dpr) in [
+                (MediaOverrides::default(), None),
+                (
+                    MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        color_scheme: Some(ColorScheme::Dark),
+                        ..MediaOverrides::default()
+                    },
+                    Some(2.5),
+                ),
             ] {
                 let Ok(tab) = zone.tab_builder().create().await else {
                     eprintln!("could not create a tab");
@@ -4239,6 +4246,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                     })
                     .await;
                 let _ = tab.send(TabCommand::SetMediaOverrides { overrides }).await;
+                let _ = tab.send(TabCommand::SetDevicePixelRatio { dpr }).await;
                 if tab.navigate(url.clone()).await.is_err() {
                     eprintln!("navigate failed");
                     return 1;
@@ -4273,14 +4281,14 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 tabs.push(tab);
             }
 
-            // The links both rows of `tab` show, asked until they are `want`.
+            // The links the rows of `tab` show, asked until they are `want`.
             let mut token = 0;
-            let mut rows = async |tab: &TabHandle, want: [&str; 2]| -> Result<(), String> {
+            let mut rows = async |tab: &TabHandle, want: [&str; 3]| -> Result<(), String> {
                 let want = want.map(|path| format!("{url}{path}"));
                 let mut seen = Vec::new();
                 for _ in 0..100 {
                     seen.clear();
-                    for y in [20.0, 60.0] {
+                    for y in [20.0, 60.0, 100.0] {
                         token += 1;
                         let _ = tab
                             .send(TabCommand::QueryHitTest {
@@ -4309,8 +4317,8 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
             };
             let (plain, emulated) = (&tabs[0], &tabs[1]);
             for (tab, want, what) in [
-                (plain, ["screen", "light"], "the plain tab"),
-                (emulated, ["print", "dark"], "the emulated tab"),
+                (plain, ["screen", "light", "lo"], "the plain tab"),
+                (emulated, ["print", "dark", "hi"], "the emulated tab"),
             ] {
                 if let Err(e) = rows(tab, want).await {
                     eprintln!("{what}: {e}");
@@ -4328,14 +4336,16 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                     },
                 })
                 .await;
+            let _ = plain.send(TabCommand::SetDevicePixelRatio { dpr: Some(2.5) }).await;
             let _ = emulated
                 .send(TabCommand::SetMediaOverrides {
                     overrides: MediaOverrides::default(),
                 })
                 .await;
+            let _ = emulated.send(TabCommand::SetDevicePixelRatio { dpr: None }).await;
             for (tab, want, what) in [
-                (plain, ["screen", "dark"], "the plain tab, now dark"),
-                (emulated, ["screen", "light"], "the emulated tab, cleared"),
+                (plain, ["screen", "dark", "hi"], "the plain tab, now dark at 2.5"),
+                (emulated, ["screen", "light", "lo"], "the emulated tab, cleared"),
             ] {
                 if let Err(e) = rows(tab, want).await {
                     eprintln!("{what}: {e}");
@@ -4355,6 +4365,270 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             println!("new overrides restyled both retained pages ({resizes} resize passes)");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// A page a resident renderer retains, scrolled far down, that printing makes shorter than the
+/// offset: the tab moves the offset onto the page, its history says so, and the next frames
+/// hold the page's tiles there.
+fn engine_remote_scroll_clamp<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(false)
+}
+
+/// The same for a page the renderer let go of first (three more tabs on the site push it past
+/// the retention cap): printing renders it again in full, and that render comes back shorter.
+fn engine_remote_scroll_clamp_lost<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(true)
+}
+
+fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::tab::{MediaOverrides, MediaType};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-scroll-clamp needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-scroll-clamp needs a Full-tier font system");
+            return 2;
+        }
+        let page = br#"<html><head><style>
+                body { margin: 0 } #block { height: 5000px; background: #36c }
+                @media print { #block { height: 100px } }
+            </style></head><body><div id="block"></div></body></html>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                })
+                .await;
+            if tab.navigate(url.clone()).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            let tab_id = tab.tab_id;
+            let finished = move |e: &EngineEvent| {
+                matches!(
+                    e,
+                    EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        tab_id: t,
+                        ..
+                    } if *t == tab_id
+                )
+            };
+            if let Err(e) = next_engine_event(&mut events, deadline, "the page to load", finished).await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            // Wait until the frame is at `want` with tiles under the viewport's top, from the
+            // screen layout taller than the 600px viewport when `tall`, else from the print
+            // layout that fits in it, and the tab's history holds the same offset.
+            let shown_at = async |want: i32, tall: bool| -> Result<(), String> {
+                let mut seen = None;
+                loop {
+                    let history = tab.history().current_entry().map(|e| e.scroll);
+                    if let Some(ExternalHandle::TileCache {
+                        scroll_y,
+                        tiles,
+                        page_height,
+                        ..
+                    }) = compositor.frame_for(tab.tab_id)
+                    {
+                        let top = scroll_y;
+                        let covered = tiles
+                            .iter()
+                            .any(|t| t.page_y <= top && top < t.page_y + t.height as f32);
+                        let laid_out = (page_height > 600.0) == tall;
+                        if scroll_y == want as f32 && covered && laid_out && history == Some((0, want)) {
+                            return Ok(());
+                        }
+                        seen = Some((scroll_y, covered, page_height, history));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        let layout = if tall { "the screen" } else { "the print" };
+                        return Err(format!(
+                            "timed out waiting for a frame of {layout} layout at {want} with tiles there; last (scroll_y, tiles there, page_height, history): {seen:?}"
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            if let Err(e) = shown_at(0, true).await {
+                eprintln!("first frame: {e}");
+                return 1;
+            }
+            let _ = tab.set_scroll(0, 3000).await;
+            if let Err(e) = shown_at(3000, true).await {
+                eprintln!("scrolled: {e}");
+                return 1;
+            }
+            println!("scrolled to 3000 on the 5000px page");
+            let mut others = Vec::new();
+            if lost {
+                for _ in 0..3 {
+                    let Ok(other) = zone.tab_builder().create().await else {
+                        eprintln!("could not create a tab");
+                        return 1;
+                    };
+                    let _ = other
+                        .send(TabCommand::SetViewport {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                        })
+                        .await;
+                    if other.navigate(url.clone()).await.is_err() {
+                        eprintln!("navigate failed");
+                        return 1;
+                    }
+                    let _ = other.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                    let other_id = other.tab_id;
+                    let finished = move |e: &EngineEvent| {
+                        matches!(
+                            e,
+                            EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { .. },
+                                tab_id: t,
+                                ..
+                            } if *t == other_id
+                        )
+                    };
+                    if let Err(e) = next_engine_event(&mut events, deadline, "another tab to load", finished).await {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                    loop {
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!("timed out waiting for another tab's frame");
+                            return 1;
+                        }
+                        match compositor.frame_for(other.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    }
+                    others.push(other);
+                }
+                println!("three more tabs on the site: the first page is let go of");
+            }
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let _ = tab
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        ..MediaOverrides::default()
+                    },
+                })
+                .await;
+            if let Err(e) = shown_at(0, false).await {
+                eprintln!("printed: {e}");
+                return 1;
+            }
+            // Which path printed the page: a retained page is laid out again by a resize pass,
+            // one let go of answers that pass with no page and is rendered again in full.
+            let tab_name = tab.tab_id.to_string();
+            let mut path = Vec::new();
+            loop {
+                match firehose.try_recv() {
+                    Ok(event) if event.data["tab"] == tab_name.as_str() => match event.kind.as_str() {
+                        "remote.resize" | "remote.navigate" => path.push(event.kind.clone()),
+                        "remote.resize.ended" => path.push(format!(
+                            "remote.resize.ended {}",
+                            event.data["outcome"].as_str().unwrap_or("")
+                        )),
+                        _ => {}
+                    },
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            let want: &[&str] = if lost {
+                &["remote.resize.ended no_page", "remote.navigate"]
+            } else {
+                &["remote.resize"]
+            };
+            if path != want {
+                eprintln!("printed: the passes for the tab were {path:?}, not {want:?}");
+                return 1;
+            }
+            println!("printed, the 100px page is shown at 0");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

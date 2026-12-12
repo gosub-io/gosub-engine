@@ -672,6 +672,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let mut pending_nav_rx: Option<oneshot::Receiver<NavigationResult<C>>> = None;
 
         loop {
+            self.follow_clamped_scroll();
             // A scroll since the reset makes the offset the shown page's again.
             if self.scroll_reset && !self.is_loading && (self.scroll_x, self.scroll_y) != (0, 0) {
                 self.scroll_reset = false;
@@ -1892,6 +1893,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
+            TabCommand::SetDevicePixelRatio { dpr } => {
+                self.context.set_device_pixel_ratio(dpr);
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
             TabCommand::PinchZoom {
                 focus_x,
                 focus_y,
@@ -2784,13 +2790,27 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Set the scroll offset immediately (clamped by the context) and re-render.
     fn apply_scroll(&mut self, x: i32, y: i32) {
         self.context.set_scroll(x as f64, y as f64);
+        self.follow_context_scroll();
+        self.runtime.dirty = true;
+        self.runtime.render_now = true;
+    }
+
+    /// A relayout that made the page shorter pulled the context's offset back onto it: take
+    /// that offset, and draw again, since the window there may still have to be asked for.
+    fn follow_clamped_scroll(&mut self) {
+        if self.context.take_scroll_clamped() {
+            self.follow_context_scroll();
+            self.runtime.dirty = true;
+        }
+    }
+
+    /// Take the context's scroll offset as this worker's, and stop any scroll animation.
+    fn follow_context_scroll(&mut self) {
         let (cx, cy) = self.context.scroll_xy();
         self.scroll_x = cx.round() as i32;
         self.scroll_y = cy.round() as i32;
         self.scroll.reset(cx, cy);
         self.scroll_anim_last = None;
-        self.runtime.dirty = true;
-        self.runtime.render_now = true;
     }
 
     /// Navigate to a new URL, cancelling any in-flight navigation. `history` says what the
@@ -3693,6 +3713,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             if self.context.poll_remote_passes() {
                 self.runtime.dirty = true;
             }
+            // Before the effects: an invalid control is placed at the offset the frame shows.
+            self.follow_clamped_scroll();
             self.apply_remote_effects();
             self.publish_remote_script_reports();
         }

@@ -78,6 +78,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `ResumeDrawing { fps }` / `SuspendDrawing` | Nothing paints before the first `ResumeDrawing`. |
 | `SetViewport { x, y, width, height }` | CSS px: the screen area the tab draws into. With [mobile viewport](#mobile-viewport) handling on, the page may be laid out at another size. |
 | `SetDisplayScale { scale }` | Target pixels per screen CSS px (egui's pixels per point). On backends that composite GPU tiles the frame is the screen at this scale. Until set, the device pixel ratio stands in. |
+| `SetDevicePixelRatio { dpr: Option<f32> }` | Devtools DPR emulation: the ratio the page sees instead of the host's, in `resolution` queries, `srcset` / `<picture>` choice and the `hairline` border width. Tiles are still drawn at the host's ratio. `None`, or a ratio that is not finite or not above 0, goes back to the host's. The page is styled again at once, in process or in its renderer process. Per tab, none for a new tab. |
 | `PinchZoom { focus_x, focus_y, factor }` | One step of a pinch, about a screen point: see [mobile viewport](#mobile-viewport). |
 | `SetScroll { x, y }` | Absolute; cancels any scroll animation. See [Scrolling](#scrolling). |
 | `SetTitle { title }` | A UA-set title, e.g. for a `LoadHtml` page with no `<title>`. |

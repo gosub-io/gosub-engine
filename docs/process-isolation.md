@@ -359,7 +359,8 @@ refused, and so is an image from a `srcset` or `<picture>` (`ResourceKind::Image
 { imageset: true }`). The renderer's `kind` is not checked, since claiming an image for a
 stylesheet only turns a refusal into an upgrade. The renderer also gets the tab's media environment
 (media type, `prefers-color-scheme`, reduced motion, contrast, forced colors: the user's settings
-with the tab's `SetMediaOverrides` over them, and the DPR) with every navigate and resize,
+with the tab's `SetMediaOverrides` over them, the DPR tiles are drawn at, and the one the page
+sees when the tab's `SetDevicePixelRatio` overrides it) with every navigate and resize,
 since it has no settings of its own to read. Tabs sharing a renderer each keep their own.
 Stylesheets and fonts are
 blocking (layout cannot proceed without them). Images ask **deferred**: the

@@ -4927,6 +4927,150 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// Two tabs show the same page each at the device pixel ratio it sees: one the host's, one
+    /// emulated. A new ratio, or none, styles a page a tab shows again.
+    #[tokio::test]
+    async fn two_tabs_see_the_same_page_each_at_its_own_ratio() {
+        use crate::events::{HitTestToken, TabCommand};
+
+        // Tests elsewhere in this binary set the host ratio to 1 or 2 for a moment; 3 is no
+        // host's here. The hit test says which link is shown.
+        let page = r#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px } #hi { display: none }
+                @media (min-resolution: 3dppx) { #lo { display: none } #hi { display: block } }
+            </style></head><body><a id="lo" href="/lo">l</a><a id="hi" href="/hi">h</a></body></html>"#;
+        let base = "http://dpr.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let plain = drawing_tab(&mut zone).await;
+        let emulated = drawing_tab(&mut zone).await;
+        emulated
+            .send(TabCommand::SetDevicePixelRatio { dpr: Some(3.0) })
+            .await
+            .expect("ratio");
+        for tab in [&plain, &emulated] {
+            tab.send(TabCommand::LoadHtml {
+                html: page.into(),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+        }
+
+        // The link shown, asked until it is `want`: the tab styles on its next frame.
+        let mut token = 0;
+        let mut shown = async |tab: &crate::tab::TabHandle, want: &str| {
+            let mut seen = None;
+            for _ in 0..50 {
+                token += 1;
+                tab.send(TabCommand::QueryHitTest {
+                    x: 5.0,
+                    y: 20.0,
+                    token: HitTestToken(token),
+                })
+                .await
+                .expect("hit test");
+                seen = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Ok(EngineEvent::HitTestResult { tab_id, token: t, hit }) = events.recv().await {
+                            if tab_id == tab.tab_id && t == HitTestToken(token) {
+                                return hit.link_url;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("no HitTestResult");
+                if seen.as_deref() == Some(format!("{base}{want}").as_str()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("expected {want}, the tab shows {seen:?}");
+        };
+        shown(&plain, "lo").await;
+        shown(&emulated, "hi").await;
+
+        plain
+            .send(TabCommand::SetDevicePixelRatio { dpr: Some(3.0) })
+            .await
+            .expect("ratio");
+        emulated
+            .send(TabCommand::SetDevicePixelRatio { dpr: None })
+            .await
+            .expect("cleared");
+        shown(&plain, "hi").await;
+        shown(&emulated, "lo").await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page scrolled far down that a relayout makes shorter than the offset: the tab moves
+    /// the offset onto the page, and reports it as for a scroll. Printing, a device pixel ratio
+    /// and a narrower window each make the page 100px tall.
+    #[tokio::test]
+    async fn a_page_made_shorter_than_its_scroll_offset_scrolls_onto_it() {
+        use crate::events::TabCommand;
+        use crate::tab::{MediaOverrides, MediaType};
+
+        let page = |when: &str| {
+            format!(
+                r#"<html><head><style>
+                    body {{ margin: 0 }} #block {{ height: 5000px }}
+                    @media {when} {{ #block {{ height: 100px }} }}
+                </style></head><body><div id="block">block</div></body></html>"#
+            )
+        };
+        let base = "http://scroll.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        // 3 is no host's ratio in this test binary.
+        let cases: [(&str, TabCommand); 3] = [
+            (
+                "print",
+                TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        ..MediaOverrides::default()
+                    },
+                },
+            ),
+            (
+                "(min-resolution: 3dppx)",
+                TabCommand::SetDevicePixelRatio { dpr: Some(3.0) },
+            ),
+            (
+                "(max-width: 500px)",
+                TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 600,
+                },
+            ),
+        ];
+        for (when, relayout) in cases {
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: page(when),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+            tab.set_scroll(0, 3000).await.expect("scroll");
+            assert_eq!(current_scroll_becomes(&tab, (0, 3000)).await, (0, 3000), "{when}");
+            tab.send(relayout).await.expect("relayout");
+            assert_eq!(current_scroll_becomes(&tab, (0, 0)).await, (0, 0), "{when}");
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// With its cache disabled a tab asks the server for the page and its stylesheet each
     /// time, fresh copies or not, without validators, and a plain reload does too. What it
     /// fetched is stored: a page first loaded with the cache disabled is answered from the
