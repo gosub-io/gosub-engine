@@ -182,27 +182,6 @@ impl Css3<'_> {
         ))
     }
 
-    fn parse_id_selector(&mut self) -> CssResult<Node> {
-        log::trace!("parse_id_selector");
-
-        let loc = self.tokenizer.current_location();
-
-        self.consume(TokenType::Delim('#'))?;
-
-        let t = self.consume_any()?;
-        let value = match t.token_type {
-            TokenType::Ident(s) => s,
-            _ => {
-                return Err(CssError::with_location(
-                    format!("Unexpected token {t:?}").as_str(),
-                    self.tokenizer.current_location(),
-                ));
-            }
-        };
-
-        Ok(Node::new(NodeType::IdSelector { value }, loc))
-    }
-
     fn parse_pseudo_element_selector(&mut self) -> CssResult<Node> {
         log::trace!("parse_pseudo_element_selector");
 
@@ -418,9 +397,9 @@ impl Css3<'_> {
                     self.tokenizer.reconsume(t);
                     self.parse_type_selector()?
                 }
+                // An ID selector is one hash token: `#/**/x` and `# x` are a `#` on its own.
                 TokenType::Delim('#') => {
-                    self.tokenizer.reconsume(t);
-                    self.parse_id_selector()?
+                    return Err(CssError::with_location("Expected an ID after #", t.location));
                 }
                 TokenType::Delim('&') => {
                     self.tokenizer.reconsume(t);
