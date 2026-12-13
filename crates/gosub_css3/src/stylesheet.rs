@@ -1321,7 +1321,7 @@ impl From<&[CssSelectorPart]> for Specificity {
         let mut id_count = 0;
         let mut class_count = 0;
         let mut element_count = 0;
-        for part in parts {
+        for (i, part) in parts.iter().enumerate() {
             match part {
                 CssSelectorPart::Id(_) => {
                     id_count += 1;
@@ -1329,7 +1329,11 @@ impl From<&[CssSelectorPart]> for Specificity {
                 CssSelectorPart::Class(_) => {
                     class_count += 1;
                 }
-                CssSelectorPart::Type(_) => {
+                // The namespace of `|p` is kept as a type before the namespace combinator, and is
+                // no type selector itself.
+                CssSelectorPart::Type(_)
+                    if parts.get(i + 1) != Some(&CssSelectorPart::Combinator(Combinator::Namespace)) =>
+                {
                     element_count += 1;
                 }
                 // An attribute selector counts as a class, same as `.foo` (Selectors L4 §17).

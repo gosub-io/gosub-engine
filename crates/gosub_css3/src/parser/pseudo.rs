@@ -4,6 +4,139 @@ use crate::Css3;
 use gosub_shared::errors::CssError;
 use gosub_shared::errors::CssResult;
 
+/// Pseudo-classes a stylesheet may name: Selectors L4, the HTML standard and the newer drafts,
+/// plus the prefixed names browsers still take. That includes the scrollbar pseudo-classes
+/// WebKit and Blink give their `::-webkit-scrollbar` pseudo-elements, `:horizontal` and the
+/// like; they are taken on their own too, but after a pseudo-element only after one of those.
+/// A name outside this list makes its selector invalid. Most are not matched yet, but
+/// they are valid, so they still count toward specificity; this list is about validity, not
+/// support.
+const KNOWN_PSEUDO_CLASSES: &[&str] = &[
+    "active",
+    "active-view-transition",
+    "any-link",
+    "autofill",
+    "blank",
+    "buffering",
+    "checked",
+    "closed",
+    "corner-present",
+    "current",
+    "decrement",
+    "default",
+    "defined",
+    "disabled",
+    "double-button",
+    "empty",
+    "enabled",
+    "end",
+    "first-child",
+    "first-of-type",
+    "focus",
+    "focus-visible",
+    "focus-within",
+    "fullscreen",
+    "future",
+    "has-slotted",
+    "horizontal",
+    "host",
+    "hover",
+    "in-range",
+    "increment",
+    "indeterminate",
+    "invalid",
+    "last-child",
+    "last-of-type",
+    "link",
+    "local-link",
+    "modal",
+    "muted",
+    "no-button",
+    "only-child",
+    "only-of-type",
+    "open",
+    "optional",
+    "out-of-range",
+    "past",
+    "paused",
+    "picture-in-picture",
+    "placeholder-shown",
+    "playing",
+    "popover-open",
+    "read-only",
+    "read-write",
+    "required",
+    "root",
+    "scope",
+    "seeking",
+    "single-button",
+    "stalled",
+    "start",
+    "target",
+    "target-within",
+    "unchecked",
+    "user-invalid",
+    "user-valid",
+    "valid",
+    "vertical",
+    "visited",
+    "volume-locked",
+    "window-inactive",
+    "-moz-any-link",
+    "-moz-focusring",
+    "-webkit-any-link",
+    "-webkit-autofill",
+    "-webkit-full-screen",
+];
+
+/// Pseudo-elements a stylesheet may name: CSS Pseudo-Elements 4 and the specs that add their own.
+/// Like the pseudo-classes, a name outside this list makes its selector invalid. The functional
+/// ones are `::slotted()`, `::part()` and `::highlight()`.
+const KNOWN_PSEUDO_ELEMENTS: &[&str] = &[
+    "after",
+    "backdrop",
+    "before",
+    "checkmark",
+    "column",
+    "cue",
+    "cue-region",
+    "details-content",
+    "file-selector-button",
+    "first-letter",
+    "first-line",
+    "grammar-error",
+    "marker",
+    "picker-icon",
+    "placeholder",
+    "scroll-marker",
+    "scroll-marker-group",
+    "search-text",
+    "selection",
+    "spelling-error",
+    "target-text",
+    "view-transition",
+];
+
+/// Whether `:name` is a pseudo-class a selector may use. The four pseudo-elements CSS2 wrote
+/// with one colon (`:before`) count, since they are still valid that way.
+pub(crate) fn is_known_pseudo_class(name: &str) -> bool {
+    KNOWN_PSEUDO_CLASSES
+        .iter()
+        .chain(&["before", "after", "first-line", "first-letter"])
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Whether `::name` is a pseudo-element a selector may use. Any `-webkit-` one is valid, and
+/// matches nothing when it is not known, for compatibility with the pages that rely on that
+/// (Selectors L4, Appendix B); other prefixes get no such pass.
+pub(crate) fn is_known_pseudo_element(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("-webkit-"))
+        || KNOWN_PSEUDO_ELEMENTS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+}
+
 impl Css3<'_> {
     fn parse_pseudo_function_selector_list(&mut self) -> CssResult<Node> {
         log::trace!("parse_pseudo_function_selector_list");
@@ -129,6 +262,7 @@ impl Css3<'_> {
     }
 
     /// Reads a whitespace-separated sequence of idents, e.g. the part name list of `::part(a b)`.
+    /// There has to be one at least: `::part()` is invalid.
     fn parse_pseudo_function_ident_sequence(&mut self) -> CssResult<Node> {
         log::trace!("parse_pseudo_function_ident_sequence");
 
@@ -143,6 +277,12 @@ impl Css3<'_> {
             } else {
                 break;
             }
+        }
+        if children.is_empty() {
+            return Err(CssError::with_location(
+                "Expected a name",
+                self.tokenizer.current_location(),
+            ));
         }
 
         Ok(Node::new(NodeType::Value { children }, loc))

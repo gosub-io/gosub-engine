@@ -34,7 +34,7 @@ use gosub_css3::media_query::{ColorScheme, MediaEnvironment, MediaType, ReducedM
 use gosub_interface::css3::{CssSystem, HoverFingerprints};
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_render_pipeline::common::browser_state::{BrowserState, WireframeState};
 use gosub_render_pipeline::common::document::pipeline_doc::{GosubDocumentAdapter, PipelineDocument};
 // The form tests reach it through `super::*`; hit testing itself moved to `input`.
@@ -97,9 +97,22 @@ fn hover_matches<C: RenderConfiguration>(fp: &HoverFingerprints, doc: &EngineDoc
             return true;
         }
     }
+    // In quirks mode the matcher takes class and ID selectors without regard to ASCII case, so
+    // this lookup has to as well.
+    let quirks = doc.quirks_mode() == QuirksMode::Quirks;
+    let in_fp = |names: &std::collections::HashSet<String>, name: &str| {
+        names.contains(name) || (quirks && names.iter().any(|known| known.eq_ignore_ascii_case(name)))
+    };
+    if quirks && !fp.classes.is_empty() {
+        if let Some(classes) = doc.attribute(node_id, "class") {
+            if classes.split_ascii_whitespace().any(|class| in_fp(&fp.classes, class)) {
+                return true;
+            }
+        }
+    }
     if !fp.ids.is_empty() {
         if let Some(id_attr) = doc.attribute(node_id, "id") {
-            if fp.ids.contains(id_attr) {
+            if in_fp(&fp.ids, id_attr) {
                 return true;
             }
         }
