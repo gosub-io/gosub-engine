@@ -387,6 +387,9 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// marks `page.first_paint`. Set when a navigation commits, cleared by that frame: frames
     /// of the old page drawn while the new one loads do not count.
     first_paint_due: bool,
+    /// The document's thread ended under its page, with what it said: the tab ends as it does
+    /// when the worker itself panics.
+    document_gone: Option<String>,
     /// The committed navigation whose [`NavigationEvent::Diagnostics`] is still to be sent: with
     /// its first frame, once styles are computed (or, out of process, once the renderer has
     /// reported them).
@@ -404,6 +407,17 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// height are only known then, and `set_scroll` clamps against the latter). Set by
     /// `on_nav_result`, consumed by `tick_draw`.
     pending_scroll: Option<PendingScroll>,
+    /// Fragment navigations made while posts to the document half on its thread were
+    /// unanswered, oldest first: each is made once the answers to those posts are acted on, in
+    /// the order the commands came. A command that navigates or moves in history makes them
+    /// at once; a scroll the user makes at the tab makes them at once without their scroll.
+    waiting_navigations: std::collections::VecDeque<WaitingNavigation>,
+    /// While waiting navigations are made without their scroll: the offset the user scrolled
+    /// from, which the entry they leave keeps.
+    unscrolled: Option<(i32, i32)>,
+    /// The answers of the document half on its thread are being acted on: a fragment
+    /// navigation one asks for is in their order already.
+    acting_on_replies: bool,
     /// Download offers whose body is still held, oldest first; looked up by
     /// [`DownloadOfferId`]. Bounded by `remember_offer`.
     pending_offers: std::collections::VecDeque<PendingOffer>,
@@ -427,6 +441,20 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// The document shown is a [`HistoryIntent::StandIn`]: its scroll offset is not the
     /// entry's.
     stand_in: bool,
+}
+
+/// A fragment navigation waiting for the answers to what was posted to the document thread
+/// before it, as `navigate_request` was asked for it.
+struct WaitingNavigation {
+    /// The posts whose answers come first.
+    after: u64,
+    url: Url,
+    method: Method,
+    body: Option<RequestBody>,
+    history: HistoryIntent,
+    initiator: Option<Url>,
+    referrer_policy: Option<gosub_sonar::ReferrerPolicy>,
+    cache_mode: CacheMode,
 }
 
 /// Deferred scroll for a freshly committed document.
@@ -551,12 +579,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             active_nav: None,
             timing_scope: None,
             first_paint_due: false,
+            document_gone: None,
             diagnostics_due: None,
             history: History::default(),
             reported_cursor: CursorShape::Default,
             page_capture: false,
             page_focus: None,
             pending_scroll: None,
+            waiting_navigations: std::collections::VecDeque::new(),
+            unscrolled: None,
+            acting_on_replies: false,
             pending_offers: std::collections::VecDeque::new(),
             downloads: std::collections::HashMap::new(),
             next_offer: 0,
@@ -603,13 +635,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 return; // clean exit: TabClosed was emitted by the run loop
             };
             let error = if join_err.is_panic() {
-                match join_err.into_panic().downcast::<String>() {
-                    Ok(msg) => *msg,
-                    Err(payload) => payload
-                        .downcast::<&'static str>()
-                        .map(|msg| msg.to_string())
-                        .unwrap_or_else(|_| "panic with non-string payload".into()),
-                }
+                crate::engine::script::panic_message(join_err.into_panic().as_ref())
             } else {
                 "worker task was cancelled".into()
             };
@@ -668,6 +694,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // iterations even when another arm fires first.  oneshot::Receiver is Unpin, so
         // `&mut pending_nav_rx.as_mut().unwrap()` is a stable borrow we can reuse.
         let mut pending_nav_rx: Option<oneshot::Receiver<NavigationResult<C>>> = None;
+        let mut crashed = None;
 
         loop {
             // A scroll since the reset makes the offset the shown page's again.
@@ -730,8 +757,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.send_event(event);
                 }
 
-                // The answer of the document half on its thread
-                () = self.context.page_replies_ready(), if self.context.page_replies_due() => {
+                // The answer of the document half on its thread, or its thread ending
+                () = self.context.page_replies_ready(), if self.context.page_on_thread() => {
                     self.act_on_page_replies();
                     if std::mem::replace(&mut self.runtime.render_now, false) && self.runtime.drawing_enabled {
                         if let Err(e) = self.tick_draw().await {
@@ -758,6 +785,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     }
                 }
             }
+
+            // Whichever arm found it: nothing of the page is left to show or to take input.
+            if let Some(error) = self.document_gone.take() {
+                crashed = Some(error);
+                break;
+            }
         }
 
         // Drop the jar reference before announcing closure: a fetch that outlives
@@ -776,9 +809,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.context.release_remote_renderer();
 
         // Receiver may already be gone at shutdown; that is expected.
-        let _ = self.zone_context.event_tx.send(EngineEvent::TabClosed {
-            tab_id: self.tab_id,
-            zone_id: self.zone_id,
+        let _ = self.zone_context.event_tx.send(match crashed {
+            Some(error) => EngineEvent::TabCrashed {
+                tab_id: self.tab_id,
+                zone_id: self.zone_id,
+                error,
+            },
+            None => EngineEvent::TabClosed {
+                tab_id: self.tab_id,
+                zone_id: self.zone_id,
+            },
         });
         self.services.storage.drop_tab(self.zone_id, self.tab_id);
     }
@@ -992,6 +1032,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         self.context.set_document_referrer_policy(referrer_policy);
                         self.context.set_document_navigation(nav_id);
                         self.context.set_deferred_fonts(deferred_fonts);
+                        // From here on the document half lives on that thread, with the DOM
+                        // its scripts change.
+                        if let Some(thread) = self.script.clone() {
+                            if let Err(e) = self.context.move_page_to_thread(thread) {
+                                log::warn!("Tab {:?}: the document stays on the tab: {e:?}", self.tab_id);
+                            }
+                        }
                         if let Some(cancel) = &nav_cancel {
                             if let Some(icon) = crate::html::favicon_url::<C>(&doc, &final_url) {
                                 self.fetch_favicon(icon, cancel);
@@ -1759,6 +1806,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::Reload { ignore_cache } => {
+                self.make_waiting_navigations();
                 // The shown page when an entry holds it. Else the entry's address: a restored
                 // history whose load failed left no page, or the page from before it, which
                 // none of its entries holds.
@@ -1780,6 +1828,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::GoBack => {
+                self.make_waiting_navigations();
                 self.save_scroll();
                 if let Some(entry) = self.history.go_back() {
                     self.traverse_history(entry);
@@ -1787,6 +1836,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::GoForward { entry } => {
+                self.make_waiting_navigations();
                 self.save_scroll();
                 if let Some(entry) = self.history.go_forward(entry) {
                     self.traverse_history(entry);
@@ -1794,10 +1844,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::RestoreHistory { history } => {
+                self.make_waiting_navigations();
                 self.restore_history(history);
                 ControlFlow::Continue
             }
             TabCommand::GoToHistoryEntry { entry } => {
+                self.make_waiting_navigations();
                 if Some(entry) != self.history.current() {
                     self.save_scroll();
                     if let Some(entry) = self.history.go_to(entry) {
@@ -1821,6 +1873,29 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             #[cfg(test)]
             TabCommand::CrashForTest => panic!("deliberate test crash"),
+            #[cfg(test)]
+            TabCommand::CrashDocumentForTest => {
+                self.context.crash_page_for_test();
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
+            TabCommand::HoldDocumentThreadForTest(gate) => {
+                if self.context.page_on_thread() {
+                    self.context.hold_page_for_test(gate);
+                } else if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(move |_| {
+                        crate::engine::script::test_gate::pass(&format!("gate:{gate}"))
+                    }));
+                }
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
+            TabCommand::EndDocumentThreadForTest => {
+                if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(|_| panic!("a script that panics")));
+                }
+                ControlFlow::Continue
+            }
             TabCommand::QueryHitTest { x, y, token } => {
                 let (x, y) = self.layout_point(x, y);
                 let hit = self.context.hit_test(x as f64, y as f64, self.current_url.as_ref());
@@ -1851,7 +1926,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 focus_y,
                 factor,
             } => {
+                let from = (self.scroll_x, self.scroll_y);
+                let before = (self.scroll.target(), self.visual.offset());
                 self.pinch_zoom(focus_x, focus_y, factor);
+                // a pinch that moved the view is the user's scroll, as a wheel's
+                if (self.scroll.target(), self.visual.offset()) != before {
+                    self.make_waiting_navigations_unscrolled(from);
+                }
                 ControlFlow::Continue
             }
             TabCommand::MouseScroll {
@@ -1896,7 +1977,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         None => {}
                     }
                 }
-                self.wheel_scrolls_page(wheel)
+                let from = (self.scroll_x, self.scroll_y);
+                let before = (self.scroll.target(), self.visual.offset());
+                let flow = self.wheel_scrolls_page(wheel);
+                if (self.scroll.target(), self.visual.offset()) != before {
+                    self.make_waiting_navigations_unscrolled(from);
+                }
+                flow
             }
             TabCommand::MouseMove { x, y } => {
                 let (x, y) = self.layout_point(x, y);
@@ -1994,6 +2081,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // the top where a failed load's reset left it, and also while a load runs: if it
                 // fails, the page left up is where the shell put it.
                 self.scroll_reset = false;
+                self.make_waiting_navigations_unscrolled((self.scroll_x, self.scroll_y));
                 self.apply_scroll(x, y);
                 ControlFlow::Continue
             }
@@ -2383,30 +2471,98 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Apply what the document half on its thread answered, and act on what that asked of the
     /// tab, as the same answers are acted on at once when it is here.
     fn act_on_page_replies(&mut self) {
-        let due = self.context.page_replies_due();
-        if due && self.context.apply_page_replies().is_err() {
-            log::warn!("Tab {:?}: the document thread is gone", self.tab_id);
+        loop {
+            let due = self.context.page_replies_due();
+            if due {
+                let through = self
+                    .waiting_navigations
+                    .front()
+                    .map_or(u64::MAX, |waiting| waiting.after);
+                if let Err(gone) = self.context.apply_page_replies_through(through) {
+                    log::error!("Tab {:?}: the document thread is gone: {}", self.tab_id, gone.0);
+                    self.document_gone = Some(gone.0);
+                }
+            }
+            self.acting_on_replies = true;
+            let notes = self.context.take_page_notes();
+            if notes.focus_moved {
+                self.emit_focus_changed();
+                self.runtime.dirty = true;
+            }
+            self.runtime.dirty |= notes.dirty;
+            self.runtime.render_now |= notes.render_now;
+            for wheel in notes.wheel {
+                let _ = self.wheel_scrolls_page(wheel);
+            }
+            if notes.diagnostics {
+                self.send_due_diagnostics();
+            }
+            // input answered here has had its effects acted on already
+            if due {
+                self.apply_input_effects();
+            }
+            self.acting_on_replies = false;
+            let mut landed = false;
+            while self
+                .waiting_navigations
+                .front()
+                .is_some_and(|waiting| self.context.page_answered() >= waiting.after)
+            {
+                if let Some(waiting) = self.waiting_navigations.pop_front() {
+                    self.make_waiting_navigation(waiting);
+                    landed = true;
+                }
+            }
+            // the answers after the one that landed are acted on in turn
+            if !landed || !self.context.page_replies_due() || self.document_gone.is_some() {
+                break;
+            }
         }
-        let notes = self.context.take_page_notes();
-        if notes.focus_moved {
-            self.emit_focus_changed();
-            self.runtime.dirty = true;
+    }
+
+    /// Make a navigation that waited for the answers before it, now that they were acted on:
+    /// in their order, so it does not wait again.
+    fn make_waiting_navigation(&mut self, waiting: WaitingNavigation) {
+        let acting = std::mem::replace(&mut self.acting_on_replies, true);
+        self.navigate_request(
+            waiting.url.to_string(),
+            waiting.method,
+            waiting.body,
+            waiting.history,
+            waiting.initiator.as_ref(),
+            waiting.referrer_policy,
+            waiting.cache_mode,
+        );
+        self.acting_on_replies = acting;
+    }
+
+    /// A command that reads the URL or history, or moves in it, comes after the fragment
+    /// navigations still waiting for the document thread's answers: they are made now, as they
+    /// would have been before it here.
+    fn make_waiting_navigations(&mut self) {
+        // What the thread answered already, the frame a fragment's target is looked up in
+        // among it, is acted on first: here it would have been before the command came.
+        if !self.waiting_navigations.is_empty() {
+            self.act_on_page_replies();
         }
-        self.runtime.dirty |= notes.dirty;
-        self.runtime.render_now |= notes.render_now;
-        for wheel in notes.wheel {
-            let _ = self.wheel_scrolls_page(wheel);
+        self.make_all_waiting_navigations();
+    }
+
+    fn make_all_waiting_navigations(&mut self) {
+        for navigation in std::mem::take(&mut self.waiting_navigations) {
+            self.make_waiting_navigation(navigation);
         }
-        if let Some(y) = notes.fragment_y {
-            self.apply_scroll(0, y.round() as i32);
+    }
+
+    /// The user scrolled at the tab, from `from`: the fragment navigations still waiting for
+    /// the document thread's answers are made now, without their scroll, so the user's wins.
+    fn make_waiting_navigations_unscrolled(&mut self, from: (i32, i32)) {
+        if self.waiting_navigations.is_empty() {
+            return;
         }
-        if notes.diagnostics {
-            self.send_due_diagnostics();
-        }
-        // input answered here has had its effects acted on already
-        if due {
-            self.apply_input_effects();
-        }
+        self.unscrolled = Some(from);
+        self.make_all_waiting_navigations();
+        self.unscrolled = None;
     }
 
     /// Send one input event to the page, where its DOM is, and act on what it asked for so far.
@@ -2617,7 +2773,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         match history {
             HistoryIntent::Push => {
-                self.save_scroll();
+                match self.unscrolled {
+                    Some((x, y)) => {
+                        if let Some(entry) = self.document_entry.filter(|_| self.scroll_settled()) {
+                            self.history.set_entry_scroll(entry, x, y);
+                        }
+                    }
+                    None => self.save_scroll(),
+                }
                 // The new entry holds the same document, so the answer to a POST still.
                 let post = self
                     .document_entry
@@ -2637,6 +2800,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // arriving at the fragment).
         let target = match history {
             HistoryIntent::Traverse(entry) => self.history.entry(entry).map(|e| e.scroll),
+            // the user scrolled at the tab since it was asked for
+            _ if self.unscrolled.is_some() => None,
             _ => url
                 .fragment()
                 .and_then(|f| self.context.fragment_target_y(f))
@@ -2708,6 +2873,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             Ok(u) => u,
             Err(_) => return,
         };
+        let asked = history;
+        // A navigation asked for at a command comes after those still waiting: they are made
+        // first, so what follows reads the URL and history they leave. One to a fragment of
+        // this document waits behind them instead.
+        let waits_too = matches!(history, HistoryIntent::Push | HistoryIntent::Replace)
+            && url.fragment().is_some()
+            && self.is_same_document(&url);
+        if !self.acting_on_replies && !waits_too {
+            self.make_waiting_navigations();
+        }
 
         // To the document's own URL, by the user or a page of the same origin, the navigation
         // takes the current entry's place (HTML's navigate: "replace"). Only while the cursor
@@ -2738,8 +2913,36 @@ impl<C: RenderConfiguration> TabWorker<C> {
             HistoryIntent::StandIn => false,
         };
         if same_document {
+            // The document half on its thread still owes answers to what was asked of it before
+            // (a key's scroll, a link followed by the keyboard): the navigation comes after
+            // them, as it does here (`act_on_page_replies`). A traversal is the user's and does
+            // not wait.
+            if !matches!(history, HistoryIntent::Traverse(_))
+                && self.context.page_on_thread()
+                && !self.acting_on_replies
+                && self.context.page_replies_due()
+            {
+                self.waiting_navigations.push_back(WaitingNavigation {
+                    after: self.context.page_posts(),
+                    url,
+                    method,
+                    body,
+                    history: asked,
+                    initiator: initiator.cloned(),
+                    referrer_policy,
+                    cache_mode,
+                });
+                return;
+            }
             self.navigate_same_document(url, history);
             return;
+        }
+        if self.acting_on_replies {
+            // An answer asked for this one: those waiting were asked for after it, and are
+            // made right after it, as they would be here.
+            for waiting in &mut self.waiting_navigations {
+                waiting.after = 0;
+            }
         }
 
         // Leaving the current entry: remember where the user was so back/forward can restore
@@ -3096,6 +3299,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Right after a load of the current entry failed, HTML at that entry's address is the
     /// shell's page for the failure: it stands in for the entry instead of adding one.
     fn begin_local_load(&mut self, source: HtmlSource, url: Url) {
+        self.make_waiting_navigations();
         let intent = if self.is_error && self.history.current_entry().is_some_and(|e| e.url == url) {
             HistoryIntent::StandIn
         } else {

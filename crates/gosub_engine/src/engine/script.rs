@@ -15,7 +15,7 @@ use crate::html::DocumentParse;
 
 pub(crate) use gosub_js_host::{unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread};
 
-#[cfg(all(test, feature = "js"))]
+#[cfg(test)]
 pub(crate) mod test_gate;
 
 /// The engine's script host, or why there is none.
@@ -89,6 +89,16 @@ pub(crate) fn to_json(value: ScriptValue) -> serde_json::Value {
         ScriptValue::String(s) => Value::String(s),
         ScriptValue::Json(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
     }
+}
+
+/// What a panic said, as far as it says anything: its message, when it has one.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    payload
+        .downcast_ref::<&'static str>()
+        .map_or_else(|| "panic with non-string payload".to_owned(), |text| (*text).to_owned())
 }
 
 #[cfg(test)]

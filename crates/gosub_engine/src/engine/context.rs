@@ -427,9 +427,10 @@ enum PageHandle<C: RenderConfiguration> {
     Thread(PageThread<C>),
 }
 
-/// The document half's thread has ended: nothing posted to it is answered any more.
+/// The document half's thread has ended: nothing posted to it is answered any more. Why, as
+/// far as it is known: what a task that panicked there said.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PageGone;
+pub(crate) struct PageGone(pub String);
 
 /// A scroll or hover exchange the tab is waiting on.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -969,8 +970,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// [`Self::page_do`], and `then` on this half with the answer: at once when the document
-    /// half is here, when the reply is applied ([`Self::apply_page_replies`]) when it is on its
-    /// thread.
+    /// half is here, when the reply is applied ([`Self::apply_page_replies_through`]) when it
+    /// is on its thread.
     fn page_task_then<R: Send + 'static>(
         &mut self,
         call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static,
@@ -1014,8 +1015,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Move the document half onto `thread`, the document's script thread: from here on this
     /// half reaches it by task. A thread that refuses it leaves it here. Nothing to move, or
     /// moved already: nothing happens.
-    // Only tests move a document half onto its thread until threads are switched on.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn move_page_to_thread(
         &mut self,
         thread: Arc<crate::engine::script::ScriptThread>,
@@ -1057,17 +1056,34 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// Apply what the document half on its thread has answered so far, in the order posted.
+    #[cfg(test)]
     pub(crate) fn apply_page_replies(&mut self) -> Result<(), PageGone> {
+        self.apply_page_replies_through(u64::MAX)
+    }
+
+    /// Apply what the document half on its thread has answered to the posts up to the one
+    /// numbered `through` ([`Self::page_posts`] after it), in the order posted; the answers to
+    /// later ones stay due.
+    pub(crate) fn apply_page_replies_through(&mut self, through: u64) -> Result<(), PageGone> {
         let Some(PageHandle::Thread(thread)) = self.page.as_mut() else {
             return Ok(());
         };
-        let replies = thread.take_replies();
+        let replies = thread.take_replies_through(through);
         self.apply_replies(replies)
+    }
+
+    /// The number of the last post to the document half on its thread whose answer was
+    /// applied; 0 while it is here.
+    pub(crate) fn page_answered(&self) -> u64 {
+        match self.page.as_ref() {
+            Some(PageHandle::Thread(thread)) => thread.handed(),
+            _ => 0,
+        }
     }
 
     /// Wait for the answer to everything posted to the document half on its thread, and apply
     /// it. Cancel safe: what was taken is applied by the next call.
-    // as `move_page_to_thread`
+    // The tab worker does not wait for all of it: it applies answers as they come.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn settle_page(&mut self) -> Result<(), PageGone> {
         let Some(PageHandle::Thread(thread)) = self.page.as_mut() else {
@@ -1081,8 +1097,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// made, then what the caller does with the answer.
     fn apply_replies(&mut self, replies: page_thread::Replies<C>) -> Result<(), PageGone> {
         let (replies, gone) = match replies {
-            Ok(replies) => (replies, false),
-            Err(replies) => (replies, true),
+            Ok(replies) => (replies, None),
+            Err((replies, why)) => (replies, Some(why)),
         };
         for reply in replies {
             let owed = self.page_needs_render();
@@ -1105,10 +1121,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             (reply.then)(self);
         }
-        if gone {
-            return Err(PageGone);
+        match gone {
+            Some(why) => Err(PageGone(why)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// What the document half said of itself last, when it is what this tab shows.
@@ -1184,8 +1200,26 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page_task_here(call).expect("a document parsed here")
     }
 
+    /// Hold the document half on its thread at `gate` with a call whose answer the tab waits
+    /// for, so the thread is busy as with a running script.
+    #[cfg(test)]
+    pub(crate) fn hold_page_for_test(&mut self, gate: &'static str) {
+        self.page_do(move |_| crate::engine::script::test_gate::pass(&format!("gate:{gate}")));
+    }
+
+    /// Panic in a call into the document half, where it is, saying which thread that is.
+    #[cfg(test)]
+    pub(crate) fn crash_page_for_test(&mut self) {
+        self.page_do(|_| -> () {
+            panic!(
+                "deliberate document crash on {}",
+                std::thread::current().name().unwrap_or("an unnamed thread")
+            )
+        });
+    }
+
     /// How many tasks were posted to the document half on its thread; 0 while it is here.
-    fn page_posts(&self) -> u64 {
+    pub(crate) fn page_posts(&self) -> u64 {
         match self.page.as_ref() {
             Some(PageHandle::Thread(thread)) => thread.posts(),
             _ => 0,
@@ -2410,16 +2444,23 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Whether answers of the document half on its thread are still to be applied: the tab
     /// worker waits for them ([`Self::page_replies_ready`]) and applies them
-    /// ([`Self::apply_page_replies`]).
+    /// ([`Self::apply_page_replies_through`]).
     pub(crate) fn page_replies_due(&self) -> bool {
         matches!(&self.page, Some(PageHandle::Thread(thread)) if thread.waiting())
     }
 
-    /// Wait until an answer of the document half on its thread is in, or its thread is gone.
-    /// Cancel safe. Pending while none is due.
+    /// Whether the document half is on its thread: the tab worker waits on it
+    /// ([`Self::page_replies_ready`]) for its answers and for the thread ending.
+    pub(crate) fn page_on_thread(&self) -> bool {
+        matches!(&self.page, Some(PageHandle::Thread(_)))
+    }
+
+    /// Wait until an answer of the document half on its thread is in, or its thread is gone,
+    /// also with nothing posted. Cancel safe. Pending while there is no document half on a
+    /// thread.
     pub(crate) async fn page_replies_ready(&mut self) {
         match self.page.as_mut() {
-            Some(PageHandle::Thread(thread)) if thread.waiting() => thread.ready().await,
+            Some(PageHandle::Thread(thread)) => thread.ready().await,
             _ => std::future::pending().await,
         }
     }
@@ -2672,8 +2713,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// the first `<a name=…>` with that name. An empty fragment or `top` means the top of the
     /// document. `None` when nothing matches or layout has not run yet.
     ///
-    /// With the document half on its thread the target is looked up there: `None`, and the
-    /// reply notes `fragment_y` when there is one.
+    /// With the document half on its thread the target is looked up in the targets of the
+    /// frame it handed over, as for a remotely rendered page: at once, so the scroll there
+    /// takes its place among the others.
     pub fn fragment_target_y(&mut self, fragment: &str) -> Option<f64> {
         if let Some(page) = self.shown_here() {
             return page.fragment_target_y(fragment);
@@ -2682,20 +2724,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if decoded.is_empty() || decoded == "top" {
             return Some(0.0);
         }
-        if self.page_shown() && self.here().is_none() {
-            let fragment = fragment.to_owned();
-            self.page_task_then(
-                move |page| page.fragment_target_y(&fragment),
-                |ctx, y| {
-                    if y.is_some() {
-                        ctx.page_notes.fragment_y = y;
-                    }
-                },
-            );
-            return None;
-        }
-        // A remotely rendered page: no local layout, the renderer's list.
-        let targets = &self.pipeline_cache.as_ref()?.fragment_targets;
+        let targets = if self.page_shown() {
+            self.frame.as_ref()?.fragment_targets.as_deref()?
+        } else {
+            // A remotely rendered page: no local layout, the renderer's list.
+            &self.pipeline_cache.as_ref()?.fragment_targets
+        };
         crate::fork_server::protocol::find_fragment_target(targets, &decoded)
     }
 
@@ -3779,8 +3813,6 @@ pub(crate) struct PageNotes {
     pub focus_moved: bool,
     /// Wheel turns the page did not take, in order: the page scrolls by them.
     pub wheel: Vec<PageWheel>,
-    /// The page-space top of a URL fragment's target the page found: the page scrolls there.
-    pub fragment_y: Option<f64>,
     /// The document's diagnostics came in ([`BrowsingContext::page_diagnostics`]).
     pub diagnostics: bool,
 }
@@ -8042,42 +8074,58 @@ mod tests {
             let settled = tokio::time::timeout(std::time::Duration::from_secs(10), ctx.settle_page())
                 .await
                 .unwrap();
-            assert_eq!(settled, Err(PageGone));
-            assert_eq!(ctx.apply_page_replies(), Err(PageGone));
+            let ended = || Err(PageGone("the document thread ended".to_owned()));
+            assert_eq!(settled, ended());
+            assert_eq!(ctx.apply_page_replies(), ended());
+        }
+
+        /// A call into the document half that panics on its thread ends the thread, and the tab
+        /// half is told what it said.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_call_that_panics_on_the_thread_says_why_it_is_gone() {
+            let (mut ctx, _thread) = on_thread(TALL);
+            ctx.page_do(|_| -> () { panic!("a layout that fails") });
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(10), ctx.settle_page())
+                .await
+                .unwrap();
+            assert_eq!(settled, Err(PageGone("a layout that fails".to_owned())));
         }
 
         const TARGETS: &str =
             r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:2000px"></div>"#;
 
-        /// A fragment's target is looked up where the document is: nothing at once, and the
-        /// reply notes where it is, the same place as here. The top is not looked up.
+        /// A fragment's target on a page whose document half is on its thread is found at once,
+        /// in the frame it handed over, at the same place as here; nothing is asked of it.
         #[tokio::test(flavor = "current_thread")]
-        async fn a_fragment_target_on_the_thread_comes_back_with_the_reply() {
+        async fn a_fragment_target_on_the_thread_is_found_in_its_frame() {
             let mut here = context(TARGETS);
             here.rebuild_pipeline_cache_if_needed();
             let expected = here.fragment_target_y("t").expect("a target here");
             let (mut ctx, _thread) = on_thread(TARGETS);
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
-            ctx.take_page_notes();
 
+            assert_eq!(ctx.fragment_target_y("t"), Some(expected));
             assert_eq!(ctx.fragment_target_y("top"), Some(0.0));
             assert_eq!(ctx.fragment_target_y(""), Some(0.0));
-            assert!(!ctx.page_replies_due(), "the top is not looked up");
-            assert_eq!(ctx.fragment_target_y("t"), None, "looked up there");
-            assert!(ctx.page_replies_due());
-            settle(&mut ctx).await;
-            assert_eq!(ctx.take_page_notes().fragment_y, Some(expected));
-
             assert_eq!(ctx.fragment_target_y("nope"), None);
-            settle(&mut ctx).await;
-            assert_eq!(ctx.take_page_notes(), PageNotes::default(), "nothing to scroll to");
+            assert!(!ctx.page_replies_due(), "nothing asked of the thread");
+        }
 
-            // a miss answered after a hit does not take the hit back
-            ctx.fragment_target_y("t");
-            ctx.fragment_target_y("nope");
-            settle(&mut ctx).await;
-            assert_eq!(ctx.take_page_notes().fragment_y, Some(expected));
+        /// A frame carries the fragment targets of its layout, taken once per layer list.
+        #[test]
+        fn a_frame_takes_the_fragment_targets_once_per_layout() {
+            let mut ctx = context(TARGETS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let page = ctx.here().expect("here");
+            let first = page.frame().and_then(|f| f.fragment_targets).expect("targets");
+            let again = page.frame().and_then(|f| f.fragment_targets).expect("targets");
+            assert!(Arc::ptr_eq(&first, &again));
+            let expected = page.fragment_target_y("t");
+            assert_eq!(
+                crate::fork_server::protocol::find_fragment_target(&first, "t"),
+                expected
+            );
         }
 
         /// The document's diagnostics are gathered on its thread, once; the reply says they

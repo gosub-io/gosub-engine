@@ -41,12 +41,19 @@ pub(super) struct PageThread<C: RenderConfiguration> {
     owed: usize,
     /// Posted so far.
     posts: u64,
+    /// Replies handed out so far: the reply to the post with that number was the last.
+    handed: u64,
     /// Answered and not handed out yet: what a `settle` that was dropped had taken.
     taken: Vec<PageReply<C>>,
+    /// What a task that panicked there said: the thread ended with it.
+    panicked: Arc<parking_lot::Mutex<Option<String>>>,
+    /// The thread is known to be gone: it refused a post, or its channel closed.
+    ended: bool,
 }
 
-/// The replies taken; `Err` with them when the thread is gone and nothing more will come.
-pub(super) type Replies<C> = Result<Vec<PageReply<C>>, Vec<PageReply<C>>>;
+/// The replies taken; `Err` with them, and why, when the thread is gone and nothing more will
+/// come.
+pub(super) type Replies<C> = Result<Vec<PageReply<C>>, (Vec<PageReply<C>>, String)>;
 
 impl<C: RenderConfiguration> PageThread<C> {
     /// Move `page` onto `thread`. It stays there, after the work queued before it, until the
@@ -83,7 +90,10 @@ impl<C: RenderConfiguration> PageThread<C> {
             replies,
             owed: 0,
             posts: 0,
+            handed: 0,
             taken: Vec::new(),
+            panicked: Arc::default(),
+            ended: false,
         })
     }
 
@@ -94,22 +104,37 @@ impl<C: RenderConfiguration> PageThread<C> {
         call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static,
         then: impl FnOnce(&mut BrowsingContext<C>, R) + Send + 'static,
     ) -> Result<(), ScriptError> {
-        self.thread.run_task(Box::new(move |slot| {
+        let panicked = Arc::clone(&self.panicked);
+        let queued = self.thread.run_task(Box::new(move |slot| {
             // Without a document half here this handle's install was refused, and its channel
             // is closed: the handle finds the thread gone.
             let Some(resident) = slot.as_mut().and_then(|kept| kept.downcast_mut::<Resident<C>>()) else {
                 return;
             };
-            let out = call(&mut resident.page);
-            let epoch = resident.page.scene_epoch;
-            let frame = (epoch != resident.sent_epoch).then(|| (epoch, resident.page.frame()));
-            resident.sent_epoch = epoch;
-            let _ = resident.replies.send(PageReply {
-                facts: resident.page.facts(),
-                frame,
-                then: Box::new(move |ctx| then(ctx, out)),
+            // The thread still ends with a panic of the call or of the reply (the frame, the
+            // facts); what it said is kept for the tab half.
+            let run = std::panic::AssertUnwindSafe(move || {
+                let out = call(&mut resident.page);
+                let epoch = resident.page.scene_epoch;
+                let frame = (epoch != resident.sent_epoch).then(|| (epoch, resident.page.frame()));
+                resident.sent_epoch = epoch;
+                let _ = resident.replies.send(PageReply {
+                    facts: resident.page.facts(),
+                    frame,
+                    then: Box::new(move |ctx| then(ctx, out)),
+                });
             });
-        }))?;
+            if let Err(payload) = std::panic::catch_unwind(run) {
+                *panicked.lock() = Some(crate::engine::script::panic_message(payload.as_ref()));
+                std::panic::resume_unwind(payload);
+            }
+        }));
+        if let Err(error) = queued {
+            // The reply channel closes with the thread, but its queue may be shut a moment
+            // before: the refusal says the same.
+            self.ended = true;
+            return Err(error);
+        }
         self.owed += 1;
         self.posts += 1;
         Ok(())
@@ -122,13 +147,29 @@ impl<C: RenderConfiguration> PageThread<C> {
 
     /// The replies that are in, without waiting.
     pub fn take_replies(&mut self) -> Replies<C> {
+        self.take_replies_through(u64::MAX)
+    }
+
+    /// The replies that are in to the posts up to the one numbered `through` ([`Self::posts`]
+    /// after it), without waiting; the rest are handed out later. All of them once the thread
+    /// is gone.
+    pub fn take_replies_through(&mut self, through: u64) -> Replies<C> {
         loop {
             match self.replies.try_recv() {
                 Ok(reply) => self.took(reply),
-                Err(mpsc::error::TryRecvError::Empty) => return Ok(std::mem::take(&mut self.taken)),
-                Err(mpsc::error::TryRecvError::Disconnected) => return Err(self.gone()),
+                Err(mpsc::error::TryRecvError::Empty) if !self.ended => break,
+                Err(_) => return Err(self.gone()),
             }
         }
+        let due = usize::try_from(through.saturating_sub(self.handed)).unwrap_or(usize::MAX);
+        let replies: Vec<_> = self.taken.drain(..due.min(self.taken.len())).collect();
+        self.handed += replies.len() as u64;
+        Ok(replies)
+    }
+
+    /// Replies handed out so far: those to the posts up to the one with this number.
+    pub fn handed(&self) -> u64 {
+        self.handed
     }
 
     /// Wait for the reply to everything posted. Cancel safe: what a dropped call had taken is
@@ -144,21 +185,22 @@ impl<C: RenderConfiguration> PageThread<C> {
         self.take_replies()
     }
 
-    /// Whether replies are still to be handed out: posted and not answered, or answered and not
-    /// taken.
+    /// Whether something is still to be handed out: replies posted and not answered, or
+    /// answered and not taken, or that the thread is gone.
     pub fn waiting(&self) -> bool {
-        self.owed > 0 || !self.taken.is_empty()
+        self.owed > 0 || !self.taken.is_empty() || self.ended
     }
 
-    /// Wait until a reply is in, or the thread is gone; [`Self::take_replies`] hands it out.
-    /// Cancel safe. At once when nothing is owed.
+    /// Wait until a reply is in, or the thread is gone, also with nothing owed: a thread can
+    /// end outside a posted call (a script, the parse). [`Self::take_replies`] hands it out.
+    /// Cancel safe.
     pub async fn ready(&mut self) {
-        if self.owed == 0 || !self.taken.is_empty() {
+        if !self.taken.is_empty() || self.ended {
             return;
         }
-        // `None`: the thread is gone, which `take_replies` reports
-        if let Some(reply) = self.replies.recv().await {
-            self.took(reply);
+        match self.replies.recv().await {
+            Some(reply) => self.took(reply),
+            None => self.ended = true,
         }
     }
 
@@ -169,9 +211,16 @@ impl<C: RenderConfiguration> PageThread<C> {
     }
 
     /// The thread ended: nothing posted will be answered.
-    fn gone(&mut self) -> Vec<PageReply<C>> {
+    fn gone(&mut self) -> (Vec<PageReply<C>>, String) {
         self.owed = 0;
-        std::mem::take(&mut self.taken)
+        self.ended = true;
+        let why = self
+            .panicked
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "the document thread ended".to_owned());
+        self.handed += self.taken.len() as u64;
+        (std::mem::take(&mut self.taken), why)
     }
 }
 
@@ -510,8 +559,9 @@ mod tests {
         let _ = release.send(());
         let settled = within(handle.settle()).await;
 
-        let Err(before) = settled else { unreachable!() };
+        let Err((before, why)) = settled else { unreachable!() };
         assert_eq!(before.len(), 1, "the reply of the task before it");
+        assert_eq!(why, "a task that fails", "what the task said");
         assert!(handle.take_replies().is_err());
         assert!(within(handle.settle()).await.is_err(), "nothing owed, still gone");
         // the thread is gone once its queue is
@@ -524,5 +574,57 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A thread that ends outside a posted call, with nothing owed, is found gone by a wait
+    /// for replies: the handle does not need a post to notice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_thread_that_ends_with_nothing_owed_is_found_gone() {
+        let f = fixture();
+        let (_ctx, page) = context_and_page("<p>x</p>");
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
+        handle.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
+        assert!(within(handle.settle()).await.is_ok());
+        assert!(!handle.waiting());
+
+        let _ = f.thread.run_task(Box::new(|_| panic!("a script that panics")));
+        within(handle.ready()).await;
+        assert!(handle.waiting(), "something to hand out: that it is gone");
+        let Err((replies, why)) = handle.take_replies() else {
+            unreachable!()
+        };
+        assert!(replies.is_empty());
+        assert_eq!(why, "the document thread ended");
+    }
+
+    /// Replies are handed out up to a post's number, in order; the rest wait for the next.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replies_are_handed_out_up_to_a_post() {
+        let f = fixture();
+        let (_ctx, page) = context_and_page("<p>x</p>");
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
+        for n in 1..=3u8 {
+            handle.post(move |_| n, |_, _| {}).unwrap_or_else(|_| unreachable!());
+        }
+        within(async {
+            while handle.owed > 0 {
+                let reply = handle.replies.recv().await.expect("a reply");
+                handle.took(reply);
+            }
+        })
+        .await;
+
+        let Ok(first) = handle.take_replies_through(2) else {
+            unreachable!()
+        };
+        assert_eq!(first.len(), 2);
+        assert_eq!(handle.handed(), 2);
+        assert!(handle.waiting(), "the third is still to be handed out");
+        let Ok(rest) = handle.take_replies() else {
+            unreachable!()
+        };
+        assert_eq!(rest.len(), 1);
+        assert_eq!(handle.handed(), 3);
+        assert!(!handle.waiting());
     }
 }

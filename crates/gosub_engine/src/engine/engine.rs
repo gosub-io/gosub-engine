@@ -4793,6 +4793,598 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The document of a page parsed here lives on its own thread once the page has loaded, and
+    /// a call into it that panics there ends the tab as a panic of the worker does: TabCrashed
+    /// with what it said, the tab's identity dropped, its handle closed.
+    #[tokio::test]
+    async fn a_document_thread_that_panics_crashes_the_tab() {
+        use crate::events::TabCommand;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let tab_id = tab.tab_id;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+
+        tab.send(TabCommand::CrashDocumentForTest)
+            .await
+            .expect("send crash command");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::TabCrashed {
+                        tab_id: crashed, error, ..
+                    }) if crashed == tab_id => return error,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TabCrashed");
+        assert_eq!(error, "deliberate document crash on gosub-script");
+        assert!(engine.context.tab_identities.get(tab_id).is_none());
+        assert!(tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err());
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A document thread that ends outside a call into the document (a script that panics
+    /// there), with nothing asked of it, ends the tab too.
+    #[tokio::test]
+    async fn a_document_thread_that_ends_with_nothing_asked_crashes_the_tab() {
+        use crate::events::TabCommand;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let tab_id = tab.tab_id;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+
+        tab.send(TabCommand::EndDocumentThreadForTest).await.expect("send");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::TabCrashed {
+                        tab_id: crashed, error, ..
+                    }) if crashed == tab_id => return error,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TabCrashed");
+        assert_eq!(error, "the document thread ended");
+        assert!(tab.send(TabCommand::Reload { ignore_cache: false }).await.is_err());
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation on a page whose document is on its thread scrolls to the target in
+    /// the frame the thread handed over.
+    #[tokio::test]
+    async fn a_fragment_navigation_scrolls_to_the_target_in_the_frame_of_the_document_thread() {
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        load_html(
+            &tab,
+            &mut events,
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#,
+        )
+        .await;
+        // laid out: a target is found in the layout
+        assert!(wait_for(&mut events, |ev| matches!(ev, EngineEvent::Redraw { .. })).await);
+
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        assert!(finished_url(&mut events).await.ends_with("#t"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 1008)).await, (0, 1008));
+
+        // a page loaded with a fragment: scrolled once it is laid out
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(crate::events::TabCommand::LoadHtml {
+            html: r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#
+                .to_owned(),
+            base_url: "https://example.test/#t".into(),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url(&mut events).await.ends_with("#t"));
+        assert_eq!(current_scroll_becomes(&tab, (0, 1008)).await, (0, 1008));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation waiting for the busy document thread is made before a command of
+    /// the user's that comes after it reads the URL or history, as it was made before it with
+    /// the document here.
+    #[tokio::test]
+    async fn a_waiting_fragment_navigation_is_made_before_the_next_command() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        use crate::tab::history::HistoryEntryId;
+        let (port, _) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let page = format!("http://127.0.0.1:{port}/page");
+        let cases = [
+            (
+                "reload",
+                TabCommand::Reload { ignore_cache: false },
+                vec!["/page", "/page#t"],
+                1,
+            ),
+            (
+                "own-url",
+                TabCommand::Navigate { url: page.clone() },
+                vec!["/page", "/page#t", "/page"],
+                2,
+            ),
+            ("back", TabCommand::GoBack, vec!["/page", "/page#t"], 0),
+            (
+                "jump",
+                TabCommand::GoToHistoryEntry {
+                    entry: HistoryEntryId(0),
+                },
+                vec!["/page", "/page#t"],
+                0,
+            ),
+            (
+                "load-html",
+                TabCommand::LoadHtml {
+                    html: "<p>x</p>".to_owned(),
+                    base_url: format!("http://127.0.0.1:{port}/local"),
+                },
+                vec!["/page", "/page#t", "/local"],
+                2,
+            ),
+            (
+                "other-page",
+                TabCommand::Navigate {
+                    url: format!("http://127.0.0.1:{port}/next"),
+                },
+                vec!["/page", "/page#t", "/next"],
+                2,
+            ),
+        ];
+        for (name, command, want, current) in cases {
+            let gate: &'static str = format!("waiting-fragment-{name}").leak();
+            let _open = test_gate::OpenOnDrop(gate);
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#
+                    .to_owned(),
+                base_url: page.clone(),
+            })
+            .await
+            .expect("load");
+            assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page"));
+            assert!(redrawn(&mut events, tab.tab_id).await);
+            hold_document_thread(&tab, gate).await;
+            tab.navigate(format!("{page}#t")).await.expect("navigate");
+            tab.send(command).await.expect("command");
+            assert!(
+                finished_url_of(&mut events, tab.tab_id).await.ends_with("/page#t"),
+                "{name}"
+            );
+            finished_url_of(&mut events, tab.tab_id).await;
+            test_gate::open(gate);
+            worker_caught_up(&tab, engine.subscribe_events()).await;
+            let history = tab.history().snapshot();
+            let paths: Vec<String> = history
+                .entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}{}",
+                        e.url.path(),
+                        e.url.fragment().map(|f| format!("#{f}")).unwrap_or_default()
+                    )
+                })
+                .collect();
+            assert_eq!(paths, want, "{name}");
+            assert_eq!(history.current, Some(HistoryEntryId(current)), "{name}");
+            // made with its scroll: a command is not a scroll of the user's
+            assert_eq!(
+                tab.history().entry(HistoryEntryId(1)).map(|e| e.scroll),
+                Some((0, 1008)),
+                "{name}"
+            );
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Hold the tab's document thread at `gate` until the test opens it.
+    async fn hold_document_thread(tab: &crate::tab::TabHandle, gate: &'static str) {
+        use crate::engine::script::test_gate;
+        tab.send(crate::events::TabCommand::HoldDocumentThreadForTest(gate))
+            .await
+            .expect("hold");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(gate) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the document thread did not reach the gate");
+    }
+
+    /// The scroll ends at `want` once the document thread has answered all that was asked of
+    /// it, and stays there.
+    async fn scroll_settles_at(tab: &crate::tab::TabHandle, want: (i32, i32), drained: &'static str) {
+        use crate::engine::script::test_gate;
+        // everything posted before this has run on the thread once it waits here
+        let _open = test_gate::OpenOnDrop(drained);
+        hold_document_thread(tab, drained).await;
+        test_gate::open(drained);
+        assert_eq!(current_scroll_becomes(tab, want).await, want);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(tab.history().current_entry().map(|e| e.scroll), Some(want));
+    }
+
+    /// Wait until the tab worker has handled the commands sent before this. `events` is a
+    /// receiver of its own, so no event the test waits for is taken here.
+    async fn worker_caught_up(tab: &crate::tab::TabHandle, mut events: broadcast::Receiver<EngineEvent>) {
+        let token = crate::events::HitTestToken(509);
+        tab.send(crate::events::TabCommand::QueryHitTest { x: 0.0, y: 0.0, token })
+            .await
+            .expect("hit test");
+        assert!(
+            wait_for(
+                &mut events,
+                |ev| matches!(ev, EngineEvent::HitTestResult { token: t, .. } if *t == token)
+            )
+            .await
+        );
+    }
+
+    async fn key(tab: &crate::tab::TabHandle, key: &str) {
+        tab.send(crate::events::TabCommand::KeyDown {
+            key: key.into(),
+            code: key.into(),
+            modifiers: crate::events::Modifiers::empty(),
+        })
+        .await
+        .expect("key");
+    }
+
+    /// With the document thread busy, a fragment navigation is made among what the thread
+    /// answers (a key's scroll, a wheel a textarea turns back, a link followed by the keyboard)
+    /// in the order they were asked for, as with the document here: its URL, history entry and
+    /// scroll alike; its target is found in the frame the thread handed over. A wheel's
+    /// animation does not hold it up. A scroll the user makes at the tab before then (a wheel
+    /// that moves the page, a set scroll) makes it at once without its scroll; back makes it at
+    /// once and then goes back.
+    #[tokio::test]
+    async fn a_fragment_navigation_with_the_document_thread_busy_lands_in_order() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        const PAGE: &str =
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#;
+        // the target 106 px lower
+        const WITH_TEXTAREA: &str = r#"<textarea style="display:block;width:300px;height:100px;margin:0">a</textarea><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#;
+        // the target 20 px lower, and a second one, `u`; Tab focuses the link
+        const WITH_LINK: &str = r##"<a href="#t" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:1000px"></div><h2 id="u" style="margin:0">y</h2><div style="height:3000px"></div>"##;
+        let wheel = TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            precise: false,
+        };
+        let precise_wheel = TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            precise: true,
+        };
+        let (port, _) = history_site().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let mut tab_with = async |html: &str, events: &mut broadcast::Receiver<EngineEvent>| {
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: html.to_owned(),
+                base_url: "https://example.test/".into(),
+            })
+            .await
+            .expect("load");
+            finished_url_of(events, tab.tab_id).await;
+            assert!(redrawn(events, tab.tab_id).await);
+            tab
+        };
+
+        // a wheel animating, then the fragment
+        const ANIMATING: &str = "busy-fragment-animating";
+        let _open = test_gate::OpenOnDrop(ANIMATING);
+        let tab = tab_with(PAGE, &mut events).await;
+        tab.send(wheel.clone()).await.expect("wheel");
+        hold_document_thread(&tab, ANIMATING).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(ANIMATING);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-animating-drained").await;
+
+        // a key, then the fragment: the key's scroll comes first, and the address bar waits
+        const KEY: &str = "busy-fragment-key";
+        let _open = test_gate::OpenOnDrop(KEY);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, KEY).await;
+        key(&tab, "PageDown").await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.to_string()),
+            Some("https://example.test/".to_owned())
+        );
+        test_gate::open(KEY);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-key-drained").await;
+
+        // a wheel over a textarea that turns it back, then the fragment
+        const TURNED_BACK: &str = "busy-fragment-turned-back";
+        let _open = test_gate::OpenOnDrop(TURNED_BACK);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, TURNED_BACK).await;
+        tab.send(wheel.clone()).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(TURNED_BACK);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1114), "busy-fragment-turned-back-drained").await;
+
+        // the fragment, then a wheel the page scrolls by at the command: the navigation is made
+        // then without its scroll (here the wheel would go on from the target, to 1128)
+        const WHEEL_AFTER: &str = "busy-fragment-wheel-after";
+        let _open = test_gate::OpenOnDrop(WHEEL_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, WHEEL_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(wheel).await.expect("wheel");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        test_gate::open(WHEEL_AFTER);
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-wheel-after-drained").await;
+
+        // the same with a wheel that moves nothing (up at the top): not a scroll, the fragment
+        // waits and lands (here the wheel would go on from the target, to 888)
+        const STILL_WHEEL_AFTER: &str = "busy-fragment-still-wheel-after";
+        let _open = test_gate::OpenOnDrop(STILL_WHEEL_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, STILL_WHEEL_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(TabCommand::MouseScroll {
+            delta_x: 0.0,
+            delta_y: -120.0,
+            precise: false,
+        })
+        .await
+        .expect("wheel");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(STILL_WHEEL_AFTER);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-still-wheel-after-drained").await;
+
+        // the same, then the shell sets the scroll: where the shell put it
+        const SET_AFTER: &str = "busy-fragment-set-after";
+        let _open = test_gate::OpenOnDrop(SET_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, SET_AFTER).await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.send(TabCommand::SetScroll { x: 0, y: 300 })
+            .await
+            .expect("set scroll");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        test_gate::open(SET_AFTER);
+        scroll_settles_at(&tab, (0, 300), "busy-fragment-set-after-drained").await;
+
+        // a key, the fragment, then one with no target: the first one's scroll stays
+        const MISS_AFTER: &str = "busy-fragment-miss-after";
+        let _open = test_gate::OpenOnDrop(MISS_AFTER);
+        let tab = tab_with(PAGE, &mut events).await;
+        hold_document_thread(&tab, MISS_AFTER).await;
+        key(&tab, "PageDown").await;
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.navigate("https://example.test/#nope").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(MISS_AFTER);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#nope"));
+        scroll_settles_at(&tab, (0, 1008), "busy-fragment-miss-after-drained").await;
+
+        // a wheel the textarea turns back (precise, so it does not animate), the fragment, then
+        // back before the fragment is made: it is made, back goes to the page's entry, the
+        // wheel's scroll comes after (here the wheel scrolled first and back restores it: 120
+        // all the same)
+        const BACK_WAITING: &str = "busy-fragment-back-waiting";
+        let _open = test_gate::OpenOnDrop(BACK_WAITING);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, BACK_WAITING).await;
+        tab.send(precise_wheel.clone()).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        tab.go_back().await.expect("go back");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        test_gate::open(BACK_WAITING);
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-back-waiting-drained").await;
+
+        // the same, back once the fragment was made: the page's entry kept the wheel's scroll
+        const BACK_LANDED: &str = "busy-fragment-back-landed";
+        let _open = test_gate::OpenOnDrop(BACK_LANDED);
+        let tab = tab_with(WITH_TEXTAREA, &mut events).await;
+        tab.send(TabCommand::MouseMove { x: 50.0, y: 50.0 })
+            .await
+            .expect("move");
+        hold_document_thread(&tab, BACK_LANDED).await;
+        tab.send(precise_wheel).await.expect("wheel");
+        tab.navigate("https://example.test/#t").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(BACK_LANDED);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1114), "busy-fragment-back-landed-drained").await;
+        tab.go_back().await.expect("go back");
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        scroll_settles_at(&tab, (0, 120), "busy-fragment-back-landed-back").await;
+
+        // a key's scroll, then a fragment link the keyboard follows: the link lands
+        const KEY_THEN_LINK: &str = "busy-fragment-key-then-link";
+        let _open = test_gate::OpenOnDrop(KEY_THEN_LINK);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, KEY_THEN_LINK).await;
+        key(&tab, "PageDown").await;
+        key(&tab, "Enter").await;
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(KEY_THEN_LINK);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1028), "busy-fragment-key-then-link-drained").await;
+
+        // a fragment link the keyboard follows, then a key's scroll: it goes on from the target
+        const LINK_THEN_KEY: &str = "busy-fragment-link-then-key";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_KEY);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_KEY).await;
+        key(&tab, "Enter").await;
+        key(&tab, "PageDown").await;
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_KEY);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1588), "busy-fragment-link-then-key-drained").await;
+
+        // a fragment link the keyboard follows, then a fragment navigation: one after the
+        // other, URL, entry and offset alike
+        const LINK_THEN_U: &str = "busy-fragment-link-then-u";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_U);
+        let tab = tab_with(WITH_LINK, &mut events).await;
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_U).await;
+        key(&tab, "Enter").await;
+        tab.navigate("https://example.test/#u").await.expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_U);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#u"));
+        scroll_settles_at(&tab, (0, 2061), "busy-fragment-link-then-u-drained").await;
+        tab.go_back().await.expect("go back");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("#t"));
+        scroll_settles_at(&tab, (0, 1028), "busy-fragment-link-then-u-back").await;
+        tab.go_back().await.expect("go back");
+        assert_eq!(finished_url_of(&mut events, tab.tab_id).await, "https://example.test/");
+        scroll_settles_at(&tab, (0, 0), "busy-fragment-link-then-u-back-back").await;
+
+        // a link to another page the keyboard follows, then a fragment navigation of the page
+        // shown: made after the link, so it loads the page anew and the link's load is
+        // cancelled, as here
+        const LINK_THEN_FRAGMENT: &str = "busy-fragment-link-then-fragment";
+        let _open = test_gate::OpenOnDrop(LINK_THEN_FRAGMENT);
+        let tab = drawing_tab(&mut zone).await;
+        tab.send(TabCommand::LoadHtml {
+            html: format!(
+                r##"<a href="http://127.0.0.1:{port}/slow" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"##
+            ),
+            base_url: format!("http://127.0.0.1:{port}/page"),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page"));
+        assert!(redrawn(&mut events, tab.tab_id).await);
+        key(&tab, "Tab").await;
+        hold_document_thread(&tab, LINK_THEN_FRAGMENT).await;
+        key(&tab, "Enter").await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page#t"))
+            .await
+            .expect("navigate");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(LINK_THEN_FRAGMENT);
+        assert!(finished_url_of(&mut events, tab.tab_id).await.ends_with("/page#t"));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            tab.history().current_entry().map(|e| e.url.path().to_owned()),
+            Some("/page".to_owned())
+        );
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Input goes where the document is: to its thread, after the script running there.
+    /// A link the keyboard follows while a script is held is followed once the script ends.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn input_waits_for_the_script_running_on_the_document_thread() {
+        use crate::engine::script::test_gate;
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+
+        const GATE: &str = "input-waits-for-the-script-running-on-the-document-thread";
+        let _release = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(600_000))
+            .expect("setting");
+        load_html(&tab, &mut events, r#"<a href="https://example.test/next">next</a>"#).await;
+        tab.send(TabCommand::ExecuteScript {
+            source: format!("console.log('gate:{GATE}')"),
+        })
+        .await
+        .expect("script");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(GATE) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the script did not start");
+
+        for key in ["Tab", "Enter"] {
+            tab.send(TabCommand::KeyDown {
+                key: key.into(),
+                code: key.into(),
+                modifiers: Modifiers::empty(),
+            })
+            .await
+            .expect("key");
+        }
+        let started = |ev: &EngineEvent| {
+            matches!(
+                ev,
+                EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                } if url.path() == "/next"
+            )
+        };
+        let early = tokio::time::timeout(Duration::from_millis(500), wait_for(&mut events, started)).await;
+        assert!(early.is_err(), "followed while the script ran");
+
+        test_gate::open(GATE);
+        assert!(wait_for(&mut events, started).await, "followed once it ended");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// An embedder that sets a process setting to its default value has still
     /// chosen it: on a platform where the default is turned off, that choice is
     /// what keeps it on.
@@ -7111,6 +7703,36 @@ mod tests {
         })
         .await
         .expect("no navigation finished")
+    }
+
+    /// [`finished_url`] of `tab`'s navigations only: a test that opens a tab per case shares one
+    /// event stream with the tabs of the cases before it.
+    async fn finished_url_of(events: &mut broadcast::Receiver<EngineEvent>, tab: crate::tab::TabId) -> String {
+        use crate::events::NavigationEvent;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    tab_id,
+                    event: NavigationEvent::Finished { url, .. },
+                }) = events.recv().await
+                {
+                    if tab_id == tab {
+                        return url.to_string();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no navigation finished")
+    }
+
+    /// Wait for a frame of `tab` to be drawn.
+    async fn redrawn(events: &mut broadcast::Receiver<EngineEvent>, tab: crate::tab::TabId) -> bool {
+        wait_for(
+            events,
+            |ev| matches!(ev, EngineEvent::Redraw { tab_id } if *tab_id == tab),
+        )
+        .await
     }
 
     /// Poll `tab.history()` until the current entry's scroll is `want`.

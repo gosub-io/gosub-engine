@@ -68,6 +68,9 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// What a point hits on the page as last laid out, and the layer list it was made from:
     /// built at the first hit test on a new one.
     hit_regions: parking_lot::Mutex<Option<regions::RegionsOf>>,
+    /// The page's fragment targets as last laid out, and the layer list they were taken from:
+    /// taken for the first frame of a new one.
+    fragment_targets: parking_lot::Mutex<Option<(std::sync::Weak<LayerList>, FragmentTargets)>>,
     /// Cached :hover fingerprints for the document, built on first use.
     pub(super) hover_fingerprints: Option<HoverFingerprints>,
     /// The document adapter, and with it the per-node computed-style cache, kept alive across
@@ -137,7 +140,13 @@ pub(super) struct Frame {
     pub tile_budget: Arc<TileBudget>,
     /// What a point hits on the page as it was painted; `None` without a document.
     pub regions: Option<regions::Regions>,
+    /// Where a URL fragment scrolls to on the page as it was painted, as a renderer sends it;
+    /// `None` without a document.
+    pub fragment_targets: Option<FragmentTargets>,
 }
+
+/// A page's `#fragment` targets, in document order ([`crate::html::collect_fragment_targets`]).
+pub(super) type FragmentTargets = Arc<[crate::fork_server::protocol::FragmentTarget]>;
 
 impl Frame {
     /// The tiles to composite for `view`, placed as [`DocumentState::placed_gpu_tiles`] places
@@ -267,6 +276,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_leaf: None,
             hover_layout_element: None,
             hit_regions: parking_lot::Mutex::new(None),
+            fragment_targets: parking_lot::Mutex::new(None),
             hover_fingerprints: None,
             document_adapter: None,
             interaction: InteractionState::default(),
@@ -1067,7 +1077,27 @@ impl<C: RenderConfiguration> DocumentState<C> {
             page_height,
             tile_budget: Arc::clone(&self.tile_budget),
             regions: self.hit_regions(),
+            fragment_targets: self.frame_fragment_targets(),
         })
+    }
+
+    /// The fragment targets of the page as last laid out, for a frame: taken once per layer
+    /// list, as the regions are.
+    fn frame_fragment_targets(&self) -> Option<FragmentTargets> {
+        let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
+            return None;
+        };
+        let mut cached = self.fragment_targets.lock();
+        match cached.as_ref() {
+            Some((of, targets)) if std::sync::Weak::ptr_eq(of, &Arc::downgrade(layer_list)) => {
+                Some(Arc::clone(targets))
+            }
+            _ => {
+                let targets: FragmentTargets = crate::html::collect_fragment_targets(layer_list, doc).into();
+                *cached = Some((Arc::downgrade(layer_list), Arc::clone(&targets)));
+                Some(targets)
+            }
+        }
     }
 
     /// What the tab half reads of this half between calls into it.
