@@ -4408,6 +4408,75 @@ fn weaks() {
     check_weaks::<V8>();
 }
 
+/// Makes garbage that lives a few calls, long enough to be moved to the old generation, so
+/// that the engine runs a full collection of its own now and then.
+const CHURN: &str = "{
+    globalThis.kept ??= [];
+    kept.push(Array.from({ length: 50000 }, (_, i) => ({ i })));
+    if (kept.length > 4) kept.shift();
+}";
+
+#[test]
+fn a_weak_hook_runs_when_enter_ends_without_a_forced_collection() {
+    // a collection the engine starts on its own leaves the hooks for later; they must have
+    // run once the `enter` it happened in returns, not one collection later
+    let mut realm = realm::<V8>();
+    let collected = Rc::new(Cell::new(0));
+    let weak = realm.enter(|s| {
+        let target = eval::<V8>(s, "globalThis.held = {}");
+        let count = Rc::clone(&collected);
+        s.weak(target, Box::new(move || count.set(count.get() + 1)))
+    });
+    // old enough to be left to a full collection
+    for _ in 0..20 {
+        realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+        });
+    }
+    realm.enter(|s| {
+        eval::<V8>(s, "delete globalThis.held");
+    });
+    for _ in 0..1000 {
+        let gone = realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+            s.weak_value(&weak).is_none()
+        });
+        if gone {
+            assert_eq!(collected.get(), 1, "the hook did not run when enter ended");
+            return;
+        }
+    }
+    panic!("no collection took the value");
+}
+
+#[test]
+fn a_finalization_registry_cleanup_runs_when_enter_ends() {
+    // only that it runs: its order against promise jobs, and where a throw goes, are GOS-758
+    let mut realm = realm::<V8>();
+    realm.enter(|s| {
+        eval::<V8>(
+            s,
+            "globalThis.cleaned = []; \
+             globalThis.registry = new FinalizationRegistry(held => cleaned.push(held)); \
+             registry.register({}, 'a'); true",
+        );
+    });
+    for _ in 0..1000 {
+        let cleaned = realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+            let cleaned = eval::<V8>(s, "cleaned.join()");
+            s.to_string(cleaned)
+                .map(|cleaned| cleaned.to_string())
+                .unwrap_or_default()
+        });
+        if !cleaned.is_empty() {
+            assert_eq!(cleaned, "a");
+            return;
+        }
+    }
+    panic!("the cleanup did not run");
+}
+
 #[test]
 fn resolver_roots() {
     check_resolver_roots::<V8>();

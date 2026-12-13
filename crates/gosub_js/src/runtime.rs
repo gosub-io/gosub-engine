@@ -111,6 +111,11 @@ pub trait Realm<R: Runtime>: Sized {
     ///
     /// Engines: enter the realm (V8: the isolate and its context; SpiderMonkey: the global's
     /// realm) for the duration, and leave it again however `f` returns.
+    ///
+    /// Engines: when `f` returns, run the work the engine left for later on this thread, so
+    /// that [`Scope::weak`] hooks have run by then. V8: the isolate's platform tasks, which
+    /// include `FinalizationRegistry` cleanups; they run before the promise jobs `f` left,
+    /// and with no checkpoint after them (GOS-758).
     fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut R::Scope<'s>) -> T) -> T;
 
     /// Ends the realm's running script from any thread.
@@ -493,7 +498,8 @@ pub trait Scope<'s, R: Runtime> {
     /// late, during an engine call, or not at all (when the realm goes first). It gets no
     /// scope and must not call into the engine; it runs only while the `Weak` lives.
     ///
-    /// Engines: run `collected` outside the marking, as V8's second-pass weak callback does.
+    /// Engines: run `collected` outside the marking, as V8's second-pass weak callback does,
+    /// and by the time the `enter` in which the collector freed the value returns.
     fn weak(&mut self, value: R::Value<'s>, collected: Box<dyn FnOnce()>) -> Weak<R>;
     /// The value, while it lives; `None` once it is collected, or for a `Weak` another realm
     /// made.

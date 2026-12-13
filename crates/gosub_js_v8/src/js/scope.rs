@@ -786,7 +786,8 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn weak(&mut self, value: Local<'s, v8::Value>, collected: Box<dyn FnOnce()>) -> Weak<V8> {
-        // V8 runs the finalizer in its second pass, after the marking, on this thread
+        // V8 runs the finalizer in its second pass, after the marking, on this thread: in the
+        // collection when it was forced, otherwise as a task, which `enter` runs when it ends
         let value = v8::Weak::with_finalizer(&mut self.0, value, Box::new(move |_| collected()));
         Weak::from_slot(V8WeakSlot {
             realm: self.state().id,
