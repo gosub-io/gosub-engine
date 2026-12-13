@@ -52,7 +52,7 @@
 //! }
 //! ```
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 
 use crate::error::JsResult;
 use crate::fast::FastPath;
@@ -63,17 +63,20 @@ use crate::{DomString, Runtime};
 /// A native class. Implemented by a marker type per class (`struct Element;`), whose
 /// `TypeId` is the class's identity.
 ///
-/// **A class and its descendants share one `Data` type.** `Node`, `Element`,
-/// `HTMLElement` all carry the same data (a reference into the document); what differs is
-/// the prototype. [`Scope::unwrap::<C>`](crate::Scope::unwrap) then hands out `&C::Data`
-/// for an instance of `C` or of any class that extends it.
+/// **A class's data is its parent's, or holds it.** `Node`, `Element`, `HTMLElement` all
+/// carry the same data (a reference into the document); what differs is the prototype.
+/// A class whose data holds its parent's instead (a node's holding an event target's) says
+/// so with [`UPCAST`](Class::UPCAST).
+/// [`Scope::unwrap::<C>`](crate::Scope::unwrap) hands out `&C::Data` for an instance of `C`
+/// or of any class that extends it: the instance's own data, or the part of it that is
+/// `C`'s.
 ///
-/// Rust cannot say that `Data` equals the parent's, so engines check it, and a mismatch
-/// must never reach the cast in `unwrap`. Engines: compare [`ClassInfo::data`] with the
-/// parent's when the class is set up, and refuse the class on a mismatch: no prototype and
-/// no instance, and an error from the call that needed it (V8 throws a `TypeError` from
-/// `new_instance` or `constructor`). `unwrap` compares the instance's data type with
-/// `C::Data` as well and gives `None` when they differ.
+/// Rust cannot say that `Data` is the parent's, so engines check it, and a mismatch must
+/// never reach the cast in `unwrap`. Engines: compare [`ClassInfo::data`] with the parent's
+/// when the class is set up, and refuse a class with other data and no `UPCAST`: no
+/// prototype and no instance, and an error from the call that needed it (V8 throws a
+/// `TypeError` from `new_instance` or `constructor`). `unwrap` compares the data type it
+/// ends at with `C::Data` as well and gives `None` when they differ.
 ///
 /// The data is reached as `&Data`, never `&mut`: JS can call back into a binding while it
 /// runs. Mutable parts use `Cell` or `RefCell`.
@@ -86,8 +89,16 @@ pub trait Class<R: Runtime>: 'static {
     const NAME: &'static str;
 
     /// The class this one extends: `Some(class_info::<R, Node>)`. Its `Data` must be this
-    /// class's `Data`; the engine refuses the class otherwise (see the trait docs).
+    /// class's `Data`, or be held by it with [`UPCAST`](Class::UPCAST) set; the engine
+    /// refuses the class otherwise (see the trait docs).
     const PARENT: Option<fn() -> ClassInfo<R>> = None;
+
+    /// How to reach the parent's data in this class's, for a class whose `Data` is not its
+    /// parent's: `Some(upcast::<R, Self, Parent>)`. Ignored when the data is the parent's.
+    /// One that does not lead to the parent's data is not refused, as no engine can tell
+    /// before it has an instance: `unwrap` as the parent then gives `None`, so the instance
+    /// is the parent's by its prototype only and the parent's members refuse it.
+    const UPCAST: Option<Upcast> = None;
 
     /// The built-in prototype this class's prototype inherits from, for a class without a
     /// `PARENT`: `Some(Intrinsic::Error)` for DOMException. The engine takes it from the
@@ -118,10 +129,11 @@ pub trait Class<R: Runtime>: 'static {
 pub struct ClassInfo<R: Runtime> {
     /// The class's identity.
     pub id: TypeId,
-    /// The data type; the same along a class chain.
+    /// The data type: the parent's, or one that holds it (`upcast`).
     pub data: TypeId,
     pub name: &'static str,
     pub parent: Option<fn() -> ClassInfo<R>>,
+    pub upcast: Option<Upcast>,
     pub intrinsic_parent: Option<Intrinsic>,
     pub constructor: Constructor<R>,
     pub members: &'static [Member<R>],
@@ -137,6 +149,7 @@ pub fn class_info<R: Runtime, C: Class<R>>() -> ClassInfo<R> {
         data: TypeId::of::<C::Data>(),
         name: C::NAME,
         parent: C::PARENT,
+        upcast: C::UPCAST,
         intrinsic_parent: C::INTRINSIC_PARENT,
         constructor: C::CONSTRUCTOR,
         members: C::MEMBERS,
@@ -144,6 +157,31 @@ pub fn class_info<R: Runtime, C: Class<R>>() -> ClassInfo<R> {
         indexed: C::INDEXED,
         named: C::NAMED,
     }
+}
+
+/// Data that holds the data of a parent class, as a node's would hold an event target's.
+/// Every type holds itself, so a class with its parent's data needs nothing.
+pub trait Embeds<P> {
+    fn parent_data(&self) -> &P;
+}
+
+impl<T> Embeds<T> for T {
+    fn parent_data(&self) -> &T {
+        self
+    }
+}
+
+/// Reaches the data of a class's parent from the class's own, given as `dyn Any`; `None`
+/// when the data is not the class's. What [`Class::UPCAST`] holds, made by [`upcast`].
+pub type Upcast = fn(&dyn Any) -> Option<&dyn Any>;
+
+/// The [`Upcast`] from the data of `C` to that of its parent `P`.
+pub fn upcast<R: Runtime, C: Class<R>, P: Class<R>>(data: &dyn Any) -> Option<&dyn Any>
+where
+    C::Data: Embeds<P::Data>,
+{
+    let data = data.downcast_ref::<C::Data>()?;
+    Some(data.parent_data())
 }
 
 /// A built-in prototype of the realm that a class's prototype can inherit from

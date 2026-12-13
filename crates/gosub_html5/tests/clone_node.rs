@@ -140,16 +140,24 @@ fn ids_in_a_clone_count_once_it_is_inserted() {
 
 #[test]
 fn a_cloned_template_holds_its_own_contents() {
-    // A template keeps its contents as its own children and points at itself. A copy that kept
-    // pointing at the original would send its contents, and any parser insert, there instead.
+    // A template's cloning steps (HTML 4.12.3): the copy has contents of its own, with copies of
+    // the original's contents in them. A copy that kept pointing at the original's contents
+    // would send its own children, and any parser insert, there instead.
     let mut doc = parse("<body><template><p id=t>inside</p></template></body>");
     let body = find::<Config>(&doc, "body").unwrap();
     let template = find::<Config>(&doc, "template").unwrap();
+    let contents = doc.template_contents(template).unwrap();
 
     let clone = doc.clone_node(template);
+    let clone_contents = doc.template_contents(clone).unwrap();
 
-    assert_eq!(doc.template_contents(clone), Some(clone));
-    assert_eq!(doc.template_contents(template), Some(template));
+    assert_ne!(clone_contents, contents);
+    assert_eq!(doc.template_contents(template), Some(contents));
+    assert_eq!(doc.children(clone_contents).len(), 1);
+    assert_ne!(doc.children(clone_contents)[0], doc.children(contents)[0]);
+    let inert = doc.template_contents_owner(doc.root());
+    assert_eq!(doc.owner_document(clone_contents), inert);
+    assert_eq!(doc.owner_document(doc.children(clone_contents)[0]), inert);
     assert_eq!(doc.write_from_node(clone), doc.write_from_node(template));
 
     doc.attach(clone, body, None).unwrap();
@@ -168,24 +176,33 @@ fn a_template_cloned_inside_a_subtree_holds_its_own_contents() {
 
     let clone = doc.clone_node(div);
     let cloned_template = doc.children(clone)[0];
+    let contents = doc.template_contents(cloned_template).unwrap();
 
-    assert_eq!(doc.template_contents(cloned_template), Some(cloned_template));
+    assert_eq!(doc.children(contents).len(), 1, "the contents are copied along");
+    assert_ne!(
+        Some(contents),
+        doc.template_contents(find::<Config>(&doc, "template").unwrap())
+    );
     doc.attach(clone, body, Some(0)).unwrap();
     assert_eq!(doc.node_by_named_id("t"), None);
 }
 
 #[test]
-fn a_template_whose_contents_live_elsewhere_clones_without_them() {
+fn a_template_whose_contents_live_elsewhere_clones_with_empty_contents_of_its_own() {
     // The parser does this for a declarative shadow root: the contents are that root, which
-    // belongs to the original template alone.
+    // belongs to the original template alone. The copy gets empty contents of its own.
     let mut doc = parse("<body></body>");
     let template = doc.create_element("template", None, Attributes::new(), Location::default());
     let fragment = doc.create_element("div", None, Attributes::new(), Location::default());
+    let child = doc.create_element("p", None, Attributes::new(), Location::default());
+    doc.attach(child, fragment, None).unwrap();
     doc.set_template_contents(template, fragment);
 
     let clone = doc.clone_node(template);
 
-    assert_eq!(doc.template_contents(clone), None);
+    let contents = doc.template_contents(clone).expect("an HTML template has contents");
+    assert_ne!(contents, fragment);
+    assert!(doc.children(contents).is_empty());
     assert_eq!(doc.template_contents(template), Some(fragment));
 }
 
@@ -241,4 +258,26 @@ fn a_very_deep_subtree_clones_without_running_out_of_stack() {
         current = child;
     }
     assert_eq!(depth, DEPTH);
+}
+
+#[test]
+fn selects_in_copied_template_contents_keep_their_selectedness() {
+    let mut doc = parse(
+        "<body><template><select><option>a</option><option>b</option></select>\
+         <template><select><option>c</option></select></template></template></body>",
+    );
+    let template = find::<Config>(&doc, "body").map(|body| doc.children(body)[0]).unwrap();
+
+    let copy = doc.clone_node(template);
+    let contents = doc.template_contents(copy).unwrap();
+    let select = doc.children(contents)[0];
+    let first = doc.children(select)[0];
+    assert!(
+        doc.is_option_selected(first),
+        "the first option is selected in the copy"
+    );
+    let inner = doc.children(contents)[1];
+    let inner_contents = doc.template_contents(inner).unwrap();
+    let inner_option = doc.children(doc.children(inner_contents)[0])[0];
+    assert!(doc.is_option_selected(inner_option), "and in a nested template's copy");
 }

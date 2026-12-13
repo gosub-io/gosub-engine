@@ -3,7 +3,7 @@ use cow_utils::CowUtils;
 use log::warn;
 
 use crate::media_query::MediaQueryList;
-use crate::node::{Node as CssNode, NodeType};
+use crate::node::{Node as CssNode, NodeType, TypeSelectorName};
 use crate::stylesheet::note_dropped;
 use crate::stylesheet::MediaConditions;
 use crate::stylesheet::{
@@ -691,14 +691,14 @@ fn convert_selector_children(
                 // A namespace is kept as a type holding its URL, then the namespace combinator,
                 // ahead of the type it qualifies; the matcher compares the URL with the
                 // element's. The empty one of `|p` is no namespace at all.
-                let url = match namespace.as_deref() {
+                let url = match &namespace {
                     // `*|p` is `p` in any namespace, and so is a bare `p`: the default namespace
                     // an `@namespace` rule can set is not read.
-                    None | Some("*") => None,
-                    Some("") => Some(CompactString::default()),
+                    None | Some(TypeSelectorName::Wildcard) => None,
+                    Some(TypeSelectorName::Ident(prefix)) if prefix.is_empty() => Some(CompactString::default()),
                     // A prefix means only what an `@namespace` rule declares it to, so an
-                    // undeclared one is invalid (Selectors L4 §5.3).
-                    Some(prefix) => match cx.url(prefix) {
+                    // undeclared one is invalid (Selectors L4 §5.3). That includes an escaped `\*`.
+                    Some(TypeSelectorName::Ident(prefix)) => match cx.url(prefix) {
                         Some(url) => Some(url.clone()),
                         None => return Err(CssError::new(format!("Undeclared namespace prefix: {prefix}").as_str())),
                     },
@@ -709,10 +709,9 @@ fn convert_selector_children(
                         CssSelectorPart::Combinator(Combinator::Namespace),
                     ]);
                 }
-                if value == "*" {
-                    CssSelectorPart::Universal
-                } else {
-                    CssSelectorPart::Type(value)
+                match value {
+                    TypeSelectorName::Wildcard => CssSelectorPart::Universal,
+                    TypeSelectorName::Ident(value) => CssSelectorPart::Type(value),
                 }
             }
             // CSS2 spelled the pseudo-*elements* with a single colon, and that is still
@@ -2482,6 +2481,101 @@ mod tests {
             ]]
         );
         assert_eq!(Specificity::from(parts[0].as_slice()), Specificity::new(0, 0, 1));
+    }
+
+    /// A `*` delimiter is the wildcard, but an escaped `\*` is an identifier like any other: as a
+    /// prefix it needs an `@namespace` rule, and as a name it is the element named `*`
+    /// (Selectors L4 section 5.1, 5.2).
+    #[test]
+    fn an_escaped_asterisk_is_an_identifier_not_the_wildcard() {
+        use gosub_interface::css3::{CssDropped, CssDroppedKind as K, CssStylesheet as _};
+        const SVG: &str = "http://www.w3.org/2000/svg";
+        let in_svg = |part: CssSelectorPart| {
+            vec![vec![
+                CssSelectorPart::Type(SVG.into()),
+                CssSelectorPart::Combinator(Combinator::Namespace),
+                part,
+            ]]
+        };
+        let x = vec![vec![CssSelectorPart::Type("x".into())]];
+        let p = vec![vec![CssSelectorPart::Type("p".into())]];
+        let star = vec![vec![CssSelectorPart::Type("*".into())]];
+        let universal = vec![vec![CssSelectorPart::Universal]];
+
+        assert_eq!(rules_of("*|p {}"), [p.clone(), x.clone()]);
+        assert_eq!(rules_of("*|* {}"), [universal.clone(), x.clone()]);
+        for text in ["\\*|p", "\\*|*", "*|p, \\*|p", ":not(\\*|p)"] {
+            assert_eq!(prelude(text, CssOrigin::Author), None, "{text}");
+        }
+        // A forgiving list drops the member instead (Selectors L4 section 3.9).
+        assert_eq!(
+            prelude(":is(\\*|p, p)", CssOrigin::Author),
+            prelude(":is(p)", CssOrigin::Author)
+        );
+        assert_eq!(
+            rules_of(&format!("@namespace \\* url({SVG}); \\*|p {{}}")),
+            [in_svg(CssSelectorPart::Type("p".into())), x.clone()]
+        );
+        assert_eq!(
+            rules_of(&format!("@namespace \\* url({SVG}); *|p {{}}")),
+            [p, x.clone()],
+            "a declared prefix `*` leaves the wildcard alone"
+        );
+
+        assert_eq!(prelude("\\*", CssOrigin::Author), Some(star.clone()));
+        assert_eq!(prelude("*", CssOrigin::Author), Some(universal));
+        assert_eq!(rules_of("*|\\* {}"), [star.clone(), x.clone()]);
+        assert_eq!(
+            rules_of(&format!("@namespace svg url({SVG}); svg|\\* {{}}")),
+            [in_svg(CssSelectorPart::Type("*".into())), x.clone()]
+        );
+        assert_eq!(
+            rules_of(&format!("@namespace svg url({SVG}); svg|* {{}}")),
+            [in_svg(CssSelectorPart::Universal), x]
+        );
+        assert_eq!(Specificity::from(star[0].as_slice()), Specificity::new(0, 0, 1));
+        let svg_star = in_svg(CssSelectorPart::Type("*".into()));
+        assert_eq!(Specificity::from(svg_star[0].as_slice()), Specificity::new(0, 0, 1));
+
+        // The undeclared prefix is reported as an invalid selector, at its line.
+        let sheet = Css3::parse_str(
+            "p { color: red }\n\\*|p { color: red }",
+            ParserConfig {
+                ignore_errors: true,
+                ..Default::default()
+            },
+            CssOrigin::Author,
+            "test.css",
+        )
+        .unwrap();
+        assert_eq!(sheet.rules.len(), 1);
+        let lines: Vec<u32> = sheet
+            .dropped()
+            .into_iter()
+            .filter_map(|CssDropped { kind, line, .. }| (kind == K::InvalidSelector).then_some(line))
+            .collect();
+        assert_eq!(lines, [2]);
+    }
+
+    /// A type selector node writes an identifier `*` as `\*`, so its text does not read back as
+    /// the wildcard.
+    #[test]
+    fn a_type_selector_node_keeps_an_escaped_asterisk_escaped() {
+        use crate::node::TypeSelectorName;
+        let node = |namespace, value| {
+            CssNode::new(
+                NodeType::TypeSelector { namespace, value },
+                gosub_shared::byte_stream::Location::default(),
+            )
+        };
+        let ident = |text: &str| TypeSelectorName::Ident(text.into());
+
+        assert_eq!(node(None, TypeSelectorName::Wildcard).to_string(), "*");
+        assert_eq!(node(None, ident("*")).to_string(), "\\*");
+        assert_eq!(node(Some(TypeSelectorName::Wildcard), ident("p")).to_string(), "*|p");
+        assert_eq!(node(Some(ident("*")), ident("p")).to_string(), "\\*|p");
+        assert_eq!(node(Some(ident("svg")), ident("*")).to_string(), "svg|\\*");
+        assert_eq!(node(Some(ident("")), ident("p")).to_string(), "|p");
     }
 
     #[test]

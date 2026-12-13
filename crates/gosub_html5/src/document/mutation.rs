@@ -45,10 +45,17 @@ impl Probe<'_> {
 }
 
 /// Whether `node` is `of` or one of its host-including ancestors (DOM 4.2.2): parents, and
-/// from a shadow root on to its host.
+/// from a shadow root or template contents on to its host.
 fn is_host_including_inclusive_ancestor<C: HasDocument>(doc: &C::Document, node: NodeId, of: NodeId) -> bool {
-    // a node with no children and no shadow tree is only its own ancestor
-    if node != of && doc.children(node).is_empty() && doc.shadow_root(node).is_none() {
+    // a node with no children, no shadow tree, and no template contents that are `of` or hold
+    // anything, is only its own ancestor
+    if node != of
+        && doc.children(node).is_empty()
+        && doc.shadow_root(node).is_none()
+        && doc
+            .template_contents(node)
+            .is_none_or(|contents| contents != of && doc.children(contents).is_empty())
+    {
         return false;
     }
     let mut at = Some(of);
@@ -56,7 +63,7 @@ fn is_host_including_inclusive_ancestor<C: HasDocument>(doc: &C::Document, node:
         if current == node {
             return true;
         }
-        at = doc.parent(current).or_else(|| doc.shadow_host(current));
+        at = doc.parent(current).or_else(|| doc.fragment_host(current));
     }
     false
 }
@@ -77,6 +84,27 @@ fn index_of<C: HasDocument>(doc: &C::Document, parent: NodeId, child: NodeId) ->
     doc.children(parent).iter().position(|&c| c == child)
 }
 
+/// How many element children fragment `fragment` has, for inserting it into a document (DOM 4.2.3
+/// step 6): a text child, or more than one element, is refused there.
+fn fragment_elements<C: HasDocument>(doc: &C::Document, fragment: NodeId) -> Result<usize, MutationError> {
+    let mut elements = 0;
+    for &c in doc.children(fragment) {
+        match doc.node_type(c) {
+            NodeType::TextNode => {
+                return Err(MutationError::HierarchyRequest("a document cannot have a text child"));
+            }
+            NodeType::ElementNode => elements += 1,
+            _ => {}
+        }
+    }
+    if elements > 1 {
+        return Err(MutationError::HierarchyRequest(
+            "a document has one element, after its doctype",
+        ));
+    }
+    Ok(elements)
+}
+
 /// The checks every insertion and replacement shares, steps 1 to 5 of "ensure pre-insert
 /// validity": parent and node kinds, cycles, and `child` being a child of `parent`.
 fn check_kinds<C: HasDocument>(
@@ -93,7 +121,7 @@ fn check_kinds<C: HasDocument>(
     let parent_type = doc.node_type(parent);
     if !matches!(
         parent_type,
-        NodeType::DocumentNode | NodeType::ElementNode | NodeType::ShadowRootNode
+        NodeType::DocumentNode | NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode
     ) {
         return Err(MutationError::HierarchyRequest("the parent cannot have children"));
     }
@@ -104,10 +132,20 @@ fn check_kinds<C: HasDocument>(
         return Err(MutationError::NotFound("the child is not a child of the parent"));
     }
     match doc.node_type(node) {
-        // a ShadowRoot is a DocumentFragment, but it is never inserted: script cannot reach
-        // one, and the document has no other fragments
+        // a ShadowRoot is a DocumentFragment, but it is never inserted: script cannot reach one
         NodeType::DocumentNode | NodeType::ShadowRootNode => {
             Err(MutationError::HierarchyRequest("the node cannot be inserted"))
+        }
+        // the DOM never puts a doctype in a fragment, but the store's own attach can
+        NodeType::DocumentFragmentNode
+            if doc
+                .children(node)
+                .iter()
+                .any(|&c| doc.node_type(c) == NodeType::DocTypeNode) =>
+        {
+            Err(MutationError::HierarchyRequest(
+                "only a document can have a doctype child",
+            ))
         }
         NodeType::TextNode if parent_type == NodeType::DocumentNode => {
             Err(MutationError::HierarchyRequest("a document cannot have a text child"))
@@ -135,6 +173,18 @@ pub fn ensure_pre_insert_validity<C: HasDocument>(
     let at = child.and_then(|child| index_of::<C>(doc, parent, child));
     let is = |id: NodeId, kind: NodeType| doc.node_type(id) == kind;
     match doc.node_type(node) {
+        NodeType::DocumentFragmentNode => {
+            if fragment_elements::<C>(doc, node)? == 1 {
+                let has_element = children.iter().any(|&c| is(c, NodeType::ElementNode));
+                let doctype_from_child =
+                    at.is_some_and(|at| children[at..].iter().any(|&c| is(c, NodeType::DocTypeNode)));
+                if has_element || doctype_from_child {
+                    return Err(MutationError::HierarchyRequest(
+                        "a document has one element, after its doctype",
+                    ));
+                }
+            }
+        }
         NodeType::ElementNode => {
             let has_element = children.iter().any(|&c| is(c, NodeType::ElementNode));
             let doctype_from_child = at.is_some_and(|at| children[at..].iter().any(|&c| is(c, NodeType::DocTypeNode)));
@@ -161,13 +211,30 @@ pub fn ensure_pre_insert_validity<C: HasDocument>(
     Ok(())
 }
 
-/// Inserts `node` into `parent` before `child` (last when `None`), once the checks passed.
+/// Inserts `node` into `parent` before `child` (last when `None`), once the checks passed. A
+/// DocumentFragment inserts its children instead, in order, and is left empty (DOM 4.2.3,
+/// "insert").
 fn insert<C: HasDocument>(
     doc: &mut C::Document,
     node: NodeId,
     parent: NodeId,
     child: Option<NodeId>,
 ) -> Result<(), MutationError> {
+    if doc.node_type(node) == NodeType::DocumentFragmentNode {
+        let nodes = doc.children(node).to_vec();
+        // all out of the fragment before any goes in; from the last, which a child list gives
+        // up without moving the others
+        for &n in nodes.iter().rev() {
+            doc.detach(n);
+        }
+        let mut position = child.and_then(|child| index_of::<C>(doc, parent, child));
+        for n in nodes {
+            doc.attach(n, parent, position)
+                .map_err(|_| MutationError::HierarchyRequest("the node cannot be inserted there"))?;
+            position = position.map(|at| at + 1);
+        }
+        return Ok(());
+    }
     // out of its old place first, so the position is counted without it
     if doc.parent(node).is_some() {
         doc.detach(node);
@@ -208,6 +275,16 @@ pub fn replace<C: HasDocument>(
         let is = |id: NodeId, kind: NodeType| doc.node_type(id) == kind;
         let other = |kind: NodeType| children.iter().any(|&c| c != child && is(c, kind));
         match doc.node_type(node) {
+            NodeType::DocumentFragmentNode => {
+                if fragment_elements::<C>(doc, node)? == 1 {
+                    let doctype_after = children[at..].iter().skip(1).any(|&c| is(c, NodeType::DocTypeNode));
+                    if other(NodeType::ElementNode) || doctype_after {
+                        return Err(MutationError::HierarchyRequest(
+                            "a document has one element, after its doctype",
+                        ));
+                    }
+                }
+            }
             NodeType::ElementNode => {
                 let doctype_after = children[at..].iter().skip(1).any(|&c| is(c, NodeType::DocTypeNode));
                 if other(NodeType::ElementNode) || doctype_after {
@@ -645,5 +722,155 @@ mod tests {
         }
         let took = started.elapsed();
         assert!(took < QUICK, "took {took:?}");
+    }
+
+    /// A new `name` element appended to `parent`.
+    fn child(doc: &mut Doc, name: &str, parent: NodeId) -> NodeId {
+        let node = element(doc, name);
+        append(doc, node, parent)
+    }
+
+    /// A fragment holding `names`, as elements, and a text node for each `#text`.
+    fn fragment(doc: &mut Doc, names: &[&str]) -> (NodeId, Vec<NodeId>) {
+        let fragment = doc.create_document_fragment(Location::default());
+        let children = names
+            .iter()
+            .map(|&name| {
+                let node = if name == "#text" {
+                    doc.create_text("t", Location::default())
+                } else {
+                    element(doc, name)
+                };
+                append(doc, node, fragment)
+            })
+            .collect();
+        (fragment, children)
+    }
+
+    #[test]
+    fn inserting_a_fragment_inserts_its_children_in_order_and_empties_it() {
+        let mut doc = empty();
+        let root = doc.root();
+        let body = child(&mut doc, "body", root);
+        let first = child(&mut doc, "p", body);
+        let last = child(&mut doc, "p", body);
+
+        let (frag, kids) = fragment(&mut doc, &["a", "#text", "b"]);
+        assert_eq!(pre_insert::<Config>(&mut doc, frag, body, Some(last)), Ok(frag));
+        let expected: Vec<NodeId> = [first].into_iter().chain(kids.iter().copied()).chain([last]).collect();
+        assert_eq!(doc.children(body), expected.as_slice());
+        assert!(doc.children(frag).is_empty());
+        assert_eq!(doc.parent(frag), None);
+
+        let (empty_frag, _) = fragment(&mut doc, &[]);
+        assert_eq!(pre_insert::<Config>(&mut doc, empty_frag, body, None), Ok(empty_frag));
+        assert_eq!(doc.children(body).len(), 5);
+    }
+
+    #[test]
+    fn replacing_with_a_fragment_puts_its_children_where_the_child_was() {
+        let mut doc = empty();
+        let root = doc.root();
+        let body = child(&mut doc, "body", root);
+        let a = child(&mut doc, "p", body);
+        let old = child(&mut doc, "p", body);
+        let c = child(&mut doc, "p", body);
+        let (frag, kids) = fragment(&mut doc, &["x", "y"]);
+
+        assert_eq!(replace::<Config>(&mut doc, old, frag, body), Ok(old));
+        assert_eq!(doc.children(body), [a, kids[0], kids[1], c].as_slice());
+        assert_eq!(doc.parent(old), None);
+        assert!(doc.children(frag).is_empty());
+    }
+
+    #[test]
+    fn a_fragment_into_a_document_follows_the_one_element_rule() {
+        let mut doc = empty();
+        let root = doc.root();
+        let (two, _) = fragment(&mut doc, &["a", "b"]);
+        assert_eq!(pre_insert::<Config>(&mut doc, two, root, None), Err(ELEMENT_RULE));
+        assert_eq!(doc.children(two).len(), 2, "nothing moved");
+        let (text, _) = fragment(&mut doc, &["#text"]);
+        assert_eq!(
+            pre_insert::<Config>(&mut doc, text, root, None),
+            Err(MutationError::HierarchyRequest("a document cannot have a text child"))
+        );
+
+        let dt = {
+            let n = doctype(&mut doc);
+            append(&mut doc, n, root)
+        };
+        let (one, _) = fragment(&mut doc, &["html"]);
+        assert_eq!(
+            pre_insert::<Config>(&mut doc, one, root, Some(dt)),
+            Err(ELEMENT_RULE),
+            "before the doctype"
+        );
+        assert_eq!(pre_insert::<Config>(&mut doc, one, root, None), Ok(one));
+        let html = doc.children(root)[1];
+
+        let (another, _) = fragment(&mut doc, &["html"]);
+        assert_eq!(pre_insert::<Config>(&mut doc, another, root, None), Err(ELEMENT_RULE));
+        assert_eq!(
+            replace::<Config>(&mut doc, html, another, root),
+            Ok(html),
+            "in the element's place"
+        );
+        let (after_doctype, _) = fragment(&mut doc, &["html"]);
+        assert_eq!(replace::<Config>(&mut doc, dt, after_doctype, root), Err(ELEMENT_RULE));
+        let (comments_only, _) = fragment(&mut doc, &[]);
+        let c = {
+            let n = comment(&mut doc);
+            append(&mut doc, n, comments_only)
+        };
+        assert_eq!(
+            pre_insert::<Config>(&mut doc, comments_only, root, None),
+            Ok(comments_only)
+        );
+        assert_eq!(doc.parent(c), Some(root));
+    }
+
+    #[test]
+    fn a_fragment_holding_an_ancestor_of_the_parent_is_refused() {
+        let mut doc = empty();
+        let (frag, kids) = fragment(&mut doc, &["div"]);
+        let inner = child(&mut doc, "p", kids[0]);
+        assert_eq!(
+            pre_insert::<Config>(&mut doc, frag, inner, None),
+            Err(MutationError::HierarchyRequest("the node is an ancestor of the parent"))
+        );
+        assert_eq!(doc.parent(kids[0]), Some(frag));
+    }
+
+    #[test]
+    fn options_from_a_fragment_join_the_select() {
+        let mut doc = empty();
+        let root = doc.root();
+        let select = child(&mut doc, "select", root);
+        let (frag, options) = fragment(&mut doc, &["option", "option"]);
+        pre_insert::<Config>(&mut doc, frag, select, None).unwrap();
+        assert!(doc.is_option_selected(options[0]));
+        assert!(!doc.is_option_selected(options[1]));
+    }
+
+    #[test]
+    fn a_fragment_holding_a_doctype_is_refused_before_anything_moves() {
+        let mut doc = empty();
+        let root = doc.root();
+        let html = child(&mut doc, "html", root);
+        let (frag, kids) = fragment(&mut doc, &["p"]);
+        let dt = {
+            let n = doctype(&mut doc);
+            append(&mut doc, n, frag)
+        };
+        let rule = Err(MutationError::HierarchyRequest(
+            "only a document can have a doctype child",
+        ));
+        assert_eq!(pre_insert::<Config>(&mut doc, frag, html, None), rule);
+        assert_eq!(pre_insert::<Config>(&mut doc, frag, root, None), rule);
+        let body = child(&mut doc, "body", html);
+        assert_eq!(replace::<Config>(&mut doc, body, frag, html), rule);
+        assert_eq!(doc.children(frag), [kids[0], dt].as_slice());
+        assert_eq!(doc.parent(body), Some(html));
     }
 }

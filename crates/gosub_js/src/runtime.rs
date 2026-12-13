@@ -398,9 +398,14 @@ pub trait Scope<'s, R: Runtime> {
     /// engine must keep the data at one address for as long as the object lives, through
     /// any collection.
     ///
+    /// The data is the instance's own, or, where a class between the instance's and `C`
+    /// carries other data than its parent ([`Class::UPCAST`](crate::Class::UPCAST)), the
+    /// part of it that is `C`'s.
+    ///
     /// Engines: check that the object is native at all before reading it (V8's
     /// `Object::unwrap` reads any object as a wrapper), then the class chain, in constant
-    /// time (each class knows its depth and ancestors).
+    /// time (each class knows its depth and ancestors). Only where the data changes between
+    /// the instance's class and `C` does it walk the classes between, upcasting at each change.
     fn unwrap<C: Class<R>>(&mut self, object: R::Object<'s>) -> Option<&'s C::Data>;
     /// The constructor of class `C` in this realm (the interface object), for the host to
     /// put on the global: `Node`, `Element`, ...

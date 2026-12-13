@@ -947,3 +947,32 @@ fn a_namespace_may_ask_for_an_empty_prototype_and_an_interface_may_not() {
     assert!(!out.contains("EMPTY_PROTOTYPE"), "{out}");
     fails("empty_prototype", "impl Element {}", "unknown interface argument");
 }
+
+#[test]
+fn a_constructor_gives_its_data_or_its_instance() {
+    let out = expansion(
+        "",
+        "impl Element { #[constructor] fn constructor<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> { todo!() } }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(!out.contains("new_instance"), "{out}");
+    let out = expansion(
+        "",
+        "impl Element { #[constructor] fn constructor() -> Element { Element } }",
+    );
+    assert!(out.contains("new_instance"), "{out}");
+    fails(
+        "",
+        "impl Element { #[constructor] fn constructor<'s, R: Runtime>() -> Option<R::Object<'s>> { None } }",
+        "a constructor gives its instance, never null",
+    );
+    for handle in ["Value", "Function", "String", "Promise"] {
+        fails(
+            "",
+            &format!(
+                "impl Element {{ #[constructor] fn constructor<'s, R: Runtime>() -> JsResult<R::{handle}<'s>> {{ todo!() }} }}"
+            ),
+            "a constructor gives its data, or its instance as `R::Object<'s>`",
+        );
+    }
+}

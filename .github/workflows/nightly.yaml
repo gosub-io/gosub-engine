@@ -98,6 +98,15 @@ jobs:
           shared-key: wpt
           save-if: 'false'
 
+      - name: Rerun the V8 build script when its library was not cached
+        # As in ci.yaml's wpt job, whose cache this restores: rust-cache keeps V8's
+        # build-script output but drops the gn_out dir where that script puts librusty_v8.a.
+        run: |
+          [ -d target/release/build/gn_out ] || find target/release/build/v8 -mindepth 2 -maxdepth 2 \
+            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          [ -d target/release/gn_out ] || find target/release/build -mindepth 2 -maxdepth 2 \
+            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+
       - name: Install system dependencies
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \

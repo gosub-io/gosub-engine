@@ -2,7 +2,7 @@
 
 SHELL=/usr/bin/env bash
 
-.PHONY: all test bench build fix doc clean test-unit test-clippy test-fmt test-check test-smoke fuzz-html5 fuzz-html5-tokenizer test-deny ci-check fuzz-css3 fuzz-svg-limits help examples wpt wpt-css wpt-css-parsing wpt-shortlist wpt-update
+.PHONY: all test bench build fix doc clean test-unit test-clippy test-fmt test-check test-smoke fuzz-html5 fuzz-html5-tokenizer test-deny ci-check fuzz-css3 fuzz-svg-limits help examples wpt wpt-v8 wpt-compare wpt-css wpt-css-parsing wpt-shortlist wpt-update
 
 all: help
 
@@ -114,6 +114,21 @@ wpt: ## Check the WPT gate against tests/wpt/expectations.txt (needs a checkout)
 	run_section "WPT gate" cargo run --release -p gosub-wpt -- \
 		"$(WPT_ROOT)" --all --expect tests/wpt/expectations.txt
 
+wpt-v8: ## Check the same suites on V8 against tests/wpt/expectations-v8.txt
+	$(call require_wpt,dom/events html/dom dom/nodes html/resources)
+	source test-utils.sh ;\
+	run_section "WPT gate (V8)" cargo run --release -p gosub-wpt -- \
+		"$(WPT_ROOT)" --engine v8 --all --expect tests/wpt/expectations-v8.txt
+
+# No run: the two committed baselines say it. What is listed is the work left before the
+# QuickJS track can go.
+WPT_ONLY_QUICKJS = comm -23 <(grep '^PASS ' tests/wpt/expectations.txt | sort) \
+	<(grep '^PASS ' tests/wpt/expectations-v8.txt | sort)
+
+wpt-compare: ## List the subtests QuickJS passes and V8 does not
+	@$(WPT_ONLY_QUICKJS) | sed 's/^PASS //'
+	@echo "$$($(WPT_ONLY_QUICKJS) | wc -l) subtests pass on QuickJS and not on V8" >&2
+
 wpt-css: ## Check the CSS parser component against tests/wpt/expectations-css.txt
 	$(call require_wpt,css/css-syntax css/css-values css/support)
 	source test-utils.sh ;\
@@ -145,6 +160,10 @@ wpt-update: ## Regenerate the WPT baselines after a fix, for committing alongsid
 		--tests-from <(grep '^FILE ' tests/wpt/expectations.txt | sed 's/^FILE //') \
 		--write-expectations > tests/wpt/expectations.txt.new
 	mv tests/wpt/expectations.txt.new tests/wpt/expectations.txt
+	cargo run --release -p gosub-wpt -- "$(WPT_ROOT)" --engine v8 \
+		--tests-from <(grep '^FILE ' tests/wpt/expectations.txt | sed 's/^FILE //') \
+		--write-expectations > tests/wpt/expectations-v8.txt.new
+	mv tests/wpt/expectations-v8.txt.new tests/wpt/expectations-v8.txt
 	cargo run --release -p gosub-wpt -- "$(WPT_ROOT)" css/css-syntax css/css-values \
 		--write-expectations > tests/wpt/expectations-css.txt.new
 	mv tests/wpt/expectations-css.txt.new tests/wpt/expectations-css.txt
