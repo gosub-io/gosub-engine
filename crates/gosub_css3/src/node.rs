@@ -12,6 +12,25 @@ pub enum FeatureKind {
     Supports,
 }
 
+/// The namespace prefix or the element name of a type selector. An escaped `\*` is the identifier
+/// `*`, not the wildcard (Selectors L4 section 5.1, 5.2).
+#[derive(Debug, PartialEq, Clone)]
+pub enum TypeSelectorName {
+    Wildcard,
+    Ident(CompactString),
+}
+
+impl Display for TypeSelectorName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeSelectorName::Wildcard => write!(f, "*"),
+            // Written as it was read, so it does not turn into the wildcard.
+            TypeSelectorName::Ident(value) if value == "*" => write!(f, "\\*"),
+            TypeSelectorName::Ident(value) => write!(f, "{value}"),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum NodeType {
     StyleSheet {
@@ -72,8 +91,8 @@ pub enum NodeType {
     },
     NestingSelector,
     TypeSelector {
-        namespace: Option<CompactString>,
-        value: CompactString,
+        namespace: Option<TypeSelectorName>,
+        value: TypeSelectorName,
     },
     Combinator {
         value: CompactString,
@@ -338,7 +357,7 @@ impl Node {
     #[must_use]
     pub fn is_type_selector(&self) -> bool {
         match &self.node_type {
-            NodeType::TypeSelector { value, .. } => value != "*",
+            NodeType::TypeSelector { value, .. } => matches!(value, TypeSelectorName::Ident(_)),
             _ => false,
         }
     }
@@ -346,7 +365,10 @@ impl Node {
     #[must_use]
     pub fn as_type_selector(&self) -> Option<&CompactString> {
         match &self.node_type {
-            NodeType::TypeSelector { value, .. } => Some(value),
+            NodeType::TypeSelector {
+                value: TypeSelectorName::Ident(value),
+                ..
+            } => Some(value),
             _ => None,
         }
     }
@@ -354,7 +376,7 @@ impl Node {
     #[must_use]
     pub fn is_universal_selector(&self) -> bool {
         match &self.node_type {
-            NodeType::TypeSelector { value, .. } => value == "*",
+            NodeType::TypeSelector { value, .. } => *value == TypeSelectorName::Wildcard,
             _ => false,
         }
     }

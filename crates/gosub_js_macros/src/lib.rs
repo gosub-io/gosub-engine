@@ -190,7 +190,9 @@
 //!   argument count to check, only the receiver.
 //! - **Constructor** returns the new instance's data (or `JsResult` of it); the instance
 //!   is made with [`Scope::new_instance`](gosub_js::Scope::new_instance). A call without
-//!   `new` throws a `TypeError`.
+//!   `new` throws a `TypeError`. A constructor that stores JS values in the instance's slots
+//!   (which take values only once the instance exists) makes it itself with
+//!   `s.new_instance::<Self>(data)` and returns it as `R::Object<'s>`.
 //!
 //! # Example
 //!

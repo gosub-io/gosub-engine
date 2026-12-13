@@ -18,52 +18,79 @@ impl<C: HasDocument> TreeOutputGenerator<C> {
 
     /// Generates a tree starting from `start`, treating it as the implicit root (not printed).
     pub fn generate_from(&self, start: NodeId) -> Vec<String> {
-        self.output_treeline(start, 0)
-    }
+        /// A node to print at an indent level, or a line that goes out as it is.
+        enum Step {
+            Node(NodeId, usize),
+            Line(String),
+        }
 
-    /// Generates an array of indented tree lines for a node and its children.
-    fn output_treeline(&self, node_id: NodeId, indent_level: usize) -> Vec<String> {
-        let mut indent_level = indent_level;
         let mut output = Vec::new();
+        // A stack, not recursion: template contents nest as deep as the input does.
+        let mut stack = vec![Step::Node(start, 0)];
+        while let Some(step) = stack.pop() {
+            let (node_id, indent_level) = match step {
+                Step::Line(line) => {
+                    output.push(line);
+                    continue;
+                }
+                Step::Node(node_id, indent_level) => (node_id, indent_level),
+            };
+            let mut children_of = node_id;
+            let mut child_level = indent_level + 1;
+            // Pushed after the children, so they pop first: printed between the node and them.
+            let mut before_children = Vec::new();
 
-        // Skip the document root - it's always the implicit container
-        if indent_level > 0 {
-            output.push(format!(
-                "| {}{}",
-                "  ".repeat(indent_level - 1),
-                self.output_node(node_id)
-            ));
+            // Skip the document root - it's always the implicit container
+            if indent_level > 0 {
+                output.push(format!(
+                    "| {}{}",
+                    "  ".repeat(indent_level - 1),
+                    self.output_node(node_id)
+                ));
 
-            if self.document.node_type(node_id) == NodeType::ElementNode {
-                if let Some(attrs) = self.document.attributes(node_id) {
-                    let mut sorted_attrs: Vec<(&String, &str)> = attrs.iter().collect();
-                    sorted_attrs.sort_by(|a, b| a.0.cmp(b.0));
+                if self.document.node_type(node_id) == NodeType::ElementNode {
+                    if let Some(attrs) = self.document.attributes(node_id) {
+                        let mut sorted_attrs: Vec<(&String, &str)> = attrs.iter().collect();
+                        sorted_attrs.sort_by(|a, b| a.0.cmp(b.0));
 
-                    for (key, value) in &sorted_attrs {
-                        output.push(format!(r#"| {}{}="{}""#, "  ".repeat(indent_level), key, value));
+                        for (key, value) in &sorted_attrs {
+                            output.push(format!(r#"| {}{}="{}""#, "  ".repeat(indent_level), key, value));
+                        }
+                    }
+
+                    // A shadow host's tree is printed under the host, before its light children,
+                    // since the shadow root is not one of them.
+                    if let Some(shadow_root) = self.document.shadow_root(node_id) {
+                        before_children.push(Step::Node(shadow_root, indent_level + 1));
+                    }
+
+                    // Template tags have an extra "content" node in the test tree output, with
+                    // the contents' children under it.
+                    let is_html_template = self.document.tag_name(node_id) == Some("template")
+                        && self.document.namespace(node_id) == Some(crate::node::HTML_NAMESPACE);
+                    if is_html_template {
+                        before_children.push(Step::Line(format!("| {}content", "  ".repeat(indent_level))));
+                        child_level += 1;
+                        if let Some(contents) = self
+                            .document
+                            .template_contents(node_id)
+                            .filter(|&contents| self.document.node_type(contents) == NodeType::DocumentFragmentNode)
+                        {
+                            children_of = contents;
+                        }
                     }
                 }
-
-                // A shadow host's tree is printed under the host, before its light children,
-                // since the shadow root is not one of them.
-                if let Some(shadow_root) = self.document.shadow_root(node_id) {
-                    output.append(&mut self.output_treeline(shadow_root, indent_level + 1));
-                }
-
-                // Template tags have an extra "content" node in the test tree output
-                let is_html_template = self.document.tag_name(node_id) == Some("template")
-                    && self.document.namespace(node_id) == Some(crate::node::HTML_NAMESPACE);
-                if is_html_template {
-                    output.push(format!("| {}content", "  ".repeat(indent_level)));
-                    indent_level += 1;
-                }
             }
-        }
 
-        for child_id in self.document.children(node_id).to_vec() {
-            output.append(&mut self.output_treeline(child_id, indent_level + 1));
+            stack.extend(
+                self.document
+                    .children(children_of)
+                    .iter()
+                    .rev()
+                    .map(|&child| Step::Node(child, child_level)),
+            );
+            stack.extend(before_children.into_iter().rev());
         }
-
         output
     }
 
@@ -107,7 +134,7 @@ impl<C: HasDocument> TreeOutputGenerator<C> {
                     .map_or("open", |init| init.mode.as_attribute());
                 format!("#shadow-root ({mode})")
             }
-            NodeType::DocumentNode => String::new(),
+            NodeType::DocumentNode | NodeType::DocumentFragmentNode => String::new(),
         }
     }
 }
