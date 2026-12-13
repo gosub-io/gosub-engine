@@ -27,7 +27,7 @@ pub use element::{Element, HTMLElement};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
-pub use realm::{DocHandle, DomData, DomRealm};
+pub use realm::{lend_interaction, DocHandle, DomData, DomRealm, InteractionHandle};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 

@@ -1750,6 +1750,30 @@ mod tests {
         assert!(ix.is_hovered(root));
     }
 
+    #[test]
+    fn a_hovered_node_out_of_the_document_is_not_hovered() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let div = element(&mut doc, "div", root);
+        let wrapper = element(&mut doc, "div", div);
+        let leaf = element(&mut doc, "span", wrapper);
+        let state = InteractionState {
+            hover_leaf: Some(leaf),
+            ..Default::default()
+        };
+
+        doc.detach_node(wrapper);
+        let ix = snapshot(&doc, &state);
+        for id in [leaf, wrapper, div, root] {
+            assert!(!ix.is_hovered(id), "{id:?}");
+        }
+
+        // the state keeps the leaf, so it is hovered again once it is back
+        doc.attach_node(wrapper, div, None).unwrap();
+        let ix = snapshot(&doc, &state);
+        assert!(ix.is_hovered(leaf) && ix.is_hovered(div));
+    }
+
     /// html > select > (a, b, c), with `b` picked.
     fn picked_option(doc: &mut DocumentImpl<Config>) -> (NodeId, NodeId, NodeId, InteractionState) {
         let root = doc.root();

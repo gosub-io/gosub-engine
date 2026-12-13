@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gosub_html5::document::mutation::MutationError;
+use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
 use gosub_js::{ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap};
 use gosub_js_api::dom_exception::{self, ErrorName};
@@ -20,6 +21,10 @@ use crate::tree::DomTree;
 /// The document a realm's scripts see.
 pub type DocHandle = Rc<RefCell<dyn DomTree>>;
 
+/// What the user did to that document, as its selectors read it: `:hover`, `:focus` and the
+/// user's `:checked`.
+pub type InteractionHandle = Rc<RefCell<InteractionState>>;
+
 /// What the realm keeps for its DOM. Namespace data, so the realm keeps it for as long as it
 /// lives and every member reaches it from any receiver; the namespace object itself is never
 /// put on the global.
@@ -27,6 +32,9 @@ pub type DocHandle = Rc<RefCell<dyn DomTree>>;
 pub struct DomData<R: Runtime> {
     #[trace(skip)]
     doc: DocHandle,
+    /// The state the host lent with [`lend_interaction`]; an empty one until then.
+    #[trace(skip)]
+    interaction: RefCell<InteractionHandle>,
     /// One wrapper per node, made on first use, so that `a.parentNode === b` holds. Kept
     /// for the realm's life: a wrapper may carry properties a script set on it.
     wrappers: TracedMap<NodeId, R>,
@@ -41,6 +49,7 @@ impl<R: Runtime> DomData<R> {
     pub(crate) fn new(doc: DocHandle) -> Self {
         Self {
             doc,
+            interaction: RefCell::default(),
             wrappers: TracedMap::new(),
             class_lists: TracedMap::new(),
             children: TracedMap::new(),
@@ -79,6 +88,26 @@ pub(crate) fn write<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut
         Ok(mut doc) => Ok(f(&mut *doc)),
         Err(_) => Err(in_use::<R>(s)),
     }
+}
+
+/// Lends the realm `state`: its selectors read it until the host lends another.
+pub fn lend_interaction<'s, R: Runtime>(s: &mut R::Scope<'s>, state: InteractionHandle) -> JsResult<()> {
+    let dom = dom::<R>(s)?;
+    *dom.interaction.borrow_mut() = state;
+    Ok(())
+}
+
+/// [`read`], with the interaction state the host lent. State the host holds mutably throws an
+/// `Error` too.
+pub(crate) fn read_matching<'s, R: Runtime, T>(
+    s: &mut R::Scope<'s>,
+    f: impl FnOnce(&dyn DomTree, &InteractionState) -> T,
+) -> JsResult<T> {
+    let state = Rc::clone(&dom::<R>(s)?.interaction.borrow());
+    let Ok(state) = state.try_borrow() else {
+        return Err(s.throw_error(ErrorKind::Error, "the interaction state is in use by the host"));
+    };
+    read::<R, _>(s, |doc| f(doc, &state))
 }
 
 pub(crate) fn in_use<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Thrown {

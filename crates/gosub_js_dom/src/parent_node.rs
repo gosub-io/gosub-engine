@@ -7,7 +7,7 @@ use gosub_shared::node::NodeId;
 
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{read, throw_dom_error, wrap_opt};
+use crate::realm::{read_matching, throw_dom_error, wrap_opt};
 
 /// `querySelector(selectors)`: the first element below `root` that matches, or `null`. A
 /// lone surrogate in `selectors` is read as U+FFFD.
@@ -17,7 +17,7 @@ pub(crate) fn query_selector<'s, R: Runtime>(
     selectors: &DomString,
 ) -> JsResult<Option<R::Object<'s>>> {
     let selectors = selectors.to_string_lossy();
-    let found = read::<R, _>(s, |doc| doc.query_selector(root, &selectors))?;
+    let found = read_matching::<R, _>(s, |doc, state| doc.query_selector(state, root, &selectors))?;
     let found = found.map_err(|error| throw_dom_error::<R>(s, error))?;
     wrap_opt::<R>(s, found)
 }
@@ -29,7 +29,7 @@ pub(crate) fn query_selector_all<'s, R: Runtime>(
     selectors: &DomString,
 ) -> JsResult<R::Object<'s>> {
     let selectors = selectors.to_string_lossy();
-    let found = read::<R, _>(s, |doc| doc.query_selector_all(root, &selectors))?;
+    let found = read_matching::<R, _>(s, |doc, state| doc.query_selector_all(state, root, &selectors))?;
     let found = found.map_err(|error| throw_dom_error::<R>(s, error))?;
     s.new_instance::<NodeList>(NodeListData::fixed(found))
 }
