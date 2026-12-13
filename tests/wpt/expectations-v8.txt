@@ -1021,6 +1021,7 @@ FILE html/dom/partial-updates/tentative/fragment/sanitize-nested.html
 PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom element constructor
 PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom div constructor
 FILE html/dom/partial-updates/tentative/fragment/sanitize-regular.html
+PASS html/dom/partial-updates/tentative/fragment/sanitize-regular.html :: The sanitize attribute does not sanitize contents of regular templates or templates with non-existent targets
 FILE html/dom/partial-updates/tentative/fragment/sanitize-template-element.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-unsafe.html
 FILE html/dom/partial-updates/tentative/fragment/src-buffered.sub.html
