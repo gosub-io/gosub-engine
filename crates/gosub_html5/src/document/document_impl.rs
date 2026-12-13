@@ -57,6 +57,10 @@ pub struct DocumentImpl<C: HasDocument> {
     /// keeps a result (a live collection) can tell whether it still holds. See
     /// [`DocumentImpl::changes`].
     changes: u64,
+    /// Nodes the host holds by id, with a count each: see [`DocumentImpl::pin`].
+    pins: NodeIdMap<u32>,
+    /// How many pins were let go of for good: see [`DocumentImpl::pins_released`].
+    pins_released: u64,
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -90,6 +94,8 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             pending_stylesheets: Vec::new(),
             parse_errors: Vec::new(),
             changes: 0,
+            pins: NodeIdMap::default(),
+            pins_released: 0,
         };
         let root = NodeImpl::new_document(Location::default());
         doc.arena.register_node(root);
@@ -970,6 +976,76 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
 
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    /// Marks `id` as held by the host (a hovered or focused node, an element the parser still
+    /// has open), so that freeing a detached tree leaves a tree with `id` in it alone. Pins
+    /// count: each `pin` is undone by one [`DocumentImpl::unpin`].
+    pub fn pin(&mut self, id: NodeId) {
+        *self.pins.entry(id).or_insert(0) += 1;
+    }
+
+    /// Undoes one [`DocumentImpl::pin`] of `id`. A tree that was kept for the pin is freed the
+    /// next time the realm that scripts the document frees what it no longer reaches.
+    pub fn unpin(&mut self, id: NodeId) {
+        if let Some(count) = self.pins.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                self.pins.remove(&id);
+                self.pins_released = self.pins_released.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Whether the host holds `id`: see [`DocumentImpl::pin`].
+    #[must_use]
+    pub fn is_pinned(&self, id: NodeId) -> bool {
+        self.pins.contains_key(&id)
+    }
+
+    /// Deletes the detached tree under `root`, shadow trees and template contents included,
+    /// unless the host pinned a node in it ([`DocumentImpl::pin`]): then it deletes nothing.
+    /// Returns whether it deleted the tree; false too when `root` is no detached root.
+    ///
+    /// One pass over the tree: the whole tree goes, so no node is taken out of a child list or
+    /// a select's list of options one at a time, as [`DocumentImpl::delete_node_by_id`] does.
+    pub fn free_tree(&mut self, root: NodeId) -> bool {
+        let detached = self.arena.node_ref(root).is_some_and(|node| node.parent_id().is_none())
+            && self.shadow_host(root).is_none()
+            && root != NodeId::root();
+        if !detached {
+            return false;
+        }
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            if let Some(node) = self.arena.node_ref(node) {
+                stack.extend(node.children.iter().copied());
+            }
+            stack.extend(self.shadow_root(node));
+        }
+        if nodes.iter().any(|&node| self.is_pinned(node)) {
+            return false;
+        }
+        self.changed();
+        for &node in &nodes {
+            // a shadow root's registry goes with its last id
+            self.unregister_named_id(node);
+            self.selectedness.remove(node);
+            self.selectedness.forget_select(node);
+        }
+        for node in nodes {
+            self.arena.delete_node(node);
+        }
+        true
+    }
+
+    /// How many nodes stopped being pinned: equal counts mean no tree kept for a pin can have
+    /// become free in between.
+    #[must_use]
+    pub fn pins_released(&self) -> u64 {
+        self.pins_released
     }
 
     /// Fetch a node reference by id (internal - not in the Document trait)
@@ -2999,5 +3075,85 @@ mod tests {
             before,
             "making a node or changing text is no tree change"
         );
+    }
+
+    #[test]
+    fn pins_count() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let text = doc.create_text("t", Location::default());
+        assert!(!doc.is_pinned(text));
+        doc.pin(text);
+        doc.pin(text);
+        doc.unpin(text);
+        assert!(doc.is_pinned(text), "one unpin undid two pins");
+        let released = doc.pins_released();
+        doc.unpin(text);
+        assert!(!doc.is_pinned(text));
+        assert_eq!(doc.pins_released(), released + 1);
+        // an unpin without a pin does nothing
+        doc.unpin(text);
+        assert_eq!(doc.pins_released(), released + 1);
+        doc.pin(text);
+        assert!(doc.is_pinned(text));
+    }
+
+    #[test]
+    fn free_tree_deletes_a_detached_tree_and_what_indexes_it() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let root = doc.root();
+        let element = |doc: &mut DocumentImpl<Config>, name: &str, attribute: Option<(&str, &str)>| {
+            let mut attributes = Attributes::new();
+            if let Some((key, value)) = attribute {
+                attributes.insert(key.to_owned(), value.to_owned());
+            }
+            doc.create_element(name, Some(HTML_NAMESPACE), attributes, Location::default())
+        };
+        let div = element(&mut doc, "div", None);
+        // a select with one option, selected
+        let select = element(&mut doc, "select", None);
+        let option = element(&mut doc, "option", None);
+        doc.attach_node(select, div, None).expect("a select goes in a div");
+        doc.attach_node(option, select, None)
+            .expect("an option goes in a select");
+        // a select whose options are all disabled
+        let empty = element(&mut doc, "select", None);
+        let disabled = element(&mut doc, "option", Some(("disabled", "")));
+        doc.attach_node(empty, div, None).expect("a select goes in a div");
+        doc.attach_node(disabled, empty, None)
+            .expect("an option goes in a select");
+        // an id in a shadow tree, registered under its shadow root
+        let shadow = doc
+            .attach_shadow_root(div, ShadowRootInit::new(ShadowRootMode::Open), Location::default())
+            .expect("a div takes a shadow root");
+        let named = element(&mut doc, "p", Some(("id", "named")));
+        doc.attach_node(named, shadow, None).expect("a p goes in a shadow root");
+        doc.attach_node(div, root, None).expect("a div goes in the document");
+        assert!(!doc.free_tree(div), "an attached tree was freed");
+        assert!(!doc.free_tree(select), "a child was freed as a root");
+
+        doc.detach_node(div);
+        // one more disabled option runs the selectedness setting, which finds none enabled
+        let later = element(&mut doc, "option", Some(("disabled", "")));
+        doc.attach_node(later, empty, None).expect("an option goes in a select");
+        assert!(doc.selectedness.is_selected(option));
+        assert!(doc.selectedness.has_no_enabled(empty));
+        assert!(doc.named_ids_by_node.contains_key(&named));
+        assert!(doc.named_id_elements.contains_key(&shadow));
+        let count = doc.node_count();
+        doc.pin(option);
+        assert!(!doc.free_tree(div), "a tree with a pinned node was freed");
+        assert_eq!(doc.node_count(), count);
+        doc.unpin(option);
+
+        assert!(doc.free_tree(div));
+        assert_eq!(doc.node_count(), count - 8);
+        assert!([div, select, option, empty, disabled, later, shadow, named]
+            .iter()
+            .all(|&node| !doc.contains(node)));
+        assert!(!doc.selectedness.is_option(option) && !doc.selectedness.is_option(disabled));
+        assert!(doc.selectedness.selected_in(select).is_empty());
+        assert!(!doc.selectedness.has_no_enabled(empty));
+        assert!(!doc.named_ids_by_node.contains_key(&named));
+        assert!(!doc.named_id_elements.contains_key(&shadow));
     }
 }
