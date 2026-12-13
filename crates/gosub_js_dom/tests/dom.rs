@@ -4,6 +4,7 @@
 #![allow(clippy::panic)]
 
 use std::cell::RefCell;
+use std::fmt;
 use std::rc::Rc;
 
 use gosub_css3::system::Css3System;
@@ -17,6 +18,7 @@ use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::NodeType;
 use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
 use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
 use gosub_js_dom::DocHandle;
 use gosub_js_v8::V8;
@@ -948,6 +950,13 @@ fn a_document_the_host_holds_throws_instead_of_panicking() {
 
         let held = doc.borrow_mut();
         assert!(run(s, "document.body.firstChild").contains("in use"));
+        // a null listener is refused before the default passive value reads the document;
+        // a real one for a wheel event needs the document
+        let target = "(() => { globalThis.t = document; return 'ok' })()";
+        assert_eq!(run(s, target), "ok");
+        assert_eq!(run(s, "t.addEventListener('wheel', null), 'ok'"), "ok");
+        assert_eq!(run(s, "t.addEventListener('click', () => {}), 'ok'"), "ok");
+        assert!(run(s, "t.addEventListener('wheel', () => {})").contains("in use"));
         drop(held);
         run(s, "document.body.textContent = 'y'");
         assert_eq!(run(s, "document.body.textContent"), "y");
@@ -1009,6 +1018,582 @@ fn text_content_node_value_and_data_set_what_they_read() {
             "document.doctype !== null && (document.doctype.textContent = 'x', document.doctype.textContent === null)",
         ],
     );
+}
+
+// events
+
+/// Each script is true on a realm with `html` as its document and a console; gives what the
+/// console printed.
+fn check_logged(html: &str, scripts: &[&str]) -> Vec<String> {
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let doc = parse(html);
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, doc)).is_err() {
+            panic!("install failed");
+        }
+        let Ok(console) = s.new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
+        else {
+            panic!("no console");
+        };
+        let global = s.global();
+        if s.set(global, "console", console.into()).is_err() {
+            panic!("no console on the global");
+        }
+        for script in scripts {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+        }
+    });
+    lines.take()
+}
+
+/// Prints each call as one line: `[level] text`.
+struct Lines(Rc<RefCell<Vec<String>>>);
+
+impl Printer for Lines {
+    fn print(&mut self, log_level: LogLevel, args: &[&dyn fmt::Display], _options: &[&str]) {
+        let text: Vec<String> = args.iter().map(ToString::to_string).collect();
+        self.0.borrow_mut().push(format!("[{log_level}] {}", text.join(" ")));
+    }
+
+    fn clear(&mut self) {
+        self.0.borrow_mut().clear();
+    }
+
+    fn end_group(&mut self) {}
+}
+
+const NESTED: &str = "<div id=outer><span id=inner></span></div>";
+
+#[test]
+fn listeners_run_in_capture_target_bubble_order() {
+    let order = eval(
+        NESTED,
+        "const seen = [];
+         const outer = document.getElementById('outer');
+         const inner = document.getElementById('inner');
+         outer.addEventListener('x', () => seen.push('capture'), true);
+         outer.addEventListener('x', () => seen.push('bubble'));
+         inner.addEventListener('x', e => seen.push('target' + e.eventPhase));
+         inner.dispatchEvent(new Event('x', {bubbles: true}));
+         seen.join(',')",
+    );
+    assert_eq!(order, "capture,target2,bubble");
+}
+
+#[test]
+fn the_path_runs_from_the_window_to_the_target_and_back() {
+    let order = eval(
+        NESTED,
+        "const seen = [];
+         const inner = document.getElementById('inner');
+         const stops = [window, document, document.documentElement, document.body,
+                        document.getElementById('outer'), inner];
+         const names = ['window', 'document', 'html', 'body', 'outer', 'inner'];
+         stops.forEach((t, i) => {
+             t.addEventListener('x', e => seen.push('c:' + names[i] + e.eventPhase), true);
+             t.addEventListener('x', e => seen.push('b:' + names[i] + e.eventPhase));
+         });
+         inner.dispatchEvent(new Event('x', {bubbles: true}));
+         seen.push('|');
+         inner.dispatchEvent(new Event('x'));
+         seen.join(',')",
+    );
+    assert_eq!(
+        order,
+        "c:window1,c:document1,c:html1,c:body1,c:outer1,c:inner2,\
+         b:inner2,b:outer3,b:body3,b:html3,b:document3,b:window3,|,\
+         c:window1,c:document1,c:html1,c:body1,c:outer1,c:inner2,b:inner2"
+    );
+}
+
+#[test]
+fn a_load_event_and_a_detached_node_do_not_reach_the_window() {
+    check(
+        NESTED,
+        &[
+            "(() => { let n = 0; window.addEventListener('load', () => n++, true);
+                window.addEventListener('other', () => n += 10, true);
+                document.dispatchEvent(new Event('load'));
+                document.createElement('p').dispatchEvent(new Event('other'));
+                return n === 0 })()",
+            // the document's own listeners still run for load
+            "(() => { let n = 0; document.addEventListener('load', () => n++);
+                document.dispatchEvent(new Event('load')); return n === 1 })()",
+            // a detached subtree is its own path
+            "(() => { const d = document.createElement('div'), p = document.createElement('p'); d.appendChild(p);
+                const seen = []; d.addEventListener('q', e => seen.push(e.eventPhase), true);
+                p.dispatchEvent(new Event('q')); return seen.join() === '1' })()",
+        ],
+    );
+}
+
+#[test]
+fn duplicate_listeners_are_ignored_and_once_runs_once() {
+    let count = eval(
+        "<span id=el></span>",
+        "let n = 0;
+         const el = document.getElementById('el');
+         const handler = () => n++;
+         el.addEventListener('y', handler, {once: true});
+         el.addEventListener('y', handler, {once: true});
+         el.dispatchEvent(new Event('y'));
+         el.dispatchEvent(new Event('y'));
+         String(n)",
+    );
+    assert_eq!(count, "1");
+}
+
+#[test]
+fn a_listener_is_one_per_type_callback_and_capture() {
+    check(
+        "<span id=el></span>",
+        &[
+            "(() => { const el = document.getElementById('el'); let n = 0; const f = () => n++;
+                el.addEventListener('y', f); el.addEventListener('y', f, false);
+                el.addEventListener('y', f, {capture: false, once: true});
+                el.dispatchEvent(new Event('y')); el.dispatchEvent(new Event('y'));
+                return n === 2 })()",
+            // capture is part of the key: both run, and each is removed on its own
+            "(() => { const el = document.getElementById('el'); let n = 0; const f = () => n++;
+                el.addEventListener('c', f); el.addEventListener('c', f, true);
+                el.dispatchEvent(new Event('c'));
+                el.removeEventListener('c', f, {capture: true});
+                el.dispatchEvent(new Event('c'));
+                el.removeEventListener('c', f);
+                el.dispatchEvent(new Event('c'));
+                return n === 3 })()",
+            // null adds nothing, and removing what is not there does nothing
+            "(() => { const t = new EventTarget(); t.addEventListener('a', null); t.removeEventListener('a', null);
+                t.removeEventListener('a', () => {}); return t.dispatchEvent(new Event('a')) })()",
+        ],
+    );
+}
+
+#[test]
+fn prevent_default_is_reported_by_dispatch_event() {
+    let result = eval(
+        "<span id=el></span>",
+        "const el = document.getElementById('el');
+         el.addEventListener('z', e => e.preventDefault());
+         String(el.dispatchEvent(new Event('z', {cancelable: true})))",
+    );
+    assert_eq!(result, "false");
+}
+
+#[test]
+fn only_a_cancelable_event_outside_a_passive_listener_is_canceled() {
+    check(
+        "<span id=el></span>",
+        &[
+            "(() => { const t = new EventTarget(); t.addEventListener('z', e => e.preventDefault());
+                const e = new Event('z'); return t.dispatchEvent(e) && !e.defaultPrevented })()",
+            "(() => { const t = new EventTarget(); t.addEventListener('z', e => e.preventDefault(), {passive: true});
+                const e = new Event('z', {cancelable: true}); return t.dispatchEvent(e) && !e.defaultPrevented })()",
+            // returnValue = false is preventDefault(); true does not undo it
+            "(() => { const t = new EventTarget(); t.addEventListener('z', e => { e.returnValue = false; e.returnValue = true });
+                const e = new Event('z', {cancelable: true});
+                return !t.dispatchEvent(e) && e.defaultPrevented && e.returnValue === false })()",
+            // the flag stays after the dispatch, and a new dispatch sees it
+            "(() => { const t = new EventTarget(); const e = new Event('z', {cancelable: true}); e.preventDefault();
+                return e.defaultPrevented && !t.dispatchEvent(e) })()",
+        ],
+    );
+}
+
+#[test]
+fn passive_defaults_to_true_for_touch_and_wheel_on_the_top_targets() {
+    // a listener that cannot cancel shows it was passive
+    check(
+        NESTED,
+        &[
+            "(() => { const cancels = t => { let ok; const f = e => { e.preventDefault(); ok = e.defaultPrevented };
+                    t.addEventListener('wheel', f); t.dispatchEvent(new Event('wheel', {cancelable: true}));
+                    t.removeEventListener('wheel', f); return ok };
+                return [window, document, document.documentElement, document.body].every(t => !cancels(t))
+                    && cancels(document.getElementById('outer')) && cancels(new EventTarget()) })()",
+            "(() => { let ok; document.addEventListener('touchmove', e => { e.preventDefault(); ok = e.defaultPrevented },
+                    {passive: false});
+                document.dispatchEvent(new Event('touchmove', {cancelable: true, bubbles: true})); return ok })()",
+            "(() => { let ok; document.addEventListener('click', e => { e.preventDefault(); ok = e.defaultPrevented });
+                document.dispatchEvent(new Event('click', {cancelable: true})); return ok })()",
+        ],
+    );
+}
+
+#[test]
+fn stop_propagation_keeps_an_event_from_the_parent() {
+    let seen = eval(
+        NESTED,
+        "const seen = [];
+         document.getElementById('outer').addEventListener('s', () => seen.push('outer'));
+         const inner = document.getElementById('inner');
+         inner.addEventListener('s', e => { seen.push('inner'); e.stopPropagation(); });
+         inner.dispatchEvent(new Event('s', {bubbles: true}));
+         seen.join(',')",
+    );
+    assert_eq!(seen, "inner");
+}
+
+#[test]
+fn stop_immediate_propagation_and_cancel_bubble() {
+    check(
+        NESTED,
+        &[
+            // the other listeners at the stop still run after stopPropagation, not after
+            // stopImmediatePropagation
+            "(() => { const t = new EventTarget(), seen = [];
+                t.addEventListener('s', e => { seen.push(1); e.stopPropagation() });
+                t.addEventListener('s', () => seen.push(2));
+                t.dispatchEvent(new Event('s'));
+                const u = new EventTarget();
+                u.addEventListener('s', e => { seen.push(3); e.stopImmediatePropagation() });
+                u.addEventListener('s', () => seen.push(4));
+                u.dispatchEvent(new Event('s'));
+                return seen.join() === '1,2,3' })()",
+            // cancelBubble reads the flag; setting false does not clear it; the flags clear
+            // after the dispatch
+            "(() => { const e = new Event('s'); e.cancelBubble = true; const a = e.cancelBubble;
+                e.cancelBubble = false; const b = e.cancelBubble;
+                new EventTarget().dispatchEvent(e); return a && b && !e.cancelBubble })()",
+            // stopped before the dispatch: no listener runs, even the target's
+            "(() => { const t = new EventTarget(); let n = 0; t.addEventListener('s', () => n++);
+                const e = new Event('s'); e.stopPropagation(); t.dispatchEvent(e); t.dispatchEvent(e); return n === 1 })()",
+            // stopped in the capture pass at an ancestor
+            "(() => { const seen = [], inner = document.getElementById('inner');
+                document.body.addEventListener('s', e => { seen.push('body'); e.stopPropagation() }, true);
+                inner.addEventListener('s', () => seen.push('inner'));
+                inner.dispatchEvent(new Event('s', {bubbles: true})); return seen.join() === 'body' })()",
+        ],
+    );
+}
+
+#[test]
+fn the_target_runs_capture_listeners_before_bubble_listeners() {
+    let value = eval(
+        "<div id=target></div>",
+        "globalThis.log = '';
+         const el = document.getElementById('target');
+         el.addEventListener('x', () => { globalThis.log += 'bubble'; }, false);
+         el.addEventListener('x', () => { globalThis.log += 'capture'; }, true);
+         el.dispatchEvent(new Event('x'));
+         globalThis.log",
+    );
+    assert_eq!(value, "capturebubble");
+}
+
+#[test]
+fn the_global_object_can_dispatch_to_its_own_listeners() {
+    let value = eval(
+        "<div></div>",
+        "globalThis.log = '';
+         self.addEventListener('x', () => { globalThis.log += 'heard'; });
+         globalThis.result = String(self.dispatchEvent(new Event('x')));
+         globalThis.log + ':' + globalThis.result",
+    );
+    assert_eq!(value, "heard:true");
+}
+
+#[test]
+fn the_window_functions_take_the_global_or_nothing_as_this() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { let n = 0; const f = () => n++; const add = addEventListener;
+                add('w', f); window.addEventListener.call(undefined, 'w', f, true);
+                dispatchEvent(new Event('w')); removeEventListener('w', f);
+                window.dispatchEvent.call(null, new Event('w')); return n === 3 })()",
+            "addEventListener.length === 2 && removeEventListener.length === 2 && dispatchEvent.length === 1",
+            "(() => { try { addEventListener.call({}, 'w', () => {}) } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { addEventListener('w') } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { dispatchEvent({}) } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { addEventListener('w', 1) } catch (e) { return e instanceof TypeError } })()",
+            // the window passes itself as this and currentTarget
+            "(() => { let ok; addEventListener('v', function (e) { ok = this === window && e.currentTarget === window
+                    && e.target === window && e.eventPhase === Event.AT_TARGET });
+                dispatchEvent(new Event('v')); return ok })()",
+        ],
+    );
+}
+
+#[test]
+fn event_target_is_constructible_and_nodes_are_event_targets() {
+    check(
+        "<div id=d></div>",
+        &[
+            "typeof EventTarget === 'function' && new EventTarget() instanceof EventTarget",
+            "document.getElementById('d') instanceof EventTarget && document instanceof EventTarget",
+            "Object.getPrototypeOf(Node.prototype) === EventTarget.prototype",
+            "EventTarget.prototype.addEventListener.length === 2 && EventTarget.prototype.dispatchEvent.length === 1",
+            "(() => { try { EventTarget.prototype.dispatchEvent.call({}, new Event('x')) } catch (e) {
+                return e instanceof TypeError } })()",
+            // a subclass keeps its own listeners
+            "(() => { class T extends EventTarget {} const t = new T(); let n = 0; t.addEventListener('x', () => n++);
+                return t.dispatchEvent(new Event('x')) && n === 1 && t instanceof T })()",
+            // this is the current target; an object listener's handleEvent gets the object
+            "(() => { const t = new EventTarget(); let a, b;
+                t.addEventListener('x', function () { a = this === t });
+                const o = { handleEvent() { b = this === o } }; t.addEventListener('x', o);
+                t.dispatchEvent(new Event('x')); return a && b })()",
+            // handleEvent is read at each call
+            "(() => { const t = new EventTarget(), seen = []; const o = {};
+                t.addEventListener('x', o); o.handleEvent = () => seen.push(1); t.dispatchEvent(new Event('x'));
+                o.handleEvent = () => seen.push(2); t.dispatchEvent(new Event('x')); return seen.join() === '1,2' })()",
+        ],
+    );
+}
+
+#[test]
+fn listener_changes_during_a_dispatch_apply_to_the_next() {
+    check(
+        "<div></div>",
+        &[
+            // one added during the dispatch waits; one removed is skipped
+            "(() => { const t = new EventTarget(), seen = []; const c = () => seen.push('c');
+                t.addEventListener('x', () => { seen.push('a'); t.addEventListener('x', () => seen.push('new'));
+                    t.removeEventListener('x', c) });
+                t.addEventListener('x', c);
+                t.dispatchEvent(new Event('x')); seen.push('|'); t.dispatchEvent(new Event('x'));
+                return seen.join() === 'a,|,a,new' })()",
+            // a once listener is gone before it runs, so a nested dispatch does not run it twice
+            "(() => { const t = new EventTarget(); let n = 0;
+                t.addEventListener('x', () => { n++; t.dispatchEvent(new Event('x')) }, {once: true});
+                t.dispatchEvent(new Event('x')); return n === 1 })()",
+        ],
+    );
+}
+
+#[test]
+fn a_listener_that_throws_is_reported_and_the_rest_run() {
+    let lines = check_logged(
+        "<div></div>",
+        &["(() => { const t = new EventTarget(), seen = [];
+                t.addEventListener('x', () => { throw new TypeError('boom') });
+                t.addEventListener('x', {});
+                t.addEventListener('x', { handleEvent: 3 });
+                t.addEventListener('x', () => seen.push('after'));
+                return t.dispatchEvent(new Event('x')) && seen.join() === 'after' })()"],
+    );
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].starts_with("[error] Uncaught TypeError: boom"), "{lines:?}");
+    assert!(
+        lines[1].starts_with("[error] Uncaught TypeError: handleEvent is not a function"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].starts_with("[error] Uncaught TypeError: handleEvent is not a function"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_event_being_dispatched_is_an_invalid_state_error() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const t = new EventTarget(); let name;
+                t.addEventListener('x', e => { try { t.dispatchEvent(e) } catch (x) { name = x.name } });
+                t.dispatchEvent(new Event('x')); return name === 'InvalidStateError' })()",
+            // a listener's own exception does not end the dispatch, so the outer call goes on
+            "(() => { const e = new Event('x'); let n = 0; const t = new EventTarget();
+                t.addEventListener('x', () => n++); t.dispatchEvent(e); t.dispatchEvent(e); return n === 2 })()",
+            "(() => { try { new EventTarget().dispatchEvent({}) } catch (x) { return x instanceof TypeError } })()",
+            "(() => { try { document.dispatchEvent(1) } catch (x) { return x instanceof TypeError } })()",
+        ],
+    );
+}
+
+#[test]
+fn the_event_constructor_reads_its_init_dictionary() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const e = new Event('x'); return e.type === 'x' && !e.bubbles && !e.cancelable && !e.composed
+                && e.eventPhase === 0 && e.target === null && e.currentTarget === null && e.srcElement === null
+                && !e.defaultPrevented && e.returnValue && !e.cancelBubble && e.isTrusted === false })()",
+            "(() => { const e = new Event('x', {bubbles: 1, cancelable: 'y', composed: {}});
+                return e.bubbles && e.cancelable && e.composed })()",
+            "new Event('x', null).bubbles === false && new Event('x', undefined).cancelable === false",
+            // members in lexicographic order, each read once
+            "(() => { const seen = []; new Event('x', new Proxy({}, { get(_, k) { seen.push(k) } }));
+                return seen.join() === 'bubbles,cancelable,composed' })()",
+            "(() => { try { new Event('x', 1) } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { new Event() } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { Event('x') } catch (e) { return e instanceof TypeError } })()",
+            "Event.length === 1 && Event.NONE === 0 && Event.CAPTURING_PHASE === 1 && Event.AT_TARGET === 2
+                && Event.BUBBLING_PHASE === 3 && new Event('x').BUBBLING_PHASE === 3",
+            "String(new Event(null).type) === 'null'",
+            // isTrusted is an own, unforgeable property of each event
+            "(() => { const e = new Event('x'), d = Object.getOwnPropertyDescriptor(e, 'isTrusted');
+                return d && !d.configurable && d.get !== undefined })()",
+        ],
+    );
+}
+
+#[test]
+fn time_stamp_counts_from_the_time_origin() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const a = new Event('x').timeStamp, b = new Event('x').timeStamp;
+                return typeof a === 'number' && a >= 0 && b >= a && Math.round(a * 10) === a * 10 })()",
+        ],
+    );
+}
+
+#[test]
+fn the_event_state_is_set_during_and_reset_after_a_dispatch() {
+    check(
+        NESTED,
+        &[
+            "(() => { const inner = document.getElementById('inner'), outer = document.getElementById('outer');
+                let during;
+                outer.addEventListener('x', e => { during = e.target === inner && e.currentTarget === outer
+                    && e.srcElement === inner && e.eventPhase === 3
+                    && e.composedPath().length === 6 && e.composedPath()[0] === inner
+                    && e.composedPath()[5] === window });
+                const e = new Event('x', {bubbles: true}); inner.dispatchEvent(e);
+                return during && e.target === inner && e.currentTarget === null && e.eventPhase === 0
+                    && e.composedPath().length === 0 })()",
+        ],
+    );
+}
+
+#[test]
+fn init_event_reinitializes_outside_a_dispatch() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const t = new EventTarget(), e = new Event('a', {cancelable: true});
+                t.dispatchEvent(e); e.preventDefault(); e.stopPropagation();
+                e.initEvent('b', true);
+                return e.type === 'b' && e.bubbles && !e.cancelable && !e.defaultPrevented && !e.cancelBubble
+                    && e.target === null })()",
+            // during the dispatch it does nothing
+            "(() => { const t = new EventTarget(); let ok;
+                t.addEventListener('a', e => { e.initEvent('b', true, true); ok = e.type === 'a' && !e.bubbles });
+                t.dispatchEvent(new Event('a')); return ok })()",
+            "(() => { try { new Event('a').initEvent() } catch (e) { return e instanceof TypeError } })()",
+            // the listeners of the new type run
+            "(() => { const t = new EventTarget(), e = new Event('a'); let n = 0; t.addEventListener('b', () => n++);
+                e.initEvent('b'); t.dispatchEvent(e); return n === 1 })()",
+        ],
+    );
+}
+
+#[test]
+fn custom_event_carries_its_detail() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const d = {}; const e = new CustomEvent('c', {detail: d, bubbles: true});
+                return e.detail === d && e.bubbles && e.type === 'c' && e instanceof Event
+                    && e instanceof CustomEvent })()",
+            "new CustomEvent('c').detail === null && new CustomEvent('c', {detail: undefined}).detail === null",
+            "(() => { const t = new EventTarget(); let got; t.addEventListener('c', e => { got = e.detail; e.preventDefault() });
+                const r = t.dispatchEvent(new CustomEvent('c', {detail: 5, cancelable: true})); return got === 5 && !r })()",
+            "(() => { const seen = []; new CustomEvent('x', new Proxy({}, { get(_, k) { seen.push(k) } }));
+                return seen.join() === 'bubbles,cancelable,composed,detail' })()",
+            "(() => { const e = new CustomEvent('c', {detail: 1}); e.initCustomEvent('d', true, false, 2);
+                const a = e.type === 'd' && e.bubbles && e.detail === 2;
+                e.initCustomEvent('e'); return a && e.detail === null })()",
+            "Object.getPrototypeOf(CustomEvent.prototype) === Event.prototype && CustomEvent.length === 1",
+            // the Event members take a CustomEvent, not the other way round
+            "(() => { const e = new CustomEvent('c'); e.stopPropagation(); return e.cancelBubble })()",
+            "(() => { try { Object.getOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get.call(new Event('x')) }
+                catch (e) { return e instanceof TypeError } })()",
+            // a subclass, and the detail is kept alive by the event
+            "(() => { class C extends CustomEvent {} const c = new C('k', {detail: [1]}); gc();
+                return c instanceof C && c.detail[0] === 1 })()",
+        ],
+    );
+}
+
+#[test]
+fn add_event_listener_reads_its_options() {
+    check(
+        "<div></div>",
+        &[
+            // members in lexicographic order, the inherited capture first
+            "(() => { const seen = []; new EventTarget().addEventListener('x', () => {},
+                    new Proxy({}, { get(_, k) { seen.push(k) } }));
+                return seen.join() === 'capture,once,passive,signal' })()",
+            "(() => { const seen = []; new EventTarget().removeEventListener('x', () => {},
+                    new Proxy({}, { get(_, k) { seen.push(k) } }));
+                return seen.join() === 'capture' })()",
+            // a non-boolean, non-object is ToBoolean of it: capture
+            "(() => { const t = new EventTarget(), seen = [];
+                t.addEventListener('x', e => seen.push(e.eventPhase), 1);
+                t.removeEventListener('x', () => {}, 'yes');
+                t.dispatchEvent(new Event('x')); return seen.join() === '2' })()",
+            // AbortSignal is not there yet: any signal is a TypeError, the listener is not added
+            "(() => { const t = new EventTarget(); let n = 0;
+                try { t.addEventListener('x', () => n++, {signal: null}) } catch (e) {
+                    t.dispatchEvent(new Event('x')); return e instanceof TypeError && n === 0 } })()",
+            "(() => { try { new EventTarget().addEventListener('x', 5) } catch (e) { return e instanceof TypeError } })()",
+            "(() => { try { new EventTarget().addEventListener('x') } catch (e) { return e instanceof TypeError } })()",
+        ],
+    );
+}
+
+#[test]
+fn listeners_are_kept_alive_by_their_target() {
+    check(
+        NESTED,
+        &[
+            "(() => { globalThis.n = 0; document.getElementById('inner').addEventListener('g', () => n++);
+                new EventTarget().addEventListener('g', () => n++); addEventListener('g', () => n++);
+                return true })()",
+            "gc(), document.getElementById('inner').dispatchEvent(new Event('g', {bubbles: true})), n === 2",
+        ],
+    );
+}
+
+#[test]
+fn stopping_in_a_capture_listener_at_the_target_skips_its_bubble_listeners() {
+    check(
+        "<div></div>",
+        &[
+            "(() => { const t = new EventTarget(), seen = [];
+                t.addEventListener('x', () => seen.push('b'));
+                t.addEventListener('x', e => { seen.push('c'); e.stopPropagation() }, true);
+                t.dispatchEvent(new Event('x')); return seen.join() === 'c' })()",
+            // a once listener on the window, reached by bubbling, runs once
+            "(() => { let n = 0; addEventListener('o', () => n++, {once: true}); const b = document.body;
+                b.dispatchEvent(new Event('o', {bubbles: true})); b.dispatchEvent(new Event('o', {bubbles: true}));
+                return n === 1 })()",
+            "(() => { const e = new CustomEvent('c', {detail: 1}); e.initCustomEvent('d', false, false, undefined);
+                return e.detail === null })()",
+        ],
+    );
+}
+
+#[test]
+fn whatever_a_listener_throws_is_reported() {
+    let lines = check_logged(
+        "<div></div>",
+        &[
+            "(() => { const t = new EventTarget(); let after = 0;
+                t.addEventListener('x', () => { throw 1 });
+                t.addEventListener('x', () => { throw null });
+                t.addEventListener('x', () => { throw { toString() { throw new Error('no') } } });
+                t.addEventListener('x', { get handleEvent() { throw new RangeError('getter') } });
+                t.addEventListener('x', () => after++);
+                t.dispatchEvent(new Event('x')); return after === 1 })()",
+            // a listener that dispatches on its own target without end runs out of stack once
+            "(() => { const t = new EventTarget(); t.addEventListener('r', () => t.dispatchEvent(new Event('r')));
+                return t.dispatchEvent(new Event('r')) })()",
+        ],
+    );
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines[0].starts_with("[error] Uncaught 1"), "{lines:?}");
+    assert!(lines[1].starts_with("[error] Uncaught null"), "{lines:?}");
+    assert!(lines[2].starts_with("[error] Uncaught"), "{lines:?}");
+    assert!(lines[3].starts_with("[error] Uncaught RangeError: getter"), "{lines:?}");
+    assert!(lines[4].starts_with("[error] Uncaught RangeError"), "{lines:?}");
 }
 
 #[test]

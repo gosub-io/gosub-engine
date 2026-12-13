@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gosub_js::{Args, Caught, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator};
-use gosub_js_api::console::{ConsoleObject, CUT, MAX_CALL_TEXT};
+use gosub_js_api::console::{report, ConsoleObject, CUT, MAX_CALL_TEXT};
 use gosub_js_v8::V8;
 
 use crate::console::Lines;
@@ -336,10 +336,21 @@ fn check_embedded_parent_data<R: Runtime>() {
                return z.click() === 1 && z.label === 'z' && d instanceof Gizmo && d.click() === 1 && d.label === 'd' })()",
             // a value kept in the parent's part of the data
             "(() => { const d = new Doohickey('k'), v = {}; d.keep(v); return d.kept === v })()",
+            // a constructor that makes its instance, to store into it
+            "(() => { const v = {}, z = new Gizmo('z', v); \
+               return z.kept === v && z.label === 'z' && Object.getPrototypeOf(z) === Gizmo.prototype \
+                 && new Gizmo('y').kept === undefined && Gizmo.length === 1 })()",
+            "(() => { class Sub extends Gizmo {} const v = [], c = new Sub('c', v); \
+               return Object.getPrototypeOf(c) === Sub.prototype && c.kept === v })()",
+            // the receiver object, through any class below
+            "(() => { const d = new Doohickey('i'); return d.itself(1) === d && Gadget.prototype.itself.call(d, 1) === d \
+               && Gadget.prototype.itself.length === 1 })()",
         );
         throws!(
             s,
             "Object.getOwnPropertyDescriptor(Widget.prototype, 'label').get.call(new Gadget())" => "TypeError: Illegal invocation",
+            "Gadget.prototype.itself.call({}, 1)" => "TypeError: Illegal invocation",
+            "Gizmo('x')" => "TypeError: Illegal constructor: use 'new'",
         );
     });
 }
@@ -381,6 +392,26 @@ fn console<R: Runtime>(s: &mut R::Scope<'_>) -> Rc<RefCell<Vec<String>>> {
     };
     put::<R>(s, "console", console.into());
     lines
+}
+
+/// A binding reports an exception on the realm's console, as an error; a realm without one
+/// prints nothing.
+fn check_console_report<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        report::<R>(s, "Uncaught RangeError: before");
+        let lines = console::<R>(s);
+        report::<R>(s, "Uncaught TypeError: x is not a function");
+        // whatever a page did to the console object
+        check!(
+            s,
+            "(console.error = () => { throw 1 }, delete globalThis.console, true)"
+        );
+        report::<R>(s, "Uncaught 1");
+        assert_eq!(
+            *lines.borrow(),
+            ["[error] Uncaught TypeError: x is not a function", "[error] Uncaught 1"]
+        );
+    });
 }
 
 fn check_console<R: Runtime>() {
@@ -2296,6 +2327,11 @@ fn v8_domstring_arguments_keep_lone_surrogates() {
 #[test]
 fn v8_console() {
     check_console::<V8>();
+}
+
+#[test]
+fn v8_console_report() {
+    check_console_report::<V8>();
 }
 
 #[test]

@@ -139,7 +139,7 @@ impl Method {
     pub fn js_args(&self) -> impl Iterator<Item = &JsArg> {
         self.params.iter().filter_map(|p| match p {
             Param::Js(arg) => Some(arg),
-            Param::Scope => None,
+            Param::Scope | Param::This => None,
         })
     }
 
@@ -163,6 +163,8 @@ pub(crate) enum Receiver {
 pub(crate) enum Param {
     /// `s: &mut R::Scope<'s>`.
     Scope,
+    /// `#[this] object: R::Object<'s>`: the receiver itself, whose data the member gets.
+    This,
     Js(JsArg),
 }
 
@@ -200,6 +202,8 @@ pub(crate) struct Ret {
     pub unit: bool,
     /// A runtime handle, which goes to JS through `Into`, not `IntoJs`.
     pub handle: bool,
+    /// `R::Object<'s>`: the only handle a constructor may give, its instance.
+    pub object: bool,
     /// An `Option` of a handle; `None` is `null`.
     pub nullable: bool,
 }
@@ -450,6 +454,15 @@ pub(crate) fn interface(definition: Definition, args: InterfaceArgs, block: &mut
         }
 
         match marks.kind {
+            Kind::Constructor if method.ret.nullable => {
+                errors.push(Error::new(marks.span, "a constructor gives its instance, never null"));
+            }
+            Kind::Constructor if method.ret.handle && !method.ret.object => {
+                errors.push(Error::new(
+                    marks.span,
+                    "a constructor gives its data, or its instance as `R::Object<'s>`",
+                ));
+            }
             Kind::Constructor => {
                 let message = "constructor overloads are not supported yet";
                 if constructors.iter().any(|other| same_cfgs(&method.cfgs, &other.cfgs)) {
@@ -702,6 +715,7 @@ fn not_an_argument(attrs: &[Attribute], what: &str) -> Option<Error> {
         .find(|attr| {
             attr.path().is_ident("optional")
                 || attr.path().is_ident("variadic")
+                || attr.path().is_ident("this")
                 || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust))
         })
         .map(|attr| Error::new_spanned(attr, format!("{what} is not a JS argument")))
@@ -1053,6 +1067,7 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
 
     let mut params = Vec::new();
     let mut scope = false;
+    let mut this_object = false;
     let mut errors = Errors::default();
     let mut optional_seen = false;
     let mut variadic_seen = false;
@@ -1076,6 +1091,44 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
             }
             scope = true;
             params.push(Param::Scope);
+            continue;
+        }
+        if let Some(attr) = pat.attrs.iter().find(|attr| attr.path().is_ident("this")) {
+            if let Err(e) = attr.meta.require_path_only() {
+                errors.push(e);
+            }
+            let others: Vec<Attribute> = pat
+                .attrs
+                .iter()
+                .filter(|other| !other.path().is_ident("this"))
+                .cloned()
+                .collect();
+            if let Some(e) = not_an_argument(&others, "the receiver object") {
+                errors.push(e);
+            }
+            if matches!(definition, Definition::Namespace) {
+                errors.push(Error::new_spanned(
+                    attr,
+                    "a namespace member has no receiver object: `this` is not looked at",
+                ));
+            } else if !has_receiver {
+                errors.push(Error::new_spanned(
+                    attr,
+                    "a static member or constructor has no receiver",
+                ));
+            } else if this_object {
+                errors.push(Error::new_spanned(attr, "the receiver object is taken once"));
+            } else if runtime
+                .as_ref()
+                .is_none_or(|rt| handle_type(&pat.ty, rt) != Some(Handle::Object))
+            {
+                errors.push(Error::new_spanned(
+                    &pat.ty,
+                    "#[this] takes the receiver as an object: `#[this] object: R::Object<'s>`",
+                ));
+            }
+            this_object = true;
+            params.push(Param::This);
             continue;
         }
 
@@ -1252,6 +1305,7 @@ pub(crate) fn strip_param_attrs(block: &mut ItemImpl) {
                 attrs.retain(|attr| {
                     !(attr.path().is_ident("optional")
                         || attr.path().is_ident("variadic")
+                        || attr.path().is_ident("this")
                         || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust)))
                 });
             }
@@ -1374,6 +1428,7 @@ fn ret(output: &ReturnType, runtime: Option<&Ident>) -> syn::Result<Ret> {
             unit: true,
             handle: false,
             nullable: false,
+            object: false,
         });
     };
     let (fallible, inner) = match (generic_arg(ty, "Result"), generic_arg(ty, "JsResult")) {
@@ -1401,11 +1456,13 @@ fn ret(output: &ReturnType, runtime: Option<&Ident>) -> syn::Result<Ret> {
                     .any(|a| assoc == a)
         })
     });
+    let object = runtime.is_some_and(|rt| handle_type(inner, rt) == Some(Handle::Object));
     Ok(Ret {
         fallible,
         unit: !nullable && is_unit(inner),
         nullable: nullable && handle,
         handle,
+        object,
     })
 }
 

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
@@ -12,6 +13,7 @@ use gosub_shared::node::NodeId;
 
 use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement};
+use crate::event::EventTargetData;
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
@@ -35,6 +37,11 @@ pub struct DomData<R: Runtime> {
     class_lists: TracedMap<NodeId, R>,
     /// Each element's, document's and fragment's `children`, `[SameObject]` as well.
     children: TracedMap<NodeId, R>,
+    /// The window's listeners: the global is not an `EventTarget` instance yet.
+    pub(crate) window: EventTargetData<R>,
+    /// What an event's `timeStamp` counts from.
+    #[trace(skip)]
+    time_origin: Instant,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -44,7 +51,13 @@ impl<R: Runtime> DomData<R> {
             wrappers: TracedMap::new(),
             class_lists: TracedMap::new(),
             children: TracedMap::new(),
+            window: EventTargetData::new(),
+            time_origin: Instant::now(),
         }
+    }
+
+    pub(crate) fn time_origin(&self) -> Instant {
+        self.time_origin
     }
 }
 

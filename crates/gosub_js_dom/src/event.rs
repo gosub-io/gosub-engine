@@ -1,0 +1,874 @@
+//! Events: `Event`, `CustomEvent` and `EventTarget`, DOM 2.2-2.10, with no shadow trees.
+//!
+//! The window's listeners are the realm's ([`DomData`](crate::DomData)): `addEventListener`,
+//! `removeEventListener` and `dispatchEvent` are functions on the global, which is not an
+//! `EventTarget` instance yet. An exception a listener throws is reported on the console
+//! and the dispatch goes on; no `error` event is fired.
+//!
+//! Not here yet: `window.event` and the current event of 2.3, `document.createEvent` (and
+//! with it an event that is not initialized), `AbortSignal` for a listener's `signal`.
+
+use std::cell::{Cell, RefCell};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gosub_js::{
+    Args, Caught, DomString, Embeds, ErrorKind, JsResult, NativeFn, PropertyFlags, Runtime, Scope, Traced, TracedList,
+    TracedMap, ValueKind,
+};
+use gosub_js_api::console;
+use gosub_js_api::dom_exception::{self, ErrorName};
+use gosub_js_macros::{interface, Trace};
+
+use crate::node::Node;
+use crate::realm::{dom, read, wrap};
+
+/// One entry of an event listener list. Its callback is kept by `id` in the target's
+/// `callbacks`, where the GC sees it.
+struct Listener {
+    id: u64,
+    kind: DomString,
+    capture: bool,
+    once: bool,
+    passive: bool,
+    /// Set when the listener leaves the list, so that a dispatch that cloned the list before
+    /// skips it.
+    removed: Cell<bool>,
+}
+
+/// An event target's listener list.
+#[derive(Trace)]
+pub struct EventTargetData<R: Runtime> {
+    /// Borrowed only around a `Vec` call, never across a call into JS.
+    #[trace(skip)]
+    listeners: RefCell<Vec<Rc<Listener>>>,
+    /// The callback of each listener, by its id.
+    callbacks: TracedMap<u64, R>,
+    #[trace(skip)]
+    next_id: Cell<u64>,
+}
+
+impl<R: Runtime> EventTargetData<R> {
+    pub fn new() -> Self {
+        Self {
+            listeners: RefCell::new(Vec::new()),
+            callbacks: TracedMap::new(),
+            next_id: Cell::new(0),
+        }
+    }
+
+    /// The listener of `kind`, `callback` and `capture`, if the list holds it.
+    fn find<'s>(
+        &self,
+        s: &mut R::Scope<'s>,
+        kind: &DomString,
+        callback: R::Object<'s>,
+        capture: bool,
+    ) -> Option<Rc<Listener>> {
+        let listeners = self.listeners.borrow().clone();
+        listeners.into_iter().find(|listener| {
+            listener.kind == *kind
+                && listener.capture == capture
+                && self
+                    .callbacks
+                    .load(s, &listener.id)
+                    .is_some_and(|stored| s.strict_equals(stored, callback.into()))
+        })
+    }
+
+    /// DOM's "add an event listener", after the options are read: nothing when the list
+    /// already has the listener.
+    fn add<'s>(&self, s: &mut R::Scope<'s>, kind: DomString, callback: R::Object<'s>, options: &Options) {
+        if self.find(s, &kind, callback, options.capture).is_some() {
+            return;
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.callbacks.insert(s, id, callback.into());
+        self.listeners.borrow_mut().push(Rc::new(Listener {
+            id,
+            kind,
+            capture: options.capture,
+            once: options.once,
+            passive: options.passive.unwrap_or(false),
+            removed: Cell::new(false),
+        }));
+    }
+
+    /// DOM's "remove an event listener".
+    fn remove(&self, listener: &Listener) {
+        listener.removed.set(true);
+        self.listeners.borrow_mut().retain(|other| other.id != listener.id);
+        self.callbacks.remove(&listener.id);
+    }
+}
+
+impl<R: Runtime> Default for EventTargetData<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What `addEventListener`'s options say. `passive` is `None` until "flatten more" gives
+/// it its default.
+#[derive(Default)]
+struct Options {
+    capture: bool,
+    once: bool,
+    passive: Option<bool>,
+}
+
+/// Reads the `(AddEventListenerOptions or boolean)` of `addEventListener` (`add`), or the
+/// `(EventListenerOptions or boolean)` of `removeEventListener`. WebIDL's union conversion:
+/// `undefined`, `null` and an object are the dictionary, anything else is ToBoolean of it.
+/// Dictionary members are read in lexicographic order, the inherited `capture` first.
+fn read_options<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: Option<R::Value<'s>>,
+    add: bool,
+    label: &str,
+) -> JsResult<Options> {
+    let mut options = Options::default();
+    let Some(value) = value else {
+        return Ok(options);
+    };
+    if matches!(s.kind(value), ValueKind::Undefined | ValueKind::Null) {
+        return Ok(options);
+    }
+    let Some(object) = s.as_object(value) else {
+        options.capture = s.to_boolean(value);
+        return Ok(options);
+    };
+    options.capture = member::<R>(s, object, "capture")?.unwrap_or(false);
+    if add {
+        options.once = member::<R>(s, object, "once")?.unwrap_or(false);
+        options.passive = member::<R>(s, object, "passive")?;
+        // there is no AbortSignal yet, so any value fails its conversion
+        let signal = s.get(object, "signal")?;
+        if !matches!(s.kind(signal), ValueKind::Undefined) {
+            let message = format!("{label}: 'signal' is not an AbortSignal");
+            return Err(s.throw_error(ErrorKind::TypeError, &message));
+        }
+    }
+    Ok(options)
+}
+
+/// A `boolean` dictionary member: `None` when it is `undefined`.
+fn member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<bool>> {
+    let value = s.get(object, key)?;
+    if matches!(s.kind(value), ValueKind::Undefined) {
+        return Ok(None);
+    }
+    Ok(Some(s.to_boolean(value)))
+}
+
+/// Where a listener is added: a window, or an `EventTarget` instance.
+#[derive(Clone, Copy)]
+enum On<'s, R: Runtime> {
+    Window,
+    Object(R::Object<'s>),
+}
+
+/// "flatten more": `passive` defaults to true for the touch and wheel events that a page
+/// would otherwise slow down, on the window, the document, its root element and its body.
+fn default_passive<'s, R: Runtime>(s: &mut R::Scope<'s>, on: On<'s, R>, kind: &DomString) -> JsResult<bool> {
+    if !matches!(kind.as_str(), Some("touchstart" | "touchmove" | "wheel" | "mousewheel")) {
+        return Ok(false);
+    }
+    let object = match on {
+        On::Window => return Ok(true),
+        On::Object(object) => object,
+    };
+    let Some(id) = s.unwrap::<Node>(object).map(|node| node.id()) else {
+        return Ok(false);
+    };
+    read::<R, _>(s, |doc| {
+        id == doc.root() || Some(id) == doc.document_element() || Some(id) == doc.body()
+    })
+}
+
+/// `addEventListener(type, callback, options)` on `target`.
+fn add_listener<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: &EventTargetData<R>,
+    on: On<'s, R>,
+    kind: DomString,
+    callback: Option<R::Object<'s>>,
+    options: Option<R::Value<'s>>,
+    label: &str,
+) -> JsResult<()> {
+    let mut options = read_options::<R>(s, options, true, label)?;
+    // "add an event listener": a null callback returns before the default passive value,
+    // which reads the document
+    let Some(callback) = callback else {
+        return Ok(());
+    };
+    if options.passive.is_none() {
+        options.passive = Some(default_passive::<R>(s, on, &kind)?);
+    }
+    target.add(s, kind, callback, &options);
+    Ok(())
+}
+
+/// `removeEventListener(type, callback, options)` on `target`.
+fn remove_listener<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: &EventTargetData<R>,
+    kind: DomString,
+    callback: Option<R::Object<'s>>,
+    options: Option<R::Value<'s>>,
+    label: &str,
+) -> JsResult<()> {
+    let options = read_options::<R>(s, options, false, label)?;
+    if let Some(listener) = callback.and_then(|callback| target.find(s, &kind, callback, options.capture)) {
+        target.remove(&listener);
+    }
+    Ok(())
+}
+
+pub struct EventTarget;
+
+#[interface(data = EventTargetData<R>)]
+impl EventTarget {
+    #[constructor]
+    fn constructor<R: Runtime>() -> EventTargetData<R> {
+        EventTargetData::new()
+    }
+
+    #[operation]
+    fn add_event_listener<'s, R: Runtime>(
+        this: &EventTargetData<R>,
+        s: &mut R::Scope<'s>,
+        #[this] object: R::Object<'s>,
+        kind: DomString,
+        callback: Option<R::Object<'s>>,
+        #[optional] options: Option<R::Value<'s>>,
+    ) -> JsResult<()> {
+        let label = "EventTarget.addEventListener";
+        add_listener::<R>(s, this, On::Object(object), kind, callback, options, label)
+    }
+
+    #[operation]
+    fn remove_event_listener<'s, R: Runtime>(
+        this: &EventTargetData<R>,
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        callback: Option<R::Object<'s>>,
+        #[optional] options: Option<R::Value<'s>>,
+    ) -> JsResult<()> {
+        let label = "EventTarget.removeEventListener";
+        remove_listener::<R>(s, this, kind, callback, options, label)
+    }
+
+    #[operation]
+    fn dispatch_event<'s, R: Runtime>(
+        _this: &EventTargetData<R>,
+        s: &mut R::Scope<'s>,
+        #[this] object: R::Object<'s>,
+        event: R::Object<'s>,
+    ) -> JsResult<bool> {
+        dispatch::<R>(s, object, event, "EventTarget.dispatchEvent")
+    }
+}
+
+/// What every event carries: `Event` and `CustomEvent` share it.
+#[derive(Trace)]
+pub struct EventData<R: Runtime> {
+    #[trace(skip)]
+    kind: RefCell<DomString>,
+    bubbles: Cell<bool>,
+    cancelable: Cell<bool>,
+    composed: Cell<bool>,
+    stop_propagation: Cell<bool>,
+    stop_immediate_propagation: Cell<bool>,
+    canceled: Cell<bool>,
+    in_passive_listener: Cell<bool>,
+    dispatching: Cell<bool>,
+    phase: Cell<u16>,
+    target: Pin<Box<Traced<R>>>,
+    current_target: Pin<Box<Traced<R>>>,
+    /// The targets of the dispatch going on, from the target out; empty otherwise.
+    path: TracedList<R>,
+    time_stamp: f64,
+}
+
+/// An `EventInit`, or the `EventInit` part of a `CustomEventInit`.
+#[derive(Default)]
+struct Init {
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+}
+
+/// Reads an `EventInit` dictionary; `detail` reads the `detail` of a `CustomEventInit` too,
+/// after the inherited members. A value that is not `undefined`, `null` or an object is a
+/// `TypeError`.
+fn event_init<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: Option<R::Value<'s>>,
+    detail: bool,
+    label: &str,
+) -> JsResult<(Init, Option<R::Value<'s>>)> {
+    let mut init = Init::default();
+    let Some(value) = value else {
+        return Ok((init, None));
+    };
+    if matches!(s.kind(value), ValueKind::Undefined | ValueKind::Null) {
+        return Ok((init, None));
+    }
+    let Some(object) = s.as_object(value) else {
+        let message = format!("{label}: argument 2 is not an object");
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
+    };
+    init.bubbles = member::<R>(s, object, "bubbles")?.unwrap_or(false);
+    init.cancelable = member::<R>(s, object, "cancelable")?.unwrap_or(false);
+    init.composed = member::<R>(s, object, "composed")?.unwrap_or(false);
+    let detail = if detail {
+        let value = s.get(object, "detail")?;
+        (!matches!(s.kind(value), ValueKind::Undefined)).then_some(value)
+    } else {
+        None
+    };
+    Ok((init, detail))
+}
+
+/// Milliseconds since the realm's time origin, coarsened to 0.1 ms: the event's `timeStamp`.
+fn now<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<f64> {
+    Ok(coarsen(dom::<R>(s)?.time_origin()))
+}
+
+fn coarsen(origin: Instant) -> f64 {
+    let ms = origin.elapsed().as_secs_f64() * 1000.0;
+    (ms * 10.0).floor() / 10.0
+}
+
+impl<R: Runtime> EventData<R> {
+    fn new(kind: DomString, init: &Init, time_stamp: f64) -> Self {
+        Self {
+            kind: RefCell::new(kind),
+            bubbles: Cell::new(init.bubbles),
+            cancelable: Cell::new(init.cancelable),
+            composed: Cell::new(init.composed),
+            stop_propagation: Cell::new(false),
+            stop_immediate_propagation: Cell::new(false),
+            canceled: Cell::new(false),
+            in_passive_listener: Cell::new(false),
+            dispatching: Cell::new(false),
+            phase: Cell::new(Event::NONE),
+            target: Traced::boxed(),
+            current_target: Traced::boxed(),
+            path: TracedList::new(),
+            time_stamp,
+        }
+    }
+
+    /// DOM's "set the canceled flag".
+    fn cancel(&self) {
+        if self.cancelable.get() && !self.in_passive_listener.get() {
+            self.canceled.set(true);
+        }
+    }
+
+    /// DOM's "initialize", for `initEvent` and `initCustomEvent`.
+    fn initialize<'s>(&self, s: &mut R::Scope<'s>, kind: DomString, bubbles: bool, cancelable: bool) {
+        self.stop_propagation.set(false);
+        self.stop_immediate_propagation.set(false);
+        self.canceled.set(false);
+        s.store(self.target.as_ref(), None);
+        *self.kind.borrow_mut() = kind;
+        self.bubbles.set(bubbles);
+        self.cancelable.set(cancelable);
+    }
+}
+
+fn load_object<'s, R: Runtime>(s: &mut R::Scope<'s>, slot: &Pin<Box<Traced<R>>>) -> Option<R::Object<'s>> {
+    s.load(slot.as_ref()).and_then(|value| s.as_object(value))
+}
+
+pub struct Event;
+
+#[interface(data = EventData<R>)]
+impl Event {
+    #[constant]
+    pub const NONE: u16 = 0;
+    #[constant]
+    pub const CAPTURING_PHASE: u16 = 1;
+    #[constant]
+    pub const AT_TARGET: u16 = 2;
+    #[constant]
+    pub const BUBBLING_PHASE: u16 = 3;
+
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional] init: Option<R::Value<'s>>,
+    ) -> JsResult<EventData<R>> {
+        let (init, _) = event_init::<R>(s, init, false, "Event constructor")?;
+        Ok(EventData::new(kind, &init, now::<R>(s)?))
+    }
+
+    #[attribute(readonly)]
+    fn r#type<R: Runtime>(this: &EventData<R>) -> DomString {
+        this.kind.borrow().clone()
+    }
+
+    #[attribute(readonly)]
+    fn target<'s, R: Runtime>(this: &EventData<R>, s: &mut R::Scope<'s>) -> Option<R::Object<'s>> {
+        load_object::<R>(s, &this.target)
+    }
+
+    /// The legacy name of `target`.
+    #[attribute(readonly)]
+    fn src_element<'s, R: Runtime>(this: &EventData<R>, s: &mut R::Scope<'s>) -> Option<R::Object<'s>> {
+        load_object::<R>(s, &this.target)
+    }
+
+    #[attribute(readonly)]
+    fn current_target<'s, R: Runtime>(this: &EventData<R>, s: &mut R::Scope<'s>) -> Option<R::Object<'s>> {
+        load_object::<R>(s, &this.current_target)
+    }
+
+    /// The targets of the dispatch going on, from the target out; with no shadow trees that
+    /// is the whole path. Empty outside a dispatch.
+    #[operation]
+    fn composed_path<'s, R: Runtime>(this: &EventData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        let values: Vec<R::Value<'s>> = (0..this.path.len())
+            .filter_map(|index| this.path.load(s, index))
+            .collect();
+        s.new_array(&values)
+    }
+
+    #[attribute(readonly)]
+    fn event_phase<R: Runtime>(this: &EventData<R>) -> u16 {
+        this.phase.get()
+    }
+
+    #[operation]
+    fn stop_propagation<R: Runtime>(this: &EventData<R>) {
+        this.stop_propagation.set(true);
+    }
+
+    #[attribute]
+    fn cancel_bubble<R: Runtime>(this: &EventData<R>) -> bool {
+        this.stop_propagation.get()
+    }
+
+    /// Setting it to false does nothing.
+    fn set_cancel_bubble<R: Runtime>(this: &EventData<R>, value: bool) {
+        if value {
+            this.stop_propagation.set(true);
+        }
+    }
+
+    #[operation]
+    fn stop_immediate_propagation<R: Runtime>(this: &EventData<R>) {
+        this.stop_propagation.set(true);
+        this.stop_immediate_propagation.set(true);
+    }
+
+    #[attribute(readonly)]
+    fn bubbles<R: Runtime>(this: &EventData<R>) -> bool {
+        this.bubbles.get()
+    }
+
+    #[attribute(readonly)]
+    fn cancelable<R: Runtime>(this: &EventData<R>) -> bool {
+        this.cancelable.get()
+    }
+
+    #[attribute]
+    fn return_value<R: Runtime>(this: &EventData<R>) -> bool {
+        !this.canceled.get()
+    }
+
+    /// Setting it to false cancels the event, as `preventDefault()`; true does nothing.
+    fn set_return_value<R: Runtime>(this: &EventData<R>, value: bool) {
+        if !value {
+            this.cancel();
+        }
+    }
+
+    #[operation]
+    fn prevent_default<R: Runtime>(this: &EventData<R>) {
+        this.cancel();
+    }
+
+    #[attribute(readonly)]
+    fn default_prevented<R: Runtime>(this: &EventData<R>) -> bool {
+        this.canceled.get()
+    }
+
+    #[attribute(readonly)]
+    fn composed<R: Runtime>(this: &EventData<R>) -> bool {
+        this.composed.get()
+    }
+
+    /// False: every event is made or dispatched by a script; the engine fires none yet.
+    #[attribute(readonly)]
+    #[legacy_unforgeable]
+    fn is_trusted<R: Runtime>(_this: &EventData<R>) -> bool {
+        false
+    }
+
+    #[attribute(readonly)]
+    fn time_stamp<R: Runtime>(this: &EventData<R>) -> f64 {
+        this.time_stamp
+    }
+
+    /// Does nothing during a dispatch.
+    #[operation]
+    fn init_event<'s, R: Runtime>(
+        this: &EventData<R>,
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional(default = false)] bubbles: bool,
+        #[optional(default = false)] cancelable: bool,
+    ) {
+        if !this.dispatching.get() {
+            this.initialize(s, kind, bubbles, cancelable);
+        }
+    }
+}
+
+/// A `CustomEvent`'s data: an event's, and its `detail`.
+#[derive(Trace)]
+pub struct CustomEventData<R: Runtime> {
+    event: EventData<R>,
+    detail: Pin<Box<Traced<R>>>,
+}
+
+impl<R: Runtime> Embeds<EventData<R>> for CustomEventData<R> {
+    fn parent_data(&self) -> &EventData<R> {
+        &self.event
+    }
+}
+
+pub struct CustomEvent;
+
+#[interface(extends = Event, data = CustomEventData<R>)]
+impl CustomEvent {
+    /// Makes its instance, to keep `detail` in it.
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional] init: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let (init, detail) = event_init::<R>(s, init, true, "CustomEvent constructor")?;
+        let data = CustomEventData {
+            event: EventData::new(kind, &init, now::<R>(s)?),
+            detail: Traced::boxed(),
+        };
+        let object = s.new_instance::<Self>(data)?;
+        if let (Some(detail), Some(data)) = (detail, s.unwrap::<Self>(object)) {
+            s.store(data.detail.as_ref(), Some(detail));
+        }
+        Ok(object)
+    }
+
+    /// `null` unless the event was given one.
+    #[attribute(readonly)]
+    fn detail<'s, R: Runtime>(this: &CustomEventData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.load(this.detail.as_ref()).unwrap_or_else(|| s.null())
+    }
+
+    /// Does nothing during a dispatch.
+    #[operation]
+    fn init_custom_event<'s, R: Runtime>(
+        this: &CustomEventData<R>,
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional(default = false)] bubbles: bool,
+        #[optional(default = false)] cancelable: bool,
+        #[optional] detail: Option<R::Value<'s>>,
+    ) {
+        if this.event.dispatching.get() {
+            return;
+        }
+        this.event.initialize(s, kind, bubbles, cancelable);
+        s.store(this.detail.as_ref(), detail);
+    }
+}
+
+/// One stop of a dispatch: a target and its listener list.
+struct Stop<'s, R: Runtime> {
+    object: R::Object<'s>,
+    listeners: &'s EventTargetData<R>,
+}
+
+/// The event path of `target` (DOM 2.9 "dispatch", step 5): the target, its ancestors, and
+/// the window after the realm's document, except for `load`.
+fn path<'s, R: Runtime>(s: &mut R::Scope<'s>, target: R::Object<'s>, kind: &DomString) -> JsResult<Vec<Stop<'s, R>>> {
+    let window = &dom::<R>(s)?.window;
+    let global = s.global();
+    if s.strict_equals(target.into(), global.into()) {
+        return Ok(vec![Stop {
+            object: global,
+            listeners: window,
+        }]);
+    }
+    let Some(listeners) = s.unwrap::<EventTarget>(target) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "Illegal invocation"));
+    };
+    let mut path = vec![Stop {
+        object: target,
+        listeners,
+    }];
+    let Some(id) = s.unwrap::<Node>(target).map(|node| node.id()) else {
+        return Ok(path);
+    };
+    let (ancestors, to_window) = read::<R, _>(s, |doc| {
+        let mut ancestors = Vec::new();
+        let mut last = id;
+        while let Some(parent) = doc.parent(last) {
+            ancestors.push(parent);
+            last = parent;
+        }
+        (ancestors, last == doc.root())
+    })?;
+    for ancestor in ancestors {
+        let object = wrap::<R>(s, ancestor)?;
+        let Some(listeners) = s.unwrap::<EventTarget>(object) else {
+            return Err(s.throw_error(ErrorKind::TypeError, "a node is not an EventTarget"));
+        };
+        path.push(Stop { object, listeners });
+    }
+    if to_window && kind.as_str() != Some("load") {
+        path.push(Stop {
+            object: global,
+            listeners: window,
+        });
+    }
+    Ok(path)
+}
+
+/// `dispatchEvent(event)` on `target`: DOM 2.9's "dispatch", after the checks. False when
+/// a listener canceled the event.
+pub(crate) fn dispatch<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    event: R::Object<'s>,
+    label: &str,
+) -> JsResult<bool> {
+    let Some(data) = s.unwrap::<Event>(event) else {
+        let message = format!("{label}: argument 1 is not an Event");
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
+    };
+    if data.dispatching.get() {
+        let message = format!("{label}: the event is already being dispatched");
+        return Err(dom_exception::throw::<R>(s, ErrorName::InvalidStateError, &message));
+    }
+
+    data.dispatching.set(true);
+    let result = run::<R>(s, target, event, data);
+    data.phase.set(Event::NONE);
+    s.store(data.current_target.as_ref(), None);
+    while !data.path.is_empty() {
+        data.path.remove(data.path.len() - 1);
+    }
+    data.dispatching.set(false);
+    data.stop_propagation.set(false);
+    data.stop_immediate_propagation.set(false);
+    result.map(|()| !data.canceled.get())
+}
+
+fn run<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    event: R::Object<'s>,
+    data: &EventData<R>,
+) -> JsResult<()> {
+    let kind = data.kind.borrow().clone();
+    let path = path::<R>(s, target, &kind)?;
+    s.store(data.target.as_ref(), Some(target.into()));
+    for stop in &path {
+        data.path.push(s, stop.object.into());
+    }
+
+    for (index, stop) in path.iter().enumerate().rev() {
+        let phase = if index == 0 {
+            Event::AT_TARGET
+        } else {
+            Event::CAPTURING_PHASE
+        };
+        data.phase.set(phase);
+        invoke::<R>(s, stop, event, data, true)?;
+    }
+    for (index, stop) in path.iter().enumerate() {
+        let phase = match index {
+            0 => Event::AT_TARGET,
+            _ if data.bubbles.get() => Event::BUBBLING_PHASE,
+            _ => continue,
+        };
+        data.phase.set(phase);
+        invoke::<R>(s, stop, event, data, false)?;
+    }
+    Ok(())
+}
+
+/// DOM's "invoke" and "inner invoke" at one stop, for the capturing or the bubbling pass.
+/// Only a termination ends it early with an error; what a listener throws is reported.
+fn invoke<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    stop: &Stop<'s, R>,
+    event: R::Object<'s>,
+    data: &EventData<R>,
+    capturing: bool,
+) -> JsResult<()> {
+    if data.stop_propagation.get() {
+        return Ok(());
+    }
+    s.store(data.current_target.as_ref(), Some(stop.object.into()));
+
+    // a clone: a listener added during the dispatch does not run in it. The callbacks are
+    // taken now, as a listener removed later loses its callback.
+    let listeners = stop.listeners.listeners.borrow().clone();
+    let listeners: Vec<(Rc<Listener>, R::Value<'s>)> = listeners
+        .into_iter()
+        .filter_map(|listener| {
+            let callback = stop.listeners.callbacks.load(s, &listener.id)?;
+            Some((listener, callback))
+        })
+        .collect();
+
+    for (listener, callback) in listeners {
+        if listener.removed.get() || listener.capture != capturing || *data.kind.borrow() != listener.kind {
+            continue;
+        }
+        if listener.once {
+            stop.listeners.remove(&listener);
+        }
+        if listener.passive {
+            data.in_passive_listener.set(true);
+        }
+        let result = s.try_catch(|s| call::<R>(s, callback, stop.object, event));
+        data.in_passive_listener.set(false);
+        match result {
+            Ok(()) => {}
+            Err(Caught::Exception { message, .. }) => console::report::<R>(s, &message),
+            Err(Caught::Terminated(ended)) => return Err(ended.into()),
+        }
+        if data.stop_immediate_propagation.get() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Calls a listener's callback: a function on the current target, or the `handleEvent` of
+/// an object on the object.
+fn call<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    callback: R::Value<'s>,
+    current_target: R::Object<'s>,
+    event: R::Object<'s>,
+) -> JsResult<()> {
+    let (function, this) = match s.as_function(callback) {
+        Some(function) => (function, current_target.into()),
+        None => {
+            let Some(object) = s.as_object(callback) else {
+                return Err(s.throw_error(ErrorKind::TypeError, "the listener is not an object"));
+            };
+            let handle_event = s.get(object, "handleEvent")?;
+            let Some(function) = s.as_function(handle_event) else {
+                return Err(s.throw_error(ErrorKind::TypeError, "handleEvent is not a function"));
+            };
+            (function, callback)
+        }
+    };
+    s.call(function, this, &[event.into()])?;
+    Ok(())
+}
+
+/// Puts the window's `addEventListener`, `removeEventListener` and `dispatchEvent` on the
+/// global, over the realm's window listeners.
+pub(crate) fn install_window<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Object<'s>) -> JsResult<()> {
+    let functions: [(&str, u32, NativeFn<R>); 3] = [
+        ("addEventListener", 2, window_add::<R>),
+        ("removeEventListener", 2, window_remove::<R>),
+        ("dispatchEvent", 1, window_dispatch::<R>),
+    ];
+    for (name, length, call) in functions {
+        let function = s.new_function(name, length, call)?;
+        s.define(global, name, function.into(), PropertyFlags::DEFAULT)?;
+    }
+    Ok(())
+}
+
+/// The window's listeners, when the call is on the global: `this` is the global, or was
+/// `undefined` or `null`, which the engine makes the global.
+fn window<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    args: &Args<'s, R>,
+    label: &str,
+    required: usize,
+) -> JsResult<&'s EventTargetData<R>> {
+    let global = s.global();
+    let this = args.this();
+    let on_global =
+        matches!(s.kind(this), ValueKind::Undefined | ValueKind::Null) || s.strict_equals(this, global.into());
+    if !on_global {
+        return Err(s.throw_error(ErrorKind::TypeError, "Illegal invocation"));
+    }
+    if args.len() < required {
+        let plural = if required == 1 { "" } else { "s" };
+        let message = format!("{label}: at least {required} argument{plural} required");
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
+    }
+    Ok(&dom::<R>(s)?.window)
+}
+
+/// A `EventListener?` argument: `null` or `undefined` is none, an object is one.
+fn listener_arg<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    label: &str,
+) -> JsResult<Option<R::Object<'s>>> {
+    if matches!(s.kind(value), ValueKind::Undefined | ValueKind::Null) {
+        return Ok(None);
+    }
+    match s.as_object(value) {
+        Some(object) => Ok(Some(object)),
+        None => {
+            let message = format!("{label}: argument 2 is not an object");
+            Err(s.throw_error(ErrorKind::TypeError, &message))
+        }
+    }
+}
+
+/// An optional argument: `None` when it is missing.
+fn optional<'s, R: Runtime>(args: &Args<'s, R>, index: usize) -> Option<R::Value<'s>> {
+    (index < args.len()).then(|| args.get(index))
+}
+
+fn window_add<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let label = "Window.addEventListener";
+    let target = window::<R>(s, args, label, 2)?;
+    let kind = s.to_dom_string(args.get(0))?;
+    let callback = listener_arg::<R>(s, args.get(1), label)?;
+    add_listener::<R>(s, target, On::Window, kind, callback, optional(args, 2), label)?;
+    Ok(s.undefined())
+}
+
+fn window_remove<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let label = "Window.removeEventListener";
+    let target = window::<R>(s, args, label, 2)?;
+    let kind = s.to_dom_string(args.get(0))?;
+    let callback = listener_arg::<R>(s, args.get(1), label)?;
+    remove_listener::<R>(s, target, kind, callback, optional(args, 2), label)?;
+    Ok(s.undefined())
+}
+
+fn window_dispatch<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let label = "Window.dispatchEvent";
+    window::<R>(s, args, label, 1)?;
+    let Some(event) = s.as_object(args.get(0)) else {
+        let message = format!("{label}: argument 1 is not an object");
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
+    };
+    let global = s.global();
+    let result = dispatch::<R>(s, global, event, label)?;
+    Ok(s.boolean(result))
+}
