@@ -5,8 +5,10 @@ use v8::SharedRef;
 
 pub(crate) use control::HeapLimit;
 pub use control::{V8Options, V8Terminator};
+use implied::{flag, Flag, Kind};
 
 mod control;
+mod implied;
 
 // status of the V8 engine
 static V8_INITIALIZING: AtomicBool = AtomicBool::new(false);
@@ -53,42 +55,61 @@ fn exposes_gc(flags: &[String]) -> bool {
 }
 
 /// The flags `initialize_with` sets after the host's flags: `OFF_FLAGS`, and `jitless` and
-/// `single-threaded` when `options` ask for them.
-fn flags_set_after_the_host(options: &V8Options) -> Vec<&'static str> {
-    let mut flags = OFF_FLAGS.to_vec();
+/// `single-threaded` when `options` ask for them, with the flags those two imply.
+fn flags_set_after_the_host(options: &V8Options) -> Vec<Flag> {
+    let mut flags: Vec<Flag> = OFF_FLAGS.iter().copied().map(flag).collect();
     if options.jitless {
-        flags.push("jitless");
+        flags.push(flag("jitless"));
+        flags.extend_from_slice(implied::JITLESS);
     }
     if options.single_threaded {
-        flags.push("single-threaded");
+        flags.push(flag("single-threaded"));
+        flags.extend_from_slice(implied::SINGLE_THREADED);
     }
     flags
 }
 
 /// `flags`, joined with spaces, without the words that set one of `names`, on or off.
 ///
-/// `initialize_with` sets those after the host's flags. A host flag that sets one of them too
-/// would be a second command-line setting of it, and under
-/// `--flag-processing-mode=abort-on-error` (or `exit-on-error`) V8 ends the process when a
-/// flag is set both on and off. A bool flag never takes the next word as its value, so
-/// dropping such a word leaves the others as they were, unless V8 would have read it as the
-/// value of the flag before it. Given a value (`=`), V8 sets the flag, reports the value
-/// and ends its parse there, so the words after it go too; V8 then prints no such report.
-fn without_flags(flags: &[String], names: &[&str]) -> String {
+/// `initialize_with` sets those after the host's flags, or they follow from one it sets. A
+/// host flag that sets one of them too would be a command-line setting the engine's
+/// contradicts, and under `--flag-processing-mode=abort-on-error` (or `exit-on-error`) V8
+/// ends the process on that. A bool flag never takes the next word as its value, so dropping
+/// such a word leaves the others as they were, unless V8 would have read it as the value of
+/// the flag before it. Given a value (`=`), V8 sets a bool flag, reports the value and ends
+/// its parse there, so the words after it go too; V8 then prints no such report. A flag that
+/// takes a value goes with its value: after `=`, or else the next word. V8 ends its parse
+/// there too when that value is not a number, or the flag has `no` in front.
+fn without_flags(flags: &[String], names: &[Flag]) -> String {
     let flags = flags.join(" ");
     // V8 reads the string up to its first NUL
     let flags = flags.split('\0').next().unwrap_or_default();
     let mut kept = Vec::new();
     // split as V8 does (C `isspace`)
-    for word in flags.split(|c: char| c.is_ascii_whitespace() || c == '\x0b') {
-        match flag_name(word) {
-            Some((name, _)) if names.iter().any(|flag| flag_is(name, flag)) => {
+    let mut words = flags
+        .split(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        let Some((name, negated)) = flag_name(word) else {
+            kept.push(word);
+            continue;
+        };
+        match names.iter().find(|flag| flag_is(name, flag.name)).map(|flag| flag.kind) {
+            Some(Kind::Int) => {
+                let value = match word.split_once('=') {
+                    Some((_, value)) => Some(value),
+                    None => words.next(),
+                };
+                if negated || !value.is_some_and(is_strtol_number) {
+                    break;
+                }
+            }
+            Some(Kind::Bool) => {
                 if word.contains('=') {
                     break;
                 }
             }
-            _ if word.is_empty() => {}
-            _ => kept.push(word),
+            None => kept.push(word),
         }
     }
     kept.join(" ")
@@ -105,6 +126,13 @@ fn flag_name(word: &str) -> Option<(&str, bool)> {
         Some(rest) => (rest.strip_prefix(['-', '_']).unwrap_or(rest), true),
         None => (name, false),
     })
+}
+
+/// Whether C `strtol` reads all of `value` as a number in base 10, as V8 needs for an int
+/// flag: an optional sign, then digits, or nothing at all. (`value` has no whitespace.)
+fn is_strtol_number(value: &str) -> bool {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    value.is_empty() || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `name` is the V8 flag `flag` (written with `-`).
@@ -257,7 +285,7 @@ mod tests {
         let without = |flags: &[&str]| {
             crate::v8::without_flags(
                 &flags.iter().map(|flag| (*flag).to_owned()).collect::<Vec<_>>(),
-                crate::v8::OFF_FLAGS,
+                &crate::v8::flags_set_after_the_host(&V8Options::default()),
             )
         };
         assert_eq!(without(&[]), "");
@@ -329,7 +357,78 @@ mod tests {
             "--expose-gc"
         );
         // not these flags
-        let flags = "--wasm-jitless --single-threaded-gc --no-single-threaded-gc";
+        let flags = "--wasm-jitless-if-available-for-testing --single-threaded-gc-in-background";
         assert_eq!(without(true, true, flags), flags);
+    }
+
+    #[test]
+    fn flags_jitless_and_single_threaded_imply_are_taken_out_when_the_engine_sets_them() {
+        let without = |jitless: bool, single_threaded: bool, flags: &str| {
+            let options = V8Options {
+                jitless,
+                single_threaded,
+                flags: vec![flags.to_owned()],
+            };
+            crate::v8::without_flags(&options.flags, &crate::v8::flags_set_after_the_host(&options))
+        };
+        // directly, through another flag, and by an alias (`--opt` is `--turbofan`)
+        let flags = "--maglev --no-sparkplug --osr_from_maglev --opt --expose-gc";
+        assert_eq!(without(true, false, flags), "--expose-gc");
+        assert_eq!(without(false, true, flags), flags);
+        let flags = "--concurrent-recompilation --concurrent_marking --nosingle-threaded-gc --expose-gc";
+        assert_eq!(without(false, true, flags), "--expose-gc");
+        assert_eq!(without(true, false, flags), flags);
+        assert_eq!(without(false, false, flags), flags);
+        // a flag that takes a value goes with it, given after `=` or as the next word, and
+        // the parse goes on after it
+        assert_eq!(
+            without(false, true, "--wasm-num-compilation-tasks=4 --expose-gc"),
+            "--expose-gc"
+        );
+        assert_eq!(
+            without(false, true, "--wasm-num-compilation-tasks 4 --expose-gc"),
+            "--expose-gc"
+        );
+        assert_eq!(
+            without(false, false, "--wasm-num-compilation-tasks 4 --expose-gc"),
+            "--wasm-num-compilation-tasks 4 --expose-gc"
+        );
+        // a bool flag given a value still ends V8's parse
+        assert_eq!(
+            without(true, false, "--expose-gc --maglev=false --sparkplug"),
+            "--expose-gc"
+        );
+        // and so does an int flag whose value V8 cannot read, or with `no` in front
+        for flags in [
+            "--wasm_num_compilation_tasks abc --allow-natives-syntax",
+            "--wasm-num-compilation-tasks=4x --allow-natives-syntax",
+            "--wasm-num-compilation-tasks=0x10 --allow-natives-syntax",
+            "--wasm-num-compilation-tasks=+ --allow-natives-syntax",
+            "--no-wasm-num-compilation-tasks=4 --allow-natives-syntax",
+            "--nowasm-num-compilation-tasks 4 --allow-natives-syntax",
+        ] {
+            assert_eq!(without(false, true, flags), "", "{flags}");
+        }
+        for flags in [
+            "--wasm-num-compilation-tasks=-4 --allow-natives-syntax",
+            "--wasm-num-compilation-tasks=+4 --allow-natives-syntax",
+            "--wasm-num-compilation-tasks= --allow-natives-syntax",
+        ] {
+            assert_eq!(without(false, true, flags), "--allow-natives-syntax", "{flags}");
+        }
+        // the last word, without its value
+        assert_eq!(
+            without(false, true, "--expose-gc --wasm-num-compilation-tasks"),
+            "--expose-gc"
+        );
+        // both options: both lists go
+        assert_eq!(
+            without(
+                true,
+                true,
+                "--maglev --concurrent-marking --opt --single-threaded-gc --expose-gc"
+            ),
+            "--expose-gc"
+        );
     }
 }

@@ -36,6 +36,11 @@ pub enum AttachError {
     Cycle,
     /// The node is a shadow root, which hangs off its host and is never anyone's child.
     ShadowRoot,
+    /// The node is a document, which is never anyone's child.
+    Document,
+    /// The node is a DocumentFragment, which is never anyone's child: inserting one inserts its
+    /// children (DOM 4.2.3), which is up to the caller.
+    Fragment,
 }
 
 /// Storage-agnostic document interface.
@@ -61,6 +66,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     ) -> NodeId;
 
     fn create_text(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
+    /// An empty `DocumentFragment` (DOM 4.7), not in any tree.
+    fn create_document_fragment(&mut self, location: Location) -> NodeId;
     fn create_comment(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,
@@ -76,8 +83,30 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Shallow-copy a node: same type/data/attributes, no children, unattached.
     fn duplicate_node(&mut self, id: NodeId) -> NodeId;
 
+    // Documents
+    //
+    // One store can hold more than one document: [`Self::root`] is the one that is parsed and
+    // rendered, and a template's contents belong to an inert document of their own (HTML
+    // 4.12.3). Every node has a node document, and moving a node into another document's tree
+    // adopts it.
+
+    /// The node document of `id` (DOM 4.4). A document is its own; an id the store does not
+    /// hold gives the main document.
+    fn owner_document(&self, id: NodeId) -> NodeId;
+
+    /// The "appropriate template contents owner document" of `document` (HTML 4.12.3): an
+    /// inert document, made the first time it is asked for and the same one after that. An
+    /// inert document is its own. For any other node it is that of the node's document.
+    fn template_contents_owner(&mut self, document: NodeId) -> NodeId;
+
+    /// "Adopt" (DOM 4.5): take `node` out of its parent, then make `document` the node
+    /// document of `node` and its shadow-including descendants. Does nothing when `node` is a
+    /// document or a shadow root, or `document` is not a document.
+    fn adopt(&mut self, node: NodeId, document: NodeId);
+
     // Tree structure - all navigation returns NodeId, never &Node
 
+    /// The document that is parsed and rendered.
     fn root(&self) -> NodeId;
     fn parent(&self, id: NodeId) -> Option<NodeId>;
     fn children(&self, id: NodeId) -> &[NodeId];
@@ -85,8 +114,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Whether `id` is a node of this document, attached or not. False once it is removed.
     fn contains(&self, id: NodeId) -> bool;
 
-    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. On an
-    /// error nothing changes.
+    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. A node
+    /// of another document is adopted into `parent`'s. On an error nothing changes.
     fn attach(&mut self, node: NodeId, parent: NodeId, position: Option<usize>) -> Result<(), AttachError>;
     fn detach(&mut self, node: NodeId);
     /// Delete `node` itself, and its shadow root if it is a host. Their children are not
@@ -139,8 +168,13 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         None
     }
 
-    /// Contents of a `<template>` element (points to a fragment root node)
+    /// Contents of a `<template>` element: the DocumentFragment it was made with (HTML
+    /// 4.12.3), owned by its document's inert document, or the shadow root a declarative
+    /// shadow root template stands for. An HTML `template` gets its fragment when it is made.
     fn template_contents(&self, id: NodeId) -> Option<NodeId>;
+    /// Point template `id`'s contents at `fragment`. Contents it was made with that are still
+    /// empty are dropped. A DocumentFragment that holds `id` or is another template's contents
+    /// is refused; one that is taken goes, with its nodes, to the template's inert document.
     fn set_template_contents(&mut self, id: NodeId, fragment: NodeId);
 
     // Shadow trees
@@ -162,6 +196,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
 
     /// The host element of shadow root `id`. `None` when `id` is not a shadow root.
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
+
+    /// The host of DocumentFragment `id` (DOM 4.7): a shadow root's host element, or the
+    /// template whose contents `id` is (HTML 4.12.3). Only the host-including ancestor walk
+    /// (DOM 4.2.2) crosses from template contents to the template; nothing makes them connected.
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
 
     /// The flags shadow root `id` was created with. `None` when `id` is not a shadow root.
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;

@@ -351,4 +351,16 @@ mod tests {
         let label = doc.children(shadow)[0];
         assert_eq!(click_target(&doc, label), None);
     }
+
+    /// `for` resolves in the label's own tree: in template contents that is their fragment, not
+    /// the document.
+    #[test]
+    fn a_label_in_template_contents_finds_its_control_there() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<input id="c" data-where="doc"><template><label id="l" for="c">L</label><input id="c" data-where="contents"></template>"#,
+        );
+        let label = crate::engine::test_support::anywhere(&doc, "l");
+        let control = label_control(&doc, label);
+        assert_eq!(control.and_then(|c| doc.attribute(c, "data-where")), Some("contents"));
+    }
 }

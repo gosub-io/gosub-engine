@@ -341,9 +341,6 @@ pub fn default_submitter<C: RenderConfiguration>(doc: &EngineDocument<C>, form: 
     let mut text_fields = 0;
     let mut stack = vec![doc.tree_root(form)];
     while let Some(id) = stack.pop() {
-        if doc.tag_name(id) == Some("template") {
-            continue;
-        }
         stack.extend(doc.children(id).iter().rev());
         if form_owner(doc, id) != Some(form) {
             continue;
@@ -497,5 +494,28 @@ mod tests {
         let base = url::Url::parse("gemini://h.test/search").unwrap();
         let submission = submission(&doc, &InteractionSnapshot::default(), form, None, &base).expect("a submission");
         assert_eq!(submission.url.as_str(), "gemini://h.test/search?");
+    }
+
+    /// A control in template contents is not connected, and the contents end at their fragment:
+    /// neither `form=` nor an ancestor form gives it an owner (HTML 4.10.17.3).
+    #[test]
+    fn a_control_in_template_contents_has_no_form_owner() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"></form><template><input id="i" form="f"></template><form id="g"><template><input id="j"></template></form>"#,
+        );
+        assert_eq!(form_owner(&doc, crate::engine::test_support::anywhere(&doc, "i")), None);
+        assert_eq!(form_owner(&doc, crate::engine::test_support::anywhere(&doc, "j")), None);
+    }
+
+    /// Template contents are no part of the form's tree, so the walks over it find neither the
+    /// required field nor the submit button in them.
+    #[test]
+    fn template_contents_hold_no_controls_of_the_form() {
+        let doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"><input name="a"><template><input name="b" required><button>go</button></template></form>"#,
+        );
+        let form = doc.node_by_named_id("f").unwrap();
+        assert!(validity::invalid_controls(&doc, &InteractionSnapshot::default(), form).is_empty());
+        assert_eq!(default_submitter(&doc, form), Some(None), "the one text field submits");
     }
 }

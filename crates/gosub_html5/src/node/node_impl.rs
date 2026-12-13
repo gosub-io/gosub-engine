@@ -22,6 +22,11 @@ pub enum NodeDataTypeInternal {
     Comment(CommentData),
     Element(Box<ElementData>),
     ShadowRoot(ShadowRootData),
+    /// `host` is the template whose contents the fragment is (HTML 4.12.3), for the
+    /// host-including ancestor walk; `None` for any other fragment.
+    DocumentFragment {
+        host: Option<NodeId>,
+    },
 }
 
 /// A DOM node stored in the arena
@@ -117,6 +122,11 @@ impl NodeImpl {
     }
 
     #[must_use]
+    pub fn new_document_fragment(location: Location) -> Self {
+        Self::new(location, NodeDataTypeInternal::DocumentFragment { host: None })
+    }
+
+    #[must_use]
     pub fn new_comment(location: Location, value: impl Into<DomString>) -> Self {
         Self::new(location, NodeDataTypeInternal::Comment(CommentData::with_value(value)))
     }
@@ -191,6 +201,7 @@ impl NodeImpl {
             NodeDataTypeInternal::Comment(_) => NodeType::CommentNode,
             NodeDataTypeInternal::Element(_) => NodeType::ElementNode,
             NodeDataTypeInternal::ShadowRoot(_) => NodeType::ShadowRootNode,
+            NodeDataTypeInternal::DocumentFragment { .. } => NodeType::DocumentFragmentNode,
         }
     }
 

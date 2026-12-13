@@ -191,6 +191,8 @@ fn write_node<C: HasDocument>(
 
         // Set by an element that hosts a shadow tree; pushed after its light children below.
         let mut shadow_root = None;
+        // Whose children are written: a template writes its contents' (HTML 13.3, DOM Parsing).
+        let mut children_of = id;
 
         match doc.node_type(id) {
             NodeType::DocumentNode => {}
@@ -264,16 +266,24 @@ fn write_node<C: HasDocument>(
                 // same document. `getHTML()` emits only shadow roots flagged serializable; this
                 // writer is a round-trip of the whole tree, so it emits every one.
                 shadow_root = doc.shadow_root(id);
+                if let Some(contents) = doc
+                    .template_contents(id)
+                    .filter(|&contents| doc.node_type(contents) == NodeType::DocumentFragmentNode)
+                {
+                    children_of = contents;
+                }
             }
             // A host writes its shadow root through `Step::ShadowRoot`, wrapper included, and
             // never enters the root node itself - so this is only reached by a direct call on a
             // shadow root, which writes the tree's contents alone, like `shadowRoot.innerHTML`.
             // The declarative wrapper belongs to the host's serialization, not the root's.
             NodeType::ShadowRootNode => {}
+            // Reached only by a direct call, which writes the fragment's children.
+            NodeType::DocumentFragmentNode => {}
         }
 
         // Reversed, so they pop back in document order.
-        stack.extend(doc.children(id).iter().rev().copied().map(Step::Enter));
+        stack.extend(doc.children(children_of).iter().rev().copied().map(Step::Enter));
 
         // Pushed last so it pops first: the shadow tree precedes the light children.
         if let Some(shadow_root) = shadow_root {

@@ -5,7 +5,7 @@ use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
 use crate::parent_node;
-use crate::realm::{self, change, read, wrap, wrap_opt, write};
+use crate::realm::{self, change, held, read, wrap, wrap_opt, write};
 
 pub struct Document;
 
@@ -16,57 +16,67 @@ impl Document {
     /// is). The options argument is not read.
     #[operation]
     fn create_element<'s, R: Runtime>(
-        _this: &NodeData<R>,
+        this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         local_name: DomString,
     ) -> JsResult<R::Object<'s>> {
         let local_name = local_name.to_string_lossy();
-        let element = change::<R, _>(s, |doc| doc.create_html_element(&local_name))?;
+        held::<R>(s, this.id())?;
+        let element = change::<R, _>(s, |doc| doc.create_html_element(this.id(), &local_name))?;
         wrap::<R>(s, element)
     }
 
     #[operation]
     fn create_text_node<'s, R: Runtime>(
-        _this: &NodeData<R>,
+        this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         data: DomString,
     ) -> JsResult<R::Object<'s>> {
-        let text = write::<R, _>(s, |doc| doc.create_text(data))?;
+        held::<R>(s, this.id())?;
+        let text = write::<R, _>(s, |doc| doc.create_text(this.id(), data))?;
         wrap::<R>(s, text)
     }
 
     #[operation]
     fn create_comment<'s, R: Runtime>(
-        _this: &NodeData<R>,
+        this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         data: DomString,
     ) -> JsResult<R::Object<'s>> {
-        let comment = write::<R, _>(s, |doc| doc.create_comment(data))?;
+        held::<R>(s, this.id())?;
+        let comment = write::<R, _>(s, |doc| doc.create_comment(this.id(), data))?;
         wrap::<R>(s, comment)
     }
 
+    #[operation]
+    fn create_document_fragment<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        held::<R>(s, this.id())?;
+        let fragment = write::<R, _>(s, |doc| doc.create_document_fragment(this.id()))?;
+        wrap::<R>(s, fragment)
+    }
+
     #[attribute(readonly)]
-    fn doctype<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
-        let doctype = read::<R, _>(s, |doc| doc.doctype_node())?;
+    fn doctype<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let doctype = read::<R, _>(s, |doc| doc.doctype_node(this.id()))?;
         wrap_opt::<R>(s, doctype)
     }
 
     #[attribute(readonly)]
-    fn document_element<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
-        let element = read::<R, _>(s, |doc| doc.document_element())?;
+    fn document_element<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let element = read::<R, _>(s, |doc| doc.document_element(this.id()))?;
         wrap_opt::<R>(s, element)
     }
 
     #[attribute(readonly)]
-    fn head<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
-        let head = read::<R, _>(s, |doc| doc.head())?;
+    fn head<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let head = read::<R, _>(s, |doc| doc.head(this.id()))?;
         wrap_opt::<R>(s, head)
     }
 
     /// No setter yet: an assignment is ignored, or throws in strict mode.
     #[attribute(readonly)]
-    fn body<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
-        let body = read::<R, _>(s, |doc| doc.body())?;
+    fn body<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let body = read::<R, _>(s, |doc| doc.body(this.id()))?;
         wrap_opt::<R>(s, body)
     }
 
@@ -74,11 +84,11 @@ impl Document {
     /// unit, so an id with a lone surrogate finds the element `el.id` reads it from.
     #[operation]
     fn get_element_by_id<'s, R: Runtime>(
-        _this: &NodeData<R>,
+        this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         element_id: DomString,
     ) -> JsResult<Option<R::Object<'s>>> {
-        let found = read::<R, _>(s, |doc| doc.element_by_id(&element_id))?;
+        let found = read::<R, _>(s, |doc| doc.element_by_id(this.id(), &element_id))?;
         wrap_opt::<R>(s, found)
     }
 
@@ -150,6 +160,17 @@ pub struct DocumentFragment;
 // interface DocumentFragment : Node, with ParentNode and NonElementParentNode
 #[interface(extends = Node)]
 impl DocumentFragment {
+    /// An empty fragment of the page's document (DOM 4.7: the current global object's
+    /// associated Document). Made through `wrap`, so it is the one wrapper of its node.
+    #[constructor]
+    fn constructor<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        let fragment = write::<R, _>(s, |doc| {
+            let page = doc.root();
+            doc.create_document_fragment(page)
+        })?;
+        wrap::<R>(s, fragment)
+    }
+
     #[attribute(readonly)]
     fn first_element_child<'s, R: Runtime>(
         this: &NodeData<R>,

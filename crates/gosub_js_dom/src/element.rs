@@ -1,4 +1,4 @@
-//! `Element` (DOM 4.9) and `HTMLElement` (HTML 3.2.8).
+//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8) and `HTMLTemplateElement` (HTML 4.12.3).
 
 use gosub_js::{DomString, ErrorKind, IntoJs, JsResult, Runtime, Scope};
 use gosub_js_macros::interface;
@@ -220,6 +220,19 @@ pub struct HTMLElement;
 // interface HTMLElement : Element, none of its own members yet
 #[interface(name = "HTMLElement", extends = Element)]
 impl HTMLElement {}
+
+pub struct HTMLTemplateElement;
+
+// interface HTMLTemplateElement : HTMLElement, without the shadowRoot* reflections
+#[interface(name = "HTMLTemplateElement", extends = HTMLElement)]
+impl HTMLTemplateElement {
+    /// The template's contents: a fragment whose node document is the inert document.
+    #[attribute(readonly)]
+    fn content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let contents = read::<R, _>(s, |doc| doc.template_contents(this.id()))?;
+        wrap_opt::<R>(s, contents)
+    }
+}
 
 fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str) -> JsResult<DomString> {
     let name = DomString::from(name);
