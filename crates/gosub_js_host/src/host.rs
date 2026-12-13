@@ -634,6 +634,25 @@ mod tests {
     }
 
     #[test]
+    fn the_heap_limit_ends_a_script_that_reaches_it_in_a_builtin() {
+        let mut host = host();
+
+        // a dictionary-mode fill runs in V8's runtime, which does not look at a termination
+        // request: it goes past the limit and finishes in the headroom V8 is given. 2e6
+        // entries reach the 32 MiB limit; 3e6 would abort the process
+        for code in [
+            "new Array(4e7).fill(0, 0, 2e6); 1",
+            "new Array(4e7).fill(0, 0, 2e6); throw 1",
+        ] {
+            for _ in 0..2 {
+                let error = host.execute(code, &origin()).unwrap_err();
+                assert_eq!(error.kind, ScriptErrorKind::OutOfMemory, "{code}");
+                assert_eq!(host.execute("1 + 1", &origin()), Ok(ScriptValue::Number(2.0)));
+            }
+        }
+    }
+
+    #[test]
     fn console_log_levels() {
         assert_eq!(console("console.log('a', 1)"), [line(ConsoleLevel::Log, "a 1")]);
         assert_eq!(console("console.info('i')"), [line(ConsoleLevel::Info, "i")]);

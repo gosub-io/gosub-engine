@@ -32,6 +32,9 @@ pub mod types;
 pub mod viewport_meta;
 pub mod visual_viewport;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use context::BrowsingContext;
 pub use damage::{Damage, DamageLevel};
 pub use engine::EngineContext;

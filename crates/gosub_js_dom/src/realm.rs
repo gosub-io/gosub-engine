@@ -11,7 +11,7 @@ use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
 
 use crate::document::{Document, DocumentFragment};
-use crate::element::{Element, HTMLElement};
+use crate::element::{Element, HTMLElement, HTMLTemplateElement};
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
@@ -142,10 +142,13 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
 
     // `node_type` only answers for a node the document holds, so `has_node` goes first
     let kind = read::<R, _>(s, |doc| {
-        doc.has_node(id).then(|| (doc.node_type(id), doc.is_html_element(id)))
+        doc.has_node(id).then(|| {
+            let html = doc.is_html_element(id);
+            (doc.node_type(id), html, html && doc.local_name(id) == Some("template"))
+        })
     })?;
-    let Some((node_type, html)) = kind else {
-        return Err(s.throw_error(ErrorKind::TypeError, "the node is no longer in the document"));
+    let Some((node_type, html, template)) = kind else {
+        return Err(gone::<R>(s));
     };
     let data = NodeData::new(id);
     let wrapper = match node_type {
@@ -153,13 +156,29 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         NodeType::DocTypeNode => s.new_instance::<DocumentType>(data),
         NodeType::TextNode => s.new_instance::<Text>(data),
         NodeType::CommentNode => s.new_instance::<Comment>(data),
+        NodeType::ElementNode if template => s.new_instance::<HTMLTemplateElement>(data),
         NodeType::ElementNode if html => s.new_instance::<HTMLElement>(data),
         NodeType::ElementNode => s.new_instance::<Element>(data),
         // a ShadowRoot is a DocumentFragment; the ShadowRoot interface is not bound yet
-        NodeType::ShadowRootNode => s.new_instance::<DocumentFragment>(data),
+        NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => s.new_instance::<DocumentFragment>(data),
     }?;
     dom.wrappers.insert(s, id, wrapper.into());
     Ok(wrapper)
+}
+
+/// The `TypeError` for a node the document no longer holds, such as one the host deleted.
+pub(crate) fn gone<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Thrown {
+    s.throw_error(ErrorKind::TypeError, "the node is no longer in the document")
+}
+
+/// Throws [`gone`] when the document no longer holds node `id`. A store that is asked about such
+/// an id answers for some other node, or hands the id back.
+pub(crate) fn held<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
+    if read::<R, _>(s, |doc| doc.has_node(id))? {
+        Ok(())
+    } else {
+        Err(gone::<R>(s))
+    }
 }
 
 /// [`wrap`], with `None` as `null`.
