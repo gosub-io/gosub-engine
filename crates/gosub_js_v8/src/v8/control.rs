@@ -15,7 +15,10 @@ pub struct V8Options {
     /// on the realm's thread, and Turboshaft does not unroll JS loops, whatever these say
     /// (`V8Engine::initialize_with`): the engine drops `--concurrent-sparkplug`,
     /// `--maglev-build-code-on-background` and `--turboshaft-loop-unrolling`, in any spelling,
-    /// from them and turns all three off.
+    /// from them and turns all three off. With `jitless` or `single_threaded`, it also drops
+    /// `--jitless` or `--single-threaded` and every flag that one implies (`--maglev`,
+    /// `--concurrent-marking`, ...). A flag whose own implications go against those two
+    /// (`--stress-maglev`) is kept, and can still make V8 refuse to start.
     pub flags: Vec<String>,
 }
 
