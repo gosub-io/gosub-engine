@@ -17,6 +17,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 regex = { workspace = true }
+# path only, as in gosub_js_host: a neutral crate is tested on the one engine there is
+gosub_js_v8 = { path = "../gosub_js_v8" }
 
 [lints]
 workspace = true

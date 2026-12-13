@@ -1,6 +1,7 @@
 //! `Document` (DOM 4.5, with HTML 3.1's additions) and `DocumentFragment` (DOM 4.7).
 
-use gosub_js::{DomString, JsResult, Runtime};
+use gosub_js::{DomString, JsResult, Runtime, Scope};
+use gosub_js_api::location::Location;
 use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
@@ -78,6 +79,22 @@ impl Document {
     fn body<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let body = read::<R, _>(s, |doc| doc.body(this.id()))?;
         wrap_opt::<R>(s, body)
+    }
+
+    /// The window's `location` for the realm's document (HTML 7.2.4), null for any other
+    /// document and in a realm the host gave no `location`.
+    #[attribute(readonly)]
+    fn location<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let root = read::<R, _>(s, |doc| doc.root())?;
+        if this.id() != root {
+            return Ok(None);
+        }
+        // the host's `location` is unforgeable; in a realm without one a script may have put
+        // anything there, so only a `Location` counts
+        let global = s.global();
+        let location = s.get(global, "location")?;
+        Ok(s.as_object(location)
+            .filter(|&object| s.unwrap::<Location>(object).is_some()))
     }
 
     /// The first element in tree order with id `element_id`. An id that is not valid text

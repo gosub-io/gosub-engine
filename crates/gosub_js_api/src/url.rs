@@ -2,11 +2,15 @@
 //! wrapping the `url` crate — rust-url implements the URL Standard, and its
 //! `quirks` module exposes the exact JS-attribute semantics.
 
+mod binding;
+
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 
 use ::url::quirks;
+
+pub use binding::{install, URLSearchParams, UrlData, UrlSearchParamsData, URL};
 
 /// `Display` carries the `TypeError:` prefix, like `DomException`
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +145,17 @@ impl Url {
 
     pub fn set_hash(&mut self, value: &str) {
         quirks::set_hash(&mut self.inner, value);
+    }
+
+    /// The fragment without its `#`: `None` when there is none, `Some("")` for a bare `#`
+    #[must_use]
+    pub fn fragment(&self) -> Option<&str> {
+        self.inner.fragment()
+    }
+
+    /// Unlike `set_hash`, keeps an empty fragment, as `Location`'s `hash` setter needs
+    pub fn set_fragment(&mut self, fragment: Option<&str>) {
+        self.inner.set_fragment(fragment);
     }
 
     /// The raw query component (no leading `?`), for `URLSearchParams` linkage
