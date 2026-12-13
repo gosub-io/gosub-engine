@@ -523,7 +523,7 @@ fn run_js<R: Runtime>(
     .map_err(|e| anyhow::anyhow!("no realm: {e}"))?;
 
     let quiet = mode.is_quiet();
-    let (setup, _) = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<()> {
+    let setup = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<()> {
         s.try_catch(|s| install_js_console::<R>(s, quiet))
             .map_err(|e| anyhow::anyhow!("console: {}", caught_text::<R>(e)))?;
         // As on QuickJS: `self` for testharness.js, and `document` only after it, so it picks
@@ -545,7 +545,7 @@ fn run_js<R: Runtime>(
             url: label.clone(),
             ..Default::default()
         };
-        let (thrown, _) = timed::<R, _>(&mut realm, step_time, |s| {
+        let thrown = timed::<R, _>(&mut realm, step_time, |s| {
             match s.try_catch(|s| s.evaluate(code, &origin).map(|_| ())) {
                 Ok(()) => Ok(None),
                 Err(Caught::Exception { message, position, .. }) => {
@@ -573,7 +573,7 @@ fn run_js<R: Runtime>(
                 }
             }
             Err(by) => {
-                step_ended(by, &format!("script {label}"), mode, step_time)?;
+                step_ended::<R>(&mut realm, by, &format!("script {label}"), mode, step_time)?;
                 ended_any = true;
             }
         }
@@ -582,24 +582,22 @@ fn run_js<R: Runtime>(
 
     timed::<R, _>(&mut realm, step_time, |s| {
         evaluate::<R>(s, "done()", "done()").map(|_| ())
-    })
-    .0?;
+    })?;
     ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
 
     // No timers here, so nothing that waits for one can still arrive: the driver times the
     // suite out, as it does on QuickJS once the queue is dry.
-    let (reported, _) = timed::<R, _>(&mut realm, step_time, |s| {
+    let reported = timed::<R, _>(&mut realm, step_time, |s| {
         evaluate::<R>(s, "__wpt_results !== null", "results").map(|value| s.to_boolean(value))
     });
     if !reported? {
         timed::<R, _>(&mut realm, step_time, |s| {
             evaluate::<R>(s, "timeout()", "timeout()").map(|_| ())
-        })
-        .0?;
+        })?;
         ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
     }
 
-    let (json, _) = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<Option<String>> {
+    let json = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<Option<String>> {
         let json = evaluate::<R>(
             s,
             "__wpt_results === null ? null : JSON.stringify(__wpt_results)",
@@ -620,14 +618,14 @@ fn run_js<R: Runtime>(
     Ok(results)
 }
 
-/// Runs `f` in the realm, and ends it when it takes longer than `limit`. Gives `f`'s result
-/// and whether it was ended. An ended step's queued jobs are dropped, as the host drops a
-/// script's after ending it, and so is the termination, so the next step runs.
+/// Runs `f` in the realm, and ends it when it takes longer than `limit`. A request that came
+/// too late to end `f` is dropped, so it does not end the next step. Whether `f` was ended is
+/// for `f` to say: that the watchdog asked does not mean that it was.
 fn timed<R: Runtime, T>(
     realm: &mut R::Realm,
     limit: std::time::Duration,
     f: impl for<'s> FnOnce(&mut R::Scope<'s>) -> T,
-) -> (T, bool) {
+) -> T {
     let terminator = realm.terminator();
     let (finished, wait) = std::sync::mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
@@ -635,29 +633,35 @@ fn timed<R: Runtime, T>(
     });
     let out = realm.enter(f);
     drop(finished);
-    // A watchdog that panicked ended nothing.
-    let ended = watchdog.join().unwrap_or(false);
-    if ended {
-        realm.drop_jobs();
+    // A watchdog that panicked asked for nothing.
+    if watchdog.join().unwrap_or(false) {
         realm.forget_termination();
     }
-    (out, ended)
+    out
 }
 
 /// Runs the queued promise jobs. Jobs that run past `step_time` are ended and the rest
 /// dropped; only the heap limit is an error. Gives whether the jobs were ended.
 fn run_jobs<R: Runtime>(realm: &mut R::Realm, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<bool> {
-    match timed::<R, _>(realm, step_time, |s| s.run_jobs()).0 {
+    match timed::<R, _>(realm, step_time, |s| s.run_jobs()) {
         Ok(()) => Ok(false),
-        Err(by) => step_ended(by, "promise jobs", mode, step_time).map(|()| true),
+        Err(by) => step_ended::<R>(realm, by, "promise jobs", mode, step_time).map(|()| true),
     }
 }
 
 /// A step that did not return: one the driver ended lets the suite go on, one that reached
-/// the heap limit is an error, also when the driver asked to end it in the same moment.
-fn step_ended(by: Ended, what: &str, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<()> {
+/// the heap limit is an error, also when the driver asked to end it in the same moment. The
+/// ended step's queued jobs are dropped, as the host drops a script's after ending it.
+fn step_ended<R: Runtime>(
+    realm: &mut R::Realm,
+    by: Ended,
+    what: &str,
+    mode: Reporting,
+    step_time: std::time::Duration,
+) -> anyhow::Result<()> {
     match by {
         Ended::Requested => {
+            realm.drop_jobs();
             if !mode.is_quiet() {
                 eprintln!("  {what} ended after {}s", step_time.as_secs());
             }
@@ -1527,34 +1531,59 @@ mod tests {
 
     #[test]
     fn only_a_step_the_driver_ended_lets_the_suite_go_on() {
+        let mut realm = realm();
         let limit = std::time::Duration::from_millis(200);
-        assert!(step_ended(Ended::Requested, "script", Reporting::Quiet, limit).is_ok());
-        let heap = step_ended(Ended::OutOfMemory, "script", Reporting::Quiet, limit);
+        assert!(step_ended::<V8>(&mut realm, Ended::Requested, "script", Reporting::Quiet, limit).is_ok());
+        let heap = step_ended::<V8>(&mut realm, Ended::OutOfMemory, "script", Reporting::Quiet, limit);
         assert_eq!(heap.unwrap_err().to_string(), "script: script reached the heap limit");
     }
 
     #[test]
     fn a_step_past_its_time_is_ended_and_the_next_one_runs() {
+        let mut realm = realm();
+        let limit = std::time::Duration::from_millis(200);
+        // testharness's fake_set_timeout, waiting for something that never happens.
+        let queued = timed::<V8, _>(&mut realm, limit, |s| {
+            evaluate::<V8>(s, "(function spin() { Promise.resolve().then(spin) })()", "spin").is_ok()
+        });
+        assert!(queued);
+        assert!(run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+        let next = timed::<V8, _>(&mut realm, limit, |s| {
+            let value = evaluate::<V8>(s, "6 * 7", "next").unwrap();
+            s.number_value(value)
+        });
+        assert_eq!(next, Some(42.0));
+        // The dropped jobs do not come back.
+        assert!(!run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+    }
+
+    #[test]
+    fn a_step_that_returned_keeps_its_jobs_when_the_watchdog_fires_late() {
+        let mut realm = realm();
+        let limit = std::time::Duration::from_millis(50);
+        // The script is done; the watchdog fires before the step is over.
+        timed::<V8, _>(&mut realm, limit, |s| {
+            evaluate::<V8>(
+                s,
+                "Promise.resolve().then(function () { globalThis.ran = true })",
+                "queue",
+            )
+            .unwrap();
+            std::thread::sleep(limit * 4);
+        });
+        assert!(!run_jobs::<V8>(&mut realm, Reporting::Quiet, limit).unwrap());
+        let ran = timed::<V8, _>(&mut realm, limit, |s| {
+            let value = evaluate::<V8>(s, "globalThis.ran === true", "ran").unwrap();
+            s.to_boolean(value)
+        });
+        assert!(ran);
+    }
+
+    fn realm() -> <V8 as Runtime>::Realm {
         V8::init(&ProcessOptions {
             jitless: true,
             ..Default::default()
         });
-        let mut realm = <V8 as Runtime>::Realm::new(&RealmOptions::default()).unwrap();
-        let limit = std::time::Duration::from_millis(200);
-        // testharness's fake_set_timeout, waiting for something that never happens.
-        let (queued, ended) = timed::<V8, _>(&mut realm, limit, |s| {
-            evaluate::<V8>(s, "(function spin() { Promise.resolve().then(spin) })()", "spin").is_ok()
-        });
-        assert!(queued && !ended);
-        let (jobs, ended) = timed::<V8, _>(&mut realm, limit, |s| s.run_jobs());
-        assert!(jobs.is_err() && ended);
-        let (next, ended) = timed::<V8, _>(&mut realm, limit, |s| {
-            let value = evaluate::<V8>(s, "6 * 7", "next").unwrap();
-            s.number_value(value)
-        });
-        assert_eq!((next, ended), (Some(42.0), false));
-        // The dropped jobs do not come back.
-        let (jobs, ended) = timed::<V8, _>(&mut realm, limit, |s| s.run_jobs());
-        assert!(jobs.is_ok() && !ended);
+        <V8 as Runtime>::Realm::new(&RealmOptions::default()).unwrap()
     }
 }
