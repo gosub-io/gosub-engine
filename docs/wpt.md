@@ -431,7 +431,8 @@ It exists to find bugs, not to run websites.
 against their own baseline, `tests/wpt/expectations-v8.txt`. That side has no timers yet:
 `setTimeout` is undefined, so testharness falls back to waiting through promise jobs, and a
 test that waits for something that never comes would keep them running. The driver ends any
-script or run of the jobs after 10 seconds, and the harness then reports the test as timed out.
+script or run of the jobs after 10 seconds, and the suite then counts as timed out (harness
+`TIMEOUT`), even when `done()` reports it complete afterwards.
 A panic in a binding aborts a V8 run instead of becoming a `CRASH` record: V8 does not let it
 unwind to the runner.
 `make wpt-compare` lists what QuickJS passes and V8 does not: the work before

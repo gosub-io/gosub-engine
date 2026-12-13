@@ -536,7 +536,9 @@ fn run_js<R: Runtime>(
         Ok(())
     });
     setup?;
-    run_jobs::<R>(&mut realm, mode, step_time)?;
+    // Whether the driver ended a step. Such a suite did not finish, whatever the harness says
+    // afterwards: in a browser its timeout would have fired.
+    let mut ended_any = run_jobs::<R>(&mut realm, mode, step_time)?;
 
     for (label, code) in scripts {
         let origin = ScriptOrigin {
@@ -571,6 +573,7 @@ fn run_js<R: Runtime>(
                 }
             }
             Err(_) if ended => {
+                ended_any = true;
                 if !mode.is_quiet() {
                     eprintln!("  script {label} ended after {}s", step_time.as_secs());
                 }
@@ -578,14 +581,14 @@ fn run_js<R: Runtime>(
             // The heap limit: the realm cannot go on.
             Err(by) => bail!("script {label}: {by}"),
         }
-        run_jobs::<R>(&mut realm, mode, step_time)?;
+        ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
     }
 
     timed::<R, _>(&mut realm, step_time, |s| {
         evaluate::<R>(s, "done()", "done()").map(|_| ())
     })
     .0?;
-    run_jobs::<R>(&mut realm, mode, step_time)?;
+    ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
 
     // No timers here, so nothing that waits for one can still arrive: the driver times the
     // suite out, as it does on QuickJS once the queue is dry.
@@ -597,7 +600,7 @@ fn run_js<R: Runtime>(
             evaluate::<R>(s, "timeout()", "timeout()").map(|_| ())
         })
         .0?;
-        run_jobs::<R>(&mut realm, mode, step_time)?;
+        ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
     }
 
     let (json, _) = timed::<R, _>(&mut realm, step_time, |s| -> anyhow::Result<Option<String>> {
@@ -613,7 +616,12 @@ fn run_js<R: Runtime>(
             .map(Some)
             .map_err(|e| anyhow::anyhow!("reading results: {}", caught_text::<R>(e)))
     });
-    Ok(json?.map(|json| serde_json::from_str(&json)).transpose()?)
+    let mut results: Option<HarnessResults> = json?.map(|json| serde_json::from_str(&json)).transpose()?;
+    if let Some(results) = results.as_mut().filter(|results| ended_any && results.status == 0) {
+        results.status = 2;
+        results.message = Some(format!("a step was ended after {}s", step_time.as_secs()));
+    }
+    Ok(results)
 }
 
 /// Runs `f` in the realm, and ends it when it takes longer than `limit`. Gives `f`'s result
@@ -641,15 +649,15 @@ fn timed<R: Runtime, T>(
 }
 
 /// Runs the queued promise jobs. Jobs that run past `step_time` are ended and the rest
-/// dropped; only the heap limit is an error.
-fn run_jobs<R: Runtime>(realm: &mut R::Realm, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<()> {
+/// dropped; only the heap limit is an error. Gives whether the jobs were ended.
+fn run_jobs<R: Runtime>(realm: &mut R::Realm, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<bool> {
     match timed::<R, _>(realm, step_time, |s| s.run_jobs()) {
-        (Ok(()), _) => Ok(()),
+        (Ok(()), _) => Ok(false),
         (Err(_), true) => {
             if !mode.is_quiet() {
                 eprintln!("  promise jobs ended after {}s", step_time.as_secs());
             }
-            Ok(())
+            Ok(true)
         }
         (Err(by), false) => bail!("promise jobs: {by}"),
     }
@@ -1487,9 +1495,29 @@ mod tests {
         let results = run_js::<V8>(doc, HARNESS, &scripts, Reporting::Quiet, limit)
             .unwrap()
             .unwrap();
-        assert_eq!(results.status, 0);
+        // `done` reported, but the suite did not finish: it is timed out, not clean.
+        assert_eq!(results.status, 2);
         let names: Vec<&str> = results.tests.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["before", "after"]);
+    }
+
+    #[test]
+    fn a_suite_whose_jobs_are_ended_is_timed_out() {
+        let (doc, _) = parse_document("<!DOCTYPE html>", None).unwrap();
+        let scripts: Vec<(String, String)> = [
+            "test(function () {}, 'passes')",
+            "(function spin() { Promise.resolve().then(spin) })()",
+        ]
+        .iter()
+        .map(|code| ("<inline>".to_string(), code.to_string()))
+        .collect();
+        let limit = std::time::Duration::from_millis(200);
+        let results = run_js::<V8>(doc, HARNESS, &scripts, Reporting::Quiet, limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.status, 2);
+        let names: Vec<(&str, u32)> = results.tests.iter().map(|t| (t.name.as_str(), t.status)).collect();
+        assert_eq!(names, [("passes", 0)]);
     }
 
     #[test]
