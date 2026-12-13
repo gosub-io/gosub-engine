@@ -38,7 +38,6 @@ FILE dom/events/Event-defaultPrevented-after-dispatch.html
 FILE dom/events/Event-defaultPrevented.html
 FILE dom/events/event-disabled-dynamic.html
 FILE dom/events/Event-dispatch-bubble-canceled.html
-HARNESS dom/events/Event-dispatch-bubble-canceled.html
 FILE dom/events/Event-dispatch-bubbles-false.html
 HARNESS dom/events/Event-dispatch-bubbles-false.html
 FILE dom/events/Event-dispatch-bubbles-true.html
@@ -49,23 +48,17 @@ FILE dom/events/Event-dispatch-detached-click.html
 HARNESS dom/events/Event-dispatch-detached-click.html
 FILE dom/events/Event-dispatch-detached-input-and-change.html
 FILE dom/events/Event-dispatch-handlers-changed.html
-HARNESS dom/events/Event-dispatch-handlers-changed.html
 FILE dom/events/Event-dispatch-multiple-cancelBubble.html
-HARNESS dom/events/Event-dispatch-multiple-cancelBubble.html
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
-HARNESS dom/events/Event-dispatch-multiple-stopPropagation.html
 FILE dom/events/Event-dispatch-omitted-capture.html
 FILE dom/events/Event-dispatch-on-disabled-elements.html
 FILE dom/events/Event-dispatch-order-at-target.html
 FILE dom/events/Event-dispatch-order.html
 FILE dom/events/Event-dispatch-other-document.html
-HARNESS dom/events/Event-dispatch-other-document.html
 FILE dom/events/Event-dispatch-propagation-stopped.html
-HARNESS dom/events/Event-dispatch-propagation-stopped.html
 FILE dom/events/Event-dispatch-redispatch.html
 HARNESS dom/events/Event-dispatch-redispatch.html
 FILE dom/events/Event-dispatch-reenter.html
-HARNESS dom/events/Event-dispatch-reenter.html
 FILE dom/events/Event-dispatch-single-activation-behavior.html
 HARNESS dom/events/Event-dispatch-single-activation-behavior.html
 FILE dom/events/Event-dispatch-target-moved.html
@@ -101,19 +94,17 @@ HARNESS dom/events/Event-propagation.html
 FILE dom/events/Event-returnValue.html
 FILE dom/events/event-src-element-nullable.html
 FILE dom/events/Event-stopImmediatePropagation.html
-HARNESS dom/events/Event-stopImmediatePropagation.html
+PASS dom/events/Event-stopImmediatePropagation.html :: Event's stopImmediatePropagation
 FILE dom/events/Event-stopPropagation-cancel-bubbling.html
-HARNESS dom/events/Event-stopPropagation-cancel-bubbling.html
 FILE dom/events/Event-subclasses-constructors.html
 HARNESS dom/events/Event-subclasses-constructors.html
 FILE dom/events/EventTarget-add-listener-platform-object.html
-HARNESS dom/events/EventTarget-add-listener-platform-object.html
+PASS dom/events/EventTarget-add-listener-platform-object.html :: addEventListener with a platform object
 FILE dom/events/EventTarget-dispatchEvent.html
 PASS dom/events/EventTarget-dispatchEvent.html :: Calling dispatchEvent(null).
 FILE dom/events/EventTarget-dispatchEvent-returnvalue.html
 FILE dom/events/EventTarget-this-of-listener.html
 FILE dom/events/Event-timestamp-cross-realm-getter.html
-HARNESS dom/events/Event-timestamp-cross-realm-getter.html
 FILE dom/events/Event-timestamp-high-resolution.html
 FILE dom/events/Event-timestamp-high-resolution.https.html
 FILE dom/events/Event-timestamp-safe-resolution.html
@@ -233,6 +224,7 @@ HARNESS dom/events/scrolling/save-iframe-scroll-offset-when-display-none.html
 FILE dom/events/scrolling/save-iframe-scroll-offset-when-display-none.sub.html
 HARNESS dom/events/scrolling/save-iframe-scroll-offset-when-display-none.sub.html
 FILE dom/events/scrolling/scroll-cross-origin-iframes.html
+HARNESS dom/events/scrolling/scroll-cross-origin-iframes.html
 FILE dom/events/scrolling/scroll-cross-origin-iframes.sub.html
 HARNESS dom/events/scrolling/scroll-cross-origin-iframes.sub.html
 FILE dom/events/scrolling/scrollend-event-fired-after-instant-scroll-in-microtask.html
@@ -357,39 +349,31 @@ HARNESS html/dom/directionality/bdi-element-invalid-dir.html
 FILE html/dom/directionality/bdi-element-invalid-dir-ref.html
 HARNESS html/dom/directionality/bdi-element-invalid-dir-ref.html
 FILE html/dom/documents/dom-tree-accessors/Document.body.html
-PASS html/dom/documents/dom-tree-accessors/Document.body.html :: Setting document.body to a string.
 FILE html/dom/documents/dom-tree-accessors/Document.currentScript.html
 ERROR html/dom/documents/dom-tree-accessors/Document.currentScript.html
 FILE html/dom/documents/dom-tree-accessors/document.embeds-document.plugins-01.html
 FILE html/dom/documents/dom-tree-accessors/document.forms.html
 FILE html/dom/documents/dom-tree-accessors/Document.getElementsByClassName-null-undef.html
-HARNESS html/dom/documents/dom-tree-accessors/Document.getElementsByClassName-null-undef.html
+PASS html/dom/documents/dom-tree-accessors/Document.getElementsByClassName-null-undef.html :: getElementsByClassName and null/undefined
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByClassName-same.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByClassName-same.html :: The user agent may return the same object as the object returned by the earlier call.
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-interface.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-interface.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-liveness.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param.html
-HARNESS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param.html
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-same.html
 FILE html/dom/documents/dom-tree-accessors/document.head-01.html
-HARNESS html/dom/documents/dom-tree-accessors/document.head-01.html
+PASS html/dom/documents/dom-tree-accessors/document.head-01.html :: document.head
 FILE html/dom/documents/dom-tree-accessors/document.head-02.html
-HARNESS html/dom/documents/dom-tree-accessors/document.head-02.html
 FILE html/dom/documents/dom-tree-accessors/document.images.html
 HARNESS html/dom/documents/dom-tree-accessors/document.images.html
 FILE html/dom/documents/dom-tree-accessors/document.links.html
 FILE html/dom/documents/dom-tree-accessors/document.scripts.html
 FILE html/dom/documents/dom-tree-accessors/document.title-01.html
-HARNESS html/dom/documents/dom-tree-accessors/document.title-01.html
 FILE html/dom/documents/dom-tree-accessors/document.title-03.html
 PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one space"
 FILE html/dom/documents/dom-tree-accessors/document.title-05.html
@@ -415,21 +399,29 @@ PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing wh
 PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing whitespace in document.title: U+205f
 PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing whitespace in document.title: U+3000
 FILE html/dom/documents/dom-tree-accessors/document.title-06.html
-HARNESS html/dom/documents/dom-tree-accessors/document.title-06.html
 FILE html/dom/documents/dom-tree-accessors/document.title-07.html
 FILE html/dom/documents/dom-tree-accessors/document.title-08.html
 FILE html/dom/documents/dom-tree-accessors/document.title-09.html
 FILE html/dom/documents/dom-tree-accessors/document.title-not-in-html-svg.html
 FILE html/dom/documents/dom-tree-accessors/Element.getElementsByClassName-null-undef.html
-HARNESS html/dom/documents/dom-tree-accessors/Element.getElementsByClassName-null-undef.html
+PASS html/dom/documents/dom-tree-accessors/Element.getElementsByClassName-null-undef.html :: getElementsByClassName and null/undefined
 FILE html/dom/documents/dom-tree-accessors/nameditem-01.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-02.html
 PASS html/dom/documents/dom-tree-accessors/nameditem-02.html :: If an iframe has an id and no name, it should not be returned.
 PASS html/dom/documents/dom-tree-accessors/nameditem-02.html :: If an iframe has an id and a different name, it should not be returned by its id.
 FILE html/dom/documents/dom-tree-accessors/nameditem-03.html
+PASS html/dom/documents/dom-tree-accessors/nameditem-03.html :: applet elements are (mostly) gone
 FILE html/dom/documents/dom-tree-accessors/nameditem-04.html
+PASS html/dom/documents/dom-tree-accessors/nameditem-04.html :: If there is one form, it should not be returned (id)
+PASS html/dom/documents/dom-tree-accessors/nameditem-04.html :: If there are two forms, nothing should be returned. (id)
+PASS html/dom/documents/dom-tree-accessors/nameditem-04.html :: A name shouldn't affect getting an form by id
 FILE html/dom/documents/dom-tree-accessors/nameditem-05.html
+PASS html/dom/documents/dom-tree-accessors/nameditem-05.html :: If there is one embed, it should not be returned (id)
+PASS html/dom/documents/dom-tree-accessors/nameditem-05.html :: If there are two embeds, nothing should be returned. (id)
+PASS html/dom/documents/dom-tree-accessors/nameditem-05.html :: A name shouldn't affect getting an embed by id
 FILE html/dom/documents/dom-tree-accessors/nameditem-06.html
+PASS html/dom/documents/dom-tree-accessors/nameditem-06.html :: If there is one img, it should not be returned (id)
+PASS html/dom/documents/dom-tree-accessors/nameditem-06.html :: If there are two imgs, nothing should be returned. (id)
 FILE html/dom/documents/dom-tree-accessors/nameditem-07.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-08.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-empty-name-dynamic-crash.html
@@ -444,11 +436,8 @@ FILE html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html
 PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.firstChild is not shadowed
 FILE html/dom/documents/dom-tree-accessors/nameditem-tree-order.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-01.html
-HARNESS html/dom/documents/resource-metadata-management/document-compatmode-01.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-02.html
-HARNESS html/dom/documents/resource-metadata-management/document-compatmode-02.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-03.html
-HARNESS html/dom/documents/resource-metadata-management/document-compatmode-03.html
 FILE html/dom/documents/resource-metadata-management/document-cookie.html
 PASS html/dom/documents/resource-metadata-management/document-cookie.html :: Empty value
 FILE html/dom/documents/resource-metadata-management/document-lastModified-01.html
@@ -466,7 +455,13 @@ PASS html/dom/elements/elements-in-the-dom/historical.html :: HTMLElement member
 PASS html/dom/elements/elements-in-the-dom/historical.html :: HTMLElement member must be nuked: dropzone
 FILE html/dom/elements/global-attributes/cdata-dir_auto.html
 FILE html/dom/elements/global-attributes/classlist-nonstring.html
-HARNESS html/dom/elements/global-attributes/classlist-nonstring.html
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 1
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 2
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 3
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 4
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 5
+PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 6
 FILE html/dom/elements/global-attributes/custom-attrs.html
 FILE html/dom/elements/global-attributes/dataset-delete.html
 FILE html/dom/elements/global-attributes/dataset-enumeration.html
@@ -861,6 +856,10 @@ HARNESS html/dom/elements/global-attributes/dir-shadow-42-ref.html
 FILE html/dom/elements/global-attributes/dir-slots-directionality.html
 FILE html/dom/elements/global-attributes/document-dir.html
 FILE html/dom/elements/global-attributes/id-attribute.html
+PASS html/dom/elements/global-attributes/id-attribute.html :: User agents must associate the element with an id value for purposes of getElementById.
+PASS html/dom/elements/global-attributes/id-attribute.html :: Association is exact and therefore case-sensitive for getElementById.
+PASS html/dom/elements/global-attributes/id-attribute.html :: Spaces are allowed in an id and still make an association for getElementByID.
+PASS html/dom/elements/global-attributes/id-attribute.html :: Non-ASCII is allowed in an id and still make an association for getElementById.
 PASS html/dom/elements/global-attributes/id-attribute.html :: The id IDL attribute must reflect the id content attribute, for getting.
 PASS html/dom/elements/global-attributes/id-attribute.html :: The id IDL attribute must reflect the id content attribute, for setting via IDL attribute.
 PASS html/dom/elements/global-attributes/id-attribute.html :: After setting id via id attribute, getElementById find the element by the new id.
@@ -869,7 +868,7 @@ PASS html/dom/elements/global-attributes/id-attribute.html :: The id IDL attribu
 PASS html/dom/elements/global-attributes/id-attribute.html :: After setting id via setAttribute attribute, getElementById find the element by the new id.
 PASS html/dom/elements/global-attributes/id-attribute.html :: After setting id via setAttribute attribute, getElementById doesn't find the element by the old id.
 FILE html/dom/elements/global-attributes/id-name.html
-HARNESS html/dom/elements/global-attributes/id-name.html
+PASS html/dom/elements/global-attributes/id-name.html :: id and name attributes and getElementById
 FILE html/dom/elements/global-attributes/id-name-specialcase.html
 FILE html/dom/elements/global-attributes/lang-attribute-document-element-replacement.html
 FILE html/dom/elements/global-attributes/lang-xmllang-01.html
@@ -904,7 +903,6 @@ FILE html/dom/elements/global-attributes/the-translate-attribute-012.html
 FILE html/dom/elements/global-attributes/title-manual.html
 HARNESS html/dom/elements/global-attributes/title-manual.html
 FILE html/dom/elements/global-attributes/translate-enumerated-ascii-case-insensitive.html
-HARNESS html/dom/elements/global-attributes/translate-enumerated-ascii-case-insensitive.html
 FILE html/dom/elements/global-attributes/translate-inherit-no-parent-element.html
 FILE html/dom/elements/global-attributes/translate-non-html-translation-mode.html
 FILE html/dom/elements/images/bypass-cache-revalidation.html
@@ -991,11 +989,8 @@ HARNESS html/dom/elements/requirements-relating-to-bidirectional-algorithm-forma
 FILE html/dom/elements/requirements-relating-to-bidirectional-algorithm-formatting-characters/reference/dir-isolation-009-ref.html
 HARNESS html/dom/elements/requirements-relating-to-bidirectional-algorithm-formatting-characters/reference/dir-isolation-009-ref.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/dynamic-getter.html
-HARNESS html/dom/elements/the-innertext-and-outertext-properties/dynamic-getter.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/getter-first-letter-marker-multicol.html
-HARNESS html/dom/elements/the-innertext-and-outertext-properties/getter-first-letter-marker-multicol.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/getter.html
-HARNESS html/dom/elements/the-innertext-and-outertext-properties/getter.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-domnoderemoved-crash.html
 HARNESS html/dom/elements/the-innertext-and-outertext-properties/innertext-domnoderemoved-crash.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html
@@ -1023,7 +1018,8 @@ FILE html/dom/partial-updates/tentative/fragment/empty-for-streaming.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-boolean.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-default.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-nested.html
-HARNESS html/dom/partial-updates/tentative/fragment/sanitize-nested.html
+PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom element constructor
+PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom div constructor
 FILE html/dom/partial-updates/tentative/fragment/sanitize-regular.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-template-element.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-unsafe.html
@@ -1044,11 +1040,8 @@ PASS html/dom/partial-updates/tentative/fragment/src-sri.sub.html :: Template sr
 FILE html/dom/partial-updates/tentative/fragment/src-streaming.html
 FILE html/dom/partial-updates/tentative/fragment/streaming-target-marker-removed.html
 FILE html/dom/partial-updates/tentative/stream-append-has-invalidation.html
-HARNESS html/dom/partial-updates/tentative/stream-append-has-invalidation.html
 FILE html/dom/partial-updates/tentative/stream-append-positional-pseudo-class-invalidation.html
-HARNESS html/dom/partial-updates/tentative/stream-append-positional-pseudo-class-invalidation.html
 FILE html/dom/partial-updates/tentative/stream-append-with-template-for.html
-HARNESS html/dom/partial-updates/tentative/stream-append-with-template-for.html
 FILE html/dom/partial-updates/tentative/template-for-case-sensitive-dom-inserted.html
 FILE html/dom/partial-updates/tentative/template-for-case-sensitive.html
 FILE html/dom/partial-updates/tentative/template-for-empty.html
@@ -5947,7 +5940,6 @@ FILE html/dom/render-blocking/element-render-blocking-035.html
 FILE html/dom/render-blocking/element-render-blocking-036.html
 FILE html/dom/render-blocking/element-render-blocking-037.html
 FILE html/dom/render-blocking/element-render-blocking-038.html
-HARNESS html/dom/render-blocking/element-render-blocking-038.html
 FILE html/dom/render-blocking/element-render-blocking-039.html
 HARNESS html/dom/render-blocking/element-render-blocking-039.html
 FILE html/dom/render-blocking/element-render-blocking-040.html
@@ -5956,11 +5948,9 @@ FILE html/dom/render-blocking/non-render-blocking-scripts.optional.html
 HARNESS html/dom/render-blocking/non-render-blocking-scripts.optional.html
 FILE html/dom/render-blocking/parser-blocking-script.html
 FILE html/dom/render-blocking/parser-inserted-async-inline-module-with-import.html
-HARNESS html/dom/render-blocking/parser-inserted-async-inline-module-with-import.html
 FILE html/dom/render-blocking/parser-inserted-async-script.html
 FILE html/dom/render-blocking/parser-inserted-defer-script.html
 FILE html/dom/render-blocking/parser-inserted-inline-module-with-import.html
-HARNESS html/dom/render-blocking/parser-inserted-inline-module-with-import.html
 FILE html/dom/render-blocking/parser-inserted-module-script.html
 FILE html/dom/render-blocking/parser-inserted-style-element.html
 FILE html/dom/render-blocking/parser-inserted-stylesheet-link.html
@@ -5975,11 +5965,9 @@ HARNESS html/dom/render-blocking/remove-attr-unblocks-rendering.optional.html
 FILE html/dom/render-blocking/remove-element-unblocks-rendering.optional.html
 HARNESS html/dom/render-blocking/remove-element-unblocks-rendering.optional.html
 FILE html/dom/render-blocking/remove-pending-async-render-blocking-script.html
-HARNESS html/dom/render-blocking/remove-pending-async-render-blocking-script.html
 FILE html/dom/render-blocking/render-blocking-during-update-the-rendering-crash.html
 HARNESS html/dom/render-blocking/render-blocking-during-update-the-rendering-crash.html
 FILE html/dom/render-blocking/script-inserted-inline-module-with-import.html
-HARNESS html/dom/render-blocking/script-inserted-inline-module-with-import.html
 FILE html/dom/render-blocking/script-inserted-module-script.html
 FILE html/dom/render-blocking/script-inserted-script.html
 FILE html/dom/render-blocking/script-inserted-style-element.html
