@@ -4,6 +4,7 @@ use gosub_interface::document::{AttachError, Document, DocumentType, PendingStyl
 use gosub_shared::attributes::Attributes;
 use indexmap::map::Entry;
 use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
@@ -62,6 +63,14 @@ pub struct DocumentImpl<C: HasDocument> {
     /// The part that can change which elements have a class; see
     /// [`DocumentImpl::class_changes`].
     class_changes: u64,
+    /// The part that writes an `id` or `name` attribute; see [`DocumentImpl::name_changes`].
+    name_changes: u64,
+    /// How many elements have each non-empty `id`, and each non-empty `name` of an HTML
+    /// element: every element the document made, in a tree or not. See
+    /// [`DocumentImpl::may_name`].
+    element_names: HashMap<String, usize>,
+    /// Set by `node_by_id_mut`, whose caller may change attributes behind `element_names`.
+    element_names_unknown: bool,
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -97,6 +106,9 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             changes: 0,
             tree_changes: 0,
             class_changes: 0,
+            name_changes: 0,
+            element_names: HashMap::new(),
+            element_names_unknown: false,
         };
         let root = NodeImpl::new_document(Location::default());
         doc.arena.register_node(root);
@@ -261,10 +273,17 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         self.attribute_changed(name);
         let had = self.attribute(id, name).is_some();
+        let names = name == "id" || name == "name";
+        if names {
+            self.count_element_names(id, false);
+        }
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.add_attribute(name, value);
             }
+        }
+        if names {
+            self.count_element_names(id, true);
         }
         if name == "id" {
             self.refresh_named_id(id);
@@ -275,10 +294,17 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     fn remove_attribute(&mut self, id: NodeId, name: &str) {
         self.attribute_changed(name);
         let had = self.attribute(id, name).is_some();
+        let names = name == "id" || name == "name";
+        if names {
+            self.count_element_names(id, false);
+        }
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.remove_attribute(name);
             }
+        }
+        if names {
+            self.count_element_names(id, true);
         }
         if name == "id" {
             self.refresh_named_id(id);
@@ -991,6 +1017,41 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         self.class_changes
     }
 
+    /// How many changes the document has had that set or removed an `id` or `name` attribute:
+    /// with the tree changes, what a collection's supported names (DOM 4.2.10.2) can see.
+    #[must_use]
+    pub fn name_changes(&self) -> u64 {
+        self.name_changes
+    }
+
+    /// Whether some element may have `key` as its `id`, or, an HTML element, as its `name`.
+    /// False means none has: then no collection supports `key` as a name (DOM 4.2.10.2),
+    /// which a collection can tell without looking at its elements.
+    #[must_use]
+    pub fn may_name(&self, key: &str) -> bool {
+        self.element_names_unknown || self.element_names.contains_key(key)
+    }
+
+    /// Adds element `id`'s `id` and HTML `name` values to `element_names`, or takes them out.
+    fn count_element_names(&mut self, id: NodeId, add: bool) {
+        let html = self.namespace(id) == Some(HTML_NAMESPACE);
+        let values = [Some("id"), html.then_some("name")];
+        for attribute in values.into_iter().flatten() {
+            let Some(value) = self.attribute(id, attribute).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let value = value.to_owned();
+            if add {
+                *self.element_names.entry(value).or_default() += 1;
+            } else if let Some(count) = self.element_names.get_mut(&value) {
+                *count -= 1;
+                if *count == 0 {
+                    self.element_names.remove(&value);
+                }
+            }
+        }
+    }
+
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
     }
@@ -1005,12 +1066,16 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         self.class_changes = self.class_changes.wrapping_add(1);
     }
 
-    /// A change to attribute `name`: only `class` counts towards [`DocumentImpl::class_changes`].
+    /// A change to attribute `name`: `class` counts towards [`DocumentImpl::class_changes`],
+    /// `id` and `name` towards [`DocumentImpl::name_changes`].
     fn attribute_changed(&mut self, name: &str) {
-        if name == "class" {
-            self.class_changed();
-        } else {
-            self.changed();
+        match name {
+            "class" => self.class_changed(),
+            "id" | "name" => {
+                self.changed();
+                self.name_changes = self.name_changes.wrapping_add(1);
+            }
+            _ => self.changed(),
         }
     }
 
@@ -1024,6 +1089,8 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         self.changed();
         self.tree_changes = self.tree_changes.wrapping_add(1);
         self.class_changes = self.class_changes.wrapping_add(1);
+        self.name_changes = self.name_changes.wrapping_add(1);
+        self.element_names_unknown = true;
         self.arena.node_ref_mut(node_id)
     }
 
@@ -1042,6 +1109,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         node.set_id(node_id);
         // Not in the document tree yet, so its `id` is registered by `attach_node`.
         self.arena.register_node_with_node_id(node, node_id);
+        self.count_element_names(node_id, true);
         if selectedness::is_html::<C>(self, node_id, "option") {
             let selected = self.attribute(node_id, "selected").is_some();
             self.selectedness.add(node_id, selected);
@@ -1265,6 +1333,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         // The node and everything below it leave the document tree, so `getElementById` must
         // stop finding them. The arena only drops this one slot.
         self.refresh_named_ids(node_id, None);
+        self.count_element_names(node_id, false);
         let children = self.children(node_id).to_vec();
         self.orphan_children(node_id);
         self.arena.delete_node(node_id);
@@ -3093,5 +3162,69 @@ mod tests {
         step(&doc, false, false, "new text");
         doc.delete_node_by_id(text);
         step(&doc, true, false, "delete");
+    }
+
+    #[test]
+    fn may_name_knows_every_id_and_html_name_in_or_out_of_the_tree() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let mut attributes = Attributes::new();
+        attributes.insert("id".to_string(), "made".to_string());
+        attributes.insert("name".to_string(), "n".to_string());
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), attributes, Location::default());
+        assert!(
+            doc.may_name("made") && doc.may_name("n"),
+            "made with them, not in a tree"
+        );
+        let mut attributes = Attributes::new();
+        attributes.insert("name".to_string(), "svgname".to_string());
+        let svg = doc.create_element("svg", Some(crate::node::SVG_NAMESPACE), attributes, Location::default());
+        assert!(!doc.may_name("svgname"), "a name outside HTML is no name");
+        doc.set_attribute(svg, "id", "s");
+        assert!(doc.may_name("s"));
+        doc.set_attribute(p, "id", "");
+        assert!(
+            !doc.may_name("made") && !doc.may_name(""),
+            "replaced, and empty is none"
+        );
+        doc.set_attribute(p, "id", "s");
+        doc.remove_attribute(svg, "id");
+        assert!(doc.may_name("s"), "the p still has it");
+        let copy = doc.clone_node(p);
+        doc.delete_node_by_id(copy);
+        assert!(doc.may_name("s"), "a copy counts apart from its original");
+        doc.remove_attribute(p, "name");
+        assert!(!doc.may_name("n"));
+        doc.delete_node_by_id(p);
+        assert!(!doc.may_name("s"), "gone with its element");
+        assert!(!doc.may_name("length"));
+        doc.node_by_id_mut(svg);
+        assert!(doc.may_name("length"), "after raw access any name may be there");
+    }
+
+    #[test]
+    fn only_an_id_or_name_write_is_a_name_change() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        doc.attach_node(p, root, None).unwrap();
+        let mut last = doc.name_changes();
+        let mut step = |doc: &DocumentImpl<Config>, name: bool, what: &str| {
+            assert_eq!(doc.name_changes() != last, name, "{what}");
+            last = doc.name_changes();
+        };
+        doc.set_attribute(p, "data-x", "1");
+        step(&doc, false, "other attribute");
+        doc.set_attribute(p, "class", "a");
+        step(&doc, false, "class");
+        doc.set_attribute(p, "id", "a");
+        step(&doc, true, "id");
+        doc.set_attribute(p, "name", "n");
+        step(&doc, true, "name");
+        doc.remove_attribute(p, "id");
+        step(&doc, true, "remove id");
+        doc.remove_attribute(p, "name");
+        step(&doc, true, "remove name");
+        doc.node_by_id_mut(p);
+        step(&doc, true, "node by id mut");
     }
 }

@@ -2,6 +2,8 @@
 //! class names. Each walks the descendants of a root in tree order; the root itself is not
 //! one of them, and neither are shadow trees.
 
+use std::collections::HashSet;
+
 use cow_utils::CowUtils;
 use gosub_css3::matcher::styling::match_selector_in_scope;
 use gosub_css3::parse_selector_list;
@@ -174,6 +176,27 @@ pub fn named_item<C: HasDocument>(doc: &C::Document, elements: &[NodeId], key: &
     })
 }
 
+/// A collection's supported property names (DOM 4.2.10.2): per element of `elements` its id,
+/// then, for an HTML element, its `name` attribute; each once, none empty. Each comes with the
+/// first element it names, which is what `namedItem` gives for it.
+pub fn supported_names<C: HasDocument>(doc: &C::Document, elements: &[NodeId]) -> Vec<(String, NodeId)> {
+    let mut names: Vec<(String, NodeId)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &id in elements {
+        let name = if doc.namespace(id) == Some(HTML_NAMESPACE) {
+            doc.attribute(id, "name")
+        } else {
+            None
+        };
+        for key in [doc.attribute(id, "id"), name].into_iter().flatten() {
+            if !key.is_empty() && seen.insert(key) {
+                names.push((key.to_owned(), id));
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +330,22 @@ mod tests {
         assert!(elements_by_class_names(&doc, root, " \t").is_empty());
         doc.set_quirks_mode(QuirksMode::Quirks);
         assert_eq!(ids(&doc, &elements_by_class_names(&doc, root, "y X")), ["a", "p2"]);
+    }
+
+    #[test]
+    fn supported_names_are_ids_then_html_names_in_order_each_once() {
+        let doc = html_compile::<Config>(
+            "<body><p id=a name=b></p><p name=c id=''></p><svg id=s name=n></svg>\
+             <p id=b name=a></p><p name=''></p><i id=c></i></body>",
+        );
+        let elements = elements_by_tag_name(&doc, doc.root(), "*");
+        let names = supported_names::<Config>(&doc, &elements);
+        let named: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(name, id)| (name.as_str(), doc.attribute(*id, "id").unwrap_or("-")))
+            .collect();
+        // `c` is the name of the element with the empty id, before `i#c`
+        assert_eq!(named, [("a", "a"), ("b", "a"), ("c", ""), ("s", "s")]);
+        assert!(supported_names::<Config>(&doc, &[]).is_empty());
     }
 }
