@@ -23,7 +23,7 @@ mod tree;
 use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
 
 pub use document::{Document, DocumentFragment};
-pub use element::{Element, HTMLElement};
+pub use element::{Element, HTMLElement, HTMLTemplateElement};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
@@ -69,6 +69,7 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     interface::<R, DocumentType>(s, global)?;
     interface::<R, Element>(s, global)?;
     interface::<R, HTMLElement>(s, global)?;
+    interface::<R, HTMLTemplateElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
     interface::<R, NodeList>(s, global)?;

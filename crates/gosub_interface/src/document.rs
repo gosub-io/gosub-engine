@@ -37,6 +37,9 @@ pub enum AttachError {
     ShadowRoot,
     /// The node is a document, which is never anyone's child.
     Document,
+    /// The node is a DocumentFragment, which is never anyone's child: inserting one inserts its
+    /// children (DOM 4.2.3), which is up to the caller.
+    Fragment,
 }
 
 /// Storage-agnostic document interface.
@@ -62,6 +65,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     ) -> NodeId;
 
     fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId;
+    /// An empty `DocumentFragment` (DOM 4.7), not in any tree.
+    fn create_document_fragment(&mut self, location: Location) -> NodeId;
     fn create_comment(&mut self, value: &str, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,
@@ -160,8 +165,13 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         None
     }
 
-    /// Contents of a `<template>` element (points to a fragment root node)
+    /// Contents of a `<template>` element: the DocumentFragment it was made with (HTML
+    /// 4.12.3), owned by its document's inert document, or the shadow root a declarative
+    /// shadow root template stands for. An HTML `template` gets its fragment when it is made.
     fn template_contents(&self, id: NodeId) -> Option<NodeId>;
+    /// Point template `id`'s contents at `fragment`. Contents it was made with that are still
+    /// empty are dropped. A DocumentFragment that holds `id` or is another template's contents
+    /// is refused; one that is taken goes, with its nodes, to the template's inert document.
     fn set_template_contents(&mut self, id: NodeId, fragment: NodeId);
 
     // Shadow trees
@@ -183,6 +193,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
 
     /// The host element of shadow root `id`. `None` when `id` is not a shadow root.
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
+
+    /// The host of DocumentFragment `id` (DOM 4.7): a shadow root's host element, or the
+    /// template whose contents `id` is (HTML 4.12.3). Only the host-including ancestor walk
+    /// (DOM 4.2.2) crosses from template contents to the template; nothing makes them connected.
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
 
     /// The flags shadow root `id` was created with. `None` when `id` is not a shadow root.
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;

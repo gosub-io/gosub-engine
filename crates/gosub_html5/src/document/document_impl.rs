@@ -122,7 +122,16 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             location,
             NodeDataTypeInternal::Element(Box::new(ElementData::new(name, namespace, attributes))),
         );
-        self.register_node(node)
+        let id = self.register_node(node);
+        if name == "template" && namespace.unwrap_or(HTML_NAMESPACE) == HTML_NAMESPACE {
+            let document = self.owner_document(id);
+            self.make_template_contents(id, document);
+        }
+        id
+    }
+
+    fn create_document_fragment(&mut self, location: Location) -> NodeId {
+        self.register_node(NodeImpl::new_document_fragment(location))
     }
 
     fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
@@ -152,20 +161,23 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         if self.refuses_copy(id) {
             return id;
         }
-        let Some(root) = self.copy_node(id) else { return id };
+        let owner = self.owner_document(id);
+        let Some(root) = self.copy_node(id, owner) else {
+            return id;
+        };
         // The copy of a document owns the copies below it (DOM 4.4, "clone").
         let copied_document = self.is_document(root).then_some(root);
         // A stack rather than recursion: the parser builds trees deep enough to blow the call
-        // stack, and a clone has to cope with whatever it built.
-        let mut stack = vec![(id, root)];
-        while let Some((original, copy)) = stack.pop() {
+        // stack, and a clone has to cope with whatever it built. Each entry carries the document
+        // the copies below it belong to.
+        let mut stack = vec![(id, root, copied_document.unwrap_or(owner))];
+        // Each copied contents fragment is a tree of its own, for the options refresh below.
+        let mut copied_contents = Vec::new();
+        while let Some((original, copy, document)) = stack.pop() {
             for child in self.children(original).to_vec() {
-                let Some(child_copy) = self.copy_node(child) else {
+                let Some(child_copy) = self.copy_node(child, document) else {
                     continue;
                 };
-                if let Some(document) = copied_document {
-                    self.owners.insert(child_copy, document);
-                }
                 // Linked by hand, not with `attach_node`: the copy is a fresh leaf in a detached
                 // tree, so there is no cycle to check and no registry for its id. Asking for one
                 // walks every copied ancestor per node, which is quadratic down a deep chain.
@@ -177,12 +189,24 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
                 if let Some(node) = self.arena.node_ref_mut(child_copy) {
                     node.parent = Some(copy);
                 }
-                stack.push((child, child_copy));
+                stack.push((child, child_copy, document));
+            }
+            // A template's cloning steps (HTML 4.12.3): its contents' children are copied into
+            // the copy's contents, which belong to the copy's inert document.
+            if let (Some(contents), Some(copy_contents)) =
+                (self.fragment_contents(original), self.fragment_contents(copy))
+            {
+                let inert = self.owner_document(copy_contents);
+                stack.push((contents, copy_contents, inert));
+                copied_contents.push(copy_contents);
             }
         }
         // Linked by hand above, so the options of a copied select join it here, and the ids
         // of a copied document's tree its registry.
         self.refresh_options(root);
+        for contents in copied_contents {
+            self.refresh_options(contents);
+        }
         if let Some(document) = copied_document {
             self.refresh_named_ids(document, Some(document));
         }
@@ -194,11 +218,8 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         if self.refuses_copy(id) {
             return id;
         }
-        let Some(node) = self.arena.node_ref(id) else { return id };
-        let dup = NodeImpl::new_from_node(node);
-        let dup_id = self.register_node(dup);
-        self.copy_owner(id, dup_id);
-        dup_id
+        let owner = self.owner_document(id);
+        self.copy_node(id, owner).unwrap_or(id)
     }
 
     // documents
@@ -222,6 +243,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn adopt(&mut self, node: NodeId, document: NodeId) {
+        // Template contents go with their template: adopt does nothing for a DocumentFragment
+        // with a non-null host (DOM 4.5).
+        if self.fragment_host(node).is_some() && self.shadow_host(node).is_none() {
+            return;
+        }
         // A document and a shadow root are never adopted: a document owns itself, and a shadow
         // root goes wherever its host goes.
         let movable = self
@@ -400,15 +426,42 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_template_contents(&mut self, id: NodeId, fragment: NodeId) {
+        // A fragment that holds the template would make the template its own contents' ancestor,
+        // and one that is another template's contents would be shared.
+        let fragment_kind = self.node_type(fragment) == NodeType::DocumentFragmentNode;
+        if fragment_kind
+            && (self.would_cycle(fragment, id) || self.fragment_host(fragment).is_some_and(|host| host != id))
+        {
+            log::warn!("set_template_contents: refusing {fragment} as the contents of {id}");
+            return;
+        }
         self.changed();
+        let previous = self.fragment_contents(id).filter(|&previous| previous != fragment);
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
-        if let NodeDataTypeInternal::Element(ref mut e) = node.data {
-            e.set_template_contents(fragment);
+        let NodeDataTypeInternal::Element(ref mut e) = node.data else {
+            return;
+        };
+        e.set_template_contents(fragment);
+        // A fragment knows the template it is the contents of; the old one is no longer that.
+        // Its nodes belong to the template's inert document, as contents made here do.
+        self.set_fragment_host(fragment, Some(id));
+        if fragment_kind {
+            let document = self.owner_document(id);
+            let inert = self.template_contents_owner(document);
+            if self.owner_document(fragment) != inert {
+                self.set_owner_below(fragment, inert);
+            }
         }
-        self.refresh_template_children(id);
-        self.refresh_options(id);
+        if let Some(previous) = previous {
+            self.set_fragment_host(previous, None);
+        }
+        // The contents the template was made with, which nothing else can reach now: a
+        // declarative shadow root takes their place before anything goes in.
+        if let Some(previous) = previous.filter(|&previous| self.children(previous).is_empty()) {
+            self.delete_node_by_id(previous);
+        }
     }
 
     // shadow trees
@@ -447,6 +500,14 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
         Some(self.arena.node_ref(id)?.get_shadow_root_data()?.host)
+    }
+
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        match self.arena.node_ref(id)?.data {
+            NodeDataTypeInternal::ShadowRoot(ref data) => Some(data.host),
+            NodeDataTypeInternal::DocumentFragment { host } => host,
+            _ => None,
+        }
     }
 
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit> {
@@ -680,18 +741,65 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
 
     /// Hand what document `document` owns back to the main document, before it is deleted, so
     /// no node names a document that is gone. Its inert document becomes the main document's
-    /// when that has none yet; otherwise it stays, its own document as before.
+    /// when that has none yet; otherwise it stays, its own document as before, and the contents
+    /// of the templates that go to the main document go to the main document's inert one.
     fn forget_document(&mut self, document: NodeId) {
+        let contents: Vec<NodeId> = self
+            .owners
+            .iter()
+            .filter(|&(_, &owner)| owner == document)
+            .filter_map(|(&id, _)| self.fragment_contents(id))
+            .collect();
         self.owners.retain(|_, owner| *owner != document);
         if let Some(inert) = self.inert_documents.remove(&document) {
             self.inert_documents.entry(NodeId::root()).or_insert(inert);
         }
+        if !contents.is_empty() {
+            let inert = self.template_contents_owner(NodeId::root());
+            for contents in contents {
+                if self.owner_document(contents) != inert {
+                    self.set_owner_below(contents, inert);
+                }
+            }
+        }
     }
 
-    /// Give `copy` the node document of `original` (DOM 4.4, "clone").
-    fn copy_owner(&mut self, original: NodeId, copy: NodeId) {
-        if let Some(&document) = self.owners.get(&original) {
-            self.owners.insert(copy, document);
+    /// Make `document` the node document of `id` alone.
+    fn set_owner(&mut self, id: NodeId, document: NodeId) {
+        if document == NodeId::root() {
+            self.owners.remove(&id);
+        } else {
+            self.owners.insert(id, document);
+        }
+    }
+
+    /// Point DocumentFragment `fragment` at `host`. Nothing for any other node.
+    fn set_fragment_host(&mut self, fragment: NodeId, host: Option<NodeId>) {
+        if let Some(NodeDataTypeInternal::DocumentFragment { host: ref mut current }) =
+            self.arena.node_ref_mut(fragment).map(|n| &mut n.data)
+        {
+            *current = host;
+        }
+    }
+
+    /// The contents of template `id`, when they are a fragment of its own (not a declarative
+    /// shadow root).
+    fn fragment_contents(&self, id: NodeId) -> Option<NodeId> {
+        let contents = self.arena.node_ref(id)?.get_element_data()?.template_contents?;
+        (self.arena.node_ref(contents)?.type_of() == NodeType::DocumentFragmentNode).then_some(contents)
+    }
+
+    /// "When a template element is created" (HTML 4.12.3): give template `id` an empty
+    /// fragment as its contents, owned by `document`'s inert document.
+    fn make_template_contents(&mut self, id: NodeId, document: NodeId) {
+        let inert = self.template_contents_owner(document);
+        let location = self.arena.node_ref(id).map(|n| n.location).unwrap_or_default();
+        let mut fragment = NodeImpl::new_document_fragment(location);
+        fragment.data = NodeDataTypeInternal::DocumentFragment { host: Some(id) };
+        let contents = self.register_node(fragment);
+        self.set_owner(contents, inert);
+        if let Some(e) = self.arena.node_ref_mut(id).and_then(NodeImpl::get_element_data_mut) {
+            e.set_template_contents(contents);
         }
     }
 
@@ -701,48 +809,24 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             .is_some_and(|n| n.type_of() == NodeType::DocumentNode)
     }
 
-    /// Make `document` the node document of `node_id` and its shadow-including descendants.
+    /// Make `document` the node document of `node_id` and its shadow-including descendants. A
+    /// template's contents go to `document`'s inert document instead (HTML 4.12.3, "adopting
+    /// steps").
     fn set_owner_below(&mut self, node_id: NodeId, document: NodeId) {
-        let mut stack = vec![node_id];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(node_id, document)];
+        while let Some((id, document)) = stack.pop() {
             let Some(node) = self.arena.node_ref(id) else {
                 continue;
             };
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children.iter().map(|&child| (child, document)));
             if let Some(root) = node.get_element_data().and_then(|data| data.shadow_root) {
-                stack.push(root);
+                stack.push((root, document));
             }
-            if document == NodeId::root() {
-                self.owners.remove(&id);
-            } else {
-                self.owners.insert(id, document);
+            if let Some(contents) = self.fragment_contents(id) {
+                let inert = self.template_contents_owner(document);
+                stack.push((contents, inert));
             }
-        }
-    }
-
-    /// Whether the children of `node_id` are template contents. An ordinary `<template>` keeps
-    /// its contents as its own children (see the parser), where the spec has a separate
-    /// document fragment: those children are in no tree with a registry.
-    fn holds_template_contents(&self, node_id: NodeId) -> bool {
-        self.arena
-            .node_ref(node_id)
-            .and_then(NodeImpl::get_element_data)
-            .is_some_and(|data| data.template_contents == Some(node_id))
-    }
-
-    /// Bring the ids below `node_id` in line after its children became template contents, or
-    /// stopped being them.
-    fn refresh_template_children(&mut self, node_id: NodeId) {
-        let children = self
-            .arena
-            .node_ref(node_id)
-            .map(|n| n.children.clone())
-            .unwrap_or_default();
-        let registry = self
-            .registry_of(node_id)
-            .filter(|_| !self.holds_template_contents(node_id));
-        for child in children {
-            self.refresh_named_ids(child, registry);
+            self.set_owner(id, document);
         }
     }
 
@@ -750,9 +834,6 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     fn registry_of(&self, node_id: NodeId) -> Option<NodeId> {
         let mut current = node_id;
         while let Some(parent) = self.arena.node_ref(current).and_then(NodeImpl::parent_id) {
-            if self.holds_template_contents(parent) {
-                return None;
-            }
             current = parent;
         }
         self.has_id_registry(current).then_some(current)
@@ -764,9 +845,8 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     fn refresh_named_ids(&mut self, node_id: NodeId, registry: Option<NodeId>) {
         let mut stack = vec![(node_id, registry)];
         while let Some((id, registry)) = stack.pop() {
-            let below = registry.filter(|_| !self.holds_template_contents(id));
             if let Some(node) = self.arena.node_ref(id) {
-                stack.extend(node.children.iter().map(|&child| (child, below)));
+                stack.extend(node.children.iter().map(|&child| (child, registry)));
             }
             self.register_named_id(id, registry);
         }
@@ -1024,9 +1104,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             if holds {
                 return Some(id);
             }
-            if !self.holds_template_contents(id) {
-                stack.extend(node.children.iter().rev());
-            }
+            stack.extend(node.children.iter().rev());
         }
         None
     }
@@ -1146,6 +1224,10 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             log::warn!("attach_node: refusing to put document {node_id} under {parent_id}");
             return Err(AttachError::Document);
         }
+        if self.node_type(node_id) == NodeType::DocumentFragmentNode {
+            log::warn!("attach_node: refusing to put fragment {node_id} under {parent_id}");
+            return Err(AttachError::Fragment);
+        }
         // Insertion removes the node from where it was, or it ends up in two child lists and
         // the parent walk in `would_cycle` no longer sees every ancestor.
         self.detach_node(node_id);
@@ -1154,7 +1236,17 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if self.several_documents {
             let document = self.owner_document(parent_id);
             if self.owner_document(node_id) != document {
-                self.set_owner_below(node_id, document);
+                // The parser's case, a new leaf, takes one map write instead of the walk.
+                let leaf = self.arena.node_ref(node_id).is_some_and(|n| {
+                    n.children.is_empty()
+                        && n.get_element_data()
+                            .is_none_or(|e| e.shadow_root.is_none() && e.template_contents.is_none())
+                });
+                if leaf {
+                    self.set_owner(node_id, document);
+                } else {
+                    self.set_owner_below(node_id, document);
+                }
             }
         }
         if let Some(parent_node) = self.arena.node_ref_mut(parent_id) {
@@ -1195,11 +1287,21 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if node_id == parent_id || self.arena.node_ref(parent_id).is_none() {
             return true;
         }
-        // A leaf without a shadow tree is nobody's ancestor. The parser attaches mostly those.
-        let is_leaf = self.arena.node_ref(node_id).is_some_and(|n| n.children.is_empty());
-        if is_leaf && self.shadow_root(node_id).is_none() {
+        // A leaf without a shadow tree, and without template contents that are the parent or hold
+        // anything, is nobody's ancestor. The parser attaches mostly those, each new template with
+        // its contents still empty.
+        let is_leaf = self.arena.node_ref(node_id).is_some_and(|n| {
+            n.children.is_empty()
+                && n.get_element_data().is_none_or(|e| {
+                    e.shadow_root.is_none()
+                        && e.template_contents
+                            .is_none_or(|contents| contents != parent_id && self.children(contents).is_empty())
+                })
+        });
+        if is_leaf {
             return false;
         }
+        // Host-including (DOM 4.2.2): from a shadow root or template contents on to the host.
         let mut current = parent_id;
         loop {
             if current == node_id {
@@ -1207,7 +1309,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             }
             match self.arena.node_ref(current).and_then(NodeImpl::parent_id) {
                 Some(parent) => current = parent,
-                None => match self.shadow_host(current) {
+                None => match self.fragment_host(current) {
                     Some(host) => current = host,
                     None => return false,
                 },
@@ -1231,24 +1333,33 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         is_shadow_root
     }
 
-    /// One node of a `clone_node`: registered, unattached, no children yet.
-    ///
-    /// A template that holds its own contents points at itself, and the copied data still
-    /// points at the original - which would send the copy's contents into the original. Any
-    /// other target is a declarative shadow root, which belongs to the original alone.
-    fn copy_node(&mut self, node_id: NodeId) -> Option<NodeId> {
-        let holds_contents = self.holds_template_contents(node_id);
-        let copy = NodeImpl::new_from_node(self.arena.node_ref(node_id)?);
+    /// One node of a `clone_node`: registered, unattached, no children yet, with `document` as
+    /// its node document. An HTML template copy gets contents of its own, empty, as a new
+    /// template does; a declarative shadow root the original's contents point at belongs to the
+    /// original alone.
+    fn copy_node(&mut self, node_id: NodeId, document: NodeId) -> Option<NodeId> {
+        let original = self.arena.node_ref(node_id)?;
+        let template = original
+            .get_element_data()
+            .is_some_and(|data| data.name == "template" && data.is_namespace(HTML_NAMESPACE));
+        let mut copy = NodeImpl::new_from_node(original);
+        // A copied fragment is the contents of no template.
+        if let NodeDataTypeInternal::DocumentFragment { ref mut host } = copy.data {
+            *host = None;
+        }
         let copy_id = self.register_node(copy);
-        self.copy_owner(node_id, copy_id);
+        if !self.is_document(copy_id) {
+            self.set_owner(copy_id, document);
+        }
         if let Some(data) = self
             .arena
             .node_ref_mut(copy_id)
             .and_then(NodeImpl::get_element_data_mut)
         {
-            if data.template_contents.is_some() {
-                data.template_contents = holds_contents.then_some(copy_id);
-            }
+            data.template_contents = None;
+        }
+        if template {
+            self.make_template_contents(copy_id, document);
         }
         Some(copy_id)
     }
@@ -1333,6 +1444,27 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             self.orphan_children(root);
             self.arena.delete_node(root);
             self.owners.remove(&root);
+        }
+        // Deleting template contents drops the template's pointer to them, as for a shadow root.
+        if let Some(template) = self
+            .fragment_host(node_id)
+            .filter(|_| self.shadow_host(node_id).is_none())
+        {
+            if let Some(e) = self
+                .arena
+                .node_ref_mut(template)
+                .and_then(NodeImpl::get_element_data_mut)
+            {
+                if e.template_contents == Some(node_id) {
+                    e.template_contents = None;
+                }
+            }
+        }
+        // A template's contents likewise: only the template points at them.
+        if let Some(contents) = self.fragment_contents(node_id) {
+            self.orphan_children(contents);
+            self.arena.delete_node(contents);
+            self.owners.remove(&contents);
         }
         let Some(parent) = self.arena.node_ref(node_id).map(NodeImpl::parent_id) else {
             return;
@@ -1452,6 +1584,9 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             NodeDataTypeInternal::ShadowRoot(data) => {
                 let _ = writeln!(f, "{buffer}#shadow-root ({})", data.init.mode.as_attribute());
             }
+            NodeDataTypeInternal::DocumentFragment { .. } => {
+                let _ = writeln!(f, "{buffer}#document-fragment");
+            }
         }
 
         if prefix.len() > 40 {
@@ -1466,12 +1601,17 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             buffer.push_str("│  ");
         }
 
-        // A shadow root is not among its host's children, so splice it in front of them.
+        // A shadow root and a template's contents are not among the node's children, so splice
+        // them in front of them.
         let shadow_root = match &node.data {
             NodeDataTypeInternal::Element(e) => e.shadow_root,
             _ => None,
         };
-        let subtrees: Vec<NodeId> = shadow_root.into_iter().chain(node.children.iter().copied()).collect();
+        let subtrees: Vec<NodeId> = shadow_root
+            .into_iter()
+            .chain(self.fragment_contents(node.id))
+            .chain(node.children.iter().copied())
+            .collect();
 
         let len = subtrees.len();
         for (i, child_id) in subtrees.iter().enumerate() {
@@ -1807,10 +1947,9 @@ mod tests {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let (old, _, input, state) = focused_input(&mut doc);
         let template = element(&mut doc, "template", old);
-        // As the parser leaves an ordinary template: it holds its own contents.
-        Document::set_template_contents(&mut doc, template, template);
+        let contents = doc.template_contents(template).unwrap();
 
-        doc.attach_node(input, template, None).unwrap();
+        doc.attach_node(input, contents, None).unwrap();
 
         assert_nothing_focused(&snapshot(&doc, &state), &[doc.root(), old, template, input]);
     }
@@ -2381,48 +2520,51 @@ mod tests {
         assert_eq!(doc.node_by_named_id("padded"), None, "no trimming");
     }
 
-    /// A `<template>` the way the parser builds one: it holds its own contents.
+    /// The contents fragment of a `<template>` made under `parent`.
     fn template(doc: &mut DocumentImpl<Config>, parent: NodeId) -> NodeId {
         let node = detached_element(doc, "template", None);
-        doc.set_template_contents(node, node);
         doc.attach_node(node, parent, None).unwrap();
-        node
+        doc.template_contents(node).expect("a template is made with contents")
     }
 
     #[test]
-    fn setting_template_contents_on_an_attached_element_drops_its_children_ids() {
+    fn a_templates_own_children_are_in_the_document_and_its_contents_are_not() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let root = doc.root();
         let tpl = element_with_id(&mut doc, "template", root, Some("tpl"));
-        let child = element_with_id(&mut doc, "div", tpl, Some("inside"));
-        element_with_id(&mut doc, "span", child, Some("deeper"));
-        assert_eq!(doc.node_by_named_id("inside"), Some(child));
+        let contents = doc.template_contents(tpl).unwrap();
+        let child = element_with_id(&mut doc, "div", tpl, Some("child"));
+        let inside = element_with_id(&mut doc, "div", contents, Some("inside"));
+        element_with_id(&mut doc, "span", inside, Some("deeper"));
 
-        doc.set_template_contents(tpl, tpl);
+        assert_eq!(doc.node_by_named_id("tpl"), Some(tpl));
+        assert_eq!(
+            doc.node_by_named_id("child"),
+            Some(child),
+            "a child appended to the template"
+        );
         assert_eq!(doc.node_by_named_id("inside"), None);
         assert_eq!(doc.node_by_named_id("deeper"), None);
-        assert_eq!(doc.node_by_named_id("tpl"), Some(tpl), "the template keeps its own id");
-
-        // Pointing the contents elsewhere makes the children ordinary again.
-        let fragment = detached_element(&mut doc, "div", None);
-        doc.set_template_contents(tpl, fragment);
-        assert_eq!(doc.node_by_named_id("inside"), Some(child));
-        assert!(doc.node_by_named_id("deeper").is_some());
+        assert_eq!(doc.parent(contents), None, "the contents hang off no tree");
+        assert_eq!(doc.owner_document(contents), doc.template_contents_owner(root));
+        assert_eq!(doc.owner_document(inside), doc.template_contents_owner(root));
     }
 
     #[test]
     fn moving_a_node_out_of_template_contents_makes_its_id_findable() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let root = doc.root();
-        let tpl = template(&mut doc, root);
-        let span = element_with_id(&mut doc, "span", tpl, Some("moved"));
+        let contents = template(&mut doc, root);
+        let span = element_with_id(&mut doc, "span", contents, Some("moved"));
         assert_eq!(doc.node_by_named_id("moved"), None);
 
         doc.relocate_node(span, root);
         assert_eq!(doc.node_by_named_id("moved"), Some(span));
+        assert_eq!(doc.owner_document(span), root);
 
-        doc.relocate_node(span, tpl);
+        doc.relocate_node(span, contents);
         assert_eq!(doc.node_by_named_id("moved"), None, "and back into the template");
+        assert_eq!(doc.owner_document(span), doc.template_contents_owner(root));
     }
 
     #[test]
@@ -3112,7 +3254,8 @@ mod tests {
         doc.clone_node(p);
         changed(&doc, "clone");
         let template = doc.create_element("template", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
-        Document::set_template_contents(&mut doc, template, template);
+        let fragment = doc.create_document_fragment(Location::default());
+        Document::set_template_contents(&mut doc, template, fragment);
         changed(&doc, "template contents");
         doc.attach_shadow_root(p, ShadowRootInit::new(ShadowRootMode::Open), Location::default())
             .expect("a p takes a shadow root");
@@ -3471,5 +3614,284 @@ mod tests {
         assert_eq!(doc.owner_document(node), copy_inert);
         assert_eq!(doc.owner_document(copy_inert), copy_inert);
         assert!(!doc.inert_documents.contains_key(&copy));
+    }
+
+    #[test]
+    fn a_template_is_made_with_empty_contents_owned_by_the_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        for namespace in [Some(HTML_NAMESPACE), None] {
+            let tpl = doc.create_element("template", namespace, Attributes::new(), Location::default());
+            let contents = doc.template_contents(tpl).expect("contents");
+            assert_eq!(doc.node_type(contents), NodeType::DocumentFragmentNode);
+            assert!(doc.children(contents).is_empty());
+            assert_eq!(doc.parent(contents), None);
+            assert_eq!(doc.owner_document(contents), doc.template_contents_owner(root));
+            assert_eq!(doc.owner_document(tpl), root);
+        }
+        let svg = doc.create_element(
+            "template",
+            Some(crate::node::SVG_NAMESPACE),
+            Attributes::new(),
+            Location::default(),
+        );
+        assert_eq!(doc.template_contents(svg), None, "only an HTML template");
+    }
+
+    #[test]
+    fn a_child_attached_into_contents_belongs_to_the_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        let inert = doc.template_contents_owner(root);
+        let div = element(&mut doc, "div", contents);
+        let span = element(&mut doc, "span", div);
+        let host = element(&mut doc, "div", div);
+        let shadow = shadow_root_of(&mut doc, host);
+        for node in [div, span, host, shadow] {
+            assert_eq!(doc.owner_document(node), inert, "{node:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_templates_contents_belong_to_the_same_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let outer = template(&mut doc, root);
+        let inner = element(&mut doc, "template", outer);
+        let inner_contents = doc.template_contents(inner).unwrap();
+        let inert = doc.template_contents_owner(root);
+        assert_eq!(doc.owner_document(inner), inert);
+        assert_eq!(doc.owner_document(inner_contents), inert);
+        assert_eq!(doc.template_contents_owner(inert), inert);
+    }
+
+    #[test]
+    fn a_template_adopted_into_another_document_takes_its_contents_to_that_ones_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let copy = doc.clone_node(root);
+        let tpl = element(&mut doc, "template", root);
+        let contents = doc.template_contents(tpl).unwrap();
+        let inner = element(&mut doc, "template", contents);
+        let inner_contents = doc.template_contents(inner).unwrap();
+        let p = element(&mut doc, "p", inner_contents);
+
+        doc.attach_node(tpl, copy, None).unwrap();
+        let copy_inert = doc.template_contents_owner(copy);
+        assert_ne!(copy_inert, doc.template_contents_owner(root));
+        assert_eq!(doc.owner_document(tpl), copy);
+        for node in [contents, inner, inner_contents, p] {
+            assert_eq!(doc.owner_document(node), copy_inert, "{node:?}");
+        }
+
+        doc.adopt(tpl, root);
+        let inert = doc.template_contents_owner(root);
+        assert_eq!(doc.owner_document(tpl), root);
+        for node in [contents, inner, inner_contents, p] {
+            assert_eq!(doc.owner_document(node), inert, "{node:?}");
+        }
+    }
+
+    #[test]
+    fn a_copied_documents_templates_get_contents_in_the_copys_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        element_with_id(&mut doc, "p", contents, Some("inside"));
+
+        let copy = doc.clone_node(root);
+        let tpl_copy = doc.children(copy)[0];
+        let contents_copy = doc.template_contents(tpl_copy).unwrap();
+        let p_copy = doc.children(contents_copy)[0];
+        let copy_inert = doc.template_contents_owner(copy);
+        assert_eq!(doc.owner_document(tpl_copy), copy);
+        assert_eq!(doc.owner_document(contents_copy), copy_inert);
+        assert_eq!(doc.owner_document(p_copy), copy_inert);
+        assert_eq!(doc.node_by_named_id_in(copy, "inside"), None, "contents ids stay out");
+    }
+
+    #[test]
+    fn a_shallow_copy_of_a_template_gets_empty_contents_of_its_own() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        element(&mut doc, "p", contents);
+        let tpl = doc.children(root)[0];
+
+        let copy = doc.duplicate_node(tpl);
+        let copy_contents = doc.template_contents(copy).unwrap();
+        assert_ne!(copy_contents, contents);
+        assert!(doc.children(copy_contents).is_empty());
+        assert_eq!(doc.owner_document(copy_contents), doc.template_contents_owner(root));
+    }
+
+    #[test]
+    fn deleting_a_template_deletes_its_contents() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        let p = element(&mut doc, "p", contents);
+        let tpl = doc.children(root)[0];
+
+        doc.delete_node_by_id(tpl);
+        assert!(!doc.contains(contents));
+        assert_eq!(doc.parent(p), None);
+        assert!(!doc.owners.contains_key(&contents));
+    }
+
+    #[test]
+    fn pointing_contents_at_a_shadow_root_drops_the_empty_fragment() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let host = element(&mut doc, "div", root);
+        let shadow = shadow_root_of(&mut doc, host);
+        let tpl = doc.create_element("template", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let contents = doc.template_contents(tpl).unwrap();
+
+        doc.set_template_contents(tpl, shadow);
+        assert_eq!(doc.template_contents(tpl), Some(shadow));
+        assert!(!doc.contains(contents));
+        assert!(!doc.owners.contains_key(&contents));
+    }
+
+    #[test]
+    fn a_fragment_takes_children_and_is_no_ones_child() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let fragment = doc.create_document_fragment(Location::default());
+        assert_eq!(doc.node_type(fragment), NodeType::DocumentFragmentNode);
+        assert_eq!(doc.owner_document(fragment), root);
+        let div = element_with_id(&mut doc, "div", fragment, Some("in"));
+        assert_eq!(doc.tree_root(div), fragment);
+        assert_eq!(doc.node_by_named_id("in"), None);
+        assert_eq!(doc.node_by_named_id_in(fragment, "in"), Some(div));
+    }
+
+    #[test]
+    fn a_template_cannot_be_attached_into_its_own_contents() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        let tpl = doc.children(root)[0];
+        assert_eq!(doc.attach_node(tpl, contents, None), Err(AttachError::Cycle));
+
+        let div = element(&mut doc, "div", contents);
+        assert_eq!(doc.attach_node(tpl, div, None), Err(AttachError::Cycle));
+        assert_eq!(doc.parent(tpl), Some(root));
+        assert_eq!(doc.fragment_host(contents), Some(tpl));
+        let copy = doc.clone_node(contents);
+        assert_eq!(doc.fragment_host(copy), None, "a copied fragment has no host");
+    }
+
+    #[test]
+    fn the_printed_tree_shows_template_contents() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        element(&mut doc, "p", contents);
+        let printed = format!("{doc}");
+        assert!(
+            printed.contains("<template>\n      └─ #document-fragment\n         └─ <p>"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn a_fragment_is_never_attached_and_template_contents_are_never_adopted() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let body = element(&mut doc, "body", root);
+        let fragment = doc.create_document_fragment(Location::default());
+        assert_eq!(doc.attach_node(fragment, body, None), Err(AttachError::Fragment));
+        let contents = template(&mut doc, body);
+        assert_eq!(doc.attach_node(contents, body, None), Err(AttachError::Fragment));
+        assert_eq!(doc.parent(contents), None);
+
+        let inert = doc.template_contents_owner(root);
+        let copy = doc.clone_node(root);
+        doc.adopt(contents, copy);
+        assert_eq!(doc.owner_document(contents), inert, "contents go with their template");
+        doc.adopt(fragment, copy);
+        assert_eq!(
+            doc.owner_document(fragment),
+            copy,
+            "a fragment of no template is adopted"
+        );
+    }
+
+    #[test]
+    fn set_template_contents_moves_the_host_and_a_deleted_contents_drops_the_pointer() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let contents = template(&mut doc, root);
+        let tpl = doc.children(root)[0];
+        element(&mut doc, "p", contents);
+        let other = doc.create_document_fragment(Location::default());
+
+        doc.set_template_contents(tpl, other);
+        assert_eq!(doc.fragment_host(other), Some(tpl));
+        assert_eq!(
+            doc.fragment_host(contents),
+            None,
+            "the old contents are no template's now"
+        );
+        assert!(doc.contains(contents), "kept: they hold a node");
+
+        doc.delete_node_by_id(other);
+        assert_eq!(doc.template_contents(tpl), None);
+        doc.delete_node_by_id(contents);
+        assert_eq!(doc.template_contents(tpl), None);
+    }
+
+    #[test]
+    fn set_template_contents_refuses_a_fragment_holding_the_template_or_another_templates() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let a_contents = template(&mut doc, root);
+        let a = doc.children(root)[0];
+        let fragment = doc.create_document_fragment(Location::default());
+        let b = element(&mut doc, "template", fragment);
+        let b_contents = doc.template_contents(b).unwrap();
+
+        doc.set_template_contents(b, fragment);
+        assert_eq!(doc.template_contents(b), Some(b_contents), "the fragment holds b");
+        doc.set_template_contents(b, a_contents);
+        assert_eq!(doc.template_contents(b), Some(b_contents), "a's contents stay a's");
+        assert_eq!(doc.fragment_host(a_contents), Some(a));
+    }
+
+    #[test]
+    fn replacement_contents_belong_to_the_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let tpl = element(&mut doc, "template", root);
+        let fragment = doc.create_document_fragment(Location::default());
+        let p = element(&mut doc, "p", fragment);
+        assert_eq!(doc.owner_document(p), root);
+
+        doc.set_template_contents(tpl, fragment);
+        let inert = doc.template_contents_owner(root);
+        assert_eq!(doc.owner_document(fragment), inert);
+        assert_eq!(doc.owner_document(p), inert);
+    }
+
+    #[test]
+    fn deleting_a_copied_document_moves_its_templates_contents_to_the_main_inert_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let main_inert = doc.template_contents_owner(root);
+        let copy = doc.clone_node(root);
+        let tpl = element(&mut doc, "template", copy);
+        let contents = doc.template_contents(tpl).unwrap();
+        let p = element(&mut doc, "p", contents);
+        let copy_inert = doc.template_contents_owner(copy);
+        assert_ne!(copy_inert, main_inert);
+
+        doc.detach_node(tpl);
+        doc.delete_node_by_id(copy);
+        assert_eq!(doc.owner_document(tpl), root);
+        assert_eq!(doc.owner_document(contents), main_inert);
+        assert_eq!(doc.owner_document(p), main_inert);
     }
 }
