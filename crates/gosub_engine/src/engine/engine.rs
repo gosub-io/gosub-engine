@@ -4986,6 +4986,77 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A scroll the frame drawn allows, past the end of the page a render already posted to the
+    /// busy document thread makes: the tab worker ends where the document half put the page,
+    /// so the offset it saves, and the next scroll it starts from, are the page's.
+    #[tokio::test]
+    async fn a_scroll_the_document_thread_clamps_moves_the_tab_worker_too() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+        const HELD: &str = "clamped-scroll";
+        let _open = test_gate::OpenOnDrop(HELD);
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        let screen = |width| TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width,
+            height: 600,
+        };
+        tab.send(screen(300)).await.expect("viewport");
+        load_html(&tab, &mut events, &"word ".repeat(3000)).await;
+        assert!(redrawn(&mut events, tab.tab_id).await);
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+
+        // Wider, so shorter. The new screen goes to the thread behind a first hold and a second
+        // hold goes behind it: once the screen is answered the render it asks for is posted
+        // behind the second, and the scroll after the render, which the frame drawn at 300
+        // still has room for.
+        const RENDER: &str = "clamped-scroll-render";
+        let _render = test_gate::OpenOnDrop(RENDER);
+        hold_document_thread(&tab, HELD).await;
+        tab.send(screen(1600)).await.expect("viewport");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tab.send(TabCommand::HoldDocumentThreadForTest(RENDER))
+            .await
+            .expect("hold");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(HELD);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while test_gate::waiting(RENDER) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the document thread did not reach the second hold");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tab.send(TabCommand::SetScroll { x: 0, y: 1800 }).await.expect("scroll");
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(RENDER);
+
+        // everything posted before this has run and been answered once the thread waits here
+        const DRAINED: &str = "clamped-scroll-drained";
+        let _drained = test_gate::OpenOnDrop(DRAINED);
+        hold_document_thread(&tab, DRAINED).await;
+        test_gate::open(DRAINED);
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+
+        // leaving the page saves where the tab worker has it
+        load_html(&tab, &mut events, "<p>next</p>").await;
+        let saved = tab
+            .history()
+            .entry(crate::tab::history::HistoryEntryId(0))
+            .map(|e| e.scroll)
+            .expect("the first entry");
+        assert!(saved.1 > 0 && saved.1 < 1800, "{saved:?}");
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A fragment navigation on a page whose document is on its thread scrolls to the target in
     /// the frame the thread handed over.
     #[tokio::test]

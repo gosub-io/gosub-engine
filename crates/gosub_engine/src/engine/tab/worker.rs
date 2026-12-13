@@ -2499,6 +2499,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             self.runtime.dirty |= notes.dirty;
             self.runtime.render_now |= notes.render_now;
+            if notes.scroll_moved {
+                // the document half clamped a scroll to a page shorter than the frame drawn;
+                // a wheel answered with it scrolls on from there
+                let (x, y) = self.context.scroll_xy();
+                self.scroll_x = x.round() as i32;
+                self.scroll_y = y.round() as i32;
+                self.scroll.reset(x, y);
+                self.scroll_anim_last = None;
+                self.runtime.dirty = true;
+            }
             for wheel in notes.wheel {
                 let _ = self.wheel_scrolls_page(wheel);
             }

@@ -219,6 +219,9 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// Current scroll offset in CSS pixels.
     scroll_x: f64,
     scroll_y: f64,
+    /// Bumped by each scroll this half makes: an answer of the document half on its thread
+    /// about the scroll applies only if none came after the call it answers.
+    scroll_moves: u64,
     /// True when only the scroll offset changed (no full re-layout needed).
     scroll_dirty: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
@@ -500,6 +503,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             timing_scope: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            scroll_moves: 0,
             scroll_dirty: false,
             raster_dirty: false,
             cache_dpr: None,
@@ -1398,15 +1402,32 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         self.scroll_x = x;
         self.scroll_y = y;
+        self.scroll_moves += 1;
         self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
         if self.tile_budget().needs_rerender(self.page_view(), self.page_size()) {
             self.raster_dirty = true;
         }
-        // The document half renders its next window around it, and hit-tests against it.
+        // The document half renders its next window around it, and hit-tests against it. On
+        // its thread it may hold a shorter page than the frame here (a render posted before
+        // this): it clamps to that, and the tab takes where it put the page.
         if self.page_shown() {
-            self.page_do(move |page| page.set_scroll(x, y));
+            let moves = self.scroll_moves;
+            self.page_task_then(
+                move |page| {
+                    page.set_scroll(x, y);
+                    page.scroll_xy()
+                },
+                move |ctx, accepted| {
+                    if ctx.scroll_moves == moves && accepted != (ctx.scroll_x, ctx.scroll_y) {
+                        (ctx.scroll_x, ctx.scroll_y) = accepted;
+                        ctx.scroll_moves += 1;
+                        ctx.scroll_dirty = true;
+                        ctx.page_notes.scroll_moved = true;
+                    }
+                },
+            );
         }
     }
 
@@ -1445,6 +1466,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page_do(DocumentState::reset_scroll);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.scroll_moves += 1;
     }
 
     #[inline]
@@ -1598,6 +1620,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if shown {
             self.local_fallback = true;
             self.handovers += 1;
+            // the page is where the tab has it now, whatever a scroll posted before answers
+            self.scroll_moves += 1;
         }
     }
 
@@ -3815,6 +3839,9 @@ pub(crate) struct PageNotes {
     pub wheel: Vec<PageWheel>,
     /// The document's diagnostics came in ([`BrowsingContext::page_diagnostics`]).
     pub diagnostics: bool,
+    /// The scroll moved to where the document half put the page
+    /// ([`BrowsingContext::scroll_xy`]).
+    pub scroll_moved: bool,
 }
 
 /// A wheel turn offered to the page ([`BrowsingContext::page_wheel`]), in page pixels, as the
@@ -7857,6 +7884,122 @@ mod tests {
             assert_eq!(ctx.scene_epoch(), before + 1, "nothing new rendered");
             assert_eq!(ctx.take_page_notes(), PageNotes::default());
             assert!(!ctx.page_replies_due());
+        }
+
+        /// Where the document half has the page scrolled to, once all that was posted is
+        /// answered.
+        async fn page_scroll(ctx: &mut Ctx) -> (f64, f64) {
+            let seen = Arc::new(parking_lot::Mutex::new(None));
+            let into = Arc::clone(&seen);
+            ctx.page_task_then(|page| page.scroll_xy(), move |_, xy| *into.lock() = Some(xy));
+            settle(ctx).await;
+            let xy = seen.lock().take();
+            xy.expect("answered")
+        }
+
+        /// A scroll the frame held allows, past the end of the page a render posted before it
+        /// makes: the document half clamps it to that page, and the tab half and the tab worker
+        /// take where it put the page, so both draw and hit-test at the same offset.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_past_a_page_a_posted_render_shortens_ends_where_the_document_half_put_it() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            let thread = script_thread();
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let tall = ctx.page_height();
+            assert!(tall > 3000.0, "narrow: {tall}");
+            ctx.take_page_notes();
+
+            // wider, so shorter; its render is posted, its frame not back
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            assert_eq!(ctx.scroll_xy(), (0.0, 1800.0), "allowed by the frame held");
+            settle(&mut ctx).await;
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let short = ctx.page_height();
+            assert!(short < 1800.0 + 600.0, "the wide page is shorter: {short}");
+            let there = page_scroll(&mut ctx).await;
+            assert!(there.1 < 1800.0, "clamped there: {there:?}");
+            assert_eq!(ctx.scroll_xy(), there, "the tab half took it");
+            assert!(ctx.take_page_notes().scroll_moved, "the tab worker is told");
+        }
+
+        /// A scroll of the tab after the one the document half clamped is newer than its
+        /// answer: it stays.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_later_scroll_of_the_tab_wins_over_the_document_halfs_clamp() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            ctx.set_scroll(0.0, 100.0);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 100.0));
+            assert!(!ctx.take_page_notes().scroll_moved);
+        }
+
+        /// A page left for another (its scroll reset) after a scroll the document half clamped
+        /// is at the top: the clamp answers a scroll the reset is newer than.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_reset_after_a_clamped_scroll_stays_at_the_top() {
+            let words = "word ".repeat(3000);
+            let mut ctx = context(&words);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 600,
+            });
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 600,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 1800.0);
+            ctx.reset_scroll();
+            settle(&mut ctx).await;
+            assert_eq!(ctx.scroll_xy(), (0.0, 0.0));
+            assert!(!ctx.take_page_notes().scroll_moved);
         }
 
         /// A scroll over the frame held is shown at once; the render it may ask for follows.
