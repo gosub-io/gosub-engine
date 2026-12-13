@@ -4793,6 +4793,123 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The threads noted under `names` (`script::test_gate::note_thread`), once all are.
+    async fn noted_threads(names: &[&str]) -> Vec<crate::engine::script::test_gate::Noted> {
+        use crate::engine::script::test_gate;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let noted: Option<Vec<_>> = names.iter().map(|name| test_gate::thread_of(name)).collect();
+                if let Some(noted) = noted {
+                    return noted;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not all of {names:?} were noted"))
+    }
+
+    /// A document parsed here is held after the parse by the thread that parsed it, and a
+    /// script sent to the page later runs there too: one thread, the document's script thread,
+    /// not the tab worker's. The next document gets a thread of its own.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_document_is_held_and_scripted_on_the_thread_that_parsed_it() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>console.log('thread:held-parse')</script><p>x</p>",
+        )
+        .await;
+        tab.send(TabCommand::ExecuteScript {
+            source: "console.log('thread:held-script')".into(),
+        })
+        .await
+        .expect("script");
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: "held-document",
+            script: "held-tab-script",
+        })
+        .await
+        .expect("note");
+        let noted = noted_threads(&["held-parse", "held-script", "held-document", "held-tab-script"]).await;
+        assert!(noted.iter().all(|thread| thread == &noted[0]), "{noted:?}");
+        assert_eq!(noted[0].1.as_deref(), Some("gosub-script"));
+
+        load_html(
+            &tab,
+            &mut events,
+            "<script>console.log('thread:held-parse-next')</script>",
+        )
+        .await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: "held-document-next",
+            script: "held-tab-script-next",
+        })
+        .await
+        .expect("note");
+        let next = noted_threads(&["held-parse-next", "held-document-next", "held-tab-script-next"]).await;
+        assert!(next.iter().all(|thread| thread == &next[0]), "{next:?}");
+        assert_ne!(next[0].0, noted[0].0, "a thread of its own");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page whose parse runs no script lives on a thread of its own all the same, the tab's
+    /// script thread for it, and the next document on another. When the tab may run scripts
+    /// (a `js` build, JavaScript on in the zone), the first one sent to the page runs on that
+    /// thread too instead of starting one; otherwise it runs nowhere.
+    async fn document_without_scripts_threads(javascript_enabled: bool, prefix: &str) {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        let name = |what: &str| -> &'static str { format!("{prefix}-{what}").leak() };
+        let (mut engine, mut events, tab) = script_tab(javascript_enabled).await;
+        load_html(&tab, &mut events, "<p>x</p>").await;
+        let script = name("script");
+        script_answer(&tab, &mut events, &format!("console.log('thread:{script}')")).await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: name("document"),
+            script: name("tab-script"),
+        })
+        .await
+        .expect("note");
+        let noted = noted_threads(&[name("document"), name("tab-script")]).await;
+        assert_eq!(noted[0], noted[1]);
+        assert_eq!(noted[0].1.as_deref(), Some("gosub-script"));
+        if cfg!(feature = "js") && javascript_enabled {
+            assert_eq!(test_gate::thread_of(script).as_ref(), Some(&noted[0]));
+        } else {
+            assert_eq!(test_gate::thread_of(script), None);
+        }
+
+        load_html(&tab, &mut events, "<p>y</p>").await;
+        tab.send(TabCommand::NoteThreadsForTest {
+            document: name("document-next"),
+            script: name("tab-script-next"),
+        })
+        .await
+        .expect("note");
+        let next = noted_threads(&[name("document-next"), name("tab-script-next")]).await;
+        assert_eq!(next[0], next[1]);
+        assert_ne!(next[0].0, noted[0].0, "a thread of its own");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_document_without_scripts_keeps_its_thread_for_a_later_script() {
+        document_without_scripts_threads(true, "own").await;
+    }
+
+    #[tokio::test]
+    async fn a_document_in_a_zone_without_javascript_lives_on_its_own_thread() {
+        document_without_scripts_threads(false, "own-off").await;
+    }
+
     /// The document of a page parsed here lives on its own thread once the page has loaded, and
     /// a call into it that panics there ends the tab as a panic of the worker does: TabCrashed
     /// with what it said, the tab's identity dropped, its handle closed.

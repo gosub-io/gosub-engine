@@ -1879,6 +1879,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             #[cfg(test)]
+            TabCommand::NoteThreadsForTest { document, script } => {
+                self.context.note_page_thread_for_test(document);
+                if let Some(thread) = &self.script {
+                    let _ = thread.run_task(Box::new(move |_| crate::engine::script::test_gate::note_thread(script)));
+                }
+                ControlFlow::Continue
+            }
+            #[cfg(test)]
             TabCommand::HoldDocumentThreadForTest(gate) => {
                 if self.context.page_on_thread() {
                     self.context.hold_page_for_test(gate);

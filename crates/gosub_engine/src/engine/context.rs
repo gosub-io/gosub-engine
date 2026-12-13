@@ -1201,6 +1201,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page_do(move |_| crate::engine::script::test_gate::pass(&format!("gate:{gate}")));
     }
 
+    /// Note the thread the document half runs on under `name` (`script::test_gate`).
+    #[cfg(test)]
+    pub(crate) fn note_page_thread_for_test(&mut self, name: &'static str) {
+        self.page_do(move |_| crate::engine::script::test_gate::note_thread(name));
+    }
+
     /// Panic in a call into the document half, where it is, saying which thread that is.
     #[cfg(test)]
     pub(crate) fn crash_page_for_test(&mut self) {

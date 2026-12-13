@@ -349,6 +349,13 @@ pub enum TabCommand {
     /// panics there does.
     #[cfg(test)]
     EndDocumentThreadForTest,
+    /// Test-only: note the thread the document half runs on under `document`, and the tab's
+    /// script thread under `script` (`script::test_gate::thread_of`).
+    #[cfg(test)]
+    NoteThreadsForTest {
+        document: &'static str,
+        script: &'static str,
+    },
     /// Test-only: hold the document's thread at this gate (`script::test_gate`) until the test
     /// opens it; with a call whose answer the tab waits for when the document half is there.
     #[cfg(test)]
