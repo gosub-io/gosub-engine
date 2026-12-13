@@ -994,10 +994,20 @@ FILE html/dom/elements/the-innertext-and-outertext-properties/getter.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-domnoderemoved-crash.html
 HARNESS html/dom/elements/the-innertext-and-outertext-properties/innertext-domnoderemoved-crash.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: innerText not supported on SVG elements
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: innerText not supported on SVG elements, detached
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: innerText not supported on MathML elements
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: innerText not supported on MathML elements, detached
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: Assigning the empty string
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: Assigning the empty string, detached
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: Assigning null
+PASS html/dom/elements/the-innertext-and-outertext-properties/innertext-setter.html :: Assigning null, detached
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-whitespace-pre-line.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/innertext-with-white-spaces.html
 HARNESS html/dom/elements/the-innertext-and-outertext-properties/innertext-with-white-spaces.html
 FILE html/dom/elements/the-innertext-and-outertext-properties/outertext-setter.html
+PASS html/dom/elements/the-innertext-and-outertext-properties/outertext-setter.html :: outerText not supported on SVG elements
+PASS html/dom/elements/the-innertext-and-outertext-properties/outertext-setter.html :: outerText not supported on MathML elements
 FILE html/dom/historical.html
 PASS html/dom/historical.html :: HTMLAppletElement is no more
 PASS html/dom/historical.html :: document cannot find applet
@@ -1021,6 +1031,7 @@ FILE html/dom/partial-updates/tentative/fragment/sanitize-nested.html
 PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom element constructor
 PASS html/dom/partial-updates/tentative/fragment/sanitize-nested.html :: Custom div constructor
 FILE html/dom/partial-updates/tentative/fragment/sanitize-regular.html
+PASS html/dom/partial-updates/tentative/fragment/sanitize-regular.html :: The sanitize attribute does not sanitize contents of regular templates or templates with non-existent targets
 FILE html/dom/partial-updates/tentative/fragment/sanitize-template-element.html
 FILE html/dom/partial-updates/tentative/fragment/sanitize-unsafe.html
 FILE html/dom/partial-updates/tentative/fragment/src-buffered.sub.html
@@ -1045,6 +1056,7 @@ FILE html/dom/partial-updates/tentative/stream-append-with-template-for.html
 FILE html/dom/partial-updates/tentative/template-for-case-sensitive-dom-inserted.html
 FILE html/dom/partial-updates/tentative/template-for-case-sensitive.html
 FILE html/dom/partial-updates/tentative/template-for-empty.html
+PASS html/dom/partial-updates/tentative/template-for-empty.html :: A template with an empty for attribute is ignored and attached to the DOM
 FILE html/dom/reflection-embedded.html
 PASS html/dom/reflection-embedded.html :: picture.className (<picture class>): typeof IDL attribute
 PASS html/dom/reflection-embedded.html :: picture.className (<picture class>): IDL get with DOM attribute unset

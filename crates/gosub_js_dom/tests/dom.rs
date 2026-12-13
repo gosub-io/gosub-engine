@@ -611,6 +611,15 @@ impl gosub_js_dom::DomTree for Counting {
     fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
         self.inner_mut().replace_all_with_text(parent, data);
     }
+    fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]) {
+        self.inner_mut().replace_all(parent, nodes);
+    }
+    fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {
+        self.inner_mut().parse_fragment(context, markup)
+    }
+    fn serialize(&self, id: NodeId) -> String {
+        self.inner().serialize(id)
+    }
     fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
         self.inner().get_attribute(id, name)
     }

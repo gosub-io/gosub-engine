@@ -336,6 +336,14 @@ pub fn pre_remove<C: HasDocument>(
 /// "String replace all" (DOM 4.2.3): `parent`'s children are taken out, and a text node with
 /// `data` goes in unless `data` is empty.
 pub fn replace_all_with_text<C: HasDocument>(doc: &mut C::Document, parent: NodeId, data: &str) {
+    let text = (!data.is_empty()).then(|| doc.create_text(data, Location::default()));
+    replace_all::<C>(doc, parent, text.as_slice());
+}
+
+/// "Replace all" (DOM 4.2.3): `parent`'s children are taken out, and `nodes` go in, in order.
+/// The nodes are new ones, not in the tree, that an element or fragment may hold: nothing is
+/// checked.
+pub fn replace_all<C: HasDocument>(doc: &mut C::Document, parent: NodeId, nodes: &[NodeId]) {
     let children = doc.children(parent).to_vec();
     // DOM 4.2.3 removes them in tree order. That order shows only under a select: a removed
     // option runs the selectedness steps on the select it leaves, which read the options still
@@ -351,10 +359,9 @@ pub fn replace_all_with_text<C: HasDocument>(doc: &mut C::Document, parent: Node
             doc.detach(child);
         }
     }
-    if !data.is_empty() {
-        let text = doc.create_text(data, Location::default());
-        // a new text node under an element or fragment: nothing to refuse
-        let _ = doc.attach(text, parent, None);
+    for &node in nodes {
+        // a new node under an element or fragment: nothing to refuse
+        let _ = doc.attach(node, parent, None);
     }
 }
 
