@@ -1515,6 +1515,7 @@ fn query_selector_in_quirks_mode_and_in_a_detached_subtree() {
         &[
             &format!("({IDS})(document.querySelectorAll('.X')) === 'a B'"),
             "document.querySelector('#b').id === 'B' && document.querySelector('.y').id === 'a'",
+            "document.querySelector('\\uFEFFp') === null && document.querySelector('p').id === 'B'",
             "const d = document.createElement('div'), s = document.createElement('span'), p = document.createElement('p'); \
              d.appendChild(s); s.appendChild(p); true",
             // the root's own ancestors and the root itself count for matching

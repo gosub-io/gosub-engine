@@ -293,6 +293,12 @@ impl<'stream> Tokenizer<'stream> {
         }
     }
 
+    /// Reads a leading U+FEFF as the text it is. A string that was never bytes has no byte order
+    /// mark: only decoding takes one off (css-syntax-3 §3.2).
+    pub(crate) fn keep_leading_bom(&mut self) {
+        self.bom_checked = true;
+    }
+
     /// Returns the current location (line/col) of the tokenizer
     #[must_use]
     pub fn current_location(&self) -> Location {

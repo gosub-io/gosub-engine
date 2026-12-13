@@ -230,6 +230,7 @@ pub fn parse_selector_list(text: &str) -> Option<stylesheet::CssSelector> {
 
     let mut stream = ByteStream::from_str(text, Encoding::UTF8);
     let mut parser = Css3::new(&mut stream, ParserConfig::default(), CssOrigin::Author, "selector");
+    parser.tokenizer.keep_leading_bom();
     parser.consume_whitespace_comments();
     let list = parser.parse_selector_list().ok()?;
     parser.consume_whitespace_comments();
@@ -312,6 +313,14 @@ mod tests {
         for text in ["", " ", "p {}", "p)", "<p>", "p, {}"] {
             assert_eq!(parse_selector_list(text), None, "{text:?}");
         }
+    }
+
+    /// A U+FEFF at the start of a selector string is part of the type name, not a byte order
+    /// mark to drop.
+    #[test]
+    fn a_selector_string_keeps_a_leading_feff() {
+        let with_feff = parse_selector_list("\u{FEFF}p").expect("valid");
+        assert_ne!(Some(with_feff), parse_selector_list("p"));
     }
 
     #[test]
