@@ -90,10 +90,9 @@ fn the_search_stops_at_template_contents() {
     doc.attach(form, root, None).unwrap();
     let template = doc.create_element("template", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
     doc.attach(template, form, None).unwrap();
-    // How the parser stores template contents: as the template's own children.
-    doc.set_template_contents(template, template);
+    let contents = doc.template_contents(template).unwrap();
     let div = doc.create_element("div", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
-    doc.attach(div, template, None).unwrap();
+    doc.attach(div, contents, None).unwrap();
 
     let mut stream = ByteStream::from_str("<form><input>", Encoding::UTF8);
     Html5Parser::<Config>::parse_fragment(&mut stream, &mut doc, div, None, Location::default()).unwrap();

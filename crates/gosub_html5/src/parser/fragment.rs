@@ -86,12 +86,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 parser.form_element = Some(id);
                 break;
             }
-            // Template contents are a fragment of their own in the spec, so the chain ends there.
-            // Here they are the template's children, which `parent` would walk straight out of.
-            cur_id = parser
-                .document
-                .parent(id)
-                .filter(|&parent| parser.document.template_contents(parent) != Some(parent));
+            cur_id = parser.document.parent(id);
         }
 
         // 13. / 14.
