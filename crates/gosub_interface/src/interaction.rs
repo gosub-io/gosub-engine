@@ -36,6 +36,16 @@ pub struct InteractionState {
 }
 
 impl InteractionState {
+    /// The focused node as a snapshot of this state gives it, without making one.
+    pub fn focused_node_in<C: HasDocument>(&self, doc: &C::Document) -> Option<NodeId> {
+        self.focus.filter(|&id| is_connected::<C>(doc, id))
+    }
+
+    /// The open dropdown as a snapshot of this state gives it, without making one.
+    pub fn open_select_in<C: HasDocument>(&self, doc: &C::Document) -> Option<OpenSelect> {
+        self.open_select.filter(|open| is_connected::<C>(doc, open.select))
+    }
+
     /// `None` reverts to the markup value.
     pub fn set_edit(&mut self, id: NodeId, state: Option<ControlEditState>) {
         set_or_remove(&mut self.edits, id, state);
@@ -114,8 +124,7 @@ impl InteractionSnapshot {
     /// and the open dropdown when their node is not in the document.
     pub fn new<C: HasDocument>(state: &InteractionState, doc: &C::Document) -> Self {
         let live = |id: &NodeId| doc.contains(*id);
-        let connected = |id: &NodeId| is_connected::<C>(doc, *id);
-        let focus = state.focus.filter(connected);
+        let focus = state.focused_node_in::<C>(doc);
         Self {
             hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(live)),
             focus,
@@ -132,7 +141,7 @@ impl InteractionSnapshot {
                 .map(|(&select, &option)| (select, option))
                 .collect(),
             sizes: live_entries(&state.sizes, live),
-            open_select: state.open_select.filter(|o| connected(&o.select)),
+            open_select: state.open_select_in::<C>(doc),
         }
     }
 

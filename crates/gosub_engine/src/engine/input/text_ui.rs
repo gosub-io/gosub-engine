@@ -460,15 +460,24 @@ impl PageInput {
         std::mem::take(&mut self.paste_requested)
     }
 
+    /// The cursor a drag in progress keeps wherever the pointer goes: resize arrows while a
+    /// textarea is resized, the I-beam while text is selected.
+    pub fn drag_cursor(&self) -> Option<CursorShape> {
+        if self.drag_resize.is_some() {
+            return Some(CursorShape::Resize);
+        }
+        if self.drag_select.is_some() {
+            return Some(CursorShape::Text);
+        }
+        None
+    }
+
     /// What the mouse cursor should be at a viewport point: I-beam over editable text (but not
     /// its scrollbar), resize arrows over a textarea's grip, a pointing hand over links, default
     /// elsewhere. An active drag keeps its cursor even when the pointer strays off the control.
     pub fn cursor_at<H: InputHost>(&self, host: &H, vp_x: f64, vp_y: f64) -> CursorShape {
-        if self.drag_resize.is_some() {
-            return CursorShape::Resize;
-        }
-        if self.drag_select.is_some() {
-            return CursorShape::Text;
+        if let Some(cursor) = self.drag_cursor() {
+            return cursor;
         }
         let Some(doc) = host.document() else {
             // A remotely rendered page: no document here, but the hover just

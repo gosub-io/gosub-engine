@@ -137,8 +137,8 @@ fn border_box(ctx: &Ctx, node: NodeId) -> gosub_render_pipeline::common::geo::Re
 /// A left click at viewport `(x, y)`, through the input layer's steps one by one.
 fn click_at(ctx: &mut Ctx, x: f64, y: f64) {
     ctx.update_hover(x, y);
-    ctx.page_mut().focus_at(x, y);
-    ctx.page_mut().activate_at(x, y);
+    ctx.run_on_page(|page| page.focus_at(x, y));
+    ctx.run_on_page(|page| page.activate_at(x, y));
     ctx.end_drag();
     render(ctx);
 }
@@ -155,11 +155,11 @@ fn key(ctx: &mut Ctx, k: &str) {
 /// A key with Ctrl (`ctrl`) and/or Shift held.
 fn chord(ctx: &mut Ctx, k: &str, ctrl: bool, shift: bool) {
     if k == "Tab" {
-        ctx.page_mut().focus_step(shift);
+        ctx.run_on_page(|page| page.focus_step(shift));
     } else if k == "ShiftTab" {
-        ctx.page_mut().focus_step(true);
+        ctx.run_on_page(|page| page.focus_step(true));
     } else {
-        ctx.page_mut().edit_key(k, ctrl, false, shift);
+        ctx.run_on_page(|page| page.edit_key(k, ctrl, false, shift));
     }
     render(ctx);
 }
@@ -1398,7 +1398,7 @@ fn autofocus_focuses_the_first_candidate_in_tree_order_once() {
     assert_eq!(ctx.focused_node(), Some(by_id(&ctx, "b")));
     // Processed: a later flush leaves focus where the user put it.
     let a = by_id(&ctx, "a");
-    ctx.page_mut().set_focus(Some(a), true);
+    ctx.run_on_page(|page| page.set_focus(Some(a), true));
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1440,7 +1440,7 @@ fn autofocus_yields_to_a_fragment_that_indicates_an_element() {
 fn autofocus_yields_to_focus_already_moved() {
     let mut ctx = page(r#"<input id="a"><input id="b" autofocus>"#);
     let a = by_id(&ctx, "a");
-    ctx.page_mut().set_focus(Some(a), true);
+    ctx.run_on_page(|page| page.set_focus(Some(a), true));
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1572,7 +1572,7 @@ fn a_blur_while_the_focused_control_is_out_of_the_document_sticks() {
     let body = doc(&ctx).parent(w).expect("in the body");
 
     edit_document(&mut ctx, |doc| doc.detach(w));
-    ctx.page_mut().set_focus(None, false);
+    ctx.run_on_page(|page| page.set_focus(None, false));
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
 
     assert_eq!(focused_id(&ctx), None);
@@ -3262,4 +3262,103 @@ fn nothing_is_hit_before_the_first_render() {
         Some("http://test.local/l"),
         "the same point after the render"
     );
+}
+
+// ── what the tab half answers without the document half ─────────────────────
+
+/// Focus, editability, the layout viewport and whether the page needs a render come from what
+/// the document half said of itself after the last call into it: a change made behind the tab
+/// half's back shows only once the next call brings it.
+#[test]
+fn the_tab_half_answers_from_what_the_document_half_said_last() {
+    let mut ctx = page(r#"<input id="f">"#);
+    click(&mut ctx, "f");
+    let field = by_id(&ctx, "f");
+    assert_eq!(ctx.focused_node(), Some(field));
+    assert!(ctx.focused_editable());
+    assert!(!ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 800);
+
+    ctx.page_mut().set_focus(None, false);
+    ctx.page_mut().set_viewport(Viewport::new(0, 0, 640, 480));
+    assert_eq!(ctx.focused_node(), Some(field), "not asked again");
+    assert!(ctx.focused_editable());
+    assert!(!ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 800);
+
+    ctx.end_drag();
+    assert_eq!(ctx.focused_node(), None);
+    assert!(!ctx.focused_editable());
+    assert!(ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 640);
+}
+
+/// A textarea resize is in progress for the tab half from the press on its grip until the
+/// drag ends.
+#[test]
+fn a_textarea_resize_is_seen_from_the_press_to_the_end_of_the_drag() {
+    let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
+    let b = border_box(&ctx, by_id(&ctx, "ta"));
+    let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+    assert!(!ctx.is_resizing());
+    ctx.run_on_page(|page| page.activate_at(gx, gy));
+    assert!(ctx.is_resizing());
+    ctx.end_drag();
+    assert!(!ctx.is_resizing());
+}
+
+/// A wheel goes to the document half only over a box the last frame says may take it: an
+/// overflowing textarea takes it, one with room to spare does not, and over anything else the
+/// document half is not asked at all (here it is scrolled, behind the tab half's back, to where
+/// the overflowing textarea would be under the point).
+#[test]
+fn a_wheel_is_offered_to_the_page_only_over_a_box_that_may_take_it() {
+    let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+    let mut ctx = page(&format!(
+        r#"<p id="p" style="height:100px;margin:0">text</p>
+           <textarea id="ta" rows="4" cols="20">{}</textarea>
+           <textarea id="short" rows="4" cols="20">one</textarea>
+           <div style="height:2000px"></div>"#,
+        lines.join("\n")
+    ));
+    let ta = by_id(&ctx, "ta");
+    let scroll = |ctx: &Ctx| ix(ctx).control_edit_state(ta).map(|s| s.scroll);
+    let (tx, ty) = center(&ctx, ta);
+    assert!(ctx.area_scroll(tx, ty, 120.0), "an overflowing textarea");
+    let taken = scroll(&ctx);
+    assert_eq!(taken, Some(3));
+
+    let (sx, sy) = center(&ctx, by_id(&ctx, "short"));
+    assert!(!ctx.area_scroll(sx, sy, 120.0), "a textarea with room to spare");
+
+    // In the paragraph, straight above the textarea.
+    let (px, py) = (tx, center(&ctx, by_id(&ctx, "p")).1);
+    ctx.page_mut().set_scroll(0.0, ty - py);
+    assert!(!ctx.area_scroll(px, py, -120.0));
+    assert!(!ctx.popup_scroll(px, py, -120.0));
+    assert_eq!(scroll(&ctx), taken, "the document half was not asked");
+}
+
+/// A wheel over an open dropdown's list scrolls the list.
+#[test]
+fn a_wheel_over_an_open_dropdown_goes_to_it() {
+    let mut ctx = page(SELECT);
+    click(&mut ctx, "s");
+    let popup = {
+        let ll = ctx
+            .page()
+            .active_layer_list()
+            .unwrap_or_else(|| unreachable!("rendered"));
+        let popup = ll
+            .layout_tree
+            .popup
+            .unwrap_or_else(|| unreachable!("the dropdown is open"));
+        ll.layout_tree
+            .get_node_by_id(popup)
+            .map(|el| el.box_model.content_box)
+            .unwrap_or_else(|| unreachable!())
+    };
+    let (x, y) = (popup.x + 20.0, popup.y + popup.height / 2.0);
+    assert!(ctx.popup_scroll(x, y, 120.0));
+    assert!(!ctx.area_scroll(x, y, 120.0));
 }
