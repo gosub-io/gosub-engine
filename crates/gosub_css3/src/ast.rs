@@ -405,7 +405,8 @@ fn pseudo_element_name(element: &CssSelectorPart) -> &str {
 /// Whether `part` may follow the pseudo-element `element` in a compound (Selectors L4 §3.6.3,
 /// css-pseudo-4 §5).
 ///
-/// Another pseudo-element always may. After an element-backed one (`::part()`,
+/// Another pseudo-element may after `::slotted()` and an element-backed one, and otherwise only
+/// as one of the defined pairs of [`is_sub_pseudo_element`]. After an element-backed one (`::part()`,
 /// `::file-selector-button`, `::details-content`) any pseudo-class may, `:not()`, `:is()` and
 /// `:where()` of anything included. After any other one only a user-action pseudo-class, a
 /// pseudo-class the pseudo-element defines for itself, and `:not()`, `:is()` and `:where()` of
@@ -434,10 +435,21 @@ fn may_follow_pseudo_element(element: &CssSelectorPart, part: &CssSelectorPart) 
         );
     }
     let own = own_pseudo_classes(name);
-    match part {
-        CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_) => true,
+    match (element, part) {
+        (CssSelectorPart::Slotted(_), CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_)) => true,
+        (_, CssSelectorPart::PseudoElement(next)) => is_sub_pseudo_element(name, next),
+        (_, CssSelectorPart::Slotted(_)) => false,
         _ => is_state_after_pseudo_element(part, own),
     }
+}
+
+/// Whether `::name::next` is a pseudo-element a spec defines on another one: `::marker` of
+/// `::before` and `::after` (css-pseudo-4 §4.2), `::scroll-marker` of `::column`
+/// (css-overflow-5). Any other pair, `::before::before` too, is invalid.
+fn is_sub_pseudo_element(name: &str, next: &str) -> bool {
+    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    ((is(name, "before") || is(name, "after")) && is(next, "marker"))
+        || (is(name, "column") && is(next, "scroll-marker"))
 }
 
 /// The pseudo-classes the pseudo-element `name` defines for itself.
@@ -1216,24 +1228,27 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             prelude,
             block: Some(block),
         } if name.eq_ignore_ascii_case("supports") => {
-            sheet.selectors.namespaces_open = false;
-            // A supports condition asks about the engine, never the device, so it can be
-            // settled here: a false block contributes no sheet.rules at all, and a true one
-            // flattens away exactly like `@layer`.
-            let holds = match prelude.as_deref() {
-                Some(CssNode {
-                    node_type: NodeType::Raw { value },
-                    ..
-                }) => SupportsCondition::parse(value).matches(),
-                // No prelude at all is not a valid `@supports`; drop the block.
-                _ => false,
-            };
-            if holds {
-                if let NodeType::Block { children } = block.node_type {
-                    collect_rules(sheet, children, media, layer);
+            let condition = prelude.as_deref().and_then(|prelude| match &prelude.node_type {
+                NodeType::Raw { value } if !value.trim().is_empty() => Some(value),
+                _ => None,
+            });
+            match condition {
+                // No condition is not a valid `@supports`: the block is dropped, and being
+                // invalid, it leaves the `@namespace` window open.
+                None => false,
+                Some(condition) => {
+                    sheet.selectors.namespaces_open = false;
+                    // A supports condition asks about the engine, never the device, so it can be
+                    // settled here: a false block contributes no sheet.rules at all, and a true
+                    // one flattens away exactly like `@layer`.
+                    if SupportsCondition::parse(condition).matches() {
+                        if let NodeType::Block { children } = block.node_type {
+                            collect_rules(sheet, children, media, layer);
+                        }
+                    }
+                    true
                 }
             }
-            true
         }
         // `@layer name { ... }`, or an anonymous `@layer { ... }`. The block's sheet.rules are
         // flattened into the sheet like any other conditional group, but they carry the
@@ -1869,6 +1884,29 @@ mod tests {
         );
     }
 
+    /// A selector the parser already refuses is reported as an invalid selector too, at its line.
+    #[test]
+    fn a_sheet_reports_the_selectors_the_parser_refused() {
+        use gosub_interface::css3::{CssDropped, CssDroppedKind as K, CssStylesheet as _};
+        let sheet = Css3::parse_str(
+            "p:nosuch { color: red }\n#1a { color: red }\np::nosuch { color: red }\na b { color: blue }",
+            ParserConfig {
+                ignore_errors: true,
+                ..Default::default()
+            },
+            CssOrigin::Author,
+            "test.css",
+        )
+        .unwrap();
+        assert_eq!(sheet.rules.len(), 1);
+        let lines: Vec<u32> = sheet
+            .dropped()
+            .into_iter()
+            .filter_map(|CssDropped { kind, line, .. }| (kind == K::InvalidSelector).then_some(line))
+            .collect();
+        assert_eq!(lines, [1, 2, 3]);
+    }
+
     /// A selector this converter has no arm for invalidates its own rule and nothing else
     /// (css-syntax-3 §9). It used to fail the conversion of the whole stylesheet, so one
     /// `.p-0.5` - a class name the tokenizer reads as `.p-0` followed by the number `.5` - cost
@@ -2045,6 +2083,10 @@ mod tests {
             "p..x",
             "#1a",
             "p#1a",
+            "#/**/x",
+            "# x",
+            "p#",
+            "#",
             "p > > q",
             "p + ~ q",
             "p >> span",
@@ -2084,6 +2126,13 @@ mod tests {
             "::before p",
             "::before > p",
             "::before *",
+            "::before::before",
+            "p::before::after",
+            "::after::before",
+            "::marker::marker",
+            "::first-line::marker",
+            "::before::slotted(p)",
+            "::selection::before",
             ":before.a",
             "::slotted(p).a",
             ":not(::before)",
@@ -2096,6 +2145,9 @@ mod tests {
             "p:nth-child(1 of ::before)",
             "[a]/**/p",
             "[a b]",
+            "[.a]",
+            "[.a=b]",
+            "[a=.b]",
             "[a=b x]",
             "[a=b ii]",
             "[a i]",
@@ -2152,6 +2204,11 @@ mod tests {
             "::-webkit-scrollbar-thumb:window-inactive:enabled",
             "::-webkit-resizer:corner-present",
             "::before::marker",
+            "::AFTER::Marker",
+            "p:before::marker",
+            "::column::scroll-marker",
+            "::slotted(p)::before",
+            "::part(a)::before",
             "::-webkit-scrollbar-thumb:horizontal:hover",
             "::-webkit-scrollbar-button:vertical:decrement",
             "input:unchecked",
@@ -2352,6 +2409,8 @@ mod tests {
             // So is one without the name or condition it needs.
             format!("@keyframes {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@container {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports  {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
         ] {
             assert_eq!(
                 rules_of(&css),
@@ -2371,6 +2430,9 @@ mod tests {
             format!("@function --f() {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@page {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@starting-style {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            // A condition that does not hold is still a condition.
+            format!("@supports (nosuch: 1) {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports (display: block) {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             // A default namespace is a namespace rule all the same, so a layer statement after
             // it is an ordinary rule.
             format!("@namespace url(y); @layer a; @namespace svg url({SVG}); svg|rect, .dot {{}}"),

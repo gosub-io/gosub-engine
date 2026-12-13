@@ -52,6 +52,25 @@ fn page_at(url: &str, body_html: &str) -> Ctx {
     ctx
 }
 
+/// Like [`page`], without the doctype, so the document is in quirks mode.
+fn quirks_page(body_html: &str) -> Ctx {
+    let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
+    ctx.set_rasterizer(Box::new(StubRasterizer), RasterStrategy::ParallelCached);
+    ctx.set_viewport(Viewport {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    });
+    let html = format!("<html><body style=\"margin:0;padding:20px\">{body_html}</body></html>");
+    let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
+    doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+    doc.url = Some(url::Url::parse("http://test.local/page.html").unwrap_or_else(|_| unreachable!()));
+    ctx.set_document(Arc::new(doc), None);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx
+}
+
 fn render(ctx: &mut Ctx) {
     ctx.rebuild_pipeline_cache_if_needed();
 }
@@ -2965,6 +2984,25 @@ fn a_hover_on_generated_content_hovers_its_element() {
     let (_, _, link) = ctx.update_hover(b.x + 5.0, b.y + b.height / 2.0);
     assert_eq!(link.as_deref(), Some("/pseudo"));
     assert_eq!(ctx.page().hover_leaf, Some(p));
+}
+
+/// In quirks mode `.FOO:hover` and `#T:hover` match an element whose class is `foo` or whose id
+/// is `t`, so hovering it restyles it; in no-quirks mode they match nothing, and the hover leaves
+/// it alone.
+#[test]
+fn a_hover_rule_that_differs_in_case_restyles_in_quirks_mode() {
+    for (rule, attributes) in [(".FOO:hover", "id=t class='x foo'"), ("#T:hover", "id=t")] {
+        let body = format!("<style>{rule} {{ color: red }}</style><div {attributes}>hover me</div>");
+        let mut ctx = quirks_page(&body);
+        let (x, y) = center(&ctx, by_id(&ctx, "t"));
+        let (repaint, _, _) = ctx.update_hover(x, y);
+        assert!(repaint, "{rule} restyles in quirks mode");
+
+        let mut ctx = page(&body);
+        let (x, y) = center(&ctx, by_id(&ctx, "t"));
+        let (repaint, _, _) = ctx.update_hover(x, y);
+        assert!(!repaint, "{rule} matches nothing in no-quirks mode");
+    }
 }
 
 /// Regions are made once per layout, not per hit test, and a hover's paint-only repaint keeps
