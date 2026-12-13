@@ -465,7 +465,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         let focused = self.interaction_snapshot().focused_node();
         let target = self.autofocus.flush(&self.doc, focused, Some(&rendered), fragment)?;
         let visible = crate::engine::focus::click_shows_ring(&self.doc, target);
-        if !self.with_input(|input, host| input.set_focus(host, Some(target), visible)) {
+        if !crate::engine::input::with_input(self, |input, host| input.set_focus(host, Some(target), visible)) {
             return None;
         }
         // The full render that follows paints everything; nothing is left to repaint.
@@ -734,15 +734,6 @@ impl<C: RenderConfiguration> RetainedPage<C> {
         self.interaction.prune::<C>(&self.doc);
         self.adapter
             .set_interaction(InteractionSnapshot::new::<C>(&self.interaction, &self.doc));
-    }
-
-    /// The input layer, run against this page as its host. Taken out for the
-    /// call, as the browsing context does: the host borrow is the whole page.
-    fn with_input<R>(&mut self, f: impl FnOnce(&mut PageInput, &mut Self) -> R) -> R {
-        let mut input = std::mem::take(&mut self.input);
-        let out = f(&mut input, self);
-        self.input = input;
-        out
     }
 
     /// What the hovered node's ancestry says: whether a link encloses it and
@@ -1475,12 +1466,12 @@ mod tests {
             page.adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
         };
 
-        assert!(page.with_input(|input, host| input.set_focus(host, Some(a), true)));
+        assert!(crate::engine::input::with_input(&mut page, |input, host| input.set_focus(host, Some(a), true)));
         assert!(red(&page, a) && !red(&page, b));
         page.render(Some((0.0, 0.0)), &known);
         assert!(red(&page, a) && !red(&page, b), "after a pass");
 
-        assert!(page.with_input(|input, host| input.set_focus(host, Some(b), true)));
+        assert!(crate::engine::input::with_input(&mut page, |input, host| input.set_focus(host, Some(b), true)));
         assert!(!red(&page, a) && red(&page, b));
         page.render(Some((0.0, 0.0)), &known);
         assert!(!red(&page, a) && red(&page, b), "after a pass");
@@ -1990,7 +1981,7 @@ style=\"width:100px;height:40px\"></body>",
         page.render(Some((0.0, 0.0)), &known);
         let before = page.page_height;
         let b = page.doc.node_by_named_id("b");
-        assert!(page.with_input(|input, host| input.set_focus(host, b, true)));
+        assert!(crate::engine::input::with_input(&mut page, |input, host| input.set_focus(host, b, true)));
 
         loader.landed.store(true, std::sync::atomic::Ordering::Release);
         let out = page.media_landed((0.0, 0.0), &known);

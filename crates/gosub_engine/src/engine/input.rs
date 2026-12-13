@@ -31,7 +31,7 @@ mod events;
 mod select_ui;
 mod text_ui;
 
-pub(crate) use events::{dispatch_event, EventHost};
+pub(crate) use events::{dispatch_event, with_input, EventHost};
 
 /// What the input layer needs from the process that holds the page.
 pub(crate) trait InputHost {
@@ -89,9 +89,6 @@ pub enum KeyOutcome {
 /// A picker input the user activated: the embedder should open its picker over it.
 #[derive(Debug, Clone)]
 pub struct PickerRequest {
-    // the tab answers through `picker_target`; the forms tests check which input asked
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub node: NodeId,
     pub kind: PickerKind,
     /// The control's border box in viewport CSS px.
     pub anchor: Rect,
@@ -414,7 +411,6 @@ impl PageInput {
         let anchor = Rect::new(anchor.x - scroll_x, anchor.y - scroll_y, anchor.width, anchor.height);
         let (min, max, step) = edit::picker_bounds(&doc, node);
         self.picker_request = Some(PickerRequest {
-            node,
             kind,
             anchor,
             value: edit::picker_value(&doc, &host.interaction_snapshot(), node, kind),

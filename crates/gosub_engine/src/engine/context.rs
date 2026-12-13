@@ -8,10 +8,6 @@
 
 use crate::engine::damage::{Damage, DamageLevel};
 use crate::engine::events::{CursorShape, HitTestResponse};
-#[cfg(test)]
-use crate::engine::form::Submission;
-#[cfg(test)]
-use crate::engine::input::PickerRequest;
 use crate::engine::input::{self, InputHost, PageInput};
 
 /// How long a landed image waits for the next before the page re-renders.
@@ -878,8 +874,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // Node ids belong to the document that is gone; an answer for the old picker must not
         // land on whatever node the new document gave the same id to.
         input.forget_picker();
-        // So would a stopped submit's report, read after the switch.
-        let _ = input.take_invalid_report();
         let Some(doc) = doc else {
             self.spare_input = input;
             self.facts = None;
@@ -5395,6 +5389,7 @@ mod tests {
 
     mod point_queries {
         use super::super::*;
+        use crate::engine::context::forms_tests::DriveInput;
         use crate::engine::settings_store;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
@@ -6159,6 +6154,7 @@ mod tests {
     /// pipeline gets faster.
     mod invalidation {
         use super::super::*;
+        use crate::engine::context::forms_tests::DriveInput;
         use crate::engine::settings_store;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;

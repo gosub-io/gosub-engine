@@ -1267,17 +1267,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             .clone()
     }
 
-    /// The input layer, run against this context as its host. Taken out for the call: the
-    /// host borrow is the whole context, and the input state is not part of what a host is.
-    /// A panic inside leaves the context with a fresh `PageInput`; nothing catches a panic on
-    /// the tab worker's thread, so the tab is gone with it either way.
-    pub(super) fn with_input<R>(&mut self, f: impl FnOnce(&mut PageInput, &mut Self) -> R) -> R {
-        let mut input = std::mem::take(&mut self.input);
-        let out = f(&mut input, self);
-        self.input = input;
-        out
-    }
-
     /// The user acted on the page: apply `event` through the input layer and return what it
     /// asks of the tab, as a renderer process answers for the page it retains (see
     /// [`input::dispatch_event`]).
@@ -1286,13 +1275,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         event: crate::fork_server::protocol::InputEvent,
     ) -> Vec<crate::fork_server::protocol::Effect> {
         input::dispatch_event(self, event)
-    }
-
-    /// The focused element's link target (`<a href>`) and the referrer policy it asks for,
-    /// for Enter-to-activate.
-    #[cfg(test)]
-    pub fn focused_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
-        PageInput::focused_link(self)
     }
 
     pub fn focused_node(&self) -> Option<NodeId> {
@@ -1322,82 +1304,11 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
     /// Move focus to `node` (`None` blurs); `visible` = show the ring. See [`PageInput::set_focus`].
     pub fn set_focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
-        self.with_input(|input, host| input.set_focus(host, node, visible))
-    }
-
-    /// Click-to-focus: the nearest focusable element under the point (via `<label>` bindings),
-    /// or blur when there is none.
-    #[cfg(test)]
-    pub fn focus_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.focus_at(host, vp_x, vp_y))
-    }
-
-    /// Click activation of what's under the point: picks a dropdown row, opens/closes a
-    /// `<select>`, toggles a checkbox / selects a radio. Any click closes an open dropdown.
-    #[cfg(test)]
-    pub fn activate_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.activate_at(host, vp_x, vp_y))
-    }
-
-    /// The picker input activated since the last call, for the tab worker to pass on.
-    #[cfg(test)]
-    pub fn take_picker_request(&mut self) -> Option<PickerRequest> {
-        self.input.take_picker_request()
-    }
-
-    /// The embedder's picker moved to `value`: store it on the input that asked, sanitised for
-    /// its kind. False when nothing changed, or no picker is open.
-    #[cfg(test)]
-    pub fn set_picker_value(&mut self, value: &str) -> bool {
-        self.with_input(|input, host| input.set_picker_value(host, value))
-    }
-
-    /// The embedder closed its picker; further answers are ignored until the next request.
-    #[cfg(test)]
-    pub fn end_picker(&mut self) {
-        self.input.end_picker();
-    }
-
-    /// Pointer moved with the button held: follow a slider drag (paint-only) or a textarea
-    /// resize (re-layout).
-    #[cfg(test)]
-    pub fn drag_move(&mut self, vp_x: f64, vp_y: f64) -> bool {
-        self.with_input(|input, host| input.drag_move(host, vp_x, vp_y))
+        input::with_input(self, |input, host| input.set_focus(host, node, visible))
     }
 
     pub fn end_drag(&mut self) {
         self.input.end_drag();
-    }
-
-    /// The submission the last click/Enter asked for, if any (consumed).
-    #[cfg(test)]
-    pub fn take_submission(&mut self) -> Option<Submission> {
-        self.input.take_submission()
-    }
-
-    /// The submit constraint validation stopped since the last call, if any (consumed).
-    #[cfg(test)]
-    pub fn take_invalid_report(&mut self) -> Option<crate::engine::input::InvalidReport> {
-        self.input.take_invalid_report()
-    }
-
-    /// Key press for the focused control: text editing, or Space toggling a checkbox/radio.
-    /// Returns whether the key was consumed. Ctrl/Meta chords are left alone.
-    #[cfg(test)]
-    pub fn edit_key(&mut self, key: &str, ctrl_or_meta: bool, alt: bool, shift: bool) -> bool {
-        self.with_input(|input, host| input.edit_key(host, key, ctrl_or_meta, alt, shift))
-    }
-
-    /// Committed text (IME / `TextInput`) into the focused text control.
-    #[cfg(test)]
-    pub fn insert_text(&mut self, text: &str) -> bool {
-        self.with_input(|input, host| input.insert_text(host, text))
-    }
-
-    /// Tab / Shift+Tab: next/previous element in tab order, wrapping.
-    #[cfg(test)]
-    pub fn focus_step(&mut self, backwards: bool) -> bool {
-        self.with_input(|input, host| input.focus_step(host, backwards))
     }
 
     /// Mouse wheel over an open dropdown: scroll its list one row per notch (paint-only).
@@ -1409,19 +1320,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// of 120). Returns whether the wheel was consumed.
     pub fn area_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
         PageInput::area_scroll(self, vp_x, vp_y, delta_y)
-    }
-
-    /// Text the page wants on the clipboard (Ctrl+C / Ctrl+X), once.
-    #[cfg(test)]
-    pub fn take_clipboard_write(&mut self) -> Option<String> {
-        self.input.take_clipboard_write()
-    }
-
-    /// Whether the page asked for a paste (Ctrl+V) since the last call; answer with the
-    /// clipboard text as `TextInput`.
-    #[cfg(test)]
-    pub fn take_paste_request(&mut self) -> bool {
-        self.input.take_paste_request()
     }
 
     /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`].

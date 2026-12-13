@@ -24,7 +24,10 @@ pub(crate) trait EventHost: InputHost {
     fn control_bounds(&self, node: NodeId) -> Option<WireRect>;
 }
 
-fn with_input<H: EventHost, R>(host: &mut H, f: impl FnOnce(&mut PageInput, &mut H) -> R) -> R {
+/// The input layer, run against `host`. Taken out for the call: the host borrow is the whole
+/// page, and the input state is not part of what a host is. A panic inside leaves the host with
+/// a fresh `PageInput`; nothing catches a panic there, so the page is gone with it either way.
+pub(crate) fn with_input<H: EventHost, R>(host: &mut H, f: impl FnOnce(&mut PageInput, &mut H) -> R) -> R {
     let mut input = std::mem::take(host.page_input());
     let out = f(&mut input, host);
     *host.page_input() = input;
