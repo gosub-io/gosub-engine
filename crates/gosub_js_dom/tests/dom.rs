@@ -1512,6 +1512,24 @@ fn query_selector_follows_the_html_case_rules_and_refuses_invalid_selectors() {
     );
 }
 
+/// `*|p` is `p` in any namespace, but an escaped `\*` is a prefix like any other, and a selector
+/// string declares none. `\*` alone is an element named `*`, not every element.
+#[test]
+fn query_selector_reads_an_escaped_asterisk_as_an_identifier() {
+    check(
+        QUERY_PAGE,
+        &[
+            "document.querySelector('*|p').id === 'p1'",
+            "document.querySelector('*|*').tagName === 'HTML'",
+            &format!("({THROWN})(() => document.querySelector('\\\\*|p')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.querySelectorAll('\\\\*|*')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => document.body.querySelector('*|p, \\\\*|p')) === 'SyntaxError 12'"),
+            "document.querySelector('\\\\*') === null && document.querySelector('*|\\\\*') === null",
+            "document.querySelector('*').tagName === 'HTML'",
+        ],
+    );
+}
+
 #[test]
 fn query_selector_in_quirks_mode_and_in_a_detached_subtree() {
     check(
