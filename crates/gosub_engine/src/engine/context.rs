@@ -360,6 +360,13 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// Rises when a web font the document half kept back lands (see
     /// [`Self::poll_deferred_fonts`]); taken here while the document half is on its thread.
     fonts_landed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether the current document was parsed with scripting on: what its `@media (scripting)`
+    /// went by, read here while the document half is on its thread.
+    document_scripting: bool,
+    /// The diagnostics the document half on its thread gathered (see [`Self::page_diagnostics`]).
+    page_diagnostics: Option<crate::engine::diagnostics::PageDiagnostics>,
+    /// They were asked for: once per document.
+    diagnostics_asked: bool,
     /// The limits the renderer runs this tab's scripts under; `None` when it runs none.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_scripts: Option<crate::fork_server::protocol::ScriptSettings>,
@@ -536,6 +543,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             page_notes: PageNotes::default(),
             autofocus_posted: false,
             fonts_landed: None,
+            document_scripting: false,
+            page_diagnostics: None,
+            diagnostics_asked: false,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_scripts: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -781,9 +791,26 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// The current document's HTML parse errors and dropped CSS: gathered from the document
     /// when it was parsed here, or as the renderer reported them. `None` until a renderer
     /// has reported, or when there is no document.
-    pub fn page_diagnostics(&self) -> Option<crate::engine::diagnostics::PageDiagnostics> {
+    ///
+    /// With the document half on its thread they are gathered there, once, after what was
+    /// posted before: `None` until the reply, which notes `diagnostics`. Ask after the render
+    /// is posted: the cascade's check of the values adds to them while it styles, and what is
+    /// gathered first is kept.
+    pub fn page_diagnostics(&mut self) -> Option<crate::engine::diagnostics::PageDiagnostics> {
         if let Some(page) = self.here() {
             return page.page_diagnostics();
+        }
+        if matches!(self.page, Some(PageHandle::Thread(_))) {
+            if !self.diagnostics_asked {
+                self.diagnostics_asked = self.page_task_then(
+                    |page| page.page_diagnostics(),
+                    |ctx, diagnostics| {
+                        ctx.page_notes.diagnostics = diagnostics.is_some();
+                        ctx.page_diagnostics = diagnostics;
+                    },
+                );
+            }
+            return self.page_diagnostics.clone();
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(diagnostics) = &self.remote_diagnostics {
@@ -818,6 +845,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page_notes = PageNotes::default();
         self.autofocus_posted = false;
         self.fonts_landed = None;
+        self.page_diagnostics = None;
+        self.diagnostics_asked = false;
+        self.document_scripting = doc.as_ref().is_some_and(|doc| doc.scripting_enabled());
         // Nothing the last document loaded answers for this one: whether a URL loads at all is
         // the document's call.
         self.media_store.begin_document();
@@ -1328,11 +1358,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return page.media_environment();
         }
         // the document's own flag, not the tab's setting now: it is what the parser went by
-        let scripting = self
-            .here()
-            .and_then(DocumentState::document)
-            .is_some_and(|doc| doc.scripting_enabled());
-        media_environment(&self.config_store, &self.viewport, &self.device_viewport, scripting)
+        media_environment(
+            &self.config_store,
+            &self.viewport,
+            &self.device_viewport,
+            self.document_scripting,
+        )
     }
 
     #[inline]
@@ -1355,7 +1386,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// The damage a viewport resize causes to what this tab renders itself: a document parsed
-    /// here decides it (see `DocumentState::viewport_change_level`); otherwise a restyle.
+    /// here decides it (see `DocumentState::viewport_change_level`); otherwise a restyle. A
+    /// document half on its thread decides its own in `set_viewport` there; this damage is
+    /// only a renderer's.
     fn viewport_change_level(&self) -> DamageLevel {
         self.here()
             .map_or(DamageLevel::Style, DocumentState::viewport_change_level)
@@ -2542,13 +2575,28 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// of the document": the element whose `id` equals the (percent-decoded) fragment, else
     /// the first `<a name=…>` with that name. An empty fragment or `top` means the top of the
     /// document. `None` when nothing matches or layout has not run yet.
-    pub fn fragment_target_y(&self, fragment: &str) -> Option<f64> {
+    ///
+    /// With the document half on its thread the target is looked up there: `None`, and the
+    /// reply notes `fragment_y` when there is one.
+    pub fn fragment_target_y(&mut self, fragment: &str) -> Option<f64> {
         if let Some(page) = self.shown_here() {
             return page.fragment_target_y(fragment);
         }
         let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
         if decoded.is_empty() || decoded == "top" {
             return Some(0.0);
+        }
+        if self.page_shown() && self.here().is_none() {
+            let fragment = fragment.to_owned();
+            self.page_task_then(
+                move |page| page.fragment_target_y(&fragment),
+                |ctx, y| {
+                    if y.is_some() {
+                        ctx.page_notes.fragment_y = y;
+                    }
+                },
+            );
+            return None;
         }
         // A remotely rendered page: no local layout, the renderer's list.
         let targets = &self.pipeline_cache.as_ref()?.fragment_targets;
@@ -2836,6 +2884,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             // drag keeps its cursor, an open dropdown's rows take a plain arrow, and the hover
             // from the renderer's hit regions (the tab half's) says whether a link is under
             // the pointer. What `PageInput::cursor_at` gives without a layer list.
+            //
+            // A document half on its thread answers a pointer move with the cursor itself (an
+            // effect of the input); between moves this is what its facts and the hover say.
             (Some(_), Some(facts)) => {
                 facts
                     .drag_cursor
@@ -3537,6 +3588,10 @@ pub(crate) struct PageNotes {
     pub focus_moved: bool,
     /// Wheel turns the page did not take, in order: the page scrolls by them.
     pub wheel: Vec<PageWheel>,
+    /// The page-space top of a URL fragment's target the page found: the page scrolls there.
+    pub fragment_y: Option<f64>,
+    /// The document's diagnostics came in ([`BrowsingContext::page_diagnostics`]).
+    pub diagnostics: bool,
 }
 
 /// A wheel turn offered to the page ([`BrowsingContext::page_wheel`]), in page pixels, as the
@@ -5339,7 +5394,7 @@ mod tests {
 
         #[test]
         fn resolves_id_name_and_top() {
-            let ctx = context_with_targets();
+            let mut ctx = context_with_targets();
             // The h2 sits right after the 1000px spacer.
             let y = ctx.fragment_target_y("section-2").expect("id target");
             assert!((y - 1000.0).abs() < 1.0, "expected ~1000, got {y}");
@@ -5629,7 +5684,7 @@ mod tests {
 
         #[test]
         fn unknown_before_layout() {
-            let ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
             assert_eq!(ctx.fragment_target_y("section-2"), None);
             // Top-of-document needs no layout.
             assert_eq!(ctx.fragment_target_y(""), Some(0.0));
@@ -7707,6 +7762,93 @@ mod tests {
                 .unwrap();
             assert_eq!(settled, Err(PageGone));
             assert_eq!(ctx.apply_page_replies(), Err(PageGone));
+        }
+
+        const TARGETS: &str =
+            r#"<div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:2000px"></div>"#;
+
+        /// A fragment's target is looked up where the document is: nothing at once, and the
+        /// reply notes where it is, the same place as here. The top is not looked up.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_fragment_target_on_the_thread_comes_back_with_the_reply() {
+            let mut here = context(TARGETS);
+            here.rebuild_pipeline_cache_if_needed();
+            let expected = here.fragment_target_y("t").expect("a target here");
+            let (mut ctx, _thread) = on_thread(TARGETS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            assert_eq!(ctx.fragment_target_y("top"), Some(0.0));
+            assert_eq!(ctx.fragment_target_y(""), Some(0.0));
+            assert!(!ctx.page_replies_due(), "the top is not looked up");
+            assert_eq!(ctx.fragment_target_y("t"), None, "looked up there");
+            assert!(ctx.page_replies_due());
+            settle(&mut ctx).await;
+            assert_eq!(ctx.take_page_notes().fragment_y, Some(expected));
+
+            assert_eq!(ctx.fragment_target_y("nope"), None);
+            settle(&mut ctx).await;
+            assert_eq!(ctx.take_page_notes(), PageNotes::default(), "nothing to scroll to");
+
+            // a miss answered after a hit does not take the hit back
+            ctx.fragment_target_y("t");
+            ctx.fragment_target_y("nope");
+            settle(&mut ctx).await;
+            assert_eq!(ctx.take_page_notes().fragment_y, Some(expected));
+        }
+
+        /// The document's diagnostics are gathered on its thread, once; the reply says they
+        /// are in. The next document's are its own.
+        #[tokio::test(flavor = "current_thread")]
+        async fn diagnostics_on_the_thread_are_gathered_there_once() {
+            let body = "<style>p { width: bogus } p { colr: red }</style><p>a</p>";
+            let mut here = context(body);
+            here.rebuild_pipeline_cache_if_needed();
+            let expected = here.page_diagnostics().expect("gathered here");
+            assert!(expected.css_dropped_count > 0, "{expected:?}");
+            let (mut ctx, _thread) = on_thread(body);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            assert_eq!(ctx.page_diagnostics(), None, "gathered there");
+            assert_eq!(ctx.page_diagnostics(), None);
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().diagnostics);
+            assert_eq!(ctx.page_diagnostics(), Some(expected.clone()));
+            assert!(!ctx.page_replies_due(), "asked once");
+
+            let next = context("<p>clean</p>");
+            ctx.set_document(Arc::clone(next.page().document().expect("parsed")), None);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            assert_eq!(ctx.page_diagnostics(), None, "not the last document's");
+            assert!(ctx.page_replies_due(), "asked again");
+            settle(&mut ctx).await;
+            assert_ne!(ctx.page_diagnostics(), Some(expected));
+        }
+
+        /// `@media (scripting)` goes by the flag the document on the thread was parsed with.
+        #[test]
+        fn the_scripting_media_feature_follows_the_document_on_its_thread() {
+            use gosub_shared::byte_stream::{ByteStream, Encoding};
+
+            for scripting in [true, false] {
+                let mut ctx = context("");
+                let mut stream = ByteStream::from_str("<html><body><p>page</p></body></html>", Encoding::UTF8);
+                let mut doc =
+                    gosub_html5::document::builder::DocumentBuilderImpl::new_document::<DefaultRenderConfig>(None);
+                let options = gosub_html5::parser::Html5ParserOptions {
+                    scripting_enabled: scripting,
+                    ..Default::default()
+                };
+                let _ = gosub_html5::parser::Html5Parser::<DefaultRenderConfig>::parse_document(
+                    &mut stream,
+                    &mut doc,
+                    Some(options),
+                );
+                ctx.set_document(Arc::new(doc), None);
+                ctx.move_page_to_thread(script_thread()).unwrap();
+                assert_eq!(ctx.media_environment().scripting, scripting);
+            }
         }
     }
 }

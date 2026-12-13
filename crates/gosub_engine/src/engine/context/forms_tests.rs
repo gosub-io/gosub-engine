@@ -688,7 +688,8 @@ fn range_keys_and_drag() {
 /// y 120 starts at y 20.
 #[test]
 fn a_fragment_target_is_where_it_shows() {
-    let ctx = page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
+    let mut ctx =
+        page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
     let y = ctx.fragment_target_y("t").expect("target");
     assert!((y - 20.0).abs() < 1.0, "{y}");
 }

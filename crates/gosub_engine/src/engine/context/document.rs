@@ -280,6 +280,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// The document.
+    #[cfg(test)]
     pub(super) fn document(&self) -> Option<&Arc<EngineDocument<C>>> {
         self.document.as_ref()
     }

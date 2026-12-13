@@ -2397,6 +2397,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
         for wheel in notes.wheel {
             let _ = self.wheel_scrolls_page(wheel);
         }
+        if let Some(y) = notes.fragment_y {
+            self.apply_scroll(0, y.round() as i32);
+        }
+        if notes.diagnostics {
+            self.send_due_diagnostics();
+        }
         // input answered here has had its effects acted on already
         if due {
             self.apply_input_effects();
