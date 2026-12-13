@@ -912,15 +912,25 @@ thread_local! {
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Route panic messages into `LAST_PANIC` instead of stderr.
-fn capture_panics() {
-    std::panic::set_hook(Box::new(|info| {
+/// Route panic messages into `LAST_PANIC` instead of stderr. On V8 they go to stderr as well:
+/// a panic in a binding cannot unwind out of V8's callback to the runner that reads
+/// `LAST_PANIC`, the process aborts, and the line on stderr is all that is left of it.
+fn capture_panics(engine: Engine) {
+    std::panic::set_hook(Box::new(move |info| {
         let payload = info
             .payload()
             .downcast_ref::<&str>()
             .map(|message| (*message).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panicked".to_string());
+        if engine == Engine::V8 {
+            use std::io::Write as _;
+            let at = info
+                .location()
+                .map(|at| format!(" at {}:{}", at.file(), at.line()))
+                .unwrap_or_default();
+            let _ = writeln!(std::io::stderr(), "panicked{at}: {payload}");
+        }
         let detail = match info.location() {
             Some(at) => format!("{payload} (at {}:{})", at.file(), at.line()),
             None => payload,
@@ -1328,9 +1338,8 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
 
-    capture_panics();
-
     let args = Args::parse();
+    capture_panics(args.engine);
     // Record wins over shortlist: it is the mode that writes a file, and getting a shortlist
     // into a committed baseline would be worse than ignoring a flag.
     let mode = match (args.write_expectations, args.shortlist, args.verbose) {
@@ -1610,6 +1619,53 @@ mod tests {
         drop(child.stderr.take());
         let status = child.wait().unwrap();
         assert!(status.success(), "the run ended with {status}");
+    }
+
+    #[test]
+    fn a_binding_panic_on_v8_leaves_its_message_on_stderr() {
+        const CHILD: &str = "GOSUB_WPT_TEST_BINDING_PANIC";
+        struct Panicking;
+        impl Printer for Panicking {
+            fn print(&mut self, _: LogLevel, _: &[&dyn std::fmt::Display], _: &[&str]) {
+                panic!("a binding gave up");
+            }
+            fn clear(&mut self) {}
+            fn end_group(&mut self) {}
+        }
+        if std::env::var_os(CHILD).is_some() {
+            capture_panics(Engine::V8);
+            let mut realm = realm();
+            timed::<V8, _>(&mut realm, STEP_TIME, |s| {
+                let global = s.global();
+                let console = s
+                    .new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Panicking)))
+                    .unwrap();
+                let flags = PropertyFlags {
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                };
+                s.define(global, "console", console.into(), flags).unwrap();
+                let _ = evaluate::<V8>(s, "console.log('x')", "log");
+            });
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::a_binding_panic_on_v8_leaves_its_message_on_stderr",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // V8 does not let the panic unwind: the run aborts.
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("panicked at") && stderr.contains("a binding gave up"),
+            "stderr: {stderr}"
+        );
     }
 
     fn realm() -> <V8 as Runtime>::Realm {

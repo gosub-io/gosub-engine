@@ -434,7 +434,7 @@ test that waits for something that never comes would keep them running. The driv
 script or run of the jobs after 10 seconds, and the suite then counts as timed out (harness
 `TIMEOUT`), even when `done()` reports it complete afterwards.
 A panic in a binding aborts a V8 run instead of becoming a `CRASH` record: V8 does not let it
-unwind to the runner.
+unwind to the runner. Its message is left on stderr.
 `make wpt-compare` lists what QuickJS passes and V8 does not: the work before
 `gosub_js_rquickjs_dom` can go.
 
