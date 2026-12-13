@@ -6,10 +6,11 @@
 //! there; `namedItem` is.
 
 use std::cell::RefCell;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_html5::document::query::Collection;
-use gosub_js::{Args, Class, DomString, ErrorKind, FromJs, IndexedProps, JsResult, Member, Runtime, Scope};
+use gosub_js::{Args, Class, DomString, ErrorKind, FromJs, IndexedProps, JsResult, Member, Runtime, Scope, Traced};
 use gosub_js_macros::Trace;
 use gosub_shared::node::NodeId;
 
@@ -18,7 +19,7 @@ use crate::tree::DomTree;
 
 /// Which elements the collection holds, under which node. Holds no nodes: it is live.
 #[derive(Trace)]
-pub struct HTMLCollectionData {
+pub struct HTMLCollectionData<R: Runtime> {
     #[trace(skip)]
     root: NodeId,
     #[trace(skip)]
@@ -27,14 +28,17 @@ pub struct HTMLCollectionData {
     /// tree on every step.
     #[trace(skip)]
     cached: RefCell<Option<(u64, Rc<[NodeId]>)>>,
+    /// The root's wrapper, which keeps the root's tree alive while the collection lives.
+    owner: Pin<Box<Traced<R>>>,
 }
 
-impl HTMLCollectionData {
+impl<R: Runtime> HTMLCollectionData<R> {
     pub(crate) fn children(root: NodeId) -> Self {
         Self {
             root,
             collection: Collection::Children,
             cached: RefCell::new(None),
+            owner: Traced::boxed(),
         }
     }
 
@@ -45,6 +49,7 @@ impl HTMLCollectionData {
             root,
             collection,
             cached: RefCell::new(None),
+            owner: Traced::boxed(),
         }
     }
 
@@ -56,7 +61,16 @@ impl HTMLCollectionData {
             root,
             collection,
             cached: RefCell::new(None),
+            owner: Traced::boxed(),
         }
+    }
+
+    pub(crate) fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub(crate) fn owner(&self) -> Pin<&Traced<R>> {
+        self.owner.as_ref()
     }
 
     /// The elements now: the ones kept, while the document has not changed since.
@@ -76,7 +90,7 @@ impl HTMLCollectionData {
 pub struct HTMLCollection;
 
 impl<R: Runtime> Class<R> for HTMLCollection {
-    type Data = HTMLCollectionData;
+    type Data = HTMLCollectionData<R>;
     const NAME: &'static str = "HTMLCollection";
     const MEMBERS: &'static [Member<R>] = &[
         Member::readonly_attribute("length", length::<R>),
@@ -90,7 +104,7 @@ impl<R: Runtime> Class<R> for HTMLCollection {
     });
 }
 
-fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s HTMLCollectionData> {
+fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s HTMLCollectionData<R>> {
     let this = args.this();
     match s.as_object(this).and_then(|o| s.unwrap::<HTMLCollection>(o)) {
         Some(data) => Ok(data),
@@ -106,7 +120,7 @@ fn require<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, label: &str
     Ok(())
 }
 
-fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &HTMLCollectionData, index: u32) -> JsResult<Option<NodeId>> {
+fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &HTMLCollectionData<R>, index: u32) -> JsResult<Option<NodeId>> {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     read::<R, _>(s, |doc| list.elements(doc).get(index).copied())
 }

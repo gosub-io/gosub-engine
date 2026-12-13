@@ -57,7 +57,7 @@ impl Element {
     /// the list's value. `#[same_object]` is for readonly attributes, so the cache is by hand.
     #[attribute]
     fn class_list<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        class_list::<R>(s, this.id())
+        class_list::<R>(s, this)
     }
 
     /// `[PutForwards=value]` (WebIDL 3.7.6): `this.classList.value = value`, through whatever
@@ -190,7 +190,7 @@ impl Element {
 
     #[attribute(readonly)]
     fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        realm::children::<R>(s, this.id())
+        realm::children::<R>(s, this)
     }
 
     #[operation]

@@ -1,11 +1,21 @@
 //! The realm's DOM: its document and one wrapper per node.
+//!
+//! What keeps a wrapper alive is its tree, as in a browser: every wrapper of a tree (the nodes
+//! under one root) is in the tree's [`WrapperGroup`], and each of them holds that group. So a
+//! script that holds any node of a tree keeps every wrapper in it, with the properties set on
+//! them, and a tree nothing holds is collected whole. The document's tree is held by the
+//! global's `document`. A detached tree whose group is collected, or that never had a wrapper,
+//! is freed from the document.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
-use gosub_js::{ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap};
+use gosub_js::{Class, ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap, Weak};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
@@ -27,25 +37,77 @@ pub type DocHandle = Rc<RefCell<dyn DomTree>>;
 pub struct DomData<R: Runtime> {
     #[trace(skip)]
     doc: DocHandle,
-    /// One wrapper per node, made on first use, so that `a.parentNode === b` holds. Kept
-    /// for the realm's life: a wrapper may carry properties a script set on it.
-    wrappers: TracedMap<NodeId, R>,
-    /// Each element's `classList`, which is `[SameObject]`: made on first use, here rather
-    /// than in every wrapper's data.
-    class_lists: TracedMap<NodeId, R>,
-    /// Each element's, document's and fragment's `children`, `[SameObject]` as well.
-    children: TracedMap<NodeId, R>,
+    /// Borrowed only around map calls; no collection reads it.
+    #[trace(skip)]
+    wrappers: RefCell<Wrappers<R>>,
+    /// Roots of trees whose group was collected, pushed by the group's `collected` hook and
+    /// freed at the next change. Borrowed only to push or to take the list.
+    #[trace(skip)]
+    collected: Rc<RefCell<Vec<NodeId>>>,
+    /// Roots of trees nothing reaches but the host, which pinned a node in them: tried again
+    /// at the first change after the host let go of a pin.
+    #[trace(skip)]
+    pinned: RefCell<Vec<NodeId>>,
+    /// The document's [`DomTree::pins_released`] when `pinned` was last tried.
+    #[trace(skip)]
+    pins_released: Cell<u64>,
+    /// The realm's claim on its document ([`DomTree::claim_scripting`]), given up when the
+    /// realm drops this.
+    #[trace(skip)]
+    claim: Arc<()>,
 }
 
 impl<R: Runtime> DomData<R> {
     pub(crate) fn new(doc: DocHandle) -> Self {
         Self {
             doc,
-            wrappers: TracedMap::new(),
-            class_lists: TracedMap::new(),
-            children: TracedMap::new(),
+            wrappers: RefCell::new(Wrappers {
+                by_node: HashMap::new(),
+                trees: HashMap::new(),
+                root_of: HashMap::new(),
+            }),
+            collected: Rc::new(RefCell::new(Vec::new())),
+            pinned: RefCell::new(Vec::new()),
+            pins_released: Cell::new(0),
+            claim: Arc::new(()),
         }
     }
+
+    /// Takes the document for this realm: false when another realm has it, `None` when the
+    /// host holds the document.
+    pub(crate) fn claim(&self) -> Option<bool> {
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        Some(doc.claim_scripting(&self.claim))
+    }
+}
+
+/// The wrappers the realm made, and the trees they are in.
+struct Wrappers<R: Runtime> {
+    /// One wrapper per node, made on first use, so that `a.parentNode === b` holds. Weak:
+    /// what keeps a wrapper alive is its tree's group.
+    by_node: HashMap<NodeId, Weak<R>>,
+    /// The trees that hold a wrapped node, by root.
+    trees: HashMap<NodeId, Tree<R>>,
+    /// The tree root of each wrapped node, as of the last change the bindings made.
+    root_of: HashMap<NodeId, NodeId>,
+}
+
+struct Tree<R: Runtime> {
+    group: Weak<R>,
+    members: HashSet<NodeId>,
+}
+
+/// The wrappers of one tree. Never handed to a script.
+#[derive(Trace)]
+pub struct WrapperGroupData<R: Runtime> {
+    wrappers: TracedMap<NodeId, R>,
+}
+
+pub struct WrapperGroup;
+
+impl<R: Runtime> Class<R> for WrapperGroup {
+    type Data = WrapperGroupData<R>;
+    const NAME: &'static str = "WrapperGroup";
 }
 
 pub struct DomRealm;
@@ -72,8 +134,14 @@ pub(crate) fn read<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&dyn 
 }
 
 /// Runs `f` on the realm's document, to change it. No script runs while it is borrowed. A
-/// document the host holds throws an `Error` rather than panic in the callback.
+/// document the host holds throws an `Error` rather than panic in the callback. Frees the
+/// trees whose wrappers were collected first.
 pub(crate) fn write<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn DomTree) -> T) -> JsResult<T> {
+    free_collected::<R>(s)?;
+    write_now::<R, _>(s, f)
+}
+
+fn write_now<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn DomTree) -> T) -> JsResult<T> {
     let dom = dom::<R>(s)?;
     match dom.doc.try_borrow_mut() {
         Ok(mut doc) => Ok(f(&mut *doc)),
@@ -110,33 +178,48 @@ pub(crate) fn change<'s, R: Runtime, T>(
     }
 }
 
-/// Element `id`'s `classList`: the one made before, or a new one.
-pub(crate) fn class_list<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
-    let dom = dom::<R>(s)?;
-    if let Some(object) = dom.class_lists.load(s, &id).and_then(|list| s.as_object(list)) {
+/// The element's `classList`: the one made before, or a new one. The list holds the element's
+/// wrapper, so a script that keeps only the list keeps the element.
+pub(crate) fn class_list<'s, R: Runtime>(s: &mut R::Scope<'s>, element: &NodeData<R>) -> JsResult<R::Object<'s>> {
+    if let Some(object) = s.load(element.class_list()).and_then(|list| s.as_object(list)) {
         return Ok(object);
     }
-    let list = s.new_instance::<DOMTokenList>(DOMTokenListData::new(id, "class"))?;
-    dom.class_lists.insert(s, id, list.into());
+    let owner = wrap::<R>(s, element.id())?;
+    let list = s.new_instance::<DOMTokenList>(DOMTokenListData::new(element.id(), "class"))?;
+    if let Some(data) = s.unwrap::<DOMTokenList>(list) {
+        s.store(data.owner(), Some(owner.into()));
+    }
+    s.store(element.class_list(), Some(list.into()));
     Ok(list)
 }
 
-/// Node `id`'s `children`: the collection made before, or a new one.
-pub(crate) fn children<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
-    let dom = dom::<R>(s)?;
-    if let Some(object) = dom.children.load(s, &id).and_then(|list| s.as_object(list)) {
+/// The node's `children`: the collection made before, or a new one. Kept in the node's
+/// wrapper, so it lives as long as the node's tree does.
+pub(crate) fn children<'s, R: Runtime>(s: &mut R::Scope<'s>, node: &NodeData<R>) -> JsResult<R::Object<'s>> {
+    if let Some(object) = s.load(node.children()).and_then(|list| s.as_object(list)) {
         return Ok(object);
     }
-    let list = s.new_instance::<HTMLCollection>(HTMLCollectionData::children(id))?;
-    dom.children.insert(s, id, list.into());
+    let list = collection::<R>(s, HTMLCollectionData::children(node.id()))?;
+    s.store(node.children(), Some(list.into()));
+    Ok(list)
+}
+
+/// A new `HTMLCollection`. It holds its root's wrapper, so a script that keeps only the
+/// collection keeps the root, and the tree the collection reads.
+pub(crate) fn collection<'s, R: Runtime>(s: &mut R::Scope<'s>, data: HTMLCollectionData<R>) -> JsResult<R::Object<'s>> {
+    let owner = wrap::<R>(s, data.root())?;
+    let list = s.new_instance::<HTMLCollection>(data)?;
+    if let Some(data) = s.unwrap::<HTMLCollection>(list) {
+        s.store(data.owner(), Some(owner.into()));
+    }
     Ok(list)
 }
 
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type
-/// says. A node the document does not hold has none.
+/// says, in its tree's group. A node the document does not hold has none.
 pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
     let dom = dom::<R>(s)?;
-    if let Some(object) = dom.wrappers.load(s, &id).and_then(|wrapper| s.as_object(wrapper)) {
+    if let Some(object) = wrapper::<R>(s, dom, id) {
         return Ok(object);
     }
 
@@ -158,8 +241,285 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         // a ShadowRoot is a DocumentFragment; the ShadowRoot interface is not bound yet
         NodeType::ShadowRootNode => s.new_instance::<DocumentFragment>(data),
     }?;
-    dom.wrappers.insert(s, id, wrapper.into());
+    // the nearest wrapped ancestor knows the root, so a first wrap does not walk to it
+    let root = {
+        let wrappers = dom.wrappers.borrow();
+        read::<R, _>(s, |doc| root_from(doc, id, |node| wrappers.root_of.get(&node).copied()))?
+    };
+    join::<R>(s, dom, root, id, wrapper)?;
+    // after the join: a wrapper in the cache is always in its tree's group
+    let weak = s.weak(wrapper.into(), Box::new(|| {}));
+    dom.wrappers.borrow_mut().by_node.insert(id, weak);
     Ok(wrapper)
+}
+
+/// The live wrapper of `id`, if it has one.
+fn wrapper<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, id: NodeId) -> Option<R::Object<'s>> {
+    let wrappers = dom.wrappers.borrow();
+    let value = s.weak_value(wrappers.by_node.get(&id)?)?;
+    s.as_object(value)
+}
+
+/// The root of `id`'s tree. A shadow tree is part of its host's.
+fn tree_root(doc: &dyn DomTree, id: NodeId) -> NodeId {
+    root_from(doc, id, |_| None)
+}
+
+/// [`tree_root`], which stops at the first node, `id` included, that `known` has a root for.
+fn root_from(doc: &dyn DomTree, id: NodeId, known: impl Fn(NodeId) -> Option<NodeId>) -> NodeId {
+    let mut node = id;
+    loop {
+        if let Some(root) = known(node) {
+            return root;
+        }
+        match doc.parent(node).or_else(|| doc.shadow_host(node)) {
+            Some(up) => node = up,
+            None => return node,
+        }
+    }
+}
+
+/// `id` and every node below it, the parent before its children.
+fn subtree(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![id];
+    while let Some(node) = stack.pop() {
+        nodes.push(node);
+        stack.extend(doc.children(node).iter().rev());
+        stack.extend(doc.shadow_root(node));
+    }
+    nodes
+}
+
+/// The group of the tree under `root`: the live one, or a new one. A group is held by its
+/// wrappers only, and when it is collected the tree goes on the list [`free_collected`]
+/// frees. The document's never is: the global's `document` holds the document's wrapper.
+fn group<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId) -> JsResult<R::Object<'s>> {
+    let live = {
+        let wrappers = dom.wrappers.borrow();
+        match wrappers.trees.get(&root) {
+            Some(tree) => s.weak_value(&tree.group).and_then(|group| s.as_object(group)),
+            None => None,
+        }
+    };
+    if let Some(group) = live {
+        return Ok(group);
+    }
+    let group = s.new_instance::<WrapperGroup>(WrapperGroupData {
+        wrappers: TracedMap::new(),
+    })?;
+    let collected = Rc::clone(&dom.collected);
+    // a list another borrow holds loses the root, which leaves the tree in the document,
+    // never frees one still in use
+    let weak = s.weak(
+        group.into(),
+        Box::new(move || {
+            if let Ok(mut roots) = collected.try_borrow_mut() {
+                roots.push(root);
+            }
+        }),
+    );
+    // a tree whose group went before its root was freed: its old members' wrappers are gone
+    let old = dom.wrappers.borrow_mut().trees.insert(
+        root,
+        Tree {
+            group: weak,
+            members: HashSet::new(),
+        },
+    );
+    if let Some(old) = old {
+        let mut wrappers = dom.wrappers.borrow_mut();
+        for member in old.members {
+            wrappers.root_of.remove(&member);
+        }
+    }
+    Ok(group)
+}
+
+/// Puts `wrapper`, of node `id`, in the group of the tree under `root`.
+fn join<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    dom: &DomData<R>,
+    root: NodeId,
+    id: NodeId,
+    wrapper: R::Object<'s>,
+) -> JsResult<()> {
+    let group = group::<R>(s, dom, root)?;
+    if let Some(data) = s.unwrap::<WrapperGroup>(group) {
+        data.wrappers.insert(s, id, wrapper.into());
+    }
+    if let Some(node) = s.unwrap::<Node>(wrapper) {
+        s.store(node.group(), Some(group.into()));
+    }
+    let mut wrappers = dom.wrappers.borrow_mut();
+    if let Some(tree) = wrappers.trees.get_mut(&root) {
+        tree.members.insert(id);
+    }
+    wrappers.root_of.insert(id, root);
+    Ok(())
+}
+
+/// Takes `id` out of the group of the tree under `root`. Returns whether that tree has no
+/// wrapped node left.
+fn leave<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId, id: NodeId) -> bool {
+    let group = {
+        let wrappers = dom.wrappers.borrow();
+        wrappers.trees.get(&root).and_then(|tree| s.weak_value(&tree.group))
+    };
+    if let Some(data) = group
+        .and_then(|group| s.as_object(group))
+        .and_then(|group| s.unwrap::<WrapperGroup>(group))
+    {
+        data.wrappers.remove(&id);
+    }
+    let mut wrappers = dom.wrappers.borrow_mut();
+    wrappers.root_of.remove(&id);
+    let empty = match wrappers.trees.get_mut(&root) {
+        Some(tree) => {
+            tree.members.remove(&id);
+            tree.members.is_empty()
+        }
+        None => true,
+    };
+    if empty {
+        wrappers.trees.remove(&root);
+    }
+    empty
+}
+
+/// After a change, puts every wrapped node under each of `moved` (the nodes the change took
+/// out of one tree or put into another) in its new tree's group, and frees a detached tree
+/// the change left without a wrapped node: nothing can reach it any more.
+pub(crate) fn settle<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -> JsResult<()> {
+    let dom = dom::<R>(s)?;
+    let mut left = Vec::new();
+    for &node in moved {
+        let (root, below) = read::<R, _>(s, |doc| (tree_root(doc, node), subtree(doc, node)))?;
+        let wrapped: Vec<(NodeId, NodeId)> = {
+            let wrappers = dom.wrappers.borrow();
+            below
+                .iter()
+                .filter_map(|id| wrappers.root_of.get(id).map(|&old| (*id, old)))
+                .filter(|&(_, old)| old != root)
+                .collect()
+        };
+        // the handles first: out of its old group, a wrapper may have no other holder
+        let wrapped: Vec<_> = wrapped
+            .into_iter()
+            .map(|(id, old)| (id, old, wrapper::<R>(s, dom, id)))
+            .collect();
+        // and the group they go to, made before any leaves its old one: making it can fail
+        // (a termination), and then every wrapper is still in a group with its tree
+        if wrapped.iter().any(|(_, _, object)| object.is_some()) {
+            group::<R>(s, dom, root)?;
+        }
+        for (id, old, object) in wrapped {
+            if leave::<R>(s, dom, old, id) {
+                left.push(old);
+            }
+            match object {
+                Some(object) => join::<R>(s, dom, root, id, object)?,
+                None => {
+                    dom.wrappers.borrow_mut().by_node.remove(&id);
+                }
+            }
+        }
+        if !dom.wrappers.borrow().trees.contains_key(&root) {
+            left.push(root);
+        }
+    }
+    for root in left {
+        if !dom.wrappers.borrow().trees.contains_key(&root) {
+            free::<R>(s, dom, root)?;
+        }
+    }
+    Ok(())
+}
+
+/// Frees the trees whose group was collected since the last change.
+fn free_collected<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    let dom = dom::<R>(s)?;
+    // a document the host holds: keep the lists for the next write, which this one is not
+    if dom.doc.try_borrow_mut().is_err() {
+        return Ok(());
+    }
+    let roots = match dom.collected.try_borrow_mut() {
+        Ok(mut roots) => mem::take(&mut *roots),
+        Err(_) => return Ok(()),
+    };
+    if !dom.pinned.borrow().is_empty() {
+        let released = read::<R, _>(s, |doc| doc.pins_released())?;
+        if released != dom.pins_released.replace(released) {
+            let pinned = mem::take(&mut *dom.pinned.borrow_mut());
+            for root in pinned {
+                free::<R>(s, dom, root)?;
+            }
+        }
+    }
+    for root in roots {
+        let gone = {
+            let wrappers = dom.wrappers.borrow();
+            match wrappers.trees.get(&root) {
+                Some(tree) => s.weak_value(&tree.group).is_none(),
+                None => true,
+            }
+        };
+        if !gone {
+            continue;
+        }
+        {
+            let mut wrappers = dom.wrappers.borrow_mut();
+            if let Some(tree) = wrappers.trees.remove(&root) {
+                for member in tree.members {
+                    wrappers.root_of.remove(&member);
+                    wrappers.by_node.remove(&member);
+                }
+            }
+        }
+        free::<R>(s, dom, root)?;
+    }
+    Ok(())
+}
+
+/// Frees the tree under `root` when nothing can reach it: `root` is no node's child, not the
+/// document, not a shadow root, and no node in the tree has a live wrapper. Checked against
+/// the document, not the groups, so a tree the host changed outside the bindings is kept.
+fn free<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId) -> JsResult<()> {
+    let nodes = read::<R, _>(s, |doc| {
+        let detached = doc.has_node(root)
+            && doc.parent(root).is_none()
+            && doc.shadow_host(root).is_none()
+            && root != doc.root()
+            && matches!(
+                doc.node_type(root),
+                NodeType::ElementNode | NodeType::TextNode | NodeType::CommentNode | NodeType::DocTypeNode
+            );
+        detached.then(|| subtree(doc, root))
+    })?;
+    let Some(nodes) = nodes else {
+        return Ok(());
+    };
+    for &id in &nodes {
+        if wrapper::<R>(s, dom, id).is_some() {
+            return Ok(());
+        }
+    }
+    if !write_now::<R, _>(s, |doc| doc.free_tree(root))? {
+        let mut pinned = dom.pinned.borrow_mut();
+        if !pinned.contains(&root) {
+            pinned.push(root);
+        }
+        return Ok(());
+    }
+    // the entries of dead wrappers and groups: a tree's members are all below its root, so
+    // the freed nodes cover them
+    let mut wrappers = dom.wrappers.borrow_mut();
+    for id in &nodes {
+        wrappers.by_node.remove(id);
+        wrappers.root_of.remove(id);
+        wrappers.trees.remove(id);
+    }
+    Ok(())
 }
 
 /// [`wrap`], with `None` as `null`.

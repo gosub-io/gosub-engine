@@ -88,20 +88,18 @@ fn check(html: &str, scripts: &[&str]) {
     check_doc(parse(html), scripts);
 }
 
-/// Each script is true on a realm with `doc` as its document.
+/// Each script is true on a realm with `doc` as its document. Each runs in an `enter` of its
+/// own, as a task would, so a [`GC`] step has collected before the next script.
 fn check_doc(doc: DocHandle, scripts: &[&str]) {
-    realm().enter(|s| {
+    let mut realm = realm();
+    realm.enter(|s| {
         if s.try_catch(|s| gosub_js_dom::install::<V8>(s, doc)).is_err() {
             panic!("install failed");
         }
-        for script in scripts {
-            match s.try_catch(|s| s.evaluate(script, &origin())) {
-                Ok(value) => assert!(s.to_boolean(value), "{script}"),
-                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
-                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
-            }
-        }
     });
+    for &script in scripts {
+        realm.enter(|s| run(s, script));
+    }
 }
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title></head>\
@@ -180,7 +178,7 @@ fn a_wrapper_outlives_a_collection_while_its_node_lives() {
         PAGE,
         &[
             "document.getElementById('child').mark = 'kept'; true",
-            "gc(); true",
+            GC,
             "document.getElementById('child').mark === 'kept'",
             "document.getElementById('parent').childNodes[1].mark === 'kept'",
         ],
@@ -593,6 +591,21 @@ impl gosub_js_dom::DomTree for Counting {
     fn has_node(&self, id: NodeId) -> bool {
         Some(id) != self.gone && self.inner().has_node(id)
     }
+    fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().shadow_host(id)
+    }
+    fn shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().shadow_root(id)
+    }
+    fn free_tree(&mut self, root: NodeId) -> bool {
+        self.inner_mut().free_tree(root)
+    }
+    fn claim_scripting(&mut self, token: &std::sync::Arc<()>) -> bool {
+        self.inner_mut().claim_scripting(token)
+    }
+    fn pins_released(&self) -> u64 {
+        self.inner().pins_released()
+    }
     fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
         self.inner_mut().pre_insert(node, parent, child)
     }
@@ -952,6 +965,33 @@ fn a_document_the_host_holds_throws_instead_of_panicking() {
         run(s, "document.body.textContent = 'y'");
         assert_eq!(run(s, "document.body.textContent"), "y");
     });
+}
+
+#[test]
+fn a_write_the_host_blocks_frees_nothing_and_the_next_one_frees_all() {
+    let doc = parse_impl("<body></body>");
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+    });
+    let start = doc.borrow().node_count();
+    realm.enter(|s| run(s, "for (let i = 0; i < 100; i++) document.createElement('div'); true"));
+    realm.enter(|s| run(s, GC));
+    let shared = doc.borrow();
+    realm.enter(|s| {
+        run(
+            s,
+            "try { document.body.appendChild(document.createElement('i')); false } \
+             catch (e) { e.message.includes('in use') }",
+        )
+    });
+    drop(shared);
+    realm.enter(|s| run(s, CHANGE));
+    // the divs, which the blocked write could not free, are freed by the next one
+    assert_eq!(doc.borrow().node_count(), start + 1);
 }
 
 #[test]
@@ -1590,4 +1630,527 @@ fn an_index_loop_over_a_token_list_is_linear() {
     );
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+/// Runs each script (each must be true) on a realm with `html` as its document, each in an
+/// `enter` of its own, and gives the document's node count after each.
+fn node_counts(html: &str, scripts: &[&str]) -> Vec<usize> {
+    let doc = parse_impl(html);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+    });
+    let mut counts = Vec::new();
+    for &script in scripts {
+        realm.enter(|s| run(s, script));
+        counts.push(doc.borrow().node_count());
+    }
+    counts
+}
+
+/// A full collection, run as a task when the `enter` ends (see [`node_counts`]), so that it
+/// takes all a script can no longer reach. A `gc()` that runs at once also scans the native
+/// stack for pointers into the cppgc heap, and a stale word there (one a test thread before
+/// left on a reused stack, say) can keep a tree alive now and then.
+const GC: &str = "gc({ type: 'major', execution: 'async' }); true";
+
+/// A change after a collection: frees what the collection left unreachable, and adds one node.
+const CHANGE: &str = "document.body.appendChild(document.createElement('i')); true";
+
+#[test]
+fn elements_a_script_makes_and_drops_are_freed() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "for (let i = 0; i < 2000; i++) document.createElement('div'); true",
+            "for (let i = 0; i < 100; i++) { document.createTextNode('t'); document.createComment('c'); } true",
+            "document.body.removeChild(document.getElementById('p')); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 2000);
+    assert_eq!(counts[2], counts[1] + 200);
+    // the removed p and its text are kept while the script may still hold the p
+    assert_eq!(counts[3], counts[2], "{counts:?}");
+    assert_eq!(counts[5], counts[0] - 2 + 1, "{counts:?}");
+}
+
+#[test]
+fn text_content_in_a_loop_frees_the_children_it_replaces() {
+    // the old text nodes never had a wrapper: freed at once, no collection needed
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "const p = document.getElementById('p'); for (let i = 0; i < 1000; i++) p.textContent = 'x' + i; true",
+        ],
+    );
+    assert_eq!(counts[1], counts[0], "{counts:?}");
+
+    // the old text nodes had a wrapper: freed once it is collected
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "const p = document.getElementById('p'); \
+             for (let i = 0; i < 500; i++) { p.firstChild.mark = i; p.textContent = 'x' + i } true",
+            GC,
+            CHANGE,
+            "p.textContent === 'x499'",
+        ],
+    );
+    // the first text node and the 499 made by the loop, each marked before it was replaced
+    assert_eq!(counts[1], counts[0] + 500);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+#[test]
+fn copies_a_script_drops_are_freed() {
+    let counts = node_counts(
+        "<body><div id=d><p>a<b>b</b></p><!--c--></div></body>",
+        &[
+            "true",
+            "const d = document.getElementById('d'); for (let i = 0; i < 100; i++) d.cloneNode(true); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 600);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+#[test]
+fn a_removed_tree_is_freed_with_its_template_and_shadow_contents() {
+    let counts = node_counts(
+        "<body><div id=h><template shadowrootmode=open><span>s</span></template>light</div>\
+         <section id=t><template><b>x</b></template></section></body>",
+        &[
+            "true",
+            "document.getElementById('h').remove(); document.getElementById('t').remove(); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    // freed: the div, its shadow root, the span, its text and "light"; the section, the
+    // template and the template's b and text. The change adds one
+    assert_eq!(counts[3], counts[0] - 9 + 1, "{counts:?}");
+}
+
+#[test]
+fn a_node_a_script_holds_is_not_freed() {
+    check(
+        "<body><p id=p>old</p></body>",
+        &[
+            "globalThis.kept = document.getElementById('p').removeChild(document.getElementById('p').firstChild); true",
+            GC,
+            CHANGE,
+            "kept.data === 'old' && kept.parentNode === null",
+            "document.getElementById('p').appendChild(kept) === kept && document.getElementById('p').textContent === 'old'",
+        ],
+    );
+}
+
+#[test]
+fn a_held_node_keeps_every_wrapper_of_its_tree() {
+    check(
+        "<body></body>",
+        &[
+            "{ const r = document.createElement('div'); \
+             r.appendChild(document.createElement('p')).appendChild(document.createElement('span')); \
+             r.firstChild.firstChild.mark = 'm'; \
+             globalThis.ref = new WeakRef(r.firstChild.firstChild); \
+             globalThis.seen = new WeakMap([[r.firstChild.firstChild, 1]]); \
+             globalThis.root = r } true",
+            GC,
+            CHANGE,
+            // the span is reached through the p, which never had a wrapper of its own kept
+            "root.firstChild.firstChild.mark === 'm'",
+            "ref.deref() === root.firstChild.firstChild",
+            "seen.get(root.firstChild.firstChild) === 1",
+            // holding the deepest node keeps the root too
+            "globalThis.leaf = root.firstChild.firstChild; root.mark = 'r'; delete globalThis.root; true",
+            GC,
+            CHANGE,
+            "leaf.parentNode.parentNode.mark === 'r'",
+        ],
+    );
+}
+
+#[test]
+fn a_tree_put_back_in_the_document_keeps_its_wrappers() {
+    check(
+        "<body></body>",
+        &[
+            "{ const r = document.createElement('div'); r.appendChild(document.createElement('span')).mark = 's'; \
+             globalThis.root = r } true",
+            GC,
+            CHANGE,
+            "document.body.appendChild(root); delete globalThis.root; true",
+            GC,
+            CHANGE,
+            // after the `i` the first change added
+            "document.body.childNodes[1].firstChild.mark === 's'",
+        ],
+    );
+}
+
+#[test]
+fn a_node_moved_to_another_tree_lives_with_that_tree() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const a = document.createElement('div'); const c = a.appendChild(document.createElement('span')); \
+             c.mark = 'c'; a.appendChild(document.createElement('em')); \
+             globalThis.b = document.createElement('section'); b.appendChild(c) } true",
+            GC,
+            CHANGE,
+            "b.firstChild.mark === 'c' && b.firstChild.parentNode === b",
+        ],
+    );
+    // a and its em are freed; b and the span stay
+    assert_eq!(counts[1], counts[0] + 4);
+    assert_eq!(counts[3], counts[0] + 2 + 1, "{counts:?}");
+}
+
+#[test]
+fn a_list_keeps_its_node() {
+    check(
+        "<body></body>",
+        &[
+            "globalThis.kids = (() => { const d = document.createElement('div'); \
+             d.appendChild(document.createElement('i')); return d.childNodes })(); \
+             globalThis.classes = (() => { const d = document.createElement('div'); \
+             d.className = 'a'; return d.classList })(); true",
+            GC,
+            CHANGE,
+            "kids.length === 1 && kids[0].nodeName === 'I'",
+            "classes.contains('a') && (classes.add('b'), classes.value === 'a b')",
+        ],
+    );
+}
+
+#[test]
+fn a_static_list_keeps_the_trees_its_nodes_went_to() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            // the spans never had a wrapper; emptying the div makes each a tree of its own
+            "{ const d = document.createElement('div'); \
+             d.appendChild(document.createElement('span')).appendChild(document.createElement('b')); \
+             d.appendChild(document.createElement('span')); \
+             globalThis.found = d.querySelectorAll('span'); d.textContent = '' } true",
+            GC,
+            CHANGE,
+            "found.length === 2 && found[0].firstChild.nodeName === 'B' && found[1].parentNode === null",
+            "found[0].firstChild.mark = 'm'; true",
+            GC,
+            CHANGE,
+            "found[0].firstChild.mark === 'm'",
+            "delete globalThis.found; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 4);
+    // the div is freed, the spans and the b stay with the list
+    assert_eq!(counts[3], counts[0] + 3 + 1, "{counts:?}");
+    assert_eq!(counts[11], counts[0] + 3, "{counts:?}");
+}
+
+#[test]
+fn a_live_collection_keeps_its_root() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const d = document.createElement('div'); d.mark = 'd'; \
+             d.appendChild(document.createElement('span')).appendChild(document.createElement('b')); \
+             globalThis.bs = d.getElementsByTagName('b'); \
+             const e = document.createElement('div'); e.className = 'x'; \
+             e.appendChild(document.createElement('p')).className = 'x'; \
+             globalThis.xs = e.getElementsByClassName('x'); \
+             const f = document.createElement('div'); f.appendChild(document.createElement('em')); \
+             globalThis.kids = f.children } true",
+            GC,
+            CHANGE,
+            "bs.length === 1 && bs[0].parentNode.parentNode.mark === 'd'",
+            "xs.length === 1 && xs[0].nodeName === 'P'",
+            "kids.length === 1 && kids[0].nodeName === 'EM'",
+            "delete globalThis.bs; delete globalThis.xs; delete globalThis.kids; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 7);
+    assert_eq!(counts[3], counts[0] + 7 + 1, "{counts:?}");
+    assert_eq!(counts[9], counts[0] + 2, "{counts:?}");
+}
+
+#[test]
+fn children_lives_as_long_as_its_node() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const d = document.createElement('div'); d.appendChild(document.createElement('p')); \
+             d.children.mark = 'k'; globalThis.root = d; document.body.children.mark = 'b' } true",
+            GC,
+            CHANGE,
+            "root.children.mark === 'k' && root.children === root.children && document.body.children.mark === 'b'",
+            "delete globalThis.root; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 2);
+    // the div and its p are freed once nothing holds the div, though its children was read
+    assert_eq!(counts[7], counts[0] + 2, "{counts:?}");
+}
+
+#[test]
+fn wrappers_of_the_document_outlive_every_collection() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "document.getElementById('p').firstChild.mark = 1; true",
+            GC,
+            CHANGE,
+            "document.getElementById('p').firstChild.mark === 1",
+        ],
+    );
+    assert_eq!(counts[3], counts[0] + 1);
+}
+
+#[test]
+fn freeing_a_wide_tree_is_linear() {
+    let html = format!("<body><div id=w>{}</div></body>", "<i></i>".repeat(80000));
+    let started = std::time::Instant::now();
+    let counts = node_counts(
+        &html,
+        &["true", "document.getElementById('w').remove(); true", GC, CHANGE],
+    );
+    let took = started.elapsed();
+    assert_eq!(counts[3], counts[0] - 80001 + 1, "{counts:?}");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn freeing_a_select_with_many_options_is_linear() {
+    // a select left without an enabled option walks its list on every option it loses
+    let html = format!(
+        "<body><select id=s>{}</select></body>",
+        "<option disabled>o</option>".repeat(20000)
+    );
+    let started = std::time::Instant::now();
+    let counts = node_counts(
+        &html,
+        &["true", "document.getElementById('s').remove(); true", GC, CHANGE],
+    );
+    let took = started.elapsed();
+    assert_eq!(counts[3], counts[0] - 40001 + 1, "{counts:?}");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn insert_before_moves_a_node_out_of_the_tree_it_leaves() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const a = document.createElement('div'); const c = a.appendChild(document.createElement('span')); \
+             c.mark = 'c'; a.appendChild(document.createElement('em')); \
+             globalThis.b = document.createElement('section'); const first = b.appendChild(document.createElement('p')); \
+             b.insertBefore(c, first) } true",
+            GC,
+            CHANGE,
+            "b.firstChild.mark === 'c' && b.firstChild.parentNode === b && b.lastChild.nodeName === 'P'",
+        ],
+    );
+    // a and its em are freed; b, its p and the span stay
+    assert_eq!(counts[1], counts[0] + 5);
+    assert_eq!(counts[3], counts[0] + 3 + 1, "{counts:?}");
+}
+
+#[test]
+fn replace_child_frees_the_node_it_takes_out() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "{ const p = document.getElementById('p'); const n = document.createElement('b'); n.mark = 'n'; \
+             p.firstChild.mark = 'o'; p.replaceChild(n, p.firstChild) } true",
+            GC,
+            CHANGE,
+            "document.getElementById('p').firstChild.mark === 'n'",
+        ],
+    );
+    // the b is added and the old text freed
+    assert_eq!(counts[1], counts[0] + 1);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+/// Runs `script`, which must be true.
+fn run(s: &mut <V8 as Runtime>::Scope<'_>, script: &str) {
+    match s.try_catch(|s| s.evaluate(script, &origin())) {
+        Ok(value) => assert!(s.to_boolean(value), "{script}"),
+        Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+        Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+    }
+}
+
+#[test]
+fn a_node_the_host_pinned_is_not_freed_until_it_lets_go() {
+    let doc = parse_impl("<body><p id=p>x</p><p id=q>y</p></body>");
+    let (pinned, other) = {
+        let doc = doc.borrow();
+        let (Some(p), Some(q)) = (doc.node_by_named_id("p"), doc.node_by_named_id("q")) else {
+            panic!("no p or q");
+        };
+        (doc.children(p)[0], doc.children(q)[0])
+    };
+    // as the host would for a hovered node
+    doc.borrow_mut().pin(pinned);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(
+            s,
+            "document.getElementById('p').textContent = 'x2'; document.getElementById('q').textContent = 'y2'; true",
+        );
+        assert!(doc.borrow().contains(pinned), "a pinned node was freed");
+        assert!(!doc.borrow().contains(other), "an unpinned node was kept");
+        assert_eq!(doc.borrow().parent(pinned), None);
+
+        doc.borrow_mut().unpin(pinned);
+        run(s, CHANGE);
+        assert!(
+            !doc.borrow().contains(pinned),
+            "the node was kept after the host let go"
+        );
+    });
+}
+
+#[test]
+fn an_element_the_parser_has_open_is_not_freed() {
+    // the parser pins the elements it still has open; a parser-blocking script can remove one
+    let doc = parse_impl("<body><div id=open><i>a</i></div></body>");
+    let open = {
+        let doc = doc.borrow();
+        let Some(open) = doc.node_by_named_id("open") else {
+            panic!("no div");
+        };
+        open
+    };
+    doc.borrow_mut().pin(open);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(s, "document.getElementById('open').remove(); true");
+    });
+    realm.enter(|s| run(s, GC));
+    realm.enter(|s| run(s, CHANGE));
+    {
+        let doc = doc.borrow();
+        assert!(doc.contains(open), "an open element was freed");
+        assert_eq!(doc.node_type(open), NodeType::ElementNode);
+        assert_eq!(doc.children(open).len(), 1);
+    }
+    // the parser can still insert into it
+    let text = doc.borrow_mut().create_text("b", Location::default());
+    if doc.borrow_mut().attach(text, open, None).is_err() {
+        panic!("no insert into the open element");
+    }
+    assert_eq!(doc.borrow().children(open).len(), 2);
+
+    doc.borrow_mut().unpin(open);
+    realm.enter(|s| run(s, CHANGE));
+    assert!(
+        !doc.borrow().contains(open),
+        "the element was kept after the parser let go"
+    );
+    assert!(!doc.borrow().contains(text));
+}
+
+#[test]
+fn a_document_has_one_realm_at_a_time() {
+    let doc = parse_impl("<body></body>");
+    let mut first = realm();
+    first.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle))
+            .is_err()
+        {
+            panic!("install failed");
+        }
+    });
+    realm().enter(
+        |s| match s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle)) {
+            Err(Caught::Exception { message, .. }) => {
+                assert!(message.contains("the document already has a realm"), "{message}");
+            }
+            _ => panic!("a second realm took the document"),
+        },
+    );
+    drop(first);
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle))
+            .is_err()
+        {
+            panic!("the document stayed taken after its realm went");
+        }
+        run(s, "document.body.nodeName === 'BODY'");
+    });
+}
+
+#[test]
+fn a_pinned_tree_costs_nothing_until_its_pin_goes() {
+    // a removed tree the host still holds a node of is tried again only once a pin goes
+    let html = format!(
+        "<body><div id=w><b id=held></b>{}</div></body>",
+        "<i></i>".repeat(50000)
+    );
+    let doc = parse_impl(&html);
+    let (w, held) = {
+        let doc = doc.borrow();
+        let (Some(w), Some(held)) = (doc.node_by_named_id("w"), doc.node_by_named_id("held")) else {
+            panic!("no w or held");
+        };
+        (w, held)
+    };
+    doc.borrow_mut().pin(held);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(s, "document.getElementById('w').remove(); true");
+    });
+    realm.enter(|s| run(s, GC));
+    let started = std::time::Instant::now();
+    realm.enter(|s| {
+        run(
+            s,
+            "for (let i = 0; i < 5000; i++) document.body.setAttribute('n', i); true",
+        )
+    });
+    let took = started.elapsed();
+    assert!(doc.borrow().contains(w), "a tree with a pinned node was freed");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+
+    doc.borrow_mut().unpin(held);
+    realm.enter(|s| run(s, CHANGE));
+    assert!(!doc.borrow().contains(w), "the tree was kept after its pin went");
 }
