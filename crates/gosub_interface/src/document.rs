@@ -35,6 +35,8 @@ pub enum AttachError {
     Cycle,
     /// The node is a shadow root, which hangs off its host and is never anyone's child.
     ShadowRoot,
+    /// The node is a document, which is never anyone's child.
+    Document,
 }
 
 /// Storage-agnostic document interface.
@@ -75,8 +77,30 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Shallow-copy a node: same type/data/attributes, no children, unattached.
     fn duplicate_node(&mut self, id: NodeId) -> NodeId;
 
+    // Documents
+    //
+    // One store can hold more than one document: [`Self::root`] is the one that is parsed and
+    // rendered, and a template's contents belong to an inert document of their own (HTML
+    // 4.12.3). Every node has a node document, and moving a node into another document's tree
+    // adopts it.
+
+    /// The node document of `id` (DOM 4.4). A document is its own; an id the store does not
+    /// hold gives the main document.
+    fn owner_document(&self, id: NodeId) -> NodeId;
+
+    /// The "appropriate template contents owner document" of `document` (HTML 4.12.3): an
+    /// inert document, made the first time it is asked for and the same one after that. An
+    /// inert document is its own. For any other node it is that of the node's document.
+    fn template_contents_owner(&mut self, document: NodeId) -> NodeId;
+
+    /// "Adopt" (DOM 4.5): take `node` out of its parent, then make `document` the node
+    /// document of `node` and its shadow-including descendants. Does nothing when `node` is a
+    /// document or a shadow root, or `document` is not a document.
+    fn adopt(&mut self, node: NodeId, document: NodeId);
+
     // Tree structure - all navigation returns NodeId, never &Node
 
+    /// The document that is parsed and rendered.
     fn root(&self) -> NodeId;
     fn parent(&self, id: NodeId) -> Option<NodeId>;
     fn children(&self, id: NodeId) -> &[NodeId];
@@ -84,8 +108,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// Whether `id` is a node of this document, attached or not. False once it is removed.
     fn contains(&self, id: NodeId) -> bool;
 
-    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. On an
-    /// error nothing changes.
+    /// Insert `node` under `parent`, at `position` or last, moving it from where it was. A node
+    /// of another document is adopted into `parent`'s. On an error nothing changes.
     fn attach(&mut self, node: NodeId, parent: NodeId, position: Option<usize>) -> Result<(), AttachError>;
     fn detach(&mut self, node: NodeId);
     /// Delete `node` itself, and its shadow root if it is a host. Their children are not
