@@ -35,6 +35,13 @@ fn page(body_html: &str) -> Ctx {
 
 /// A laid-out context for `body_html` at `url`.
 fn page_at(url: &str, body_html: &str) -> Ctx {
+    let mut ctx = unrendered_page_at(url, body_html);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx
+}
+
+/// A context for `body_html` at `url` with its document set, not yet rendered.
+fn unrendered_page_at(url: &str, body_html: &str) -> Ctx {
     let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
     ctx.set_rasterizer(Box::new(StubRasterizer), RasterStrategy::ParallelCached);
     ctx.set_viewport(Viewport {
@@ -48,7 +55,6 @@ fn page_at(url: &str, body_html: &str) -> Ctx {
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse(url).unwrap_or_else(|_| unreachable!()));
     ctx.set_document(Arc::new(doc), None);
-    ctx.rebuild_pipeline_cache_if_needed();
     ctx
 }
 
@@ -3005,6 +3011,87 @@ fn a_hover_rule_that_differs_in_case_restyles_in_quirks_mode() {
     }
 }
 
+/// The tab half answers hover and hit tests from the frame it was handed: with the document
+/// half's render gone, a link, its referrer policy, the cursor over text and a field, and a
+/// context menu's hit test are what that frame shows.
+#[test]
+fn the_hover_and_hit_tests_are_answered_from_the_frame() {
+    let mut ctx = page(
+        r#"<a id="l" href="/l" referrerpolicy="no-referrer" style="display:block;height:30px">link</a>
+           <p id="t" style="height:30px">plain text</p>
+           <input id="i">"#,
+    );
+    render(&mut ctx);
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let link = center(&ctx, by_id(&ctx, "l"));
+    let t = border_box(&ctx, by_id(&ctx, "t"));
+    let text = (t.x + 5.0, t.y + t.height / 2.0);
+    let field = center(&ctx, by_id(&ctx, "i"));
+    ctx.page_mut().pipeline_cache = None;
+    ctx.page_mut().scene_cache = None;
+
+    let (_, url_changed, url) = ctx.update_hover(link.0, link.1);
+    assert!(url_changed);
+    assert_eq!(url.as_deref(), Some("/l"));
+    assert_eq!(
+        ctx.hover_link(),
+        Some(("/l".to_string(), Some(gosub_sonar::ReferrerPolicy::NoReferrer)))
+    );
+    assert_eq!(ctx.hover_cursor(), CursorShape::Pointer);
+    assert_eq!(
+        ctx.page().hover_link_url.as_deref(),
+        Some("/l"),
+        "the input layer's link"
+    );
+    ctx.update_hover(text.0, text.1);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Text);
+    assert_eq!(ctx.hover_link(), None);
+    ctx.update_hover(field.0, field.1);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Text);
+
+    assert_eq!(
+        ctx.hit_test(link.0, link.1, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/l")
+    );
+    assert_eq!(
+        ctx.hit_test(text.0, text.1, base.as_ref()).text.as_deref(),
+        Some("plain text")
+    );
+    assert!(ctx.hit_test(field.0, field.1, base.as_ref()).is_editable);
+}
+
+/// What a hover does: text no `:hover` rule targets records no damage, the same point twice
+/// does nothing, a link a rule targets is a paint-only repaint, a scroll under a still pointer
+/// hits again, and the pointer leaving the page takes link and cursor with it.
+#[test]
+fn a_hover_repaints_only_what_a_hover_rule_targets() {
+    let mut ctx = page(
+        r#"<style>#h:hover { color: red }</style>
+           <a id="h" href="/h" style="display:block;height:40px">h</a>
+           <div id="n" style="height:40px">n</div>
+           <div style="height:2000px"></div>"#,
+    );
+    render(&mut ctx);
+    let n = center(&ctx, by_id(&ctx, "n"));
+    let h = center(&ctx, by_id(&ctx, "h"));
+    assert_eq!(ctx.update_hover(n.0, n.1), (false, false, None));
+    assert!(ctx.page().damage.is_none(), "no :hover rule on #n");
+    assert_eq!(ctx.hover_cursor(), CursorShape::Default);
+    assert_eq!(ctx.update_hover(n.0, n.1), (false, false, None));
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, Some("/h".to_string())));
+    assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+    render(&mut ctx);
+    ctx.set_scroll(0.0, n.1 - h.1);
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, None));
+    ctx.set_scroll(0.0, 0.0);
+    render(&mut ctx);
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, Some("/h".to_string())));
+    render(&mut ctx);
+    assert_eq!(ctx.update_hover(-5.0, -5.0), (true, true, None));
+    assert_eq!(ctx.hover_link(), None);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Default);
+}
+
 /// Regions are made once per layout, not per hit test, and a hover's paint-only repaint keeps
 /// them.
 #[test]
@@ -3084,16 +3171,95 @@ fn the_regions_follow_a_hover_that_hides_or_shows() {
         let (x, y) = center(&ctx, by_id(&ctx, id));
         ctx.update_hover(x, y);
         render(&mut ctx);
-        let page = ctx.page();
-        let regions = page.hit_regions().expect("laid out");
-        let layer_list = page.active_layer_list().expect("laid out");
-        for y in (0..200).step_by(2) {
-            for x in (0..400).step_by(7) {
-                let (x, y) = (f64::from(x), f64::from(y));
-                let want = layer_list.find_element_at(x, y, 0.0, 0.0);
-                let got = regions.at(x, y, (0.0, 0.0)).map(|r| r.target.element);
-                assert_eq!(got, want, "({x}, {y}) hovering #{id}");
-            }
+        assert_regions_hit_what_the_list_hits(&ctx, (400, 200), id);
+    }
+}
+
+/// Scan the top left `width` x `height` of the page: the regions hit what the layer list hits.
+fn assert_regions_hit_what_the_list_hits(ctx: &Ctx, (width, height): (u16, u16), hovering: &str) {
+    let page = ctx.page();
+    let regions = page.hit_regions().expect("laid out");
+    let layer_list = page.active_layer_list().expect("laid out");
+    for y in (0..height).step_by(2) {
+        for x in (0..width).step_by(7) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let want = layer_list.find_element_at(x, y, 0.0, 0.0);
+            let got = regions.at(x, y, (0.0, 0.0)).map(|r| r.target.element);
+            assert_eq!(got, want, "({x}, {y}) hovering #{hovering}");
         }
     }
+}
+
+/// A hover that restyles more nodes than the adapter lists one by one (a custom property over
+/// thousands of links): every region's visibility is read again, on the same layer list.
+#[test]
+fn the_regions_follow_a_hover_that_restyles_thousands_of_nodes() {
+    let links: String = (0..1500).map(|i| format!("<a href=\"/{i}\">{i}</a> ")).collect();
+    let mut ctx = page(&format!(
+        r#"<style>
+             #w {{ --v: visible }} #w:hover {{ --v: hidden }} #w a {{ visibility: var(--v) }}
+             #h {{ display: block; height: 20px }}
+           </style>
+           <div id="h">h</div><div id="w">{links}</div>"#
+    ));
+    render(&mut ctx);
+    let first = Arc::clone(ctx.page().active_layer_list().expect("laid out"));
+    let (x, y) = center(&ctx, by_id(&ctx, "w"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    let after = ctx.page().active_layer_list().expect("laid out");
+    assert!(Arc::ptr_eq(&first, after), "a paint-only repaint keeps the layer list");
+    assert_regions_hit_what_the_list_hits(&ctx, (800, 80), "w");
+}
+
+/// A hover that hides a box with anonymous table boxes in it: the anonymous boxes' styles go
+/// with it, and their regions follow (the border spacing is where only they are hit).
+#[test]
+fn the_regions_follow_a_hover_over_anonymous_table_boxes() {
+    let mut ctx = page(
+        r#"<style>
+             #q { width: 300px; height: 20px; border-spacing: 10px }
+             #q:hover { visibility: hidden }
+             #q span { display: table-cell }
+           </style>
+           <div id="q"><span>a</span><span>b</span></div>"#,
+    );
+    render(&mut ctx);
+    let (x, y) = center(&ctx, by_id(&ctx, "q"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    assert_regions_hit_what_the_list_hits(&ctx, (400, 200), "q");
+}
+
+/// A hover that hides a node laid out into several boxes (an inline element broken over
+/// lines): each of its regions follows.
+#[test]
+fn the_regions_follow_a_hover_that_hides_a_node_with_several_boxes() {
+    let mut ctx = page(r#"<style>#s:hover { visibility: hidden }</style><span id="s">before<br>next line</span>"#);
+    let (x, y) = center(&ctx, by_id(&ctx, "s"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    assert_regions_hit_what_the_list_hits(&ctx, (400, 200), "s");
+}
+
+/// Before the first render there is no frame: a hit test hits nothing and a hover hovers
+/// nothing.
+#[test]
+fn nothing_is_hit_before_the_first_render() {
+    let mut ctx = unrendered_page_at(
+        "http://test.local/page.html",
+        r#"<a href="/l" style="display:block;height:600px">l</a>"#,
+    );
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let hit = ctx.hit_test(30.0, 30.0, base.as_ref());
+    assert_eq!(hit.link_url, None);
+    assert_eq!(hit.text, None);
+    assert_eq!(ctx.update_hover(30.0, 30.0), (false, false, None));
+    assert_eq!(ctx.hover_link(), None);
+    render(&mut ctx);
+    assert_eq!(
+        ctx.hit_test(30.0, 30.0, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/l"),
+        "the same point after the render"
+    );
 }

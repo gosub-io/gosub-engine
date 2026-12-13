@@ -93,17 +93,8 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The referrer policy that link asks for (see [`crate::html::link_referrer_policy`]);
     /// `None` leaves the document's.
     pub(super) hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
-    /// Cursor shape for what is under the pointer, derived from the hovered node's ancestry.
+    /// Cursor shape for what is under the pointer, as the tab half hit it (see [`Self::hover`]).
     pub(super) hover_cursor: CursorShape,
-    /// The last point hit-tested: the point, the scroll it was tested against, and the scene
-    /// it was tested in. Asking again with all of those the same can only produce the answer
-    /// already held.
-    ///
-    /// The scene is part of it because the geometry is what a hit test reads. A re-layout
-    /// under a pointer that has not moved answers the same question differently, and without
-    /// the epoch the cached answer -- hover styling, cursor shape, link URL -- would stand
-    /// until the reader moved the mouse.
-    pub(super) hover_probe: Option<(f64, f64, f64, f64, u64)>,
     /// Gestures in progress and what the last one asked of the embedder; see [`PageInput`].
     pub(super) input: PageInput,
     /// The document's autofocus candidates and whether they were processed; see
@@ -144,6 +135,17 @@ pub(super) struct Frame {
     pub page_width: f64,
     pub page_height: f64,
     pub tile_budget: Arc<TileBudget>,
+    /// What a point hits on the page as it was painted; `None` without a document.
+    pub regions: Option<regions::Regions>,
+}
+
+/// What the pointer is over, as the tab half hit it in a frame's regions.
+pub(super) struct Hover {
+    pub leaf: Option<NodeId>,
+    pub element: Option<LayoutElementId>,
+    pub link: Option<String>,
+    pub link_policy: Option<gosub_sonar::ReferrerPolicy>,
+    pub cursor: CursorShape,
 }
 
 /// What a [`Frame`] shows the page with.
@@ -220,7 +222,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_link_url: None,
             hover_link_policy: None,
             hover_cursor: CursorShape::Default,
-            hover_probe: None,
             input: setup.input,
             autofocus: Default::default(),
             fallback_font_system: setup.fallback_font_system,
@@ -996,6 +997,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             page_width,
             page_height,
             tile_budget: Arc::clone(&self.tile_budget),
+            regions: self.hit_regions(),
         })
     }
 
@@ -1098,13 +1100,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// Current scroll offset in CSS pixels.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn scroll_xy(&self) -> (f64, f64) {
         (self.scroll_x, self.scroll_y)
-    }
-
-    /// Cursor shape for what is under the pointer, as of the last [`Self::update_hover`].
-    pub fn hover_cursor(&self) -> CursorShape {
-        self.hover_cursor
     }
 
     /// Record paint damage covering the margin boxes of `elements`, so the repaint touches
@@ -1124,25 +1122,26 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
     }
 
-    /// What a point hits on the page as last laid out (see [`regions`]); `None` before the
-    /// first layout.
+    /// What a point hits on the page as last laid out and painted (see [`regions`]); `None`
+    /// before the first layout. The regions are made once per layer list; whether each is
+    /// visible is read again for the nodes restyled since the last call.
     pub(super) fn hit_regions(&self) -> Option<regions::Regions> {
         let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
             return None;
         };
+        let restyled = self
+            .document_adapter
+            .as_ref()
+            .map(|adapter| adapter.take_restyled())
+            .unwrap_or_default();
         let mut cached = self.hit_regions.lock();
-        let list = match cached.as_ref() {
-            Some((of, list)) if std::sync::Weak::ptr_eq(of, &Arc::downgrade(layer_list)) => Arc::clone(list),
-            _ => {
-                let list: Arc<[regions::PageRegion]> = regions::collect(layer_list, doc).into();
-                *cached = Some((Arc::downgrade(layer_list), Arc::clone(&list)));
-                list
+        match cached.as_mut() {
+            Some(regions) if std::sync::Weak::ptr_eq(&regions.of, &Arc::downgrade(layer_list)) => {
+                regions.restyle(layer_list, &restyled);
             }
-        };
-        Some(regions::Regions {
-            list,
-            layer_list: Arc::clone(layer_list),
-        })
+            _ => *cached = Some(regions::RegionsOf::new(layer_list, doc)),
+        }
+        cached.as_ref().map(regions::RegionsOf::regions)
     }
 
     /// The font system text measurements use: the rasterizer's, else a shared default.
@@ -1326,56 +1325,20 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.input.cursor_at(self, vp_x, vp_y)
     }
 
-    /// Hit-test at viewport coordinates `(vp_x, vp_y)` and update hover state.
-    ///
-    /// Returns `(visual_dirty, url_changed, link_url)`:
-    /// - `visual_dirty`: a node with a `:hover` CSS rule entered or left the hover chain → needs repaint.
-    /// - `url_changed`: the link URL under the cursor changed → caller should emit a `HoverUrl` event.
-    /// - `link_url`: the href of the nearest `<a>` ancestor, if any.
-    ///
-    /// The cursor shape for the hovered node is derived in the same pass; read it with
-    /// [`Self::hover_cursor`].
-    pub fn update_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
-        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
-
-        let (scroll_x, scroll_y) = (self.scroll_x, self.scroll_y);
-
-        // The same point as last time cannot hover anything new, and a hit test is not free.
-        // Embedders send more of these than one might expect: a windowing system reports
-        // motion when the thing under a still pointer changes, so a page that keeps painting
-        // keeps asking. Scrolling moves the document under the cursor, so that counts as a
-        // move even when the pointer has not.
-        let probe = (vp_x, vp_y, scroll_x, scroll_y, self.scene_epoch);
-        if self.hover_probe == Some(probe) {
-            return (false, false, self.hover_link_url.clone());
-        }
-        self.hover_probe = Some(probe);
-
-        let (new_leaf, new_lei) = {
-            let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
-            self.hit_regions()
-                .and_then(|regions| {
-                    regions
-                        .at(vp_x, vp_y, (scroll_x, scroll_y))
-                        .map(|region| (Some(region.leaf), Some(region.target.element)))
-                })
-                .unwrap_or((None, None))
-        };
-
-        self.apply_hover(new_leaf, new_lei)
-    }
-
-    /// Fold a hit-test result into hover state: ancestor walk for the link and
-    /// `:hover` sensitivity, CSS invalidation for the nodes whose hover state
-    /// changed, and the repaint decision.
-    fn apply_hover(
-        &mut self,
-        new_leaf: Option<NodeId>,
-        new_lei: Option<LayoutElementId>,
-    ) -> (bool, bool, Option<String>) {
+    /// The pointer is over something else now, as the tab half hit it in the frame: keep what
+    /// the input layer reads of it (link, cursor), and restyle and repaint what a `:hover` rule
+    /// targets. Returns whether the page needs a repaint.
+    pub(super) fn hover(&mut self, hover: Hover) -> bool {
+        let Hover {
+            leaf: new_leaf,
+            element: new_lei,
+            link,
+            link_policy,
+            cursor,
+        } = hover;
         // Common case: same element - skip the ancestor walk entirely.
         if new_leaf == self.hover_leaf {
-            return (false, false, self.hover_link_url.clone());
+            return false;
         }
 
         let old_lei = self.hover_layout_element;
@@ -1411,51 +1374,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 .unwrap_or_default()
         });
 
-        // Walk the ancestor chain once for both link detection and fingerprint matching.
-        // Terminate early once both are found.
-        let (link_url, link_policy, new_sensitive) = {
-            let mut link: Option<String> = None;
-            let mut link_policy = None;
-            let mut sensitive = false;
-            let mut cursor = CursorShape::Default;
-
-            if let (Some(leaf), Some(doc)) = (new_leaf, self.document.as_ref()) {
+        // Whether a `:hover` rule targets the new chain.
+        let new_sensitive = match (new_leaf, self.document.as_ref()) {
+            (Some(leaf), Some(doc)) => {
                 let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverAncestorWalk);
-                // Text gets the I-beam unless an enclosing link (checked below) claims the
-                // pointer hand.
-                if doc.node_type(leaf) == NodeType::TextNode {
-                    cursor = CursorShape::Text;
-                }
-                let mut id = leaf;
-                loop {
-                    if !sensitive && hover_matches(fps, doc, id) {
-                        sensitive = true;
-                    }
-                    if link.is_none() && doc.tag_name(id) == Some("a") {
-                        if let Some(href) = doc.attribute(id, "href") {
-                            link = Some(href.to_string());
-                            link_policy = crate::html::link_referrer_policy(doc, id);
-                            cursor = CursorShape::Pointer;
-                        }
-                    }
-                    if cursor != CursorShape::Pointer && is_text_input(doc, id) {
-                        cursor = CursorShape::Text;
-                    }
-                    if sensitive && link.is_some() {
-                        break;
-                    }
-                    match doc.parent(id) {
-                        Some(parent) => id = parent,
-                        None => break,
-                    }
-                }
+                std::iter::successors(Some(leaf), |&id| doc.parent(id)).any(|id| hover_matches(fps, doc, id))
             }
-            self.hover_cursor = cursor;
-            (link, link_policy, sensitive)
+            _ => false,
         };
-
-        let url_changed = link_url != self.hover_link_url;
-        self.hover_link_url = link_url.clone();
+        self.hover_cursor = cursor;
+        self.hover_link_url = link;
         self.hover_link_policy = link_policy;
 
         // Only trigger a style recalc + repaint when a hover-sensitive node entered or left
@@ -1482,7 +1410,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
         }
 
-        (visual_dirty, url_changed, link_url)
+        visual_dirty
     }
 }
 
