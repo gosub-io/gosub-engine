@@ -130,7 +130,14 @@ impl Css3<'_> {
         self.consume(TokenType::LBracket)?;
         self.consume_whitespace_comments();
 
-        let name = self.consume_any_ident()?;
+        // Only an identifier: `consume_any_ident` would take `[.a]` as the attribute `.a`.
+        let t = self.tokenizer.consume();
+        let TokenType::Ident(name) = t.token_type else {
+            return Err(CssError::with_location(
+                format!("Expected an attribute name, got {t:?}").as_str(),
+                t.location,
+            ));
+        };
         self.consume_whitespace_comments();
 
         // `[a b]` is no attribute selector: after the name comes `]` or an operator.
