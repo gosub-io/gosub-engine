@@ -70,6 +70,8 @@ pub trait DomTree {
     fn create_text(&mut self, document: NodeId, data: &str) -> NodeId;
     /// A comment of `document`, not in the tree.
     fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId;
+    /// An empty DocumentFragment of `document` (DOM 4.7).
+    fn create_document_fragment(&mut self, document: NodeId) -> NodeId;
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -345,6 +347,11 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
         let comment = Document::create_comment(self, data, Location::default());
         give_to(self, comment, document)
+    }
+
+    fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
+        let fragment = Document::create_document_fragment(self, Location::default());
+        give_to(self, fragment, document)
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

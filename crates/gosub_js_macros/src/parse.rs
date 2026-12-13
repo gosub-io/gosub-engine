@@ -200,6 +200,8 @@ pub(crate) struct Ret {
     pub unit: bool,
     /// A runtime handle, which goes to JS through `Into`, not `IntoJs`.
     pub handle: bool,
+    /// `R::Object<'s>`: the only handle a constructor may give, its instance.
+    pub object: bool,
     /// An `Option` of a handle; `None` is `null`.
     pub nullable: bool,
 }
@@ -450,6 +452,15 @@ pub(crate) fn interface(definition: Definition, args: InterfaceArgs, block: &mut
         }
 
         match marks.kind {
+            Kind::Constructor if method.ret.nullable => {
+                errors.push(Error::new(marks.span, "a constructor gives its instance, never null"));
+            }
+            Kind::Constructor if method.ret.handle && !method.ret.object => {
+                errors.push(Error::new(
+                    marks.span,
+                    "a constructor gives its data, or its instance as `R::Object<'s>`",
+                ));
+            }
             Kind::Constructor => {
                 let message = "constructor overloads are not supported yet";
                 if constructors.iter().any(|other| same_cfgs(&method.cfgs, &other.cfgs)) {
@@ -1374,6 +1385,7 @@ fn ret(output: &ReturnType, runtime: Option<&Ident>) -> syn::Result<Ret> {
             unit: true,
             handle: false,
             nullable: false,
+            object: false,
         });
     };
     let (fallible, inner) = match (generic_arg(ty, "Result"), generic_arg(ty, "JsResult")) {
@@ -1401,11 +1413,13 @@ fn ret(output: &ReturnType, runtime: Option<&Ident>) -> syn::Result<Ret> {
                     .any(|a| assoc == a)
         })
     });
+    let object = runtime.is_some_and(|rt| handle_type(inner, rt) == Some(Handle::Object));
     Ok(Ret {
         fallible,
         unit: !nullable && is_unit(inner),
         nullable: nullable && handle,
         handle,
+        object,
     })
 }
 

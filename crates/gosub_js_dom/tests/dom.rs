@@ -675,6 +675,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
         self.inner_mut().create_comment(document, data)
     }
+    fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
+        self.inner_mut().create_document_fragment(document)
+    }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }
@@ -1849,6 +1852,67 @@ fn text_content_leaves_template_contents_out() {
             "document.getElementById('t').textContent === ''",
             "document.body.textContent === 'ab'",
             "document.getElementById('t').content.textContent === 'inside'",
+        ],
+    );
+}
+
+#[test]
+fn a_fragment_is_made_by_its_document_or_by_new() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.f = document.createDocumentFragment(); f instanceof DocumentFragment",
+            "f.nodeType === 11 && f.ownerDocument === document && f.firstChild === null && f.parentNode === null",
+            "globalThis.g = new DocumentFragment(); g instanceof DocumentFragment && g.ownerDocument === document",
+            "Object.getPrototypeOf(g) === DocumentFragment.prototype && DocumentFragment.length === 0",
+            "(() => { try { DocumentFragment(); return false; } catch (e) { return e instanceof TypeError; } })()",
+            "globalThis.b = document.createElement('b'); g.appendChild(b); b.parentNode === g",
+            "class F extends DocumentFragment {}; globalThis.sub = new F(); sub instanceof F && sub instanceof DocumentFragment && \
+             sub.appendChild(document.createElement('i')).parentNode === sub",
+            "g.firstChild === b && b.parentNode === g && g.childNodes[0] === b",
+            "globalThis.inert = document.getElementById('t').content.ownerDocument; \
+             inert.createDocumentFragment().ownerDocument === inert",
+        ],
+    );
+}
+
+#[test]
+fn inserting_a_fragment_moves_its_children() {
+    check(
+        "<body><div id=d><p id=last></p></div></body>",
+        &[
+            &format!("const t = {THROWN}; globalThis.d = document.getElementById('d'); true"),
+            "globalThis.f = document.createDocumentFragment(); \
+             f.appendChild(document.createElement('a')); f.appendChild(document.createTextNode('x')); \
+             d.appendChild(f) === f && f.childNodes.length === 0",
+            "d.childNodes.length === 3 && d.childNodes[1].tagName === 'A' && d.lastChild.data === 'x'",
+            "f.appendChild(document.createElement('i')); d.insertBefore(f, d.firstChild) === f",
+            "d.firstChild.tagName === 'I' && f.firstChild === null",
+            "f.appendChild(document.createElement('u')); f.appendChild(document.createElement('s')); \
+             globalThis.old = document.getElementById('last'); d.replaceChild(f, old) === old",
+            "old.parentNode === null && d.childNodes[1].tagName === 'U' && d.childNodes[2].tagName === 'S'",
+            "d.appendChild(document.createDocumentFragment()) !== null && d.childNodes.length === 5",
+            "f.appendChild(document.createElement('a')); f.appendChild(document.createElement('b')); \
+             t(() => document.appendChild(f)) === 'HierarchyRequestError 3' && f.childNodes.length === 2",
+            "globalThis.outer = f.firstChild; t(() => outer.appendChild(f)) === 'HierarchyRequestError 3'",
+            "globalThis.into = document.createDocumentFragment(); into.appendChild(f) === f && \
+             into.childNodes.length === 2 && into.firstChild === outer && f.firstChild === null",
+        ],
+    );
+}
+
+#[test]
+fn template_contents_go_in_as_their_children() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.t = document.getElementById('t'); globalThis.d = document.getElementById('d'); true",
+            "d.appendChild(t.content.cloneNode(true)); d.firstChild.id === 'in' && t.content.firstChild.id === 'in'",
+            "d.firstChild !== t.content.firstChild && d.firstChild.ownerDocument === document",
+            "globalThis.p = t.content.firstChild; d.appendChild(t.content); t.content.firstChild === null",
+            "p.parentNode === d && p.ownerDocument === document && t.content.ownerDocument !== document",
+            "globalThis.f = document.createDocumentFragment(); globalThis.q = f.appendChild(document.createElement('q')); \
+             t.content.appendChild(f); q.parentNode === t.content && q.ownerDocument === t.content.ownerDocument",
         ],
     );
 }
