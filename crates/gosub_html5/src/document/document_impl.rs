@@ -6,7 +6,7 @@ use indexmap::map::Entry;
 use indexmap::IndexMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use url::Url;
 
 use crate::document::node_id_hash::{NodeIdMap, NodeIdSet};
@@ -61,6 +61,9 @@ pub struct DocumentImpl<C: HasDocument> {
     pins: NodeIdMap<u32>,
     /// How many pins were let go of for good: see [`DocumentImpl::pins_released`].
     pins_released: u64,
+    /// What the realm that runs scripts on this document holds, while it lives: see
+    /// [`DocumentImpl::claim_scripting`].
+    scripting: Option<Weak<()>>,
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -96,6 +99,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             changes: 0,
             pins: NodeIdMap::default(),
             pins_released: 0,
+            scripting: None,
         };
         let root = NodeImpl::new_document(Location::default());
         doc.arena.register_node(root);
@@ -1046,6 +1050,18 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     #[must_use]
     pub fn pins_released(&self) -> u64 {
         self.pins_released
+    }
+
+    /// Lets the realm that holds `token` run scripts on this document, unless another realm
+    /// does: one realm per document, so the realm that frees a tree nothing reaches knows of
+    /// every wrapper there is. A realm's claim ends when it drops its token. Returns whether
+    /// the claim was taken.
+    pub fn claim_scripting(&mut self, token: &Arc<()>) -> bool {
+        if self.scripting.as_ref().is_some_and(|held| held.strong_count() > 0) {
+            return false;
+        }
+        self.scripting = Some(Arc::downgrade(token));
+        true
     }
 
     /// Fetch a node reference by id (internal - not in the Document trait)
@@ -3155,5 +3171,15 @@ mod tests {
         assert!(!doc.selectedness.has_no_enabled(empty));
         assert!(!doc.named_ids_by_node.contains_key(&named));
         assert!(!doc.named_id_elements.contains_key(&shadow));
+    }
+
+    #[test]
+    fn a_scripting_claim_lasts_while_its_token_lives() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let first = Arc::new(());
+        assert!(doc.claim_scripting(&first));
+        assert!(!doc.claim_scripting(&Arc::new(())), "a second claim was taken");
+        drop(first);
+        assert!(doc.claim_scripting(&Arc::new(())), "a claim outlived its token");
     }
 }
