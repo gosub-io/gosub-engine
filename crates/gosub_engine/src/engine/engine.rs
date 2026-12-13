@@ -4992,6 +4992,54 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A picker for a control of a page parsed here is asked for at the control's full border
+    /// box, also where the control runs past the viewport: the shell places its window by it.
+    #[tokio::test]
+    async fn a_picker_is_asked_for_at_the_whole_control() {
+        use crate::events::{MouseButton, TabCommand};
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = drawing_tab(&mut zone).await;
+        load_html(
+            &tab,
+            &mut events,
+            r#"<body style="margin:0"><input type="date" style="position:absolute;left:790px;top:10px;width:100px;height:30px;margin:0;padding:0;border:0;box-sizing:border-box"></body>"#,
+        )
+        .await;
+        assert!(
+            wait_for(
+                &mut events,
+                |ev| matches!(ev, EngineEvent::Redraw { tab_id } if *tab_id == tab.tab_id)
+            )
+            .await
+        );
+        tab.send(TabCommand::MouseDown {
+            x: 795.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("press");
+        let bounds = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::PickerRequested {
+                    x, y, width, height, ..
+                }) = events.recv().await
+                {
+                    return (x, y, width, height);
+                }
+            }
+        })
+        .await
+        .expect("no picker was asked for");
+        assert_eq!(bounds, (790.0, 10.0, 100.0, 30.0));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Keyboard focus end to end: Tab focuses the first link (FocusChanged), Enter
     /// activates it (a real navigation to its href).
     #[tokio::test]

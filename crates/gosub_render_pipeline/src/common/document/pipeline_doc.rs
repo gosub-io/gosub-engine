@@ -812,6 +812,80 @@ fn assign_to_slots<C: HasDocument>(doc: &C::Document, host: NodeId, shadow_root:
     }
 }
 
+/// The nodes whose computed style was dropped since it was last asked: what may paint
+/// differently now, so what a reader that keeps a fact per node (whether it is visible, say) has
+/// to read again. `all` when the whole cache went, or the list grew past what is cheaper than
+/// reading everything again.
+#[derive(Debug, Default)]
+pub struct Restyled {
+    pub all: bool,
+    pub nodes: Vec<NodeId>,
+}
+
+impl Restyled {
+    /// Past this many, reading every node again is no dearer than looking each one up.
+    const MAX_NODES: usize = 4096;
+
+    fn note(&mut self, id: NodeId) {
+        if self.all {
+            return;
+        }
+        if self.nodes.len() == Self::MAX_NODES {
+            self.everything();
+        } else {
+            self.nodes.push(id);
+        }
+    }
+
+    fn everything(&mut self) {
+        self.all = true;
+        self.nodes = Vec::new();
+    }
+}
+
+/// The typed style per node, and which ones were dropped since [`GosubDocumentAdapter::take_restyled`].
+#[derive(Default)]
+struct ComputedCache {
+    styles: HashMap<NodeId, Arc<ComputedStyle>>,
+    restyled: Restyled,
+}
+
+impl ComputedCache {
+    fn get(&self, id: &NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.styles.get(id)
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.styles.contains_key(id)
+    }
+
+    fn insert(&mut self, id: NodeId, style: Arc<ComputedStyle>) {
+        self.styles.insert(id, style);
+    }
+
+    fn remove(&mut self, id: &NodeId) {
+        if self.styles.remove(id).is_some() {
+            self.restyled.note(*id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.styles.clear();
+        self.restyled.everything();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&NodeId) -> bool) {
+        let restyled = &mut self.restyled;
+        self.styles.retain(|id, _| {
+            let kept = keep(id);
+            if !kept {
+                restyled.note(*id);
+            }
+            kept
+        });
+    }
+}
+
 pub struct GosubDocumentAdapter<C>
 where
     C: HasDocument,
@@ -826,7 +900,7 @@ where
     /// The typed style each node resolved to, built from `style_cache` and the parent's struct.
     /// This is what the pipeline reads; the map behind it stays for the cascade's own questions
     /// (custom-property scope, which origin won a declaration) and for `getComputedStyle`.
-    computed_cache: Mutex<HashMap<NodeId, Arc<ComputedStyle>>>,
+    computed_cache: Mutex<ComputedCache>,
     /// Materialized `::before` / `::after` / `::marker` pseudo-boxes, keyed by owner and kind.
     /// `None` means "no generated box". Populated lazily.
     #[allow(clippy::type_complexity)]
@@ -860,6 +934,11 @@ where
     C::Document: Send + Sync,
     <C::CssSystem as CssSystem>::PropertyMap: Send + Sync,
 {
+    /// The nodes whose computed style was dropped since the last call (see [`Restyled`]).
+    pub fn take_restyled(&self) -> Restyled {
+        std::mem::take(&mut self.computed_cache.lock().restyled)
+    }
+
     fn parent_uncached(&self, id: NodeId) -> Option<NodeId> {
         // Synthetic anonymous boxes: parent is the members' real parent when it provides the
         // right context, else the next synthetic wrapper up - located by finding the enclosing
@@ -956,7 +1035,7 @@ where
             doc,
             interaction: Mutex::default(),
             style_cache: Mutex::new(HashMap::new()),
-            computed_cache: Mutex::new(HashMap::new()),
+            computed_cache: Mutex::default(),
             pseudo_cache: Mutex::new(HashMap::new()),
             pseudo_style_cache: Mutex::new(HashMap::new()),
             counters: Mutex::new(None),
@@ -2277,9 +2356,7 @@ where
         // An anonymous box inherits from its box parent, which is not its DOM parent and can be
         // another element after the change (one that became `display: contents`), so none of
         // their styles is kept. They are few and have nothing of their own to compute.
-        self.computed_cache
-            .lock()
-            .retain(|id, _| !is_anon_box_id(u64::from(*id)));
+        self.computed_cache.lock().retain(|id| !is_anon_box_id(u64::from(*id)));
         self.box_children_cache.lock().clear();
         self.white_space_cache.lock().clear();
     }
@@ -2452,7 +2529,66 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{sets_property, split_declarations};
+    use super::{sets_property, split_declarations, ComputedCache, Restyled};
+    use gosub_interface::style::ComputedStyle;
+    use gosub_shared::node::NodeId;
+    use std::sync::Arc;
+
+    fn node(id: u64) -> NodeId {
+        NodeId::from(id)
+    }
+
+    fn cache_of(ids: impl IntoIterator<Item = u64>) -> ComputedCache {
+        let mut cache = ComputedCache::default();
+        let style = Arc::new(ComputedStyle::initial());
+        for id in ids {
+            cache.insert(node(id), Arc::clone(&style));
+        }
+        cache
+    }
+
+    #[test]
+    fn the_computed_cache_notes_what_it_drops() {
+        let mut cache = cache_of([1, 2, 3]);
+        // Inserting and asking drop nothing.
+        assert!(cache.get(&node(1)).is_some());
+        assert!(!cache.restyled.all && cache.restyled.nodes.is_empty());
+
+        // A node that was not cached was not painted from the cache: nothing to note.
+        cache.remove(&node(9));
+        assert!(cache.restyled.nodes.is_empty());
+        cache.remove(&node(2));
+        assert_eq!(cache.restyled.nodes, [node(2)]);
+        assert!(!cache.contains_key(&node(2)));
+
+        cache.retain(|id| *id != node(3));
+        assert_eq!(cache.restyled.nodes, [node(2), node(3)]);
+        assert!(cache.contains_key(&node(1)));
+
+        // Taking it leaves nothing noted.
+        let taken = std::mem::take(&mut cache.restyled);
+        assert_eq!(taken.nodes.len(), 2);
+        assert!(!cache.restyled.all && cache.restyled.nodes.is_empty());
+
+        cache.clear();
+        assert!(cache.restyled.all && cache.restyled.nodes.is_empty());
+        assert!(!cache.contains_key(&node(1)));
+    }
+
+    #[test]
+    fn restyled_gives_up_on_the_list_past_its_cap() {
+        let mut restyled = Restyled::default();
+        for id in 0..Restyled::MAX_NODES as u64 {
+            restyled.note(node(id));
+        }
+        assert!(!restyled.all);
+        assert_eq!(restyled.nodes.len(), Restyled::MAX_NODES);
+        restyled.note(NodeId::from(1_000_000u64));
+        assert!(restyled.all && restyled.nodes.is_empty());
+        // Once everything, more notes change nothing.
+        restyled.note(node(1));
+        assert!(restyled.all && restyled.nodes.is_empty());
+    }
 
     #[test]
     fn style_attribute_declarations() {

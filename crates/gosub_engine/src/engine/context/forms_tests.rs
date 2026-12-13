@@ -35,6 +35,13 @@ fn page(body_html: &str) -> Ctx {
 
 /// A laid-out context for `body_html` at `url`.
 fn page_at(url: &str, body_html: &str) -> Ctx {
+    let mut ctx = unrendered_page_at(url, body_html);
+    ctx.rebuild_pipeline_cache_if_needed();
+    ctx
+}
+
+/// A context for `body_html` at `url` with its document set, not yet rendered.
+fn unrendered_page_at(url: &str, body_html: &str) -> Ctx {
     let mut ctx: Ctx = BrowsingContext::new(settings_store::default_config());
     ctx.set_rasterizer(Box::new(StubRasterizer), RasterStrategy::ParallelCached);
     ctx.set_viewport(Viewport {
@@ -48,7 +55,6 @@ fn page_at(url: &str, body_html: &str) -> Ctx {
     doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
     doc.url = Some(url::Url::parse(url).unwrap_or_else(|_| unreachable!()));
     ctx.set_document(Arc::new(doc), None);
-    ctx.rebuild_pipeline_cache_if_needed();
     ctx
 }
 
@@ -131,8 +137,8 @@ fn border_box(ctx: &Ctx, node: NodeId) -> gosub_render_pipeline::common::geo::Re
 /// A left click at viewport `(x, y)`, through the input layer's steps one by one.
 fn click_at(ctx: &mut Ctx, x: f64, y: f64) {
     ctx.update_hover(x, y);
-    ctx.page_mut().focus_at(x, y);
-    ctx.page_mut().activate_at(x, y);
+    ctx.run_on_page(|page| page.focus_at(x, y));
+    ctx.run_on_page(|page| page.activate_at(x, y));
     ctx.end_drag();
     render(ctx);
 }
@@ -149,11 +155,11 @@ fn key(ctx: &mut Ctx, k: &str) {
 /// A key with Ctrl (`ctrl`) and/or Shift held.
 fn chord(ctx: &mut Ctx, k: &str, ctrl: bool, shift: bool) {
     if k == "Tab" {
-        ctx.page_mut().focus_step(shift);
+        ctx.run_on_page(|page| page.focus_step(shift));
     } else if k == "ShiftTab" {
-        ctx.page_mut().focus_step(true);
+        ctx.run_on_page(|page| page.focus_step(true));
     } else {
-        ctx.page_mut().edit_key(k, ctrl, false, shift);
+        ctx.run_on_page(|page| page.edit_key(k, ctrl, false, shift));
     }
     render(ctx);
 }
@@ -682,7 +688,8 @@ fn range_keys_and_drag() {
 /// y 120 starts at y 20.
 #[test]
 fn a_fragment_target_is_where_it_shows() {
-    let ctx = page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
+    let mut ctx =
+        page(r#"<div style="height: 100px"></div><div id="t" style="height: 100px; transform: scale(3)"></div>"#);
     let y = ctx.fragment_target_y("t").expect("target");
     assert!((y - 20.0).abs() < 1.0, "{y}");
 }
@@ -1392,7 +1399,7 @@ fn autofocus_focuses_the_first_candidate_in_tree_order_once() {
     assert_eq!(ctx.focused_node(), Some(by_id(&ctx, "b")));
     // Processed: a later flush leaves focus where the user put it.
     let a = by_id(&ctx, "a");
-    ctx.page_mut().set_focus(Some(a), true);
+    ctx.run_on_page(|page| page.set_focus(Some(a), true));
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1434,7 +1441,7 @@ fn autofocus_yields_to_a_fragment_that_indicates_an_element() {
 fn autofocus_yields_to_focus_already_moved() {
     let mut ctx = page(r#"<input id="a"><input id="b" autofocus>"#);
     let a = by_id(&ctx, "a");
-    ctx.page_mut().set_focus(Some(a), true);
+    ctx.run_on_page(|page| page.set_focus(Some(a), true));
     assert!(!ctx.flush_autofocus());
     assert_eq!(ctx.focused_node(), Some(a));
 }
@@ -1566,7 +1573,7 @@ fn a_blur_while_the_focused_control_is_out_of_the_document_sticks() {
     let body = doc(&ctx).parent(w).expect("in the body");
 
     edit_document(&mut ctx, |doc| doc.detach(w));
-    ctx.page_mut().set_focus(None, false);
+    ctx.run_on_page(|page| page.set_focus(None, false));
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
 
     assert_eq!(focused_id(&ctx), None);
@@ -2776,8 +2783,7 @@ fn every_effect_is_believed_from_its_event() {
         for (provenance, effect) in ctx.take_input_effects() {
             let kind = format!("{effect:?}");
             seen.insert(kind.split([' ', '{']).next().unwrap_or_default().to_owned());
-            let judged =
-                crate::engine::tab::remote_effects::action_for(effect.clone(), provenance, Some(&url), (800.0, 600.0));
+            let judged = crate::engine::tab::remote_effects::action_for(effect.clone(), provenance, Some(&url), None);
             assert!(judged.is_ok(), "{name}: {effect:?} refused: {judged:?}");
         }
     }
@@ -3005,6 +3011,87 @@ fn a_hover_rule_that_differs_in_case_restyles_in_quirks_mode() {
     }
 }
 
+/// The tab half answers hover and hit tests from the frame it was handed: with the document
+/// half's render gone, a link, its referrer policy, the cursor over text and a field, and a
+/// context menu's hit test are what that frame shows.
+#[test]
+fn the_hover_and_hit_tests_are_answered_from_the_frame() {
+    let mut ctx = page(
+        r#"<a id="l" href="/l" referrerpolicy="no-referrer" style="display:block;height:30px">link</a>
+           <p id="t" style="height:30px">plain text</p>
+           <input id="i">"#,
+    );
+    render(&mut ctx);
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let link = center(&ctx, by_id(&ctx, "l"));
+    let t = border_box(&ctx, by_id(&ctx, "t"));
+    let text = (t.x + 5.0, t.y + t.height / 2.0);
+    let field = center(&ctx, by_id(&ctx, "i"));
+    ctx.page_mut().pipeline_cache = None;
+    ctx.page_mut().scene_cache = None;
+
+    let (_, url_changed, url) = ctx.update_hover(link.0, link.1);
+    assert!(url_changed);
+    assert_eq!(url.as_deref(), Some("/l"));
+    assert_eq!(
+        ctx.hover_link(),
+        Some(("/l".to_string(), Some(gosub_sonar::ReferrerPolicy::NoReferrer)))
+    );
+    assert_eq!(ctx.hover_cursor(), CursorShape::Pointer);
+    assert_eq!(
+        ctx.page().hover_link_url.as_deref(),
+        Some("/l"),
+        "the input layer's link"
+    );
+    ctx.update_hover(text.0, text.1);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Text);
+    assert_eq!(ctx.hover_link(), None);
+    ctx.update_hover(field.0, field.1);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Text);
+
+    assert_eq!(
+        ctx.hit_test(link.0, link.1, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/l")
+    );
+    assert_eq!(
+        ctx.hit_test(text.0, text.1, base.as_ref()).text.as_deref(),
+        Some("plain text")
+    );
+    assert!(ctx.hit_test(field.0, field.1, base.as_ref()).is_editable);
+}
+
+/// What a hover does: text no `:hover` rule targets records no damage, the same point twice
+/// does nothing, a link a rule targets is a paint-only repaint, a scroll under a still pointer
+/// hits again, and the pointer leaving the page takes link and cursor with it.
+#[test]
+fn a_hover_repaints_only_what_a_hover_rule_targets() {
+    let mut ctx = page(
+        r#"<style>#h:hover { color: red }</style>
+           <a id="h" href="/h" style="display:block;height:40px">h</a>
+           <div id="n" style="height:40px">n</div>
+           <div style="height:2000px"></div>"#,
+    );
+    render(&mut ctx);
+    let n = center(&ctx, by_id(&ctx, "n"));
+    let h = center(&ctx, by_id(&ctx, "h"));
+    assert_eq!(ctx.update_hover(n.0, n.1), (false, false, None));
+    assert!(ctx.page().damage.is_none(), "no :hover rule on #n");
+    assert_eq!(ctx.hover_cursor(), CursorShape::Default);
+    assert_eq!(ctx.update_hover(n.0, n.1), (false, false, None));
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, Some("/h".to_string())));
+    assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
+    render(&mut ctx);
+    ctx.set_scroll(0.0, n.1 - h.1);
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, None));
+    ctx.set_scroll(0.0, 0.0);
+    render(&mut ctx);
+    assert_eq!(ctx.update_hover(h.0, h.1), (true, true, Some("/h".to_string())));
+    render(&mut ctx);
+    assert_eq!(ctx.update_hover(-5.0, -5.0), (true, true, None));
+    assert_eq!(ctx.hover_link(), None);
+    assert_eq!(ctx.hover_cursor(), CursorShape::Default);
+}
+
 /// Regions are made once per layout, not per hit test, and a hover's paint-only repaint keeps
 /// them.
 #[test]
@@ -3084,16 +3171,439 @@ fn the_regions_follow_a_hover_that_hides_or_shows() {
         let (x, y) = center(&ctx, by_id(&ctx, id));
         ctx.update_hover(x, y);
         render(&mut ctx);
-        let page = ctx.page();
-        let regions = page.hit_regions().expect("laid out");
-        let layer_list = page.active_layer_list().expect("laid out");
-        for y in (0..200).step_by(2) {
-            for x in (0..400).step_by(7) {
-                let (x, y) = (f64::from(x), f64::from(y));
-                let want = layer_list.find_element_at(x, y, 0.0, 0.0);
-                let got = regions.at(x, y, (0.0, 0.0)).map(|r| r.target.element);
-                assert_eq!(got, want, "({x}, {y}) hovering #{id}");
-            }
+        assert_regions_hit_what_the_list_hits(&ctx, (400, 200), id);
+    }
+}
+
+/// Scan the top left `width` x `height` of the page: the regions hit what the layer list hits.
+fn assert_regions_hit_what_the_list_hits(ctx: &Ctx, (width, height): (u16, u16), hovering: &str) {
+    let page = ctx.page();
+    let regions = page.hit_regions().expect("laid out");
+    let layer_list = page.active_layer_list().expect("laid out");
+    for y in (0..height).step_by(2) {
+        for x in (0..width).step_by(7) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let want = layer_list.find_element_at(x, y, 0.0, 0.0);
+            let got = regions.at(x, y, (0.0, 0.0)).map(|r| r.target.element);
+            assert_eq!(got, want, "({x}, {y}) hovering #{hovering}");
         }
+    }
+}
+
+/// A hover that restyles more nodes than the adapter lists one by one (a custom property over
+/// thousands of links): every region's visibility is read again, on the same layer list.
+#[test]
+fn the_regions_follow_a_hover_that_restyles_thousands_of_nodes() {
+    let links: String = (0..1500).map(|i| format!("<a href=\"/{i}\">{i}</a> ")).collect();
+    let mut ctx = page(&format!(
+        r#"<style>
+             #w {{ --v: visible }} #w:hover {{ --v: hidden }} #w a {{ visibility: var(--v) }}
+             #h {{ display: block; height: 20px }}
+           </style>
+           <div id="h">h</div><div id="w">{links}</div>"#
+    ));
+    render(&mut ctx);
+    let first = Arc::clone(ctx.page().active_layer_list().expect("laid out"));
+    let (x, y) = center(&ctx, by_id(&ctx, "w"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    let after = ctx.page().active_layer_list().expect("laid out");
+    assert!(Arc::ptr_eq(&first, after), "a paint-only repaint keeps the layer list");
+    assert_regions_hit_what_the_list_hits(&ctx, (800, 80), "w");
+}
+
+/// A hover that hides a box with anonymous table boxes in it: the anonymous boxes' styles go
+/// with it, and their regions follow (the border spacing is where only they are hit).
+#[test]
+fn the_regions_follow_a_hover_over_anonymous_table_boxes() {
+    let mut ctx = page(
+        r#"<style>
+             #q { width: 300px; height: 20px; border-spacing: 10px }
+             #q:hover { visibility: hidden }
+             #q span { display: table-cell }
+           </style>
+           <div id="q"><span>a</span><span>b</span></div>"#,
+    );
+    render(&mut ctx);
+    let (x, y) = center(&ctx, by_id(&ctx, "q"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    assert_regions_hit_what_the_list_hits(&ctx, (400, 200), "q");
+}
+
+/// A hover that hides a node laid out into several boxes (an inline element broken over
+/// lines): each of its regions follows.
+#[test]
+fn the_regions_follow_a_hover_that_hides_a_node_with_several_boxes() {
+    let mut ctx = page(r#"<style>#s:hover { visibility: hidden }</style><span id="s">before<br>next line</span>"#);
+    let (x, y) = center(&ctx, by_id(&ctx, "s"));
+    ctx.update_hover(x, y);
+    render(&mut ctx);
+    assert_regions_hit_what_the_list_hits(&ctx, (400, 200), "s");
+}
+
+/// Before the first render there is no frame: a hit test hits nothing and a hover hovers
+/// nothing.
+#[test]
+fn nothing_is_hit_before_the_first_render() {
+    let mut ctx = unrendered_page_at(
+        "http://test.local/page.html",
+        r#"<a href="/l" style="display:block;height:600px">l</a>"#,
+    );
+    let base = url::Url::parse("http://test.local/page.html").ok();
+    let hit = ctx.hit_test(30.0, 30.0, base.as_ref());
+    assert_eq!(hit.link_url, None);
+    assert_eq!(hit.text, None);
+    assert_eq!(ctx.update_hover(30.0, 30.0), (false, false, None));
+    assert_eq!(ctx.hover_link(), None);
+    render(&mut ctx);
+    assert_eq!(
+        ctx.hit_test(30.0, 30.0, base.as_ref()).link_url.as_deref(),
+        Some("http://test.local/l"),
+        "the same point after the render"
+    );
+}
+
+// ── what the tab half answers without the document half ─────────────────────
+
+/// Focus, editability, the layout viewport and whether the page needs a render come from what
+/// the document half said of itself after the last call into it: a change made behind the tab
+/// half's back shows only once the next call brings it.
+#[test]
+fn the_tab_half_answers_from_what_the_document_half_said_last() {
+    let mut ctx = page(r#"<input id="f">"#);
+    click(&mut ctx, "f");
+    let field = by_id(&ctx, "f");
+    assert_eq!(ctx.focused_node(), Some(field));
+    assert!(ctx.focused_editable());
+    assert!(!ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 800);
+
+    ctx.page_mut().set_focus(None, false);
+    ctx.page_mut().set_viewport(Viewport::new(0, 0, 640, 480));
+    assert_eq!(ctx.focused_node(), Some(field), "not asked again");
+    assert!(ctx.focused_editable());
+    assert!(!ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 800);
+
+    ctx.end_drag();
+    assert_eq!(ctx.focused_node(), None);
+    assert!(!ctx.focused_editable());
+    assert!(ctx.page_needs_render());
+    assert_eq!(ctx.viewport().width, 640);
+}
+
+/// A textarea resize is in progress for the tab half from the press on its grip until the
+/// drag ends.
+#[test]
+fn a_textarea_resize_is_seen_from_the_press_to_the_end_of_the_drag() {
+    let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
+    let b = border_box(&ctx, by_id(&ctx, "ta"));
+    let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+    assert!(!ctx.is_resizing());
+    ctx.run_on_page(|page| page.activate_at(gx, gy));
+    assert!(ctx.is_resizing());
+    ctx.end_drag();
+    assert!(!ctx.is_resizing());
+}
+
+/// A wheel goes to the document half only over a box the last frame says may take it: an
+/// overflowing textarea takes it, one with room to spare does not, and over anything else the
+/// document half is not asked at all (here it is scrolled, behind the tab half's back, to where
+/// the overflowing textarea would be under the point).
+#[test]
+fn a_wheel_is_offered_to_the_page_only_over_a_box_that_may_take_it() {
+    let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+    let mut ctx = page(&format!(
+        r#"<p id="p" style="height:100px;margin:0">text</p>
+           <textarea id="ta" rows="4" cols="20">{}</textarea>
+           <textarea id="short" rows="4" cols="20">one</textarea>
+           <div style="height:2000px"></div>"#,
+        lines.join("\n")
+    ));
+    let ta = by_id(&ctx, "ta");
+    let scroll = |ctx: &Ctx| ix(ctx).control_edit_state(ta).map(|s| s.scroll);
+    let (tx, ty) = center(&ctx, ta);
+    assert!(ctx.area_scroll(tx, ty, 120.0), "an overflowing textarea");
+    let taken = scroll(&ctx);
+    assert_eq!(taken, Some(3));
+
+    let (sx, sy) = center(&ctx, by_id(&ctx, "short"));
+    assert!(!ctx.area_scroll(sx, sy, 120.0), "a textarea with room to spare");
+
+    // In the paragraph, straight above the textarea.
+    let (px, py) = (tx, center(&ctx, by_id(&ctx, "p")).1);
+    ctx.page_mut().set_scroll(0.0, ty - py);
+    assert!(!ctx.area_scroll(px, py, -120.0));
+    assert!(!ctx.popup_scroll(px, py, -120.0));
+    assert_eq!(scroll(&ctx), taken, "the document half was not asked");
+}
+
+/// A wheel over an open dropdown's list scrolls the list.
+#[test]
+fn a_wheel_over_an_open_dropdown_goes_to_it() {
+    let mut ctx = page(SELECT);
+    click(&mut ctx, "s");
+    let popup = {
+        let ll = ctx
+            .page()
+            .active_layer_list()
+            .unwrap_or_else(|| unreachable!("rendered"));
+        let popup = ll
+            .layout_tree
+            .popup
+            .unwrap_or_else(|| unreachable!("the dropdown is open"));
+        ll.layout_tree
+            .get_node_by_id(popup)
+            .map(|el| el.box_model.content_box)
+            .unwrap_or_else(|| unreachable!())
+    };
+    let (x, y) = (popup.x + 20.0, popup.y + popup.height / 2.0);
+    assert!(ctx.popup_scroll(x, y, 120.0));
+    assert!(!ctx.area_scroll(x, y, 120.0));
+}
+
+/// The document half on its thread: input, a wheel turn and hover are posted, and their answer
+/// comes with the reply, as notes for the tab worker and input effects.
+mod on_thread {
+    use super::*;
+    use crate::engine::context::tests::{ask, script_thread, settle};
+
+    fn move_to_thread(ctx: &mut Ctx) {
+        ctx.move_page_to_thread(script_thread()).unwrap();
+        assert!(ctx.here().is_none());
+    }
+
+    fn turn(delta_y: f32) -> PageWheel {
+        PageWheel {
+            delta_x: 0.0,
+            delta_y,
+            precise: false,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typing_comes_back_with_the_reply() {
+        let mut ctx = page(r#"<input id="i" style="width:200px">"#);
+        click(&mut ctx, "i");
+        let node = by_id(&ctx, "i");
+        move_to_thread(&mut ctx);
+
+        let taken = ctx.input(InputEvent::Text { text: "ab".into() });
+        assert_eq!(taken, Some(InputTaken::Posted));
+        assert_eq!(ctx.take_page_notes(), PageNotes::default(), "nothing back yet");
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "{notes:?}");
+        let value = ask(&mut ctx, move |page| {
+            page.interaction_snapshot()
+                .control_edit_state(node)
+                .map(|s| s.value.clone())
+        })
+        .await;
+        assert_eq!(value.as_deref(), Some("ab"));
+    }
+
+    /// `a_press_toggles_here_and_reports_the_focus` with the document half on its thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_press_toggles_there_and_reports_the_focus_with_the_reply() {
+        let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
+        let node = by_id(&ctx, "c");
+        let (x, y) = center(&ctx, node);
+        move_to_thread(&mut ctx);
+
+        ctx.update_hover(x, y);
+        let button = || crate::engine::events::MouseButton::Left;
+        let down = ctx.input(InputEvent::PointerDown { x, y, button: button() });
+        assert_eq!(down, Some(InputTaken::Posted));
+        ctx.input(InputEvent::PointerUp { x, y, button: button() });
+        assert!(effects(&mut ctx).is_empty(), "the effects come with the reply");
+        settle(&mut ctx).await;
+
+        let effects = effects(&mut ctx);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Focus { focused: true, .. })),
+            "{effects:?}"
+        );
+        assert_eq!(ctx.focused_node(), Some(node), "from the facts");
+        let checked = ask(&mut ctx, move |page| {
+            let doc = page.document.clone().unwrap_or_else(|| unreachable!());
+            page.interaction_snapshot()
+                .is_checked::<DefaultRenderConfig>(&doc, node)
+        })
+        .await;
+        assert!(checked);
+    }
+
+    /// A wheel turn over a textarea is posted: one it takes scrolls it there, one it does not
+    /// take comes back for the page to scroll by. Over anything else nothing is posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wheel_turn_the_page_does_not_take_comes_back() {
+        let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        let mut ctx = page(&format!(
+            r#"<p id="p" style="height:100px;margin:0">text</p>
+               <textarea id="ta" rows="4" cols="20">{}</textarea>
+               <textarea id="short" rows="4" cols="20">one</textarea>
+               <div style="height:2000px"></div>"#,
+            lines.join("\n")
+        ));
+        let ta = by_id(&ctx, "ta");
+        let (tx, ty) = center(&ctx, ta);
+        let (sx, sy) = center(&ctx, by_id(&ctx, "short"));
+        let (px, py) = center(&ctx, by_id(&ctx, "p"));
+        move_to_thread(&mut ctx);
+
+        assert_eq!(ctx.page_wheel(tx, ty, turn(120.0)), Some(InputTaken::Posted));
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "taken there, drawn now: {notes:?}");
+        assert!(notes.wheel.is_empty());
+        let scroll = ask(&mut ctx, move |page| {
+            page.interaction_snapshot().control_edit_state(ta).map(|s| s.scroll)
+        })
+        .await;
+        assert_eq!(scroll, Some(3));
+
+        assert_eq!(ctx.page_wheel(sx, sy, turn(120.0)), Some(InputTaken::Posted));
+        settle(&mut ctx).await;
+        assert_eq!(
+            ctx.take_page_notes().wheel,
+            [turn(120.0)],
+            "a textarea with room to spare"
+        );
+
+        assert_eq!(ctx.page_wheel(px, py, turn(120.0)), None, "over the paragraph");
+        assert!(!ctx.page_replies_due(), "nothing posted");
+    }
+
+    /// A pointer move that resizes a textarea lays the page out again: the reply asks for the
+    /// render at the next tick, not now, as the tab worker paces one answered here, and its frame
+    /// is drawn at the tick too. The release changes nothing there (as with a closed picker): it
+    /// notes nothing, and the tab worker marks it dirty at the call, as here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resize_on_the_thread_is_paced_by_the_tick() {
+        let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
+        let b = border_box(&ctx, by_id(&ctx, "ta"));
+        let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+        move_to_thread(&mut ctx);
+        let button = || crate::engine::events::MouseButton::Left;
+
+        ctx.update_hover(gx, gy);
+        ctx.input(InputEvent::PointerDown {
+            x: gx,
+            y: gy,
+            button: button(),
+        });
+        settle(&mut ctx).await;
+        assert!(ctx.is_resizing());
+        let _ = ctx.take_page_notes();
+
+        ctx.input(InputEvent::PointerMove {
+            x: gx + 50.0,
+            y: gy + 30.0,
+        });
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
+
+        // the frame of that move lands while the resize goes on: drawn at the tick too
+        let epoch = ctx.scene_epoch();
+        ctx.rebuild_pipeline_cache_if_needed();
+        settle(&mut ctx).await;
+        assert_eq!(ctx.scene_epoch(), epoch + 1, "a new frame");
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
+
+        ctx.input(InputEvent::PointerUp {
+            x: gx + 50.0,
+            y: gy + 30.0,
+            button: button(),
+        });
+        settle(&mut ctx).await;
+        assert!(!ctx.is_resizing());
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
+    }
+
+    /// A hover a `:hover` rule repaints for: the repaint is asked for with the reply. Here the
+    /// same move answers at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hover_repaint_comes_back_with_the_reply() {
+        const HOVER: &str = r#"<style>#h:hover { color: red }</style>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#;
+        let mut here = page(HOVER);
+        let (x, y) = center(&here, by_id(&here, "h"));
+        assert!(here.update_hover(x, y).0, "here: at once");
+
+        let mut ctx = page(HOVER);
+        move_to_thread(&mut ctx);
+        assert!(!ctx.update_hover(x, y).0, "on the thread: not yet");
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "{notes:?}");
+    }
+
+    /// Autofocus is flushed on the thread; the move comes back with the reply, and a flush
+    /// with no candidate left is not posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn autofocus_on_the_thread_comes_back_with_the_reply() {
+        let mut ctx = page(r#"<input id="a" autofocus>"#);
+        let node = by_id(&ctx, "a");
+        move_to_thread(&mut ctx);
+
+        assert!(!ctx.flush_autofocus(), "not yet");
+        settle(&mut ctx).await;
+        assert!(ctx.take_page_notes().focus_moved);
+        assert_eq!(ctx.focused_node(), Some(node));
+
+        assert!(!ctx.flush_autofocus());
+        assert!(!ctx.page_replies_due(), "nothing left to flush: not posted");
+    }
+
+    /// An image that lands for the document half on its thread: the tab half takes the store's
+    /// flag and wakes the frame loop at once, as here, and the layout it owes is noted there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_image_landing_for_the_document_half_on_its_thread_wakes_at_once() {
+        let mut ctx = unrendered_page_at(
+            "http://test.local/page.html",
+            r#"<img src="http://127.0.0.1:1/x.png" style="width:20px;height:20px">"#,
+        );
+        move_to_thread(&mut ctx);
+        ctx.rebuild_pipeline_cache_if_needed();
+        settle(&mut ctx).await;
+        assert!(!ctx.page_needs_render(), "rendered");
+        let _ = ctx.take_page_notes();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ctx.poll_media_completed() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        settle(&mut ctx).await;
+        assert!(ctx.page_needs_render(), "the page owes a layout");
+        assert!(ctx.take_page_notes().dirty, "and the tab worker renders it");
+        // owed already: an answer that leaves it owed does not ask again
+        ctx.end_drag();
+        settle(&mut ctx).await;
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
+    }
+
+    /// A replaced document takes nothing its predecessor's answers asked for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn notes_of_a_page_that_went_are_dropped() {
+        const HOVER: &str = r#"<style>#h:hover { color: red }</style>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#;
+        let mut ctx = page(HOVER);
+        let (x, y) = center(&ctx, by_id(&ctx, "h"));
+        move_to_thread(&mut ctx);
+        ctx.update_hover(x, y);
+        settle(&mut ctx).await;
+
+        let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
+        ctx.set_document(Arc::new(doc), None);
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
     }
 }
