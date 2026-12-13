@@ -1190,14 +1190,15 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
 
     /// Deletes the detached tree under `root`, shadow trees and template contents included,
     /// unless the host pinned a node in it ([`DocumentImpl::pin`]): then it deletes nothing.
-    /// Returns whether it deleted the tree; false too when `root` is no detached root.
+    /// Returns whether it deleted the tree; false too when `root` is no detached root, or is a
+    /// document (an inert one stays: its document and the template contents it owns name it).
     ///
     /// One pass over the tree: the whole tree goes, so no node is taken out of a child list or
     /// a select's list of options one at a time, as [`DocumentImpl::delete_node_by_id`] does.
     pub fn free_tree(&mut self, root: NodeId) -> bool {
         let detached = self.arena.node_ref(root).is_some_and(|node| node.parent_id().is_none())
-            && self.shadow_host(root).is_none()
-            && root != NodeId::root();
+            && self.fragment_host(root).is_none()
+            && !self.is_document(root);
         if !detached {
             return false;
         }
@@ -1209,6 +1210,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 stack.extend(node.children.iter().copied());
             }
             stack.extend(self.shadow_root(node));
+            stack.extend(self.fragment_contents(node));
         }
         if nodes.iter().any(|&node| self.is_pinned(node)) {
             return false;
@@ -1219,6 +1221,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             self.unregister_named_id(node);
             self.selectedness.remove(node);
             self.selectedness.forget_select(node);
+            self.owners.remove(&node);
         }
         for node in nodes {
             self.arena.delete_node(node);
@@ -3443,6 +3446,45 @@ mod tests {
         assert!(!doc.selectedness.has_no_enabled(empty));
         assert!(!doc.named_ids_by_node.contains_key(&named));
         assert!(!doc.named_id_elements.contains_key(&shadow));
+    }
+
+    #[test]
+    fn free_tree_takes_template_contents_along_and_refuses_a_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let inert = doc.template_contents_owner(root);
+        let section = detached_element(&mut doc, "section", None);
+        let tpl = element_with_id(&mut doc, "template", section, None);
+        let contents = doc.template_contents(tpl).unwrap();
+        let inside = element_with_id(&mut doc, "b", contents, None);
+        assert!(!doc.free_tree(root), "the document was freed");
+        assert!(!doc.free_tree(inert), "an inert document was freed");
+        assert!(
+            !doc.free_tree(contents),
+            "template contents were freed without their template"
+        );
+        assert!(doc.contains(inert) && doc.contains(contents));
+
+        assert!(doc.free_tree(section));
+        assert!([section, tpl, contents, inside].iter().all(|&node| !doc.contains(node)));
+        assert!(doc.contains(inert));
+        assert_eq!(doc.template_contents_owner(root), inert);
+    }
+
+    #[test]
+    fn free_tree_forgets_the_documents_of_the_nodes_it_frees() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let inert = doc.template_contents_owner(root);
+        let div = element_with_id(&mut doc, "div", inert, None);
+        let tpl = element_with_id(&mut doc, "template", div, None);
+        let contents = doc.template_contents(tpl).unwrap();
+        doc.detach_node(div);
+        assert_eq!(doc.owners.get(&div), Some(&inert));
+        assert_eq!(doc.owners.get(&contents), Some(&inert));
+
+        assert!(doc.free_tree(div));
+        assert!([div, tpl, contents].iter().all(|node| !doc.owners.contains_key(node)));
     }
 
     #[test]

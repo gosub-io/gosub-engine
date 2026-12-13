@@ -603,6 +603,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn shadow_root(&self, id: NodeId) -> Option<NodeId> {
         self.inner().shadow_root(id)
     }
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().fragment_host(id)
+    }
     fn free_tree(&mut self, root: NodeId) -> bool {
         self.inner_mut().free_tree(root)
     }
@@ -1900,8 +1903,8 @@ fn a_removed_tree_is_freed_with_its_template_and_shadow_contents() {
         ],
     );
     // freed: the div, its shadow root, the span, its text and "light"; the section, the
-    // template and the template's b and text. The change adds one
-    assert_eq!(counts[3], counts[0] - 9 + 1, "{counts:?}");
+    // template, its contents and their b and text. The change adds one
+    assert_eq!(counts[3], counts[0] - 10 + 1, "{counts:?}");
 }
 
 #[test]

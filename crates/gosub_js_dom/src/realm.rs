@@ -279,7 +279,8 @@ fn wrapper<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, id: NodeId) -
     s.as_object(value)
 }
 
-/// The root of `id`'s tree. A shadow tree is part of its host's.
+/// The root of `id`'s tree. A shadow tree is part of its host's, and a template's contents of
+/// the template's.
 fn tree_root(doc: &dyn DomTree, id: NodeId) -> NodeId {
     root_from(doc, id, |_| None)
 }
@@ -291,7 +292,7 @@ fn root_from(doc: &dyn DomTree, id: NodeId, known: impl Fn(NodeId) -> Option<Nod
         if let Some(root) = known(node) {
             return root;
         }
-        match doc.parent(node).or_else(|| doc.shadow_host(node)) {
+        match doc.parent(node).or_else(|| doc.fragment_host(node)) {
             Some(up) => node = up,
             None => return node,
         }
@@ -306,6 +307,7 @@ fn subtree(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
         nodes.push(node);
         stack.extend(doc.children(node).iter().rev());
         stack.extend(doc.shadow_root(node));
+        stack.extend(doc.template_contents(node));
     }
     nodes
 }

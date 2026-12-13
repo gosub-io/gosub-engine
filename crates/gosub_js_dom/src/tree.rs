@@ -57,9 +57,12 @@ pub trait DomTree {
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
     /// The shadow root of host `id`.
     fn shadow_root(&self, id: NodeId) -> Option<NodeId>;
-    /// Deletes `root` and every node below it from the document, shadow trees included, unless
-    /// the host holds one of them ([`DocumentImpl::pin`]): then it deletes nothing and returns
-    /// false. `root` is the root of a detached tree no script reaches any more.
+    /// The host of DocumentFragment `id`: a shadow root's host, or the template whose contents
+    /// `id` is.
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
+    /// Deletes `root` and every node below it from the document, shadow trees and template
+    /// contents included, unless the host holds one of them ([`DocumentImpl::pin`]): then it
+    /// deletes nothing and returns false. `root` is the root of a detached tree no script reaches any more.
     fn free_tree(&mut self, root: NodeId) -> bool;
     /// Takes the document for the realm that holds `token`: false when another realm has it.
     fn claim_scripting(&mut self, token: &Arc<()>) -> bool;
@@ -338,6 +341,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn shadow_root(&self, id: NodeId) -> Option<NodeId> {
         Document::shadow_root(self, id)
+    }
+
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        Document::fragment_host(self, id)
     }
 
     fn free_tree(&mut self, root: NodeId) -> bool {
