@@ -3590,6 +3590,7 @@ dependencies = [
  "gosub_js_macros",
  "gosub_sandbox",
  "log",
+ "serde_json",
  "v8",
 ]
 
