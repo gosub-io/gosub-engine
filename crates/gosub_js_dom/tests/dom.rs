@@ -524,10 +524,11 @@ fn arguments_and_writes_are_checked_as_webidl_says() {
     );
 }
 
-/// Counts the sibling lists asked for, over a parsed document.
+/// Counts the sibling lists and the collection walks asked for, over a parsed document.
 struct Counting {
     doc: DocumentImpl<Config>,
     lists: std::cell::Cell<usize>,
+    walks: std::cell::Cell<usize>,
     /// A node the document is made to not hold: `has_node` denies it and `node_type` refuses
     /// it, as a document that answers only for its own nodes would.
     gone: Option<NodeId>,
@@ -629,6 +630,7 @@ impl gosub_js_dom::DomTree for Counting {
         self.inner().query_selector(root, selectors)
     }
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {
+        self.walks.set(self.walks.get() + 1);
         self.inner().collection(root, collection)
     }
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
@@ -686,6 +688,7 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
     let tree = Counting {
         doc: doc.into_inner(),
         lists: std::cell::Cell::new(0),
+        walks: std::cell::Cell::new(0),
         gone: None,
     };
     let (Some(a), Some(b)) = (tree.element_by_id("a"), tree.element_by_id("b")) else {
@@ -708,6 +711,7 @@ fn a_node_the_document_does_not_hold_is_not_asked_its_type() {
     let tree = Counting {
         doc,
         lists: std::cell::Cell::new(0),
+        walks: std::cell::Cell::new(0),
         gone: Some(p),
     };
     check_doc(
@@ -1540,24 +1544,32 @@ fn class_names_compare_without_case_in_quirks_mode() {
 }
 
 /// An index loop that only reads a live collection walks the tree once, not once per `length`
-/// and `[i]`.
+/// and `[i]`; a change to the document makes it walk the tree once more.
 #[test]
 fn an_index_loop_over_a_live_collection_is_linear() {
-    let html = format!("<body>{}</body>", "<div class=c><span></span></div>".repeat(5000));
-    let started = std::time::Instant::now();
-    check(
-        &html,
+    let html = format!("<body>{}</body>", "<div class=c><span></span></div>".repeat(500));
+    let Ok(doc) = Rc::try_unwrap(parse_impl(&html)) else {
+        panic!("document still shared");
+    };
+    let tree = Rc::new(RefCell::new(Counting {
+        doc: doc.into_inner(),
+        lists: std::cell::Cell::new(0),
+        walks: std::cell::Cell::new(0),
+        gone: None,
+    }));
+    check_doc(
+        tree.clone(),
         &[
             "const walk = (c) => { let n = 0; for (let i = 0; i < c.length; i++) if (c[i]) n++; return n; }; true",
-            "walk(document.getElementsByTagName('*')) === 10003",
-            "walk(document.getElementsByClassName('c')) === 5000",
-            "walk(document.body.children) === 5000",
-            "(() => { const c = document.getElementsByClassName('c'); const n = c.length; \
-             c[0].className = 'd'; return c.length === n - 1 && walk(c) === n - 1; })()",
+            "const all = document.getElementsByTagName('*'), cs = document.getElementsByClassName('c'), \
+             kids = document.body.children; true",
+            "walk(all) === 1003 && walk(all) === 1003",
+            "walk(cs) === 500 && walk(cs) === 500",
+            "walk(kids) === 500 && walk(kids) === 500",
+            "(cs[0].className = 'd', walk(cs) === 499 && walk(cs) === 499)",
         ],
     );
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    assert_eq!(tree.borrow().walks.get(), 4);
 }
 
 /// An index loop that only reads a token list splits the attribute once, not once per
