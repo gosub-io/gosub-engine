@@ -70,7 +70,7 @@ fn scope_match<C: HasDocument, T>(
 
 /// Which elements under a root an `HTMLCollection` holds (DOM 4.2.10.2). It keeps no nodes:
 /// a collection is live, and whoever keeps its elements checks them against the document's
-/// change count.
+/// tree changes, and its class changes when [`Collection::reads_classes`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Collection {
     /// The root's element children (`children`).
@@ -110,6 +110,13 @@ impl Collection {
         } else {
             Self::ClassNames(wanted)
         }
+    }
+
+    /// Whether which elements it holds can change with an element's classes or the quirks
+    /// mode, not only with the tree.
+    #[must_use]
+    pub fn reads_classes(&self) -> bool {
+        matches!(self, Self::ClassNames(_))
     }
 
     /// The elements, in tree order.

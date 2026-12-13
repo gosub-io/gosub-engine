@@ -633,6 +633,9 @@ impl gosub_js_dom::DomTree for Counting {
         self.walks.set(self.walks.get() + 1);
         self.inner().collection(root, collection)
     }
+    fn collection_changes(&self, collection: &Collection) -> (u64, u64) {
+        self.inner().collection_changes(collection)
+    }
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
         self.inner().named_item(elements, key)
     }
@@ -1570,6 +1573,57 @@ fn an_index_loop_over_a_live_collection_is_linear() {
         ],
     );
     assert_eq!(tree.borrow().walks.get(), 4);
+}
+
+/// Writing an attribute a live collection does not read leaves the elements it keeps, so an
+/// index loop that writes one on each element walks the tree once.
+#[test]
+fn an_index_loop_writing_an_attribute_the_collection_does_not_read_walks_once() {
+    let html = format!("<body>{}</body>", "<p class=c></p>".repeat(50));
+    let loops = [
+        "(() => { const c = document.getElementsByTagName('p'); \
+         for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); \
+         return c[49].getAttribute('data-x') === '49'; })()",
+        "(() => { const c = document.getElementsByClassName('c'); \
+         for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); \
+         return c.length === 50; })()",
+        "(() => { const c = document.getElementsByTagName('p'); \
+         for (let i = 0; i < c.length; i++) c[i].className = 'd' + i; \
+         return c.length === 50; })()",
+        "(() => { const c = document.body.children; \
+         for (let i = 0; i < c.length; i++) c[i].removeAttribute('data-x'); \
+         return c.length === 50; })()",
+    ];
+    for script in loops {
+        let Ok(doc) = Rc::try_unwrap(parse_impl(&html)) else {
+            panic!("document still shared");
+        };
+        let tree = Rc::new(RefCell::new(Counting {
+            doc: doc.into_inner(),
+            lists: std::cell::Cell::new(0),
+            walks: std::cell::Cell::new(0),
+            gone: None,
+        }));
+        check_doc(tree.clone(), &[script]);
+        assert_eq!(tree.borrow().walks.get(), 1, "{script}");
+    }
+}
+
+/// A change a live collection can see still makes it read its elements again.
+#[test]
+fn a_change_the_collection_reads_is_seen() {
+    check(
+        "<body><p id=a class=c></p><p id=b></p></body>",
+        &[
+            "const tags = document.getElementsByTagName('p'); const cs = document.getElementsByClassName('c'); true",
+            "tags.length === 2 && cs.length === 1",
+            "(document.getElementById('b').className = 'c', cs.length === 2 && cs[1].id === 'b')",
+            "(document.getElementById('a').removeAttribute('class'), cs.length === 1 && cs[0].id === 'b')",
+            "(document.getElementById('b').classList.remove('c'), cs.length === 0)",
+            "(document.body.appendChild(document.createElement('p')), tags.length === 3)",
+            "(document.body.firstChild.remove(), tags.length === 2 && tags[0].id === 'b')",
+        ],
+    );
 }
 
 /// An index loop that only reads a token list splits the attribute once, not once per
