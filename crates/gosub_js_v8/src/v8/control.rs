@@ -86,7 +86,9 @@ impl HeapLimit {
         self.ending.load(Ordering::SeqCst)
     }
 
-    /// V8 dropped the termination: a script that ends from now on was not ended by the heap.
+    /// The termination is gone: V8 dropped it, or the realm cancelled a request no script will
+    /// see (`V8Scope::take_hit_past_limit`). A script that ends from now on was not ended by
+    /// the heap.
     pub(crate) fn forget_hit(&self) {
         self.ending.store(false, Ordering::SeqCst);
     }
