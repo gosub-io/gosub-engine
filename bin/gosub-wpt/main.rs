@@ -22,7 +22,7 @@ use clap::{Parser, ValueEnum};
 use cow_utils::CowUtils;
 use gosub_interface::document::Document as _;
 use gosub_js::{
-    Caught, ProcessOptions, PropertyFlags, Realm as _, RealmOptions, Runtime, Scope as _, ScriptOrigin,
+    Caught, Ended, ProcessOptions, PropertyFlags, Realm as _, RealmOptions, Runtime, Scope as _, ScriptOrigin,
     Terminator as _, ValueKind,
 };
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
@@ -545,7 +545,7 @@ fn run_js<R: Runtime>(
             url: label.clone(),
             ..Default::default()
         };
-        let (thrown, ended) = timed::<R, _>(&mut realm, step_time, |s| {
+        let (thrown, _) = timed::<R, _>(&mut realm, step_time, |s| {
             match s.try_catch(|s| s.evaluate(code, &origin).map(|_| ())) {
                 Ok(()) => Ok(None),
                 Err(Caught::Exception { message, position, .. }) => {
@@ -572,14 +572,10 @@ fn run_js<R: Runtime>(
                     );
                 }
             }
-            Err(_) if ended => {
+            Err(by) => {
+                step_ended(by, &format!("script {label}"), mode, step_time)?;
                 ended_any = true;
-                if !mode.is_quiet() {
-                    eprintln!("  script {label} ended after {}s", step_time.as_secs());
-                }
             }
-            // The heap limit: the realm cannot go on.
-            Err(by) => bail!("script {label}: {by}"),
         }
         ended_any |= run_jobs::<R>(&mut realm, mode, step_time)?;
     }
@@ -651,15 +647,24 @@ fn timed<R: Runtime, T>(
 /// Runs the queued promise jobs. Jobs that run past `step_time` are ended and the rest
 /// dropped; only the heap limit is an error. Gives whether the jobs were ended.
 fn run_jobs<R: Runtime>(realm: &mut R::Realm, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<bool> {
-    match timed::<R, _>(realm, step_time, |s| s.run_jobs()) {
-        (Ok(()), _) => Ok(false),
-        (Err(_), true) => {
+    match timed::<R, _>(realm, step_time, |s| s.run_jobs()).0 {
+        Ok(()) => Ok(false),
+        Err(by) => step_ended(by, "promise jobs", mode, step_time).map(|()| true),
+    }
+}
+
+/// A step that did not return: one the driver ended lets the suite go on, one that reached
+/// the heap limit is an error, also when the driver asked to end it in the same moment.
+fn step_ended(by: Ended, what: &str, mode: Reporting, step_time: std::time::Duration) -> anyhow::Result<()> {
+    match by {
+        Ended::Requested => {
             if !mode.is_quiet() {
-                eprintln!("  promise jobs ended after {}s", step_time.as_secs());
+                eprintln!("  {what} ended after {}s", step_time.as_secs());
             }
-            Ok(true)
+            Ok(())
         }
-        (Err(by), false) => bail!("promise jobs: {by}"),
+        // the realm cannot go on
+        Ended::OutOfMemory => bail!("{what}: {by}"),
     }
 }
 
@@ -1518,6 +1523,14 @@ mod tests {
         assert_eq!(results.status, 2);
         let names: Vec<(&str, u32)> = results.tests.iter().map(|t| (t.name.as_str(), t.status)).collect();
         assert_eq!(names, [("passes", 0)]);
+    }
+
+    #[test]
+    fn only_a_step_the_driver_ended_lets_the_suite_go_on() {
+        let limit = std::time::Duration::from_millis(200);
+        assert!(step_ended(Ended::Requested, "script", Reporting::Quiet, limit).is_ok());
+        let heap = step_ended(Ended::OutOfMemory, "script", Reporting::Quiet, limit);
+        assert_eq!(heap.unwrap_err().to_string(), "script: script reached the heap limit");
     }
 
     #[test]
