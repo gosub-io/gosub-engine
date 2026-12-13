@@ -39,6 +39,8 @@ pub(super) struct PageThread<C: RenderConfiguration> {
     replies: mpsc::UnboundedReceiver<PageReply<C>>,
     /// Posted and not answered yet.
     owed: usize,
+    /// Posted so far.
+    posts: u64,
     /// Answered and not handed out yet: what a `settle` that was dropped had taken.
     taken: Vec<PageReply<C>>,
 }
@@ -80,6 +82,7 @@ impl<C: RenderConfiguration> PageThread<C> {
             thread,
             replies,
             owed: 0,
+            posts: 0,
             taken: Vec::new(),
         })
     }
@@ -108,7 +111,13 @@ impl<C: RenderConfiguration> PageThread<C> {
             });
         }))?;
         self.owed += 1;
+        self.posts += 1;
         Ok(())
+    }
+
+    /// How many tasks were posted: a number that moves with each post.
+    pub fn posts(&self) -> u64 {
+        self.posts
     }
 
     /// The replies that are in, without waiting.

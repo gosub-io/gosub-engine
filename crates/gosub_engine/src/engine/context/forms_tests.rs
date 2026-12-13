@@ -3561,6 +3561,48 @@ mod on_thread {
         assert!(!ctx.page_replies_due(), "nothing left to flush: not posted");
     }
 
+    /// A flush while one is out is not posted: the one out answers for both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn autofocus_on_the_thread_is_flushed_once_at_a_time() {
+        let mut ctx = page(r#"<input id="a" autofocus>"#);
+        move_to_thread(&mut ctx);
+
+        assert!(!ctx.flush_autofocus());
+        let posts = ctx.page_posts();
+        assert!(!ctx.flush_autofocus());
+        assert_eq!(ctx.page_posts(), posts, "one out");
+        settle(&mut ctx).await;
+        assert!(ctx.take_page_notes().focus_moved);
+    }
+
+    /// A hover repaint answered while a textarea is resized is drawn at the tick, as the moves
+    /// of the resize are.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hover_repaint_during_a_resize_is_paced_by_the_tick() {
+        let mut ctx = page(
+            r#"<style>#h:hover { color: red }</style><textarea id="ta" rows="3" cols="20">x</textarea>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#,
+        );
+        let b = border_box(&ctx, by_id(&ctx, "ta"));
+        let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+        let (hx, hy) = center(&ctx, by_id(&ctx, "h"));
+        move_to_thread(&mut ctx);
+        ctx.update_hover(gx, gy);
+        ctx.input(InputEvent::PointerDown {
+            x: gx,
+            y: gy,
+            button: crate::engine::events::MouseButton::Left,
+        });
+        settle(&mut ctx).await;
+        assert!(ctx.is_resizing());
+        let _ = ctx.take_page_notes();
+
+        ctx.update_hover(hx, hy);
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
+    }
+
     /// An image that lands for the document half on its thread: the tab half takes the store's
     /// flag and wakes the frame loop at once, as here, and the layout it owes is noted there.
     #[tokio::test(flavor = "current_thread")]
