@@ -1210,24 +1210,27 @@ fn collect_node(sheet: &mut SheetParts<'_>, node: CssNode, media: Option<&MediaC
             prelude,
             block: Some(block),
         } if name.eq_ignore_ascii_case("supports") => {
-            sheet.selectors.namespaces_open = false;
-            // A supports condition asks about the engine, never the device, so it can be
-            // settled here: a false block contributes no sheet.rules at all, and a true one
-            // flattens away exactly like `@layer`.
-            let holds = match prelude.as_deref() {
-                Some(CssNode {
-                    node_type: NodeType::Raw { value },
-                    ..
-                }) => SupportsCondition::parse(value).matches(),
-                // No prelude at all is not a valid `@supports`; drop the block.
-                _ => false,
-            };
-            if holds {
-                if let NodeType::Block { children } = block.node_type {
-                    collect_rules(sheet, children, media, layer);
+            let condition = prelude.as_deref().and_then(|prelude| match &prelude.node_type {
+                NodeType::Raw { value } if !value.trim().is_empty() => Some(value),
+                _ => None,
+            });
+            match condition {
+                // No condition is not a valid `@supports`: the block is dropped, and being
+                // invalid, it leaves the `@namespace` window open.
+                None => false,
+                Some(condition) => {
+                    sheet.selectors.namespaces_open = false;
+                    // A supports condition asks about the engine, never the device, so it can be
+                    // settled here: a false block contributes no sheet.rules at all, and a true
+                    // one flattens away exactly like `@layer`.
+                    if SupportsCondition::parse(condition).matches() {
+                        if let NodeType::Block { children } = block.node_type {
+                            collect_rules(sheet, children, media, layer);
+                        }
+                    }
+                    true
                 }
             }
-            true
         }
         // `@layer name { ... }`, or an anonymous `@layer { ... }`. The block's sheet.rules are
         // flattened into the sheet like any other conditional group, but they carry the
@@ -2346,6 +2349,8 @@ mod tests {
             // So is one without the name or condition it needs.
             format!("@keyframes {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@container {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports  {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
         ] {
             assert_eq!(
                 rules_of(&css),
@@ -2365,6 +2370,9 @@ mod tests {
             format!("@function --f() {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@page {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             format!("@starting-style {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            // A condition that does not hold is still a condition.
+            format!("@supports (nosuch: 1) {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
+            format!("@supports (display: block) {{}} @namespace svg url({SVG}); svg|rect, .dot {{}}"),
             // A default namespace is a namespace rule all the same, so a layer statement after
             // it is an ordinary rule.
             format!("@namespace url(y); @layer a; @namespace svg url({SVG}); svg|rect, .dot {{}}"),
