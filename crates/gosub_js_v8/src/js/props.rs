@@ -595,19 +595,38 @@ fn named_deleter<'s>(
     }
 }
 
+/// The name as an array index: canonical digits below 2^32 - 1, as `ToString` gives them.
+fn array_index(name: &DomString) -> Option<u32> {
+    let text = name.as_str()?;
+    let index: u32 = text.parse().ok()?;
+    (index != u32::MAX && index.to_string() == text).then_some(index)
+}
+
 fn named_enumerator<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     info: v8::PropertyCallbackArguments<'s>,
     mut rv: ReturnValue<v8::Array>,
 ) {
-    let Some(props) = named_props(&info) else {
+    let Some(all) = props_of(&info) else {
+        return;
+    };
+    let Some(props) = &all.named else {
         return;
     };
     let holder = info.holder();
-    // [[OwnPropertyKeys]]: the visible names
+    // [[OwnPropertyKeys]]: the visible names. A name that is a supported index is the indexed
+    // property's own key, so it is not visible (named property visibility, step 2) and is
+    // listed once, among the indices.
     let names = run(scope, &info, None, |s, args| {
+        let len = match &all.indexed {
+            Some(indexed) => (indexed.len)(s, args)?,
+            None => 0,
+        };
         let mut keys = Vec::new();
         for name in (props.names)(s, args)? {
+            if array_index(&name).is_some_and(|index| index < len) {
+                continue;
+            }
             let key = s.dom_key(&name)?;
             if !shadowed(s, holder, key.into(), !props.override_builtins)? {
                 keys.push(key.into());
