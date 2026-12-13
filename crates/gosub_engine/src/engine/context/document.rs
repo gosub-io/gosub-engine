@@ -169,6 +169,8 @@ pub(super) struct PageFacts {
     pub needs_render: bool,
     /// What it rendered is still there (see [`DocumentState::has_render`]).
     pub has_render: bool,
+    /// Autofocus candidates wait for a flush ([`DocumentState::flush_autofocus`]).
+    pub autofocus_pending: bool,
     /// The content damage moves boxes: an internal page falling back here goes back to its
     /// renderer for it.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -312,9 +314,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// laid out again in it. The page went out in a fallback face meanwhile, as it would have
     /// for any font slower than the document.
     pub fn poll_deferred_fonts(&mut self) -> bool {
-        if !self.deferred_fonts.take_landed() {
-            return false;
-        }
+        self.deferred_fonts.take_landed() && self.register_landed_fonts()
+    }
+
+    /// [`Self::poll_deferred_fonts`] once a landing was taken: the tab half takes it while this
+    /// half is on its thread.
+    pub fn register_landed_fonts(&mut self) -> bool {
         gosub_css3::media_query::set_media_environment(self.media_environment());
         self.register_deferred_fonts()
     }
@@ -554,20 +559,25 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// dirty and report `true` so the caller can also wake its own draw loop. The completion flag
     /// is consumed (cleared) by this call.
     pub fn poll_media_completed(&mut self) -> bool {
-        if self.media_store.take_completed() {
-            self.note_invalidate("media");
-            // The image's intrinsic size may only now be known, so boxes can move - but no
-            // selector's answer changed, so cached styles stay valid.
-            self.damage.escalate(DamageLevel::Layout);
-            // Cached tile pixels must go too. A tile's key hashes the media id and box, not
-            // whether the media had loaded, so a tile rasterized before an image with a fixed
-            // size arrived keeps its key afterwards and would be reused without the image.
-            if let Some(cache) = self.pipeline_cache.as_mut() {
-                cache.tile_pixel_cache.clear();
-            }
-            true
-        } else {
-            false
+        if !self.media_store.take_completed() {
+            return false;
+        }
+        self.media_landed();
+        true
+    }
+
+    /// [`Self::poll_media_completed`] once the flag was taken: the tab half, which shares the
+    /// media store, takes it while this half is on its thread.
+    pub fn media_landed(&mut self) {
+        self.note_invalidate("media");
+        // The image's intrinsic size may only now be known, so boxes can move - but no
+        // selector's answer changed, so cached styles stay valid.
+        self.damage.escalate(DamageLevel::Layout);
+        // Cached tile pixels must go too. A tile's key hashes the media id and box, not
+        // whether the media had loaded, so a tile rasterized before an image with a fixed
+        // size arrived keeps its key afterwards and would be reused without the image.
+        if let Some(cache) = self.pipeline_cache.as_mut() {
+            cache.tile_pixel_cache.clear();
         }
     }
 
@@ -1040,6 +1050,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
             needs_render: !self.damage.is_none() || self.raster_dirty,
             has_render: self.has_render(),
+            autofocus_pending: self.autofocus.pending(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             needs_geometry: self.damage.level().needs_geometry(),
         }

@@ -1,4 +1,4 @@
-use crate::engine::context::{InputTaken, ScrollKey};
+use crate::engine::context::{InputTaken, PageWheel, ScrollKey};
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
@@ -730,6 +730,17 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.send_event(event);
                 }
 
+                // The answer of the document half on its thread
+                () = self.context.page_replies_ready(), if self.context.page_replies_due() => {
+                    self.act_on_page_replies();
+                    if std::mem::replace(&mut self.runtime.render_now, false) && self.runtime.drawing_enabled {
+                        if let Err(e) = self.tick_draw().await {
+                            self.state = TabState::Failed(format!("Tab {:?} immediate render error: {}", self.tab_id, e));
+                            self.runtime.dirty = true;
+                        }
+                    }
+                }
+
                 // Handle incoming tab commands from the UA
                 msg = self.cmd_rx.recv() => {
                     let Some(cmd) = msg else { break; };
@@ -1199,6 +1210,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }) {
                 match taken {
                     InputTaken::Renderer => self.runtime.dirty = true,
+                    // what it changed is noted with the reply
+                    InputTaken::Posted => {}
                     InputTaken::Document { changed } => {
                         self.runtime.dirty |= changed;
                         self.runtime.render_now |= changed;
@@ -1866,25 +1879,24 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     }
                 }
                 // An open dropdown, or a scrolling textarea, under the pointer takes the wheel.
+                let wheel = PageWheel {
+                    delta_x,
+                    delta_y,
+                    precise,
+                };
                 if let Some((px, py)) = self.context.pointer() {
-                    if self.context.popup_scroll(px, py, delta_y as f64)
-                        || self.context.area_scroll(px, py, delta_y as f64)
-                    {
-                        self.runtime.dirty = true;
-                        self.runtime.render_now = true;
-                        return ControlFlow::Continue;
+                    match self.context.page_wheel(px, py, wheel) {
+                        // taken or not, it comes back with the reply
+                        Some(InputTaken::Posted) => return ControlFlow::Continue,
+                        Some(_) => {
+                            self.runtime.dirty = true;
+                            self.runtime.render_now = true;
+                            return ControlFlow::Continue;
+                        }
+                        None => {}
                     }
                 }
-                // Zoomed in, the visual viewport moves first; the layout viewport scrolls only
-                // with what is left once it reaches its edge.
-                let offset = self.visual.offset();
-                let (delta_x, delta_y) = self.visual.pan(delta_x as f64, delta_y as f64);
-                if self.visual.offset() != offset {
-                    self.report_visual_viewport();
-                    self.runtime.dirty = true;
-                    self.runtime.render_now = true;
-                }
-                self.scroll_page_by(delta_x as f32, delta_y as f32, precise)
+                self.wheel_scrolls_page(wheel)
             }
             TabCommand::MouseMove { x, y } => {
                 let (x, y) = self.layout_point(x, y);
@@ -1906,6 +1918,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     })
                 }) {
                     Some(Some(InputTaken::Renderer)) => self.runtime.dirty = true,
+                    // the move and the hover's repaint are noted with their replies
+                    Some(Some(InputTaken::Posted)) => {}
                     Some(Some(InputTaken::Document { changed })) => {
                         if visual_dirty || changed {
                             self.runtime.dirty = true;
@@ -2350,6 +2364,42 @@ impl<C: RenderConfiguration> TabWorker<C> {
         #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
         {
             false
+        }
+    }
+
+    /// A wheel turn nothing on the page took scrolls it. Zoomed in, the visual viewport moves
+    /// first; the layout viewport scrolls only with what is left once it reaches its edge.
+    fn wheel_scrolls_page(&mut self, wheel: PageWheel) -> ControlFlow {
+        let offset = self.visual.offset();
+        let (delta_x, delta_y) = self.visual.pan(wheel.delta_x as f64, wheel.delta_y as f64);
+        if self.visual.offset() != offset {
+            self.report_visual_viewport();
+            self.runtime.dirty = true;
+            self.runtime.render_now = true;
+        }
+        self.scroll_page_by(delta_x as f32, delta_y as f32, wheel.precise)
+    }
+
+    /// Apply what the document half on its thread answered, and act on what that asked of the
+    /// tab, as the same answers are acted on at once when it is here.
+    fn act_on_page_replies(&mut self) {
+        let due = self.context.page_replies_due();
+        if due && self.context.apply_page_replies().is_err() {
+            log::warn!("Tab {:?}: the document thread is gone", self.tab_id);
+        }
+        let notes = self.context.take_page_notes();
+        if notes.focus_moved {
+            self.emit_focus_changed();
+            self.runtime.dirty = true;
+        }
+        self.runtime.dirty |= notes.dirty;
+        self.runtime.render_now |= notes.render_now;
+        for wheel in notes.wheel {
+            let _ = self.wheel_scrolls_page(wheel);
+        }
+        // input answered here has had its effects acted on already
+        if due {
+            self.apply_input_effects();
         }
     }
 
@@ -3434,6 +3484,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.emit_focus_changed();
             self.runtime.dirty = true;
         }
+
+        // What the document half on its thread answered meanwhile. This tick renders what it
+        // asks for: a render now is not owed after it. Before the smooth scroll steps, so a
+        // wheel turn that came back starts its animation in this tick.
+        let render_now = self.runtime.render_now;
+        self.act_on_page_replies();
+        self.runtime.render_now = render_now;
 
         // Advance an in-flight smooth scroll: ease the engine scroll one step toward its target and
         // keep the frame loop alive (mark dirty) until it settles exactly on the target. Dormant

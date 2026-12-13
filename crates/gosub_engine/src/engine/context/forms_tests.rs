@@ -3362,3 +3362,248 @@ fn a_wheel_over_an_open_dropdown_goes_to_it() {
     assert!(ctx.popup_scroll(x, y, 120.0));
     assert!(!ctx.area_scroll(x, y, 120.0));
 }
+
+/// The document half on its thread: input, a wheel turn and hover are posted, and their answer
+/// comes with the reply, as notes for the tab worker and input effects.
+mod on_thread {
+    use super::*;
+    use crate::engine::context::tests::{ask, script_thread, settle};
+
+    fn move_to_thread(ctx: &mut Ctx) {
+        ctx.move_page_to_thread(script_thread()).unwrap();
+        assert!(ctx.here().is_none());
+    }
+
+    fn turn(delta_y: f32) -> PageWheel {
+        PageWheel {
+            delta_x: 0.0,
+            delta_y,
+            precise: false,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typing_comes_back_with_the_reply() {
+        let mut ctx = page(r#"<input id="i" style="width:200px">"#);
+        click(&mut ctx, "i");
+        let node = by_id(&ctx, "i");
+        move_to_thread(&mut ctx);
+
+        let taken = ctx.input(InputEvent::Text { text: "ab".into() });
+        assert_eq!(taken, Some(InputTaken::Posted));
+        assert_eq!(ctx.take_page_notes(), PageNotes::default(), "nothing back yet");
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "{notes:?}");
+        let value = ask(&mut ctx, move |page| {
+            page.interaction_snapshot()
+                .control_edit_state(node)
+                .map(|s| s.value.clone())
+        })
+        .await;
+        assert_eq!(value.as_deref(), Some("ab"));
+    }
+
+    /// `a_press_toggles_here_and_reports_the_focus` with the document half on its thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_press_toggles_there_and_reports_the_focus_with_the_reply() {
+        let mut ctx = page(r#"<input type="checkbox" id="c" style="width:40px;height:40px">"#);
+        let node = by_id(&ctx, "c");
+        let (x, y) = center(&ctx, node);
+        move_to_thread(&mut ctx);
+
+        ctx.update_hover(x, y);
+        let button = || crate::engine::events::MouseButton::Left;
+        let down = ctx.input(InputEvent::PointerDown { x, y, button: button() });
+        assert_eq!(down, Some(InputTaken::Posted));
+        ctx.input(InputEvent::PointerUp { x, y, button: button() });
+        assert!(effects(&mut ctx).is_empty(), "the effects come with the reply");
+        settle(&mut ctx).await;
+
+        let effects = effects(&mut ctx);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Focus { focused: true, .. })),
+            "{effects:?}"
+        );
+        assert_eq!(ctx.focused_node(), Some(node), "from the facts");
+        let checked = ask(&mut ctx, move |page| {
+            let doc = page.document.clone().unwrap_or_else(|| unreachable!());
+            page.interaction_snapshot()
+                .is_checked::<DefaultRenderConfig>(&doc, node)
+        })
+        .await;
+        assert!(checked);
+    }
+
+    /// A wheel turn over a textarea is posted: one it takes scrolls it there, one it does not
+    /// take comes back for the page to scroll by. Over anything else nothing is posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_wheel_turn_the_page_does_not_take_comes_back() {
+        let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        let mut ctx = page(&format!(
+            r#"<p id="p" style="height:100px;margin:0">text</p>
+               <textarea id="ta" rows="4" cols="20">{}</textarea>
+               <textarea id="short" rows="4" cols="20">one</textarea>
+               <div style="height:2000px"></div>"#,
+            lines.join("\n")
+        ));
+        let ta = by_id(&ctx, "ta");
+        let (tx, ty) = center(&ctx, ta);
+        let (sx, sy) = center(&ctx, by_id(&ctx, "short"));
+        let (px, py) = center(&ctx, by_id(&ctx, "p"));
+        move_to_thread(&mut ctx);
+
+        assert_eq!(ctx.page_wheel(tx, ty, turn(120.0)), Some(InputTaken::Posted));
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "taken there, drawn now: {notes:?}");
+        assert!(notes.wheel.is_empty());
+        let scroll = ask(&mut ctx, move |page| {
+            page.interaction_snapshot().control_edit_state(ta).map(|s| s.scroll)
+        })
+        .await;
+        assert_eq!(scroll, Some(3));
+
+        assert_eq!(ctx.page_wheel(sx, sy, turn(120.0)), Some(InputTaken::Posted));
+        settle(&mut ctx).await;
+        assert_eq!(
+            ctx.take_page_notes().wheel,
+            [turn(120.0)],
+            "a textarea with room to spare"
+        );
+
+        assert_eq!(ctx.page_wheel(px, py, turn(120.0)), None, "over the paragraph");
+        assert!(!ctx.page_replies_due(), "nothing posted");
+    }
+
+    /// A pointer move that resizes a textarea lays the page out again: the reply asks for the
+    /// render at the next tick, not now, as the tab worker paces one answered here, and its frame
+    /// is drawn at the tick too. The release changes nothing there (as with a closed picker): it
+    /// notes nothing, and the tab worker marks it dirty at the call, as here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resize_on_the_thread_is_paced_by_the_tick() {
+        let mut ctx = page(r#"<textarea id="ta" rows="3" cols="20">x</textarea>"#);
+        let b = border_box(&ctx, by_id(&ctx, "ta"));
+        let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+        move_to_thread(&mut ctx);
+        let button = || crate::engine::events::MouseButton::Left;
+
+        ctx.update_hover(gx, gy);
+        ctx.input(InputEvent::PointerDown {
+            x: gx,
+            y: gy,
+            button: button(),
+        });
+        settle(&mut ctx).await;
+        assert!(ctx.is_resizing());
+        let _ = ctx.take_page_notes();
+
+        ctx.input(InputEvent::PointerMove {
+            x: gx + 50.0,
+            y: gy + 30.0,
+        });
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
+
+        // the frame of that move lands while the resize goes on: drawn at the tick too
+        let epoch = ctx.scene_epoch();
+        ctx.rebuild_pipeline_cache_if_needed();
+        settle(&mut ctx).await;
+        assert_eq!(ctx.scene_epoch(), epoch + 1, "a new frame");
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
+
+        ctx.input(InputEvent::PointerUp {
+            x: gx + 50.0,
+            y: gy + 30.0,
+            button: button(),
+        });
+        settle(&mut ctx).await;
+        assert!(!ctx.is_resizing());
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
+    }
+
+    /// A hover a `:hover` rule repaints for: the repaint is asked for with the reply. Here the
+    /// same move answers at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hover_repaint_comes_back_with_the_reply() {
+        const HOVER: &str = r#"<style>#h:hover { color: red }</style>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#;
+        let mut here = page(HOVER);
+        let (x, y) = center(&here, by_id(&here, "h"));
+        assert!(here.update_hover(x, y).0, "here: at once");
+
+        let mut ctx = page(HOVER);
+        move_to_thread(&mut ctx);
+        assert!(!ctx.update_hover(x, y).0, "on the thread: not yet");
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && notes.render_now, "{notes:?}");
+    }
+
+    /// Autofocus is flushed on the thread; the move comes back with the reply, and a flush
+    /// with no candidate left is not posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn autofocus_on_the_thread_comes_back_with_the_reply() {
+        let mut ctx = page(r#"<input id="a" autofocus>"#);
+        let node = by_id(&ctx, "a");
+        move_to_thread(&mut ctx);
+
+        assert!(!ctx.flush_autofocus(), "not yet");
+        settle(&mut ctx).await;
+        assert!(ctx.take_page_notes().focus_moved);
+        assert_eq!(ctx.focused_node(), Some(node));
+
+        assert!(!ctx.flush_autofocus());
+        assert!(!ctx.page_replies_due(), "nothing left to flush: not posted");
+    }
+
+    /// An image that lands for the document half on its thread: the tab half takes the store's
+    /// flag and wakes the frame loop at once, as here, and the layout it owes is noted there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_image_landing_for_the_document_half_on_its_thread_wakes_at_once() {
+        let mut ctx = unrendered_page_at(
+            "http://test.local/page.html",
+            r#"<img src="http://127.0.0.1:1/x.png" style="width:20px;height:20px">"#,
+        );
+        move_to_thread(&mut ctx);
+        ctx.rebuild_pipeline_cache_if_needed();
+        settle(&mut ctx).await;
+        assert!(!ctx.page_needs_render(), "rendered");
+        let _ = ctx.take_page_notes();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ctx.poll_media_completed() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        settle(&mut ctx).await;
+        assert!(ctx.page_needs_render(), "the page owes a layout");
+        assert!(ctx.take_page_notes().dirty, "and the tab worker renders it");
+        // owed already: an answer that leaves it owed does not ask again
+        ctx.end_drag();
+        settle(&mut ctx).await;
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
+    }
+
+    /// A replaced document takes nothing its predecessor's answers asked for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn notes_of_a_page_that_went_are_dropped() {
+        const HOVER: &str = r#"<style>#h:hover { color: red }</style>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#;
+        let mut ctx = page(HOVER);
+        let (x, y) = center(&ctx, by_id(&ctx, "h"));
+        move_to_thread(&mut ctx);
+        ctx.update_hover(x, y);
+        settle(&mut ctx).await;
+
+        let doc = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
+        ctx.set_document(Arc::new(doc), None);
+        assert_eq!(ctx.take_page_notes(), PageNotes::default());
+    }
+}

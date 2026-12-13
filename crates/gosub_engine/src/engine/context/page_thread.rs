@@ -135,6 +135,24 @@ impl<C: RenderConfiguration> PageThread<C> {
         self.take_replies()
     }
 
+    /// Whether replies are still to be handed out: posted and not answered, or answered and not
+    /// taken.
+    pub fn waiting(&self) -> bool {
+        self.owed > 0 || !self.taken.is_empty()
+    }
+
+    /// Wait until a reply is in, or the thread is gone; [`Self::take_replies`] hands it out.
+    /// Cancel safe. At once when nothing is owed.
+    pub async fn ready(&mut self) {
+        if self.owed == 0 || !self.taken.is_empty() {
+            return;
+        }
+        // `None`: the thread is gone, which `take_replies` reports
+        if let Some(reply) = self.replies.recv().await {
+            self.took(reply);
+        }
+    }
+
     fn took(&mut self, reply: PageReply<C>) {
         debug_assert!(self.owed > 0, "a reply to nothing posted");
         self.owed = self.owed.saturating_sub(1);
