@@ -725,6 +725,22 @@ PASS css/css-animations/parsing/animation-name-computed.html :: Property animati
 PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value 'paused'
 PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value 'first, second, third'
 PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"something"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"none"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"none", "INITIAL", "inherit"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"none", both, ease-in'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"NoNe"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"initial"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"INITIAL"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"inherit"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"INHERIT"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"revert"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"REVERT"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"revert-layer"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"REVERT-LAYER"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"unset"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"UNSET"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"default"'
+PASS css/css-animations/parsing/animation-name-computed.html :: Property animation-name value '"DEFAULT"'
 FILE css/css-animations/parsing/animation-name-invalid.html
 PASS css/css-animations/parsing/animation-name-invalid.html :: e.style['animation-name'] = "12" should not set the property value
 PASS css/css-animations/parsing/animation-name-invalid.html :: e.style['animation-name'] = "one two" should not set the property value
@@ -739,6 +755,22 @@ PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-
 PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "paused" should set the property value
 PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "first, second, third" should set the property value
 PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"something\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"none\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"none\\", \\"INITIAL\\", \\"inherit\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"none\\", both, ease-in" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"NoNe\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"initial\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"INITIAL\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"inherit\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"INHERIT\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"revert\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"REVERT\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"revert-layer\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"REVERT-LAYER\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"unset\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"UNSET\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"default\\"" should set the property value
+PASS css/css-animations/parsing/animation-name-valid.html :: e.style['animation-name'] = "\\"DEFAULT\\"" should set the property value
 FILE css/css-animations/parsing/animation-play-state-computed.html
 PASS css/css-animations/parsing/animation-play-state-computed.html :: Property animation-play-state value 'running, paused'
 FILE css/css-animations/parsing/animation-play-state-invalid.html
@@ -13200,8 +13232,11 @@ PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family val
 PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family value 'serif, sans-serif, cursive, fantasy, monospace'
 PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family value 'Helvetica, Verdana, sans-serif'
 PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family value '"New Century Schoolbook", serif'
+PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family value '"21st Century", fantasy'
+PASS css/css-fonts/parsing/font-family-computed.html :: Property font-family value '"inherit", "serif"'
 FILE css/css-fonts/parsing/font-family-invalid.html
 PASS css/css-fonts/parsing/font-family-invalid.html :: e.style['font-family'] = "Red/Black, sans-serif" should not set the property value
+PASS css/css-fonts/parsing/font-family-invalid.html :: e.style['font-family'] = "\\"Lucida\\" Grande, sans-serif" should not set the property value
 PASS css/css-fonts/parsing/font-family-invalid.html :: e.style['font-family'] = "Ahem!, sans-serif" should not set the property value
 PASS css/css-fonts/parsing/font-family-invalid.html :: e.style['font-family'] = "#POUND, sans-serif" should not set the property value
 PASS css/css-fonts/parsing/font-family-invalid.html :: e.style['font-family'] = "Hawaii 5-0, sans-serif" should not set the property value
@@ -13209,13 +13244,27 @@ FILE css/css-fonts/parsing/font-family-valid.html
 PASS css/css-fonts/parsing/font-family-valid.html :: e.style['font-family'] = "serif, sans-serif, cursive, fantasy, monospace, system-ui" should set the property value
 PASS css/css-fonts/parsing/font-family-valid.html :: e.style['font-family'] = "Helvetica, Verdana, sans-serif" should set the property value
 PASS css/css-fonts/parsing/font-family-valid.html :: e.style['font-family'] = "\\"New Century Schoolbook\\", serif" should set the property value
+PASS css/css-fonts/parsing/font-family-valid.html :: e.style['font-family'] = "'21st Century', fantasy" should set the property value
+PASS css/css-fonts/parsing/font-family-valid.html :: e.style['font-family'] = "\\"inherit\\", \\"serif\\"" should set the property value
 FILE css/css-fonts/parsing/font-feature-settings-computed.html
 PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value 'normal'
+PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value '"dlig"'
+PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value '"smcp"'
+PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value '"c2sc"'
+PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value '"liga" 0'
+PASS css/css-fonts/parsing/font-feature-settings-computed.html :: Property font-feature-settings value '"PKRN"'
 FILE css/css-fonts/parsing/font-feature-settings-invalid.html
 PASS css/css-fonts/parsing/font-feature-settings-invalid.html :: e.style['font-feature-settings'] = "normal \\"dlig\\"" should not set the property value
+PASS css/css-fonts/parsing/font-feature-settings-invalid.html :: e.style['font-feature-settings'] = "\\"c2sc\\", normal" should not set the property value
 PASS css/css-fonts/parsing/font-feature-settings-invalid.html :: e.style['font-feature-settings'] = "\\"tnum\\" \\"hist\\"" should not set the property value
+PASS css/css-fonts/parsing/font-feature-settings-invalid.html :: e.style['font-feature-settings'] = "dlig" should not set the property value
 FILE css/css-fonts/parsing/font-feature-settings-valid.html
 PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "normal" should set the property value
+PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "'c2sc'" should set the property value
+PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "\\"tnum\\", 'hist'" should set the property value
+PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "\\"PKRN\\"" should set the property value
+PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "\\"\\\\22\\\\7d\\\\2f\\\\2a\\"" should set the property value
+PASS css/css-fonts/parsing/font-feature-settings-valid.html :: e.style['font-feature-settings'] = "\\"\\\\22\\\\22\\\\22\\\\22\\"" should set the property value
 FILE css/css-fonts/parsing/font-invalid.html
 PASS css/css-fonts/parsing/font-invalid.html :: e.style['font'] = "menu icon" should not set the property value
 PASS css/css-fonts/parsing/font-invalid.html :: e.style['font'] = "italic oblique xx-small serif" should not set the property value
@@ -13246,11 +13295,21 @@ PASS css/css-fonts/parsing/font-kerning-valid.html :: e.style['font-kerning'] = 
 PASS css/css-fonts/parsing/font-kerning-valid.html :: e.style['font-kerning'] = "none" should set the property value
 FILE css/css-fonts/parsing/font-language-override-computed.html
 PASS css/css-fonts/parsing/font-language-override-computed.html :: Property font-language-override value 'normal'
+PASS css/css-fonts/parsing/font-language-override-computed.html :: Property font-language-override value '"KSW"'
 FILE css/css-fonts/parsing/font-language-override-invalid.html
+PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "auto" should not set the property value
 PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "normal \\"ksw\\"" should not set the property value
+PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "\\"turkish\\"" should not set the property value
+PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "\\"xøx\\"" should not set the property value
 PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "\\"\\"" should not set the property value
+PASS css/css-fonts/parsing/font-language-override-invalid.html :: e.style['font-language-override'] = "\\"ENG  \\"" should not set the property value
 FILE css/css-fonts/parsing/font-language-override-valid.html
 PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "normal" should set the property value
+PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "\\"KSW\\"" should set the property value
+PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "\\"APPH\\"" should set the property value
+PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "\\"ksw\\"" should set the property value
+PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "\\"tr\\"" should set the property value
+PASS css/css-fonts/parsing/font-language-override-valid.html :: e.style['font-language-override'] = "\\"1 %\\"" should set the property value
 FILE css/css-fonts/parsing/font-optical-sizing-computed.html
 PASS css/css-fonts/parsing/font-optical-sizing-computed.html :: Property font-optical-sizing value 'auto'
 PASS css/css-fonts/parsing/font-optical-sizing-computed.html :: Property font-optical-sizing value 'none'
@@ -14032,9 +14091,14 @@ PASS css/css-fonts/parsing/font-variant-valid.html :: e.style['font-variant'] = 
 PASS css/css-fonts/parsing/font-variant-valid.html :: e.style['font-variant'] = "super proportional-width jis83 stacked-fractions tabular-nums oldstyle-nums historical-forms all-small-caps no-contextual no-historical-ligatures no-discretionary-ligatures no-common-ligatures" should set the property value
 FILE css/css-fonts/parsing/font-variation-settings-computed.html
 PASS css/css-fonts/parsing/font-variation-settings-computed.html :: Property font-variation-settings value 'normal'
+PASS css/css-fonts/parsing/font-variation-settings-computed.html :: Property font-variation-settings value '"wght" 700'
+PASS css/css-fonts/parsing/font-variation-settings-computed.html :: Property font-variation-settings value '"AB@D" 0.5'
+PASS css/css-fonts/parsing/font-variation-settings-computed.html :: Property font-variation-settings value '"wght" 700, "XHGT" 0.7'
+PASS css/css-fonts/parsing/font-variation-settings-computed.html :: Property font-variation-settings value '"XHGT" calc(0.4 + 0.3)'
 FILE css/css-fonts/parsing/font-variation-settings-invalid.html
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "700" should not set the property value
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "\\"XHGT\\"" should not set the property value
+PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "wght 700" should not set the property value
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "normal, \\"wght\\" 700" should not set the property value
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "'wght' 200 'abcd' 400" should not set the property value
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "'wght' 200, " should not set the property value
@@ -14045,6 +14109,12 @@ PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font
 PASS css/css-fonts/parsing/font-variation-settings-invalid.html :: e.style['font-variation-settings'] = "'wght' calc(100%)" should not set the property value
 FILE css/css-fonts/parsing/font-variation-settings-valid.html
 PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "normal" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "\\"wght\\" 700" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "'wght' 700" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "\\"wght\\" 700, \\"XHGT\\" 0.7" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "\\"a cd\\" 0.5" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "\\"ab@d\\" 0.5" should set the property value
+PASS css/css-fonts/parsing/font-variation-settings-valid.html :: e.style['font-variation-settings'] = "'wght' 1e3, 'slnt' -450.0e-1" should set the property value
 FILE css/css-fonts/parsing/font-weight-computed.html
 PASS css/css-fonts/parsing/font-weight-computed.html :: Property font-weight value '1'
 PASS css/css-fonts/parsing/font-weight-computed.html :: Property font-weight value '100'
@@ -14168,10 +14238,12 @@ PASS css/css-grid/parsing/grid-area-computed.html :: Property grid-area value 'a
 PASS css/css-grid/parsing/grid-area-computed.html :: Property grid-row value 'auto / i'
 PASS css/css-grid/parsing/grid-area-computed.html :: Property grid-column value '2 j / span 3 k'
 FILE css/css-grid/parsing/grid-area-invalid.html
+PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-area'] = "'string'" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-row'] = "1.0" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-column'] = "1 2" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-row-start'] = "+-3" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-column-start'] = "0" should not set the property value
+PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-column-end'] = "\\"1st\\"" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-column-end'] = "1st" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-area'] = "auto / auto / auto / auto / auto" should not set the property value
 PASS css/css-grid/parsing/grid-area-invalid.html :: e.style['grid-row'] = "1 / 2 / 3" should not set the property value
@@ -14605,6 +14677,8 @@ PASS css/css-grid/parsing/grid-row-shorthand.html :: e.style['grid-row'] = "last
 PASS css/css-grid/parsing/grid-row-shorthand.html :: e.style['grid-row'] = "last" should set grid-row-start
 PASS css/css-grid/parsing/grid-row-shorthand.html :: e.style['grid-row'] = "last" should not set unrelated longhands
 FILE css/css-grid/parsing/grid-shorthand-invalid.html
+PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "none none" should not set the property value
+PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "none []" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "10px" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "20%" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "5fr" should not set the property value
@@ -14616,6 +14690,7 @@ PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "10px
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "[] 10px \\"a\\"" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "10px [] \\"a\\"" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "[] [] \\"a\\"" should not set the property value
+PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "\\"a\\" none" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "\\"a\\" 10px 10px" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "\\"a\\" [a] 10px" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "\\"a\\" [a] 10px [a]" should not set the property value
@@ -14631,6 +14706,7 @@ PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "\\"a
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "none / [] \\"a\\"" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "none / \\"a\\" []" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "none / \\"a\\" [] 10px" should not set the property value
+PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "auto-flow 100px" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "auto-flow / auto-flow" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "auto-flow 1fr / auto-flow 1fr" should not set the property value
 PASS css/css-grid/parsing/grid-shorthand-invalid.html :: e.style['grid'] = "dense auto-flow / dense auto-flow" should not set the property value
@@ -14639,6 +14715,7 @@ FILE css/css-grid/parsing/grid-shorthand-serialization.html
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid: auto-flow auto / 100px 100px should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid: auto-flow auto / 100px 100px; grid-template-areas: "one two" "three four" should set grid-auto-flow
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid: auto-flow auto / 100px 100px; grid-template-areas: "one two" "three four" should set grid-auto-rows
+PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid: auto-flow auto / 100px 100px; grid-template-areas: "one two" "three four" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid: 30px 40px / 50px 60px; grid-auto-flow: column should set grid-auto-flow
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: cssText ('grid: 30px 40px / 50px 60px; grid-auto-flow: column') must contain 'grid-auto-rows: auto;' in its serialization
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: cssText ('grid: 30px 40px / 50px 60px; grid-auto-flow: column') must contain 'grid-auto-columns: auto;' in its serialization
@@ -14727,15 +14804,19 @@ PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText =
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template:  [header-top] "a   a   a" [header-bottom] [main-top] "b   b   b" 1fr [main-bottom] "c  c  c" "d  d  d" / auto should set grid-template-columns
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template:  [header-top] "a   a   a" [header-bottom] [main-top] "b   b   b" 1fr [main-bottom] "c  c  c" "d  d  d" / auto should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 3px); grid-template-areas: "one two" "three four" should set grid
+PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 3px); grid-template-areas: "one two" "three four" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 3px); grid-template-areas: "one two" "three four" should set grid-template-columns
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 3px); grid-template-areas: "one two" "three four" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 1fr); grid-template-areas: "one two" "three four" should set grid
+PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 1fr); grid-template-areas: "one two" "three four" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 1fr); grid-template-areas: "one two" "three four" should set grid-template-columns
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(2, 1fr); grid-template-areas: "one two" "three four" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fill, 3px); grid-template-areas: "one two" "three four" should set grid
+PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fill, 3px); grid-template-areas: "one two" "three four" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fill, 3px); grid-template-areas: "one two" "three four" should set grid-template-columns
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fill, 3px); grid-template-areas: "one two" "three four" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fit, 3px); grid-template-areas: "one two" "three four" should set grid
+PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fit, 3px); grid-template-areas: "one two" "three four" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fit, 3px); grid-template-areas: "one two" "three four" should set grid-template-columns
 PASS css/css-grid/parsing/grid-shorthand-serialization.html :: e.style.cssText = grid-template-rows: auto auto; grid-template-columns: repeat(auto-fit, 3px); grid-template-areas: "one two" "three four" should set grid-template-rows
 FILE css/css-grid/parsing/grid-shorthand-valid.html
@@ -14744,9 +14825,30 @@ PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "auto /
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "none / [a] 0px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] 10px / auto" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] 10px / none" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] \\"a\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] \\"a\\" 10px [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\"" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a a a\\"" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" / 10px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" / 20%" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" / 5fr" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] \\"a\\"" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] \\"a\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" [a] \\"b\\"" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" / 0" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" 10px / 10px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" [a] \\"b\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" [a] \\"b\\" 10px [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" 10px [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "[a] \\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" \\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "\\"a\\" [a] \\"b\\" [a] / 0" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "100px / auto-flow dense 100px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "auto-flow dense 1fr / 100px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "100px / dense auto-flow 100px" should set the property value
+PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "dense auto-flow 1fr / 100px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "100px / auto-flow 100px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "auto-flow 1fr / 100px" should set the property value
 PASS css/css-grid/parsing/grid-shorthand-valid.html :: e.style['grid'] = "none / auto-flow 100px" should set the property value
@@ -14786,16 +14888,22 @@ PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "fit-content(
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-auto-columns
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-auto-flow
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-auto-rows
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-columns
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should not set unrelated longhands
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-auto-columns
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-auto-flow
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-auto-rows
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-areas
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-columns
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should not set unrelated longhands
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-auto-columns
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-auto-flow
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-auto-rows
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-template-areas
+PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-template-rows
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should not set unrelated longhands
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "10px / auto-flow dense 20px" should set grid-auto-columns
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "10px / auto-flow dense 20px" should set grid-auto-flow
@@ -14812,12 +14920,31 @@ PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "auto-flow de
 PASS css/css-grid/parsing/grid-shorthand.html :: e.style['grid'] = "auto-flow dense 30px / 40px" should not set unrelated longhands
 FILE css/css-grid/parsing/grid-template-areas-computed.html
 PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value 'none'
+PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value '"first"'
+PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value '"first second"'
+PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value '"1st 2nd 3rd"'
+PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value '"first second" "third fourth"'
+PASS css/css-grid/parsing/grid-template-areas-computed.html :: Property grid-template-areas value '"first second" "third ." "1st 2nd" "3rd 4th"'
 FILE css/css-grid/parsing/grid-template-areas-invalid.html
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "auto" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "none \\"first\\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"first\\" none" should not set the property value
 PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"\\"" should not set the property value
 PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\" \\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\".\\" \\"\\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\".\\" \\" \\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"first\\" \\"\\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"first\\" \\"\\" \\"second\\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"first\\" \\" \\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-areas-invalid.html :: e.style['grid-template-areas'] = "\\"\\" none" should not set the property value
 FILE css/css-grid/parsing/grid-template-areas-one-cell.html
 FILE css/css-grid/parsing/grid-template-areas-valid.html
 PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "none" should set the property value
+PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "\\"first\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "\\"first second\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "\\"1st 2nd 3rd\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "\\"first second\\" \\"third fourth\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-areas-valid.html :: e.style['grid-template-areas'] = "\\"first second\\" \\"third .\\" \\"1st 2nd\\" \\"3rd 4th\\"" should set the property value
 FILE css/css-grid/parsing/grid-template-columns-computed-implicit-track.html
 FILE css/css-grid/parsing/grid-template-columns-computed-nogrid.html
 PASS css/css-grid/parsing/grid-template-columns-computed-nogrid.html :: Property grid-template-columns value 'none'
@@ -15067,6 +15194,9 @@ PASS css/css-grid/parsing/grid-template-rows-valid.html :: e.style['grid-templat
 FILE css/css-grid/parsing/grid-template-shorthand-areas-valid.html
 FILE css/css-grid/parsing/grid-template-shorthand-composition.html
 FILE css/css-grid/parsing/grid-template-shorthand-invalid.html
+PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "auto" should not set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "none none" should not set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "none []" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "10px" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "20%" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "5fr" should not set the property value
@@ -15093,6 +15223,7 @@ PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "repeat(auto-fill, 10px) [] \\"a\\"" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "repeat(auto-fit, 10px) [] \\"a\\"" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "[] [] \\"a\\"" should not set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "\\"a\\" none" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "\\"a\\" 10px 10px" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "\\"a\\" repeat(2, 10px) 10px" should not set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-invalid.html :: e.style['grid-template'] = "\\"a\\" 10px repeat(2, 10px)" should not set the property value
@@ -15135,6 +15266,27 @@ PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-te
 PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "none / [a] 0px" should set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] 10px / auto" should set the property value
 PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] 10px / none" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] \\"a\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] \\"a\\" 10px [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a a a\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" / 10px" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" / 20%" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" / 5fr" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] \\"a\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] \\"a\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" [a] \\"b\\"" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" / 0" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" 10px / 10px" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" calc(100% - 10px) / calc(10px)" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" [a] \\"b\\" 10px" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" [a] \\"b\\" 10px [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" 10px [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "[a] \\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" \\"a\\" [a] \\"b\\" [a]" should set the property value
+PASS css/css-grid/parsing/grid-template-shorthand-valid.html :: e.style['grid-template'] = "\\"a\\" [a] \\"b\\" [a] / 0" should set the property value
 FILE css/css-grid/parsing/grid-template-shorthand.html
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "none" should set grid-template-areas
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "none" should set grid-template-columns
@@ -15148,11 +15300,19 @@ PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "fit-content(calc(-0.5em + 10px)) / fit-content(calc(0.5em + 10px))" should set grid-template-columns
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "fit-content(calc(-0.5em + 10px)) / fit-content(calc(0.5em + 10px))" should set grid-template-rows
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "fit-content(calc(-0.5em + 10px)) / fit-content(calc(0.5em + 10px))" should not set unrelated longhands
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-areas
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-columns
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should set grid-template-rows
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "[header-top] \\"a a a\\"     [header-bottom]  [main-top] \\"b b b\\" 1fr [main-bottom]           / auto 1fr auto" should not set unrelated longhands
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-areas
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-columns
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should set grid-template-rows
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = "  \\"a a a\\"  \\"b b b\\" 1fr/ auto 1fr auto" should not set unrelated longhands
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-template-areas
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should set grid-template-rows
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr []  / [] auto 1fr [] auto []" should not set unrelated longhands
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr [] \\"c c c\\" / [] auto 1fr [] auto []" should set grid-template-areas
+PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr [] \\"c c c\\" / [] auto 1fr [] auto []" should set grid-template-rows
 PASS css/css-grid/parsing/grid-template-shorthand.html :: e.style['grid-template'] = " [] \\"a a a\\"     [] [] \\"b b b\\" 1fr [] \\"c c c\\" / [] auto 1fr [] auto []" should not set unrelated longhands
 FILE css/css-images/parsing/conic-gradient-calc-angle-percentage-invalid.html
 PASS css/css-images/parsing/conic-gradient-calc-angle-percentage-invalid.html :: e.style['background-image'] = "linear-gradient(red calc(50% + 30deg), blue)" should not set the property value
@@ -17817,8 +17977,16 @@ PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-
 PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'georgian'
 PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'lower-alpha'
 PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'upper-alpha'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value '"marker string"'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value '"Note: "'
 PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'counter-Style-Name'
 PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'CounterStyleName'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols(cyclic "string")'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols(cyclic "○" "●")'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols(fixed "1")'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols("string")'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols(alphabetic "first" "second")'
+PASS css/css-lists/parsing/list-style-type-computed.html :: Property list-style-type value 'symbols(numeric "first" "second")'
 FILE css/css-lists/parsing/list-style-type-invalid.html
 PASS css/css-lists/parsing/list-style-type-invalid.html :: e.style['list-style-type'] = "\\"marker string\\" none" should not set the property value
 PASS css/css-lists/parsing/list-style-type-invalid.html :: e.style['list-style-type'] = "counter-Style-Name \\"marker string\\"" should not set the property value
@@ -17842,8 +18010,15 @@ PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-typ
 PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "georgian" should set the property value
 PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "lower-alpha" should set the property value
 PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "upper-alpha" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "\\"marker string\\"" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "\\"Note: \\"" should set the property value
 PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "counter-Style-Name" should set the property value
 PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "CounterStyleName" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "symbols(cyclic \\"string\\")" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "symbols(cyclic \\"○\\" \\"●\\")" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "symbols(fixed \\"1\\")" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "symbols(alphabetic \\"first\\" \\"second\\")" should set the property value
+PASS css/css-lists/parsing/list-style-type-valid.html :: e.style['list-style-type'] = "symbols(numeric \\"first\\" \\"second\\")" should set the property value
 FILE css/css-lists/parsing/list-style-valid.html
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "none" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "inside" should set the property value
@@ -17852,6 +18027,11 @@ PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "non
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "url(\\"https://example.com/\\")" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "none url(\\"https://example.com/\\")" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "square" should set the property value
+PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "symbols(\\"a\\")" should set the property value
+PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "symbols(cyclic \\"a\\")" should set the property value
+PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "symbols(numeric \\"a\\" \\"b\\")" should set the property value
+PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "inside symbols(\\"a\\")" should set the property value
+PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "symbols(\\"a\\") inside" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "square url(\\"https://example.com/\\") inside" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "square linear-gradient(red,blue) inside" should set the property value
 PASS css/css-lists/parsing/list-style-valid.html :: e.style['list-style'] = "outside outside" should set the property value
@@ -19288,12 +19468,14 @@ PASS css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html ::
 PASS css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html :: Property text-emphasis-style value 'double-circle'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html :: Property text-emphasis-style value 'triangle'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html :: Property text-emphasis-style value 'open sesame'
+PASS css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html :: Property text-emphasis-style value '"*"'
 FILE css/css-text-decor/parsing/text-emphasis-style-computed.html
 PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value 'none'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value 'dot'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value 'double-circle'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value 'triangle'
 PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value 'open sesame'
+PASS css/css-text-decor/parsing/text-emphasis-style-computed.html :: Property text-emphasis-style value '"*"'
 FILE css/css-text-decor/parsing/text-underline-position-computed.html
 PASS css/css-text-decor/parsing/text-underline-position-computed.html :: Property text-underline-position value 'auto'
 PASS css/css-text-decor/parsing/text-underline-position-computed.html :: Property text-underline-position value 'under'
@@ -19339,12 +19521,24 @@ PASS css/css-text/parsing/hanging-punctuation-valid.html :: e.style['hanging-pun
 PASS css/css-text/parsing/hanging-punctuation-valid.html :: e.style['hanging-punctuation'] = "first allow-end" should set the property value
 FILE css/css-text/parsing/hyphenate-character-computed.html
 PASS css/css-text/parsing/hyphenate-character-computed.html :: Property hyphenate-character value 'auto'
+PASS css/css-text/parsing/hyphenate-character-computed.html :: Property hyphenate-character value '"="'
+PASS css/css-text/parsing/hyphenate-character-computed.html :: Property hyphenate-character value '"/-/"'
+PASS css/css-text/parsing/hyphenate-character-computed.html :: Property hyphenate-character value '"\\1400"'
+PASS css/css-text/parsing/hyphenate-character-computed.html :: Property hyphenate-character value '""'
 FILE css/css-text/parsing/hyphenate-character-invalid.html
+PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "normal" should not set the property value
+PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "manual" should not set the property value
+PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "none" should not set the property value
 PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "auto auto" should not set the property value
 PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "\\"-\\" \\"=\\"" should not set the property value
 PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "1400" should not set the property value
+PASS css/css-text/parsing/hyphenate-character-invalid.html :: e.style['hyphenate-character'] = "U+1400" should not set the property value
 FILE css/css-text/parsing/hyphenate-character-valid.html
 PASS css/css-text/parsing/hyphenate-character-valid.html :: e.style['hyphenate-character'] = "auto" should set the property value
+PASS css/css-text/parsing/hyphenate-character-valid.html :: e.style['hyphenate-character'] = "\\"=\\"" should set the property value
+PASS css/css-text/parsing/hyphenate-character-valid.html :: e.style['hyphenate-character'] = "\\"/-/\\"" should set the property value
+PASS css/css-text/parsing/hyphenate-character-valid.html :: e.style['hyphenate-character'] = "\\"\\\\1400\\"" should set the property value
+PASS css/css-text/parsing/hyphenate-character-valid.html :: e.style['hyphenate-character'] = "\\"\\"" should set the property value
 FILE css/css-text/parsing/hyphenate-limit-chars-computed.html
 PASS css/css-text/parsing/hyphenate-limit-chars-computed.html :: Property hyphenate-limit-chars value 'auto'
 PASS css/css-text/parsing/hyphenate-limit-chars-computed.html :: Property hyphenate-limit-chars value '5'

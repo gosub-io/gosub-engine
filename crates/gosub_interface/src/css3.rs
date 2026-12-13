@@ -264,7 +264,10 @@ pub trait CssProperty<S: CssSystem>: Debug + Display + Sized + From<S::Value> {
 
     fn unit_to_px(&self) -> f32;
 
+    /// The identifier the value is: a keyword or a name. `None` for a quoted string.
     fn as_string(&self) -> Option<&str>;
+    /// The text of a quoted string (`<string>`). `None` for an identifier.
+    fn as_quoted_string(&self) -> Option<&str>;
     fn as_percentage(&self) -> Option<f32>;
     fn as_unit(&self) -> Option<(f32, &str)>;
     fn as_color(&self) -> Option<(f32, f32, f32, f32)>;
@@ -291,7 +294,10 @@ pub trait CssValue: Sized {
 
     fn unit_to_px(&self) -> f32;
 
+    /// The identifier the value is: a keyword or a name. `None` for a quoted string.
     fn as_string(&self) -> Option<&str>;
+    /// The text of a quoted string (`<string>`). `None` for an identifier.
+    fn as_quoted_string(&self) -> Option<&str>;
     fn as_percentage(&self) -> Option<f32>;
     fn as_unit(&self) -> Option<(f32, &str)>;
     fn as_color(&self) -> Option<(f32, f32, f32, f32)>;

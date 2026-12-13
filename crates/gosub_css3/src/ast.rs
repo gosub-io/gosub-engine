@@ -954,7 +954,8 @@ fn collect_rule(
             // prefixed `display` keyword is looked up as the keyword it aliases.
             let alias = match value.as_slice() {
                 [node] if property.eq_ignore_ascii_case("display") => match &node.node_type {
-                    NodeType::Ident { value } | NodeType::String { value } => display_alias(value),
+                    // A quoted `"-webkit-box"` is a string, not the keyword.
+                    NodeType::Ident { value } => display_alias(value),
                     _ => None,
                 },
                 _ => None,
@@ -1509,7 +1510,7 @@ fn collect_font_face(nodes: Vec<CssNode>, media: Option<&MediaConditions>) -> Op
                     .into_iter()
                     .filter_map(|n| CssValue::parse_ast_node(n).ok())
                     .filter_map(|v| match v {
-                        CssValue::String(s) => Some(s),
+                        CssValue::String(s) | CssValue::QuotedString(s) => Some(s),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -1631,7 +1632,9 @@ fn collect_src_entries(value: &CssValue, out: &mut Vec<SrcEntry>) {
         // A `format()` always follows the url it describes, so it belongs to the last one seen.
         CssValue::Function(name, args) if name.eq_ignore_ascii_case("format") => {
             let hint = args.iter().find_map(|a| match a {
-                CssValue::String(s) => Some(s.trim_matches(['"', '\'']).cow_to_ascii_lowercase().into_owned()),
+                CssValue::String(s) | CssValue::QuotedString(s) => {
+                    Some(s.trim_matches(['"', '\'']).cow_to_ascii_lowercase().into_owned())
+                }
                 _ => None,
             });
             if let (Some(hint), Some(last)) = (hint, out.last_mut()) {
@@ -1644,7 +1647,9 @@ fn collect_src_entries(value: &CssValue, out: &mut Vec<SrcEntry>) {
                 last.techs = args
                     .iter()
                     .filter_map(|a| match a {
-                        CssValue::String(s) => Some(s.trim_matches(['"', '\'']).cow_to_ascii_lowercase().into_owned()),
+                        CssValue::String(s) | CssValue::QuotedString(s) => {
+                            Some(s.trim_matches(['"', '\'']).cow_to_ascii_lowercase().into_owned())
+                        }
                         _ => None,
                     })
                     .collect();
@@ -1755,6 +1760,39 @@ mod tests {
         assert_eq!(value_of(1), CssValue::String("flex".into()));
         assert_eq!(value_of(2), CssValue::String("-webkit-grab".into()));
         assert_eq!(value_of(3), CssValue::String("-webkit-spin".into()));
+    }
+
+    /// A string that spells a prefixed `display` keyword is a string, whatever the sheet pooled
+    /// before it, and no `display` value.
+    #[test]
+    fn a_string_is_no_display_alias() {
+        use crate::stylesheet::CssValue;
+        for css in [
+            r#"a { display: "-webkit-box" }"#,
+            r#"a { display: flex } b { display: "-webkit-box" }"#,
+        ] {
+            let sheet = crate::Css3::parse_str(
+                css,
+                gosub_shared::config::ParserConfig {
+                    ignore_errors: true,
+                    ..Default::default()
+                },
+                gosub_interface::css3::CssOrigin::Author,
+                "",
+            )
+            .expect("parses");
+            let rule = sheet.rules.last().expect("a rule");
+            let value = (*rule.declarations()[0].value).clone();
+            assert_eq!(value, CssValue::QuotedString("-webkit-box".into()), "{css}");
+            let definitions = crate::matcher::property_definitions::get_css_definitions();
+            assert!(
+                !definitions
+                    .find_property("display")
+                    .expect("display")
+                    .matches(value.to_slice()),
+                "{css}"
+            );
+        }
     }
 
     /// A prefixed `display` keyword is found in the pool as the keyword it aliases, not as the
@@ -3199,7 +3237,7 @@ mod tests {
         // may hold any token, and the declaration waits for substitution as it would elsewhere.
         assert_eq!(
             declarations_of("a{width:min(var(--a, \"x\"), 10px)}"),
-            ["width: min(var(--a, x), 10px)"]
+            ["width: min(var(--a, \"x\"), 10px)"]
         );
         assert_eq!(
             declarations_of("a{width:min(var(--a, #fff), 10px)}"),
@@ -3207,7 +3245,7 @@ mod tests {
         );
         assert_eq!(
             declarations_of("a{width:calc(var(--a, \"x\") + 1px)}"),
-            ["width: calc(var(--a, x) + 1px)"]
+            ["width: calc(var(--a, \"x\") + 1px)"]
         );
     }
 

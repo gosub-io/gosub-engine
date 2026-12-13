@@ -37,7 +37,7 @@ pub fn resolve_attr<C: HasDocument>(values: &[CssValue], doc: &C::Document, id: 
     // an untyped `attr()`, and the guaranteed-invalid value for a typed one.
     let use_fallback = || match fallback {
         Some(values) => Some(values.to_vec()),
-        None if attr_type.is_none() => Some(vec![CssValue::String(String::new())]),
+        None if attr_type.is_none() => Some(vec![CssValue::QuotedString(String::new())]),
         None => None,
     };
 
@@ -48,7 +48,7 @@ pub fn resolve_attr<C: HasDocument>(values: &[CssValue], doc: &C::Document, id: 
 
     let Some(attr_type) = attr_type else {
         // Untyped: the attribute's value as a string, verbatim.
-        return Some(vec![CssValue::String(attr_value.to_string())]);
+        return Some(vec![CssValue::QuotedString(attr_value.to_string())]);
     };
     let CssValue::String(attr_type) = attr_type else {
         return use_fallback();
@@ -57,7 +57,7 @@ pub fn resolve_attr<C: HasDocument>(values: &[CssValue], doc: &C::Document, id: 
     // Every type but the string ones reads the attribute as a number, and the type says what
     // that number measures.
     if attr_type.eq_ignore_ascii_case("string") || attr_type.eq_ignore_ascii_case("raw-string") {
-        return Some(vec![CssValue::String(attr_value.to_string())]);
+        return Some(vec![CssValue::QuotedString(attr_value.to_string())]);
     }
     let Ok(number) = attr_value.parse::<f64>() else {
         return use_fallback();

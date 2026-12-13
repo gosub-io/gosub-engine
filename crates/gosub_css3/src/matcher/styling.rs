@@ -1841,6 +1841,14 @@ impl css3::CssProperty<Css3System> for CssProperty {
         }
     }
 
+    fn as_quoted_string(&self) -> Option<&str> {
+        if let CssValue::QuotedString(str) = &self.computed {
+            Some(str)
+        } else {
+            None
+        }
+    }
+
     fn as_percentage(&self) -> Option<f32> {
         if let CssValue::Percentage(percent) = &self.computed {
             Some(*percent as f32)
