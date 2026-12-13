@@ -1,4 +1,4 @@
-use crate::node::{Node, NodeType};
+use crate::node::{Node, NodeType, TypeSelectorName};
 use crate::parser::pseudo::{is_known_pseudo_class, is_known_pseudo_element};
 use crate::tokenizer::TokenType;
 use crate::Css3;
@@ -76,11 +76,11 @@ impl Css3<'_> {
         Ok(Node::new(NodeType::NestingSelector, loc))
     }
 
-    fn parse_type_selector_ident_or_asterisk(&mut self) -> CssResult<CompactString> {
+    fn parse_type_selector_ident_or_asterisk(&mut self) -> CssResult<TypeSelectorName> {
         let t = self.tokenizer.consume();
         match t.token_type {
-            TokenType::Ident(value) => Ok(value),
-            TokenType::Delim('*') => Ok(CompactString::const_new("*")),
+            TokenType::Ident(value) => Ok(TypeSelectorName::Ident(value)),
+            TokenType::Delim('*') => Ok(TypeSelectorName::Wildcard),
             _ => {
                 let message = format!("Unexpected token {t:?}");
                 self.tokenizer.reconsume(t);
@@ -102,7 +102,7 @@ impl Css3<'_> {
         let (namespace, value) = if self.tokenizer.lookahead(0).token_type == TokenType::Delim('|') {
             self.tokenizer.consume();
             (
-                Some(CompactString::default()),
+                Some(TypeSelectorName::Ident(CompactString::default())),
                 self.parse_type_selector_ident_or_asterisk()?,
             )
         } else {
