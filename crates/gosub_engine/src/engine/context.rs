@@ -71,7 +71,7 @@ mod regions;
 mod webfont_tests;
 mod zoom_tiles;
 
-use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent};
+use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent, PageFacts};
 
 /// GPU-scene cache: the layer list (for hit-testing) plus the whole-page paint command list
 /// (for the backend to render). The GPU equivalent of [`PipelineCache`] - it skips tiling,
@@ -182,6 +182,9 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// What the document half rendered last, while it shows the page: what this half
     /// composites and scrolls over (see [`Frame`]).
     frame: Option<Frame>,
+    /// What the document half said of itself after the last call into it: what this half
+    /// answers from without asking it (see [`PageFacts`]). `Some` while there is one.
+    facts: Option<PageFacts>,
     /// The document half's scene epoch when [`Self::frame`] was taken. This half's epoch is the
     /// tab's, and moves on when that one does.
     page_epoch: u64,
@@ -446,6 +449,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         Self {
             page: None,
             frame: None,
+            facts: None,
             page_epoch: 0,
             storage: None,
             render_list: RenderList::new(),
@@ -607,9 +611,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     pub fn set_rasterizer(&mut self, rasterizer: Box<dyn Rasterable + Send + Sync>, strategy: RasterStrategy) {
         let rasterizer: Arc<dyn Rasterable + Send + Sync> = Arc::from(rasterizer);
-        if let Some(page) = self.page.as_mut() {
-            page.set_rasterizer(Arc::clone(&rasterizer), strategy);
-        }
+        self.page_task(|page| page.set_rasterizer(Arc::clone(&rasterizer), strategy));
         self.rasterizer = Some(rasterizer);
         self.raster_strategy = strategy;
     }
@@ -658,9 +660,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// registers the ones that apply then, under the viewport the page is really laid out at,
     /// and [`Self::poll_deferred_fonts`] the ones that land after.
     pub fn set_deferred_fonts(&mut self, fonts: crate::engine::resource_pipeline::webfonts::DeferredFonts) {
-        if let Some(page) = self.page.as_mut() {
-            page.set_deferred_fonts(fonts);
-        }
+        self.page_task(|page| page.set_deferred_fonts(fonts));
     }
 
     /// A kept-back web font landing must wake the render loop if it applies already: the first
@@ -669,15 +669,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn poll_deferred_fonts(&mut self) -> bool {
         let shown = self.active_page().is_some();
         let screen = self.device_viewport;
-        let Some(page) = self.page.as_mut() else {
-            return false;
-        };
-        // A document half a renderer stands in for does not follow the screen; a face's media
-        // condition is decided against the screen of now.
-        if !shown {
-            page.set_viewport(screen);
-        }
-        let landed = page.poll_deferred_fonts();
+        let landed = self.page_task(|page| {
+            // A document half a renderer stands in for does not follow the screen; a face's
+            // media condition is decided against the screen of now.
+            if !shown {
+                page.set_viewport(screen);
+            }
+            page.poll_deferred_fonts()
+        });
+        let landed = landed == Some(true);
         if landed && !shown {
             // the page shown is the renderer's: it is laid out again there
             self.damage.rebuild();
@@ -769,6 +769,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let _ = input.take_invalid_report();
         let Some(doc) = doc else {
             self.spare_input = input;
+            self.facts = None;
             return self.reset_tab_document(url, source);
         };
         self.page = Some({
@@ -792,6 +793,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 },
             )
         });
+        self.facts = self.page.as_ref().map(DocumentState::facts);
         // The new document half starts at the tab's epoch, so its first render moves the tab's
         // on and no frame of it is taken for one already presented.
         self.page_epoch = self.scene_epoch;
@@ -831,9 +833,26 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.page.as_ref()
     }
 
-    fn active_page_mut(&mut self) -> Option<&mut DocumentState<C>> {
+    /// Run `call` on the document half, whether or not it shows the page, and take what it
+    /// says of itself afterwards. Every call that changes that half goes through here: it is
+    /// what becomes a task on the document's own thread.
+    fn page_task<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> Option<R> {
+        let page = self.page.as_mut()?;
+        let out = call(page);
+        self.facts = Some(page.facts());
+        Some(out)
+    }
+
+    /// What the document half said of itself last, when it is what this tab shows.
+    fn shown_facts(&self) -> Option<&PageFacts> {
         self.active_page()?;
-        self.page.as_mut()
+        self.facts.as_ref()
+    }
+
+    /// [`Self::page_task`] on the document half when it is what this tab shows.
+    fn shown_page_task<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> Option<R> {
+        self.active_page()?;
+        self.page_task(call)
     }
 
     /// Take the frame of the document half that shows the page, after a render there. One this
@@ -863,6 +882,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     #[cfg(test)]
     pub(crate) fn page(&self) -> &DocumentState<C> {
         self.page.as_ref().expect("a document parsed here")
+    }
+
+    /// A call into the document half as the tab half makes one, so what the tab half answers
+    /// from follows it. Tests that read the tab half afterwards go through here.
+    #[cfg(test)]
+    pub(crate) fn run_on_page<R>(&mut self, call: impl FnOnce(&mut DocumentState<C>) -> R) -> R {
+        self.page_task(call).expect("a document parsed here")
     }
 
     #[cfg(test)]
@@ -895,8 +921,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Must run before the scroll fast path, which returns cached tiles without consulting the
     /// viewport at all.
     pub fn invalidate_raster_if_dpr_changed(&mut self, dpr: u32) {
-        if let Some(page) = self.page.as_mut() {
-            page.invalidate_raster_if_dpr_changed(dpr);
+        if self
+            .page_task(|page| page.invalidate_raster_if_dpr_changed(dpr))
+            .is_some()
+        {
             self.drop_frame_if_gone();
         }
         if self.cache_dpr == Some(dpr) {
@@ -949,9 +977,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn set_viewport(&mut self, screen: Viewport) {
         // A document half a renderer stands in for gets the screen when it shows the page
         // (`show_document_half`).
-        let page_shown = self.active_page().is_some();
-        if let Some(page) = self.active_page_mut() {
-            page.set_viewport(screen);
+        let page_shown = self.shown_page_task(|page| page.set_viewport(screen)).is_some();
+        if page_shown {
             self.drop_frame_if_gone();
         }
         self.device_viewport.width = screen.width;
@@ -976,8 +1003,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// renderer processes today (Android has none).
     fn resolve_page_scale(&self) -> PageScale {
         let (width, height) = (self.device_viewport.width, self.device_viewport.height);
-        match &self.page {
-            Some(page) if self.mobile_viewport() => PageScale::resolve(width, height, page.viewport_meta.as_ref()),
+        match self.facts {
+            Some(facts) if self.mobile_viewport() => PageScale::resolve(width, height, facts.viewport_meta.as_ref()),
             _ => PageScale::identity(width, height),
         }
     }
@@ -995,7 +1022,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// How the layout viewport was made from the screen, and the scale the embedder shows it at.
     pub fn page_scale(&self) -> PageScale {
-        self.active_page().map_or(self.page_scale, DocumentState::page_scale)
+        match self.shown_facts() {
+            Some(facts) => facts.page_scale,
+            None => self.page_scale,
+        }
     }
 
     /// Update the scroll offset without triggering a full re-layout.
@@ -1023,9 +1053,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.raster_dirty = true;
         }
         // The document half renders its next window around it, and hit-tests against it.
-        if let Some(page) = self.active_page_mut() {
-            page.set_scroll(x, y);
-        }
+        self.shown_page_task(|page| page.set_scroll(x, y));
     }
 
     /// The tile budget of what this half composites: the document half's, shared through its
@@ -1054,25 +1082,21 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// How many device pixels a CSS pixel of the page is drawn over, when that is more than the
     /// device pixel ratio: a zoomed-in page shows a scroll the DPR would round away.
     pub fn set_scroll_scale(&mut self, scale: f64) {
-        if let Some(page) = self.page.as_mut() {
-            page.set_scroll_scale(scale);
-        }
+        self.page_task(|page| page.set_scroll_scale(scale));
         self.scroll_scale = if scale.is_finite() { scale } else { 1.0 };
     }
 
     /// Reset scroll to the top (called on navigation).
     pub fn reset_scroll(&mut self) {
-        if let Some(page) = self.page.as_mut() {
-            page.reset_scroll();
-        }
+        self.page_task(DocumentState::reset_scroll);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
     }
 
     #[inline]
     pub fn viewport(&self) -> &Viewport {
-        match self.active_page() {
-            Some(page) => page.viewport(),
+        match self.shown_facts() {
+            Some(facts) => &facts.viewport,
             None => &self.viewport,
         }
     }
@@ -1095,9 +1119,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     #[inline]
     /// Attribute this context's pipeline timings to `scope` (one navigation).
     pub(crate) fn set_timing_scope(&mut self, scope: Option<gosub_shared::timing::ScopeId>) {
-        if let Some(page) = self.page.as_mut() {
-            page.timing_scope = scope;
-        }
+        self.page_task(|page| page.timing_scope = scope);
         self.timing_scope = scope;
     }
 
@@ -1109,9 +1131,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// engine's knowledge changed; internal callers should record the narrowest [`Damage`] they
     /// can instead.
     pub fn invalidate_render(&mut self) {
-        if let Some(page) = self.page.as_mut() {
-            page.invalidate_render();
-        }
+        self.page_task(DocumentState::invalidate_render);
         self.damage.rebuild();
     }
 
@@ -1128,8 +1148,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// dirty and report `true` so the caller can also wake its own draw loop. The completion flag
     /// is consumed (cleared) by this call.
     pub fn poll_media_completed(&mut self) -> bool {
-        if let Some(page) = self.active_page_mut() {
-            return page.poll_media_completed();
+        if let Some(landed) = self.shown_page_task(DocumentState::poll_media_completed) {
+            return landed;
         }
         if self.media_store.take_completed() {
             self.note_invalidate("media");
@@ -1203,14 +1223,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.scroll_dirty = false;
         self.damage = Damage::none();
         self.hover_probe = None;
-        let Some(page) = self.page.as_mut() else {
-            return;
-        };
-        self.local_fallback = true;
-        page.hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
-        page.set_viewport(self.device_viewport);
-        (page.scroll_x, page.scroll_y) = (self.scroll_x, self.scroll_y);
-        page.invalidate_render();
+        let hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
+        let (screen, scroll) = (self.device_viewport, (self.scroll_x, self.scroll_y));
+        let shown = self.page_task(|page| {
+            page.hover_rerenders = hover_rerenders;
+            page.set_viewport(screen);
+            (page.scroll_x, page.scroll_y) = scroll;
+            page.invalidate_render();
+        });
+        if shown.is_some() {
+            self.local_fallback = true;
+        }
     }
 
     /// The renderer shows the page again: the way back from [`Self::show_document_half`].
@@ -1219,14 +1242,19 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// half has not rendered yet (a resize, a hover) is the renderer's to render now.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn show_renderer(&mut self) {
-        let Some(page) = self.page.as_mut().filter(|_| self.local_fallback) else {
+        if !self.local_fallback {
+            return;
+        }
+        let Some((scroll, owed)) = self.page_task(|page| {
+            page.drop_render();
+            (page.scroll_xy(), page.damage.level())
+        }) else {
             return;
         };
         self.local_fallback = false;
-        self.damage.escalate(page.damage.level());
-        (self.scroll_x, self.scroll_y) = page.scroll_xy();
+        self.damage.escalate(owed);
+        (self.scroll_x, self.scroll_y) = scroll;
         self.hover_probe = None;
-        page.drop_render();
         // What this half composited of the document half's frame, and what it decided against
         // it, go too: the renderer's passes say what is owed from here.
         self.frame = None;
@@ -1238,10 +1266,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// (a failed or lost renderer pass marks the tab's).
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn retry_renderer(&mut self) {
-        let Some(page) = self.page.as_ref().filter(|_| self.local_fallback) else {
+        let Some(facts) = self.facts.filter(|_| self.local_fallback) else {
             return;
         };
-        if page.damage.level().needs_geometry() || self.damage.level().needs_geometry() {
+        if facts.needs_geometry || self.damage.level().needs_geometry() {
             self.show_renderer();
             self.damage.rebuild();
         }
@@ -1994,13 +2022,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         // A document parsed here takes its input whether or not a renderer shows it (see
         // `show_document_half`).
-        let page = self.page.as_mut()?;
         let provenance = InputProvenance::of(&event);
-        // What this event changed, not what was pending before it: a half a renderer stands in
-        // for keeps the damage it was made with.
-        let before = page.damage.reports();
-        let effects = page.input(event);
-        let changed = page.damage.reports() != before;
+        let (effects, changed) = self.page_task(|page| {
+            // What this event changed, not what was pending before it: a half a renderer stands
+            // in for keeps the damage it was made with.
+            let before = page.damage.reports();
+            let effects = page.input(event);
+            (effects, page.damage.reports() != before)
+        })?;
         self.input_effects
             .extend(effects.into_iter().map(|effect| (provenance, effect)));
         Some(InputTaken::Document { changed })
@@ -2112,8 +2141,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             // an internal page whose renderer just failed: the document half renders it
         }
-        if let Some(page) = self.active_page_mut() {
-            page.rebuild_pipeline_cache_if_needed();
+        if self
+            .shown_page_task(DocumentState::rebuild_pipeline_cache_if_needed)
+            .is_some()
+        {
             let rendered = self.sync_frame();
             self.composited_scroll(rendered);
         }
@@ -2131,8 +2162,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Whether the document half that shows the page has content to render, or tiles to add for
     /// where it is scrolled to: what the frame here does not cover.
     fn page_needs_render(&self) -> bool {
-        self.active_page()
-            .is_some_and(|page| !page.damage.is_none() || page.raster_dirty)
+        self.shown_facts().is_some_and(|facts| facts.needs_render)
     }
 
     /// Build/refresh the device-agnostic render list if needed.
@@ -2156,8 +2186,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             if !needs_render && !self.scroll_dirty {
                 return;
             }
-            if let Some(page) = self.active_page_mut().filter(|_| needs_render) {
-                page.rebuild_pipeline_cache_if_needed();
+            if needs_render {
+                self.shown_page_task(DocumentState::rebuild_pipeline_cache_if_needed);
                 self.sync_frame();
             }
             self.raster_dirty = false;
@@ -2209,8 +2239,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// A page a renderer process shows has no scene here: the GPU-scene backends get no
     /// renderer (the tab worker starts none for them), so only the epoch moves.
     pub fn rebuild_scene_cache_if_needed(&mut self) {
-        if let Some(page) = self.active_page_mut() {
-            page.rebuild_scene_cache_if_needed();
+        if self
+            .shown_page_task(DocumentState::rebuild_scene_cache_if_needed)
+            .is_some()
+        {
             let rendered = self.sync_frame();
             self.composited_scroll(rendered);
             return;
@@ -2341,8 +2373,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// tiles were rasterized at; see `DocumentState::update_zoom_tiles`. A page rendered
     /// elsewhere has none. Returns whether the tiles to composite changed.
     pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
-        self.active_page_mut()
-            .is_some_and(|page| page.update_zoom_tiles(view, settled))
+        self.shown_page_task(|page| page.update_zoom_tiles(view, settled))
+            .unwrap_or(false)
     }
 
     /// Current scroll offset in CSS pixels.
@@ -2405,28 +2437,26 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Whether the focused element is text-editable (input/textarea/contenteditable).
     pub fn focused_editable(&self) -> bool {
-        self.page.as_ref().is_some_and(|page| page.focused_editable())
+        self.facts.is_some_and(|facts| facts.editable)
     }
 
     pub fn focused_node(&self) -> Option<NodeId> {
-        self.page.as_ref().and_then(|page| page.focused_node())
+        self.facts.and_then(|facts| facts.focused)
     }
 
     /// Flush the document's autofocus candidates once it has laid out (HTML, "update the
     /// rendering"), focusing the first that can be. Whether focus moved. A document a renderer
     /// process holds flushes there.
     pub fn flush_autofocus(&mut self) -> bool {
-        self.page.as_mut().is_some_and(|page| page.flush_autofocus())
+        self.page_task(DocumentState::flush_autofocus).unwrap_or(false)
     }
 
     pub fn end_drag(&mut self) {
-        if let Some(page) = self.page.as_mut() {
-            page.end_drag();
-        }
+        self.page_task(DocumentState::end_drag);
     }
 
     pub fn is_resizing(&self) -> bool {
-        self.page.as_ref().is_some_and(|page| page.is_resizing())
+        self.facts.is_some_and(|facts| facts.resizing)
     }
 
     pub fn pointer(&self) -> Option<(f64, f64)> {
@@ -2435,28 +2465,55 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Mouse wheel over an open dropdown: scroll its list one row per notch (paint-only).
     pub fn popup_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        self.page
-            .as_mut()
-            .is_some_and(|page| page.popup_scroll(vp_x, vp_y, delta_y))
+        self.wheel_may_go_to_page(vp_x, vp_y)
+            && self
+                .page_task(|page| page.popup_scroll(vp_x, vp_y, delta_y))
+                .unwrap_or(false)
     }
 
     /// Wheel over a textarea whose rows overflow scrolls it by `delta_y` px (~3 rows per notch
     /// of 120). Returns whether the wheel was consumed.
     pub fn area_scroll(&mut self, vp_x: f64, vp_y: f64, delta_y: f64) -> bool {
-        self.page
-            .as_mut()
-            .is_some_and(|page| page.area_scroll(vp_x, vp_y, delta_y))
+        self.wheel_may_go_to_page(vp_x, vp_y)
+            && self
+                .page_task(|page| page.area_scroll(vp_x, vp_y, delta_y))
+                .unwrap_or(false)
+    }
+
+    /// Whether the box under a viewport point, as the last frame has it, may take a wheel
+    /// instead of the page scrolling: an open dropdown's list or a textarea. Over anything
+    /// else neither `popup_scroll` nor `area_scroll` would, so the document half is not asked.
+    /// A document half a renderer stands in for has rendered nothing to scroll.
+    fn wheel_may_go_to_page(&self, vp_x: f64, vp_y: f64) -> bool {
+        self.active_page().is_some()
+            && self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)))
+                .is_some_and(|region| region.wheel)
     }
 
     /// What the mouse cursor should be at a viewport point; see [`PageInput::cursor_at`].
     pub fn cursor_at(&self, vp_x: f64, vp_y: f64) -> CursorShape {
-        match &self.page {
-            // Rendered here or elsewhere: the document half holds the hover either way (see
-            // `share_hover`).
-            Some(page) => page.cursor_at(vp_x, vp_y),
+        match (&self.page, self.facts) {
+            // A page the document half shows: asked there (resize grip, caret position), what
+            // the frame's regions do not carry yet.
+            (Some(page), _) if self.active_page().is_some() => page.cursor_at(vp_x, vp_y),
+            // A renderer shows the page and the document half has rendered nothing to hit: a
+            // drag keeps its cursor, an open dropdown's rows take a plain arrow, and the hover
+            // from the renderer's hit regions (the tab half's) says whether a link is under
+            // the pointer. What `PageInput::cursor_at` gives without a layer list.
+            (Some(_), Some(facts)) => {
+                facts
+                    .drag_cursor
+                    .unwrap_or(if !facts.select_open && self.hover_link_url.is_some() {
+                        CursorShape::Pointer
+                    } else {
+                        CursorShape::Default
+                    })
+            }
             // A remotely rendered page: no document here, but the hover just updated from the
             // renderer's hit regions says what is under the pointer.
-            None => self.hover_cursor,
+            _ => self.hover_cursor,
         }
     }
 
@@ -2522,7 +2579,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_link_policy = hover.link_policy;
         self.hover_cursor = hover.cursor;
         let link = hover.link.clone();
-        let visual_dirty = self.active_page_mut().is_some_and(|page| page.hover(hover));
+        let visual_dirty = self.shown_page_task(|page| page.hover(hover)).unwrap_or(false);
         (visual_dirty, url_changed, link)
     }
 
@@ -2530,13 +2587,19 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// regions gave: its input layer reads the link under the pointer (`cursor_at`), and it
     /// holds the hover when it renders the page itself (`show_document_half`).
     fn share_hover(&mut self) {
-        if let Some(page) = self.page.as_mut() {
-            page.hover_leaf = self.hover_leaf;
+        let (leaf, link, policy, cursor) = (
+            self.hover_leaf,
+            self.hover_link_url.clone(),
+            self.hover_link_policy,
+            self.hover_cursor,
+        );
+        self.page_task(|page| {
+            page.hover_leaf = leaf;
             page.hover_layout_element = None;
-            page.hover_link_url = self.hover_link_url.clone();
-            page.hover_link_policy = self.hover_link_policy;
-            page.hover_cursor = self.hover_cursor;
-        }
+            page.hover_link_url = link;
+            page.hover_link_policy = policy;
+            page.hover_cursor = cursor;
+        });
     }
 
     /// `update_hover` for a page this tab does not lay out.
@@ -3616,7 +3679,7 @@ mod tests {
     mod fallback_handover {
         use super::super::*;
         use crate::engine::settings_store;
-        use crate::fork_server::protocol::{HitCursor, HitRegion, PageSummary, TileWireAnchor};
+        use crate::fork_server::protocol::{HitCursor, HitRegion, InputEvent, PageSummary, TileWireAnchor};
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
 
@@ -3717,6 +3780,62 @@ mod tests {
             ctx.adopt_remote_page(remote_page(3100.0));
             assert!(link(&ctx).is_some(), "a click still follows the link");
             assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Pointer);
+        }
+
+        const CONTROLS: &str = r#"<a href="about:next" style="display:block;margin:0;height:100px">x</a><select id="s"><option>one</option><option>two</option></select><textarea id="ta" rows="3" cols="20">some text</textarea>"#;
+
+        /// An open dropdown in a document half a renderer shows (an exec'd renderer leaves the
+        /// input here): its rows take a plain arrow, also with the renderer's link under the
+        /// pointer.
+        #[test]
+        fn an_open_dropdown_keeps_the_arrow_over_a_link_the_renderer_shows() {
+            let mut ctx = internal(CONTROLS);
+            ctx.adopt_remote_page(remote_page(1000.0));
+            ctx.update_hover(10.0, 10.0);
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Pointer);
+            let key = |key: &str| InputEvent::KeyDown {
+                key: key.into(),
+                modifiers: 0,
+            };
+            for event in [key("Tab"), key("Tab"), key(" ")] {
+                assert!(ctx.input(event).is_some());
+            }
+            assert!(ctx.active_page().is_none(), "the renderer shows the page");
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Default);
+        }
+
+        /// A text selection started while the page fell back here keeps its I-beam once the
+        /// renderer shows the page again, over the renderer's link too.
+        #[test]
+        fn a_selection_drag_keeps_its_cursor_over_a_link_the_renderer_shows() {
+            let mut ctx = internal(CONTROLS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.page_height() > 0.0, "fell back");
+            let ta = {
+                let page = ctx.page();
+                let doc = page.document().expect("parsed here");
+                let node = doc.node_by_named_id("ta").expect("the textarea");
+                let ll = page.active_layer_list().expect("rendered");
+                ll.layout_tree
+                    .arena
+                    .values()
+                    .find(|el| el.dom_node_id == node)
+                    .map(|el| el.box_model.content_box)
+                    .expect("laid out")
+            };
+            assert!(ctx
+                .input(InputEvent::PointerDown {
+                    x: ta.x + 5.0,
+                    y: ta.y + 5.0,
+                    button: crate::engine::events::MouseButton::Left,
+                })
+                .is_some());
+            ctx.invalidate_render();
+            ctx.retry_renderer();
+            ctx.adopt_remote_page(remote_page(1000.0));
+            ctx.update_hover(10.0, 10.0);
+            assert!(ctx.active_page().is_none(), "the renderer shows the page");
+            assert_eq!(ctx.cursor_at(10.0, 10.0), CursorShape::Text);
         }
 
         /// A pass of the renderer that lands with `page`, as `poll_remote_passes` finds it.
@@ -4880,18 +4999,18 @@ mod tests {
             ctx.rebuild_pipeline_cache_if_needed();
 
             // Tab cycles a → input → button → wraps to a. The tabindex=-1 link is skipped.
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let a = ctx.focused_node().expect("first focusable");
             assert_eq!(ctx.page().focused_link().map(|(href, _)| href).as_deref(), Some("/one"));
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let input = ctx.focused_node().expect("second");
             assert!(ctx.focused_editable());
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let button = ctx.focused_node().expect("third");
             assert!(!ctx.focused_editable());
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             assert_eq!(ctx.focused_node(), Some(a), "wraps around");
-            assert!(ctx.page_mut().focus_step(true));
+            assert!(ctx.run_on_page(|page| page.focus_step(true)));
             assert_eq!(ctx.focused_node(), Some(button), "shift-tab goes back");
             assert_ne!(a, input);
 
@@ -4902,9 +5021,9 @@ mod tests {
 
             // Clicking the <span> inside the link focuses the link (nearest focusable
             // ancestor); clicking the plain div blurs.
-            assert!(ctx.page_mut().focus_at(10.0, 25.0));
+            assert!(ctx.run_on_page(|page| page.focus_at(10.0, 25.0)));
             assert_eq!(ctx.focused_node(), Some(a));
-            assert!(ctx.page_mut().focus_at(10.0, 75.0));
+            assert!(ctx.run_on_page(|page| page.focus_at(10.0, 75.0)));
             assert_eq!(ctx.focused_node(), None);
         }
 
@@ -4933,11 +5052,11 @@ mod tests {
                 adapter.computed_style(id).inherited.color == Color::rgba(255, 0, 0, 255)
             };
 
-            assert!(ctx.page_mut().set_focus(Some(a), true));
+            assert!(ctx.run_on_page(|page| page.set_focus(Some(a), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(red(&ctx, a) && !red(&ctx, b));
 
-            assert!(ctx.page_mut().set_focus(Some(b), true));
+            assert!(ctx.run_on_page(|page| page.set_focus(Some(b), true)));
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(!red(&ctx, a) && red(&ctx, b));
         }
@@ -5319,7 +5438,7 @@ mod tests {
                 </body></html>"#;
             let mut ctx = built_context(html);
 
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let first = ctx.focused_node().expect("a focusable link");
             assert_eq!(
                 ctx.page().damage.level(),
@@ -5338,7 +5457,7 @@ mod tests {
 
             // Moving on records both the element losing focus and the one gaining it.
             ctx.rebuild_pipeline_cache_if_needed();
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             let second = ctx.focused_node().expect("a second focusable link");
             assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
             assert_eq!(ctx.page().damage.nodes(), &[first, second]);
@@ -5430,7 +5549,7 @@ mod tests {
             assert!(full_rebuild_calls > 4, "the page should span several tiles");
 
             // Focus the first link and repaint.
-            assert!(ctx.page_mut().focus_step(false));
+            assert!(ctx.run_on_page(|page| page.focus_step(false)));
             assert_eq!(ctx.page().damage.level(), DamageLevel::Paint);
             ctx.rebuild_pipeline_cache_if_needed();
             let repaint_calls = calls.swap(0, Ordering::Relaxed);

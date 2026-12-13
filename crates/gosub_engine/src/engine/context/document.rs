@@ -148,6 +148,31 @@ pub(super) struct Hover {
     pub cursor: CursorShape,
 }
 
+/// What the tab half answers about the document half without asking it, taken again after
+/// every call into it (see [`DocumentState::facts`]).
+#[derive(Clone, Copy)]
+pub(super) struct PageFacts {
+    /// The layout viewport, and how it was made from the screen.
+    pub viewport: Viewport,
+    pub page_scale: PageScale,
+    pub viewport_meta: Option<ViewportMeta>,
+    pub focused: Option<NodeId>,
+    /// The focused element is text-editable.
+    pub editable: bool,
+    /// A textarea is being resized.
+    pub resizing: bool,
+    /// The cursor a drag in progress keeps wherever the pointer goes.
+    pub drag_cursor: Option<CursorShape>,
+    /// A dropdown is open.
+    pub select_open: bool,
+    /// There is content to render, or tiles to add for where the page is scrolled to.
+    pub needs_render: bool,
+    /// The content damage moves boxes: an internal page falling back here goes back to its
+    /// renderer for it.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    pub needs_geometry: bool,
+}
+
 /// What a [`Frame`] shows the page with.
 pub(super) enum FrameContent {
     /// The tiles, as the pipeline cache holds them and as the compositor takes them.
@@ -368,8 +393,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// Set the screen the embedder renders into, in CSS px, and lay the page out in the viewport
     /// made from it: the same size, or with mobile viewport handling
     /// (`useragent.viewport.mobile`) the width the document's viewport `<meta>` asks for, scaled
-    /// to fit. [`page_scale`](Self::page_scale) says which, and [`viewport`](Self::viewport)
-    /// is the result.
+    /// to fit. `page_scale` says which, and `viewport` is the result; the tab half reads both
+    /// from [`Self::facts`].
     pub fn set_viewport(&mut self, screen: Viewport) {
         let screen_moved = (self.device_viewport.width, self.device_viewport.height) != (screen.width, screen.height);
         self.device_viewport.width = screen.width;
@@ -409,11 +434,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// Whether the embedder asked for mobile viewport handling (`useragent.viewport.mobile`).
     fn mobile_viewport(&self) -> bool {
         self.config_store.get_bool("useragent.viewport.mobile")
-    }
-
-    /// How the layout viewport was made from the screen, and the scale the embedder shows it at.
-    pub fn page_scale(&self) -> PageScale {
-        self.page_scale
     }
 
     /// Update the scroll offset without triggering a full re-layout.
@@ -470,7 +490,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.scroll_y = 0.0;
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
     }
@@ -1001,6 +1021,27 @@ impl<C: RenderConfiguration> DocumentState<C> {
         })
     }
 
+    /// What the tab half reads of this half between calls into it.
+    pub(super) fn facts(&self) -> PageFacts {
+        // Read off the interaction state: a snapshot would copy every edited control's text,
+        // and this runs after every call.
+        let doc = self.document.as_deref();
+        let focused = doc.and_then(|doc| self.interaction.focused_node_in::<C>(doc));
+        PageFacts {
+            viewport: self.viewport,
+            page_scale: self.page_scale,
+            viewport_meta: self.viewport_meta,
+            focused,
+            editable: focused.zip(doc).is_some_and(|(id, doc)| is_text_input(doc, id)),
+            resizing: self.input.is_resizing(),
+            drag_cursor: self.input.drag_cursor(),
+            select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
+            needs_render: !self.damage.is_none() || self.raster_dirty,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            needs_geometry: self.damage.level().needs_geometry(),
+        }
+    }
+
     /// Returns the full page height from whichever cache is active (0 if not yet rendered).
     pub fn page_height(&self) -> f64 {
         self.active_page_height().unwrap_or(0.0)
@@ -1175,11 +1216,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         input::dispatch_event(self, event)
     }
 
-    /// Whether the focused element is text-editable (input/textarea/contenteditable).
-    pub fn focused_editable(&self) -> bool {
-        PageInput::focused_editable(self)
-    }
-
     /// The focused element's link target (`<a href>`) and the referrer policy it asks for,
     /// for Enter-to-activate.
     #[cfg(test)]
@@ -1259,10 +1295,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
     pub fn end_drag(&mut self) {
         self.input.end_drag();
-    }
-
-    pub fn is_resizing(&self) -> bool {
-        self.input.is_resizing()
     }
 
     /// The submission the last click/Enter asked for, if any (consumed).

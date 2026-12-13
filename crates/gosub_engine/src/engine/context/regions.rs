@@ -25,6 +25,9 @@ pub(crate) struct PageRegion {
     /// The cursor a hover on the box shows: the pointing hand in a link, the I-beam over text
     /// or in a text field.
     pub(crate) cursor: CursorShape,
+    /// A wheel over the box may be the page's to take instead of scrolling it: the box is an
+    /// open dropdown's list, or `leaf` is a textarea (one whose rows overflow takes it).
+    pub(crate) wheel: bool,
 }
 
 /// What a node and its ancestors make of a point on it. The URLs are shared with the node that
@@ -72,6 +75,8 @@ pub(crate) fn collect<C: RenderConfiguration>(layer_list: &LayerList, doc: &Engi
             } else {
                 CursorShape::Default
             };
+            let wheel = layer_list.layout_tree.popup == Some(target.element)
+                || crate::engine::edit::text_entry_kind(doc, leaf) == Some(true);
             Some(PageRegion {
                 target,
                 leaf,
@@ -79,6 +84,7 @@ pub(crate) fn collect<C: RenderConfiguration>(layer_list: &LayerList, doc: &Engi
                 facts: facts_of(doc, node, &mut facts),
                 hover,
                 cursor,
+                wheel,
             })
         })
         .collect()
