@@ -15,8 +15,6 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The document's URL: the base for its web fonts, and the fragment autofocus defers to.
     pub(super) document_url: Option<Url>,
 
-    // Rendering commands to paint the tab onto a surface
-    pub(super) render_list: RenderList,
     /// What changed since the last frame and how much of the pipeline that invalidates.
     /// Replaces the former cluster of whole-document dirty booleans; see [`Damage`].
     pub(super) damage: Damage,
@@ -36,11 +34,11 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// Navigation the pipeline's timings are attributed to.
     pub(super) timing_scope: Option<gosub_shared::timing::ScopeId>,
 
-    /// Current scroll offset in CSS pixels.
+    /// The scroll offset in CSS pixels the tab half last gave: what the next render rasters
+    /// around and input hit-tests against. Moving it renders nothing; the tab half composites
+    /// a scroll from its [`Frame`].
     pub(super) scroll_x: f64,
     pub(super) scroll_y: f64,
-    /// True when only the scroll offset changed (no full re-layout needed).
-    pub(super) scroll_dirty: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
     /// Cheaper than a content rebuild: extending re-uses the cached layout.
     pub(super) raster_dirty: bool,
@@ -95,17 +93,8 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The referrer policy that link asks for (see [`crate::html::link_referrer_policy`]);
     /// `None` leaves the document's.
     pub(super) hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
-    /// Cursor shape for what is under the pointer, derived from the hovered node's ancestry.
+    /// Cursor shape for what is under the pointer, as the tab half hit it (see [`Self::hover`]).
     pub(super) hover_cursor: CursorShape,
-    /// The last point hit-tested: the point, the scroll it was tested against, and the scene
-    /// it was tested in. Asking again with all of those the same can only produce the answer
-    /// already held.
-    ///
-    /// The scene is part of it because the geometry is what a hit test reads. A re-layout
-    /// under a pointer that has not moved answers the same question differently, and without
-    /// the epoch the cached answer -- hover styling, cursor shape, link URL -- would stand
-    /// until the reader moved the mouse.
-    pub(super) hover_probe: Option<(f64, f64, f64, f64, u64)>,
     /// Gestures in progress and what the last one asked of the embedder; see [`PageInput`].
     pub(super) input: PageInput,
     /// The document's autofocus candidates and whether they were processed; see
@@ -131,10 +120,98 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     pub(super) config_store: Config,
 
     /// LRU bookkeeping + eviction for the tile caches, bounded by the
-    /// `renderer.tile.cache_budget_bytes` setting.
-    pub(super) tile_budget: TileBudget,
+    /// `renderer.tile.cache_budget_bytes` setting. Shared with the tab half through the
+    /// [`Frame`]: this half evicts, the tab half marks what it composites.
+    pub(super) tile_budget: Arc<TileBudget>,
     /// The tab's name on the telemetry firehose.
     telemetry_tab: String,
+}
+
+/// What the document half rendered last, handed to the tab half after each render: the tab
+/// half composites and scrolls over it, and asks this half for a render only when it does not
+/// cover what is to be shown.
+pub(super) struct Frame {
+    pub content: FrameContent,
+    pub page_width: f64,
+    pub page_height: f64,
+    pub tile_budget: Arc<TileBudget>,
+    /// What a point hits on the page as it was painted; `None` without a document.
+    pub regions: Option<regions::Regions>,
+}
+
+impl Frame {
+    /// The tiles to composite for `view`, placed as [`DocumentState::placed_gpu_tiles`] places
+    /// them. Empty on the GPU-scene path.
+    pub(super) fn placed_gpu_tiles(&self, view: &CompositeView) -> Vec<PlacedGpuTile> {
+        let FrameContent::Tiles { tiles, placing, .. } = &self.content else {
+            return Vec::new();
+        };
+        zoom_tiles::place_tiles(tiles, placing.dpr, &placing.layers, placing.zoom.as_ref(), view)
+    }
+}
+
+/// What the pointer is over, as the tab half hit it in a frame's regions.
+pub(super) struct Hover {
+    pub leaf: Option<NodeId>,
+    pub element: Option<LayoutElementId>,
+    pub link: Option<String>,
+    pub link_policy: Option<gosub_sonar::ReferrerPolicy>,
+    pub cursor: CursorShape,
+}
+
+/// What the tab half answers about the document half without asking it, taken again after
+/// every call into it (see [`DocumentState::facts`]).
+#[derive(Clone, Copy)]
+pub(super) struct PageFacts {
+    /// The layout viewport, and how it was made from the screen.
+    pub viewport: Viewport,
+    pub page_scale: PageScale,
+    pub viewport_meta: Option<ViewportMeta>,
+    pub focused: Option<NodeId>,
+    /// The focused element is text-editable.
+    pub editable: bool,
+    /// A textarea is being resized.
+    pub resizing: bool,
+    /// The cursor a drag in progress keeps wherever the pointer goes.
+    pub drag_cursor: Option<CursorShape>,
+    /// A dropdown is open.
+    pub select_open: bool,
+    /// There is content to render, or tiles to add for where the page is scrolled to.
+    pub needs_render: bool,
+    /// What it rendered is still there (see [`DocumentState::has_render`]).
+    pub has_render: bool,
+    /// Autofocus candidates wait for a flush ([`DocumentState::flush_autofocus`]).
+    pub autofocus_pending: bool,
+    /// The content damage moves boxes: an internal page falling back here goes back to its
+    /// renderer for it.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    pub needs_geometry: bool,
+}
+
+/// What a [`Frame`] shows the page with.
+pub(super) enum FrameContent {
+    /// The tiles, as the pipeline cache holds them and as the compositor takes them.
+    Tiles {
+        tiles: Vec<BakedTile>,
+        cached_tiles: Arc<Vec<CachedTile>>,
+        placing: TilePlacing,
+    },
+    /// The page's paint commands, on the GPU-scene path.
+    Scene(Arc<PaintScene>),
+}
+
+/// What the tab half places a frame's tiles from for a view ([`Frame::placed_gpu_tiles`]), as
+/// the document half places its own ([`DocumentState::placed_gpu_tiles`]).
+pub(super) struct TilePlacing {
+    /// The device pixel ratio the tiles were rasterized at.
+    pub dpr: f64,
+    /// The page's layers, back to front; empty without a tile list.
+    pub layers: Vec<zoom_tiles::PageLayer>,
+    /// The page content the tiles show ([`DocumentState::content_generation`]).
+    pub generation: u64,
+    /// The zoom tiles painted from that content, as the last answer about them left them;
+    /// `None` while the document half is here, which places its own.
+    pub zoom: Option<zoom_tiles::ZoomTiles>,
 }
 
 /// The font system caret placement falls back to, made at most once per tab.
@@ -171,7 +248,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let mut state = Self {
             document: Some(doc),
             document_url,
-            render_list: RenderList::new(),
             damage: Damage::none(),
             viewport: setup.device_viewport,
             device_viewport: setup.device_viewport,
@@ -181,7 +257,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             timing_scope: setup.timing_scope,
             scroll_x: setup.scroll.0,
             scroll_y: setup.scroll.1,
-            scroll_dirty: false,
             raster_dirty: false,
             cache_dpr: setup.cache_dpr,
             content_generation: 0,
@@ -202,7 +277,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_link_url: None,
             hover_link_policy: None,
             hover_cursor: CursorShape::Default,
-            hover_probe: None,
             input: setup.input,
             autofocus: Default::default(),
             fallback_font_system: setup.fallback_font_system,
@@ -211,7 +285,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             raster_strategy: setup.raster_strategy,
             media_store: setup.media_store,
             config_store: setup.config_store,
-            tile_budget: TileBudget::new(),
+            tile_budget: Arc::new(TileBudget::new()),
             telemetry_tab: setup.telemetry_tab,
         };
         state.damage.rebuild();
@@ -232,6 +306,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// The document.
+    #[cfg(test)]
     pub(super) fn document(&self) -> Option<&Arc<EngineDocument<C>>> {
         self.document.as_ref()
     }
@@ -266,9 +341,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// laid out again in it. The page went out in a fallback face meanwhile, as it would have
     /// for any font slower than the document.
     pub fn poll_deferred_fonts(&mut self) -> bool {
-        if !self.deferred_fonts.take_landed() {
-            return false;
-        }
+        self.deferred_fonts.take_landed() && self.register_landed_fonts()
+    }
+
+    /// [`Self::poll_deferred_fonts`] once a landing was taken: the tab half takes it while this
+    /// half is on its thread.
+    pub fn register_landed_fonts(&mut self) -> bool {
         gosub_css3::media_query::set_media_environment(self.media_environment());
         self.register_deferred_fonts()
     }
@@ -349,8 +427,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// Set the screen the embedder renders into, in CSS px, and lay the page out in the viewport
     /// made from it: the same size, or with mobile viewport handling
     /// (`useragent.viewport.mobile`) the width the document's viewport `<meta>` asks for, scaled
-    /// to fit. [`page_scale`](Self::page_scale) says which, and [`viewport`](Self::viewport)
-    /// is the result.
+    /// to fit. `page_scale` says which, and `viewport` is the result; the tab half reads both
+    /// from [`Self::facts`].
     pub fn set_viewport(&mut self, screen: Viewport) {
         let screen_moved = (self.device_viewport.width, self.device_viewport.height) != (screen.width, screen.height);
         self.device_viewport.width = screen.width;
@@ -392,11 +470,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.config_store.get_bool("useragent.viewport.mobile")
     }
 
-    /// How the layout viewport was made from the screen, and the scale the embedder shows it at.
-    pub fn page_scale(&self) -> PageScale {
-        self.page_scale
-    }
-
     /// Update the scroll offset without triggering a full re-layout.
     /// The next composite will shift tiles by (x, y).
     pub fn set_scroll(&mut self, x: f64, y: f64) {
@@ -418,7 +491,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
         self.scroll_x = x;
         self.scroll_y = y;
-        self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
         if self.tile_budget.needs_rerender(self.page_view(), self.page_size()) {
@@ -452,7 +524,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.scroll_y = 0.0;
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
     }
@@ -463,10 +535,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // the document's own flag, not the tab's setting now: it is what the parser went by
         let scripting = self.document.as_ref().is_some_and(|doc| doc.scripting_enabled());
         media_environment(&self.config_store, &self.viewport, &self.device_viewport, scripting)
-    }
-
-    pub fn scene_epoch(&self) -> u64 {
-        self.scene_epoch
     }
 
     /// Force a full rebuild on the next frame. Embedders use this when something outside the
@@ -483,7 +551,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.pipeline_cache = None;
         self.scene_cache = None;
         self.zoom_tiles = None;
-        self.render_list = RenderList::new();
         self.hover_rerenders = false;
     }
 
@@ -519,20 +586,25 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// dirty and report `true` so the caller can also wake its own draw loop. The completion flag
     /// is consumed (cleared) by this call.
     pub fn poll_media_completed(&mut self) -> bool {
-        if self.media_store.take_completed() {
-            self.note_invalidate("media");
-            // The image's intrinsic size may only now be known, so boxes can move - but no
-            // selector's answer changed, so cached styles stay valid.
-            self.damage.escalate(DamageLevel::Layout);
-            // Cached tile pixels must go too. A tile's key hashes the media id and box, not
-            // whether the media had loaded, so a tile rasterized before an image with a fixed
-            // size arrived keeps its key afterwards and would be reused without the image.
-            if let Some(cache) = self.pipeline_cache.as_mut() {
-                cache.tile_pixel_cache.clear();
-            }
-            true
-        } else {
-            false
+        if !self.media_store.take_completed() {
+            return false;
+        }
+        self.media_landed();
+        true
+    }
+
+    /// [`Self::poll_media_completed`] once the flag was taken: the tab half, which shares the
+    /// media store, takes it while this half is on its thread.
+    pub fn media_landed(&mut self) {
+        self.note_invalidate("media");
+        // The image's intrinsic size may only now be known, so boxes can move - but no
+        // selector's answer changed, so cached styles stay valid.
+        self.damage.escalate(DamageLevel::Layout);
+        // Cached tile pixels must go too. A tile's key hashes the media id and box, not
+        // whether the media had loaded, so a tile rasterized before an image with a fixed
+        // size arrived keeps its key afterwards and would be reused without the image.
+        if let Some(cache) = self.pipeline_cache.as_mut() {
+            cache.tile_pixel_cache.clear();
         }
     }
 
@@ -675,8 +747,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
     /// Full pipeline rebuild (stages 1–6): re-tiles and re-rasterizes the whole page,
     /// carrying over the previous tile-pixel cache, then clears the content dirty flags.
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`].
     pub(super) fn rebuild_full_pipeline(&mut self) {
         self.content_generation = self.content_generation.wrapping_add(1);
         // `pipeline_build_cache` is synchronous - no await can move this work to another
@@ -805,9 +875,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// - **Raster window**: layout and paint both still hold; the scroll just moved far enough
     ///   that more of the page needs rasterizing.
     /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6 over the whole page.
-    ///
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`] so both backends make the same choice.
     fn refresh_pipeline_cache(&mut self) {
         self.sync_interaction();
         let level = self.damage.level();
@@ -880,93 +947,54 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
     }
 
-    /// Rebuild stages 1-6 (pipeline cache) if content has changed, without building a display
-    /// list. Used by TileCache backends (Cairo, Skia, Vello) which composite tiles directly
-    /// on the host thread and never consume the render list.
+    /// Rebuild stages 1-6 (pipeline cache) if content changed or the scroll left the raster
+    /// window. Every tile backend renders through this, and so does the null backend: the tab
+    /// half composites the tiles, into a display list for the latter.
     pub fn rebuild_pipeline_cache_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
+        if self.damage.is_none() && !self.raster_dirty {
             return;
         }
         self.refresh_pipeline_cache();
-        self.scroll_dirty = false;
-        self.scene_epoch = self.scene_epoch.wrapping_add(1);
-    }
-
-    /// Build/refresh the device-agnostic render list if needed.
-    ///
-    /// Content damage goes through [`Self::refresh_pipeline_cache`], which picks the cheapest
-    /// tier that covers it; a scroll-only change re-composites the cached tiles at the new
-    /// offset with no layout or rasterization work.
-    pub fn rebuild_render_list_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
-            return;
-        }
-
-        self.refresh_pipeline_cache();
-
-        let mut rl = RenderList::default();
-        rl.items.push(DisplayItem::Clear {
-            color: parse_clear_color(&self.config_store.get_string("renderer.clear_color")),
-        });
-        if let Some(cache) = &self.pipeline_cache {
-            pipeline_composite(
-                cache,
-                self.scroll_x,
-                self.scroll_y,
-                self.viewport.width as f64,
-                self.viewport.height as f64,
-                &mut rl,
-            );
-            self.tile_budget.touch_composited(
-                &cache.tiles,
-                self.scroll_x,
-                self.scroll_y,
-                self.viewport.width as f64,
-                self.viewport.height as f64,
-            );
-        }
-        self.render_list = rl;
-
-        self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
     /// GPU-scene path: rebuild the page's paint-command list when content changed.
     ///
     /// Runs stages 1–3 (render tree → layout → layering) and paints every element into one
-    /// ordered command list - no tiling, rasterization, or tile compositing. Scroll-only changes
-    /// don't rebuild anything (the backend re-renders with a new translate); they just advance the
-    /// scene epoch so the worker emits a frame.
+    /// ordered command list - no tiling, rasterization, or tile compositing. A scroll rebuilds
+    /// nothing: the backend renders the same scene with a new translate.
     pub fn rebuild_scene_cache_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty {
+        if self.damage.is_none() {
             return;
         }
         // Any content damage rebuilds the whole command list. Paint-level damage could reuse
         // the cached layout the way the tile path does, but a GPU re-paint is cheap and avoids
         // the partial-repaint bookkeeping; revisit if it proves hot.
-        if !self.damage.is_none() {
-            self.sync_interaction();
-            let media_env = self.media_environment();
-            // Release the previous scene's handle on the retained layout tree before laying out.
-            // It is the other owner, and a geometry-only pass has to be sole owner or
-            // `Arc::make_mut` copies the whole tree instead of reusing it - a copy thrown away
-            // moments later when the cache below replaces it. `rebuild_full_pipeline` drops its
-            // own cache first for the same reason.
-            self.scene_cache = None;
-            if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
-                self.scene_cache = Some(pipeline_build_scene(
-                    layer_list,
-                    page_height,
-                    &self.viewport,
-                    self.rasterizer.as_deref(),
-                    self.media_store.clone(),
-                ));
-            }
-            self.damage = Damage::none();
-            self.style_fingerprint = self.style_environment_fingerprint();
+        self.sync_interaction();
+        let media_env = self.media_environment();
+        // Release the previous scene's handle on the retained layout tree before laying out.
+        // It is the other owner, and a geometry-only pass has to be sole owner or
+        // `Arc::make_mut` copies the whole tree instead of reusing it - a copy thrown away
+        // moments later when the cache below replaces it. `rebuild_full_pipeline` drops its
+        // own cache first for the same reason.
+        self.scene_cache = None;
+        if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+            self.scene_cache = Some(pipeline_build_scene(
+                layer_list,
+                page_height,
+                &self.viewport,
+                self.rasterizer.as_deref(),
+                self.media_store.clone(),
+            ));
         }
-        self.scroll_dirty = false;
+        self.damage = Damage::none();
+        self.style_fingerprint = self.style_environment_fingerprint();
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
+    }
+
+    /// Whether anything this half rendered is still there: a change of screen or DPR drops it.
+    pub(super) fn has_render(&self) -> bool {
+        self.scene_cache.is_some() || self.pipeline_cache.is_some()
     }
 
     /// The active layer list for hit-testing - from the GPU scene cache or the CPU pipeline cache,
@@ -1001,48 +1029,68 @@ impl<C: RenderConfiguration> DocumentState<C> {
             .or_else(|| self.pipeline_cache.as_ref().map(|c| c.page_height))
     }
 
-    /// If only the scroll offset changed (no content/layout change), returns a zero-copy
-    /// `ExternalHandle::TileCache` that the host can composite directly, bypassing the Cairo
-    /// render pipeline entirely. Returns `None` when a full render is needed.
+    /// What the tab half composites until the next render: the tiles or the scene, and the
+    /// page's size. `None` before the first render, and once a change dropped what was rendered.
     ///
-    /// Calling this consumes the scroll-dirty flag and advances the scene epoch.
-    pub fn take_scroll_handle(&mut self, dpr: u32) -> Option<ExternalHandle> {
-        // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
-        // content damage means the tiles themselves are wrong.
-        if !self.scroll_dirty || !self.damage.is_none() || self.raster_dirty {
-            return None;
-        }
-        let cache = self.pipeline_cache.as_ref()?;
-        let handle = ExternalHandle::TileCache {
-            viewport_width: self.viewport.width,
-            viewport_height: self.viewport.height,
-            dpr,
-            scroll_x: self.scroll_x as f32,
-            scroll_y: self.scroll_y as f32,
-            page_height: cache.page_height as f32,
-            tiles: Arc::clone(&cache.cached_tiles),
+    /// A document renders one way, its backend's. Should both caches be there, the scene is the
+    /// frame, as it is the layer list hit tests read ([`Self::active_layer_list`]).
+    pub(super) fn frame(&self) -> Option<Frame> {
+        let (content, page_width, page_height) = match (&self.scene_cache, &self.pipeline_cache) {
+            (Some(cache), _) => (
+                FrameContent::Scene(Arc::clone(&cache.scene)),
+                cache.layer_list.layout_tree.root_dimension.width,
+                cache.scene.page_height,
+            ),
+            (None, Some(cache)) => (
+                FrameContent::Tiles {
+                    tiles: cache.tiles.clone(),
+                    cached_tiles: Arc::clone(&cache.cached_tiles),
+                    placing: TilePlacing {
+                        dpr: f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+                        layers: cache
+                            .tile_list
+                            .as_ref()
+                            .map(zoom_tiles::page_layers)
+                            .unwrap_or_default(),
+                        generation: self.content_generation,
+                        zoom: cache.tile_list.as_ref().and(self.current_zoom_tiles()).cloned(),
+                    },
+                },
+                cache.page_width,
+                cache.page_height,
+            ),
+            (None, None) => return None,
         };
-        self.tile_budget.touch_composited(
-            &cache.tiles,
-            self.scroll_x,
-            self.scroll_y,
-            self.viewport.width as f64,
-            self.viewport.height as f64,
-        );
-        self.scroll_dirty = false;
-        self.scene_epoch = self.scene_epoch.wrapping_add(1);
-        Some(handle)
+        Some(Frame {
+            content,
+            page_width,
+            page_height,
+            tile_budget: Arc::clone(&self.tile_budget),
+            regions: self.hit_regions(),
+        })
     }
 
-    /// Returns a `TileCache` handle from the current pipeline cache regardless of dirty flags.
-    pub fn tile_cache_handle(&self, dpr: u32) -> Option<ExternalHandle> {
-        tile_cache_handle(
-            self.pipeline_cache.as_ref()?,
-            &self.tile_budget,
-            &self.viewport,
-            (self.scroll_x, self.scroll_y),
-            dpr,
-        )
+    /// What the tab half reads of this half between calls into it.
+    pub(super) fn facts(&self) -> PageFacts {
+        // Read off the interaction state: a snapshot would copy every edited control's text,
+        // and this runs after every call.
+        let doc = self.document.as_deref();
+        let focused = doc.and_then(|doc| self.interaction.focused_node_in::<C>(doc));
+        PageFacts {
+            viewport: self.viewport,
+            page_scale: self.page_scale,
+            viewport_meta: self.viewport_meta,
+            focused,
+            editable: focused.zip(doc).is_some_and(|(id, doc)| is_text_input(doc, id)),
+            resizing: self.input.is_resizing(),
+            drag_cursor: self.input.drag_cursor(),
+            select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
+            needs_render: !self.damage.is_none() || self.raster_dirty,
+            has_render: self.has_render(),
+            autofocus_pending: self.autofocus.pending(),
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            needs_geometry: self.damage.level().needs_geometry(),
+        }
     }
 
     /// Returns the full page height from whichever cache is active (0 if not yet rendered).
@@ -1071,29 +1119,17 @@ impl<C: RenderConfiguration> DocumentState<C> {
             return Vec::new();
         };
         let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1));
-        let zoom = self
-            .zoom_tiles
-            .as_ref()
-            .filter(|z| z.generation() == self.content_generation)
-            .zip(cache.tile_list.as_ref());
-        let Some((zoom, tile_list)) = zoom else {
+        let Some((zoom, tile_list)) = self.current_zoom_tiles().zip(cache.tile_list.as_ref()) else {
             return collect_placed_gpu_tiles(&cache.tiles, dpr);
         };
-        // The page's tiles are in layer order already; pick a layer at a time from them.
-        let mut by_layer: std::collections::HashMap<u64, Vec<&BakedTile>> = std::collections::HashMap::new();
-        for tile in &cache.tiles {
-            by_layer.entry(tile.layer_id).or_default().push(tile);
-        }
-        let mut placed = Vec::with_capacity(cache.tiles.len());
-        for &layer in tile_list.layer_list.layer_ids.read().iter() {
-            let rect = zoom_tiles::layer_rect(view, tile_list, layer);
-            if zoom.covers(layer, rect) {
-                placed.extend(zoom.placed(layer, rect, tile_list));
-            } else if let Some(tiles) = by_layer.get(&layer.as_u64()) {
-                placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), dpr));
-            }
-        }
-        placed
+        zoom_tiles::place_tiles(&cache.tiles, dpr, &zoom_tiles::page_layers(tile_list), Some(zoom), view)
+    }
+
+    /// The zoom tiles, when they were painted from the page content there is now.
+    pub(super) fn current_zoom_tiles(&self) -> Option<&zoom_tiles::ZoomTiles> {
+        self.zoom_tiles
+            .as_ref()
+            .filter(|z| z.generation() == self.content_generation)
     }
 
     /// Keep tiles at the scale `view` is drawn at, for a page zoomed in past the scale its own
@@ -1103,7 +1139,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// there are, at whatever scale, are drawn stretched until it stops. Then the tiles for the
     /// new scale are made in one go and replace the old ones, so the page sharpens all at once
     /// and never shows a hole. At a scale that holds, panning fills in what comes into view.
-    pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
+    ///
+    /// `ahead`: at a scale that holds, fill what would be kept around the view as well (see
+    /// `ZoomTiles::fill`), for a tab half that composites before the answer comes.
+    pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool, ahead: bool) -> bool {
         let base = f64::from(self.cache_dpr.unwrap_or(1).max(1));
         let generation = self.content_generation;
         let tile_list = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
@@ -1138,19 +1177,15 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 zoom_tiles::ZoomTiles::new(view.scale, generation)
             }
         };
-        changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state);
+        changed |= zoom.fill(view, ahead && current, tile_list, rasterizer, &media_store, &state);
         self.zoom_tiles = Some(zoom);
         changed
     }
 
     /// Current scroll offset in CSS pixels.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn scroll_xy(&self) -> (f64, f64) {
         (self.scroll_x, self.scroll_y)
-    }
-
-    /// Cursor shape for what is under the pointer, as of the last [`Self::update_hover`].
-    pub fn hover_cursor(&self) -> CursorShape {
-        self.hover_cursor
     }
 
     /// Record paint damage covering the margin boxes of `elements`, so the repaint touches
@@ -1170,25 +1205,26 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
     }
 
-    /// What a point hits on the page as last laid out (see [`regions`]); `None` before the
-    /// first layout.
+    /// What a point hits on the page as last laid out and painted (see [`regions`]); `None`
+    /// before the first layout. The regions are made once per layer list; whether each is
+    /// visible is read again for the nodes restyled since the last call.
     pub(super) fn hit_regions(&self) -> Option<regions::Regions> {
         let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
             return None;
         };
+        let restyled = self
+            .document_adapter
+            .as_ref()
+            .map(|adapter| adapter.take_restyled())
+            .unwrap_or_default();
         let mut cached = self.hit_regions.lock();
-        let list = match cached.as_ref() {
-            Some((of, list)) if std::sync::Weak::ptr_eq(of, &Arc::downgrade(layer_list)) => Arc::clone(list),
-            _ => {
-                let list: Arc<[regions::PageRegion]> = regions::collect(layer_list, doc).into();
-                *cached = Some((Arc::downgrade(layer_list), Arc::clone(&list)));
-                list
+        match cached.as_mut() {
+            Some(regions) if std::sync::Weak::ptr_eq(&regions.of, &Arc::downgrade(layer_list)) => {
+                regions.restyle(layer_list, &restyled);
             }
-        };
-        Some(regions::Regions {
-            list,
-            layer_list: Arc::clone(layer_list),
-        })
+            _ => *cached = Some(regions::RegionsOf::new(layer_list, doc)),
+        }
+        cached.as_ref().map(regions::RegionsOf::regions)
     }
 
     /// The font system text measurements use: the rasterizer's, else a shared default.
@@ -1220,11 +1256,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         event: crate::fork_server::protocol::InputEvent,
     ) -> Vec<crate::fork_server::protocol::Effect> {
         input::dispatch_event(self, event)
-    }
-
-    /// Whether the focused element is text-editable (input/textarea/contenteditable).
-    pub fn focused_editable(&self) -> bool {
-        PageInput::focused_editable(self)
     }
 
     /// The focused element's link target (`<a href>`) and the referrer policy it asks for,
@@ -1308,10 +1339,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.input.end_drag();
     }
 
-    pub fn is_resizing(&self) -> bool {
-        self.input.is_resizing()
-    }
-
     /// The submission the last click/Enter asked for, if any (consumed).
     #[cfg(test)]
     pub fn take_submission(&mut self) -> Option<Submission> {
@@ -1372,56 +1399,20 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.input.cursor_at(self, vp_x, vp_y)
     }
 
-    /// Hit-test at viewport coordinates `(vp_x, vp_y)` and update hover state.
-    ///
-    /// Returns `(visual_dirty, url_changed, link_url)`:
-    /// - `visual_dirty`: a node with a `:hover` CSS rule entered or left the hover chain → needs repaint.
-    /// - `url_changed`: the link URL under the cursor changed → caller should emit a `HoverUrl` event.
-    /// - `link_url`: the href of the nearest `<a>` ancestor, if any.
-    ///
-    /// The cursor shape for the hovered node is derived in the same pass; read it with
-    /// [`Self::hover_cursor`].
-    pub fn update_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
-        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
-
-        let (scroll_x, scroll_y) = (self.scroll_x, self.scroll_y);
-
-        // The same point as last time cannot hover anything new, and a hit test is not free.
-        // Embedders send more of these than one might expect: a windowing system reports
-        // motion when the thing under a still pointer changes, so a page that keeps painting
-        // keeps asking. Scrolling moves the document under the cursor, so that counts as a
-        // move even when the pointer has not.
-        let probe = (vp_x, vp_y, scroll_x, scroll_y, self.scene_epoch);
-        if self.hover_probe == Some(probe) {
-            return (false, false, self.hover_link_url.clone());
-        }
-        self.hover_probe = Some(probe);
-
-        let (new_leaf, new_lei) = {
-            let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
-            self.hit_regions()
-                .and_then(|regions| {
-                    regions
-                        .at(vp_x, vp_y, (scroll_x, scroll_y))
-                        .map(|region| (Some(region.leaf), Some(region.target.element)))
-                })
-                .unwrap_or((None, None))
-        };
-
-        self.apply_hover(new_leaf, new_lei)
-    }
-
-    /// Fold a hit-test result into hover state: ancestor walk for the link and
-    /// `:hover` sensitivity, CSS invalidation for the nodes whose hover state
-    /// changed, and the repaint decision.
-    fn apply_hover(
-        &mut self,
-        new_leaf: Option<NodeId>,
-        new_lei: Option<LayoutElementId>,
-    ) -> (bool, bool, Option<String>) {
+    /// The pointer is over something else now, as the tab half hit it in the frame: keep what
+    /// the input layer reads of it (link, cursor), and restyle and repaint what a `:hover` rule
+    /// targets. Returns whether the page needs a repaint.
+    pub(super) fn hover(&mut self, hover: Hover) -> bool {
+        let Hover {
+            leaf: new_leaf,
+            element: new_lei,
+            link,
+            link_policy,
+            cursor,
+        } = hover;
         // Common case: same element - skip the ancestor walk entirely.
         if new_leaf == self.hover_leaf {
-            return (false, false, self.hover_link_url.clone());
+            return false;
         }
 
         let old_lei = self.hover_layout_element;
@@ -1457,51 +1448,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 .unwrap_or_default()
         });
 
-        // Walk the ancestor chain once for both link detection and fingerprint matching.
-        // Terminate early once both are found.
-        let (link_url, link_policy, new_sensitive) = {
-            let mut link: Option<String> = None;
-            let mut link_policy = None;
-            let mut sensitive = false;
-            let mut cursor = CursorShape::Default;
-
-            if let (Some(leaf), Some(doc)) = (new_leaf, self.document.as_ref()) {
+        // Whether a `:hover` rule targets the new chain.
+        let new_sensitive = match (new_leaf, self.document.as_ref()) {
+            (Some(leaf), Some(doc)) => {
                 let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverAncestorWalk);
-                // Text gets the I-beam unless an enclosing link (checked below) claims the
-                // pointer hand.
-                if doc.node_type(leaf) == NodeType::TextNode {
-                    cursor = CursorShape::Text;
-                }
-                let mut id = leaf;
-                loop {
-                    if !sensitive && hover_matches(fps, doc, id) {
-                        sensitive = true;
-                    }
-                    if link.is_none() && doc.tag_name(id) == Some("a") {
-                        if let Some(href) = doc.attribute(id, "href") {
-                            link = Some(href.to_string());
-                            link_policy = crate::html::link_referrer_policy(doc, id);
-                            cursor = CursorShape::Pointer;
-                        }
-                    }
-                    if cursor != CursorShape::Pointer && is_text_input(doc, id) {
-                        cursor = CursorShape::Text;
-                    }
-                    if sensitive && link.is_some() {
-                        break;
-                    }
-                    match doc.parent(id) {
-                        Some(parent) => id = parent,
-                        None => break,
-                    }
-                }
+                std::iter::successors(Some(leaf), |&id| doc.parent(id)).any(|id| hover_matches(fps, doc, id))
             }
-            self.hover_cursor = cursor;
-            (link, link_policy, sensitive)
+            _ => false,
         };
-
-        let url_changed = link_url != self.hover_link_url;
-        self.hover_link_url = link_url.clone();
+        self.hover_cursor = cursor;
+        self.hover_link_url = link;
         self.hover_link_policy = link_policy;
 
         // Only trigger a style recalc + repaint when a hover-sensitive node entered or left
@@ -1528,13 +1484,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
         }
 
-        (visual_dirty, url_changed, link_url)
-    }
-
-    /// Returns the render list
-    #[inline]
-    pub fn render_list(&self) -> &RenderList {
-        &self.render_list
+        visual_dirty
     }
 }
 
@@ -1630,20 +1580,5 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
             width: bb.width,
             height: bb.height,
         })
-    }
-}
-
-impl<C: RenderConfiguration> RenderContext for DocumentState<C> {
-    fn viewport(&self) -> &Viewport {
-        &self.viewport
-    }
-    fn render_list(&self) -> &RenderList {
-        &self.render_list
-    }
-    fn paint_scene(&self) -> Option<&dyn Any> {
-        self.scene_cache.as_ref().map(|c| &c.scene as &dyn Any)
-    }
-    fn scroll_offset(&self) -> (f64, f64) {
-        (self.scroll_x, self.scroll_y)
     }
 }
