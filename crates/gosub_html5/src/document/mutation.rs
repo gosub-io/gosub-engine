@@ -21,6 +21,7 @@ pub enum MutationError {
     NotFound(&'static str),
     InvalidCharacter(&'static str),
     Syntax(&'static str),
+    Namespace(&'static str),
 }
 
 /// A name or token a script compares against what the document holds. A script's string may
@@ -379,6 +380,28 @@ pub fn create_html_element<C: HasDocument>(doc: &mut C::Document, local_name: &s
         Attributes::new(),
         Location::default(),
     ))
+}
+
+/// "createElementNS" (DOM 4.5): an element in `namespace` named `qualified_name`, not in the
+/// tree. The document keeps no prefix, so `svg:rect` is a `rect`, and holds no element in no
+/// namespace: `None` and `""` give one in the HTML namespace.
+pub fn create_element_ns<C: HasDocument>(
+    doc: &mut C::Document,
+    namespace: Option<&str>,
+    qualified_name: &str,
+) -> Result<NodeId, MutationError> {
+    let namespace = namespace.filter(|namespace| !namespace.is_empty());
+    let (prefix, local_name) = match qualified_name.split_once(':') {
+        Some((prefix, local_name)) => (Some(prefix), local_name),
+        None => (None, qualified_name),
+    };
+    if prefix.is_some_and(str::is_empty) || !is_valid_element_local_name(local_name) {
+        return Err(MutationError::InvalidCharacter("not a valid element name"));
+    }
+    if prefix.is_some() && namespace.is_none() {
+        return Err(MutationError::Namespace("a prefixed name needs a namespace"));
+    }
+    Ok(doc.create_element(local_name, namespace, Attributes::new(), Location::default()))
 }
 
 /// Whether `name` is a "valid element local name" (DOM 4.5, as `createElement` checks it).

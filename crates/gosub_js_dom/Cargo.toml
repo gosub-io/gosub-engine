@@ -18,6 +18,7 @@ gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared"
 gosub_css3 = { path = "../gosub_css3" }
 # path only, as in gosub_js_host: a neutral crate is tested on the one engine there is
 gosub_js_v8 = { path = "../gosub_js_v8" }
+url = { workspace = true }
 
 [lints]
 workspace = true

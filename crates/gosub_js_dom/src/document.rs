@@ -1,11 +1,12 @@
 //! `Document` (DOM 4.5, with HTML 3.1's additions) and `DocumentFragment` (DOM 4.7).
 
+use gosub_html5::document::mutation::MutationError;
 use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_macros::interface;
 
 use crate::node::{Node, NodeData};
 use crate::parent_node;
-use crate::realm::{self, change, held, read, wrap, wrap_opt, write};
+use crate::realm::{self, change, held, node_of, read, wrap, wrap_opt, write};
 
 pub struct Document;
 
@@ -23,6 +24,25 @@ impl Document {
         let local_name = local_name.to_string_lossy();
         held::<R>(s, this.id())?;
         let element = change::<R, _>(s, |doc| doc.create_html_element(this.id(), &local_name))?;
+        wrap::<R>(s, element)
+    }
+
+    /// An element in `namespace`; its prefix is not kept, and `null` or `""` give an HTML
+    /// element, as the document holds no element in no namespace. The options argument is not
+    /// read.
+    #[operation(name = "createElementNS")]
+    fn create_element_ns<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        namespace: Option<DomString>,
+        qualified_name: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        let namespace = namespace.map(|namespace| namespace.to_string_lossy().into_owned());
+        let qualified_name = qualified_name.to_string_lossy();
+        held::<R>(s, this.id())?;
+        let element = change::<R, _>(s, |doc| {
+            doc.create_element_ns(this.id(), namespace.as_deref(), &qualified_name)
+        })?;
         wrap::<R>(s, element)
     }
 
@@ -73,11 +93,43 @@ impl Document {
         wrap_opt::<R>(s, head)
     }
 
-    /// No setter yet: an assignment is ignored, or throws in strict mode.
-    #[attribute(readonly)]
+    #[attribute]
     fn body<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let body = read::<R, _>(s, |doc| doc.body(this.id()))?;
         wrap_opt::<R>(s, body)
+    }
+
+    /// Puts a `body` or `frameset` element in place of the body element, or appends it to
+    /// the document element when there is no body (HTML 3.1.4).
+    fn set_body<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: Option<R::Object<'s>>,
+    ) -> JsResult<()> {
+        let new = match value {
+            Some(value) => Some(node_of::<R>(s, value, "the new body")?),
+            None => None,
+        };
+        let document = this.id();
+        change::<R, _>(s, |doc| {
+            let Some(new) = new.filter(|&new| doc.is_html_named(new, "body") || doc.is_html_named(new, "frameset"))
+            else {
+                return Err(MutationError::HierarchyRequest(
+                    "the body must be a body or frameset element",
+                ));
+            };
+            match doc.body(document) {
+                Some(old) if old == new => Ok(()),
+                Some(old) => {
+                    let parent = doc.parent(old).unwrap_or(document);
+                    doc.replace_child(old, new, parent).map(|_| ())
+                }
+                None => match doc.document_element(document) {
+                    Some(html) => doc.pre_insert(new, html, None).map(|_| ()),
+                    None => Err(MutationError::HierarchyRequest("the document has no document element")),
+                },
+            }
+        })
     }
 
     /// The first element in tree order with id `element_id`. An id that is not valid text

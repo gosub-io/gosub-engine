@@ -687,6 +687,17 @@ impl gosub_js_dom::DomTree for Counting {
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
         self.inner_mut().create_document_fragment(document)
     }
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError> {
+        self.inner_mut().create_element_ns(document, namespace, qualified_name)
+    }
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        self.inner().resolve_url(url)
+    }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }

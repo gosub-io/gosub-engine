@@ -80,6 +80,17 @@ pub trait DomTree {
     fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId;
     /// An empty DocumentFragment of `document` (DOM 4.7).
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId;
+    /// "createElementNS" (DOM 4.5): an element of `document` in `namespace` named
+    /// `qualified_name`, not in the tree.
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError>;
+    /// `url` parsed against the document's URL and serialized; `None` when it does not parse,
+    /// or the document has no URL.
+    fn resolve_url(&self, url: &str) -> Option<String>;
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -379,6 +390,20 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
         let fragment = Document::create_document_fragment(self, Location::default());
         give_to(self, fragment, document)
+    }
+
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError> {
+        let element = mutation::create_element_ns::<C>(self, namespace, qualified_name)?;
+        Ok(give_to(self, element, document))
+    }
+
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        Document::url(self)?.join(url).ok().map(String::from)
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

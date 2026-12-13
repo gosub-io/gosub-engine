@@ -349,6 +349,8 @@ HARNESS html/dom/directionality/bdi-element-invalid-dir.html
 FILE html/dom/directionality/bdi-element-invalid-dir-ref.html
 HARNESS html/dom/directionality/bdi-element-invalid-dir-ref.html
 FILE html/dom/documents/dom-tree-accessors/Document.body.html
+PASS html/dom/documents/dom-tree-accessors/Document.body.html :: Setting document.body to a string.
+PASS html/dom/documents/dom-tree-accessors/Document.body.html :: Setting document.body to a div element.
 FILE html/dom/documents/dom-tree-accessors/Document.currentScript.html
 ERROR html/dom/documents/dom-tree-accessors/Document.currentScript.html
 FILE html/dom/documents/dom-tree-accessors/document.embeds-document.plugins-01.html
@@ -369,6 +371,7 @@ FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.g
 FILE html/dom/documents/dom-tree-accessors/document.head-01.html
 PASS html/dom/documents/dom-tree-accessors/document.head-01.html :: document.head
 FILE html/dom/documents/dom-tree-accessors/document.head-02.html
+PASS html/dom/documents/dom-tree-accessors/document.head-02.html :: document.head
 FILE html/dom/documents/dom-tree-accessors/document.images.html
 HARNESS html/dom/documents/dom-tree-accessors/document.images.html
 FILE html/dom/documents/dom-tree-accessors/document.links.html
@@ -493,6 +496,7 @@ PASS html/dom/elements/global-attributes/dataset.html :: Should return 'undefine
 PASS html/dom/elements/global-attributes/dataset.html :: Should return 'value' if that's the value
 PASS html/dom/elements/global-attributes/dataset.html :: Should return the empty string if that's the value
 PASS html/dom/elements/global-attributes/dataset.html :: Should return 'undefined' after removing an attribute
+PASS html/dom/elements/global-attributes/dataset.html :: Should not have a .dataset on random elements
 FILE html/dom/elements/global-attributes/dataset-prototype.html
 PASS html/dom/elements/global-attributes/dataset-prototype.html :: An elements dataset property is an instance of a DOMStringMap
 PASS html/dom/elements/global-attributes/dataset-prototype.html :: Properties on Object.prototype should shine through.
@@ -911,6 +915,11 @@ PASS html/dom/elements/global-attributes/id-attribute.html :: After setting id v
 FILE html/dom/elements/global-attributes/id-name.html
 PASS html/dom/elements/global-attributes/id-name.html :: id and name attributes and getElementById
 FILE html/dom/elements/global-attributes/id-name-specialcase.html
+PASS html/dom/elements/global-attributes/id-name-specialcase.html :: id with digits only
+PASS html/dom/elements/global-attributes/id-name-specialcase.html :: id start with digits
+PASS html/dom/elements/global-attributes/id-name-specialcase.html :: id start with underscore
+PASS html/dom/elements/global-attributes/id-name-specialcase.html :: id with punctuation only
+PASS html/dom/elements/global-attributes/id-name-specialcase.html :: id with chinese character
 FILE html/dom/elements/global-attributes/lang-attribute-document-element-replacement.html
 FILE html/dom/elements/global-attributes/lang-xmllang-01.html
 HARNESS html/dom/elements/global-attributes/lang-xmllang-01.html
@@ -1838,7 +1847,45 @@ PASS html/dom/reflection-forms.html :: input.className (<input class>): IDL set 
 PASS html/dom/reflection-forms.html :: input.className (<input class>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms.html :: input.autofocus: IDL set to true
 PASS html/dom/reflection-forms.html :: input.hidden: IDL set to true
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): typeof IDL attribute
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL get with DOM attribute unset
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to ""
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to " foo "
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to undefined
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to null
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to 7
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to 1.5
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to "5%"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to "+100"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to ".5"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to true
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to false
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to NaN
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to Infinity
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to -Infinity
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to "\\0"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): setAttribute() to "checked"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to ""
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to " foo "
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to undefined
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to null
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to 7
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to 1.5
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to "5%"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to "+100"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to ".5"
 PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to true
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to false
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to NaN
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to Infinity
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to -Infinity
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to "\\0"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms.html :: input.disabled: IDL set to true
 PASS html/dom/reflection-forms.html :: input.formAction: IDL get with DOM attribute unset
 PASS html/dom/reflection-forms.html :: input.formAction: setAttribute() to ""
@@ -1846,6 +1893,44 @@ PASS html/dom/reflection-forms.html :: input.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms.html :: input.readOnly: IDL set to true
 PASS html/dom/reflection-forms.html :: input.required: IDL set to true
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): typeof IDL attribute
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL get with DOM attribute unset
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to ""
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to undefined
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to 7
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to 1.5
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to "5%"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to "+100"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to ".5"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to true
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to false
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to NaN
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to Infinity
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to -Infinity
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to "\\0"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to null
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to ""
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to undefined
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to 7
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to 1.5
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to "5%"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to "+100"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to ".5"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to true
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to false
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to NaN
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to Infinity
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to -Infinity
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to "\\0"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to null
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms.html :: button.className (<button class>): typeof IDL attribute
 PASS html/dom/reflection-forms.html :: button.className (<button class>): IDL get with DOM attribute unset
 PASS html/dom/reflection-forms.html :: button.className (<button class>): setAttribute() to ""
@@ -2260,7 +2345,45 @@ PASS html/dom/reflection-forms-weekmonth.html :: input.className (<input class>)
 PASS html/dom/reflection-forms-weekmonth.html :: input.className (<input class>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms-weekmonth.html :: input.autofocus: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.hidden: IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): typeof IDL attribute
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL get with DOM attribute unset
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to " foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): setAttribute() to "checked"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to " foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to ".5"
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: IDL get with DOM attribute unset
 PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: setAttribute() to ""
@@ -2268,6 +2391,44 @@ PASS html/dom/reflection-forms-weekmonth.html :: input.formNoValidate: IDL set t
 PASS html/dom/reflection-forms-weekmonth.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.readOnly: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.required: IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): typeof IDL attribute
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL get with DOM attribute unset
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL set to object "test-valueOf"
 FILE html/dom/reflection-grouping.html
 PASS html/dom/reflection-grouping.html :: p.className (<p class>): typeof IDL attribute
 PASS html/dom/reflection-grouping.html :: p.className (<p class>): IDL get with DOM attribute unset
@@ -3168,6 +3329,8 @@ PASS html/dom/reflection-misc.html :: script.className (<script class>): IDL set
 PASS html/dom/reflection-misc.html :: script.className (<script class>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-misc.html :: script.autofocus: IDL set to true
 PASS html/dom/reflection-misc.html :: script.hidden: IDL set to true
+PASS html/dom/reflection-misc.html :: script.src: typeof IDL attribute
+PASS html/dom/reflection-misc.html :: script.src: IDL get with DOM attribute unset
 PASS html/dom/reflection-misc.html :: script.noModule: IDL set to true
 PASS html/dom/reflection-misc.html :: script.defer: IDL set to true
 PASS html/dom/reflection-misc.html :: noscript.className (<noscript class>): typeof IDL attribute
@@ -4824,6 +4987,8 @@ PASS html/dom/reflection-text.html :: a.className (<a class>): IDL set to object
 PASS html/dom/reflection-text.html :: a.className (<a class>): IDL set to object "test-valueOf"
 PASS html/dom/reflection-text.html :: a.autofocus: IDL set to true
 PASS html/dom/reflection-text.html :: a.hidden: IDL set to true
+PASS html/dom/reflection-text.html :: a.href: typeof IDL attribute
+PASS html/dom/reflection-text.html :: a.href: IDL get with DOM attribute unset
 PASS html/dom/reflection-text.html :: em.className (<em class>): typeof IDL attribute
 PASS html/dom/reflection-text.html :: em.className (<em class>): IDL get with DOM attribute unset
 PASS html/dom/reflection-text.html :: em.className (<em class>): setAttribute() to ""
