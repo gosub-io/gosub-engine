@@ -218,8 +218,6 @@ fn is_connected<C: HasDocument>(doc: &C::Document, id: NodeId) -> bool {
     let mut current = id;
     loop {
         match doc.parent(current) {
-            // An ordinary template holds its own contents as its children.
-            Some(parent) if doc.template_contents(parent) == Some(parent) => return false,
             Some(parent) => current = parent,
             None => match doc.shadow_host(current) {
                 Some(host) => current = host,

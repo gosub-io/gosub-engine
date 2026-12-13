@@ -1,13 +1,13 @@
 //! Native classes: a function template per class and realm, instances wrapping a cppgc
 //! object that holds the Rust data.
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 use std::ffi::{c_void, CStr};
 use std::rc::Rc;
 
 use gosub_js::{
     class_info, Class, ClassInfo, Constant, Constructor, ErrorKind, IndexedProps, Intrinsic, JsResult, Member,
-    NamedProps, Namespace, Scope, Trace,
+    NamedProps, Namespace, Scope, Trace, Upcast,
 };
 use v8::cppgc::{GarbageCollected, Visitor};
 use v8::{Local, PropertyAttribute};
@@ -26,8 +26,8 @@ const MAX_DEPTH: usize = 64;
 /// A class as set up in one realm.
 pub(crate) struct ClassEntry {
     template: v8::Global<v8::FunctionTemplate>,
-    /// The ids of the class and its ancestors, root first: the class is at its depth.
-    chain: Box<[TypeId]>,
+    /// The class and its ancestors, root first: the class is at its depth.
+    chain: Box<[Link]>,
     /// The data of its interceptors. Read by them for as long as the realm lives.
     props: Box<Props>,
     /// The data of its native constructor, if it has one: read through the function's data,
@@ -43,14 +43,36 @@ pub(crate) struct Props {
     pub(crate) unforgeable: Box<[&'static str]>,
 }
 
+/// One class of a chain.
+#[derive(Clone, Copy)]
+struct Link {
+    class: TypeId,
+    /// From this class's data to its parent's, where the two differ.
+    upcast: Option<Upcast>,
+    /// How many classes from the root down to this one carry other data than their parent.
+    changes: u32,
+}
+
 /// What every wrapped object holds first, whatever its data: `unwrap` reads it before it
 /// knows the data's type.
 #[repr(C)]
 struct Head {
     /// The chain of the object's class, in its [`ClassEntry`]. The entry lives as long as
     /// the realm, and so as long as any object made in it can be reached.
-    chain: *const [TypeId],
+    chain: *const [Link],
     data: TypeId,
+    /// The data, as `dyn Any`: for `unwrap` to start an upcast from.
+    data_of: unsafe fn(*const Gc<()>) -> *const dyn Any,
+}
+
+/// [`Head::data_of`] for data of type `T`.
+///
+/// # Safety
+///
+/// `gc` points to a live `Gc<T>`.
+unsafe fn data_of<T: 'static>(gc: *const Gc<()>) -> *const dyn Any {
+    // SAFETY: the caller's
+    unsafe { &raw const (*gc.cast::<Gc<T>>()).data }
 }
 
 /// The cppgc object behind an instance. Aligned to 16, cppgc's largest alignment, so the
@@ -83,26 +105,36 @@ fn entry(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, depth: usize) -> JsResult<Rc
         return Err(s.throw_error(ErrorKind::TypeError, &format!("class {}: its parents loop", info.name)));
     }
 
+    let mut upcast = None;
     let parent = match info.parent {
         Some(parent) => {
             let parent = parent();
-            // `unwrap` hands out the data of a subclass instance as the class's own
+            // `unwrap` hands out the data of a subclass instance as the class's own, or the
+            // part of it the class's `UPCAST` reaches
             if parent.data != info.data {
-                let message = format!("class {} carries other data than its parent {}", info.name, parent.name);
-                return Err(s.throw_error(ErrorKind::TypeError, &message));
+                let Some(info_upcast) = info.upcast else {
+                    let message = format!("class {} carries other data than its parent {}", info.name, parent.name);
+                    return Err(s.throw_error(ErrorKind::TypeError, &message));
+                };
+                upcast = Some(info_upcast);
             }
             Some(entry(s, &parent, depth + 1)?)
         }
         None => None,
     };
 
-    let entry = Rc::new(build(s, info, parent.as_deref())?);
+    let entry = Rc::new(build(s, info, upcast, parent.as_deref())?);
     state.classes.borrow_mut().insert(info.id, Rc::clone(&entry));
 
     Ok(entry)
 }
 
-fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>) -> JsResult<ClassEntry> {
+fn build(
+    s: &mut V8Scope<'_>,
+    info: &ClassInfo<V8>,
+    upcast: Option<Upcast>,
+    parent: Option<&ClassEntry>,
+) -> JsResult<ClassEntry> {
     let name = s.key(info.name)?;
     let mut constructor = None;
     let template = match info.constructor {
@@ -207,7 +239,12 @@ fn build(s: &mut V8Scope<'_>, info: &ClassInfo<V8>, parent: Option<&ClassEntry>)
     }
 
     let mut chain = parent.map(|parent| parent.chain.to_vec()).unwrap_or_default();
-    chain.push(info.id);
+    let changes = chain.last().map_or(0, |parent| parent.changes) + u32::from(upcast.is_some());
+    chain.push(Link {
+        class: info.id,
+        upcast,
+        changes,
+    });
 
     Ok(ClassEntry {
         template: v8::Global::new(s.pin(), template),
@@ -367,19 +404,20 @@ pub(crate) fn new_instance<'s, C: Class<V8>>(s: &mut V8Scope<'s>, data: C::Data)
     let object = s.check(object)?;
     wrap(s, object, &*entry.chain, data);
 
-    take_new_target_prototype(s, object, entry.chain.last().copied())?;
+    take_new_target_prototype(s, object, entry.chain.last().map(|link| link.class))?;
     Ok(object)
 }
 
 /// Puts `data` in the realm's cppgc heap and wraps it into `object`. `chain` lives as long
 /// as the realm.
-fn wrap<T: Trace<V8> + 'static>(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, chain: *const [TypeId], data: T) {
+fn wrap<T: Trace<V8> + 'static>(s: &mut V8Scope<'_>, object: Local<'_, v8::Object>, chain: *const [Link], data: T) {
     // nothing fails from here on, so every slot marked goes into the object
     data.trace(&mut V8Tracer(Pass::Mark(s.state().id)));
     let gc = Gc {
         head: Head {
             chain,
             data: TypeId::of::<T>(),
+            data_of: data_of::<T>,
         },
         data,
     };
@@ -497,18 +535,31 @@ pub(crate) fn unwrap<'s, C: Class<V8>>(s: &mut V8Scope<'s>, object: Local<'s, v8
     let gc = gc_of(s, object)?;
     // SAFETY: a `Gc<_>` alive while `object` is; only the head is read
     let head = unsafe { &(*gc).head };
-    if head.data != TypeId::of::<C::Data>() {
-        return None;
-    }
     // SAFETY: the chain is in the realm's class entry, which outlives the object
     let chain = unsafe { &*head.chain };
-    if chain.get(depth) != Some(&TypeId::of::<C>()) {
+    if chain.get(depth).map(|link| link.class) != Some(TypeId::of::<C>()) {
         return None;
     }
 
-    // SAFETY: the head says `C::Data`. The object is held by a handle of `'s`, and cppgc
-    // does not move what it allocated, so the data stays where it is for `'s`.
-    Some(unsafe { &(*gc.cast::<Gc<C::Data>>()).data })
+    // no class below `C` carries other data: the object's data is `C`'s
+    let own = chain.last()?;
+    if own.changes == chain[depth].changes {
+        if head.data != TypeId::of::<C::Data>() {
+            return None;
+        }
+        // SAFETY: the head says `C::Data`. The object is held by a handle of `'s`, and
+        // cppgc does not move what it allocated, so the data stays where it is for `'s`.
+        return Some(unsafe { &(*gc.cast::<Gc<C::Data>>()).data });
+    }
+    // SAFETY: `data_of` is the one `wrap` made for the type it wrapped; the data stays
+    // where it is for `'s`, as above
+    let mut data: &'s dyn Any = unsafe { &*(head.data_of)(gc) };
+    // up from the object's own class to `C`, through the classes whose data holds their
+    // parent's
+    for upcast in chain[depth + 1..].iter().rev().filter_map(|link| link.upcast) {
+        data = upcast(data)?;
+    }
+    data.downcast_ref::<C::Data>()
 }
 
 pub(crate) fn constructor<'s, C: Class<V8>>(s: &mut V8Scope<'s>) -> JsResult<Local<'s, v8::Function>> {
@@ -520,7 +571,7 @@ pub(crate) fn constructor<'s, C: Class<V8>>(s: &mut V8Scope<'s>) -> JsResult<Loc
 
 /// The chain of a namespace object: it is an instance of no class, so `unwrap` never
 /// matches it.
-const NO_CLASS: &[TypeId] = &[];
+const NO_CLASS: &[Link] = &[];
 
 /// WebIDL's "create a namespace object": an ordinary object with the members as own
 /// properties and the namespace's name as its tag, wrapping `data`. The realm keeps it.
