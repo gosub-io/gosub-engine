@@ -10,6 +10,7 @@ use gosub_html5::parser::{Html5Parser, Html5ParserOptions};
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document;
 use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,4 +250,15 @@ fn attribute_edits_keep_the_list_order() {
     doc.remove_attribute(element, "b");
     doc.set_attribute(element, "d", "5");
     assert_eq!(doc.write_from_node(element), "<p a=\"4\" c=\"3\" d=\"5\"></p>");
+}
+
+/// HTML output is text, so a lone surrogate in a name is written as U+FFFD, as one in a value
+/// is. Two names can then read the same; a reparse keeps the first (13.2.5.33).
+#[test]
+fn a_lone_surrogate_name_is_written_as_its_text() {
+    let (mut doc, element, text) = element_with_text("p", Some(HTML_NAMESPACE), "");
+    doc.detach(text);
+    doc.set_attribute(element, &DomString::from_utf16(&[0x61, 0xD800]), "1");
+    doc.set_attribute(element, &DomString::from_utf16(&[0x61, 0xDC00]), "2");
+    assert_eq!(doc.write_from_node(element), "<p a\u{fffd}=\"1\" a\u{fffd}=\"2\"></p>");
 }

@@ -9,7 +9,7 @@
 
 use gosub_html5::document::attributes;
 use gosub_html5::document::document_impl::DocumentImpl;
-use gosub_html5::document::mutation::{self, MutationError, Probe};
+use gosub_html5::document::mutation::{self, MutationError};
 use gosub_html5::document::query::{self, Collection};
 use gosub_html5::document::token_list;
 use gosub_html5::node::HTML_NAMESPACE;
@@ -70,17 +70,17 @@ pub trait DomTree {
     fn set_character_data(&mut self, id: NodeId, data: DomString);
 
     /// The value of element `id`'s attribute `name` (DOM 4.9 "getAttribute": the name is
-    /// lower-cased for an HTML element).
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString>;
+    /// lower-cased for an HTML element). Names compare by code units.
+    fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString>;
     /// Element `id`'s attribute names, in order.
-    fn attribute_names(&self, id: NodeId) -> Vec<String>;
+    fn attribute_names(&self, id: NodeId) -> Vec<DomString>;
     fn has_attributes(&self, id: NodeId) -> bool;
     /// "setAttribute"; refused for a name that is not a valid attribute local name.
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError>;
+    fn set_attribute(&mut self, id: NodeId, name: &DomString, value: DomString) -> Result<(), MutationError>;
     /// "removeAttribute".
-    fn remove_attribute(&mut self, id: NodeId, name: &str);
+    fn remove_attribute(&mut self, id: NodeId, name: &DomString);
     /// "toggleAttribute": whether the attribute is there afterwards.
-    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError>;
+    fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError>;
     /// The elements below `root` that match `selectors`, in tree order (DOM 4.2.6); a
     /// `SyntaxError` for a string that is not a selector list.
     fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError>;
@@ -332,11 +332,11 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         }
     }
 
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString> {
+    fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString> {
         attributes::get_attribute::<C>(self, id, name)
     }
 
-    fn attribute_names(&self, id: NodeId) -> Vec<String> {
+    fn attribute_names(&self, id: NodeId) -> Vec<DomString> {
         attributes::attribute_names::<C>(self, id)
     }
 
@@ -344,15 +344,15 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::attributes(self, id).is_some_and(|attributes| !attributes.is_empty())
     }
 
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError> {
+    fn set_attribute(&mut self, id: NodeId, name: &DomString, value: DomString) -> Result<(), MutationError> {
         attributes::set_attribute::<C>(self, id, name, value)
     }
 
-    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+    fn remove_attribute(&mut self, id: NodeId, name: &DomString) {
         attributes::remove_attribute::<C>(self, id, name);
     }
 
-    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
+    fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError> {
         attributes::toggle_attribute::<C>(self, id, name, force)
     }
 

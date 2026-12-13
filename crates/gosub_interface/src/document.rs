@@ -1,7 +1,7 @@
 use crate::config::HasCssSystem;
 use crate::css3::CssSystem;
 use crate::node::{NodeType, QuirksMode, ShadowRootInit};
-use gosub_shared::attributes::Attributes;
+use gosub_shared::attributes::{AttributeName, Attributes};
 use gosub_shared::byte_stream::Location;
 use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
@@ -109,8 +109,9 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// The value's text, with a lone surrogate as U+FFFD; `attributes` has the value itself.
     fn attribute(&self, id: NodeId, name: &str) -> Option<&str>;
     fn attributes(&self, id: NodeId) -> Option<&Attributes>;
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<DomString>);
-    fn remove_attribute(&mut self, id: NodeId, name: &str);
+    /// `name` is text or a `DomString`; one with a lone surrogate is kept as it is.
+    fn set_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, value: impl Into<DomString>);
+    fn remove_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N);
 
     /// Whether the `<option>` `id` is selected: its selectedness, which starts as its `selected`
     /// attribute and then follows the changes the spec names. False for anything else.

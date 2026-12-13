@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
-use gosub_html5::document::mutation::{MutationError, Probe};
+use gosub_html5::document::mutation::MutationError;
 use gosub_html5::document::query::Collection;
 use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
@@ -623,22 +623,22 @@ impl gosub_js_dom::DomTree for Counting {
     fn replace_all_with_text(&mut self, parent: NodeId, data: DomString) {
         self.inner_mut().replace_all_with_text(parent, data);
     }
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString> {
+    fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString> {
         self.inner().get_attribute(id, name)
     }
-    fn attribute_names(&self, id: NodeId) -> Vec<String> {
+    fn attribute_names(&self, id: NodeId) -> Vec<DomString> {
         self.inner().attribute_names(id)
     }
     fn has_attributes(&self, id: NodeId) -> bool {
         self.inner().has_attributes(id)
     }
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError> {
+    fn set_attribute(&mut self, id: NodeId, name: &DomString, value: DomString) -> Result<(), MutationError> {
         self.inner_mut().set_attribute(id, name, value)
     }
-    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+    fn remove_attribute(&mut self, id: NodeId, name: &DomString) {
         self.inner_mut().remove_attribute(id, name);
     }
-    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
+    fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError> {
         self.inner_mut().toggle_attribute(id, name, force)
     }
     fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
@@ -1280,15 +1280,25 @@ fn a_bad_token_throws_before_anything_changes() {
 }
 
 #[test]
-fn a_name_that_is_not_text_matches_nothing_stored() {
+fn an_attribute_name_keeps_its_lone_surrogates() {
+    // a lone surrogate names its own attribute, not the U+FFFD one
     check(
-        "<body><div id=d data-\u{fffd}=v></div></body>",
+        "<body><div id=d data-\u{fffd}=v></div><svg id=s></svg></body>",
         &[
             "const d = document.getElementById('d'); \
              d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
             "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd')",
             "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
-            "d.toggleAttribute('data-\\ud800') === true && d.getAttributeNames().join() === 'id,data-\\ufffd' && d.getAttribute('data-\\ufffd') === 'v'",
+            "(d.setAttribute('a\\ud800', 'x'), d.getAttribute('a\\ud800') === 'x' && d.hasAttribute('a\\ud800') && !d.hasAttribute('a\\ufffd'))",
+            "const names = d.getAttributeNames(); \
+             names.length === 3 && names[2] === 'a\\ud800'",
+            "(d.setAttribute('A\\ud800', 'y'), d.getAttribute('a\\ud800') === 'y' && d.getAttributeNames().length === 3)",
+            "d.toggleAttribute('b\\udc00') === true && d.getAttribute('b\\udc00') === '' && d.getAttributeNames()[3] === 'b\\udc00'",
+            "d.toggleAttribute('B\\udc00') === false && !d.hasAttribute('b\\udc00')",
+            "(d.removeAttribute('a\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd')",
+            "(d.setAttribute('c\\ud800', '1'), d.cloneNode(false).getAttribute('c\\ud800') === '1')",
+            "const svg = document.getElementById('s'); \
+             (svg.setAttribute('V\\ud800', '1'), svg.getAttributeNames()[1] === 'V\\ud800' && svg.getAttribute('v\\ud800') === null)",
         ],
     );
 }

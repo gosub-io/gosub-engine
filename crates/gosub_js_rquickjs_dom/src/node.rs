@@ -196,14 +196,14 @@ impl GosubNode {
     pub fn set_attribute(&self, name: String, value: String) {
         self.doc
             .borrow_mut()
-            .set_attribute(self.id, &name.cow_to_ascii_lowercase(), value.as_str());
+            .set_attribute(self.id, &*name.cow_to_ascii_lowercase(), value.as_str());
         crate::style_cache::invalidate();
     }
 
     pub fn remove_attribute(&self, name: String) {
         self.doc
             .borrow_mut()
-            .remove_attribute(self.id, &name.cow_to_ascii_lowercase());
+            .remove_attribute(self.id, &*name.cow_to_ascii_lowercase());
         crate::style_cache::invalidate();
     }
 

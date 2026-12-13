@@ -178,14 +178,26 @@ impl DomString {
     /// The pieces between runs of ASCII whitespace, none of them empty. ASCII never occurs
     /// inside a WTF-8 sequence, so splitting the bytes keeps every lone surrogate whole.
     pub fn split_ascii_whitespace(&self) -> impl Iterator<Item = DomString> + '_ {
-        let bytes = match &self.0 {
-            Repr::Text(text) => text.as_bytes(),
-            Repr::Wtf8(wtf8) => &wtf8.bytes,
-        };
-        bytes
+        self.as_wtf8()
             .split(u8::is_ascii_whitespace)
             .filter(|piece| !piece.is_empty())
             .map(|piece| DomString::from_wtf8(piece.to_vec()))
+    }
+
+    /// The WTF-8 bytes. Each code unit sequence has one encoding, so two strings have the
+    /// same bytes exactly when they have the same code units, and text without a lone
+    /// surrogate has its UTF-8 bytes: a key to hash and compare by code units.
+    pub fn as_wtf8(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Text(text) => text.as_bytes(),
+            Repr::Wtf8(wtf8) => &wtf8.bytes,
+        }
+    }
+
+    /// The string with its ASCII upper case letters in lower case; lone surrogates are kept.
+    #[must_use]
+    pub fn to_ascii_lowercase(&self) -> DomString {
+        DomString::from_wtf8(self.as_wtf8().to_ascii_lowercase())
     }
 
     /// The string these WTF-8 bytes encode.
@@ -350,6 +362,22 @@ mod tests {
         assert_eq!(format!("{text:?}"), format!("{:?}", "'\n\\"));
         let lone = DomString::from_utf16(&[0x27, 0x0A, 0x5C, 0xD800]);
         assert_eq!(format!("{lone:?}"), r#""'\n\\\u{d800}""#);
+    }
+
+    #[test]
+    fn lower_casing_keeps_lone_surrogates() {
+        let mixed = DomString::from_utf16(&[0x41, 0xD800, 0x62, 0xC9]);
+        assert_eq!(mixed.to_ascii_lowercase().to_utf16(), [0x61, 0xD800, 0x62, 0xC9]);
+        assert_eq!(DomString::from("AbC").to_ascii_lowercase(), "abc");
+    }
+
+    #[test]
+    fn the_wtf8_bytes_tell_code_units_apart() {
+        let lone = DomString::from_utf16(&[0xD800]);
+        let replaced = DomString::from("\u{fffd}");
+        assert_ne!(lone.as_wtf8(), replaced.as_wtf8());
+        assert_eq!(replaced.as_wtf8(), "\u{fffd}".as_bytes());
+        assert_eq!(lone.as_wtf8(), DomString::from_utf16(&[0xD800]).as_wtf8());
     }
 
     #[test]

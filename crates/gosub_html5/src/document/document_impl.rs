@@ -1,7 +1,7 @@
 use core::fmt::Debug;
 use gosub_interface::css3::CssSystem;
 use gosub_interface::document::{AttachError, Document, DocumentType, PendingStylesheet};
-use gosub_shared::attributes::Attributes;
+use gosub_shared::attributes::{AttributeName, Attributes};
 use indexmap::map::Entry;
 use indexmap::IndexMap;
 use std::fmt;
@@ -253,32 +253,26 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         }
     }
 
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<DomString>) {
+    fn set_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, value: impl Into<DomString>) {
         self.changed();
-        let had = self.attribute(id, name).is_some();
+        let had = self.attributes(id).is_some_and(|a| a.contains_key(name));
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
-                e.add_attribute(name, value);
+                e.add_attribute(name.to_dom_string(), value);
             }
         }
-        if name == "id" {
-            self.refresh_named_id(id);
-        }
-        self.selectedness_attribute_changed(id, name, had, true);
+        self.attribute_changed(id, name, had, true);
     }
 
-    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+    fn remove_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N) {
         self.changed();
-        let had = self.attribute(id, name).is_some();
+        let had = self.attributes(id).is_some_and(|a| a.contains_key(name));
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.remove_attribute(name);
             }
         }
-        if name == "id" {
-            self.refresh_named_id(id);
-        }
-        self.selectedness_attribute_changed(id, name, had, false);
+        self.attribute_changed(id, name, had, false);
     }
 
     fn is_option_selected(&self, id: NodeId) -> bool {
@@ -798,6 +792,19 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 }
             }
         }
+    }
+
+    /// What follows a write of attribute `name` on `id`: the id index and selectedness. `old`
+    /// and `new` say whether `name` was there before and is now.
+    fn attribute_changed<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, old: bool, new: bool) {
+        // the names these steps follow are text, so a name with a lone surrogate is none of them
+        let Some(name) = name.as_text() else {
+            return;
+        };
+        if name == "id" {
+            self.refresh_named_id(id);
+        }
+        self.selectedness_attribute_changed(id, name, old, new);
     }
 
     /// The option, optgroup and select attribute change steps
@@ -1957,6 +1964,44 @@ mod tests {
         }
     }
 
+    /// The id index and selectedness follow `id` and `selected`, given as text or as a
+    /// `DomString`; a name with a lone surrogate after them is another attribute.
+    #[test]
+    fn a_name_with_a_lone_surrogate_is_not_id_or_selected() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let select = element(&mut doc, "select", root);
+        let a = element(&mut doc, "option", select);
+        let b = element(&mut doc, "option", select);
+        let id_lone = DomString::from_utf16(&[0x69, 0x64, 0xD800]);
+        let selected_lone = DomString::from_utf16(&[0x73, 0x65, 0x6C, 0x65, 0x63, 0x74, 0x65, 0x64, 0xD800]);
+
+        doc.set_attribute(b, "id", "x");
+        doc.set_attribute(b, &id_lone, "y");
+        assert_eq!(doc.node_by_named_id("x"), Some(b));
+        assert_eq!(doc.node_by_named_id("y"), None);
+        doc.remove_attribute(b, &id_lone);
+        assert_eq!(doc.node_by_named_id("x"), Some(b));
+        doc.set_attribute(b, &DomString::from("id"), "z");
+        assert_eq!(doc.node_by_named_id("x"), None);
+        assert_eq!(doc.node_by_named_id("z"), Some(b));
+        doc.remove_attribute(b, &DomString::from("id"));
+        assert_eq!(doc.node_by_named_id("z"), None);
+
+        let selected = |doc: &DocumentImpl<Config>| {
+            snapshot(doc, &InteractionState::default()).selected_option::<Config>(doc, select)
+        };
+        assert_eq!(selected(&doc), Some(a));
+        doc.set_attribute(b, &selected_lone, "");
+        assert!(!doc.is_option_selected(b));
+        assert_eq!(selected(&doc), Some(a));
+        doc.set_attribute(b, &DomString::from("selected"), "");
+        assert!(doc.is_option_selected(b));
+        assert_eq!(selected(&doc), Some(b));
+        doc.remove_attribute(b, &DomString::from("selected"));
+        assert!(!doc.is_option_selected(b));
+    }
+
     #[test]
     fn an_option_in_a_nested_optgroup_is_not_an_option() {
         // The parser never nests optgroups; the DOM can.
@@ -2975,18 +3020,16 @@ mod tests {
                 continue;
             }
             let mut strings = Walk::new();
-            for (name, _) in attrs.iter() {
+            for (name, value) in attrs.iter_dom() {
                 name.heap_size(&mut strings);
-                if let Some(value) = attrs.get_dom(name) {
-                    value.heap_size(&mut strings);
-                }
+                value.heap_size(&mut strings);
             }
             let strings = strings.owned();
             let mut walk = Walk::new();
             attrs.heap_size(&mut walk);
             lists.push((attrs.len(), walk.owned() - strings));
         }
-        let entry = size_of::<(String, DomString)>();
+        let entry = size_of::<(DomString, DomString)>();
         assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
     }
 
