@@ -5268,7 +5268,7 @@ mod tests {
         // the target 106 px lower
         const WITH_TEXTAREA: &str = r#"<textarea style="display:block;width:300px;height:100px;margin:0">a</textarea><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:3000px"></div>"#;
         // the target 20 px lower, and a second one, `u`; Tab focuses the link
-        const WITH_LINK: &str = r##"<a href="#t" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0">x</h2><div style="height:1000px"></div><h2 id="u" style="margin:0">y</h2><div style="height:3000px"></div>"##;
+        const WITH_LINK: &str = r##"<a href="#t" style="display:block;height:20px;margin:0">go</a><div style="height:1000px"></div><h2 id="t" style="margin:0;height:33px">x</h2><div style="height:1000px"></div><h2 id="u" style="margin:0;height:33px">y</h2><div style="height:3000px"></div>"##;
         let wheel = TabCommand::MouseScroll {
             delta_x: 0.0,
             delta_y: 120.0,
