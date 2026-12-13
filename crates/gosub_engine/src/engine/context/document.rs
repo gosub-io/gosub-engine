@@ -167,6 +167,8 @@ pub(super) struct PageFacts {
     pub select_open: bool,
     /// There is content to render, or tiles to add for where the page is scrolled to.
     pub needs_render: bool,
+    /// What it rendered is still there (see [`DocumentState::has_render`]).
+    pub has_render: bool,
     /// The content damage moves boxes: an internal page falling back here goes back to its
     /// renderer for it.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -1037,6 +1039,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             drag_cursor: self.input.drag_cursor(),
             select_open: doc.is_some_and(|doc| self.interaction.open_select_in::<C>(doc).is_some()),
             needs_render: !self.damage.is_none() || self.raster_dirty,
+            has_render: self.has_render(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             needs_geometry: self.damage.level().needs_geometry(),
         }

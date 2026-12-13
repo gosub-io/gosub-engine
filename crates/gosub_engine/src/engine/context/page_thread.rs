@@ -22,6 +22,9 @@ pub(super) struct PageReply<C: RenderConfiguration> {
     pub then: Then<C>,
 }
 
+/// An install the thread refused, and the document half when it was not dropped with the task.
+pub(super) type Refused<C> = (ScriptError, Option<Box<DocumentState<C>>>);
+
 /// What the script thread keeps of the page between tasks.
 struct Resident<C: RenderConfiguration> {
     page: DocumentState<C>,
@@ -49,20 +52,30 @@ impl<C: RenderConfiguration> PageThread<C> {
     /// of the page's scene epoch already: only a later render's comes back.
     ///
     /// One document half per thread: a thread that holds one keeps it, and the handle of the
-    /// second finds the thread gone.
-    pub fn install(thread: Arc<ScriptThread>, page: DocumentState<C>) -> Result<Self, ScriptError> {
+    /// second finds the thread gone. A thread that refuses the task at once (it has ended)
+    /// gives `page` back with the error: a refused task is dropped unrun.
+    pub fn install(thread: Arc<ScriptThread>, page: Box<DocumentState<C>>) -> Result<Self, Refused<C>> {
         let (sender, replies) = mpsc::unbounded_channel();
         let sent_epoch = page.scene_epoch;
-        thread.run_task(Box::new(move |slot| {
+        // shared with the task until it runs, so a refused task does not take the page with it
+        let moving = Arc::new(parking_lot::Mutex::new(Some(page)));
+        let carried = Arc::clone(&moving);
+        let queued = thread.run_task(Box::new(move |slot| {
+            let Some(page) = carried.lock().take() else {
+                return;
+            };
             if slot.is_some() {
                 return;
             }
             *slot = Some(Box::new(Resident {
-                page,
+                page: *page,
                 sent_epoch,
                 replies: sender,
             }));
-        }))?;
+        }));
+        if let Err(error) = queued {
+            return Err((error, moving.lock().take()));
+        }
         Ok(Self {
             thread,
             replies,
@@ -237,8 +250,10 @@ mod tests {
         doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
         doc.url = Some(url::Url::parse("http://test.local/").unwrap_or_else(|_| unreachable!()));
         ctx.set_document(Arc::new(doc), None);
-        let page = ctx.page.take().unwrap_or_else(|| unreachable!());
-        (ctx, page)
+        let Some(crate::engine::context::PageHandle::Here(page)) = ctx.page.take() else {
+            unreachable!()
+        };
+        (ctx, *page)
     }
 
     fn origin() -> ScriptOrigin {
@@ -252,7 +267,7 @@ mod tests {
     async fn a_posted_task_runs_on_the_script_thread_in_turn_with_scripts() {
         let f = fixture();
         let (mut ctx, page) = context_and_page("<p>x</p>");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
 
         let (first, second) = (Arc::clone(&f.seen), Arc::clone(&f.seen));
         handle
@@ -282,7 +297,7 @@ mod tests {
     async fn a_reply_carries_the_facts_and_a_new_frame() {
         let f = fixture();
         let (mut ctx, page) = context_and_page("<p>x</p>");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
 
         handle.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
         handle
@@ -322,7 +337,7 @@ mod tests {
         );
         let marker = Arc::downgrade(&f.marker);
         drop(f.marker);
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
         f.thread
             .submit("1".to_owned(), origin(), Box::new(|_| {}))
             .unwrap_or_else(|_| unreachable!());
@@ -356,7 +371,7 @@ mod tests {
     async fn replies_are_taken_as_they_come_in() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         handle
@@ -388,7 +403,7 @@ mod tests {
     async fn a_dropped_settle_keeps_what_it_took() {
         let f = fixture();
         let (mut ctx, page) = context_and_page("<p>x</p>");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         handle
@@ -419,7 +434,7 @@ mod tests {
         let (_ctx, mut page) = context_and_page("<p>x</p>");
         page.rebuild_pipeline_cache_if_needed();
         assert_ne!(page.scene_epoch, 0, "rendered");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
 
         handle.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
         let replies = within(handle.settle()).await.unwrap_or_else(|_| unreachable!());
@@ -434,8 +449,8 @@ mod tests {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
         let (_other_ctx, other) = context_and_page("<p>y</p>");
-        let mut first = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
-        let mut second = PageThread::install(Arc::clone(&f.thread), other).unwrap_or_else(|_| unreachable!());
+        let mut first = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
+        let mut second = PageThread::install(Arc::clone(&f.thread), Box::new(other)).unwrap_or_else(|_| unreachable!());
 
         first.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
         let replies = within(first.settle()).await.unwrap_or_else(|_| unreachable!());
@@ -454,7 +469,7 @@ mod tests {
     async fn a_panicking_task_leaves_the_thread_gone() {
         let f = fixture();
         let (_ctx, page) = context_and_page("<p>x</p>");
-        let mut handle = PageThread::install(Arc::clone(&f.thread), page).unwrap_or_else(|_| unreachable!());
+        let mut handle = PageThread::install(Arc::clone(&f.thread), Box::new(page)).unwrap_or_else(|_| unreachable!());
         let (release, held) = std::sync::mpsc::channel::<()>();
 
         // held until all three are queued, so none is posted to a thread already gone
