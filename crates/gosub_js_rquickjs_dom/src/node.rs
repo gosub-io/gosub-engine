@@ -196,7 +196,7 @@ impl GosubNode {
     pub fn set_attribute(&self, name: String, value: String) {
         self.doc
             .borrow_mut()
-            .set_attribute(self.id, &name.cow_to_ascii_lowercase(), &value);
+            .set_attribute(self.id, &name.cow_to_ascii_lowercase(), value.as_str());
         crate::style_cache::invalidate();
     }
 
@@ -221,7 +221,7 @@ impl GosubNode {
             Some(ns) => {
                 self.doc
                     .borrow_mut()
-                    .set_attribute(self.id, &Self::ns_key(&ns, &name), &value);
+                    .set_attribute(self.id, &Self::ns_key(&ns, &name), value.as_str());
                 crate::style_cache::invalidate();
             }
         }
@@ -333,7 +333,7 @@ impl GosubNode {
             doc.detach(child);
         }
         if !value.is_empty() {
-            let text = doc.create_text(&value, Location::default());
+            let text = doc.create_text(value.as_str(), Location::default());
             // A new text node under a live node: nothing to refuse, and a setter has no way to
             // report it anyway.
             let _ = doc.attach(text, self.id, None);

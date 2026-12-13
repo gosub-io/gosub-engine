@@ -32,11 +32,11 @@ use std::pin::Pin;
 
 use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
-use crate::dom_string::DomString;
 use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
 use crate::gc::{ResolverRoot, Root, Traced, Tracer};
 use crate::namespace::Namespace;
 use crate::native::{NativeFn, RawArgs};
+use crate::DomString;
 
 /// A JavaScript engine, as a family of types. Implemented by a marker type per engine
 /// (`gosub_js_v8::V8`); bindings are generic over it.

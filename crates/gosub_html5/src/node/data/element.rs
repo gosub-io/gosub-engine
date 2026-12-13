@@ -4,6 +4,7 @@ use crate::node::elements::{
 use crate::node::{HTML_NAMESPACE, MATHML_NAMESPACE, SVG_NAMESPACE};
 use core::fmt::{Debug, Formatter};
 use gosub_shared::attributes::Attributes;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use gosub_shared::position_index::{PositionIndex, INDEX_FROM};
 use std::borrow::Cow;
@@ -213,10 +214,7 @@ impl Debug for ElementData {
 
 impl ElementData {
     pub(crate) fn new(name: &str, namespace: Option<&str>, attributes: Attributes) -> Self {
-        let class_list = attributes
-            .get("class")
-            .map(|value| ClassListImpl::from(value.as_str()))
-            .unwrap_or_default();
+        let class_list = attributes.get("class").map(ClassListImpl::from).unwrap_or_default();
         Self {
             name: name.into(),
             namespace: Some(static_namespace(namespace.unwrap_or(HTML_NAMESPACE))),
@@ -246,7 +244,7 @@ impl ElementData {
         &self.class_list
     }
 
-    pub fn attribute(&self, name: &str) -> Option<&String> {
+    pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes.get(name)
     }
 
@@ -254,11 +252,12 @@ impl ElementData {
         &self.attributes
     }
 
-    pub fn add_attribute(&mut self, name: &str, value: &str) {
-        self.attributes.insert(name.into(), value.into());
+    pub fn add_attribute(&mut self, name: &str, value: impl Into<DomString>) {
+        let value = value.into();
         if name == "class" {
-            self.class_list = ClassListImpl::from(value);
+            self.class_list = ClassListImpl::from(value.lossy());
         }
+        self.attributes.insert(name.into(), value);
     }
 
     pub fn remove_attribute(&mut self, name: &str) {
@@ -401,7 +400,7 @@ mod tests {
     fn element(class: Option<&str>) -> ElementData {
         let mut attributes = Attributes::new();
         if let Some(class) = class {
-            attributes.insert("class".into(), class.into());
+            attributes.insert("class".into(), class);
         }
         ElementData::new("div", None, attributes)
     }
@@ -411,7 +410,7 @@ mod tests {
     }
 
     fn class_attr(e: &ElementData) -> Option<&str> {
-        e.attribute("class").map(String::as_str)
+        e.attribute("class")
     }
 
     /// The parser's namespaces are borrowed, any other is kept as given; both compare by value.

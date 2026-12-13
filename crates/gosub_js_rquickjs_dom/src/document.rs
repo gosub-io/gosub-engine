@@ -52,7 +52,7 @@ impl GosubDocument {
     }
 
     pub fn create_text_node<'js>(&self, ctx: Ctx<'js>, data: String) -> Result<Value<'js>> {
-        let id = self.doc.borrow_mut().create_text(&data, Location::default());
+        let id = self.doc.borrow_mut().create_text(data.as_str(), Location::default());
         crate::style_cache::invalidate();
         wrap(&ctx, &self.doc, id)
     }

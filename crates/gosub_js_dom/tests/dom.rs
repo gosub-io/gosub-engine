@@ -16,7 +16,7 @@ use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::NodeType;
-use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js::{Caught, DomString, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
 use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
 use gosub_js_dom::DocHandle;
 use gosub_js_v8::V8;
@@ -341,6 +341,24 @@ fn get_element_by_id_finds_the_first_in_tree_order() {
 }
 
 #[test]
+fn get_element_by_id_finds_an_id_with_a_lone_surrogate() {
+    check(
+        "<body><div id=d></div><p id='i\u{fffd}'></p></body>",
+        &[
+            "const d = document.getElementById('d'), p = document.getElementById('i\\ufffd'); \
+             p !== null && (d.id = 'i\\ud800', document.getElementById(d.id) === d)",
+            "document.getElementById('i\\ud800') === d",
+            "document.getElementById('i\\ufffd') === p",
+            "(d.setAttribute('id', '\\udc00'), document.getElementById('\\udc00') === d)",
+            "document.getElementById('i\\ud800') === null",
+            "(d.removeAttribute('id'), document.getElementById('\\udc00') === null)",
+            "(d.id = '\\ud800', d.remove(), document.getElementById('\\ud800') === null)",
+            "(document.body.appendChild(d), document.getElementById('\\ud800') === d)",
+        ],
+    );
+}
+
+#[test]
 fn a_member_on_the_wrong_receiver_throws() {
     check(
         PAGE,
@@ -569,16 +587,16 @@ impl gosub_js_dom::DomTree for Counting {
     fn namespace(&self, id: NodeId) -> Option<&str> {
         self.inner().namespace(id)
     }
-    fn text(&self, id: NodeId) -> Option<&str> {
+    fn text(&self, id: NodeId) -> Option<&DomString> {
         self.inner().text(id)
     }
-    fn comment(&self, id: NodeId) -> Option<&str> {
+    fn comment(&self, id: NodeId) -> Option<&DomString> {
         self.inner().comment(id)
     }
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)> {
         self.inner().doctype(id)
     }
-    fn element_by_id(&self, id: &str) -> Option<NodeId> {
+    fn element_by_id(&self, id: &DomString) -> Option<NodeId> {
         self.inner().element_by_id(id)
     }
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -602,10 +620,10 @@ impl gosub_js_dom::DomTree for Counting {
     fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
         self.inner_mut().pre_remove(child, parent)
     }
-    fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
+    fn replace_all_with_text(&mut self, parent: NodeId, data: DomString) {
         self.inner_mut().replace_all_with_text(parent, data);
     }
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString> {
         self.inner().get_attribute(id, name)
     }
     fn attribute_names(&self, id: NodeId) -> Vec<String> {
@@ -614,7 +632,7 @@ impl gosub_js_dom::DomTree for Counting {
     fn has_attributes(&self, id: NodeId) -> bool {
         self.inner().has_attributes(id)
     }
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError> {
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError> {
         self.inner_mut().set_attribute(id, name, value)
     }
     fn remove_attribute(&mut self, id: NodeId, name: &str) {
@@ -636,43 +654,49 @@ impl gosub_js_dom::DomTree for Counting {
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
         self.inner().named_item(elements, key)
     }
-    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
         self.inner().tokens(id, attribute)
     }
     fn changes(&self) -> u64 {
         self.inner().changes()
     }
-    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError> {
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         self.inner_mut().add_tokens(id, attribute, tokens)
     }
-    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError> {
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         self.inner_mut().remove_tokens(id, attribute, tokens)
     }
     fn toggle_token(
         &mut self,
         id: NodeId,
         attribute: &str,
-        token: Probe<'_>,
+        token: &DomString,
         force: Option<bool>,
     ) -> Result<bool, MutationError> {
         self.inner_mut().toggle_token(id, attribute, token, force)
     }
-    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
+    fn replace_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        old: &DomString,
+        new: &DomString,
+    ) -> Result<bool, MutationError> {
         self.inner_mut().replace_token(id, attribute, old, new)
     }
     fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
         self.inner_mut().create_html_element(local_name)
     }
-    fn create_text(&mut self, data: &str) -> NodeId {
+    fn create_text(&mut self, data: DomString) -> NodeId {
         self.inner_mut().create_text(data)
     }
-    fn create_comment(&mut self, data: &str) -> NodeId {
+    fn create_comment(&mut self, data: DomString) -> NodeId {
         self.inner_mut().create_comment(data)
     }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }
-    fn set_character_data(&mut self, id: NodeId, data: &str) {
+    fn set_character_data(&mut self, id: NodeId, data: DomString) {
         self.inner_mut().set_character_data(id, data);
     }
 }
@@ -691,7 +715,7 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
         walks: std::cell::Cell::new(0),
         gone: None,
     };
-    let (Some(a), Some(b)) = (tree.element_by_id("a"), tree.element_by_id("b")) else {
+    let (Some(a), Some(b)) = (tree.element_by_id(&"a".into()), tree.element_by_id(&"b".into())) else {
         panic!("no a or b");
     };
     assert_eq!(tree.next_element_sibling(a), Some(b));
@@ -726,7 +750,7 @@ fn a_node_the_document_does_not_hold_is_not_asked_its_type() {
 fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template>light</div>");
     let doc = doc.borrow();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, &"h".into()) else {
         panic!("no host");
     };
     let Some(shadow) = doc.shadow_root(host) else {
@@ -745,7 +769,7 @@ fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
 fn a_shadow_tree_of_a_detached_host_is_not_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template></div>");
     let mut doc = doc.borrow_mut();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, &"h".into()) else {
         panic!("no host");
     };
     doc.detach(host);
@@ -1256,20 +1280,88 @@ fn a_bad_token_throws_before_anything_changes() {
 }
 
 #[test]
-fn a_name_or_token_that_is_not_text_matches_nothing_stored() {
+fn a_name_that_is_not_text_matches_nothing_stored() {
     check(
-        "<body><div id=d data-\u{fffd}=v class='\u{fffd} k'></div></body>",
+        "<body><div id=d data-\u{fffd}=v></div></body>",
+        &[
+            "const d = document.getElementById('d'); \
+             d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
+            "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd')",
+            "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
+            "d.toggleAttribute('data-\\ud800') === true && d.getAttributeNames().join() === 'id,data-\\ufffd' && d.getAttribute('data-\\ufffd') === 'v'",
+        ],
+    );
+}
+
+#[test]
+fn an_attribute_value_keeps_its_lone_surrogates() {
+    check(
+        "<body><div id=d></div><svg id=s></svg></body>",
         &[
             "const d = document.getElementById('d'), list = d.classList; \
-             d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
-            "!list.contains('\\ud800') && list.contains('\\ufffd')",
+             (d.setAttribute('a', '\\ud800'), d.getAttribute('a') === '\\ud800')",
+            "(d.setAttribute('a', 'x\\udc00y'), d.getAttribute('a') === 'x\\udc00y')",
+            "(d.setAttribute('a', '\\ud83d\\ude00'), d.getAttribute('a') === '\\u{1f600}')",
+            "(d.setAttribute('a', '\\ude00\\ud83d'), d.getAttribute('a') === '\\ude00\\ud83d')",
+            "(d.id = 'i\\ud800', d.id === 'i\\ud800' && d.getAttribute('id') === 'i\\ud800')",
+            "(d.className = '\\ud800', d.className === '\\ud800' && list.value === '\\ud800' && String(list) === '\\ud800')",
+            "(d.classList = 'k\\udfff', d.className === 'k\\udfff')",
+            "(list.value = '\\udbff', d.getAttribute('class') === '\\udbff')",
+            "(d.setAttribute('b', '\\ud800'), d.cloneNode(false).getAttribute('b') === '\\ud800')",
+            "const svg = document.getElementById('s'); \
+             (svg.setAttribute('viewBox', '\\ud800'), svg.getAttribute('viewBox') === '\\ud800')",
+        ],
+    );
+}
+
+#[test]
+fn a_token_keeps_its_lone_surrogates() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             (d.className = '\\ud800 \\ufffd', list.length === 2 && list[0] === '\\ud800' && list.item(1) === '\\ufffd')",
+            "list.contains('\\ud800') && list.contains('\\ufffd') && !list.contains('\\udc00')",
+            "(list.add('b'), d.className === '\\ud800 \\ufffd b')",
+            "(list.remove('zz'), d.getAttribute('class') === '\\ud800 \\ufffd b')",
+            "(list.add('\\udc00'), d.className === '\\ud800 \\ufffd b \\udc00')",
+            "list.toggle('\\udc00') === false && d.className === '\\ud800 \\ufffd b'",
+            "list.toggle('x\\udbff') === true && d.className === '\\ud800 \\ufffd b x\\udbff'",
+            "list.replace('\\ud800', 'y\\udfff') === true && d.className === 'y\\udfff \\ufffd b x\\udbff'",
+            "(list.remove('\\ufffd', 'y\\udfff'), d.className === 'b x\\udbff')",
+        ],
+    );
+    // a lone surrogate is not the U+FFFD token
+    check(
+        "<body><div id=d class='\u{fffd} k'></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             !list.contains('\\ud800') && list.contains('\\ufffd')",
             "(list.remove('\\ud800'), d.className === '\\ufffd k')",
             "list.replace('\\ud800', 'x') === false && d.className === '\\ufffd k'",
-            "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd,class')",
             "list.toggle('\\ud800', false) === false && d.className === '\\ufffd k'",
-            "list.toggle('\\ud800') === true && d.className === '\\ufffd k'",
-            "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
-            "d.toggleAttribute('data-\\ud800') === true && d.getAttributeNames().join() === 'id,data-\\ufffd,class' && d.getAttribute('data-\\ufffd') === 'v'",
+            "list.toggle('\\ud800') === true && d.className === '\\ufffd k \\ud800'",
+            "(list.remove('\\ud800'), d.className === '\\ufffd k')",
+        ],
+    );
+}
+
+#[test]
+fn character_data_keeps_its_lone_surrogates() {
+    check(
+        "<body><p id=p></p></body>",
+        &[
+            "const p = document.getElementById('p'); document.createTextNode('\\ud800').data === '\\ud800'",
+            "const c = document.createComment('\\udc00'); c.data === '\\udc00' && c.nodeValue === '\\udc00'",
+            "(c.textContent = 'a\\ud800', c.data === 'a\\ud800')",
+            "const t = document.createTextNode(''); (t.data = '\\ud800', t.data === '\\ud800' && t.length === 1)",
+            "(t.nodeValue = 'x\\udfff', t.data === 'x\\udfff')",
+            "(t.textContent = '\\udbff', t.textContent === '\\udbff')",
+            "(p.textContent = '\\ud800', p.firstChild.data === '\\ud800' && p.textContent === '\\ud800')",
+            "(p.cloneNode(true).textContent === '\\ud800')",
+            "(p.textContent = '', p.appendChild(document.createTextNode('\\ud83d')), \
+              p.appendChild(document.createTextNode('\\ude00')), p.textContent === '\\u{1f600}')",
+            "(p.appendChild(document.createTextNode('\\ud800')), p.textContent === '\\u{1f600}\\ud800')",
         ],
     );
 }

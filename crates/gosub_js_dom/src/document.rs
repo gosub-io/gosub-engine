@@ -31,7 +31,7 @@ impl Document {
         s: &mut R::Scope<'s>,
         data: DomString,
     ) -> JsResult<R::Object<'s>> {
-        let text = write::<R, _>(s, |doc| doc.create_text(&data.to_string_lossy()))?;
+        let text = write::<R, _>(s, |doc| doc.create_text(data))?;
         wrap::<R>(s, text)
     }
 
@@ -41,7 +41,7 @@ impl Document {
         s: &mut R::Scope<'s>,
         data: DomString,
     ) -> JsResult<R::Object<'s>> {
-        let comment = write::<R, _>(s, |doc| doc.create_comment(&data.to_string_lossy()))?;
+        let comment = write::<R, _>(s, |doc| doc.create_comment(data))?;
         wrap::<R>(s, comment)
     }
 
@@ -70,18 +70,15 @@ impl Document {
         wrap_opt::<R>(s, body)
     }
 
-    /// The first element in tree order with id `element_id`. An id that is not valid text
-    /// (a lone surrogate) matches nothing: the document keeps ids as text.
+    /// The first element in tree order with id `element_id`, compared code unit for code
+    /// unit, so an id with a lone surrogate finds the element `el.id` reads it from.
     #[operation]
     fn get_element_by_id<'s, R: Runtime>(
         _this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         element_id: DomString,
     ) -> JsResult<Option<R::Object<'s>>> {
-        let Some(element_id) = element_id.as_str() else {
-            return Ok(None);
-        };
-        let found = read::<R, _>(s, |doc| doc.element_by_id(element_id))?;
+        let found = read::<R, _>(s, |doc| doc.element_by_id(&element_id))?;
         wrap_opt::<R>(s, found)
     }
 

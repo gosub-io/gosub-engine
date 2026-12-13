@@ -494,7 +494,7 @@ mod rendertree_from_engine {
                     doc: &DocumentImpl<Config>,
                     node: gosub_shared::node::NodeId,
                 ) -> Option<gosub_shared::node::NodeId> {
-                    if doc.attributes(node).and_then(|a| a.get("class").cloned()).as_deref() == Some("target") {
+                    if doc.attributes(node).and_then(|a| a.get("class")) == Some("target") {
                         return Some(node);
                     }
                     doc.children(node).iter().find_map(|&c| by_class(doc, c))
@@ -1464,7 +1464,7 @@ mod rendertree_from_engine {
             target: &str,
         ) -> Option<gosub_shared::node::NodeId> {
             if let Some(attrs) = doc.attributes(node) {
-                if attrs.get("class").map(|s| s.as_str()) == Some(target) {
+                if attrs.get("class") == Some(target) {
                     return Some(node);
                 }
             }
@@ -2089,7 +2089,7 @@ mod rendertree_from_engine {
         target_class: &str,
     ) -> Option<gosub_shared::node::NodeId> {
         if let Some(attrs) = doc.attributes(node) {
-            if attrs.get("class").map(|s| s.as_str()) == Some(target_class) {
+            if attrs.get("class") == Some(target_class) {
                 return Some(node);
             }
         }
@@ -2378,7 +2378,7 @@ mod rendertree_from_engine {
         use gosub_interface::document::Document as _;
 
         if let Some(attrs) = doc.attributes(node) {
-            if attrs.get("id").map(|s| s.as_str()) == Some(target_id) {
+            if attrs.get("id") == Some(target_id) {
                 return Some(node);
             }
         }

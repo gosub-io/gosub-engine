@@ -1,12 +1,12 @@
 //! `Element` (DOM 4.9) and `HTMLElement` (HTML 3.2.8).
 
+use gosub_html5::document::mutation::Probe;
 use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
 use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::parent_node;
 use crate::realm::{self, change, class_list, read, wrap, wrap_opt, write};
-use crate::token_list::probe;
 
 pub struct Element;
 
@@ -35,22 +35,22 @@ impl Element {
 
     /// Reflects the `id` attribute.
     #[attribute]
-    fn id<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+    fn id<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
         attribute_or_empty::<R>(s, this, "id")
     }
 
     fn set_id<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
-        set::<R>(s, this, "id", &value)
+        set::<R>(s, this, "id", value)
     }
 
     /// Reflects the `class` attribute.
     #[attribute]
-    fn class_name<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+    fn class_name<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
         attribute_or_empty::<R>(s, this, "class")
     }
 
     fn set_class_name<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
-        set::<R>(s, this, "class", &value)
+        set::<R>(s, this, "class", value)
     }
 
     /// `[SameObject, PutForwards=value]`: the same list each time, and assigning to it sets
@@ -95,11 +95,11 @@ impl Element {
         this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
-    ) -> JsResult<Option<String>> {
+    ) -> JsResult<Option<DomString>> {
         let Some(name) = qualified_name.as_str() else {
             return Ok(None);
         };
-        read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).map(str::to_owned))
+        read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).cloned())
     }
 
     #[operation]
@@ -114,7 +114,7 @@ impl Element {
         read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).is_some())
     }
 
-    /// A name or value that is not valid text is stored lossy.
+    /// A name that is not valid text is stored lossy; the value keeps its lone surrogates.
     #[operation]
     fn set_attribute<'s, R: Runtime>(
         this: &NodeData<R>,
@@ -122,7 +122,7 @@ impl Element {
         qualified_name: DomString,
         value: DomString,
     ) -> JsResult<()> {
-        set::<R>(s, this, &qualified_name.to_string_lossy(), &value)
+        set::<R>(s, this, &qualified_name.to_string_lossy(), value)
     }
 
     #[operation]
@@ -236,13 +236,19 @@ pub struct HTMLElement;
 #[interface(name = "HTMLElement", extends = Element)]
 impl HTMLElement {}
 
-fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str) -> JsResult<String> {
-    read::<R, _>(s, |doc| {
-        doc.get_attribute(this.id(), name).unwrap_or_default().to_owned()
-    })
+fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str) -> JsResult<DomString> {
+    read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).cloned().unwrap_or_default())
 }
 
-fn set<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str, value: &DomString) -> JsResult<()> {
-    let value = value.to_string_lossy();
-    change::<R, _>(s, |doc| doc.set_attribute(this.id(), name, &value))
+fn set<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str, value: DomString) -> JsResult<()> {
+    change::<R, _>(s, |doc| doc.set_attribute(this.id(), name, value))
+}
+
+/// `name` to compare against the names the document holds, with `lossy` its text form for the
+/// checks and for storing.
+fn probe<'a>(name: &'a DomString, lossy: &'a str) -> Probe<'a> {
+    match name.as_str() {
+        Some(text) => Probe::Text(text),
+        None => Probe::NotText { lossy },
+    }
 }

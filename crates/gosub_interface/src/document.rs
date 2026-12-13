@@ -3,6 +3,7 @@ use crate::css3::CssSystem;
 use crate::node::{NodeType, QuirksMode, ShadowRootInit};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use std::fmt::{Debug, Display};
 use url::Url;
@@ -59,8 +60,8 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
         location: Location,
     ) -> NodeId;
 
-    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId;
-    fn create_comment(&mut self, value: &str, location: Location) -> NodeId;
+    fn create_text(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
+    fn create_comment(&mut self, value: impl Into<DomString>, location: Location) -> NodeId;
     fn create_doctype(
         &mut self,
         name: &str,
@@ -105,9 +106,10 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn tag_name(&self, id: NodeId) -> Option<&str>;
     fn namespace(&self, id: NodeId) -> Option<&str>;
 
+    /// The value's text, with a lone surrogate as U+FFFD; `attributes` has the value itself.
     fn attribute(&self, id: NodeId, name: &str) -> Option<&str>;
     fn attributes(&self, id: NodeId) -> Option<&Attributes>;
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str);
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<DomString>);
     fn remove_attribute(&mut self, id: NodeId, name: &str);
 
     /// Whether the `<option>` `id` is selected: its selectedness, which starts as its `selected`
@@ -165,8 +167,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
 
     // Text / comment / doctype data
 
+    /// A text node's data as text, with a lone surrogate as U+FFFD.
     fn text_value(&self, id: NodeId) -> Option<&str>;
-    fn set_text_value(&mut self, id: NodeId, value: &str);
+    /// A text node's data, lone surrogates kept.
+    fn text_data(&self, id: NodeId) -> Option<&DomString>;
+    fn set_text_value(&mut self, id: NodeId, value: impl Into<DomString>);
 
     /// Appends `value` to a text node's existing content in place, returning `true` if the
     /// node was a text node (and `false` otherwise, leaving it untouched). The parser uses
@@ -174,19 +179,21 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// the whole string so that repeated appends stay amortized O(total length) rather than
     /// quadratic. The default falls back to read-and-replace and should be overridden.
     fn append_text_value(&mut self, id: NodeId, value: &str) -> bool {
-        let Some(existing) = self.text_value(id) else {
+        let Some(existing) = self.text_data(id) else {
             return false;
         };
-        let mut combined = String::with_capacity(existing.len() + value.len());
-        combined.push_str(existing);
+        let mut combined = existing.clone();
         combined.push_str(value);
-        self.set_text_value(id, &combined);
+        self.set_text_value(id, combined);
         true
     }
 
+    /// A comment's data as text, with a lone surrogate as U+FFFD.
     fn comment_value(&self, id: NodeId) -> Option<&str>;
+    /// A comment's data, lone surrogates kept.
+    fn comment_data(&self, id: NodeId) -> Option<&DomString>;
     /// Replaces a comment's data. Does nothing to a node that is not a comment.
-    fn set_comment_value(&mut self, id: NodeId, value: &str);
+    fn set_comment_value(&mut self, id: NodeId, value: impl Into<DomString>);
 
     fn doctype_name(&self, id: NodeId) -> Option<&str>;
     fn doctype_public_id(&self, id: NodeId) -> Option<&str>;
@@ -214,6 +221,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// [`Self::tree_root`]. Ids resolve in the tree of the element that names them (`label for`,
     /// `form=`), and `ShadowRoot.getElementById` is this with the shadow root.
     fn node_by_named_id_in(&self, root: NodeId, name_id: &str) -> Option<NodeId>;
+
+    /// [`Self::node_by_named_id_in`], comparing code units: an id with a lone surrogate is found
+    /// by that id only. Use this for an id reference read from the DOM (`for`, `form`), so its
+    /// lone surrogates are not lost on the way.
+    fn node_by_dom_id_in(&self, root: NodeId, id: &DomString) -> Option<NodeId>;
 
     fn node_count(&self) -> usize;
     fn peek_next_id(&self) -> NodeId;

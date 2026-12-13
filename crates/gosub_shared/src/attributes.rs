@@ -11,23 +11,27 @@
 //!
 //! Equality ignores order: "the same attributes" in DOM (`isEqualNode`) and in the parser's
 //! list of active formatting elements compares them as a set.
+//!
+//! A value is a [`DomString`], so one a script set keeps its lone surrogates. The readers get
+//! its text, with a lone surrogate as U+FFFD; [`Attributes::get_dom`] gives the value itself.
 
+use crate::dom_string::DomString;
 use crate::memory::{HeapSize, Walk};
 use crate::position_index::{PositionIndex, INDEX_FROM};
 use std::fmt;
 
 #[derive(Clone, Default)]
 pub struct Attributes {
-    entries: Vec<(String, String)>,
+    entries: Vec<(String, DomString)>,
     /// Only there once the list has grown past `INDEX_FROM`.
     index: Option<Box<PositionIndex>>,
 }
 
-fn pair(entry: &(String, String)) -> (&String, &String) {
-    (&entry.0, &entry.1)
+fn pair(entry: &(String, DomString)) -> (&String, &str) {
+    (&entry.0, entry.1.lossy())
 }
 
-fn name_of(entry: &(String, String)) -> &str {
+fn name_of(entry: &(String, DomString)) -> &str {
     &entry.0
 }
 
@@ -58,12 +62,19 @@ impl Attributes {
         self.index = (self.entries.len() > INDEX_FROM).then(|| Box::new(PositionIndex::new(&self.entries, name_of)));
     }
 
+    /// The value's text: a lone surrogate in it reads as U+FFFD.
     #[must_use]
-    pub fn get(&self, name: &str) -> Option<&String> {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.get_dom(name).map(DomString::lossy)
+    }
+
+    /// The value as it was set, lone surrogates kept.
+    #[must_use]
+    pub fn get_dom(&self, name: &str) -> Option<&DomString> {
         self.position(name).map(|pos| &self.entries[pos].1)
     }
 
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut String> {
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut DomString> {
         self.position(name).map(|pos| &mut self.entries[pos].1)
     }
 
@@ -74,7 +85,8 @@ impl Attributes {
 
     /// Appends a new attribute, or replaces the value of an existing one in place. Returns the
     /// old value.
-    pub fn insert(&mut self, name: String, value: String) -> Option<String> {
+    pub fn insert(&mut self, name: String, value: impl Into<DomString>) -> Option<DomString> {
+        let value = value.into();
         let found = match &mut self.index {
             Some(index) => index.find_or_reserve(&self.entries, &name, name_of),
             None => self.entries.iter().position(|(n, _)| *n == name),
@@ -90,7 +102,7 @@ impl Attributes {
     }
 
     /// Removes an attribute, keeping the order of the rest. Returns its value.
-    pub fn remove(&mut self, name: &str) -> Option<String> {
+    pub fn remove(&mut self, name: &str) -> Option<DomString> {
         let pos = self.position(name)?;
         if let Some(index) = &mut self.index {
             index.remove(name, pos);
@@ -116,8 +128,8 @@ impl Attributes {
         }
     }
 
-    /// Attributes in list order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &String)> {
+    /// Attributes in list order, each value as its text.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &str)> {
         self.entries.iter().map(pair)
     }
 
@@ -125,16 +137,16 @@ impl Attributes {
         self.entries.iter().map(|(name, _)| name)
     }
 
-    pub fn values(&self) -> impl ExactSizeIterator<Item = &String> {
-        self.entries.iter().map(|(_, value)| value)
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.entries.iter().map(|(_, value)| value.lossy())
     }
 
-    pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut String> {
+    pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut DomString> {
         self.entries.iter_mut().map(|(_, value)| value)
     }
 
     /// Keeps the attributes for which `keep` returns true, in order.
-    pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut String) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut DomString) -> bool) {
         let before = self.entries.len();
         self.entries.retain_mut(|(name, value)| keep(name, value));
         if self.entries.len() != before && self.index.is_some() {
@@ -145,7 +157,11 @@ impl Attributes {
 
 impl PartialEq for Attributes {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().all(|(name, value)| other.get(name) == Some(value))
+        self.len() == other.len()
+            && self
+                .entries
+                .iter()
+                .all(|(name, value)| other.get_dom(name) == Some(value))
     }
 }
 
@@ -156,23 +172,25 @@ impl fmt::Debug for Attributes {
         struct Entries<'a>(&'a Attributes);
         impl fmt::Debug for Entries<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_map().entries(self.0.iter()).finish()
+                f.debug_map()
+                    .entries(self.0.entries.iter().map(|(name, value)| (name, value)))
+                    .finish()
             }
         }
         f.debug_struct("Attributes").field("entries", &Entries(self)).finish()
     }
 }
 
-impl Extend<(String, String)> for Attributes {
-    fn extend<I: IntoIterator<Item = (String, String)>>(&mut self, iter: I) {
+impl<V: Into<DomString>> Extend<(String, V)> for Attributes {
+    fn extend<I: IntoIterator<Item = (String, V)>>(&mut self, iter: I) {
         for (name, value) in iter {
             self.insert(name, value);
         }
     }
 }
 
-impl FromIterator<(String, String)> for Attributes {
-    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+impl<V: Into<DomString>> FromIterator<(String, V)> for Attributes {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let mut attributes = Self {
             entries: Vec::with_capacity(iter.size_hint().0),
@@ -183,15 +201,15 @@ impl FromIterator<(String, String)> for Attributes {
     }
 }
 
-impl<const N: usize> From<[(String, String); N]> for Attributes {
-    fn from(entries: [(String, String); N]) -> Self {
+impl<V: Into<DomString>, const N: usize> From<[(String, V); N]> for Attributes {
+    fn from(entries: [(String, V); N]) -> Self {
         entries.into_iter().collect()
     }
 }
 
 impl IntoIterator for Attributes {
-    type Item = (String, String);
-    type IntoIter = std::vec::IntoIter<(String, String)>;
+    type Item = (String, DomString);
+    type IntoIter = std::vec::IntoIter<(String, DomString)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.into_iter()
@@ -199,8 +217,9 @@ impl IntoIterator for Attributes {
 }
 
 impl<'a> IntoIterator for &'a Attributes {
-    type Item = (&'a String, &'a String);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, String)>, fn(&'a (String, String)) -> Self::Item>;
+    type Item = (&'a String, &'a str);
+    type IntoIter =
+        std::iter::Map<std::slice::Iter<'a, (String, DomString)>, fn(&'a (String, DomString)) -> Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter().map(pair)
@@ -209,7 +228,7 @@ impl<'a> IntoIterator for &'a Attributes {
 
 impl HeapSize for Attributes {
     fn heap_size(&self, walk: &mut Walk) {
-        walk.bytes(self.entries.capacity() * size_of::<(String, String)>());
+        walk.bytes(self.entries.capacity() * size_of::<(String, DomString)>());
         for (name, value) in &self.entries {
             name.heap_size(walk);
             value.heap_size(walk);
@@ -241,9 +260,9 @@ mod tests {
     #[test]
     fn a_changed_value_stays_in_place() {
         let mut a = attrs(&[("id", "t"), ("width", "20"), ("height", "10")]);
-        assert_eq!(a.insert("width".into(), "30".into()), Some("20".into()));
+        assert_eq!(a.insert("width".into(), "30"), Some("20".into()));
         assert_eq!(names(&a), ["id", "width", "height"]);
-        assert_eq!(a.get("width").map(String::as_str), Some("30"));
+        assert_eq!(a.get("width"), Some("30"));
     }
 
     #[test]
@@ -275,7 +294,7 @@ mod tests {
     #[test]
     fn a_short_list_costs_one_entry_per_attribute() {
         let a = attrs(&[("id", "t")]).take_exact();
-        assert_eq!(heap(&a), size_of::<(String, String)>() + "id".len() + "t".len());
+        assert_eq!(heap(&a), size_of::<(String, DomString)>() + "id".len() + "t".len());
     }
 
     #[test]
@@ -283,7 +302,7 @@ mod tests {
         let a: Attributes = [("viewBox".to_string(), "0 0 1 1".to_string())].into_iter().collect();
         assert_eq!(
             heap(&a),
-            size_of::<(String, String)>() + "viewBox".len() + "0 0 1 1".len()
+            size_of::<(String, DomString)>() + "viewBox".len() + "0 0 1 1".len()
         );
     }
 
@@ -294,9 +313,16 @@ mod tests {
         let index = a.index.as_deref().expect("indexed");
         let mut walk = Walk::new();
         index.heap_size(&mut walk);
-        let strings: usize = a.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
-        let expected =
-            a.entries.capacity() * size_of::<(String, String)>() + strings + size_of::<PositionIndex>() + walk.owned();
+        let mut strings = Walk::new();
+        for (name, value) in &a.entries {
+            name.heap_size(&mut strings);
+            value.heap_size(&mut strings);
+        }
+        let strings = strings.owned();
+        let expected = a.entries.capacity() * size_of::<(String, DomString)>()
+            + strings
+            + size_of::<PositionIndex>()
+            + walk.owned();
         assert_eq!(heap(&a), expected);
     }
 
@@ -306,10 +332,10 @@ mod tests {
         let taken = a.take_exact();
         assert!(a.is_empty());
         assert!(!a.contains_key("a3"));
-        a.insert("x".into(), "1".into());
+        a.insert("x".into(), "1");
         assert_eq!(names(&a), ["x"]);
         assert_eq!(taken.len(), 20);
-        assert_eq!(taken.get("a19").map(String::as_str), Some("19"));
+        assert_eq!(taken.get("a19"), Some("19"));
     }
 
     /// Past `INDEX_FROM` lookups go through the name index; it has to follow every change.
@@ -317,23 +343,23 @@ mod tests {
     fn a_long_list_finds_its_attributes() {
         let mut a = many(INDEX_FROM + 1);
         assert!(a.index.is_some());
-        assert_eq!(a.insert("a3".into(), "x".into()), Some("3".into()));
-        assert_eq!(a.get("a3").map(String::as_str), Some("x"));
+        assert_eq!(a.insert("a3".into(), "x"), Some("3".into()));
+        assert_eq!(a.get("a3"), Some("x"));
         assert_eq!(a.remove("a0"), Some("0".into()));
         assert_eq!(a.remove("a0"), None);
         assert_eq!(names(&a)[..2], ["a1", "a2"]);
         for i in (1..=INDEX_FROM).filter(|&i| i != 3) {
-            assert_eq!(a.get(&format!("a{i}")), Some(&i.to_string()));
+            assert_eq!(a.get(&format!("a{i}")), Some(i.to_string().as_str()));
         }
-        a.insert("new".into(), "n".into());
-        assert_eq!(a.get("new").map(String::as_str), Some("n"));
+        a.insert("new".into(), "n");
+        assert_eq!(a.get("new"), Some("n"));
         assert_eq!(a.keys().last().map(String::as_str), Some("new"));
 
         a.retain(|name, _| name != "a5" && name != "new");
         assert!(!a.contains_key("a5"));
         assert!(!a.contains_key("new"));
-        assert_eq!(a.get("a6").map(String::as_str), Some("6"));
-        assert_eq!(a.get_mut("a16").map(|v| v.as_str()), Some("16"));
+        assert_eq!(a.get("a6"), Some("6"));
+        assert_eq!(a.get_mut("a16").map(|v| v.lossy()), Some("16"));
 
         a.clear();
         assert!(a.is_empty() && !a.contains_key("a6"));
@@ -344,7 +370,7 @@ mod tests {
         let mut a = many(INDEX_FROM + 1);
         a.retain(|name, _| name == "a2" || name == "a9");
         assert_eq!(names(&a), ["a2", "a9"]);
-        assert_eq!(a.get("a9").map(String::as_str), Some("9"));
+        assert_eq!(a.get("a9"), Some("9"));
         assert!(!a.contains_key("a1"));
     }
 
@@ -356,8 +382,21 @@ mod tests {
         let b: Attributes = reversed.into_iter().collect();
         assert_eq!(a, b);
         let mut c = b.clone();
-        c.insert("a7".into(), "changed".into());
+        c.insert("a7".into(), "changed");
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn a_value_keeps_its_lone_surrogates_and_reads_as_text() {
+        let lone = DomString::from_utf16(&[0x61, 0xD800]);
+        let mut a = attrs(&[("x", "1")]);
+        a.insert("v".into(), lone.clone());
+        assert_eq!(a.get_dom("v"), Some(&lone));
+        assert_eq!(a.get("v"), Some("a\u{fffd}"));
+        assert_eq!(a.iter().last(), Some((&"v".to_string(), "a\u{fffd}")));
+        assert_eq!(a.values().last(), Some("a\u{fffd}"));
+        assert_ne!(a, attrs(&[("x", "1"), ("v", "a\u{fffd}")]));
+        assert_eq!(a.remove("v"), Some(lone));
     }
 
     #[test]

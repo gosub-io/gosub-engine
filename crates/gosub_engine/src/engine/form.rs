@@ -55,9 +55,9 @@ impl FormBody {
 /// A connected control with a `form` attribute that names no form has no owner (HTML 4.10.17.3,
 /// "reset the form owner").
 pub fn form_owner<C: RenderConfiguration>(doc: &EngineDocument<C>, id: NodeId) -> Option<NodeId> {
-    if let Some(f) = doc.attribute(id, "form") {
+    if let Some(f) = doc.attributes(id).and_then(|a| a.get_dom("form")) {
         if is_connected(doc, id) {
-            let target = doc.node_by_named_id_in(doc.tree_root(id), f)?;
+            let target = doc.node_by_dom_id_in(doc.tree_root(id), f)?;
             return (doc.tag_name(target) == Some("form")).then_some(target);
         }
     }
@@ -445,6 +445,32 @@ mod tests {
         assert_eq!(form_owner(&doc, input), Some(inner_form));
         let unmatched = doc.node_by_named_id_in(shadow, "j").unwrap();
         assert_eq!(form_owner(&doc, unmatched), None);
+    }
+
+    /// `form=` and the form's id compare code units: a lone surrogate in both matches, and U+FFFD
+    /// in its place is another id.
+    #[test]
+    fn a_form_attribute_with_a_lone_surrogate_finds_its_form() {
+        use gosub_shared::dom_string::DomString;
+        let mut doc = gosub_html5::html_compile::<crate::html::DefaultRenderConfig>(
+            r#"<form id="f"></form><form id="r"></form><form id="t"></form><input id="i"><input id="p" form="t">"#,
+        );
+        let [form, replaced, plain_form, input, plain] =
+            ["f", "r", "t", "i", "p"].map(|id| doc.node_by_named_id(id).unwrap());
+        let lone = DomString::from_utf16(&[0x66, 0xD800]);
+        doc.set_attribute(form, "id", lone.clone());
+        doc.set_attribute(replaced, "id", "f\u{FFFD}");
+        doc.set_attribute(input, "form", lone);
+        assert_eq!(form_owner(&doc, input), Some(form));
+        doc.set_attribute(input, "form", "f\u{FFFD}");
+        assert_eq!(form_owner(&doc, input), Some(replaced));
+        doc.remove_attribute(replaced, "id");
+        assert_eq!(
+            form_owner(&doc, input),
+            None,
+            "U+FFFD does not name the lone surrogate's form"
+        );
+        assert_eq!(form_owner(&doc, plain), Some(plain_form));
     }
 
     /// A connected control whose `form` names no form has no owner, even inside a form.
