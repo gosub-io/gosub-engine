@@ -71,14 +71,15 @@ mod regions;
 mod webfont_tests;
 mod zoom_tiles;
 
-use document::{DocumentSetup, DocumentState, FallbackFontSystem};
+use document::{DocumentSetup, DocumentState, FallbackFontSystem, Frame, FrameContent};
 
 /// GPU-scene cache: the layer list (for hit-testing) plus the whole-page paint command list
 /// (for the backend to render). The GPU equivalent of [`PipelineCache`] - it skips tiling,
 /// rasterization, and tile compositing.
 struct SceneCache {
     layer_list: Arc<LayerList>,
-    scene: PaintScene,
+    /// Shared with the tab half's frame.
+    scene: Arc<PaintScene>,
 }
 
 /// True if `node_id` could be affected by a `:hover` rule, per the [`HoverFingerprints`]
@@ -178,6 +179,12 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// The document half: the current document when it was parsed in this process, and
     /// everything derived from it. `None` for a page only a renderer process parses.
     page: Option<DocumentState<C>>,
+    /// What the document half rendered last, while it shows the page: what this half
+    /// composites and scrolls over (see [`Frame`]).
+    frame: Option<Frame>,
+    /// The document half's scene epoch when [`Self::frame`] was taken. This half's epoch is the
+    /// tab's, and moves on when that one does.
+    page_epoch: u64,
     /// Storage handles for local and session storage
     storage: Option<StorageHandles>,
 
@@ -438,6 +445,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let decoder = image_decoder_from(&config_store);
         Self {
             page: None,
+            frame: None,
+            page_epoch: 0,
             storage: None,
             render_list: RenderList::new(),
             damage: Damage::none(),
@@ -748,13 +757,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // the document's call.
         self.media_store.begin_document();
         self.note_invalidate("document");
-        // The epoch goes on from where the last document left it, so no frame of the new one
-        // is taken for one already presented.
         let mut input = match self.page.take() {
-            Some(old) => {
-                self.scene_epoch = self.scene_epoch.max(old.scene_epoch);
-                old.input
-            }
+            Some(old) => old.input,
             None => std::mem::take(&mut self.spare_input),
         };
         input.end_drag();
@@ -788,6 +792,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 },
             )
         });
+        // The new document half starts at the tab's epoch, so its first render moves the tab's
+        // on and no frame of it is taken for one already presented.
+        self.page_epoch = self.scene_epoch;
+        // and nothing of the last one is composited for it
+        self.render_list = RenderList::new();
         self.reset_tab_document(url, source);
     }
 
@@ -802,6 +811,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.document_navigation = None;
         self.document_source = source;
         self.pipeline_cache = None;
+        self.frame = None;
         self.tile_budget.reset();
         self.raster_dirty = false;
         self.hover_leaf = None;
@@ -823,6 +833,29 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     fn active_page_mut(&mut self) -> Option<&mut DocumentState<C>> {
         self.active_page()?;
         self.page.as_mut()
+    }
+
+    /// Take the frame of the document half that shows the page, after a render there. One this
+    /// half has not seen moves the tab's scene epoch on. Returns whether a new render was taken.
+    fn sync_frame(&mut self) -> bool {
+        let Some(epoch) = self.active_page().map(|page| page.scene_epoch) else {
+            return false;
+        };
+        if epoch == self.page_epoch {
+            return false;
+        }
+        self.page_epoch = epoch;
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        self.frame = self.active_page().and_then(DocumentState::frame);
+        true
+    }
+
+    /// Let go of the frame when the document half has dropped what it rendered (a change of
+    /// screen or DPR): what is composited until its next render would be the page as it was.
+    fn drop_frame_if_gone(&mut self) {
+        if !self.active_page().is_some_and(DocumentState::has_render) {
+            self.frame = None;
+        }
     }
 
     /// The document half, whether or not it is what this tab shows. Tests reach into it.
@@ -863,6 +896,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn invalidate_raster_if_dpr_changed(&mut self, dpr: u32) {
         if let Some(page) = self.page.as_mut() {
             page.invalidate_raster_if_dpr_changed(dpr);
+            self.drop_frame_if_gone();
         }
         if self.cache_dpr == Some(dpr) {
             return;
@@ -917,6 +951,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let page_shown = self.active_page().is_some();
         if let Some(page) = self.active_page_mut() {
             page.set_viewport(screen);
+            self.drop_frame_if_gone();
         }
         self.device_viewport.width = screen.width;
         self.device_viewport.height = screen.height;
@@ -965,12 +1000,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Update the scroll offset without triggering a full re-layout.
     /// The next composite will shift tiles by (x, y).
     pub fn set_scroll(&mut self, x: f64, y: f64) {
-        if let Some(page) = self.active_page_mut() {
-            page.set_scroll(x, y);
-            // clamped to the page the document half laid out
-            (self.scroll_x, self.scroll_y) = page.scroll_xy();
-            return;
-        }
         let x = x.max(0.0);
         let max_y = self
             .active_page_height()
@@ -989,8 +1018,21 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
-        if self.tile_budget.needs_rerender(self.page_view(), self.page_size()) {
+        if self.tile_budget().needs_rerender(self.page_view(), self.page_size()) {
             self.raster_dirty = true;
+        }
+        // The document half renders its next window around it, and hit-tests against it.
+        if let Some(page) = self.active_page_mut() {
+            page.set_scroll(x, y);
+        }
+    }
+
+    /// The tile budget of what this half composites: the document half's, shared through its
+    /// frame, while that half shows the page.
+    fn tile_budget(&self) -> &TileBudget {
+        match &self.frame {
+            Some(frame) if self.active_page().is_some() => &frame.tile_budget,
+            _ => &self.tile_budget,
         }
     }
 
@@ -1059,7 +1101,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     pub fn scene_epoch(&self) -> u64 {
-        self.active_page().map_or(self.scene_epoch, DocumentState::scene_epoch)
+        self.scene_epoch
     }
 
     /// Force a full rebuild on the next frame. Embedders use this when something outside the
@@ -1151,8 +1193,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Renders nothing: the caller hands the frame it was building to the document half.
     ///
     /// What both halves hold for the page goes with it: where it is scrolled to (clamped to the
-    /// renderer's page), the screen, the scene epoch. The hover is the document half's already
-    /// (`share_hover`).
+    /// renderer's page) and the screen. The hover is the document half's already
+    /// (`share_hover`). The scene epoch is the tab half's throughout.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn show_document_half(&mut self) {
         self.pipeline_cache = None;
@@ -1166,10 +1208,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         page.hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
         page.set_viewport(self.device_viewport);
         (page.scroll_x, page.scroll_y) = (self.scroll_x, self.scroll_y);
-        page.scroll_dirty = false;
         page.hover_probe = None;
-        // from here the document half's epoch is the tab's: it must not go back
-        page.scene_epoch = page.scene_epoch.max(self.scene_epoch);
         page.invalidate_render();
     }
 
@@ -1185,7 +1224,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         };
         self.local_fallback = false;
         self.damage.escalate(page.damage.level());
-        self.scene_epoch = self.scene_epoch.max(page.scene_epoch);
         (self.scroll_x, self.scroll_y) = page.scroll_xy();
         self.hover_leaf = page.hover_leaf;
         self.hover_link_url = page.hover_link_url.clone();
@@ -1193,6 +1231,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_cursor = page.hover_cursor;
         self.hover_probe = None;
         page.drop_render();
+        // What this half composited of the document half's frame, and what it decided against
+        // it, go too: the renderer's passes say what is owed from here.
+        self.frame = None;
+        self.raster_dirty = false;
     }
 
     /// The next full render of an internal page shown by its document half goes to its renderer
@@ -2076,7 +2118,25 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
         if let Some(page) = self.active_page_mut() {
             page.rebuild_pipeline_cache_if_needed();
+            let rendered = self.sync_frame();
+            self.composited_scroll(rendered);
         }
+    }
+
+    /// The frame the document half just rendered (`rendered`, or the one held) covers the
+    /// scroll: what was owed for it is done, and a scroll alone is a new scene.
+    fn composited_scroll(&mut self, rendered: bool) {
+        self.raster_dirty = false;
+        if std::mem::take(&mut self.scroll_dirty) && !rendered {
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Whether the document half that shows the page has content to render, or tiles to add for
+    /// where it is scrolled to: what the frame here does not cover.
+    fn page_needs_render(&self) -> bool {
+        self.active_page()
+            .is_some_and(|page| !page.damage.is_none() || page.raster_dirty)
     }
 
     /// Build/refresh the device-agnostic render list if needed.
@@ -2093,27 +2153,35 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             }
             self.refresh_pipeline_cache();
         }
-        // shown here, or an internal page whose renderer just failed
-        if let Some(page) = self.active_page_mut() {
-            page.rebuild_render_list_if_needed();
-            return;
+        // Shown here, or an internal page whose renderer just failed: the document half
+        // renders what the frame does not cover.
+        if self.active_page().is_some() {
+            let needs_render = self.page_needs_render();
+            if !needs_render && !self.scroll_dirty {
+                return;
+            }
+            if let Some(page) = self.active_page_mut().filter(|_| needs_render) {
+                page.rebuild_pipeline_cache_if_needed();
+                self.sync_frame();
+            }
+            self.raster_dirty = false;
         }
 
         let mut rl = RenderList::default();
         rl.items.push(DisplayItem::Clear {
             color: parse_clear_color(&self.config_store.get_string("renderer.clear_color")),
         });
-        if let Some(cache) = &self.pipeline_cache {
+        if let Some(tiles) = self.composited_tiles() {
             pipeline_composite(
-                cache,
+                tiles,
                 self.scroll_x,
                 self.scroll_y,
                 self.viewport.width as f64,
                 self.viewport.height as f64,
                 &mut rl,
             );
-            self.tile_budget.touch_composited(
-                &cache.tiles,
+            self.tile_budget().touch_composited(
+                tiles,
                 self.scroll_x,
                 self.scroll_y,
                 self.viewport.width as f64,
@@ -2126,6 +2194,18 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
+    /// The tiles this half composites: the document half's frame while it shows the page,
+    /// else what a renderer sent.
+    fn composited_tiles(&self) -> Option<&[BakedTile]> {
+        if self.active_page().is_none() {
+            return self.pipeline_cache.as_ref().map(|cache| cache.tiles.as_slice());
+        }
+        match &self.frame.as_ref()?.content {
+            FrameContent::Tiles { tiles, .. } => Some(tiles),
+            FrameContent::Scene(_) => None,
+        }
+    }
+
     /// GPU-scene path: rebuild the page's paint-command list when content changed; see
     /// `DocumentState::rebuild_scene_cache_if_needed`. Without a document parsed here there is
     /// no scene, and only the epoch moves.
@@ -2135,6 +2215,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     pub fn rebuild_scene_cache_if_needed(&mut self) {
         if let Some(page) = self.active_page_mut() {
             page.rebuild_scene_cache_if_needed();
+            let rendered = self.sync_frame();
+            self.composited_scroll(rendered);
             return;
         }
         if self.damage.is_none() && !self.scroll_dirty {
@@ -2166,15 +2248,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// bytes)`. Bytes sum each baked tile's buffer, so shared buffers count once per tile
     /// (an upper bound, cheap to compute).
     pub fn tile_stats(&self) -> (usize, usize) {
-        let cache = match self.active_page() {
-            Some(page) => page.pipeline_cache.as_ref(),
-            None => self.pipeline_cache.as_ref(),
-        };
-        cache.map_or((0, 0), tile_stats)
+        self.composited_tiles().map_or((0, 0), tile_stats)
     }
 
-    /// The full-page height of what this tab holds of a page rendered elsewhere.
+    /// The full-page height of what this tab composites: the document half's frame, or what a
+    /// renderer sent.
     fn active_page_height(&self) -> Option<f64> {
+        if self.active_page().is_some() {
+            return self.frame.as_ref().map(|frame| frame.page_height);
+        }
         self.pipeline_cache.as_ref().map(|c| c.page_height)
     }
 
@@ -2190,12 +2272,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if self.local_fallback && self.damage.level().needs_geometry() {
             return None;
         }
-        if let Some(page) = self.active_page_mut() {
-            return page.take_scroll_handle(dpr);
-        }
         // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
-        // content damage means the tiles themselves are wrong.
-        if !self.scroll_dirty || !self.damage.is_none() || self.raster_dirty {
+        // content damage means the tiles themselves are wrong: the document half's, when it
+        // shows the page.
+        let stale = match self.active_page() {
+            Some(_) => self.page_needs_render(),
+            None => !self.damage.is_none(),
+        };
+        if !self.scroll_dirty || stale || self.raster_dirty {
             return None;
         }
         let handle = self.tile_cache_handle(dpr)?;
@@ -2208,34 +2292,42 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Used by backends (e.g. Skia) that bypass the display-list render pipeline entirely
     /// and composite tiles directly on the host thread.
     pub fn tile_cache_handle(&self, dpr: u32) -> Option<ExternalHandle> {
-        match self.active_page() {
-            Some(page) => page.tile_cache_handle(dpr),
-            None => tile_cache_handle(
-                self.pipeline_cache.as_ref()?,
+        if self.active_page().is_none() {
+            let cache = self.pipeline_cache.as_ref()?;
+            return tile_cache_handle(
+                (&cache.tiles, &cache.cached_tiles, cache.page_height),
                 &self.tile_budget,
                 &self.viewport,
                 (self.scroll_x, self.scroll_y),
                 dpr,
-            ),
+            );
         }
+        let frame = self.frame.as_ref()?;
+        let FrameContent::Tiles { tiles, cached_tiles } = &frame.content else {
+            return None;
+        };
+        tile_cache_handle(
+            (tiles, cached_tiles, frame.page_height),
+            &frame.tile_budget,
+            &self.viewport,
+            (self.scroll_x, self.scroll_y),
+            dpr,
+        )
     }
 
     /// Returns the full page height from whichever cache is active (0 if not yet rendered).
     pub fn page_height(&self) -> f64 {
-        match self.active_page() {
-            Some(page) => page.page_height(),
-            None => self.active_page_height().unwrap_or(0.0),
-        }
+        self.active_page_height().unwrap_or(0.0)
     }
 
     /// The full page width, the horizontal counterpart of [`Self::page_height`]: the root box's
     /// width from whichever cache is active (0 if not yet rendered). No wider than the
     /// viewport unless the content overflows it.
     pub fn page_width(&self) -> f64 {
-        match self.active_page() {
-            Some(page) => page.page_width(),
-            None => self.pipeline_cache.as_ref().map_or(0.0, |c| c.page_width),
+        if self.active_page().is_some() {
+            return self.frame.as_ref().map_or(0.0, |frame| frame.page_width);
         }
+        self.pipeline_cache.as_ref().map_or(0.0, |c| c.page_width)
     }
 
     /// Placed GPU tiles for the current pipeline cache, in page coordinates. Empty unless the
@@ -2259,8 +2351,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Current scroll offset in CSS pixels.
     pub fn scroll_xy(&self) -> (f64, f64) {
-        self.active_page()
-            .map_or((self.scroll_x, self.scroll_y), DocumentState::scroll_xy)
+        (self.scroll_x, self.scroll_y)
     }
 
     /// Cursor shape for what is under the pointer, as of the last [`Self::update_hover`].
@@ -2487,10 +2578,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Returns the render list
     #[inline]
     pub fn render_list(&self) -> &RenderList {
-        match self.active_page() {
-            Some(page) => page.render_list(),
-            None => &self.render_list,
-        }
+        &self.render_list
     }
 }
 
@@ -2551,42 +2639,35 @@ fn media_environment(
 
 /// Tile-cache statistics for diagnostics: `(tile count, CPU pixel bytes)`; see
 /// [`BrowsingContext::tile_stats`].
-fn tile_stats(cache: &PipelineCache) -> (usize, usize) {
-    let bytes = cache
-        .tiles
+fn tile_stats(tiles: &[BakedTile]) -> (usize, usize) {
+    let bytes = tiles
         .iter()
         .map(|t| match &t.pixels {
             TilePixels::Cpu(data) => data.len(),
             _ => 0,
         })
         .sum();
-    (cache.tiles.len(), bytes)
+    (tiles.len(), bytes)
 }
 
-/// A `TileCache` handle over `cache` for a viewport at `scroll`, with the tiles it shows
-/// marked as used.
+/// A `TileCache` handle over a page's tiles (baked, as the compositor takes them, and the
+/// page's height) for a viewport at `scroll`, with the tiles it shows marked as used.
 fn tile_cache_handle(
-    cache: &PipelineCache,
+    (tiles, cached_tiles, page_height): (&[BakedTile], &Arc<Vec<CachedTile>>, f64),
     tile_budget: &TileBudget,
     viewport: &Viewport,
     (scroll_x, scroll_y): (f64, f64),
     dpr: u32,
 ) -> Option<ExternalHandle> {
-    tile_budget.touch_composited(
-        &cache.tiles,
-        scroll_x,
-        scroll_y,
-        viewport.width as f64,
-        viewport.height as f64,
-    );
+    tile_budget.touch_composited(tiles, scroll_x, scroll_y, viewport.width as f64, viewport.height as f64);
     Some(ExternalHandle::TileCache {
         viewport_width: viewport.width,
         viewport_height: viewport.height,
         dpr,
         scroll_x: scroll_x as f32,
         scroll_y: scroll_y as f32,
-        page_height: cache.page_height as f32,
-        tiles: Arc::clone(&cache.cached_tiles),
+        page_height: page_height as f32,
+        tiles: Arc::clone(cached_tiles),
     })
 }
 
@@ -2613,7 +2694,11 @@ impl<C: RenderConfiguration> RenderContext for BrowsingContext<C> {
         BrowsingContext::render_list(self)
     }
     fn paint_scene(&self) -> Option<&dyn Any> {
-        self.active_page().and_then(|page| page.paint_scene())
+        self.active_page()?;
+        match &self.frame.as_ref()?.content {
+            FrameContent::Scene(scene) => Some(&**scene as &dyn Any),
+            FrameContent::Tiles { .. } => None,
+        }
     }
     fn scroll_offset(&self) -> (f64, f64) {
         self.scroll_xy()
@@ -2661,11 +2746,11 @@ fn pipeline_build_scene(
 
     SceneCache {
         layer_list,
-        scene: PaintScene {
+        scene: Arc::new(PaintScene {
             commands,
             media_store,
             page_height,
-        },
+        }),
     }
 }
 
@@ -3423,10 +3508,10 @@ fn order_baked_tiles_by_layer(
 ///
 /// Selects tiles that intersect `(scroll_x, scroll_y, vp_w, vp_h)` and blits them at
 /// screen-relative positions. This is the only work done on every scroll tick.
-fn pipeline_composite(cache: &PipelineCache, scroll_x: f64, scroll_y: f64, vp_w: f64, vp_h: f64, rl: &mut RenderList) {
+fn pipeline_composite(tiles: &[BakedTile], scroll_x: f64, scroll_y: f64, vp_w: f64, vp_h: f64, rl: &mut RenderList) {
     let ts7 = timing_start!(gosub_shared::timing::Timing::PipelineComposite);
 
-    for tile in &cache.tiles {
+    for tile in tiles {
         // Resolve the tile's position in viewport space (fixed tiles ignore scroll), then cull
         // against the viewport rect [0, vp].
         let (ex, ey) = anchored_tile_pos(tile.page_x, tile.page_y, scroll_x, scroll_y, tile.anchor);
@@ -3875,6 +3960,24 @@ mod tests {
             let attempts = ctx.remote_epoch();
             ctx.rebuild_pipeline_cache_if_needed();
             assert!(ctx.remote_epoch() > attempts, "the full render went to the renderer");
+        }
+
+        /// What the tab half decided against the document half's frame while it showed the page
+        /// does not outlive the renderer taking the page back: a scroll the renderer's page
+        /// covers is composited from it.
+        #[test]
+        fn the_frame_and_what_it_owed_go_when_the_renderer_takes_the_page_back() {
+            let mut ctx = internal(LINK);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.local_fallback);
+            assert!(ctx.frame.is_some());
+            ctx.set_scroll(0.0, 2400.0);
+            ctx.set_scroll(0.0, 0.0);
+
+            land(&mut ctx, PassKind::Media, remote_page(5000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            assert!(ctx.frame.is_none(), "the document half's frame kept");
+            assert!(ctx.take_scroll_handle(1).is_some(), "the scroll fast path held back");
         }
 
         /// Web fonts that land while a renderer shows a page parsed here are decided against the
@@ -6016,6 +6119,141 @@ mod tests {
             );
             assert_eq!(ctx.page_height(), page_height, "extending must reuse the cached layout");
             assert!(!ctx.page().raster_dirty, "the extension must satisfy the scroll");
+        }
+
+        /// A scroll inside the window is composited from the frame the document half handed
+        /// over, not from what that half holds: on its own thread it may be rendering the next.
+        #[test]
+        fn a_scroll_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let page_height = ctx.page_height();
+            assert!(page_height > 0.0);
+            ctx.page_mut().pipeline_cache = None;
+
+            ctx.set_scroll(0.0, 50.0);
+            let Some(ExternalHandle::TileCache {
+                scroll_y,
+                tiles,
+                page_height: handed_height,
+                ..
+            }) = ctx.take_scroll_handle(1)
+            else {
+                panic!("no scroll-only frame");
+            };
+            assert_eq!(scroll_y, 50.0);
+            assert!(!tiles.is_empty());
+            assert_eq!(f64::from(handed_height), page_height);
+            assert_eq!(ctx.page_height(), page_height);
+            assert!(ctx.tile_stats().0 > 0);
+            // and it is clamped to the frame's page
+            ctx.set_scroll(0.0, 1.0e9);
+            assert_eq!(ctx.scroll_xy().1, page_height - f64::from(ctx.viewport().height));
+        }
+
+        /// The null backend's display list is composited here too, at this half's scroll.
+        #[test]
+        fn the_render_list_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_render_list_if_needed();
+            ctx.page_mut().pipeline_cache = None;
+
+            ctx.set_scroll(0.0, 50.0);
+            ctx.rebuild_render_list_if_needed();
+            let blits: Vec<f32> = ctx
+                .render_list()
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Blit { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .collect();
+            assert!(!blits.is_empty(), "nothing composited");
+            assert!(blits.contains(&-50.0), "not composited at the scroll: {blits:?}");
+        }
+
+        /// The GPU scene is the frame's: kept while the document half lets go of its own, and a
+        /// scroll alone is a new scene to present.
+        #[test]
+        fn the_gpu_scene_is_the_frames() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_scene_cache_if_needed();
+            let epoch = ctx.scene_epoch();
+            ctx.page_mut().scene_cache = None;
+
+            assert!(RenderContext::paint_scene(&ctx).is_some_and(|scene| scene.is::<PaintScene>()));
+            ctx.rebuild_scene_cache_if_needed();
+            assert_eq!(ctx.scene_epoch(), epoch, "nothing changed");
+            ctx.set_scroll(0.0, 1.0);
+            ctx.rebuild_scene_cache_if_needed();
+            assert_ne!(ctx.scene_epoch(), epoch, "a scroll is a new scene");
+            assert!(RenderContext::paint_scene(&ctx).is_some());
+        }
+
+        /// A DPR change drops the frame before the scroll path could hand its tiles out at the
+        /// new ratio, as a new screen size does before the page is laid out for it.
+        #[test]
+        fn a_dpr_or_screen_change_drops_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 50.0);
+            ctx.invalidate_raster_if_dpr_changed(2);
+            assert!(ctx.take_scroll_handle(2).is_none(), "tiles of the old ratio handed out");
+            assert_eq!(ctx.page_height(), 0.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.tile_cache_handle(2).is_some());
+
+            let screen = *ctx.viewport();
+            ctx.set_viewport(Viewport {
+                width: screen.width + 100,
+                ..screen
+            });
+            assert_eq!(ctx.page_height(), 0.0, "the page of the old screen kept");
+            ctx.set_scroll(0.0, 100.0);
+            assert!(ctx.take_scroll_handle(2).is_none());
+        }
+
+        /// A new document has nothing to composite until it renders: not the last one's tiles.
+        #[test]
+        fn a_new_document_starts_without_a_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_render_list_if_needed();
+            assert!(ctx.tile_stats().0 > 0);
+            let blits = |ctx: &BrowsingContext<DefaultRenderConfig>| {
+                ctx.render_list()
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, DisplayItem::Blit { .. }))
+                    .count()
+            };
+            assert!(blits(&ctx) > 0);
+
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<p>short</p>");
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            assert_eq!(ctx.page_height(), 0.0);
+            assert_eq!(ctx.page_width(), 0.0);
+            assert_eq!(ctx.tile_stats(), (0, 0));
+            assert!(ctx.tile_cache_handle(1).is_none());
+            assert_eq!(blits(&ctx), 0, "the last document's list kept");
+        }
+
+        /// Once the window is extended, a scroll inside the new window takes the fast path again.
+        #[test]
+        fn a_scroll_after_an_extension_is_composited_from_the_frame() {
+            let (mut ctx, _) = tall_page_context(128);
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 5000.0);
+            assert!(ctx.take_scroll_handle(1).is_none());
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            ctx.set_scroll(0.0, 5050.0);
+            assert!(
+                ctx.take_scroll_handle(1).is_some(),
+                "no scroll-only frame after the extension"
+            );
         }
 
         /// A page far wider than the viewport rasters only the columns around it, and a sideways

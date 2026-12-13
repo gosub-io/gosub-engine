@@ -71,7 +71,9 @@ pub fn downcast_rasterizer(erased: Box<dyn Any + Send + Sync>) -> Option<Box<dyn
 use crate::common::texture::TilePixels;
 use crate::render::backend::CachedTile;
 
-/// A single rasterized tile with its page-coordinate position, ready to blit.
+/// A single rasterized tile with its page-coordinate position, ready to blit. Cloned, it
+/// shares its pixels.
+#[derive(Clone)]
 pub struct BakedTile {
     pub page_x: f64,
     pub page_y: f64,

@@ -15,8 +15,6 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The document's URL: the base for its web fonts, and the fragment autofocus defers to.
     pub(super) document_url: Option<Url>,
 
-    // Rendering commands to paint the tab onto a surface
-    pub(super) render_list: RenderList,
     /// What changed since the last frame and how much of the pipeline that invalidates.
     /// Replaces the former cluster of whole-document dirty booleans; see [`Damage`].
     pub(super) damage: Damage,
@@ -36,11 +34,11 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// Navigation the pipeline's timings are attributed to.
     pub(super) timing_scope: Option<gosub_shared::timing::ScopeId>,
 
-    /// Current scroll offset in CSS pixels.
+    /// The scroll offset in CSS pixels the tab half last gave: what the next render rasters
+    /// around and input hit-tests against. Moving it renders nothing; the tab half composites
+    /// a scroll from its [`Frame`].
     pub(super) scroll_x: f64,
     pub(super) scroll_y: f64,
-    /// True when only the scroll offset changed (no full re-layout needed).
-    pub(super) scroll_dirty: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
     /// Cheaper than a content rebuild: extending re-uses the cached layout.
     pub(super) raster_dirty: bool,
@@ -131,10 +129,32 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     pub(super) config_store: Config,
 
     /// LRU bookkeeping + eviction for the tile caches, bounded by the
-    /// `renderer.tile.cache_budget_bytes` setting.
-    pub(super) tile_budget: TileBudget,
+    /// `renderer.tile.cache_budget_bytes` setting. Shared with the tab half through the
+    /// [`Frame`]: this half evicts, the tab half marks what it composites.
+    pub(super) tile_budget: Arc<TileBudget>,
     /// The tab's name on the telemetry firehose.
     telemetry_tab: String,
+}
+
+/// What the document half rendered last, handed to the tab half after each render: the tab
+/// half composites and scrolls over it, and asks this half for a render only when it does not
+/// cover what is to be shown.
+pub(super) struct Frame {
+    pub content: FrameContent,
+    pub page_width: f64,
+    pub page_height: f64,
+    pub tile_budget: Arc<TileBudget>,
+}
+
+/// What a [`Frame`] shows the page with.
+pub(super) enum FrameContent {
+    /// The tiles, as the pipeline cache holds them and as the compositor takes them.
+    Tiles {
+        tiles: Vec<BakedTile>,
+        cached_tiles: Arc<Vec<CachedTile>>,
+    },
+    /// The page's paint commands, on the GPU-scene path.
+    Scene(Arc<PaintScene>),
 }
 
 /// The font system caret placement falls back to, made at most once per tab.
@@ -171,7 +191,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let mut state = Self {
             document: Some(doc),
             document_url,
-            render_list: RenderList::new(),
             damage: Damage::none(),
             viewport: setup.device_viewport,
             device_viewport: setup.device_viewport,
@@ -181,7 +200,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             timing_scope: setup.timing_scope,
             scroll_x: setup.scroll.0,
             scroll_y: setup.scroll.1,
-            scroll_dirty: false,
             raster_dirty: false,
             cache_dpr: setup.cache_dpr,
             content_generation: 0,
@@ -211,7 +229,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             raster_strategy: setup.raster_strategy,
             media_store: setup.media_store,
             config_store: setup.config_store,
-            tile_budget: TileBudget::new(),
+            tile_budget: Arc::new(TileBudget::new()),
             telemetry_tab: setup.telemetry_tab,
         };
         state.damage.rebuild();
@@ -418,7 +436,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
         self.scroll_x = x;
         self.scroll_y = y;
-        self.scroll_dirty = true;
         // Compositing cannot conjure up tiles that were never rastered or were evicted, so ask
         // for a window extension rather than a full (re-laying-out) render.
         if self.tile_budget.needs_rerender(self.page_view(), self.page_size()) {
@@ -465,10 +482,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         media_environment(&self.config_store, &self.viewport, &self.device_viewport, scripting)
     }
 
-    pub fn scene_epoch(&self) -> u64 {
-        self.scene_epoch
-    }
-
     /// Force a full rebuild on the next frame. Embedders use this when something outside the
     /// engine's knowledge changed; internal callers should record the narrowest [`Damage`] they
     /// can instead.
@@ -483,7 +496,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.pipeline_cache = None;
         self.scene_cache = None;
         self.zoom_tiles = None;
-        self.render_list = RenderList::new();
         self.hover_rerenders = false;
     }
 
@@ -675,8 +687,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
     /// Full pipeline rebuild (stages 1–6): re-tiles and re-rasterizes the whole page,
     /// carrying over the previous tile-pixel cache, then clears the content dirty flags.
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`].
     pub(super) fn rebuild_full_pipeline(&mut self) {
         self.content_generation = self.content_generation.wrapping_add(1);
         // `pipeline_build_cache` is synchronous - no await can move this work to another
@@ -805,9 +815,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// - **Raster window**: layout and paint both still hold; the scroll just moved far enough
     ///   that more of the page needs rasterizing.
     /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6 over the whole page.
-    ///
-    /// Shared by [`Self::rebuild_pipeline_cache_if_needed`] and
-    /// [`Self::rebuild_render_list_if_needed`] so both backends make the same choice.
     fn refresh_pipeline_cache(&mut self) {
         self.sync_interaction();
         let level = self.damage.level();
@@ -880,93 +887,54 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
     }
 
-    /// Rebuild stages 1-6 (pipeline cache) if content has changed, without building a display
-    /// list. Used by TileCache backends (Cairo, Skia, Vello) which composite tiles directly
-    /// on the host thread and never consume the render list.
+    /// Rebuild stages 1-6 (pipeline cache) if content changed or the scroll left the raster
+    /// window. Every tile backend renders through this, and so does the null backend: the tab
+    /// half composites the tiles, into a display list for the latter.
     pub fn rebuild_pipeline_cache_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
+        if self.damage.is_none() && !self.raster_dirty {
             return;
         }
         self.refresh_pipeline_cache();
-        self.scroll_dirty = false;
-        self.scene_epoch = self.scene_epoch.wrapping_add(1);
-    }
-
-    /// Build/refresh the device-agnostic render list if needed.
-    ///
-    /// Content damage goes through [`Self::refresh_pipeline_cache`], which picks the cheapest
-    /// tier that covers it; a scroll-only change re-composites the cached tiles at the new
-    /// offset with no layout or rasterization work.
-    pub fn rebuild_render_list_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty && !self.raster_dirty {
-            return;
-        }
-
-        self.refresh_pipeline_cache();
-
-        let mut rl = RenderList::default();
-        rl.items.push(DisplayItem::Clear {
-            color: parse_clear_color(&self.config_store.get_string("renderer.clear_color")),
-        });
-        if let Some(cache) = &self.pipeline_cache {
-            pipeline_composite(
-                cache,
-                self.scroll_x,
-                self.scroll_y,
-                self.viewport.width as f64,
-                self.viewport.height as f64,
-                &mut rl,
-            );
-            self.tile_budget.touch_composited(
-                &cache.tiles,
-                self.scroll_x,
-                self.scroll_y,
-                self.viewport.width as f64,
-                self.viewport.height as f64,
-            );
-        }
-        self.render_list = rl;
-
-        self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
     /// GPU-scene path: rebuild the page's paint-command list when content changed.
     ///
     /// Runs stages 1–3 (render tree → layout → layering) and paints every element into one
-    /// ordered command list - no tiling, rasterization, or tile compositing. Scroll-only changes
-    /// don't rebuild anything (the backend re-renders with a new translate); they just advance the
-    /// scene epoch so the worker emits a frame.
+    /// ordered command list - no tiling, rasterization, or tile compositing. A scroll rebuilds
+    /// nothing: the backend renders the same scene with a new translate.
     pub fn rebuild_scene_cache_if_needed(&mut self) {
-        if self.damage.is_none() && !self.scroll_dirty {
+        if self.damage.is_none() {
             return;
         }
         // Any content damage rebuilds the whole command list. Paint-level damage could reuse
         // the cached layout the way the tile path does, but a GPU re-paint is cheap and avoids
         // the partial-repaint bookkeeping; revisit if it proves hot.
-        if !self.damage.is_none() {
-            self.sync_interaction();
-            let media_env = self.media_environment();
-            // Release the previous scene's handle on the retained layout tree before laying out.
-            // It is the other owner, and a geometry-only pass has to be sole owner or
-            // `Arc::make_mut` copies the whole tree instead of reusing it - a copy thrown away
-            // moments later when the cache below replaces it. `rebuild_full_pipeline` drops its
-            // own cache first for the same reason.
-            self.scene_cache = None;
-            if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
-                self.scene_cache = Some(pipeline_build_scene(
-                    layer_list,
-                    page_height,
-                    &self.viewport,
-                    self.rasterizer.as_deref(),
-                    self.media_store.clone(),
-                ));
-            }
-            self.damage = Damage::none();
-            self.style_fingerprint = self.style_environment_fingerprint();
+        self.sync_interaction();
+        let media_env = self.media_environment();
+        // Release the previous scene's handle on the retained layout tree before laying out.
+        // It is the other owner, and a geometry-only pass has to be sole owner or
+        // `Arc::make_mut` copies the whole tree instead of reusing it - a copy thrown away
+        // moments later when the cache below replaces it. `rebuild_full_pipeline` drops its
+        // own cache first for the same reason.
+        self.scene_cache = None;
+        if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+            self.scene_cache = Some(pipeline_build_scene(
+                layer_list,
+                page_height,
+                &self.viewport,
+                self.rasterizer.as_deref(),
+                self.media_store.clone(),
+            ));
         }
-        self.scroll_dirty = false;
+        self.damage = Damage::none();
+        self.style_fingerprint = self.style_environment_fingerprint();
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
+    }
+
+    /// Whether anything this half rendered is still there: a change of screen or DPR drops it.
+    pub(super) fn has_render(&self) -> bool {
+        self.scene_cache.is_some() || self.pipeline_cache.is_some()
     }
 
     /// The active layer list for hit-testing - from the GPU scene cache or the CPU pipeline cache,
@@ -1001,48 +969,34 @@ impl<C: RenderConfiguration> DocumentState<C> {
             .or_else(|| self.pipeline_cache.as_ref().map(|c| c.page_height))
     }
 
-    /// If only the scroll offset changed (no content/layout change), returns a zero-copy
-    /// `ExternalHandle::TileCache` that the host can composite directly, bypassing the Cairo
-    /// render pipeline entirely. Returns `None` when a full render is needed.
+    /// What the tab half composites until the next render: the tiles or the scene, and the
+    /// page's size. `None` before the first render, and once a change dropped what was rendered.
     ///
-    /// Calling this consumes the scroll-dirty flag and advances the scene epoch.
-    pub fn take_scroll_handle(&mut self, dpr: u32) -> Option<ExternalHandle> {
-        // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
-        // content damage means the tiles themselves are wrong.
-        if !self.scroll_dirty || !self.damage.is_none() || self.raster_dirty {
-            return None;
-        }
-        let cache = self.pipeline_cache.as_ref()?;
-        let handle = ExternalHandle::TileCache {
-            viewport_width: self.viewport.width,
-            viewport_height: self.viewport.height,
-            dpr,
-            scroll_x: self.scroll_x as f32,
-            scroll_y: self.scroll_y as f32,
-            page_height: cache.page_height as f32,
-            tiles: Arc::clone(&cache.cached_tiles),
+    /// A document renders one way, its backend's. Should both caches be there, the scene is the
+    /// frame, as it is the layer list hit tests read ([`Self::active_layer_list`]).
+    pub(super) fn frame(&self) -> Option<Frame> {
+        let (content, page_width, page_height) = match (&self.scene_cache, &self.pipeline_cache) {
+            (Some(cache), _) => (
+                FrameContent::Scene(Arc::clone(&cache.scene)),
+                cache.layer_list.layout_tree.root_dimension.width,
+                cache.scene.page_height,
+            ),
+            (None, Some(cache)) => (
+                FrameContent::Tiles {
+                    tiles: cache.tiles.clone(),
+                    cached_tiles: Arc::clone(&cache.cached_tiles),
+                },
+                cache.page_width,
+                cache.page_height,
+            ),
+            (None, None) => return None,
         };
-        self.tile_budget.touch_composited(
-            &cache.tiles,
-            self.scroll_x,
-            self.scroll_y,
-            self.viewport.width as f64,
-            self.viewport.height as f64,
-        );
-        self.scroll_dirty = false;
-        self.scene_epoch = self.scene_epoch.wrapping_add(1);
-        Some(handle)
-    }
-
-    /// Returns a `TileCache` handle from the current pipeline cache regardless of dirty flags.
-    pub fn tile_cache_handle(&self, dpr: u32) -> Option<ExternalHandle> {
-        tile_cache_handle(
-            self.pipeline_cache.as_ref()?,
-            &self.tile_budget,
-            &self.viewport,
-            (self.scroll_x, self.scroll_y),
-            dpr,
-        )
+        Some(Frame {
+            content,
+            page_width,
+            page_height,
+            tile_budget: Arc::clone(&self.tile_budget),
+        })
     }
 
     /// Returns the full page height from whichever cache is active (0 if not yet rendered).
@@ -1530,12 +1484,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
         (visual_dirty, url_changed, link_url)
     }
-
-    /// Returns the render list
-    #[inline]
-    pub fn render_list(&self) -> &RenderList {
-        &self.render_list
-    }
 }
 
 impl<C: RenderConfiguration> HasConfig for DocumentState<C> {
@@ -1630,20 +1578,5 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
             width: bb.width,
             height: bb.height,
         })
-    }
-}
-
-impl<C: RenderConfiguration> RenderContext for DocumentState<C> {
-    fn viewport(&self) -> &Viewport {
-        &self.viewport
-    }
-    fn render_list(&self) -> &RenderList {
-        &self.render_list
-    }
-    fn paint_scene(&self) -> Option<&dyn Any> {
-        self.scene_cache.as_ref().map(|c| &c.scene as &dyn Any)
-    }
-    fn scroll_offset(&self) -> (f64, f64) {
-        (self.scroll_x, self.scroll_y)
     }
 }
