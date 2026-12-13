@@ -2427,7 +2427,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
         );
         let from_renderer = self.remote_input_available();
         for (provenance, effect) in self.context.take_input_effects() {
-            match action_for(effect, provenance, self.current_url.as_ref(), viewport) {
+            match action_for(
+                effect,
+                provenance,
+                self.current_url.as_ref(),
+                from_renderer.then_some(viewport),
+            ) {
                 Ok(Action::Focus { focused, editable }) => {
                     self.page_focus = focused.then_some(editable);
                     self.send_event(EngineEvent::FocusChanged {

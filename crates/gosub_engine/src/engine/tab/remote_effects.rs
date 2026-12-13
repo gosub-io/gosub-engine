@@ -49,12 +49,14 @@ pub(crate) enum Action {
 
 /// Judge one effect. `current` is the page the input went to, which a
 /// navigation resolves against and whose scheme decides what it may reach;
-/// `viewport` bounds any rectangle. `Err` names what was refused, for the log.
+/// `viewport` bounds a picker's rectangle when a renderer process sent it
+/// (`None` for a page parsed here, whose box is the control's own). `Err`
+/// names what was refused, for the log.
 pub(crate) fn action_for(
     effect: Effect,
     provenance: InputProvenance,
     current: Option<&Url>,
-    viewport: (f64, f64),
+    viewport: Option<(f64, f64)>,
 ) -> Result<Action, &'static str> {
     match effect {
         Effect::Focus { focused, editable, .. } => Ok(Action::Focus { focused, editable }),
@@ -102,7 +104,7 @@ pub(crate) fn action_for(
             step,
         } => Ok(Action::Picker {
             kind,
-            bounds: clamp(bounds, viewport),
+            bounds: viewport.map_or(bounds, |viewport| clamp(bounds, viewport)),
             value,
             min,
             max,
@@ -184,7 +186,7 @@ mod tests {
             referrer_policy: Some(crate::fork_server::protocol::WireReferrerPolicy::NoReferrer),
         };
         assert!(matches!(
-            action_for(nav("/submit?x=1", false), key("Enter", 0), Some(&page()), (800.0, 600.0)),
+            action_for(nav("/submit?x=1", false), key("Enter", 0), Some(&page()), Some((800.0, 600.0))),
             Ok(Action::Navigate {
                 url,
                 method: Method::GET,
@@ -193,7 +195,7 @@ mod tests {
             }) if url.as_str() == "https://page.test/submit?x=1"
         ));
         assert!(matches!(
-            action_for(nav("/submit", true), key("Enter", 0), Some(&page()), (800.0, 600.0)),
+            action_for(nav("/submit", true), key("Enter", 0), Some(&page()), Some((800.0, 600.0))),
             Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::UrlEncoded(b)), .. }) if b == "a=1"
         ));
         // A multipart body goes on as entries: the broker encodes it and picks the boundary.
@@ -204,7 +206,7 @@ mod tests {
             referrer_policy: None,
         };
         assert!(matches!(
-            action_for(parts, key("Enter", 0), Some(&page()), (800.0, 600.0)),
+            action_for(parts, key("Enter", 0), Some(&page()), Some((800.0, 600.0))),
             Ok(Action::Navigate { method: Method::POST, body: Some(crate::engine::form::FormBody::Multipart(e)), .. })
                 if e == [("a".to_string(), "1".to_string())]
         ));
@@ -212,19 +214,25 @@ mod tests {
             nav("javascript:alert(1)", false),
             key("Enter", 0),
             Some(&page()),
-            (800.0, 600.0)
+            Some((800.0, 600.0))
         )
         .is_err());
         assert!(action_for(
             nav("file:///etc/passwd", false),
             key("Enter", 0),
             Some(&page()),
-            (800.0, 600.0)
+            Some((800.0, 600.0))
         )
         .is_err());
-        assert!(action_for(nav("/x", false), key("Enter", 0), None, (800.0, 600.0)).is_err());
+        assert!(action_for(nav("/x", false), key("Enter", 0), None, Some((800.0, 600.0))).is_err());
         let local = Url::parse("file:///home/u/page.html").unwrap();
-        assert!(action_for(nav("other.html", false), key("Enter", 0), Some(&local), (800.0, 600.0)).is_ok());
+        assert!(action_for(
+            nav("other.html", false),
+            key("Enter", 0),
+            Some(&local),
+            Some((800.0, 600.0))
+        )
+        .is_ok());
     }
 
     #[test]
@@ -233,22 +241,34 @@ mod tests {
             cursor: HitCursor::Text,
         };
         assert_eq!(
-            action_for(cursor.clone(), pointer(), Some(&page()), (800.0, 600.0)),
+            action_for(cursor.clone(), pointer(), Some(&page()), Some((800.0, 600.0))),
             Ok(Action::Cursor(CursorShape::Text))
         );
-        assert!(action_for(cursor, key("a", 0), Some(&page()), (800.0, 600.0)).is_err());
+        assert!(action_for(cursor, key("a", 0), Some(&page()), Some((800.0, 600.0))).is_err());
     }
 
     #[test]
     fn clipboard_effects_need_the_chord_that_asks_for_them() {
         let write = Effect::ClipboardWrite { text: "secret".into() };
-        assert!(action_for(write.clone(), key("c", CONTROL), Some(&page()), (800.0, 600.0)).is_ok());
-        assert!(action_for(write.clone(), key("x", CONTROL), Some(&page()), (800.0, 600.0)).is_ok());
-        assert!(action_for(write.clone(), key("a", CONTROL), Some(&page()), (800.0, 600.0)).is_err());
-        assert!(action_for(write.clone(), key("c", 0), Some(&page()), (800.0, 600.0)).is_err());
-        assert!(action_for(write, pointer(), Some(&page()), (800.0, 600.0)).is_err());
-        assert!(action_for(Effect::PasteRequested, key("v", CONTROL), Some(&page()), (800.0, 600.0)).is_ok());
-        assert!(action_for(Effect::PasteRequested, key("c", CONTROL), Some(&page()), (800.0, 600.0)).is_err());
+        assert!(action_for(write.clone(), key("c", CONTROL), Some(&page()), Some((800.0, 600.0))).is_ok());
+        assert!(action_for(write.clone(), key("x", CONTROL), Some(&page()), Some((800.0, 600.0))).is_ok());
+        assert!(action_for(write.clone(), key("a", CONTROL), Some(&page()), Some((800.0, 600.0))).is_err());
+        assert!(action_for(write.clone(), key("c", 0), Some(&page()), Some((800.0, 600.0))).is_err());
+        assert!(action_for(write, pointer(), Some(&page()), Some((800.0, 600.0))).is_err());
+        assert!(action_for(
+            Effect::PasteRequested,
+            key("v", CONTROL),
+            Some(&page()),
+            Some((800.0, 600.0))
+        )
+        .is_ok());
+        assert!(action_for(
+            Effect::PasteRequested,
+            key("c", CONTROL),
+            Some(&page()),
+            Some((800.0, 600.0))
+        )
+        .is_err());
     }
 
     /// The report is in its layer's px: the broker passes a box right of the viewport (a
@@ -271,7 +291,7 @@ mod tests {
             bounds: got,
             anchor,
             message,
-        }) = action_for(invalid, pointer(), Some(&page()), (800.0, 600.0))
+        }) = action_for(invalid, pointer(), Some(&page()), Some((800.0, 600.0)))
         else {
             panic!("a report is always believed");
         };
@@ -295,7 +315,9 @@ mod tests {
             max: None,
             step: None,
         };
-        let Ok(Action::Picker { bounds, .. }) = action_for(picker, pointer(), Some(&page()), (800.0, 600.0)) else {
+        let Ok(Action::Picker { bounds, .. }) =
+            action_for(picker.clone(), pointer(), Some(&page()), Some((800.0, 600.0)))
+        else {
             panic!("a picker is always believed");
         };
         assert_eq!(
@@ -307,12 +329,25 @@ mod tests {
                 height: 50.0
             }
         );
+        // a page parsed here: the control's own box, as the shell is told
+        let Ok(Action::Picker { bounds, .. }) = action_for(picker, pointer(), Some(&page()), None) else {
+            panic!("a picker is always believed");
+        };
+        assert_eq!(
+            bounds,
+            WireRect {
+                x: 790.0,
+                y: -20.0,
+                width: 100.0,
+                height: 50.0
+            }
+        );
     }
 
     #[test]
     fn a_page_scroll_is_held_to_the_key_that_asks_for_it() {
         const SHIFT: u8 = 0b0001;
-        let scroll = |provenance| action_for(Effect::KeyNotTaken, provenance, Some(&page()), (800.0, 600.0));
+        let scroll = |provenance| action_for(Effect::KeyNotTaken, provenance, Some(&page()), Some((800.0, 600.0)));
         assert_eq!(scroll(key("ArrowDown", 0)), Ok(Action::ScrollKey(ScrollKey::LineDown)));
         assert_eq!(scroll(key(" ", SHIFT)), Ok(Action::ScrollKey(ScrollKey::PageUp)));
         assert!(scroll(key("a", 0)).is_err());

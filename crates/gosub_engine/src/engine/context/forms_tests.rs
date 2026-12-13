@@ -2783,8 +2783,7 @@ fn every_effect_is_believed_from_its_event() {
         for (provenance, effect) in ctx.take_input_effects() {
             let kind = format!("{effect:?}");
             seen.insert(kind.split([' ', '{']).next().unwrap_or_default().to_owned());
-            let judged =
-                crate::engine::tab::remote_effects::action_for(effect.clone(), provenance, Some(&url), (800.0, 600.0));
+            let judged = crate::engine::tab::remote_effects::action_for(effect.clone(), provenance, Some(&url), None);
             assert!(judged.is_ok(), "{name}: {effect:?} refused: {judged:?}");
         }
     }
