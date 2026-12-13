@@ -464,12 +464,53 @@ PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: 
 PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 6
 FILE html/dom/elements/global-attributes/custom-attrs.html
 FILE html/dom/elements/global-attributes/dataset-delete.html
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['foo'] should also remove an attribute with name 'data-foo' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['fooBar'] should also remove an attribute with name 'data-foo-bar' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['-'] should also remove an attribute with name 'data--' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['Foo'] should also remove an attribute with name 'data--foo' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['-foo'] should not remove an attribute with name 'data--foo' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['-Foo'] should also remove an attribute with name 'data---foo' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset[''] should also remove an attribute with name 'data-' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['à'] should also remove an attribute with name 'data-à' should it exist.
+PASS html/dom/elements/global-attributes/dataset-delete.html :: Deleting element.dataset['foo'] should not throw if even if the element does now have an attribute with the name data-foo.
 FILE html/dom/elements/global-attributes/dataset-enumeration.html
+PASS html/dom/elements/global-attributes/dataset-enumeration.html :: A dataset should be enumeratable.
+PASS html/dom/elements/global-attributes/dataset-enumeration.html :: Only attributes who qualify as dataset properties should be enumeratable in the dataset.
 FILE html/dom/elements/global-attributes/dataset-get.html
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['foo'] should return the value of element.getAttribute('data-foo')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['fooBar'] should return the value of element.getAttribute('data-foo-bar')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['-'] should return the value of element.getAttribute('data--')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['Foo'] should return the value of element.getAttribute('data--foo')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['-Foo'] should return the value of element.getAttribute('data---foo')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['foo'] should return the value of element.getAttribute('data-Foo')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset[''] should return the value of element.getAttribute('data-')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['à'] should return the value of element.getAttribute('data-à')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Getting element.dataset['toString'] should return the value of element.getAttribute('data-to-string')'
+PASS html/dom/elements/global-attributes/dataset-get.html :: Tests that an attribute named dataFoo does not make an entry in the dataset DOMStringMap.
 FILE html/dom/elements/global-attributes/dataset.html
+PASS html/dom/elements/global-attributes/dataset.html :: HTML elements should have a .dataset
+PASS html/dom/elements/global-attributes/dataset.html :: Should return 'undefined' before setting an attribute
+PASS html/dom/elements/global-attributes/dataset.html :: Should return 'value' if that's the value
+PASS html/dom/elements/global-attributes/dataset.html :: Should return the empty string if that's the value
+PASS html/dom/elements/global-attributes/dataset.html :: Should return 'undefined' after removing an attribute
 FILE html/dom/elements/global-attributes/dataset-prototype.html
+PASS html/dom/elements/global-attributes/dataset-prototype.html :: An elements dataset property is an instance of a DOMStringMap
+PASS html/dom/elements/global-attributes/dataset-prototype.html :: Properties on Object.prototype should shine through.
 FILE html/dom/elements/global-attributes/dataset-set.html
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['foo'] should also change the value of element.getAttribute('data-foo')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['fooBar'] should also change the value of element.getAttribute('data-foo-bar')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['-'] should also change the value of element.getAttribute('data--')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['Foo'] should also change the value of element.getAttribute('data--foo')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['-Foo'] should also change the value of element.getAttribute('data---foo')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset[''] should also change the value of element.getAttribute('data-')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['à'] should also change the value of element.getAttribute('data-à')
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['-foo'] should throw a SYNTAX_ERR
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['foo '] should throw an INVALID_CHARACTER_ERR
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset[';foo'] should not throw.
+PASS html/dom/elements/global-attributes/dataset-set.html :: Setting element.dataset['ெfoo'] should also change the value of element.getAttribute('ெfoo')
 FILE html/dom/elements/global-attributes/data_unicode_attr.html
+PASS html/dom/elements/global-attributes/data_unicode_attr.html :: dataset - SBCS
+PASS html/dom/elements/global-attributes/data_unicode_attr.html :: dataset - UNICODE
 FILE html/dom/elements/global-attributes/dir_auto-contained-bdi-L.html
 HARNESS html/dom/elements/global-attributes/dir_auto-contained-bdi-L.html
 FILE html/dom/elements/global-attributes/dir_auto-contained-bdi-L-ref.html

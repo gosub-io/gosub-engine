@@ -10,10 +10,12 @@ use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
 
+use crate::dataset::{DOMStringMap, DOMStringMapData};
 use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement, HTMLTemplateElement};
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
+use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
 use crate::tree::DomTree;
 
@@ -35,6 +37,9 @@ pub struct DomData<R: Runtime> {
     class_lists: TracedMap<NodeId, R>,
     /// Each element's, document's and fragment's `children`, `[SameObject]` as well.
     children: TracedMap<NodeId, R>,
+    /// Each element's `style` and `dataset`, `[SameObject]` as well.
+    styles: TracedMap<NodeId, R>,
+    datasets: TracedMap<NodeId, R>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -44,6 +49,8 @@ impl<R: Runtime> DomData<R> {
             wrappers: TracedMap::new(),
             class_lists: TracedMap::new(),
             children: TracedMap::new(),
+            styles: TracedMap::new(),
+            datasets: TracedMap::new(),
         }
     }
 }
@@ -130,6 +137,28 @@ pub(crate) fn children<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsRe
     let list = s.new_instance::<HTMLCollection>(HTMLCollectionData::children(id))?;
     dom.children.insert(s, id, list.into());
     Ok(list)
+}
+
+/// Element `id`'s `style`: the declaration made before, or a new one.
+pub(crate) fn style<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.styles.load(s, &id).and_then(|style| s.as_object(style)) {
+        return Ok(object);
+    }
+    let style = s.new_instance::<CSSStyleDeclaration>(CSSStyleDeclarationData::new(id))?;
+    dom.styles.insert(s, id, style.into());
+    Ok(style)
+}
+
+/// Element `id`'s `dataset`: the map made before, or a new one.
+pub(crate) fn dataset<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.datasets.load(s, &id).and_then(|map| s.as_object(map)) {
+        return Ok(object);
+    }
+    let map = s.new_instance::<DOMStringMap>(DOMStringMapData::new(id))?;
+    dom.datasets.insert(s, id, map.into());
+    Ok(map)
 }
 
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type

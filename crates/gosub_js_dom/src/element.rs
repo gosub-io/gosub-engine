@@ -1,4 +1,5 @@
-//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8) and `HTMLTemplateElement` (HTML 4.12.3).
+//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8, with `style` and `dataset`) and
+//! `HTMLTemplateElement` (HTML 4.12.3).
 
 use gosub_interface::node::NodeType;
 use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
@@ -355,9 +356,33 @@ impl Element {
 
 pub struct HTMLElement;
 
-// interface HTMLElement : Element, none of its own members yet
+// interface HTMLElement : Element, with ElementCSSInlineStyle and HTMLOrSVGElement
 #[interface(name = "HTMLElement", extends = Element)]
-impl HTMLElement {}
+impl HTMLElement {
+    /// `[SameObject, PutForwards=cssText]`: the same declaration each time, and assigning to
+    /// it sets the declaration's `cssText`. Cached by hand, as `classList` is.
+    #[attribute]
+    fn style<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::style::<R>(s, this.id())
+    }
+
+    /// `[PutForwards=cssText]` (WebIDL 3.7.6), as `classList`'s setter does it.
+    fn set_style<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
+        let element = wrap::<R>(s, this.id())?;
+        let style = s.get(element, "style")?;
+        let Some(style) = s.as_object(style) else {
+            return Err(s.throw_error(ErrorKind::TypeError, "HTMLElement.style is not an object"));
+        };
+        s.try_set(style, "cssText", value)?;
+        Ok(())
+    }
+
+    /// `[SameObject]`.
+    #[attribute(readonly)]
+    fn dataset<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::dataset::<R>(s, this.id())
+    }
+}
 
 pub struct HTMLTemplateElement;
 
