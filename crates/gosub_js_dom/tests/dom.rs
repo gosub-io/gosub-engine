@@ -548,6 +548,12 @@ impl gosub_js_dom::DomTree for Counting {
     fn root(&self) -> NodeId {
         self.inner().root()
     }
+    fn owner_document(&self, id: NodeId) -> NodeId {
+        self.inner().owner_document(id)
+    }
+    fn template_contents(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().template_contents(id)
+    }
     fn node_type(&self, id: NodeId) -> NodeType {
         assert_ne!(
             Some(id),
@@ -578,8 +584,8 @@ impl gosub_js_dom::DomTree for Counting {
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)> {
         self.inner().doctype(id)
     }
-    fn element_by_id(&self, id: &str) -> Option<NodeId> {
-        self.inner().element_by_id(id)
+    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId> {
+        self.inner().element_by_id(document, id)
     }
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
         self.inner().next_sibling(id)
@@ -660,14 +666,14 @@ impl gosub_js_dom::DomTree for Counting {
     fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
         self.inner_mut().replace_token(id, attribute, old, new)
     }
-    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
-        self.inner_mut().create_html_element(local_name)
+    fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError> {
+        self.inner_mut().create_html_element(document, local_name)
     }
-    fn create_text(&mut self, data: &str) -> NodeId {
-        self.inner_mut().create_text(data)
+    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId {
+        self.inner_mut().create_text(document, data)
     }
-    fn create_comment(&mut self, data: &str) -> NodeId {
-        self.inner_mut().create_comment(data)
+    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
+        self.inner_mut().create_comment(document, data)
     }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
@@ -691,7 +697,8 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
         walks: std::cell::Cell::new(0),
         gone: None,
     };
-    let (Some(a), Some(b)) = (tree.element_by_id("a"), tree.element_by_id("b")) else {
+    let root = tree.root();
+    let (Some(a), Some(b)) = (tree.element_by_id(root, "a"), tree.element_by_id(root, "b")) else {
         panic!("no a or b");
     };
     assert_eq!(tree.next_element_sibling(a), Some(b));
@@ -726,7 +733,7 @@ fn a_node_the_document_does_not_hold_is_not_asked_its_type() {
 fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template>light</div>");
     let doc = doc.borrow();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), "h") else {
         panic!("no host");
     };
     let Some(shadow) = doc.shadow_root(host) else {
@@ -745,7 +752,7 @@ fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
 fn a_shadow_tree_of_a_detached_host_is_not_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template></div>");
     let mut doc = doc.borrow_mut();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), "h") else {
         panic!("no host");
     };
     doc.detach(host);
@@ -906,8 +913,6 @@ fn removing_the_first_of_two_duplicate_ids_finds_the_second() {
     );
 }
 
-// Pins a known deviation: DOM 4.4 clones a document into a new Document; here it throws
-// NotSupportedError, as the document has no way to copy itself yet.
 #[test]
 fn clone_node_copies_with_or_without_the_subtree() {
     check(
@@ -918,10 +923,147 @@ fn clone_node_copies_with_or_without_the_subtree() {
             "const deep = a.cloneNode(true); deep.childNodes.length === 2 && deep.textContent === 'onetwo'",
             "deep.firstChild !== a.firstChild && deep.lastChild.parentNode === deep",
             "a.firstChild.cloneNode().data === 'one'",
-            &format!("({THROWN})(() => document.cloneNode()) === 'NotSupportedError 9'"),
             "document.body.appendChild(deep) === deep && document.body.textContent === 'onetwoonetwo'",
         ],
     );
+}
+
+#[test]
+fn a_document_clones_into_a_new_document() {
+    check(
+        "<!DOCTYPE html><html><head><title>t</title></head><body><div id=a>one<i id=b>two</i></div></body></html>",
+        &[
+            // shallow: an empty document of its own
+            "const empty = document.cloneNode(); empty !== document && empty instanceof Document \
+             && empty.nodeType === 9 && empty.childNodes.length === 0 && empty.ownerDocument === null",
+            "empty.documentElement === null && empty.body === null && empty.doctype === null && empty.isConnected",
+            // deep: a copy of the tree, which the copy owns
+            "const copy = document.cloneNode(true); copy !== document && copy instanceof Document \
+             && copy.ownerDocument === null && copy.childNodes.length === document.childNodes.length",
+            "copy.doctype !== document.doctype && copy.doctype.name === 'html' && copy.doctype.ownerDocument === copy",
+            "copy.documentElement !== document.documentElement && copy.documentElement.ownerDocument === copy",
+            "copy.head.firstChild.textContent === 't' && copy.body.parentNode === copy.documentElement",
+            "copy.body.firstChild.firstChild.ownerDocument === copy && document.body.ownerDocument === document",
+            // its ids are its own
+            "const a = copy.getElementById('a'); a !== document.getElementById('a') && a.ownerDocument === copy",
+            "copy.getElementById('b').parentNode === a && document.getElementById('b').ownerDocument === document",
+            // a node whose root is a document is connected, whichever document that is (DOM 4.2.2)
+            "copy.isConnected && a.isConnected && document.getElementById('a').isConnected",
+            "!copy.createElement('p').isConnected",
+            // changing the copy leaves the page alone
+            "a.textContent = 'changed'; copy.body.textContent === 'changed' && document.body.textContent === 'onetwo'",
+            // nodes it makes or clones are its own; a page node moved in is adopted, and back
+            "copy.createElement('p').ownerDocument === copy && copy.createTextNode('x').ownerDocument === copy \
+             && copy.createComment('c').ownerDocument === copy && document.createElement('p').ownerDocument === document",
+            "a.cloneNode().ownerDocument === copy && a.cloneNode(true).firstChild.ownerDocument === copy",
+            "const b = document.getElementById('b'); copy.body.appendChild(b) === b && b.ownerDocument === copy \
+             && copy.getElementById('b') === b && document.getElementById('b') === null && b.isConnected",
+            "document.body.appendChild(b) && b.ownerDocument === document && b.isConnected",
+            // a copy of the copy is a third document
+            "const again = copy.cloneNode(true); again !== copy && again.ownerDocument === null \
+             && again.documentElement.ownerDocument === again && again.getElementById('a').ownerDocument === again \
+             && again.getElementById('a') !== a && again.body.textContent === 'changed'",
+            // the rules of what a document may hold apply to a copy too
+            &format!("({THROWN})(() => copy.appendChild(copy.createElement('html'))) === 'HierarchyRequestError 3'"),
+            &format!("({THROWN})(() => copy.appendChild(copy.createTextNode('x'))) === 'HierarchyRequestError 3'"),
+            // an element put into the empty copy becomes its document element
+            "const root = empty.createElement('html'); empty.appendChild(root) === root && empty.documentElement === root \
+             && root.ownerDocument === empty",
+            // the first of two elements with one id is found, then the second once it goes
+            "const one = copy.createElement('p'); const two = copy.createElement('p'); one.id = 'd'; two.id = 'd'; \
+             copy.body.appendChild(one); copy.body.appendChild(two); copy.getElementById('d') === one",
+            "one.remove(); copy.getElementById('d') === two && document.getElementById('d') === null",
+        ],
+    );
+}
+
+#[test]
+fn a_node_the_host_deleted_is_not_connected() {
+    let doc = parse_impl("<body><p id=p>x</p></body>");
+    let handle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        let run = |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s.try_catch(|s| {
+            let value = s.evaluate(script, &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+            Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+        };
+
+        assert_eq!(run(s, "var p = document.getElementById('p'); p.isConnected"), "true");
+        let id = doc.borrow().node_by_named_id("p").expect("p is in the page");
+        doc.borrow_mut().delete_node_by_id(id);
+        assert_eq!(run(s, "p.isConnected"), "false");
+    });
+}
+
+/// Runs `script` and gives `String(value)`, or `threw <message>`.
+fn run_or_throw(s: &mut <V8 as Runtime>::Scope<'_>, script: &str) -> String {
+    match s.try_catch(|s| {
+        let value = s.evaluate(script, &origin())?;
+        s.to_string(value)
+    }) {
+        Ok(text) => text,
+        Err(Caught::Exception { message, .. }) => format!("threw {message}"),
+        Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+    }
+}
+
+#[test]
+fn a_node_the_host_deleted_cannot_be_cloned() {
+    let doc = parse_impl("<body><p id=p>x</p></body>");
+    let handle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        assert_eq!(run_or_throw(s, "var p = document.getElementById('p'); p.nodeName"), "P");
+        let id = doc.borrow().node_by_named_id("p").expect("p is in the page");
+        doc.borrow_mut().delete_node_by_id(id);
+        for script in ["p.cloneNode() === p", "p.cloneNode(true) === p"] {
+            let result = run_or_throw(s, script);
+            assert!(
+                result.contains("TypeError") && result.contains("no longer in the document"),
+                "{script}: {result}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_document_the_host_deleted_makes_no_nodes() {
+    let doc = parse_impl("<body><p>x</p></body>");
+    let handle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        assert_eq!(run_or_throw(s, "var copy = document.cloneNode(); copy.nodeType"), "9");
+        let copy = {
+            let doc = doc.borrow();
+            let root = doc.root();
+            (0..10_000_usize)
+                .map(NodeId::from)
+                .find(|&id| id != root && doc.contains(id) && doc.node_type(id) == NodeType::DocumentNode)
+                .expect("the copy is in the store")
+        };
+        doc.borrow_mut().delete_node_by_id(copy);
+        for script in [
+            "copy.createElement('p').ownerDocument === document",
+            "copy.createTextNode('t').ownerDocument === document",
+            "copy.createComment('c').ownerDocument === document",
+        ] {
+            let result = run_or_throw(s, script);
+            assert!(
+                result.contains("TypeError") && result.contains("no longer in the document"),
+                "{script}: {result}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -1590,4 +1732,105 @@ fn an_index_loop_over_a_token_list_is_linear() {
     );
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+const TEMPLATE: &str = "<body><template id=t><p id=in>inside</p></template><div id=d></div></body>";
+
+#[test]
+fn a_templates_content_is_a_fragment_of_the_inert_document() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.t = document.getElementById('t'); t instanceof HTMLTemplateElement",
+            "Object.getPrototypeOf(HTMLTemplateElement.prototype) === HTMLElement.prototype",
+            "t.content instanceof DocumentFragment && t.content === t.content",
+            "t.content.nodeType === 11 && t.content.nodeName === '#document-fragment'",
+            "t.childNodes.length === 0 && t.firstChild === null",
+            "t.content.firstChild.id === 'in' && t.content.textContent === 'inside'",
+            "t.content.firstChild.parentNode === t.content && t.content.parentNode === null",
+            "document.getElementById('in') === null",
+            "!t.content.isConnected && !t.content.firstChild.isConnected && t.isConnected",
+            "globalThis.inert = t.content.ownerDocument; inert instanceof Document && inert !== document",
+            "inert.nodeType === 9 && inert.ownerDocument === null && inert.isConnected",
+            "t.content.firstChild.ownerDocument === inert && t.ownerDocument === document",
+            "inert.documentElement === null && inert.body === null && inert.head === null",
+            "inert.doctype === null && inert.getElementById('in') === null",
+            "document.createElement('template').content.ownerDocument === inert",
+        ],
+    );
+}
+
+#[test]
+fn a_node_moved_in_and_out_of_contents_changes_document() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.t = document.getElementById('t'); globalThis.inert = t.content.ownerDocument; true",
+            "globalThis.b = document.createElement('b'); b.ownerDocument === document",
+            "t.content.appendChild(b) === b && b.ownerDocument === inert && !b.isConnected",
+            "document.getElementById('d').appendChild(b); b.ownerDocument === document && b.isConnected",
+            "globalThis.p = t.content.firstChild; document.body.appendChild(p); p.ownerDocument === document",
+            "document.getElementById('in') === p",
+        ],
+    );
+}
+
+#[test]
+fn nodes_made_by_another_document_belong_to_it() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.inert = document.getElementById('t').content.ownerDocument; true",
+            "inert.createElement('i').ownerDocument === inert",
+            "inert.createTextNode('x').ownerDocument === inert",
+            "inert.createComment('x').ownerDocument === inert",
+            "document.createElement('i').ownerDocument === document",
+            "globalThis.n = inert.createElement('template'); n.content.ownerDocument === inert",
+            "document.body.appendChild(n); n.ownerDocument === document && n.content.ownerDocument === inert",
+        ],
+    );
+}
+
+#[test]
+fn a_cloned_template_has_contents_of_its_own() {
+    check(
+        TEMPLATE,
+        &[
+            "globalThis.t = document.getElementById('t'); globalThis.deep = t.cloneNode(true); true",
+            "deep.content !== t.content && deep.content.firstChild.id === 'in'",
+            "deep.content.firstChild !== t.content.firstChild",
+            "deep.content.ownerDocument === t.content.ownerDocument",
+            "globalThis.shallow = t.cloneNode(false); shallow.content.firstChild === null",
+        ],
+    );
+}
+
+#[test]
+fn a_template_cannot_go_into_its_own_contents() {
+    check(
+        TEMPLATE,
+        &[
+            &format!(
+                "const t = {THROWN}; globalThis.tpl = document.getElementById('t'); \
+                 t(() => tpl.content.appendChild(tpl)) === 'HierarchyRequestError 3'"
+            ),
+            "const e = document.createElement('template'); \
+             t(() => e.content.appendChild(e)) === 'HierarchyRequestError 3' && e.parentNode === null",
+            "globalThis.d = document.createElement('div'); tpl.content.appendChild(d) === d",
+            "t(() => d.appendChild(tpl)) === 'HierarchyRequestError 3'",
+            "tpl.parentNode === document.body && d.parentNode === tpl.content",
+        ],
+    );
+}
+
+#[test]
+fn text_content_leaves_template_contents_out() {
+    check(
+        "<body>a<template id=t>inside</template>b</body>",
+        &[
+            "document.getElementById('t').textContent === ''",
+            "document.body.textContent === 'ab'",
+            "document.getElementById('t').content.textContent === 'inside'",
+        ],
+    );
 }

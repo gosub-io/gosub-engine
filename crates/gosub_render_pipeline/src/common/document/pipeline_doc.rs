@@ -2165,6 +2165,8 @@ where
             // A shadow root generates no box of its own; the flattened traversal yields its
             // children in the host's place, so this is only a belt-and-braces answer.
             GosubNodeType::ShadowRootNode => PipelineNodeKind::Comment,
+            // Template contents, never in the rendered tree.
+            GosubNodeType::DocumentFragmentNode => PipelineNodeKind::Comment,
         }
     }
 

@@ -45,10 +45,17 @@ impl Probe<'_> {
 }
 
 /// Whether `node` is `of` or one of its host-including ancestors (DOM 4.2.2): parents, and
-/// from a shadow root on to its host.
+/// from a shadow root or template contents on to its host.
 fn is_host_including_inclusive_ancestor<C: HasDocument>(doc: &C::Document, node: NodeId, of: NodeId) -> bool {
-    // a node with no children and no shadow tree is only its own ancestor
-    if node != of && doc.children(node).is_empty() && doc.shadow_root(node).is_none() {
+    // a node with no children, no shadow tree, and no template contents that are `of` or hold
+    // anything, is only its own ancestor
+    if node != of
+        && doc.children(node).is_empty()
+        && doc.shadow_root(node).is_none()
+        && doc
+            .template_contents(node)
+            .is_none_or(|contents| contents != of && doc.children(contents).is_empty())
+    {
         return false;
     }
     let mut at = Some(of);
@@ -56,7 +63,7 @@ fn is_host_including_inclusive_ancestor<C: HasDocument>(doc: &C::Document, node:
         if current == node {
             return true;
         }
-        at = doc.parent(current).or_else(|| doc.shadow_host(current));
+        at = doc.parent(current).or_else(|| doc.fragment_host(current));
     }
     false
 }
@@ -93,7 +100,7 @@ fn check_kinds<C: HasDocument>(
     let parent_type = doc.node_type(parent);
     if !matches!(
         parent_type,
-        NodeType::DocumentNode | NodeType::ElementNode | NodeType::ShadowRootNode
+        NodeType::DocumentNode | NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode
     ) {
         return Err(MutationError::HierarchyRequest("the parent cannot have children"));
     }
@@ -105,8 +112,8 @@ fn check_kinds<C: HasDocument>(
     }
     match doc.node_type(node) {
         // a ShadowRoot is a DocumentFragment, but it is never inserted: script cannot reach
-        // one, and the document has no other fragments
-        NodeType::DocumentNode | NodeType::ShadowRootNode => {
+        // one. Inserting another fragment inserts its children, which is not done yet.
+        NodeType::DocumentNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
             Err(MutationError::HierarchyRequest("the node cannot be inserted"))
         }
         NodeType::TextNode if parent_type == NodeType::DocumentNode => {
