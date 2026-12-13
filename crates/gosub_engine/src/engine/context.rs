@@ -65,6 +65,9 @@ mod document;
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+// Not wired to the tab half yet: only its tests post to it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod page_thread;
 mod regions;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
