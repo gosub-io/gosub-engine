@@ -1638,7 +1638,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // newer than it. A full render sent since covers the damage owed, a scroll of the tab
         // since is where the page is, and a fall back since gave the document half what the
         // tab had then.
-        let (asked_at, renders_at) = ((self.scroll_x, self.scroll_y), self.remote_epoch());
+        let (moves, renders_at) = (self.scroll_moves, self.remote_epoch());
         self.handovers += 1;
         let handover = self.handovers;
         let asked = self.page_task_then(
@@ -1653,8 +1653,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 if ctx.remote_epoch() == renders_at {
                     ctx.damage.escalate(owed);
                 }
-                if (ctx.scroll_x, ctx.scroll_y) == asked_at && scroll != asked_at {
+                if ctx.scroll_moves == moves && scroll != (ctx.scroll_x, ctx.scroll_y) {
                     (ctx.scroll_x, ctx.scroll_y) = scroll;
+                    ctx.scroll_moves += 1;
                     ctx.scroll_dirty = true;
                 }
             },
@@ -4802,6 +4803,34 @@ mod tests {
             settle(&mut ctx).await;
 
             assert_eq!(ctx.scroll_xy(), (0.0, 200.0));
+        }
+
+        /// The same, with the tab scrolled away and back to where it stood when the renderer
+        /// took the page: still the tab's newer scroll, not the document half's answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_scroll_away_and_back_after_the_renderer_takes_the_page_back_is_kept() {
+            let mut ctx = internal(LINK);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 600,
+                height: 720,
+            });
+            settle(&mut ctx).await;
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 4000.0);
+            land(&mut ctx, PassKind::Media, remote_page(5000.0));
+            assert!(!ctx.local_fallback, "the renderer shows the page");
+            let stood = ctx.scroll_xy();
+            ctx.set_scroll(0.0, 100.0);
+            ctx.set_scroll(stood.0, stood.1);
+            assert_eq!(ctx.scroll_xy(), stood, "back where it stood");
+            settle(&mut ctx).await;
+
+            assert_eq!(ctx.scroll_xy(), stood);
         }
 
         /// A hover the document half has not painted yet when a whole page from the renderer
