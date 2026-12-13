@@ -357,6 +357,8 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     page_notes: PageNotes,
     /// An autofocus flush is posted to the document half on its thread and not answered yet.
     autofocus_posted: bool,
+    /// The zoom tile fills of the document half on its thread (see [`Self::update_zoom_tiles`]).
+    zoom_fill: ZoomFill,
     /// Rises when a web font the document half kept back lands (see
     /// [`Self::poll_deferred_fonts`]); taken here while the document half is on its thread.
     fonts_landed: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -542,6 +544,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             input_effects: Vec::new(),
             page_notes: PageNotes::default(),
             autofocus_posted: false,
+            zoom_fill: ZoomFill::default(),
             fonts_landed: None,
             document_scripting: false,
             page_diagnostics: None,
@@ -844,6 +847,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.input_effects.clear();
         self.page_notes = PageNotes::default();
         self.autofocus_posted = false;
+        self.zoom_fill = ZoomFill::default();
         self.fonts_landed = None;
         self.page_diagnostics = None;
         self.diagnostics_asked = false;
@@ -1007,19 +1011,34 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         thread: Arc<crate::engine::script::ScriptThread>,
     ) -> Result<(), gosub_interface::script::ScriptError> {
         match self.page.take() {
-            Some(PageHandle::Here(page)) => match PageThread::install(thread, page) {
-                Ok(handle) => {
-                    self.page = Some(PageHandle::Thread(handle));
-                    Ok(())
-                }
-                Err((error, page)) => {
-                    self.page = page.map(PageHandle::Here);
-                    if self.page.is_none() {
-                        self.facts = None;
+            Some(PageHandle::Here(page)) => {
+                // From here on this half places the frame's tiles: with the zoom tiles the
+                // document half holds, which a fill answers for only when they change.
+                let zoom = page.current_zoom_tiles().cloned();
+                let generation = page.content_generation;
+                match PageThread::install(thread, page) {
+                    Ok(handle) => {
+                        self.page = Some(PageHandle::Thread(handle));
+                        if let Some(Frame {
+                            content: FrameContent::Tiles { placing, .. },
+                            ..
+                        }) = self.frame.as_mut()
+                        {
+                            // placed layer by layer: without the layers, none, as in `frame()`
+                            placing.zoom =
+                                zoom.filter(|_| placing.generation == generation && !placing.layers.is_empty());
+                        }
+                        Ok(())
                     }
-                    Err(error)
+                    Err((error, page)) => {
+                        self.page = page.map(PageHandle::Here);
+                        if self.page.is_none() {
+                            self.facts = None;
+                        }
+                        Err(error)
+                    }
                 }
-            },
+            }
             other => {
                 self.page = other;
                 Ok(())
@@ -1100,6 +1119,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return false;
         }
         self.frame = self.shown_here().and_then(DocumentState::frame);
+        // Placed by the document half here, which lets go of its zoom tiles when it is done
+        // with them: a copy here would keep their textures until the next render.
+        if let Some(Frame {
+            content: FrameContent::Tiles { placing, .. },
+            ..
+        }) = self.frame.as_mut()
+        {
+            placing.zoom = None;
+        }
         true
     }
 
@@ -2663,7 +2691,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             );
         }
         let frame = self.frame.as_ref()?;
-        let FrameContent::Tiles { tiles, cached_tiles } = &frame.content else {
+        let FrameContent::Tiles {
+            tiles, cached_tiles, ..
+        } = &frame.content
+        else {
             return None;
         };
         tile_cache_handle(
@@ -2692,21 +2723,77 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Placed GPU tiles for the current pipeline cache, in page coordinates. Empty unless the
     /// active backend rasterized GPU-resident tiles. Handed to `RenderBackend::composite_tiles`.
+    ///
+    /// The document half on its thread is not asked: this half places the tiles of its frame,
+    /// zoom tiles included, for `view` (see [`Self::update_zoom_tiles`]).
     pub fn placed_gpu_tiles(&self, view: &CompositeView) -> Vec<PlacedGpuTile> {
-        match self.shown_here() {
-            Some(page) => page.placed_gpu_tiles(view),
-            None => self.pipeline_cache.as_ref().map_or_else(Vec::new, |cache| {
-                collect_placed_gpu_tiles(&cache.tiles, f64::from(self.cache_dpr.unwrap_or(1).max(1)))
-            }),
+        if let Some(page) = self.shown_here() {
+            return page.placed_gpu_tiles(view);
         }
+        if self.page_shown() {
+            return self
+                .frame
+                .as_ref()
+                .map_or_else(Vec::new, |frame| frame.placed_gpu_tiles(view));
+        }
+        self.pipeline_cache.as_ref().map_or_else(Vec::new, |cache| {
+            collect_placed_gpu_tiles(&cache.tiles, f64::from(self.cache_dpr.unwrap_or(1).max(1)))
+        })
     }
 
     /// Keep tiles at the scale `view` is drawn at, for a page zoomed in past the scale its own
     /// tiles were rasterized at; see `DocumentState::update_zoom_tiles`. A page rendered
     /// elsewhere has none. Returns whether the tiles to composite changed.
+    ///
+    /// With the document half on its thread the fill is posted, one at a time; a view asked for
+    /// meanwhile is posted when it is answered, the last one only. A fill that changed the
+    /// tiles sends a copy of them back for the frame and notes `dirty` and `render_now`; the
+    /// next call says so. Until then the frame's zoom tiles are placed where they cover the
+    /// view, the page's own tiles elsewhere.
     pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
-        self.shown_page_task_here(|page| page.update_zoom_tiles(view, settled))
-            .unwrap_or(false)
+        if !matches!(self.page, Some(PageHandle::Thread(_))) || !self.page_shown() {
+            return self
+                .shown_page_task_here(|page| page.update_zoom_tiles(view, settled, false))
+                .unwrap_or(false);
+        }
+        if self.zoom_fill.posted {
+            self.zoom_fill.next = Some((*view, settled));
+        } else {
+            self.post_zoom_fill(*view, settled);
+        }
+        std::mem::take(&mut self.zoom_fill.landed)
+    }
+
+    /// Post a zoom tile fill for `view` to the document half on its thread.
+    fn post_zoom_fill(&mut self, view: CompositeView, settled: bool) {
+        self.zoom_fill.posted = self.page_task_then(
+            move |page| {
+                let changed = page.update_zoom_tiles(&view, settled, true);
+                changed.then(|| (page.content_generation, page.zoom_tiles.clone()))
+            },
+            |ctx, filled| {
+                ctx.zoom_fill.posted = false;
+                if let Some((generation, zoom)) = filled {
+                    // The frame of the content they were painted from: one of an older render
+                    // is still to be replaced, and comes with them.
+                    if let Some(Frame {
+                        content: FrameContent::Tiles { placing, .. },
+                        ..
+                    }) = ctx.frame.as_mut()
+                    {
+                        if placing.generation == generation {
+                            placing.zoom = zoom;
+                        }
+                    }
+                    ctx.zoom_fill.landed = true;
+                    ctx.page_notes.dirty = true;
+                    ctx.page_notes.render_now = true;
+                }
+                if let Some((view, settled)) = ctx.zoom_fill.next.take() {
+                    ctx.post_zoom_fill(view, settled);
+                }
+            },
+        );
     }
 
     /// Current scroll offset in CSS pixels.
@@ -3574,6 +3661,17 @@ pub enum InputTaken {
     Document { changed: bool },
     /// The document half on its thread: what the event changed comes with its reply.
     Posted,
+}
+
+/// Where the zoom tile fills posted to the document half on its thread stand.
+#[derive(Default)]
+struct ZoomFill {
+    /// One is posted and not answered yet.
+    posted: bool,
+    /// The view to fill for once it is.
+    next: Option<(CompositeView, bool)>,
+    /// One changed the tiles since the tab worker last asked.
+    landed: bool,
 }
 
 /// What the answers of the document half on its thread asked of the tab worker, as they were
@@ -6491,7 +6589,7 @@ mod tests {
         }
 
         /// Every point of the view lands on a tile that scrolls with the page: no hole.
-        fn assert_covered(tiles: &[PlacedGpuTile], view: &CompositeView) {
+        pub(super) fn assert_covered(tiles: &[PlacedGpuTile], view: &CompositeView) {
             use gosub_render_pipeline::render::backend::TileAnchor;
             let steps = 16;
             for i in 0..=steps {
@@ -7848,6 +7946,294 @@ mod tests {
                 ctx.set_document(Arc::new(doc), None);
                 ctx.move_page_to_thread(script_thread()).unwrap();
                 assert_eq!(ctx.media_environment().scripting, scripting);
+            }
+        }
+
+        /// GPU tiles, numbered as they are made.
+        struct Gpu;
+        impl Rasterable for Gpu {
+            fn rasterize(
+                &self,
+                tile: &gosub_render_pipeline::tiler::Tile,
+                store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                media: &MediaStore,
+            ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                self.rasterize_at(tile, 1.0, store, media)
+            }
+            fn rasterize_at(
+                &self,
+                tile: &gosub_render_pipeline::tiler::Tile,
+                scale: f64,
+                store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
+                _media: &MediaStore,
+            ) -> Option<gosub_render_pipeline::common::texture::TextureId> {
+                static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let px = |v: f64| (v * scale).round() as usize;
+                Some(store.add_gpu(
+                    px(tile.rect.width),
+                    px(tile.rect.height),
+                    gosub_render_pipeline::common::texture::GpuTile::untracked(id),
+                    gosub_render_pipeline::render::backend::PixelFormat::Rgba8,
+                ))
+            }
+        }
+
+        const ZOOMABLE: &str = r#"<div style="position:fixed;top:0;height:40px;width:100%;background:#00f"></div>
+            <p>Some text to read</p><div style="height:3000px;background:#eee"></div>"#;
+
+        /// `context` with GPU tiles, rendered at DPR 1; on a thread of its own when `thread` is
+        /// given.
+        async fn zoomable(thread: Option<Arc<ScriptThread>>) -> Ctx {
+            let mut ctx = context(ZOOMABLE);
+            ctx.set_rasterizer(Box::new(Gpu), RasterStrategy::Sequential);
+            if let Some(thread) = thread {
+                ctx.move_page_to_thread(thread).unwrap();
+            }
+            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            ctx
+        }
+
+        /// Where each placed tile goes and how big it is drawn. Sorted: two renders of a page
+        /// may list a layer's tiles in another order.
+        fn spots(tiles: &[PlacedGpuTile]) -> Vec<String> {
+            let mut spots = tiles
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {} {}x{} {} {:?}",
+                        t.page_x, t.page_y, t.width, t.height, t.opacity, t.anchor
+                    )
+                })
+                .collect::<Vec<_>>();
+            spots.sort();
+            spots
+        }
+
+        fn sharp(tiles: &[PlacedGpuTile]) -> usize {
+            tiles.iter().filter(|t| t.width == 128.0).count()
+        }
+
+        /// A quarter of the width at 4x, a way down the page.
+        const ZOOMED: CompositeView = CompositeView {
+            scroll: (0.0, 500.0),
+            origin: (100.0, 200.0),
+            size: (128.0, 256.0),
+            scale: 4.0,
+        };
+
+        /// The tab half places the frame's tiles itself: as the document half here places them,
+        /// zoom tiles included once a fill for the view is answered; the page's own tiles until
+        /// then, with no hole.
+        #[tokio::test(flavor = "current_thread")]
+        async fn zoom_tiles_on_the_thread_are_placed_as_here() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            let unzoomed = CompositeView::unzoomed((800, 600), (0.0, 0.0), 1.0);
+            assert!(!ctx.placed_gpu_tiles(&unzoomed).is_empty(), "the frame's tiles");
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&unzoomed)),
+                spots(&here.placed_gpu_tiles(&unzoomed))
+            );
+
+            assert!(here.update_zoom_tiles(&ZOOMED, true));
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true), "posted, nothing at once");
+            let soft = ctx.placed_gpu_tiles(&ZOOMED);
+            assert_eq!(sharp(&soft), 0);
+            super::invalidation::assert_covered(&soft, &ZOOMED);
+
+            settle(&mut ctx).await;
+            let notes = ctx.take_page_notes();
+            assert!(notes.dirty && notes.render_now, "the tab worker draws them: {notes:?}");
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true), "the fill changed the tiles");
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert!(sharp(&placed) > 0);
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+
+            // the draw of them asked again, at a scale that holds: what is kept around the view
+            // is filled too
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().dirty);
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&ZOOMED)),
+                spots(&here.placed_gpu_tiles(&ZOOMED))
+            );
+
+            // holding still: asked again, nothing changes
+            settle(&mut ctx).await;
+            assert_eq!(ctx.take_page_notes(), PageNotes::default());
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+
+            // back out: the page's own tiles again
+            here.update_zoom_tiles(&unzoomed, true);
+            ctx.update_zoom_tiles(&unzoomed, true);
+            settle(&mut ctx).await;
+            assert!(ctx.update_zoom_tiles(&unzoomed, true));
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&ZOOMED)),
+                spots(&here.placed_gpu_tiles(&ZOOMED))
+            );
+            settle(&mut ctx).await;
+        }
+
+        /// Views asked for while a fill is posted wait for its answer; the last one is filled.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_zoom_fill_on_the_thread_is_posted_one_at_a_time() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            let panned = CompositeView {
+                origin: (300.0, 200.0),
+                ..ZOOMED
+            };
+            let further = CompositeView {
+                origin: (600.0, 300.0),
+                ..ZOOMED
+            };
+            here.update_zoom_tiles(&further, true);
+
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            ctx.update_zoom_tiles(&panned, true);
+            ctx.update_zoom_tiles(&further, true);
+            assert!(ctx.zoom_fill.posted);
+            assert!(ctx.zoom_fill.next == Some((further, true)), "the last view waits");
+            settle(&mut ctx).await;
+            assert!(ctx.zoom_fill.posted, "the last view, posted with the answer");
+            assert!(ctx.zoom_fill.next.is_none());
+            settle(&mut ctx).await;
+            assert!(!ctx.zoom_fill.posted);
+            assert!(ctx.update_zoom_tiles(&further, true));
+            assert!(sharp(&ctx.placed_gpu_tiles(&further)) > 0);
+            assert_eq!(
+                spots(&ctx.placed_gpu_tiles(&further)),
+                spots(&here.placed_gpu_tiles(&further))
+            );
+            settle(&mut ctx).await;
+        }
+
+        /// A repaint under some of the zoom tiles lets go of those: the frame of that render comes
+        /// with the zoom tiles the document half kept, not the ones the tab half held.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_repaint_on_the_thread_takes_the_zoom_tiles_it_dropped() {
+            let mut here = zoomable(None).await;
+            let mut ctx = zoomable(Some(script_thread())).await;
+            here.update_zoom_tiles(&ZOOMED, true);
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            settle(&mut ctx).await;
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0);
+
+            let repaint = |page: &mut DocumentState<DefaultRenderConfig>| {
+                page.damage.escalate(DamageLevel::Paint);
+                // under the page's layer on screen, not the fixed header's
+                page.damage.add_rect(PipelineRect::new(0.0, 700.0, 1024.0, 100.0));
+            };
+            here.run_on_page(repaint);
+            here.rebuild_pipeline_cache_if_needed();
+            ctx.page_do(repaint);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+            let header = |t: &&PlacedGpuTile| t.anchor != gosub_render_pipeline::render::backend::TileAnchor::Scroll;
+            assert!(placed.iter().any(|t| header(&t)));
+            assert!(
+                placed.iter().filter(header).all(|t| t.width == 128.0),
+                "the header's are kept"
+            );
+            assert!(
+                placed.iter().filter(|t| !header(t)).all(|t| t.width != 128.0),
+                "the page's were painted again"
+            );
+            super::invalidation::assert_covered(&placed, &ZOOMED);
+        }
+
+        /// A fill posted for a document that is gone does not hold up the next one's.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_new_document_on_the_thread_fills_its_own_zoom_tiles() {
+            let mut ctx = zoomable(Some(script_thread())).await;
+            ctx.update_zoom_tiles(&ZOOMED, true);
+
+            let html = format!("<!DOCTYPE html><html><body>{ZOOMABLE}</body></html>");
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(&html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+            assert!(ctx.take_page_notes().dirty, "filled");
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0);
+            settle(&mut ctx).await;
+        }
+
+        /// Zoom tiles the document half made here go onto its thread with it: the frame the tab
+        /// half places from has them at once, where a fill would answer "unchanged".
+        #[tokio::test(flavor = "current_thread")]
+        async fn zoom_tiles_made_here_are_placed_once_the_page_is_on_its_thread() {
+            let mut here = zoomable(None).await;
+            here.update_zoom_tiles(&ZOOMED, true);
+            let mut ctx = zoomable(None).await;
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            // a render after the fill, off screen: its frame is made while the zoom tiles are there
+            ctx.run_on_page(|page| {
+                page.damage.escalate(DamageLevel::Paint);
+                page.damage.add_rect(PipelineRect::new(0.0, 2500.0, 512.0, 100.0));
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(sharp(&ctx.placed_gpu_tiles(&ZOOMED)) > 0, "kept by the document half");
+            assert!(
+                matches!(
+                    ctx.frame.as_ref().map(|f| &f.content),
+                    Some(FrameContent::Tiles { placing, .. }) if placing.zoom.is_none()
+                ),
+                "here the document half places them: the frame keeps no copy"
+            );
+
+            ctx.move_page_to_thread(script_thread()).unwrap();
+            let placed = ctx.placed_gpu_tiles(&ZOOMED);
+            assert!(sharp(&placed) > 0, "sharp before any fill is answered");
+            assert_eq!(spots(&placed), spots(&here.placed_gpu_tiles(&ZOOMED)));
+            assert!(!ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+            assert_eq!(spots(&ctx.placed_gpu_tiles(&ZOOMED)), spots(&placed));
+        }
+
+        /// At a zoom that holds, a fill on the thread rasterizes what is kept around the view
+        /// too: a pan stays sharp while the fill for it is out.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_pan_at_a_zoom_on_the_thread_stays_sharp_before_the_fill_is_answered() {
+            let mut ctx = zoomable(Some(script_thread())).await;
+            ctx.update_zoom_tiles(&ZOOMED, true);
+            settle(&mut ctx).await;
+            // the draw of the tiles that landed asks again, at the scale that holds now
+            assert!(ctx.update_zoom_tiles(&ZOOMED, true));
+            settle(&mut ctx).await;
+
+            for step in 1..=5 {
+                let view = CompositeView {
+                    origin: (
+                        ZOOMED.origin.0 + 12.0 * f64::from(step),
+                        ZOOMED.origin.1 + 12.0 * f64::from(step),
+                    ),
+                    ..ZOOMED
+                };
+                ctx.update_zoom_tiles(&view, true);
+                let placed = ctx.placed_gpu_tiles(&view);
+                assert!(
+                    placed.iter().all(|t| t.width == 128.0),
+                    "step {step}: no layer fell back to the page's own tiles"
+                );
+                super::invalidation::assert_covered(&placed, &view);
+                settle(&mut ctx).await;
             }
         }
     }

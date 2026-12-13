@@ -139,6 +139,17 @@ pub(super) struct Frame {
     pub regions: Option<regions::Regions>,
 }
 
+impl Frame {
+    /// The tiles to composite for `view`, placed as [`DocumentState::placed_gpu_tiles`] places
+    /// them. Empty on the GPU-scene path.
+    pub(super) fn placed_gpu_tiles(&self, view: &CompositeView) -> Vec<PlacedGpuTile> {
+        let FrameContent::Tiles { tiles, placing, .. } = &self.content else {
+            return Vec::new();
+        };
+        zoom_tiles::place_tiles(tiles, placing.dpr, &placing.layers, placing.zoom.as_ref(), view)
+    }
+}
+
 /// What the pointer is over, as the tab half hit it in a frame's regions.
 pub(super) struct Hover {
     pub leaf: Option<NodeId>,
@@ -183,9 +194,24 @@ pub(super) enum FrameContent {
     Tiles {
         tiles: Vec<BakedTile>,
         cached_tiles: Arc<Vec<CachedTile>>,
+        placing: TilePlacing,
     },
     /// The page's paint commands, on the GPU-scene path.
     Scene(Arc<PaintScene>),
+}
+
+/// What the tab half places a frame's tiles from for a view ([`Frame::placed_gpu_tiles`]), as
+/// the document half places its own ([`DocumentState::placed_gpu_tiles`]).
+pub(super) struct TilePlacing {
+    /// The device pixel ratio the tiles were rasterized at.
+    pub dpr: f64,
+    /// The page's layers, back to front; empty without a tile list.
+    pub layers: Vec<zoom_tiles::PageLayer>,
+    /// The page content the tiles show ([`DocumentState::content_generation`]).
+    pub generation: u64,
+    /// The zoom tiles painted from that content, as the last answer about them left them;
+    /// `None` while the document half is here, which places its own.
+    pub zoom: Option<zoom_tiles::ZoomTiles>,
 }
 
 /// The font system caret placement falls back to, made at most once per tab.
@@ -1019,6 +1045,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 FrameContent::Tiles {
                     tiles: cache.tiles.clone(),
                     cached_tiles: Arc::clone(&cache.cached_tiles),
+                    placing: TilePlacing {
+                        dpr: f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+                        layers: cache
+                            .tile_list
+                            .as_ref()
+                            .map(zoom_tiles::page_layers)
+                            .unwrap_or_default(),
+                        generation: self.content_generation,
+                        zoom: cache.tile_list.as_ref().and(self.current_zoom_tiles()).cloned(),
+                    },
                 },
                 cache.page_width,
                 cache.page_height,
@@ -1083,29 +1119,17 @@ impl<C: RenderConfiguration> DocumentState<C> {
             return Vec::new();
         };
         let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1));
-        let zoom = self
-            .zoom_tiles
-            .as_ref()
-            .filter(|z| z.generation() == self.content_generation)
-            .zip(cache.tile_list.as_ref());
-        let Some((zoom, tile_list)) = zoom else {
+        let Some((zoom, tile_list)) = self.current_zoom_tiles().zip(cache.tile_list.as_ref()) else {
             return collect_placed_gpu_tiles(&cache.tiles, dpr);
         };
-        // The page's tiles are in layer order already; pick a layer at a time from them.
-        let mut by_layer: std::collections::HashMap<u64, Vec<&BakedTile>> = std::collections::HashMap::new();
-        for tile in &cache.tiles {
-            by_layer.entry(tile.layer_id).or_default().push(tile);
-        }
-        let mut placed = Vec::with_capacity(cache.tiles.len());
-        for &layer in tile_list.layer_list.layer_ids.read().iter() {
-            let rect = zoom_tiles::layer_rect(view, tile_list, layer);
-            if zoom.covers(layer, rect) {
-                placed.extend(zoom.placed(layer, rect, tile_list));
-            } else if let Some(tiles) = by_layer.get(&layer.as_u64()) {
-                placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), dpr));
-            }
-        }
-        placed
+        zoom_tiles::place_tiles(&cache.tiles, dpr, &zoom_tiles::page_layers(tile_list), Some(zoom), view)
+    }
+
+    /// The zoom tiles, when they were painted from the page content there is now.
+    pub(super) fn current_zoom_tiles(&self) -> Option<&zoom_tiles::ZoomTiles> {
+        self.zoom_tiles
+            .as_ref()
+            .filter(|z| z.generation() == self.content_generation)
     }
 
     /// Keep tiles at the scale `view` is drawn at, for a page zoomed in past the scale its own
@@ -1115,7 +1139,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// there are, at whatever scale, are drawn stretched until it stops. Then the tiles for the
     /// new scale are made in one go and replace the old ones, so the page sharpens all at once
     /// and never shows a hole. At a scale that holds, panning fills in what comes into view.
-    pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
+    ///
+    /// `ahead`: at a scale that holds, fill what would be kept around the view as well (see
+    /// `ZoomTiles::fill`), for a tab half that composites before the answer comes.
+    pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool, ahead: bool) -> bool {
         let base = f64::from(self.cache_dpr.unwrap_or(1).max(1));
         let generation = self.content_generation;
         let tile_list = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
@@ -1150,7 +1177,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 zoom_tiles::ZoomTiles::new(view.scale, generation)
             }
         };
-        changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state);
+        changed |= zoom.fill(view, ahead && current, tile_list, rasterizer, &media_store, &state);
         self.zoom_tiles = Some(zoom);
         changed
     }
