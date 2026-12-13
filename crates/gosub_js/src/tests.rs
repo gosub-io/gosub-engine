@@ -7,7 +7,7 @@ use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
     Accessor, Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass,
     ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin,
-    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
+    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, Weak, WellKnownSymbol,
 };
 use crate::{FromJs, IntoJs};
 
@@ -83,6 +83,7 @@ impl Runtime for Mock {
     type Terminator = Unused;
     type Slot = ();
     type RootSlot = ();
+    type WeakSlot = ();
     type Tracer<'t> = Unused;
 
     fn init(_: &ProcessOptions) -> bool {
@@ -355,6 +356,12 @@ impl<'s> Scope<'s, Mock> for MockScope {
         unused!()
     }
     fn rooted(&mut self, _: &Root<Mock>) -> Option<Handle> {
+        unused!()
+    }
+    fn weak(&mut self, _: Handle, _: Box<dyn FnOnce()>) -> Weak<Mock> {
+        unused!()
+    }
+    fn weak_value(&mut self, _: &Weak<Mock>) -> Option<Handle> {
         unused!()
     }
     fn root_resolver(&mut self, _: Handle) -> ResolverRoot<Mock> {

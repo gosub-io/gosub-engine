@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use gosub_js::{
     Accessor, Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position,
-    PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind,
+    PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind, Weak,
     WellKnownSymbol,
 };
 use v8::Local;
 
-use crate::js::gc::V8RootSlot;
+use crate::js::gc::{V8RootSlot, V8WeakSlot};
 use crate::js::realm::{broken, RealmState};
 use crate::js::{class, native, V8};
 
@@ -783,6 +783,23 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         let value = self.rooted(root.root())?;
         // SAFETY: only `root_resolver` makes a `ResolverRoot`, from a resolver
         Some(unsafe { Local::cast_unchecked(value) })
+    }
+
+    fn weak(&mut self, value: Local<'s, v8::Value>, collected: Box<dyn FnOnce()>) -> Weak<V8> {
+        // V8 runs the finalizer in its second pass, after the marking, on this thread
+        let value = v8::Weak::with_finalizer(&mut self.0, value, Box::new(move |_| collected()));
+        Weak::from_slot(V8WeakSlot {
+            realm: self.state().id,
+            value,
+        })
+    }
+
+    fn weak_value(&mut self, weak: &Weak<V8>) -> Option<Local<'s, v8::Value>> {
+        let slot = weak.slot();
+        if slot.realm != self.state().id {
+            return None;
+        }
+        slot.value.to_local(&self.0)
     }
 
     fn enqueue_job(&mut self, f: Local<'s, v8::Function>) {

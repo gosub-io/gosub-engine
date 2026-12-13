@@ -43,7 +43,7 @@ pub use convert::{FromJs, IntoJs};
 pub use dom_string::DomString;
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
-pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer};
+pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer, Weak};
 pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};
 pub use runtime::{Accessor, ObjectClass, PropertyFlags, Realm, Runtime, Scope, ValueKind, WellKnownSymbol};

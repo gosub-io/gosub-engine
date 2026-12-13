@@ -64,6 +64,13 @@ pub struct V8RootSlot {
     pub(crate) value: v8::Global<v8::Value>,
 }
 
+/// The inside of a [`Weak`](gosub_js::Weak): a weak `Global`, and the realm that made it.
+/// `v8::Weak` checks its isolate on drop, so one dropped after the realm is safe.
+pub struct V8WeakSlot {
+    pub(crate) realm: u64,
+    pub(crate) value: v8::Weak<v8::Value>,
+}
+
 /// Given to [`Trace::trace`](gosub_js::Trace::trace), for one of two passes ([`Pass`]).
 pub struct V8Tracer<'t>(pub(crate) Pass<'t>);
 
