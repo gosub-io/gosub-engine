@@ -50,7 +50,7 @@ fn float(s: &str) -> Option<f64> {
 /// The controls of `form` that fail a constraint, in tree order, each with its message. The
 /// controls are the ones whose form owner it is: inside it, or elsewhere naming it with
 /// `form=`; one inside it that names another form is that form's. A `<template>`'s contents
-/// are no controls.
+/// are no controls: they are a tree of their own, not below the template.
 pub fn invalid_controls<C: RenderConfiguration>(
     doc: &EngineDocument<C>,
     ix: &InteractionSnapshot,
@@ -59,9 +59,6 @@ pub fn invalid_controls<C: RenderConfiguration>(
     let mut owned = Vec::new();
     let mut stack = vec![doc.tree_root(form)];
     while let Some(id) = stack.pop() {
-        if doc.tag_name(id) == Some("template") {
-            continue;
-        }
         stack.extend(doc.children(id).iter().rev());
         if form_owner(doc, id) == Some(form) {
             owned.push(id);

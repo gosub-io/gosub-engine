@@ -184,7 +184,8 @@ fn default_passive<'s, R: Runtime>(s: &mut R::Scope<'s>, on: On<'s, R>, kind: &D
         return Ok(false);
     };
     read::<R, _>(s, |doc| {
-        id == doc.root() || Some(id) == doc.document_element() || Some(id) == doc.body()
+        let document = doc.owner_document(id);
+        id == document || Some(id) == doc.document_element(document) || Some(id) == doc.body(document)
     })
 }
 

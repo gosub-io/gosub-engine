@@ -11,10 +11,10 @@ pub struct ProcessOptions {
     pub single_threaded: bool,
     /// Further engine flags, each as it would be given on a command line. Engine-specific;
     /// an engine ignores what it does not know. When set, `jitless` and `single_threaded` win
-    /// over them: an engine applies those after these. So do flags an engine needs for
-    /// `RealmOptions::heap_limit` to hold or for a script to be stopped (V8: code is built on
-    /// the realm's thread, Turboshaft does not unroll JS loops), which an engine leaves out of
-    /// these.
+    /// over them: an engine applies those after these, and leaves out the ones that set what
+    /// those two set. So do flags an engine needs for `RealmOptions::heap_limit` to hold or
+    /// for a script to be stopped (V8: code is built on the realm's thread, Turboshaft does
+    /// not unroll JS loops), which an engine leaves out of these.
     pub flags: Vec<String>,
 }
 
