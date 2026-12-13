@@ -716,7 +716,10 @@ impl Printer for StderrPrinter {
     fn print(&mut self, _log_level: LogLevel, args: &[&dyn std::fmt::Display], _options: &[&str]) {
         if !self.quiet {
             let text = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
-            eprintln!("  [console] {text}");
+            // Not `eprintln!`: its panic on a closed stderr cannot unwind out of V8's callback,
+            // and would abort the run. A line that cannot be written is dropped.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "  [console] {text}");
         }
     }
 
@@ -1577,6 +1580,36 @@ mod tests {
             s.to_boolean(value)
         });
         assert!(ran);
+    }
+
+    #[test]
+    fn console_log_does_not_abort_when_stderr_is_closed() {
+        const CHILD: &str = "GOSUB_WPT_TEST_CLOSED_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            let mut realm = realm();
+            // Long enough for the parent to close the pipe.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            timed::<V8, _>(&mut realm, STEP_TIME, |s| {
+                install_js_console::<V8>(s, false).unwrap();
+                evaluate::<V8>(s, "console.log('to nobody')", "log").map(|_| ())
+            })
+            .unwrap();
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::console_log_does_not_abort_when_stderr_is_closed",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "the run ended with {status}");
     }
 
     fn realm() -> <V8 as Runtime>::Realm {
