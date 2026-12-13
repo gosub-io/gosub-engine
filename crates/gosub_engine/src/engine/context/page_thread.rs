@@ -8,8 +8,12 @@ use super::BrowsingContext;
 use crate::engine::script::ScriptThread;
 use crate::html::RenderConfiguration;
 use gosub_interface::script::ScriptError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Numbers each install, so a task runs only on the document half its handle installed.
+static INSTALLS: AtomicU64 = AtomicU64::new(0);
 
 /// What the tab half does with a task's answer.
 pub(super) type Then<C> = Box<dyn FnOnce(&mut BrowsingContext<C>) + Send>;
@@ -27,6 +31,8 @@ pub(super) type Refused<C> = (ScriptError, Option<Box<DocumentState<C>>>);
 
 /// What the script thread keeps of the page between tasks.
 struct Resident<C: RenderConfiguration> {
+    /// The install that put the page there.
+    install: u64,
     page: DocumentState<C>,
     /// The scene epoch of the last frame sent back.
     sent_epoch: u64,
@@ -36,6 +42,8 @@ struct Resident<C: RenderConfiguration> {
 /// The tab half's end of a document half that lives on its script thread.
 pub(super) struct PageThread<C: RenderConfiguration> {
     thread: Arc<ScriptThread>,
+    /// This handle's install: its tasks run only on the document half it put there.
+    install: u64,
     replies: mpsc::UnboundedReceiver<PageReply<C>>,
     /// Posted and not answered yet.
     owed: usize,
@@ -65,6 +73,7 @@ impl<C: RenderConfiguration> PageThread<C> {
     /// gives `page` back with the error: a refused task is dropped unrun.
     pub fn install(thread: Arc<ScriptThread>, page: Box<DocumentState<C>>) -> Result<Self, Refused<C>> {
         let (sender, replies) = mpsc::unbounded_channel();
+        let install = INSTALLS.fetch_add(1, Ordering::Relaxed);
         let sent_epoch = page.scene_epoch;
         // shared with the task until it runs, so a refused task does not take the page with it
         let moving = Arc::new(parking_lot::Mutex::new(Some(page)));
@@ -77,6 +86,7 @@ impl<C: RenderConfiguration> PageThread<C> {
                 return;
             }
             *slot = Some(Box::new(Resident {
+                install,
                 page: *page,
                 sent_epoch,
                 replies: sender,
@@ -87,6 +97,7 @@ impl<C: RenderConfiguration> PageThread<C> {
         }
         Ok(Self {
             thread,
+            install,
             replies,
             owed: 0,
             posts: 0,
@@ -105,10 +116,16 @@ impl<C: RenderConfiguration> PageThread<C> {
         then: impl FnOnce(&mut BrowsingContext<C>, R) + Send + 'static,
     ) -> Result<(), ScriptError> {
         let panicked = Arc::clone(&self.panicked);
+        let install = self.install;
         let queued = self.thread.run_task(Box::new(move |slot| {
-            // Without a document half here this handle's install was refused, and its channel
-            // is closed: the handle finds the thread gone.
-            let Some(resident) = slot.as_mut().and_then(|kept| kept.downcast_mut::<Resident<C>>()) else {
+            // Without this handle's document half here its install was refused, and its channel
+            // is closed: the handle finds the thread gone. The half another install put there is
+            // not this handle's to call or answer for.
+            let Some(resident) = slot
+                .as_mut()
+                .and_then(|kept| kept.downcast_mut::<Resident<C>>())
+                .filter(|resident| resident.install == install)
+            else {
                 return;
             };
             // The thread still ends with a panic of the call or of the reply (the frame, the
@@ -535,8 +552,18 @@ mod tests {
         // the second install ran before the first's post: refused, with nothing posted on it
         assert!(within(second.settle()).await.is_err(), "refused");
         assert!(second.take_replies().is_err());
-        second.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
+        // a task of the refused handle does not run on the first's document half, nor is it
+        // answered to the first
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&ran);
+        second
+            .post(move |_| seen.store(true, Ordering::SeqCst), |_, ()| {})
+            .unwrap_or_else(|_| unreachable!());
         assert!(within(second.settle()).await.is_err());
+        first.post(|_| (), |_, ()| {}).unwrap_or_else(|_| unreachable!());
+        let replies = within(first.settle()).await.unwrap_or_else(|_| unreachable!());
+        assert_eq!(replies.len(), 1, "its own answer only");
+        assert!(!ran.load(Ordering::SeqCst), "not run on the first's page");
     }
 
     /// A task that panics ends the thread: what is owed is reported gone, not waited for, by
