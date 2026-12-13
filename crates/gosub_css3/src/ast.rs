@@ -1866,6 +1866,29 @@ mod tests {
         );
     }
 
+    /// A selector the parser already refuses is reported as an invalid selector too, at its line.
+    #[test]
+    fn a_sheet_reports_the_selectors_the_parser_refused() {
+        use gosub_interface::css3::{CssDropped, CssDroppedKind as K, CssStylesheet as _};
+        let sheet = Css3::parse_str(
+            "p:nosuch { color: red }\n#1a { color: red }\np::nosuch { color: red }\na b { color: blue }",
+            ParserConfig {
+                ignore_errors: true,
+                ..Default::default()
+            },
+            CssOrigin::Author,
+            "test.css",
+        )
+        .unwrap();
+        assert_eq!(sheet.rules.len(), 1);
+        let lines: Vec<u32> = sheet
+            .dropped()
+            .into_iter()
+            .filter_map(|CssDropped { kind, line, .. }| (kind == K::InvalidSelector).then_some(line))
+            .collect();
+        assert_eq!(lines, [1, 2, 3]);
+    }
+
     /// A selector this converter has no arm for invalidates its own rule and nothing else
     /// (css-syntax-3 §9). It used to fail the conversion of the whole stylesheet, so one
     /// `.p-0.5` - a class name the tokenizer reads as `.p-0` followed by the number `.5` - cost
