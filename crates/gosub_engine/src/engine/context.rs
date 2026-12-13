@@ -818,6 +818,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.hover_link_url = None;
         self.hover_link_policy = None;
         self.hover_cursor = CursorShape::Default;
+        self.hover_probe = None;
     }
 
     /// The document half, when it is what this tab shows: a document parsed here that no
@@ -1193,14 +1194,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Renders nothing: the caller hands the frame it was building to the document half.
     ///
     /// What both halves hold for the page goes with it: where it is scrolled to (clamped to the
-    /// renderer's page) and the screen. The hover is the document half's already
-    /// (`share_hover`). The scene epoch is the tab half's throughout.
+    /// renderer's page) and the screen. The hover is this half's, and the document half was
+    /// told of it (`share_hover`). The scene epoch is the tab half's throughout.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn show_document_half(&mut self) {
         self.pipeline_cache = None;
         self.raster_dirty = false;
         self.scroll_dirty = false;
         self.damage = Damage::none();
+        self.hover_probe = None;
         let Some(page) = self.page.as_mut() else {
             return;
         };
@@ -1208,15 +1210,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         page.hover_rerenders = !matches!(self.remote_renderer, Some(RemoteRenderer::Resident { .. }));
         page.set_viewport(self.device_viewport);
         (page.scroll_x, page.scroll_y) = (self.scroll_x, self.scroll_y);
-        page.hover_probe = None;
         page.invalidate_render();
     }
 
     /// The renderer shows the page again: the way back from [`Self::show_document_half`].
-    /// Where the page is scrolled to and what is under the pointer come back to the tab half;
-    /// what the document half rendered goes, so input does not hit-test a layout no longer
-    /// shown. Damage the document half has not rendered yet (a resize, a hover) is the
-    /// renderer's to render now.
+    /// Where the page is scrolled to comes back to the tab half; what the document half
+    /// rendered goes, so input does not hit-test a layout no longer shown. Damage the document
+    /// half has not rendered yet (a resize, a hover) is the renderer's to render now.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn show_renderer(&mut self) {
         let Some(page) = self.page.as_mut().filter(|_| self.local_fallback) else {
@@ -1225,10 +1225,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.local_fallback = false;
         self.damage.escalate(page.damage.level());
         (self.scroll_x, self.scroll_y) = page.scroll_xy();
-        self.hover_leaf = page.hover_leaf;
-        self.hover_link_url = page.hover_link_url.clone();
-        self.hover_link_policy = page.hover_link_policy;
-        self.hover_cursor = page.hover_cursor;
         self.hover_probe = None;
         page.drop_render();
         // What this half composited of the document half's frame, and what it decided against
@@ -2356,19 +2352,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
     /// Cursor shape for what is under the pointer, as of the last [`Self::update_hover`].
     pub fn hover_cursor(&self) -> CursorShape {
-        self.active_page()
-            .map_or(self.hover_cursor, DocumentState::hover_cursor)
+        self.hover_cursor
     }
 
     /// The link under the pointer, as of the last [`Self::update_hover`], and the referrer
     /// policy it asks for (see [`crate::html::link_referrer_policy`]; `None` leaves the
     /// document's).
     pub fn hover_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
-        let (url, policy) = match self.active_page() {
-            Some(page) => (&page.hover_link_url, page.hover_link_policy),
-            None => (&self.hover_link_url, self.hover_link_policy),
-        };
-        url.clone().map(|url| (url, policy))
+        let policy = self.hover_link_policy;
+        self.hover_link_url.clone().map(|url| (url, policy))
     }
 
     /// Describe what is at viewport point `(vp_x, vp_y)` for a context menu: the nearest
@@ -2390,11 +2382,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     fn hit_test_unchecked(&self, vp_x: f64, vp_y: f64, base: Option<&Url>) -> HitTestResponse {
-        if let Some(page) = self.active_page() {
-            let regions = page.hit_regions();
-            return regions
-                .as_ref()
-                .and_then(|regions| regions.at(vp_x, vp_y, page.scroll_xy()))
+        if self.active_page().is_some() {
+            return self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)))
                 .map_or_else(HitTestResponse::default, |region| describe_region(region, base));
         }
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -2480,12 +2471,59 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// [`Self::hover_cursor`].
     pub fn update_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
         self.pointer = Some((vp_x, vp_y));
-        if let Some(page) = self.active_page_mut() {
-            return page.update_hover(vp_x, vp_y);
+        if self.active_page().is_some() {
+            return self.update_document_hover(vp_x, vp_y);
         }
         let hovered = self.update_remote_hover(vp_x, vp_y);
         self.share_hover();
         hovered
+    }
+
+    /// What a point hits on the frame the document half last handed over.
+    fn frame_regions(&self) -> Option<&regions::Regions> {
+        self.frame.as_ref()?.regions.as_ref()
+    }
+
+    /// `update_hover` for a page the document half shows: hit in the frame's regions, and the
+    /// document half told what the pointer is over now, for its input and its `:hover` rules.
+    fn update_document_hover(&mut self, vp_x: f64, vp_y: f64) -> (bool, bool, Option<String>) {
+        let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
+
+        // The same point as last time cannot hover anything new, and a hit test is not free.
+        // Embedders send more of these than one might expect: a windowing system reports
+        // motion when the thing under a still pointer changes, so a page that keeps painting
+        // keeps asking. Scrolling moves the document under the cursor, so that counts as a
+        // move even when the pointer has not.
+        let probe = (vp_x, vp_y, self.scroll_x, self.scroll_y, self.scene_epoch);
+        if self.hover_probe == Some(probe) {
+            return (false, false, self.hover_link_url.clone());
+        }
+        self.hover_probe = Some(probe);
+
+        let hover = {
+            let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverHitTest);
+            let hit = self
+                .frame_regions()
+                .and_then(|regions| regions.at(vp_x, vp_y, (self.scroll_x, self.scroll_y)));
+            document::Hover {
+                leaf: hit.map(|region| region.leaf),
+                element: hit.map(|region| region.target.element),
+                link: hit.and_then(|region| region.hover.link.as_deref().map(str::to_owned)),
+                link_policy: hit.and_then(|region| region.hover.link_policy),
+                cursor: hit.map_or(CursorShape::Default, |region| region.cursor),
+            }
+        };
+        if hover.leaf == self.hover_leaf {
+            return (false, false, self.hover_link_url.clone());
+        }
+        self.hover_leaf = hover.leaf;
+        let url_changed = hover.link != self.hover_link_url;
+        self.hover_link_url.clone_from(&hover.link);
+        self.hover_link_policy = hover.link_policy;
+        self.hover_cursor = hover.cursor;
+        let link = hover.link.clone();
+        let visual_dirty = self.active_page_mut().is_some_and(|page| page.hover(hover));
+        (visual_dirty, url_changed, link)
     }
 
     /// A document parsed here and rendered by a renderer process gets the hover the renderer's
@@ -2498,7 +2536,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             page.hover_link_url = self.hover_link_url.clone();
             page.hover_link_policy = self.hover_link_policy;
             page.hover_cursor = self.hover_cursor;
-            page.hover_probe = None;
         }
     }
 
@@ -2507,7 +2544,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let _t_total = gosub_shared::timing_guard!(gosub_shared::timing::Timing::HoverTotal);
 
         // The same point as last time cannot hover anything new; see
-        // `DocumentState::update_hover`.
+        // `update_document_hover`.
         let probe = (vp_x, vp_y, self.scroll_x, self.scroll_y, self.scene_epoch);
         if self.hover_probe == Some(probe) {
             return (false, false, self.hover_link_url.clone());
