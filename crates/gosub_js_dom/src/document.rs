@@ -48,6 +48,13 @@ impl Document {
         wrap::<R>(s, comment)
     }
 
+    #[operation]
+    fn create_document_fragment<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        held::<R>(s, this.id())?;
+        let fragment = write::<R, _>(s, |doc| doc.create_document_fragment(this.id()))?;
+        wrap::<R>(s, fragment)
+    }
+
     #[attribute(readonly)]
     fn doctype<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let doctype = read::<R, _>(s, |doc| doc.doctype_node(this.id()))?;
@@ -156,6 +163,17 @@ pub struct DocumentFragment;
 // interface DocumentFragment : Node, with ParentNode and NonElementParentNode
 #[interface(extends = Node)]
 impl DocumentFragment {
+    /// An empty fragment of the page's document (DOM 4.7: the current global object's
+    /// associated Document). Made through `wrap`, so it is the one wrapper of its node.
+    #[constructor]
+    fn constructor<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        let fragment = write::<R, _>(s, |doc| {
+            let page = doc.root();
+            doc.create_document_fragment(page)
+        })?;
+        wrap::<R>(s, fragment)
+    }
+
     #[attribute(readonly)]
     fn first_element_child<'s, R: Runtime>(
         this: &NodeData<R>,

@@ -402,6 +402,11 @@ fn native(
     };
 
     let end = match role {
+        // the instance itself, made by the constructor to store JS values in its slots
+        Role::Constructor if method.ret.handle => quote! {
+            let object = #call;
+            ::core::result::Result::Ok(object.into())
+        },
         Role::Constructor => quote! {
             let data = #call;
             let object = s.new_instance::<#ty>(data)?;
