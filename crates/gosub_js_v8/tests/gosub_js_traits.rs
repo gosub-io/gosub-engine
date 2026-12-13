@@ -3823,6 +3823,110 @@ fn check_heap_limit<R: Runtime>() {
         heap_limit: Some(32 * 1024 * 1024),
     })
     .unwrap();
+    // a dictionary-mode fill runs in V8's runtime, which does not look at the request to end
+    // it: it goes past the limit and returns. It is the one that ends, not what runs next.
+    // The fill takes both of `near_heap_limit`'s raises: under 32 MiB, 1.3e6 entries stay
+    // below the limit and 3e6 abort the process, so 2e6 sits in that window
+    const FILL: &str = "new Array(4e7).fill(0, 0, 2e6); 1";
+    // and throws after it: ended too, not reported as what it threw
+    const FILL_THROW: &str = "new Array(4e7).fill(0, 0, 2e6); throw 1";
+    for _ in 0..2 {
+        for code in [FILL, FILL_THROW] {
+            realm.enter(|s| {
+                assert_eq!(ended::<R>(s, code), Some(Ended::OutOfMemory), "{code}");
+                check!(s, "1 + 1 === 2");
+            });
+            realm.enter(|s| check!(s, "1 + 1 === 2"));
+            // without a try-catch the call fails, and the next script still runs
+            realm.enter(|s| assert!(s.evaluate(code, &origin("a.js", 0)).is_err()));
+            realm.enter(|s| check!(s, "1 + 1 === 2"));
+        }
+        // a call into a function, and a promise job
+        realm.enter(|s| {
+            let fill = eval::<R>(s, &format!("(function () {{ return {FILL} }})"));
+            let fill = s.as_function(fill).unwrap();
+            let this = s.undefined();
+            let result = s.try_catch(|s| s.call(fill, this, &[]).map(|_| ()));
+            assert!(matches!(result, Err(Caught::Terminated(Ended::OutOfMemory))));
+        });
+        realm.enter(|s| {
+            eval::<R>(s, &format!("Promise.resolve().then(() => {{ {FILL} }}), 0"));
+            assert_eq!(s.run_jobs(), Err(Ended::OutOfMemory));
+            check!(s, "1 + 1 === 2");
+        });
+    }
+    // the limit is back before the next call in the same enter: a hoard after it ends as
+    // usual, and so does each further fill
+    realm.enter(|s| {
+        assert_eq!(ended::<R>(s, FILL), Some(Ended::OutOfMemory));
+        assert_eq!(ended::<R>(s, HOARD), Some(Ended::OutOfMemory));
+        check!(s, "1 + 1 === 2");
+    });
+    realm.enter(|s| {
+        assert!(s.evaluate(FILL, &origin("a.js", 0)).is_err());
+        assert_eq!(ended::<R>(s, HOARD), Some(Ended::OutOfMemory));
+        check!(s, "1 + 1 === 2");
+    });
+    realm.enter(|s| {
+        for _ in 0..4 {
+            assert_eq!(ended::<R>(s, FILL), Some(Ended::OutOfMemory));
+        }
+        check!(s, "1 + 1 === 2");
+    });
+    // a script V8 did end is reported as ended by the heap, also when the host calls into
+    // V8 before it leaves the try-catch
+    realm.enter(|s| {
+        let caught = s.try_catch(|s| {
+            let result = s.evaluate(HOARD, &origin("a.js", 0));
+            let global = s.global();
+            let _ = s.has_own(global, "Object");
+            let _ = s.new_object();
+            result.map(|_| ())
+        });
+        assert!(matches!(caught, Err(Caught::Terminated(Ended::OutOfMemory))));
+        check!(s, "1 + 1 === 2");
+    });
+    // a termination the host catches inside its try-catch and drops is taken there: a fill
+    // after it still fails, and the next script runs
+    realm.enter(|s| {
+        let caught = s.try_catch(|s| {
+            let _ = s.evaluate(HOARD, &origin("a.js", 0));
+            Ok(())
+        });
+        assert!(caught.is_ok());
+        assert!(s.evaluate(FILL, &origin("a.js", 0)).is_err());
+        check!(s, "1 + 1 === 2");
+    });
+    // a try-catch the host opens after V8 ended the script runs, and the outer one reports
+    // the end as the heap's
+    realm.enter(|s| {
+        let caught = s.try_catch(|s| {
+            let result = s.evaluate(HOARD, &origin("a.js", 0));
+            assert!(yes::<R>(s, "1 + 1 === 2"));
+            result.map(|_| ())
+        });
+        assert!(matches!(caught, Err(Caught::Terminated(Ended::OutOfMemory))));
+        check!(s, "1 + 1 === 2");
+    });
+    // and a try-catch the host opens in between does not take the outer one's end
+    realm.enter(|s| {
+        let caught = s.try_catch(|s| {
+            let result = s.evaluate(FILL, &origin("a.js", 0));
+            assert!(yes::<R>(s, "1 + 1 === 2"));
+            result.map(|_| ())
+        });
+        assert!(matches!(caught, Err(Caught::Terminated(Ended::OutOfMemory))));
+        check!(s, "1 + 1 === 2");
+    });
+    // also when what runs next is a getter the host reads
+    realm.enter(|s| {
+        let hoarder = eval::<R>(s, &format!("({{ get x() {{ {HOARD} }} }})"));
+        let hoarder = s.as_object(hoarder).unwrap();
+        assert_eq!(ended::<R>(s, FILL), Some(Ended::OutOfMemory));
+        let read = s.try_catch(|s| s.get(hoarder, "x").map(|_| ()));
+        assert!(matches!(read, Err(Caught::Terminated(Ended::OutOfMemory))));
+        check!(s, "1 + 1 === 2");
+    });
     // three times: the limit is back in place after each
     for _ in 0..3 {
         realm.enter(|s| assert_eq!(ended::<R>(s, HOARD), Some(Ended::OutOfMemory)));

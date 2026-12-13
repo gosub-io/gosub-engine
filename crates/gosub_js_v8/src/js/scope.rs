@@ -79,6 +79,7 @@ impl<'s> V8Scope<'s> {
             return if by_heap { Ended::OutOfMemory } else { Ended::Requested };
         }
         self.0.cancel_terminate_execution();
+        state.ended.set(false);
 
         if state.heap.as_ref().is_some_and(|heap| heap.restore(&mut self.0)) {
             Ended::OutOfMemory
@@ -100,17 +101,107 @@ impl<'s> V8Scope<'s> {
         true
     }
 
+    /// Call when the outermost call returned to the host without being terminated. Says
+    /// whether it reached the heap limit on the way: then it went past the limit in code that
+    /// does not look at the request to end it (a runtime builtin, such as a fill of a
+    /// dictionary-mode array), and returned a value or threw in the room `near_heap_limit` gave.
+    /// The request is still pending and would end whatever runs next, so it is dropped, and
+    /// the outermost try-catch reports the call as ended (`RealmState::ran_out`).
+    ///
+    /// The limit is put back at the host's next call into V8 (`settle`) or when `enter`
+    /// ends, not now: the call's result may still be held, and a collection could not free
+    /// it. Inside a native nothing is taken: the script is still on the stack, and V8 ends it
+    /// at its next check.
+    fn take_hit_past_limit(&mut self) -> bool {
+        let state = self.state();
+        let Some(heap) = &state.heap else {
+            return false;
+        };
+        // a call V8 did end: the request was seen, and the try-catch reports it
+        if state.in_callback.get() > 0 || !heap.was_hit() || state.ended.get() {
+            return false;
+        }
+        self.0.cancel_terminate_execution();
+        heap.forget_hit();
+        state.ran_out.set(true);
+        state.restore_due.set(true);
+        true
+    }
+
+    /// The try-catch of `try_catch`. A termination it saw is taken also when the body caught
+    /// it and returned a value, or the request would end the next script; the value is kept.
+    fn catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>, outermost: bool) -> Result<T, Caught<'s, V8>> {
+        let (result, terminated, exception) = {
+            v8::tc_scope!(let tc, &mut self.0);
+            // The try-catch derefs to this very scope (a TryCatch is no handle scope in V8,
+            // and handles made inside land in this one), so the cast changes no lifetime.
+            let inner: &mut v8::PinScope<'s, 's> = tc;
+            // SAFETY: the scope `self` wraps, as said above.
+            let result = f(unsafe { V8Scope::from_pin(inner) });
+
+            match result {
+                Ok(value) => (Some(value), tc.has_terminated(), None),
+                Err(_) if tc.has_terminated() => (None, true, None),
+                Err(_) => (None, false, tc.exception().map(|value| (value, caught(&*tc)))),
+            }
+        };
+
+        if terminated {
+            let ended = self.take_termination();
+            match result {
+                Some(value) => return Ok(value),
+                None => return Err(Caught::Terminated(ended)),
+            }
+        }
+        // ran past the heap limit, then returned or threw: ended, whatever it threw
+        if result.is_none() && outermost && self.state().ran_out.replace(false) {
+            return Err(Caught::Terminated(Ended::OutOfMemory));
+        }
+        match (result, exception) {
+            (Some(value), _) => Ok(value),
+            (None, Some((value, (message, position)))) => Err(Caught::Exception {
+                value,
+                message,
+                position,
+            }),
+            // a native returned `Err` with nothing pending (`Thrown::pending` is public):
+            // caught as an exception whose value is `undefined`
+            (None, None) => Err(Caught::Exception {
+                value: v8::undefined(&self.0).into(),
+                message: "Uncaught exception (none was pending)".to_owned(),
+                position: Position::default(),
+            }),
+        }
+    }
+
+    /// Puts the heap limit back before the host calls into V8 again, after a call went past
+    /// it and returned (`take_hit_past_limit`). Until then the limit is at the ceiling
+    /// `near_heap_limit` raised it to, and the next time it is reached V8 aborts the process.
+    /// Not done in that call: its result may still be held, and a collection could not free
+    /// it. A result still held here makes V8 abort in that collection, with no room left to
+    /// raise. Every entry point that can allocate or run JS calls this first; inside a
+    /// native it does nothing.
+    fn settle(&mut self) {
+        let state = self.state();
+        if state.in_callback.get() == 0 && state.restore_due.replace(false) {
+            if let Some(heap) = &state.heap {
+                heap.restore(&mut self.0);
+            }
+        }
+    }
+
     /// `None` from V8 means an exception is pending.
     pub(crate) fn check<T>(&mut self, value: Option<T>) -> JsResult<T> {
-        if value.is_none() && !self.0.is_execution_terminating() {
-            // a call with no try-catch around it, which V8 left with the termination that
-            // ended it dropped: a heap limit hit on the way says nothing about the next one
+        // not terminated: a value, an exception, or a call with no try-catch around it that V8
+        // left with the termination that ended it dropped. Either way a heap limit hit on the
+        // way is no longer V8's to act on
+        if value.is_none() && self.0.is_execution_terminating() {
             let state = self.state();
             if state.in_callback.get() == 0 {
-                if let Some(heap) = &state.heap {
-                    heap.forget_hit();
-                }
+                state.ended.set(true);
             }
+        } else if self.take_hit_past_limit() {
+            return Err(Thrown::pending());
         }
         value.ok_or_else(Thrown::pending)
     }
@@ -213,10 +304,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn number(&mut self, value: f64) -> Local<'s, v8::Value> {
+        self.settle();
         v8::Number::new(&self.0, value).into()
     }
 
     fn string(&mut self, value: &str) -> JsResult<Local<'s, v8::String>> {
+        self.settle();
         match v8::String::new(&self.0, value) {
             Some(string) => Ok(string),
             None => Err(self.throw_error(ErrorKind::RangeError, "string too long")),
@@ -224,6 +317,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn dom_string(&mut self, value: &DomString) -> JsResult<Local<'s, v8::String>> {
+        self.settle();
         if let Some(text) = value.as_str() {
             return self.string(text);
         }
@@ -327,6 +421,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn boxed_primitive(&mut self, object: Local<'s, v8::Object>) -> JsResult<Option<Local<'s, v8::Value>>> {
+        self.settle();
         // rusty_v8 has no `NumberObject::ValueOf` and the like; the built-in `valueOf` reads
         // the same slot, and is called directly, not looked up on the object
         let state = self.state();
@@ -354,6 +449,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn is_class_constructor(&mut self, function: Local<'s, v8::Function>) -> bool {
+        self.settle();
         // `ToDetailString` gives a function's source as `Function.prototype.toString` does,
         // without calling anything a page can replace. It keeps only the first 111 and the last
         // 2 characters of a source over 128, so a class whose head runs past that is no class
@@ -369,23 +465,27 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn to_number(&mut self, value: Local<'s, v8::Value>) -> JsResult<f64> {
+        self.settle();
         let number = value.number_value(&self.0);
         self.check(number)
     }
 
     fn to_string(&mut self, value: Local<'s, v8::Value>) -> JsResult<String> {
+        self.settle();
         let string = value.to_string(&self.0);
         let string = self.check(string)?;
         Ok(string.to_rust_string_lossy(&self.0))
     }
 
     fn to_dom_string(&mut self, value: Local<'s, v8::Value>) -> JsResult<DomString> {
+        self.settle();
         let string = value.to_string(&self.0);
         let string = self.check(string)?;
         Ok(dom_text(&self.0, string))
     }
 
     fn string_text(&mut self, value: Local<'s, v8::String>) -> String {
+        self.settle();
         value.to_rust_string_lossy(&self.0)
     }
 
@@ -406,40 +506,48 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn new_object(&mut self) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         Ok(v8::Object::new(&self.0))
     }
 
     fn new_array(&mut self, values: &[Local<'s, v8::Value>]) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         Ok(v8::Array::new_with_elements(&self.0, values).into())
     }
 
     fn get(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<Local<'s, v8::Value>> {
+        self.settle();
         let key = self.key(key)?;
         let value = object.get(&self.0, key.into());
         self.check(value)
     }
 
     fn set(&mut self, object: Local<'s, v8::Object>, key: &str, value: Local<'s, v8::Value>) -> JsResult<()> {
+        self.settle();
         let key = self.key(key)?;
         self.assign(object, key.into(), value)
     }
 
     fn try_set(&mut self, object: Local<'s, v8::Object>, key: &str, value: Local<'s, v8::Value>) -> JsResult<bool> {
+        self.settle();
         let key = self.key(key)?;
         self.reflect_set(object, key.into(), value)
     }
 
     fn get_index(&mut self, object: Local<'s, v8::Object>, index: u32) -> JsResult<Local<'s, v8::Value>> {
+        self.settle();
         let value = object.get_index(&self.0, index);
         self.check(value)
     }
 
     fn set_index(&mut self, object: Local<'s, v8::Object>, index: u32, value: Local<'s, v8::Value>) -> JsResult<()> {
+        self.settle();
         let key = v8::Integer::new_from_unsigned(&self.0, index);
         self.assign(object, key.into(), value)
     }
 
     fn keys(&mut self, object: Local<'s, v8::Object>) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         let args = v8::GetPropertyNamesArgs {
             key_conversion: v8::KeyConversionMode::ConvertToString,
             ..Default::default()
@@ -449,6 +557,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn symbol_keys(&mut self, object: Local<'s, v8::Object>) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         let args = v8::GetPropertyNamesArgs {
             property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_STRINGS,
             ..Default::default()
@@ -462,6 +571,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         object: Local<'s, v8::Object>,
         max: usize,
     ) -> JsResult<Vec<(Local<'s, v8::Value>, Local<'s, v8::Value>)>> {
+        self.settle();
         // `as_array` copies the entries out of the table without calling anything: a map's as
         // key, value, key, ..., a set's as its values. The copy is a new packed array, so
         // reading its elements runs no getter either
@@ -491,12 +601,14 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn get_key(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<Local<'s, v8::Value>> {
+        self.settle();
         let key = self.name(key)?;
         let value = object.get(&self.0, key.into());
         self.check(value)
     }
 
     fn has_own_key(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<bool> {
+        self.settle();
         let key = self.name(key)?;
         let has = object.has_own_property(&self.0, key);
         self.check(has)
@@ -507,10 +619,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         object: Local<'s, v8::Object>,
         key: Local<'s, v8::Value>,
     ) -> JsResult<Option<Local<'s, v8::Value>>> {
+        self.settle();
         self.descriptor_field(object, key, "value")
     }
 
     fn own_accessor(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<Option<Accessor>> {
+        self.settle();
         let key = self.name(key)?;
         let descriptor = object.get_own_property_descriptor(&self.0, key);
         let Ok(descriptor) = Local::<v8::Object>::try_from(self.check(descriptor)?) else {
@@ -536,23 +650,27 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn is_own_enumerable(&mut self, object: Local<'s, v8::Object>, key: Local<'s, v8::Value>) -> JsResult<bool> {
+        self.settle();
         let enumerable = self.descriptor_field(object, key, "enumerable")?;
         Ok(enumerable.is_some_and(|enumerable| enumerable.is_true()))
     }
 
     fn has(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
+        self.settle();
         let key = self.key(key)?;
         let has = object.has(&self.0, key.into());
         self.check(has)
     }
 
     fn has_own(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
+        self.settle();
         let key = self.key(key)?;
         let has = object.has_own_property(&self.0, key.into());
         self.check(has)
     }
 
     fn delete(&mut self, object: Local<'s, v8::Object>, key: &str) -> JsResult<bool> {
+        self.settle();
         let key = self.key(key)?;
         let deleted = object.delete(&self.0, key.into());
         self.check(deleted)
@@ -565,6 +683,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         value: Local<'s, v8::Value>,
         flags: PropertyFlags,
     ) -> JsResult<()> {
+        self.settle();
         let name = self.key(key)?;
         let defined = object.define_own_property(&self.0, name.into(), value, attributes(flags));
         if self.check(defined)? {
@@ -580,6 +699,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         object: Local<'s, v8::Object>,
         prototype: Option<Local<'s, v8::Object>>,
     ) -> JsResult<bool> {
+        self.settle();
         // `Object::SetPrototype` answers a refusal with nothing, as if it had thrown; the
         // realm's own `Reflect.setPrototypeOf` gives false
         let prototype = match prototype {
@@ -594,6 +714,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn new_function(&mut self, name: &str, length: u32, call: NativeFn<V8>) -> JsResult<Local<'s, v8::Function>> {
+        self.settle();
         let name = self.key(name)?;
         let data = native::data(&self.0, call);
         let function = v8::Function::builder(native::native)
@@ -613,6 +734,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         this: Local<'s, v8::Value>,
         args: &[Local<'s, v8::Value>],
     ) -> JsResult<Local<'s, v8::Value>> {
+        self.settle();
         let result = f.call(&self.0, this, args);
         self.check(result)
     }
@@ -622,11 +744,13 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         f: Local<'s, v8::Function>,
         args: &[Local<'s, v8::Value>],
     ) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         let result = f.new_instance(&self.0, args);
         self.check(result)
     }
 
     fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<Local<'s, v8::Value>> {
+        self.settle();
         match origin.kind {
             ScriptKind::Classic => {}
             _ => return Err(self.throw_error(ErrorKind::TypeError, "only classic scripts can be evaluated")),
@@ -647,6 +771,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn throw_error(&mut self, kind: ErrorKind, message: &str) -> Thrown {
+        self.settle();
         let message = v8::String::new(&self.0, message).unwrap_or_else(|| v8::String::empty(&self.0));
         let error = match kind {
             ErrorKind::Error => v8::Exception::error(&self.0, message),
@@ -661,39 +786,19 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn try_catch<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> Result<T, Caught<'s, V8>> {
-        let (result, terminated, exception) = {
-            v8::tc_scope!(let tc, &mut self.0);
-            // The try-catch derefs to this very scope (a TryCatch is no handle scope in V8,
-            // and handles made inside land in this one), so the cast changes no lifetime.
-            let inner: &mut v8::PinScope<'s, 's> = tc;
-            // SAFETY: the scope `self` wraps, as said above.
-            let result = f(unsafe { V8Scope::from_pin(inner) });
-
-            match result {
-                Ok(value) => (Some(value), false, None),
-                Err(_) if tc.has_terminated() => (None, true, None),
-                Err(_) => (None, false, tc.exception().map(|value| (value, caught(&*tc)))),
-            }
-        };
-
-        if terminated {
-            return Err(Caught::Terminated(self.take_termination()));
+        self.settle();
+        let state = self.state();
+        let outermost = state.in_callback.get() == 0;
+        // each try-catch at the host's level answers for a call that ran past the limit inside
+        // it; one inside another (the host catches while its own call is still open) leaves
+        // the outer one's. `ended` is not kept: it goes when the termination is taken
+        let outer = outermost.then(|| state.ran_out.replace(false));
+        let caught = self.catch(f, outermost);
+        if let Some(ran_out) = outer {
+            state.ran_out.set(state.ran_out.get() || ran_out);
         }
-        match (result, exception) {
-            (Some(value), _) => Ok(value),
-            (None, Some((value, (message, position)))) => Err(Caught::Exception {
-                value,
-                message,
-                position,
-            }),
-            // a native returned `Err` with nothing pending (`Thrown::pending` is public):
-            // caught as an exception whose value is `undefined`
-            (None, None) => Err(Caught::Exception {
-                value: v8::undefined(&self.0).into(),
-                message: "Uncaught exception (none was pending)".to_owned(),
-                position: Position::default(),
-            }),
-        }
+
+        caught
     }
 
     fn nested<T>(&mut self, f: impl for<'t> FnOnce(&mut V8Scope<'t>) -> T) -> T {
@@ -729,6 +834,7 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn new_instance<C: Class<V8>>(&mut self, data: C::Data) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         class::new_instance::<C>(self, data)
     }
 
@@ -737,10 +843,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn constructor<C: Class<V8>>(&mut self) -> JsResult<Local<'s, v8::Function>> {
+        self.settle();
         class::constructor::<C>(self)
     }
 
     fn new_namespace<N: Namespace<V8>>(&mut self, data: N::Data) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
         class::new_namespace::<N>(self, data)
     }
 
@@ -804,10 +912,12 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn enqueue_job(&mut self, f: Local<'s, v8::Function>) {
+        self.settle();
         self.0.enqueue_microtask(f);
     }
 
     fn run_jobs(&mut self) -> Result<(), Ended> {
+        self.settle();
         let terminated = {
             v8::tc_scope!(let tc, &mut self.0);
             // the context's own queue, not the isolate's (`Realm::drop_jobs`)
@@ -821,12 +931,15 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         };
         if terminated {
             Err(self.take_termination())
+        } else if self.take_hit_past_limit() {
+            Err(Ended::OutOfMemory)
         } else {
             Ok(())
         }
     }
 
     fn new_promise(&mut self) -> JsResult<Local<'s, v8::PromiseResolver>> {
+        self.settle();
         let resolver = v8::PromiseResolver::new(&self.0);
         self.check(resolver)
     }
@@ -836,11 +949,13 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn resolve(&mut self, resolver: Local<'s, v8::PromiseResolver>, value: Local<'s, v8::Value>) -> JsResult<()> {
+        self.settle();
         let done = resolver.resolve(&self.0, value);
         self.check(done).map(|_| ())
     }
 
     fn reject(&mut self, resolver: Local<'s, v8::PromiseResolver>, reason: Local<'s, v8::Value>) -> JsResult<()> {
+        self.settle();
         let done = resolver.reject(&self.0, reason);
         self.check(done).map(|_| ())
     }

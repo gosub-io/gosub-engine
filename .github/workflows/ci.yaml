@@ -120,12 +120,15 @@ jobs:
         # rust-cache keeps V8's build-script output but drops the gn_out dir next to it,
         # where that script puts librusty_v8.a, so rebuilding the v8 crate would not find
         # the library. Current cargo lays them out as build/v8/<hash>/run and build/gn_out,
-        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out.
+        # older ones (the 1.92.0 row) as build/v8-<hash>/output and gn_out. gosub-wpt links
+        # V8 and is built in release, so both profiles are checked.
         run: |
-          [ -d target/debug/build/gn_out ] || find target/debug/build/v8 -mindepth 2 -maxdepth 2 \
-            -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
-          [ -d target/debug/gn_out ] || find target/debug/build -mindepth 2 -maxdepth 2 \
-            -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          for profile in debug release; do
+            [ -d target/$profile/build/gn_out ] || find target/$profile/build/v8 -mindepth 2 -maxdepth 2 \
+              -name run -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+            [ -d target/$profile/gn_out ] || find target/$profile/build -mindepth 2 -maxdepth 2 \
+              -path '*/v8-*/output' -printf '%h\n' 2>/dev/null | xargs -r rm -rf
+          done
       - name: Refresh the apt index
         run: |
           sudo grep -rlZ -e dl.google.com -e packages.microsoft.com \
@@ -151,7 +154,16 @@ jobs:
           git sparse-checkout set resources common dom/nodes dom/events html/dom html/resources
           git checkout "$(cat "$GITHUB_WORKSPACE/tests/wpt/wpt-commit.txt")"
       - name: Run the WPT suites
-        run: cargo nextest run --locked --release -p gosub-wpt --test wpt_conformance --no-capture
+        run: |
+          cargo nextest run --locked --release -p gosub-wpt --test wpt_conformance --no-capture \
+              -E 'test(=suites_match_the_expectations)'
+        env:
+          WPT_ROOT: ${{ runner.temp }}/wpt
+      - name: Run the WPT suites on V8
+        if: always()
+        run: |
+          cargo nextest run --locked --release -p gosub-wpt --test wpt_conformance --no-capture \
+              -E 'test(=v8_suites_match_the_expectations)'
         env:
           WPT_ROOT: ${{ runner.temp }}/wpt
       - name: Build the coverage report

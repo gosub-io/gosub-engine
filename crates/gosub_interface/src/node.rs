@@ -13,9 +13,11 @@ pub enum NodeType {
     CommentNode,
     ElementNode,
     /// Root of a shadow tree. A `DocumentFragment` in the spec, but a kind of its own here
-    /// because it is the only node that hangs off its parent by a side pointer rather than by
-    /// appearing in the parent's `children`.
+    /// because it hangs off its host by a side pointer rather than by appearing in the host's
+    /// `children`.
     ShadowRootNode,
+    /// A `DocumentFragment` (DOM 4.7) that is no shadow root, such as a template's contents.
+    DocumentFragmentNode,
 }
 
 /// Encapsulation mode of a shadow root. Stored but not enforced: `Closed` differs from `Open`

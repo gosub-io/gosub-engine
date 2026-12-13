@@ -40,6 +40,17 @@ pub(crate) struct RealmState {
     /// How many natives are running, one inside the other.
     pub(crate) in_callback: Cell<usize>,
     pub(crate) heap: Option<Rc<HeapLimit>>,
+    /// A call went past the heap limit and returned or threw, and was failed for it
+    /// (`V8Scope::take_hit_past_limit`): the outermost try-catch reports it as
+    /// `Ended::OutOfMemory`.
+    pub(crate) ran_out: Cell<bool>,
+    /// Such a call left the limit raised: the host's next call into V8 puts it back first
+    /// (`V8Scope::settle`).
+    pub(crate) restore_due: Cell<bool>,
+    /// A call at the host's level came back terminated, and the termination was not taken
+    /// yet (`V8Scope::take_termination`, or the end of `enter`). Until then a hit on the heap
+    /// limit is V8's to report, not one a call went past (`V8Scope::take_hit_past_limit`).
+    pub(crate) ended: Cell<bool>,
     /// For each class constructor running, innermost last: its class, its depth, and the
     /// prototype its first instance takes, until that instance is made.
     pub(crate) constructing: RefCell<Vec<Constructing>>,
@@ -204,6 +215,9 @@ impl V8Realm {
         isolate.set_slot(Rc::new(RealmState {
             id,
             in_callback: Cell::new(0),
+            ran_out: Cell::new(false),
+            restore_due: Cell::new(false),
+            ended: Cell::new(false),
             heap,
             constructing: RefCell::new(Vec::new()),
             classes: RefCell::new(HashMap::new()),
@@ -331,7 +345,9 @@ fn run_tasks(isolate: &v8::Isolate) {
 
 /// Puts the heap limit back, when `enter` ends, if a script ran into it. A termination
 /// nothing caught is cleared by V8 when the outermost call returns; the limit it raised to
-/// let the script unwind is not. Holds V8's pointer to the isolate, as [`Entered`] does.
+/// let the script unwind is not. Nor is it for a call that went past the limit and returned
+/// (`V8Scope::take_hit_past_limit`), when the host made no further call into V8 that put it
+/// back (`V8Scope::settle`). Holds V8's pointer to the isolate, as [`Entered`] does.
 struct Restore(v8::UnsafeRawIsolatePtr);
 
 impl Drop for Restore {
@@ -339,7 +355,10 @@ impl Drop for Restore {
         // SAFETY: made in `enter` from the realm's isolate, which outlives this; the scopes
         // that borrowed it are gone, and no JS is on the stack
         let isolate = &mut unsafe { v8::Isolate::from_raw_isolate_ptr(self.0) };
-        if let Some(heap) = &RealmState::of(isolate).heap {
+        let state = RealmState::of(isolate);
+        state.restore_due.set(false);
+        state.ended.set(false);
+        if let Some(heap) = &state.heap {
             heap.restore(isolate);
         }
     }

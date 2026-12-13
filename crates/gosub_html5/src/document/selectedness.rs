@@ -145,20 +145,12 @@ fn html_tag<C: HasDocument>(doc: &C::Document, id: NodeId) -> Option<&str> {
     doc.tag_name(id).filter(|_| doc.namespace(id) == Some(HTML_NAMESPACE))
 }
 
-/// Whether the children of `id` are template contents, which are in no tree of the document.
-fn holds_template_contents<C: HasDocument>(doc: &C::Document, id: NodeId) -> bool {
-    doc.template_contents(id) == Some(id)
-}
-
 /// The select whose list of options `element` would be in
 /// (<https://html.spec.whatwg.org/#option-element-nearest-ancestor-select>).
 pub(crate) fn nearest_ancestor_select<C: HasDocument>(doc: &C::Document, element: NodeId) -> Option<NodeId> {
     let mut seen_optgroup = false;
     let mut current = element;
     while let Some(ancestor) = doc.parent(current) {
-        if holds_template_contents::<C>(doc, ancestor) {
-            return None;
-        }
         match html_tag::<C>(doc, ancestor) {
             Some("datalist" | "hr" | "option") => return None,
             Some("optgroup") if seen_optgroup => return None,
@@ -175,9 +167,6 @@ pub(crate) fn nearest_ancestor_select<C: HasDocument>(doc: &C::Document, element
 /// (<https://html.spec.whatwg.org/#concept-select-option-list>).
 pub(crate) fn list_of_options<C: HasDocument>(doc: &C::Document, select: NodeId) -> Vec<NodeId> {
     let mut options = Vec::new();
-    if holds_template_contents::<C>(doc, select) {
-        return options;
-    }
     // Each node with whether an optgroup lies between it and the select.
     let mut stack: Vec<(NodeId, bool)> = doc.children(select).iter().rev().map(|&id| (id, false)).collect();
     while let Some((id, in_optgroup)) = stack.pop() {
@@ -190,7 +179,7 @@ pub(crate) fn list_of_options<C: HasDocument>(doc: &C::Document, select: NodeId)
             Some("optgroup") => in_optgroup,
             _ => false,
         };
-        if skip || holds_template_contents::<C>(doc, id) {
+        if skip {
             continue;
         }
         let in_optgroup = in_optgroup || tag == Some("optgroup");

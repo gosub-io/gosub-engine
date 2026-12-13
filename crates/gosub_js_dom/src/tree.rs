@@ -23,8 +23,13 @@ use gosub_shared::node::NodeId;
 
 /// A document, read and changed through node ids.
 pub trait DomTree {
-    /// The document node.
+    /// The document node of the page. The store can hold other documents, such as a copy
+    /// a script made.
     fn root(&self) -> NodeId;
+    /// The node document of `id` (DOM 4.4); a document is its own.
+    fn owner_document(&self, id: NodeId) -> NodeId;
+    /// A template's contents (HTML 4.12.3): the fragment its children go in.
+    fn template_contents(&self, id: NodeId) -> Option<NodeId>;
     fn node_type(&self, id: NodeId) -> NodeType;
     fn parent(&self, id: NodeId) -> Option<NodeId>;
     /// In tree order. A shadow root is not among its host's children.
@@ -39,12 +44,12 @@ pub trait DomTree {
     fn comment(&self, id: NodeId) -> Option<&str>;
     /// A doctype's name, public id and system id.
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)>;
-    /// The first element in tree order whose id is `id`.
-    fn element_by_id(&self, id: &str) -> Option<NodeId>;
+    /// The first element in tree order in `document` whose id is `id`.
+    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId>;
     fn next_sibling(&self, id: NodeId) -> Option<NodeId>;
     fn previous_sibling(&self, id: NodeId) -> Option<NodeId>;
-    /// Whether `id`'s shadow-including root is the document (DOM 4.2.2, "connected"): a
-    /// node in the shadow tree of a connected host is connected.
+    /// Whether `id`'s shadow-including root is a document (DOM 4.2.2, "connected"), the page's
+    /// or another: a node in the shadow tree of a connected host is connected.
     fn is_connected(&self, id: NodeId) -> bool;
     /// Whether `id` is a node of the document, in the tree or not.
     fn has_node(&self, id: NodeId) -> bool;
@@ -72,11 +77,15 @@ pub trait DomTree {
     /// "String replace all" (DOM 4.2.3): `parent`'s children make way for one text node with
     /// `data`, or none when `data` is empty.
     fn replace_all_with_text(&mut self, parent: NodeId, data: &str);
-    /// "createElement" (DOM 4.5): an HTML element named `local_name` in ASCII lower case, not
-    /// in the tree; refused for a name that is not a valid element local name.
-    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError>;
-    fn create_text(&mut self, data: &str) -> NodeId;
-    fn create_comment(&mut self, data: &str) -> NodeId;
+    /// "createElement" (DOM 4.5): an HTML element of `document` named `local_name` in ASCII
+    /// lower case, not in the tree; refused for a name that is not a valid element local name.
+    fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError>;
+    /// A text node of `document`, not in the tree.
+    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId;
+    /// A comment of `document`, not in the tree.
+    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId;
+    /// An empty DocumentFragment of `document` (DOM 4.7).
+    fn create_document_fragment(&mut self, document: NodeId) -> NodeId;
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -173,7 +182,7 @@ pub trait DomTree {
     fn text_content(&self, id: NodeId) -> Option<String> {
         match self.node_type(id) {
             NodeType::TextNode | NodeType::CommentNode => self.character_data(id).map(str::to_owned),
-            NodeType::ElementNode | NodeType::ShadowRootNode => {
+            NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
                 let mut text = String::new();
                 // a stack, not recursion: a parsed tree can be deeper than the call stack
                 let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
@@ -189,15 +198,17 @@ pub trait DomTree {
         }
     }
 
-    /// The document element: the document's element child.
-    fn document_element(&self) -> Option<NodeId> {
-        self.first_element_child(self.root())
+    /// The document element: `document`'s element child.
+    fn document_element(&self, document: NodeId) -> Option<NodeId> {
+        self.first_element_child(document)
     }
 
     /// The first `head` child of the `html` document element (HTML 3.1.4, "the head
     /// element").
-    fn head(&self) -> Option<NodeId> {
-        let html = self.document_element().filter(|&e| self.is_html_named(e, "html"))?;
+    fn head(&self, document: NodeId) -> Option<NodeId> {
+        let html = self
+            .document_element(document)
+            .filter(|&e| self.is_html_named(e, "html"))?;
         self.children(html)
             .iter()
             .copied()
@@ -206,18 +217,19 @@ pub trait DomTree {
 
     /// The first `body` or `frameset` child of the `html` document element (HTML 3.1.4,
     /// "the body element").
-    fn body(&self) -> Option<NodeId> {
-        let html = self.document_element().filter(|&e| self.is_html_named(e, "html"))?;
+    fn body(&self, document: NodeId) -> Option<NodeId> {
+        let html = self
+            .document_element(document)
+            .filter(|&e| self.is_html_named(e, "html"))?;
         self.children(html)
             .iter()
             .copied()
             .find(|&c| self.is_html_named(c, "body") || self.is_html_named(c, "frameset"))
     }
 
-    /// The document's doctype child.
-    fn doctype_node(&self) -> Option<NodeId> {
-        let root = self.root();
-        self.children(root)
+    /// `document`'s doctype child.
+    fn doctype_node(&self, document: NodeId) -> Option<NodeId> {
+        self.children(document)
             .iter()
             .copied()
             .find(|&c| self.node_type(c) == NodeType::DocTypeNode)
@@ -229,9 +241,33 @@ pub trait DomTree {
     }
 }
 
+/// Makes `node`, which the store created in the page's document, a node of `document`. Skipped
+/// for the page's own: adopt counts as a change, and creating a node does not.
+fn give_to<C: HasDocument<Document = DocumentImpl<C>>>(
+    doc: &mut DocumentImpl<C>,
+    node: NodeId,
+    document: NodeId,
+) -> NodeId {
+    if Document::owner_document(doc, node) != document {
+        Document::adopt(doc, node, document);
+    }
+    node
+}
+
 impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     fn root(&self) -> NodeId {
         Document::root(self)
+    }
+
+    fn owner_document(&self, id: NodeId) -> NodeId {
+        Document::owner_document(self, id)
+    }
+
+    /// The fragment alone: a declarative shadow root's template is never in a tree a script
+    /// can reach.
+    fn template_contents(&self, id: NodeId) -> Option<NodeId> {
+        Document::template_contents(self, id)
+            .filter(|&contents| Document::node_type(self, contents) == NodeType::DocumentFragmentNode)
     }
 
     fn node_type(&self, id: NodeId) -> NodeType {
@@ -242,8 +278,6 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::parent(self, id)
     }
 
-    /// A template's contents are among its children, as the document keeps them, where the
-    /// DOM puts them in the template's `content` fragment.
     fn children(&self, id: NodeId) -> &[NodeId] {
         Document::children(self, id)
     }
@@ -272,8 +306,8 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         ))
     }
 
-    fn element_by_id(&self, id: &str) -> Option<NodeId> {
-        self.node_by_named_id(id)
+    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId> {
+        self.node_by_named_id_in(document, id)
     }
 
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -290,7 +324,8 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         while let Some(host) = Document::shadow_host(self, root) {
             root = self.tree_root(host);
         }
-        root == Document::root(self)
+        // `node_type` answers DocumentNode for an id the store no longer holds
+        Document::contains(self, root) && Document::node_type(self, root) == NodeType::DocumentNode
     }
 
     fn has_node(&self, id: NodeId) -> bool {
@@ -333,16 +368,24 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         mutation::replace_all_with_text::<C>(self, parent, data);
     }
 
-    fn create_html_element(&mut self, local_name: &str) -> Result<NodeId, MutationError> {
-        mutation::create_html_element::<C>(self, local_name)
+    fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError> {
+        let element = mutation::create_html_element::<C>(self, local_name)?;
+        Ok(give_to(self, element, document))
     }
 
-    fn create_text(&mut self, data: &str) -> NodeId {
-        Document::create_text(self, data, Location::default())
+    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId {
+        let text = Document::create_text(self, data, Location::default());
+        give_to(self, text, document)
     }
 
-    fn create_comment(&mut self, data: &str) -> NodeId {
-        Document::create_comment(self, data, Location::default())
+    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
+        let comment = Document::create_comment(self, data, Location::default());
+        give_to(self, comment, document)
+    }
+
+    fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
+        let fragment = Document::create_document_fragment(self, Location::default());
+        give_to(self, fragment, document)
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

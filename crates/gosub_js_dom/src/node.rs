@@ -11,7 +11,7 @@ use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{change, node_of, read, settle, wrap, wrap_opt, write};
+use crate::realm::{change, held, node_of, read, settle, wrap, wrap_opt, write};
 use crate::tree::DomTree;
 
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
@@ -98,7 +98,7 @@ impl Node {
             NodeType::CommentNode => Self::COMMENT_NODE,
             NodeType::DocumentNode => Self::DOCUMENT_NODE,
             NodeType::DocTypeNode => Self::DOCUMENT_TYPE_NODE,
-            NodeType::ShadowRootNode => Self::DOCUMENT_FRAGMENT_NODE,
+            NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => Self::DOCUMENT_FRAGMENT_NODE,
         })
     }
 
@@ -113,7 +113,7 @@ impl Node {
                 .doctype(this.id)
                 .map(|(name, ..)| name.to_owned())
                 .unwrap_or_default(),
-            NodeType::ShadowRootNode => "#document-fragment".to_owned(),
+            NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => "#document-fragment".to_owned(),
         })
     }
 
@@ -122,11 +122,11 @@ impl Node {
         read::<R, _>(s, |doc| doc.is_connected(this.id))
     }
 
-    /// `null` for the document itself.
+    /// `null` for a document.
     #[attribute(readonly)]
     fn owner_document<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
-        let root = read::<R, _>(s, |doc| doc.root())?;
-        wrap_opt::<R>(s, (this.id != root).then_some(root))
+        let owner = read::<R, _>(s, |doc| doc.owner_document(this.id))?;
+        wrap_opt::<R>(s, (this.id != owner).then_some(owner))
     }
 
     #[attribute(readonly)]
@@ -231,7 +231,7 @@ impl Node {
     ) -> JsResult<()> {
         let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
         let former = write::<R, _>(s, |doc| match doc.node_type(this.id) {
-            NodeType::ElementNode | NodeType::ShadowRootNode => {
+            NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
                 let former = doc.children(this.id).to_vec();
                 doc.replace_all_with_text(this.id, &value);
                 former
@@ -296,25 +296,21 @@ impl Node {
         mutate::<R>(s, &[child], |doc| doc.pre_remove(child, this.id))
     }
 
-    /// A copy of this node, with its descendants when `subtree`. A document cannot be
-    /// copied here: the copy would have to be a document of its own.
+    /// A copy of this node, with its descendants when `subtree`. The copy of a document is a
+    /// new document, which owns the copies of its descendants.
     #[operation]
     fn clone_node<'s, R: Runtime>(
         this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         #[optional(default = false)] subtree: bool,
     ) -> JsResult<R::Object<'s>> {
+        held::<R>(s, this.id)?;
         let node_type = read::<R, _>(s, |doc| doc.node_type(this.id))?;
         match node_type {
             NodeType::ShadowRootNode => Err(dom_exception::throw::<R>(
                 s,
                 ErrorName::NotSupportedError,
                 "a shadow root cannot be cloned",
-            )),
-            NodeType::DocumentNode => Err(dom_exception::throw::<R>(
-                s,
-                ErrorName::NotSupportedError,
-                "cloning a document is not supported",
             )),
             _ => {
                 let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
