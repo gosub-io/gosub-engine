@@ -405,7 +405,8 @@ fn pseudo_element_name(element: &CssSelectorPart) -> &str {
 /// Whether `part` may follow the pseudo-element `element` in a compound (Selectors L4 §3.6.3,
 /// css-pseudo-4 §5).
 ///
-/// Another pseudo-element always may. After an element-backed one (`::part()`,
+/// Another pseudo-element may after `::slotted()` and an element-backed one, and otherwise only
+/// as one of the defined pairs of [`is_sub_pseudo_element`]. After an element-backed one (`::part()`,
 /// `::file-selector-button`, `::details-content`) any pseudo-class may, `:not()`, `:is()` and
 /// `:where()` of anything included. After any other one only a user-action pseudo-class, a
 /// pseudo-class the pseudo-element defines for itself, and `:not()`, `:is()` and `:where()` of
@@ -434,10 +435,21 @@ fn may_follow_pseudo_element(element: &CssSelectorPart, part: &CssSelectorPart) 
         );
     }
     let own = own_pseudo_classes(name);
-    match part {
-        CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_) => true,
+    match (element, part) {
+        (CssSelectorPart::Slotted(_), CssSelectorPart::PseudoElement(_) | CssSelectorPart::Slotted(_)) => true,
+        (_, CssSelectorPart::PseudoElement(next)) => is_sub_pseudo_element(name, next),
+        (_, CssSelectorPart::Slotted(_)) => false,
         _ => is_state_after_pseudo_element(part, own),
     }
+}
+
+/// Whether `::name::next` is a pseudo-element a spec defines on another one: `::marker` of
+/// `::before` and `::after` (css-pseudo-4 §4.2), `::scroll-marker` of `::column`
+/// (css-overflow-5). Any other pair, `::before::before` too, is invalid.
+fn is_sub_pseudo_element(name: &str, next: &str) -> bool {
+    let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    ((is(name, "before") || is(name, "after")) && is(next, "marker"))
+        || (is(name, "column") && is(next, "scroll-marker"))
 }
 
 /// The pseudo-classes the pseudo-element `name` defines for itself.
@@ -2104,6 +2116,13 @@ mod tests {
             "::before p",
             "::before > p",
             "::before *",
+            "::before::before",
+            "p::before::after",
+            "::after::before",
+            "::marker::marker",
+            "::first-line::marker",
+            "::before::slotted(p)",
+            "::selection::before",
             ":before.a",
             "::slotted(p).a",
             ":not(::before)",
@@ -2172,6 +2191,11 @@ mod tests {
             "::-webkit-scrollbar-thumb:window-inactive:enabled",
             "::-webkit-resizer:corner-present",
             "::before::marker",
+            "::AFTER::Marker",
+            "p:before::marker",
+            "::column::scroll-marker",
+            "::slotted(p)::before",
+            "::part(a)::before",
             "::-webkit-scrollbar-thumb:horizontal:hover",
             "::-webkit-scrollbar-button:vertical:decrement",
             "input:unchecked",
