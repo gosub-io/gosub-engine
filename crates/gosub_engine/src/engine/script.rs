@@ -13,7 +13,9 @@ use gosub_interface::script::{ConsoleLevel, ScriptError, ScriptHost, ScriptValue
 
 use crate::html::DocumentParse;
 
-pub(crate) use gosub_js_host::{fire_event, unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread, Scripts};
+pub(crate) use gosub_js_host::{
+    fire_event, page_listens, unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread, Scripts,
+};
 
 #[cfg(test)]
 pub(crate) mod test_gate;

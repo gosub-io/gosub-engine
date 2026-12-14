@@ -411,6 +411,16 @@ thread_local! {
     static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
+/// Whether the page on this thread has scripts to tell of an event: its host is made and no
+/// script runs. When not, [`fire_event`] fires nothing, so the document need not be lent.
+pub fn page_listens() -> bool {
+    PAGE.with(|page| {
+        page.borrow()
+            .as_ref()
+            .is_some_and(|(host, _)| host.try_borrow().is_ok_and(|host| matches!(host.made, Some(Ok(_)))))
+    })
+}
+
 /// Fires `event` at the page's listeners, from the document half on the page's script thread,
 /// as the user acts on the page. Timed as [`Scripts::dispatch_mouse`] is. False when a listener
 /// canceled it. A page whose host is not made yet has run no script, so it has no listener:

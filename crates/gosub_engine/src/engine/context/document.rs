@@ -344,6 +344,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     fn lend(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
+        #[cfg(test)]
+        LENDS.with(|lends| lends.set(lends.get() + 1));
         let Some(doc) = self.document.as_mut() else {
             run(Lent::default());
             return false;
@@ -1484,6 +1486,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The loans made on this thread, for tests that check one was not made.
+    pub(super) static LENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a script can change in the interaction state and the page shows: the focus, the
 /// typed values and the checkedness.
 #[derive(PartialEq)]
@@ -1585,6 +1593,10 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
     }
 
     fn fire(&mut self, event: gosub_interface::script::DomEvent) -> bool {
+        // no listener to tell: no loan, which copies the document once a render shares it
+        if !crate::engine::script::page_listens() {
+            return true;
+        }
         let mut fired = true;
         self.lend_to_scripts(&mut |lent| fired = crate::engine::script::fire_event(&event, lent));
         fired
