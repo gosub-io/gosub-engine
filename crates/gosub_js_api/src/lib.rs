@@ -13,3 +13,4 @@ pub mod storage;
 pub mod text_encoding;
 pub mod timers;
 pub mod url;
+pub mod window;

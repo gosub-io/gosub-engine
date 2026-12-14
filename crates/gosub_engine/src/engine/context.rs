@@ -8753,7 +8753,11 @@ mod tests {
                         heap_bytes: 32 * 1024 * 1024,
                         single_threaded: false,
                     };
-                    crate::engine::script::page_host::<DefaultRenderConfig>(limits, Arc::new(|_, _| {}))
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
                 }),
                 Arc::default(),
             ));

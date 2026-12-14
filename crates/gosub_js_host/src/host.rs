@@ -33,6 +33,8 @@ pub struct JsHost<R: Runtime> {
     /// Where the realm finds the document its owner lends each call.
     lending: Option<Lending>,
     dom: Dom,
+    /// What the host last said of the document, for a DOM installed after it.
+    readiness: DocumentReadiness,
 }
 
 /// Whether the realm has its `document`.
@@ -89,6 +91,14 @@ impl<R: Runtime> JsHost<R> {
             // also where there is no document: an API without one throws it too
             s.try_catch(|s| gosub_js_api::dom_exception::install::<R>(s))
                 .map_err(|e| unavailable(&format!("no DOMException: {}", caught_text::<R>(e))))?;
+            s.try_catch(|s| {
+                gosub_js_api::window::install_performance::<R>(s)?;
+                gosub_js_api::window::install_queue_microtask::<R>(s)?;
+                // the callbacks wait for an event loop to run them (GOS-790); till then a
+                // page that sets a timer at least does not throw
+                gosub_js_api::timers::install::<R>(s)
+            })
+            .map_err(|e| unavailable(&format!("no window: {}", caught_text::<R>(e))))?;
             s.try_catch(|s| json_stringify::<R>(s))
                 .map_err(|e| unavailable(&format!("no JSON.stringify: {}", caught_text::<R>(e))))
         })?;
@@ -98,6 +108,7 @@ impl<R: Runtime> JsHost<R> {
             stringify,
             lending: None,
             dom: Dom::Waiting,
+            readiness: DocumentReadiness::Loading,
         })
     }
 
@@ -107,6 +118,15 @@ impl<R: Runtime> JsHost<R> {
     pub fn lends(mut self, lending: Lending) -> Self {
         self.lending = Some(lending);
         self
+    }
+
+    /// Gives the realm `navigator`, which says `user_agent` and `language`.
+    pub fn navigator(mut self, user_agent: &str, language: &str) -> Result<Self, ScriptError> {
+        self.realm.enter(|s| {
+            s.try_catch(|s| gosub_js_api::window::install_navigator::<R>(s, user_agent, language))
+                .map_err(|e| unavailable(&format!("no navigator: {}", caught_text::<R>(e))))
+        })?;
+        Ok(self)
     }
 
     /// Runs `run` with what `lent` lends in the realm's hands. The first document lent to be
@@ -132,7 +152,13 @@ impl<R: Runtime> JsHost<R> {
                 .map_err(|e| caught_text::<R>(e))
         });
         self.dom = match installed {
-            Ok(()) => Dom::Installed,
+            Ok(()) => {
+                let readiness = self.readiness;
+                self.realm.enter(|s| {
+                    let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
+                });
+                Dom::Installed
+            }
             Err(e) => {
                 log::warn!("the page's scripts run without a document: {e}");
                 Dom::Failed
@@ -192,8 +218,15 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         self.with_lent(lent, |host| host.realm.enter(|s| s.run_jobs()).map_err(ended))
     }
 
-    fn document_readiness(&mut self, _readiness: DocumentReadiness, lent: Lent<'_>) {
-        self.with_lent(lent, |_| {});
+    fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        self.readiness = readiness;
+        self.with_lent(lent, |host| {
+            if host.dom == Dom::Installed {
+                host.realm.enter(|s| {
+                    let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
+                });
+            }
+        });
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -1130,6 +1163,60 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn navigator_says_the_user_agent_and_language_it_was_given() {
+        let mut host = host().navigator("Gosub/1", "nl-NL").unwrap();
+
+        assert_eq!(
+            host.execute("navigator.userAgent + ' ' + navigator.language", &origin()),
+            Ok(ScriptValue::String("Gosub/1 nl-NL".to_owned()))
+        );
+    }
+
+    #[test]
+    fn performance_now_counts_up_from_the_time_origin() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "const a = performance.now(); performance.mark('x'); \
+                 a >= 0 && performance.now() >= a && typeof a === 'number'",
+                &origin()
+            ),
+            Ok(ScriptValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn a_queued_microtask_runs_at_the_checkpoint() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute("var seen = 0; queueMicrotask(() => { seen = 1 }); seen", &origin()),
+            Ok(ScriptValue::Number(0.0))
+        );
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(host.execute("seen", &origin()), Ok(ScriptValue::Number(1.0)));
+        let error = host.execute("queueMicrotask(1)", &origin()).unwrap_err();
+        assert_eq!(
+            error.message,
+            "TypeError: queueMicrotask: the callback is not a function"
+        );
+    }
+
+    #[test]
+    fn a_page_can_set_and_clear_a_timer() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "const id = setTimeout(() => {}, 10); clearTimeout(id); typeof id",
+                &origin()
+            ),
+            Ok(ScriptValue::String("number".to_owned()))
+        );
+    }
+
     pub(crate) mod lent {
         use super::*;
         use gosub_css3::system::Css3System;
@@ -1225,6 +1312,48 @@ pub(crate) mod tests {
             assert_eq!(host.execute("typeof document", &origin()), text("object"));
         }
 
+        #[test]
+        fn ready_state_follows_what_the_host_says() {
+            let mut host = lending_host();
+            let mut doc = parse("<title> A \n page </title><p id=a>one</p>");
+            let state = |host: &mut JsHost<V8>, doc: &mut Doc| {
+                host.execute_with("document.readyState", &origin(), to_change(doc))
+            };
+
+            assert_eq!(state(&mut host, &mut doc), text("loading"));
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            assert_eq!(state(&mut host, &mut doc), text("interactive"));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(state(&mut host, &mut doc), text("complete"));
+            assert_eq!(
+                host.execute_with(
+                    "'use strict'; document.title = 'set'; document.title",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("A page")
+            );
+        }
+
+        #[test]
+        fn ready_state_said_before_the_document_is_installed_holds_after() {
+            let mut host = lending_host();
+            let shared = std::sync::Arc::new(parse(PAGE));
+            host.document_readiness(
+                DocumentReadiness::Complete,
+                Lent {
+                    document: Some(LentDocument::Shared(&shared)),
+                    interaction: None,
+                },
+            );
+
+            let mut doc = parse(PAGE);
+            assert_eq!(
+                host.execute_with("document.readyState", &origin(), to_change(&mut doc)),
+                text("complete")
+            );
+        }
+
         #[derive(Clone, Debug, PartialEq)]
         struct Other;
 
@@ -1252,6 +1381,21 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("one")
+            );
+        }
+
+        #[test]
+        fn document_cookie_is_empty_and_a_set_does_nothing() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+
+            assert_eq!(
+                host.execute_with(
+                    "document.cookie = 'a=1'; String(document.cookie.match(/a=/))",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("null")
             );
         }
 

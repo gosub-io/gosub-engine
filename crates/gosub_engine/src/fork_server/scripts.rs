@@ -160,8 +160,11 @@ impl PageScripts {
             heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
             single_threaded: true,
         };
+        // the renderer is not told the zone's user agent or languages (JS-14)
+        let navigator = script::Navigator::new(crate::net::default_user_agent(None), None);
         let host = script::page_host::<C>(
             limits,
+            &navigator,
             Arc::new(move |level, text| {
                 let mut reports = console.lock();
                 let origin = reports.origin.clone();

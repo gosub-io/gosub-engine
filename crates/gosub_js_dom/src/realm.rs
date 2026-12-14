@@ -17,6 +17,7 @@ use std::time::Instant;
 use gosub_html5::document::mutation::MutationError;
 use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
+use gosub_interface::script::DocumentReadiness;
 use gosub_js::{Class, ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap, Weak};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
@@ -83,6 +84,9 @@ pub struct DomData<R: Runtime> {
     /// What an event's `timeStamp` counts from.
     #[trace(skip)]
     time_origin: Instant,
+    /// `document.readyState`, as the host last said.
+    #[trace(skip)]
+    readiness: Cell<DocumentReadiness>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -105,6 +109,7 @@ impl<R: Runtime> DomData<R> {
             input_checked: RefCell::default(),
             window: EventTargetData::new(),
             time_origin: Instant::now(),
+            readiness: Cell::new(DocumentReadiness::Loading),
         }
     }
 
@@ -186,6 +191,16 @@ fn write_now<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn Do
         Some(mut doc) => Ok(f(&mut *doc)),
         None => Err(in_use::<R>(s)),
     }
+}
+
+/// Tells the realm how far the host is with its document, for `document.readyState`.
+pub fn set_readiness<'s, R: Runtime>(s: &mut R::Scope<'s>, readiness: DocumentReadiness) -> JsResult<()> {
+    dom::<R>(s)?.readiness.set(readiness);
+    Ok(())
+}
+
+pub(crate) fn readiness<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<DocumentReadiness> {
+    Ok(dom::<R>(s)?.readiness.get())
 }
 
 /// Lends the realm `state`: its selectors read it until the host lends another.
