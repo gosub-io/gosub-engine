@@ -2108,6 +2108,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
+            // for the page's `keyup` listeners, which may change it; a resident renderer runs
+            // no scripts, so it is not sent there
+            TabCommand::KeyUp { key, modifiers, .. } if !self.remote_input_available() => {
+                if let Some(taken) = self.forward_input(InputEvent::KeyUp {
+                    key,
+                    modifiers: modifiers.bits(),
+                }) {
+                    self.runtime.render_now |= taken == InputTaken::Document { changed: true };
+                }
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
             TabCommand::KeyUp { .. } => {
                 self.runtime.dirty = true;
                 ControlFlow::Continue
@@ -2815,7 +2827,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
         self.document_entry = self.history.current();
         self.scroll_reset = false;
-        self.current_url = Some(url.clone());
+        let before = self.current_url.replace(url.clone());
+        if let Some(before) = before.filter(|before| before.fragment() != url.fragment()) {
+            self.context.fragment_navigated(before.to_string(), url.to_string());
+        }
 
         // Layout already exists, so the target can be scrolled to right away. A traversal to
         // an entry restores its saved offset instead (the user may have scrolled after

@@ -15,6 +15,7 @@ mod dataset;
 mod document;
 mod element;
 mod event;
+mod focus;
 mod html_collection;
 mod html_element;
 mod lend;
@@ -25,6 +26,7 @@ mod realm;
 mod style;
 mod token_list;
 mod tree;
+mod ui_event;
 
 use std::rc::Rc;
 
@@ -34,8 +36,8 @@ pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
 pub use event::{
-    fire, fire_cancelable, fire_mouse, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData,
-    FireAt, MouseEvent, MouseEventData, MouseInit,
+    fire, fire_mouse, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData, FireAt, MouseEvent,
+    MouseEventData, MouseInit,
 };
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
@@ -46,6 +48,9 @@ pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, I
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
+pub use ui_event::{
+    fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
+};
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
 /// configurable.
@@ -101,6 +106,9 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, Event>(s, global)?;
     interface::<R, CustomEvent>(s, global)?;
     interface::<R, MouseEvent>(s, global)?;
+    interface::<R, KeyboardEvent>(s, global)?;
+    interface::<R, FocusEvent>(s, global)?;
+    interface::<R, HashChangeEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;

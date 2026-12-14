@@ -9,7 +9,7 @@ use super::*;
 use crate::engine::events::MouseButton;
 use crate::engine::script::Scripts;
 use crate::fork_server::protocol::{Effect, InputEvent, WireReferrerPolicy};
-use gosub_interface::script::{MouseInput, PageEvent};
+use gosub_interface::script::{DomEvent, EventDetail, EventTarget, MouseInput};
 
 /// Two presses this close in time and place are a double click.
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
@@ -74,10 +74,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         }
         let mut effects = self.mouse_input(event, scripts);
         if let Some(form) = self.input.take_submitted_form() {
-            let event = PageEvent {
-                kind: "submit",
-                target: form,
-            };
+            let event = DomEvent::new(EventTarget::Node(form), "submit", true, true, EventDetail::Plain);
             let mut not_canceled = true;
             self.lend_to_scripts(&mut |lent| match scripts.dispatch_event(&event, lent) {
                 Ok(fired) => not_canceled = fired,

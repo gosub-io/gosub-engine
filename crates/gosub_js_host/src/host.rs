@@ -1,7 +1,7 @@
 //! The page's script host on a `gosub_js` runtime.
 
 use gosub_interface::script::{
-    DocumentReadiness, Lent, LentDocument, MouseInput, PageEvent, ScriptError, ScriptErrorKind, ScriptHost,
+    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptHost,
     ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
@@ -316,28 +316,6 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         })
     }
 
-    fn dispatch_event_with(&mut self, event: &PageEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
-        self.with_lent(lent, |host| {
-            if host.dom != Dom::Installed {
-                return Ok(true);
-            }
-            let result = host.realm.enter(|s| {
-                let fired = match s.try_catch(|s| gosub_js_dom::fire_cancelable::<R>(s, event.target, event.kind)) {
-                    Ok(not_canceled) => not_canceled,
-                    // a target the realm cannot reach: nothing listened
-                    Err(Caught::Exception { .. }) => true,
-                    Err(Caught::Terminated(by)) => return Err(ended(by)),
-                };
-                s.run_jobs().map_err(ended)?;
-                Ok(fired)
-            });
-            if result.is_err() {
-                host.realm.drop_jobs();
-            }
-            result
-        })
-    }
-
     fn next_timer(&mut self) -> Option<std::time::Duration> {
         self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s))
     }
@@ -360,6 +338,32 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// A realm without its document has no listener to fire at. What a listener throws is
+    /// reported on the console by the dispatch; a script ended in one ends the dispatch.
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.with_lent(lent, |host| {
+            if host.dom != Dom::Installed {
+                return Ok(true);
+            }
+            let result = host.realm.enter(|s| {
+                let fired = match s.try_catch(|s| gosub_js_dom::fire_event::<R>(s, event)) {
+                    Ok(fired) => fired,
+                    Err(Caught::Terminated(by)) => return Err(ended(by)),
+                    Err(e) => {
+                        log::debug!("{} event not fired: {}", event.kind, caught_text::<R>(e));
+                        true
+                    }
+                };
+                s.run_jobs().map_err(ended)?;
+                Ok(fired)
+            });
+            if result.is_err() {
+                host.realm.drop_jobs();
+            }
+            result
         })
     }
 

@@ -8,6 +8,7 @@ use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
 use crate::event::{fire, fire_mouse, FireAt, MouseInit};
+use crate::html_element::{checkedness, radio_group, set_checkedness};
 use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::parent_node;
 use crate::realm::{self, change, class_list, read, read_matching, throw_dom_error, wrap, wrap_opt, write};
@@ -414,6 +415,22 @@ impl HTMLElement {
         dom.clicking.borrow_mut().retain(|clicking| *clicking != id);
         result
     }
+
+    /// HTMLOrSVGElement's `focus(options)`; `preventScroll` changes nothing, as focus does not
+    /// scroll here.
+    #[operation]
+    fn focus<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[optional] _options: Option<R::Value<'s>>,
+    ) -> JsResult<()> {
+        crate::focus::focus::<R>(s, this.id())
+    }
+
+    #[operation]
+    fn blur<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
+        crate::focus::blur::<R>(s, this.id())
+    }
 }
 
 /// Whether `id` is an `input` of type `checkbox` (`Some(false)`) or `radio` (`Some(true)`).
@@ -434,17 +451,30 @@ fn checkable(doc: &dyn DomTree, id: NodeId) -> Option<bool> {
 }
 
 fn click_now<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
-    let (radio, attribute) = read::<R, _>(s, |doc| {
-        let attribute = doc.get_attribute(id, &DomString::from("checked")).is_some();
-        (checkable(doc, id), attribute)
+    let (radio, group) = read::<R, _>(s, |doc| {
+        let radio = checkable(doc, id);
+        let group = match radio {
+            Some(true) => radio_group(doc, id),
+            _ => Vec::new(),
+        };
+        (radio, group)
     })?;
+    // what a canceled click sets back: the checkedness of the control and of its group
+    let mut before = Vec::new();
     let was = match radio {
-        Some(_) => Some(realm::input_checked::<R>(s, id)?.unwrap_or(attribute)),
+        Some(radio) => {
+            let was = checkedness::<R>(s, id)?;
+            before = realm::change_interaction::<R, _>(s, |state| {
+                std::iter::once(id)
+                    .chain(group)
+                    .map(|node| (node, state.checked.get(&node).copied()))
+                    .collect::<Vec<_>>()
+            })?;
+            set_checkedness::<R>(s, id, radio || !was)?;
+            Some(was)
+        }
         None => None,
     };
-    if let (Some(radio), Some(was)) = (radio, was) {
-        realm::set_input_checked::<R>(s, id, radio || !was)?;
-    }
     let init = MouseInit {
         detail: 1,
         ..MouseInit::default()
@@ -452,8 +482,12 @@ fn click_now<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
     let not_canceled = fire_mouse::<R>(s, id, "click", init, false)?;
     if let Some(was) = was {
         if !not_canceled {
-            realm::set_input_checked::<R>(s, id, was)?;
-        } else if realm::input_checked::<R>(s, id)? != Some(was) {
+            realm::change_interaction::<R, _>(s, |state| {
+                for (node, checked) in before {
+                    state.set_checked(node, checked);
+                }
+            })?;
+        } else if checkedness::<R>(s, id)? != was {
             fire::<R>(s, FireAt::Node(id), "input", true)?;
             fire::<R>(s, FireAt::Node(id), "change", true)?;
         }

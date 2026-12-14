@@ -28,6 +28,7 @@ use gosub_shared::node::NodeId;
 use std::sync::Arc;
 
 mod events;
+mod page_events;
 mod select_ui;
 mod text_ui;
 
@@ -155,6 +156,8 @@ pub(crate) struct PageInput {
     picker_target: Option<NodeId>,
     /// Dropdown type-ahead: the letters typed so far and when the last one arrived.
     typeahead: Option<(String, std::time::Instant)>,
+    /// The focused text field, and whether its `change` event is owed.
+    change_watch: Option<page_events::ChangeWatch>,
 }
 
 /// The DOM node and layout element under viewport point `(vp_x, vp_y)`.
@@ -856,7 +859,8 @@ impl PageInput {
     }
 
     /// A key press, as the tab worker dispatches it: the focused control first, then
-    /// Tab and Shift+Tab for focus traversal, Escape to blur, Enter on a focused link.
+    /// Tab and Shift+Tab for focus traversal, Enter on a focused link. Escape keeps the focus,
+    /// as in browsers: a page's own Escape handling (cancel an edit) relies on it.
     /// Arrow and page keys with nothing editable focused are the host's to scroll with.
     pub fn key_down<H: InputHost>(&mut self, host: &mut H, key: &str, modifiers: Modifiers) -> KeyOutcome {
         let shift = modifiers.contains(Modifiers::SHIFT);
@@ -871,13 +875,6 @@ impl PageInput {
             "Tab" => {
                 self.focus_step(host, shift);
                 KeyOutcome::Consumed
-            }
-            "Escape" => {
-                if self.set_focus(host, None, false) {
-                    KeyOutcome::Consumed
-                } else {
-                    KeyOutcome::Unhandled
-                }
             }
             "Enter" => match Self::focused_link(host) {
                 Some((href, referrer_policy)) => KeyOutcome::FollowLink { href, referrer_policy },

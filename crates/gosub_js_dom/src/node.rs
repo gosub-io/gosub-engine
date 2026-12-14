@@ -12,7 +12,7 @@ use gosub_shared::node::NodeId;
 
 use crate::event::{EventTarget, EventTargetData};
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{change, held, node_of, read, settle, wrap, wrap_opt, write};
+use crate::realm::{change, change_interaction, held, node_of, read, settle, wrap, wrap_opt, write};
 use crate::tree::DomTree;
 
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
@@ -323,10 +323,41 @@ impl Node {
             )),
             _ => {
                 let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
+                copy_control_state::<R>(s, this.id, copy)?;
                 wrap::<R>(s, copy)
             }
         }
     }
+}
+
+/// The cloning steps of `input` (HTML 4.10.5): a copy takes the value and checkedness of its
+/// original, which live in the interaction state, not in the attributes `clone_node` copies.
+/// `copy` is a clone of `original`, so their trees have the same shape.
+fn copy_control_state<'s, R: Runtime>(s: &mut R::Scope<'s>, original: NodeId, copy: NodeId) -> JsResult<()> {
+    let pairs = read::<R, _>(s, |doc| {
+        let mut pairs = Vec::new();
+        let mut stack = vec![(original, copy)];
+        while let Some((from, to)) = stack.pop() {
+            if doc.is_html_named(from, "input") {
+                pairs.push((from, to));
+            }
+            stack.extend(doc.children(from).iter().copied().zip(doc.children(to).iter().copied()));
+        }
+        pairs
+    })?;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    change_interaction::<R, _>(s, |state| {
+        for (from, to) in pairs {
+            if let Some(value) = state.edits.get(&from).map(|edit| edit.value.clone()) {
+                crate::html_element::set_edit_value(state, to, value);
+            }
+            if let Some(checked) = state.checked.get(&from).copied() {
+                state.set_checked(to, Some(checked));
+            }
+        }
+    })
 }
 
 /// An element's `tagName`: its local name, in upper case for an HTML element (an HTML

@@ -112,6 +112,21 @@ impl Location {
     }
 }
 
+/// The page is at `href` now, after a navigation that kept the document (a fragment): the
+/// realm's `location` says it. Nothing happens in a realm without one, or for a `href` that
+/// does not parse.
+pub fn navigated<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<()> {
+    let global = s.global();
+    let value = s.get(global, "location")?;
+    let Some(location) = s.as_object(value).and_then(|object| s.unwrap::<Location>(object)) else {
+        return Ok(());
+    };
+    if let Ok(url) = Url::parse(href, None) {
+        *location.url.borrow_mut() = url;
+    }
+    Ok(())
+}
+
 /// Gives the realm a `Location` for `url`, as `location` on the global, and the `Location`
 /// interface. `navigate` gets each navigation a script asks for; it runs inside the
 /// script's call and must not call back into the realm.

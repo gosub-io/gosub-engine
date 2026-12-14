@@ -157,7 +157,7 @@ fn read_options<'s, R: Runtime>(
 }
 
 /// A `boolean` dictionary member: `None` when it is `undefined`.
-fn member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<bool>> {
+pub(crate) fn member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<bool>> {
     let value = s.get(object, key)?;
     if matches!(s.kind(value), ValueKind::Undefined) {
         return Ok(None);
@@ -288,28 +288,28 @@ pub struct EventData<R: Runtime> {
     canceled: Cell<bool>,
     in_passive_listener: Cell<bool>,
     dispatching: Cell<bool>,
+    /// Fired by the engine for what the user did, not by a script.
+    pub(crate) trusted: Cell<bool>,
     phase: Cell<u16>,
     target: Pin<Box<Traced<R>>>,
     current_target: Pin<Box<Traced<R>>>,
     /// The targets of the dispatch going on, from the target out; empty otherwise.
     path: TracedList<R>,
     time_stamp: f64,
-    /// Fired by the engine rather than made by a script.
-    trusted: Cell<bool>,
 }
 
 /// An `EventInit`, or the `EventInit` part of a `CustomEventInit`.
 #[derive(Default)]
-struct Init {
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+pub(crate) struct Init {
+    pub(crate) bubbles: bool,
+    pub(crate) cancelable: bool,
+    pub(crate) composed: bool,
 }
 
 /// Reads an `EventInit` dictionary; `detail` reads the `detail` of a `CustomEventInit` too,
 /// after the inherited members. A value that is not `undefined`, `null` or an object is a
 /// `TypeError`.
-fn event_init<'s, R: Runtime>(
+pub(crate) fn event_init<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: Option<R::Value<'s>>,
     detail: bool,
@@ -339,7 +339,7 @@ fn event_init<'s, R: Runtime>(
 }
 
 /// Milliseconds since the realm's time origin, coarsened to 0.1 ms: the event's `timeStamp`.
-fn now<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<f64> {
+pub(crate) fn now<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<f64> {
     Ok(coarsen(dom::<R>(s)?.time_origin()))
 }
 
@@ -349,7 +349,7 @@ fn coarsen(origin: Instant) -> f64 {
 }
 
 impl<R: Runtime> EventData<R> {
-    fn new(kind: DomString, init: &Init, time_stamp: f64) -> Self {
+    pub(crate) fn new(kind: DomString, init: &Init, time_stamp: f64) -> Self {
         Self {
             kind: RefCell::new(kind),
             bubbles: Cell::new(init.bubbles),
@@ -360,12 +360,12 @@ impl<R: Runtime> EventData<R> {
             canceled: Cell::new(false),
             in_passive_listener: Cell::new(false),
             dispatching: Cell::new(false),
+            trusted: Cell::new(false),
             phase: Cell::new(Event::NONE),
             target: Traced::boxed(),
             current_target: Traced::boxed(),
             path: TracedList::new(),
             time_stamp,
-            trusted: Cell::new(false),
         }
     }
 
@@ -511,7 +511,7 @@ impl Event {
         this.composed.get()
     }
 
-    /// Whether the engine fired it, rather than a script.
+    /// True for an event the engine fired for what the user did, false for one a script made.
     #[attribute(readonly)]
     #[legacy_unforgeable]
     fn is_trusted<R: Runtime>(this: &EventData<R>) -> bool {
@@ -997,21 +997,6 @@ pub fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, at: FireAt, kind: &str, bubble
     data.trusted.set(true);
     let event = s.new_instance::<Event>(data)?;
     dispatch::<R>(s, target, event, "fire").map(drop)
-}
-
-/// Fires a trusted `Event` of `kind` at node `target` that bubbles and can be canceled, as
-/// `submit` (HTML 4.10.21.3). False when a listener canceled it.
-pub fn fire_cancelable<'s, R: Runtime>(s: &mut R::Scope<'s>, target: NodeId, kind: &str) -> JsResult<bool> {
-    let target = wrap::<R>(s, target)?;
-    let init = Init {
-        bubbles: true,
-        cancelable: true,
-        ..Init::default()
-    };
-    let data = EventData::new(DomString::from(kind), &init, now::<R>(s)?);
-    data.trusted.set(true);
-    let event = s.new_instance::<Event>(data)?;
-    dispatch::<R>(s, target, event, "fire")
 }
 
 /// Puts the window's `addEventListener`, `removeEventListener` and `dispatchEvent` on the

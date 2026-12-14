@@ -2480,6 +2480,32 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         Some(InputTaken::Document { changed })
     }
 
+    /// The document moved from `old_url` to `new_url`, which differ in their fragment, without
+    /// a load: its `hashchange` listeners hear of it (HTML 7.4.2.3.3, "navigate to a
+    /// fragment"), and `location` says the new URL.
+    pub(crate) fn fragment_navigated(&mut self, old_url: String, new_url: String) {
+        use crate::engine::input::EventHost as _;
+        use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+        let fire = move |page: &mut DocumentState<C>| {
+            let before = page.damage.reports();
+            let event = DomEvent::new(
+                EventTarget::Window,
+                "hashchange",
+                false,
+                false,
+                EventDetail::HashChange { old_url, new_url },
+            );
+            page.fire(event);
+            page.damage.reports() != before
+        };
+        self.page_task_then(fire, |ctx, changed| {
+            if changed {
+                ctx.page_notes.dirty = true;
+                ctx.page_notes.render_now = true;
+            }
+        });
+    }
+
     /// What the answers of the document half on its thread asked of the tab worker since the
     /// last call; see [`PageNotes`].
     pub(crate) fn take_page_notes(&mut self) -> PageNotes {
@@ -9146,6 +9172,238 @@ mod tests {
             settle(&mut ctx).await;
             assert!(!ctx.page_needs_render());
             assert!(!ctx.take_page_notes().dirty);
+        }
+
+        /// A page script thread with the engine's own host, and the context's page moved onto it.
+        #[cfg(feature = "js")]
+        fn with_scripts(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// `source`'s value as text, or what it threw.
+        #[cfg(feature = "js")]
+        async fn script(thread: &ScriptThread, source: &str) -> String {
+            use gosub_interface::script::ScriptValue;
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let sent = thread.submit(
+                source.to_owned(),
+                gosub_interface::script::ScriptOrigin::default(),
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            );
+            sent.unwrap();
+            match answer.await.unwrap() {
+                Ok(ScriptValue::String(text)) => text,
+                Ok(other) => format!("{other:?}"),
+                Err(error) => error.message,
+            }
+        }
+
+        /// What the user types reaches the page's key and form listeners, in the order a
+        /// browser fires them, and the value they read is what was typed.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn typing_fires_key_input_and_change_events() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f value=x><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['keydown', 'keypress', 'keyup']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + e.key + ':' + e.keyCode + ':' + e.which + ':' + e.isTrusted));
+                for (const k of ['input', 'change']) f.addEventListener(k, e => log.push(e.type + ':' + f.value));
+                for (const k of ['focus', 'blur', 'focusin', 'focusout']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + (e.relatedTarget ? e.relatedTarget.id : null)));
+                f.focus(); log.push('active:' + document.activeElement.id); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let key = |key: &str| InputEvent::KeyDown {
+                key: key.to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(key("a"));
+            ctx.input(InputEvent::KeyUp {
+                key: "a".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(key("Enter"));
+            ctx.input(key("Tab"));
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ')").await,
+                "focus:null focusin:null active:f \
+                 keydown:a:65:65:true keypress:a:97:97:true input:xa keyup:a:65:65:true \
+                 keydown:Enter:13:13:true keypress:Enter:13:13:true change:xa \
+                 keydown:Tab:9:9:true blur:o focusout:o"
+            );
+        }
+
+        /// Escape leaves the focus where it is: an edit's keyup Escape handler sees the field
+        /// still focused, and the only blur is its own.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn escape_keeps_the_focus() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', e => { log.push('keyup:' + (document.activeElement === f)); f.blur(); });
+                f.addEventListener('blur', () => log.push('blur')); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyDown {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "keyup:true blur");
+        }
+
+        /// A keyup listener that blurs the field (TodoMVC's Escape) fires the blur once.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_blur_from_a_keyup_listener_is_fired_once() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', () => f.blur());
+                for (const k of ['blur', 'focusout']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "blur focusout");
+        }
+
+        /// Enter in a textarea is a new line: the change waits for the blur.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn enter_in_a_textarea_does_not_commit_it() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<textarea id=f></textarea><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['input', 'change']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for key in ["a", "Enter", "b", "Tab"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: key.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "input input input change");
+        }
+
+        /// A canceled keydown or keypress keeps the key from the field.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_canceled_key_is_not_typed() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "const f = document.getElementById('f'); f.focus();
+                f.addEventListener('keydown', e => { if (e.key === 'b') e.preventDefault(); });
+                f.addEventListener('keypress', e => { if (e.key === 'c') e.preventDefault(); }); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for k in ["a", "b", "c", "d"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: k.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "f.value").await, "ad");
+        }
+
+        /// Space on a focused checkbox toggles it with input and change; a radio button checked
+        /// by the user fires them, the one it unchecked does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_toggled_control_fires_input_and_change() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts(
+                "<input id=c type=checkbox><input id=r1 type=radio name=g checked><input id=r2 type=radio name=g>",
+            );
+            let setup = "window.log = [];
+                for (const el of document.querySelectorAll('input'))
+                    for (const k of ['input', 'change']) el.addEventListener(k, e => log.push(k + ':' + el.id + ':' + el.checked));
+                document.getElementById('c').focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let space = || InputEvent::KeyDown {
+                key: " ".to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(space());
+            assert_eq!(
+                script(&thread, "document.getElementById('r2').focus(); 'ok'").await,
+                "ok"
+            );
+            ctx.input(space());
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ') + ' ' + document.getElementById('r1').checked").await,
+                "input:c:true change:c:true input:r2:true change:r2:true false"
+            );
+        }
+
+        /// A script that changes a value, a checkedness or the focus of a rendered page has it
+        /// rendered again; one that only reads them does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_changing_the_form_state_damages_the_page() {
+            let (mut ctx, thread) = with_scripts("<input id=f><input id=c type=checkbox>");
+            // the realm gets its document from a script before the render, as a page's own do
+            assert_eq!(script(&thread, "document.body.tagName").await, "BODY");
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let damaged = |page: &mut DocumentState<DefaultRenderConfig>| page.facts().needs_render;
+            assert!(!super::ask(&mut ctx, damaged).await, "rendered");
+            for change in [
+                "document.getElementById('f').value",
+                "document.getElementById('f').value = 'x'",
+                "document.getElementById('c').checked = true",
+                "document.getElementById('f').focus()",
+            ] {
+                let answer = script(&thread, change).await;
+                assert!(!answer.contains("Error"), "{change}: {answer}");
+                let read_only = !change.contains('=') && !change.contains("focus");
+                assert_eq!(super::ask(&mut ctx, damaged).await, !read_only, "{change}");
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+            }
+        }
+
+        /// A fragment navigation tells the page's hashchange listeners the URLs.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_fragment_navigation_fires_hashchange() {
+            let (mut ctx, thread) = with_scripts("<p>x</p>");
+            let setup = "window.log = []; window.addEventListener('hashchange', e =>
+                log.push(e.constructor.name + ' ' + e.oldURL + ' ' + e.newURL + ' ' + e.bubbles)); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.fragment_navigated("http://test.local/".to_owned(), "http://test.local/#/active".to_owned());
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join()").await,
+                "HashChangeEvent http://test.local/ http://test.local/#/active false"
+            );
         }
     }
 }

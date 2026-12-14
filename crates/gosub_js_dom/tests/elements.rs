@@ -173,3 +173,38 @@ fn setting_document_body_replaces_or_adds_the_body() {
         ],
     );
 }
+
+#[test]
+fn keyboard_focus_and_hashchange_events_are_made_from_their_dictionaries() {
+    check(
+        "<body></body>",
+        &[
+            "const k = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', keyCode: 65, shiftKey: true, bubbles: true });
+             k instanceof Event && k.key === 'a' && k.code === 'KeyA' && k.keyCode === 65 && k.which === 65
+                 && k.charCode === 0 && k.shiftKey && !k.ctrlKey && k.bubbles && k.getModifierState('Shift')
+                 && !k.isTrusted",
+            "const p = new KeyboardEvent('keypress', { charCode: 97 }); p.which === 97 && p.key === ''",
+            "new KeyboardEvent('keyup', { keyCode: 13, which: 0 }).which === 0",
+            "KeyboardEvent.DOM_KEY_LOCATION_NUMPAD === 3",
+            "const f = new FocusEvent('focus', { relatedTarget: document.body }); f.relatedTarget === document.body",
+            "new FocusEvent('blur').relatedTarget === null",
+            "const h = new HashChangeEvent('hashchange', { oldURL: 'a', newURL: 'b' }); h.oldURL === 'a' && h.newURL === 'b'",
+            "try { new FocusEvent('focus', { relatedTarget: 1 }); false } catch (e) { e instanceof TypeError }",
+        ],
+    );
+}
+
+#[test]
+fn focus_takes_only_an_element_that_can_have_it() {
+    check(
+        "<body><div id=d></div><div id=t tabindex=0></div><input id=h type=hidden><input id=x disabled>\
+         <a id=a href=#>a</a><a id=n>n</a></body>",
+        &[
+            "for (const id of ['d', 'h', 'x', 'n']) { document.getElementById(id).focus(); \
+                 if (document.activeElement !== document.body) throw id; } true",
+            "document.getElementById('t').focus(); document.activeElement.id === 't'",
+            "document.getElementById('a').focus(); document.activeElement.id === 'a'",
+            "const lone = document.createElement('input'); lone.focus(); document.activeElement.id === 'a'",
+        ],
+    );
+}

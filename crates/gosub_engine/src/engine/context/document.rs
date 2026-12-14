@@ -331,8 +331,19 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// wrote to it (a node it made and keeps, a pin, also when nothing shown changed). When
     /// the script changed what the page shows, the render made from the old document is
     /// dropped and the page rendered anew. Afterwards the ids this half keeps are let go of
-    /// where the script freed their node. Returns whether the script changed what it shows.
+    /// where the script freed their node. Returns whether the script changed what it shows,
+    /// or the focus, a value or a checkedness; the page is rendered again then.
     pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
+        let before = ScriptVisible::of(&self.interaction);
+        let changed = self.lend(run);
+        if ScriptVisible::of(&self.interaction) == before {
+            return changed;
+        }
+        self.damage.rebuild();
+        true
+    }
+
+    fn lend(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
         let Some(doc) = self.document.as_mut() else {
             run(Lent::default());
             return false;
@@ -1473,6 +1484,25 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 }
 
+/// What a script can change in the interaction state and the page shows: the focus, the
+/// typed values and the checkedness.
+#[derive(PartialEq)]
+struct ScriptVisible {
+    focus: Option<NodeId>,
+    values: std::collections::HashMap<NodeId, String>,
+    checked: std::collections::HashMap<NodeId, bool>,
+}
+
+impl ScriptVisible {
+    fn of(state: &InteractionState) -> Self {
+        Self {
+            focus: state.focus,
+            values: state.edits.iter().map(|(&id, edit)| (id, edit.value.clone())).collect(),
+            checked: state.checked.clone(),
+        }
+    }
+}
+
 impl<C: RenderConfiguration> HasConfig for DocumentState<C> {
     fn config(&self) -> &Config {
         &self.config_store
@@ -1552,6 +1582,12 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
     /// As written: the tab resolves it against the document it navigates from.
     fn link_target(&self, href: &str) -> Option<String> {
         Some(href.to_owned())
+    }
+
+    fn fire(&mut self, event: gosub_interface::script::DomEvent) -> bool {
+        let mut fired = true;
+        self.lend_to_scripts(&mut |lent| fired = crate::engine::script::fire_event(&event, lent));
+        fired
     }
 
     fn control_bounds(&self, node: NodeId) -> Option<crate::fork_server::protocol::WireRect> {

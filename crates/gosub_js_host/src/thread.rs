@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gosub_interface::script::{
-    DocumentReadiness, Lent, MouseInput, PageEvent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
+    DocumentReadiness, DomEvent, Lent, MouseInput, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
     ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
@@ -76,33 +76,39 @@ enum Work {
 
 /// The page's scripts as a [`ScriptTask`] reaches them.
 pub struct Scripts<'a> {
-    /// `None` while the page has no host: none was made, or it failed.
-    host: Option<&'a mut dyn ScriptHost>,
+    /// Borrowed for each dispatch only: what the task does in between may fire events too
+    /// (see [`fire_event`]).
+    host: &'a RefCell<Host>,
     shared: &'a Shared,
 }
 
 impl Scripts<'_> {
     /// Whether the page has scripts: a host was made for them.
     pub fn active(&self) -> bool {
-        self.host.is_some()
+        matches!(self.host.borrow().made, Some(Ok(_)))
     }
 
     /// [`ScriptHost::dispatch_mouse_with`], timed as a timer is: the watch ends a listener
     /// that runs past the limit. Without scripts nothing listens: true.
     pub fn dispatch_mouse(&mut self, event: &MouseInput, lent: Lent<'_>) -> Result<bool, ScriptError> {
-        self.timed(|host| host.dispatch_mouse_with(event, lent))
+        self.dispatch(|host| host.dispatch_mouse_with(event, lent))
     }
 
-    /// [`ScriptHost::dispatch_event_with`], timed as [`Self::dispatch_mouse`] is.
-    pub fn dispatch_event(&mut self, event: &PageEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
-        self.timed(|host| host.dispatch_event_with(event, lent))
+    /// [`ScriptHost::dispatch_event`], timed as [`Self::dispatch_mouse`] is.
+    pub fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.dispatch(|host| host.dispatch_event(event, lent))
     }
 
-    fn timed(
+    /// Runs `fire` with the page's host, marked as running. Without a host, or while a script
+    /// runs (a listener's own dispatch), nothing fires: true.
+    fn dispatch(
         &mut self,
-        run: impl FnOnce(&mut dyn ScriptHost) -> Result<bool, ScriptError>,
+        fire: impl FnOnce(&mut dyn ScriptHost) -> Result<bool, ScriptError>,
     ) -> Result<bool, ScriptError> {
-        let Some(host) = self.host.as_deref_mut() else {
+        let Ok(mut host) = self.host.try_borrow_mut() else {
+            return Ok(true);
+        };
+        let Some(Ok(host)) = host.made.as_mut() else {
             return Ok(true);
         };
         let running = Running {
@@ -111,7 +117,7 @@ impl Scripts<'_> {
             by_parse: false,
             by_task: true,
         };
-        self.shared.running(host, running, run)
+        self.shared.running(host.as_mut(), running, fire)
     }
 }
 
@@ -397,8 +403,39 @@ fn watch_tasks(shared: &Weak<Shared>, limit: Duration) {
     }
 }
 
+/// The page's host and what the thread shares with its watches.
+type Page = (Rc<RefCell<Host>>, Arc<Shared>);
+
+thread_local! {
+    /// The page, on its script thread: what [`fire_event`] reaches.
+    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+}
+
+/// Fires `event` at the page's listeners, from the document half on the page's script thread,
+/// as the user acts on the page. Timed as [`Scripts::dispatch_mouse`] is. False when a listener
+/// canceled it. A page whose host is not made yet has run no script, so it has no listener:
+/// nothing is made for it. Off the script thread, or while a script runs there, nothing fires.
+pub fn fire_event(event: &DomEvent, lent: Lent<'_>) -> bool {
+    let Some((host, shared)) = PAGE.with(|page| page.borrow().clone()) else {
+        return true;
+    };
+    let fired = Scripts {
+        host: &host,
+        shared: &shared,
+    }
+    .dispatch_event(event, lent);
+    match fired {
+        Ok(fired) => fired,
+        Err(e) => {
+            log::debug!("a {} listener was ended: {e}", event.kind);
+            true
+        }
+    }
+}
+
 fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     let host = Rc::new(RefCell::new(Host { made: None }));
+    PAGE.with(|page| *page.borrow_mut() = Some((Rc::clone(&host), Arc::clone(shared))));
     // Declared after the host, so dropped before it: what the page keeps may hold values of the
     // host's engine, which have to go before the engine does.
     let mut slot: Slot = None;
@@ -460,17 +497,14 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
             }
             Work::Task(task) => task(&mut slot),
             Work::ScriptTask(task) => {
-                let mut host = host.borrow_mut();
-                let host = host.made.as_mut().and_then(|made| made.as_mut().ok());
-                let mut scripts = Scripts {
-                    host: host.map(|host| &mut **host as &mut dyn ScriptHost),
-                    shared,
-                };
+                let mut scripts = Scripts { host: &host, shared };
                 task(&mut slot, &mut scripts);
             }
         }
         wake = run_timers(&host, shared, &mut slot, &mut lender);
     }
+    // the slot and then the host go with this call, in that order
+    PAGE.with(|page| page.borrow_mut().take());
 }
 
 /// Runs the timers of the page's scripts that are due, lent what the page keeps on the thread,

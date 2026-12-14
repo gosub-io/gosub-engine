@@ -97,6 +97,13 @@ impl Document {
         wrap_opt::<R>(s, head)
     }
 
+    /// The focused element, else the body (HTML 6.6.4; no iframes, no shadow trees).
+    #[attribute(readonly)]
+    fn active_element<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let active = crate::focus::active_element::<R>(s, this.id())?;
+        wrap_opt::<R>(s, active)
+    }
+
     #[attribute]
     fn body<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let body = read::<R, _>(s, |doc| doc.body(this.id()))?;

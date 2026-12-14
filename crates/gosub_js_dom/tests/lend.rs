@@ -206,3 +206,157 @@ fn a_loan_inside_a_loan_lends_nothing_and_the_first_comes_back() {
     assert_eq!(seen, ("one".to_owned(), "one".to_owned()));
     assert_eq!(text_of(&doc, "a"), "one");
 }
+
+const FORM: &str = "<!DOCTYPE html><html><body><input id=t value=markup><input id=c type=checkbox>\
+                    <input id=r1 type=radio name=g checked><input id=r2 type=radio name=g></body></html>";
+
+fn node(doc: &Doc, id: &str) -> NodeId {
+    match doc.node_by_dom_id_in(NodeId::root(), &id.into()) {
+        Some(node) => node,
+        None => panic!("no #{id}"),
+    }
+}
+
+#[test]
+fn a_controls_value_and_checkedness_are_the_lent_interaction_states() {
+    let lending = lending();
+    let mut doc = parse(FORM);
+    let mut realm = installed(&lending, &mut doc);
+    let (t, c, r1, r2) = (node(&doc, "t"), node(&doc, "c"), node(&doc, "r1"), node(&doc, "r2"));
+    let mut state = InteractionState::default();
+    // what the user typed
+    state.set_edit(
+        t,
+        Some(gosub_interface::document::ControlEditState::new("typed".to_owned(), 5)),
+    );
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(
+            &mut realm,
+            "const t = document.getElementById('t'); const seen = t.value; t.value = 'set';
+             document.getElementById('c').checked = true;
+             document.getElementById('r2').checked = true;
+             seen + ' ' + document.querySelectorAll(':checked').length",
+        )
+    });
+
+    assert_eq!(seen, "typed 2", "the typed text; c and r2 match :checked, r1 no more");
+    let edit = &state.edits[&t];
+    assert_eq!((edit.value.as_str(), edit.caret), ("set", 3), "the caret after it");
+    assert_eq!(state.checked.get(&c), Some(&true));
+    assert_eq!(state.checked.get(&r2), Some(&true));
+    assert_eq!(state.checked.get(&r1), Some(&false), "its group unchecked");
+}
+
+#[test]
+fn a_clone_takes_its_originals_value_and_checkedness() {
+    let lending = lending();
+    let mut doc = parse(FORM);
+    let mut realm = installed(&lending, &mut doc);
+    let mut state = InteractionState::default();
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(
+            &mut realm,
+            "const t = document.getElementById('t'); t.value = 'set';
+             const c = document.getElementById('c'); c.checked = true;
+             const body = document.body.cloneNode(true);
+             t.cloneNode().value + ' ' + c.cloneNode().checked + ' ' +
+                 body.querySelector('#t').value + ' ' + body.querySelector('#c').checked",
+        )
+    });
+
+    assert_eq!(seen, "set true set true");
+}
+
+#[test]
+fn focus_from_script_is_the_lent_states_and_fires_its_events() {
+    let lending = lending();
+    let mut doc = parse(FORM);
+    let mut realm = installed(&lending, &mut doc);
+    let t = node(&doc, "t");
+    let mut state = InteractionState::default();
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(
+            &mut realm,
+            "const log = []; const t = document.getElementById('t'); const c = document.getElementById('c');
+             for (const el of [t, c]) for (const k of ['focus', 'blur', 'focusin', 'focusout'])
+                 el.addEventListener(k, e => log.push(k + ':' + el.id + ':' + (e.relatedTarget && e.relatedTarget.id)
+                     + ':' + (e instanceof FocusEvent) + ':' + e.isTrusted));
+             const before = document.activeElement === document.body;
+             c.focus(); t.focus(); t.focus();
+             document.body.focus();
+             before + ' ' + (document.activeElement === t) + ' ' + log.join(' ')",
+        )
+    });
+
+    assert_eq!(
+        seen,
+        "true true focus:c:null:true:true focusin:c:null:true:true \
+         blur:c:t:true:true focusout:c:t:true:true focus:t:c:true:true focusin:t:c:true:true"
+    );
+    assert_eq!((state.focus, state.focus_visible), (Some(t), true));
+    let blurred = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(
+            &mut realm,
+            "document.getElementById('c').blur(); const a = document.activeElement.id;
+             document.getElementById('t').blur(); a + ' ' + document.activeElement.tagName",
+        )
+    });
+    assert_eq!(blurred, "t BODY", "blur() on what has no focus does nothing");
+    assert_eq!(state.focus, None);
+}
+
+#[test]
+fn what_a_script_set_with_no_state_lent_is_handed_to_the_first_state_lent() {
+    let lending = lending();
+    let mut doc = parse(FORM);
+    let mut realm = installed(&lending, &mut doc);
+    let (t, c) = (node(&doc, "t"), node(&doc, "c"));
+    // as a script of the parse: the document is lent, the interaction state is not
+    lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+        run(
+            &mut realm,
+            "document.getElementById('t').value = 'early'; document.getElementById('c').checked = true",
+        )
+    });
+    let mut state = InteractionState::default();
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(
+            &mut realm,
+            "document.getElementById('t').value + ' ' + document.getElementById('c').checked",
+        )
+    });
+
+    assert_eq!(seen, "early true");
+    assert_eq!(state.edits.get(&t).map(|e| e.value.as_str()), Some("early"));
+    assert_eq!(state.checked.get(&c), Some(&true));
+}
+
+#[test]
+fn a_focus_a_script_set_with_no_state_lent_is_handed_over_once() {
+    let lending = lending();
+    let mut doc = parse(FORM);
+    let mut realm = installed(&lending, &mut doc);
+    let (t, c) = (node(&doc, "t"), node(&doc, "c"));
+    lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+        run(&mut realm, "document.getElementById('t').focus(); 'ok'")
+    });
+    let mut state = InteractionState {
+        focus: Some(c),
+        ..InteractionState::default()
+    };
+    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(&mut realm, "1")
+    });
+    assert_eq!(state.focus, Some(c));
+
+    state.focus = None;
+    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+        run(&mut realm, "1")
+    });
+
+    assert_eq!(state.focus, None, "the focus of the parse came back after {t:?}");
+}
