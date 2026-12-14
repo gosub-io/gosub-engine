@@ -9,10 +9,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_html5::document::query::Collection;
-use gosub_js::{Args, Class, DomString, ErrorKind, FromJs, IndexedProps, JsResult, Member, NamedProps, Runtime, Scope};
+use gosub_js::{
+    Args, Class, DomString, ErrorKind, FromJs, IndexedProps, JsResult, Member, NamedProps, Runtime, Scope, Traced,
+};
 use gosub_js_macros::Trace;
 use gosub_shared::node::NodeId;
 
@@ -27,7 +30,7 @@ type NameChanges = (Changes, u64);
 
 /// Which elements the collection holds, under which node. Holds no nodes: it is live.
 #[derive(Trace)]
-pub struct HTMLCollectionData {
+pub struct HTMLCollectionData<R: Runtime> {
     #[trace(skip)]
     root: NodeId,
     #[trace(skip)]
@@ -36,6 +39,8 @@ pub struct HTMLCollectionData {
     /// does not walk the tree on every step, also when it writes attributes.
     #[trace(skip)]
     cached: RefCell<Option<(Changes, Rc<[NodeId]>)>>,
+    /// The root's wrapper, which keeps the root's tree alive while the collection lives.
+    owner: Pin<Box<Traced<R>>>,
     /// What named lookups learnt, as of the elements' changes and the document's `id` and
     /// `name` writes (see `find`).
     #[trace(skip)]
@@ -57,13 +62,14 @@ struct Names {
     by_name: HashMap<Rc<str>, NodeId>,
 }
 
-impl HTMLCollectionData {
+impl<R: Runtime> HTMLCollectionData<R> {
     pub(crate) fn children(root: NodeId) -> Self {
         Self {
             root,
             collection: Collection::Children,
             cached: RefCell::new(None),
             names: RefCell::new(None),
+            owner: Traced::boxed(),
         }
     }
 
@@ -75,6 +81,7 @@ impl HTMLCollectionData {
             collection,
             cached: RefCell::new(None),
             names: RefCell::new(None),
+            owner: Traced::boxed(),
         }
     }
 
@@ -87,7 +94,16 @@ impl HTMLCollectionData {
             collection,
             cached: RefCell::new(None),
             names: RefCell::new(None),
+            owner: Traced::boxed(),
         }
+    }
+
+    pub(crate) fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub(crate) fn owner(&self) -> Pin<&Traced<R>> {
+        self.owner.as_ref()
     }
 
     /// The elements now: the ones kept, while the document has had no change they can see.
@@ -162,7 +178,7 @@ impl HTMLCollectionData {
 pub struct HTMLCollection;
 
 impl<R: Runtime> Class<R> for HTMLCollection {
-    type Data = HTMLCollectionData;
+    type Data = HTMLCollectionData<R>;
     const NAME: &'static str = "HTMLCollection";
     const MEMBERS: &'static [Member<R>] = &[
         Member::readonly_attribute("length", length::<R>),
@@ -185,7 +201,7 @@ impl<R: Runtime> Class<R> for HTMLCollection {
     });
 }
 
-fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s HTMLCollectionData> {
+fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s HTMLCollectionData<R>> {
     let this = args.this();
     match s.as_object(this).and_then(|o| s.unwrap::<HTMLCollection>(o)) {
         Some(data) => Ok(data),
@@ -201,7 +217,7 @@ fn require<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, label: &str
     Ok(())
 }
 
-fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &HTMLCollectionData, index: u32) -> JsResult<Option<NodeId>> {
+fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &HTMLCollectionData<R>, index: u32) -> JsResult<Option<NodeId>> {
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     read::<R, _>(s, |doc| list.elements(doc).get(index).copied())
 }
@@ -237,7 +253,11 @@ fn named_item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsRes
 }
 
 /// The element `namedItem(key)` gives; a key that is not valid text is no element's id or name.
-fn find<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &HTMLCollectionData, key: &DomString) -> JsResult<Option<NodeId>> {
+fn find<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    list: &HTMLCollectionData<R>,
+    key: &DomString,
+) -> JsResult<Option<NodeId>> {
     match key.as_str() {
         Some(key) => read::<R, _>(s, |doc| list.find(doc, key)),
         None => Ok(None),

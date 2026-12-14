@@ -132,7 +132,7 @@ impl Document {
 
     #[attribute(readonly)]
     fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        realm::children::<R>(s, this.id())
+        realm::children::<R>(s, this)
     }
 
     #[operation]
@@ -211,7 +211,7 @@ impl DocumentFragment {
 
     #[attribute(readonly)]
     fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        realm::children::<R>(s, this.id())
+        realm::children::<R>(s, this)
     }
 
     #[operation]

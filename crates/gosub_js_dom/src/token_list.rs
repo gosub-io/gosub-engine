@@ -5,10 +5,12 @@
 //! the document, and the list keeps the tokens it read until the document changes.
 
 use std::cell::RefCell;
+use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Args, Class, DomString, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult, Member, Runtime, Scope, ValueKind,
+    Args, Class, DomString, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult, Member, Runtime, Scope, Traced,
+    ValueKind,
 };
 use gosub_js_macros::Trace;
 use gosub_shared::node::NodeId;
@@ -17,7 +19,7 @@ use crate::realm::{change, read};
 
 /// Whose attribute the list shows, and which one.
 #[derive(Trace)]
-pub struct DOMTokenListData {
+pub struct DOMTokenListData<R: Runtime> {
     #[trace(skip)]
     element: NodeId,
     #[trace(skip)]
@@ -26,22 +28,29 @@ pub struct DOMTokenListData {
     /// attribute on every step.
     #[trace(skip)]
     cached: RefCell<Option<(u64, Rc<[DomString]>)>>,
+    /// The element's wrapper, which keeps the element's tree alive while the list lives.
+    owner: Pin<Box<Traced<R>>>,
 }
 
-impl DOMTokenListData {
+impl<R: Runtime> DOMTokenListData<R> {
     pub(crate) fn new(element: NodeId, attribute: &'static str) -> Self {
         Self {
             element,
             attribute,
             cached: RefCell::new(None),
+            owner: Traced::boxed(),
         }
+    }
+
+    pub(crate) fn owner(&self) -> Pin<&Traced<R>> {
+        self.owner.as_ref()
     }
 }
 
 pub struct DOMTokenList;
 
 impl<R: Runtime> Class<R> for DOMTokenList {
-    type Data = DOMTokenListData;
+    type Data = DOMTokenListData<R>;
     const NAME: &'static str = "DOMTokenList";
     const MEMBERS: &'static [Member<R>] = &[
         Member::readonly_attribute("length", length::<R>),
@@ -62,7 +71,7 @@ impl<R: Runtime> Class<R> for DOMTokenList {
     });
 }
 
-fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s DOMTokenListData> {
+fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s DOMTokenListData<R>> {
     let this = args.this();
     match s.as_object(this).and_then(|o| s.unwrap::<DOMTokenList>(o)) {
         Some(data) => Ok(data),
@@ -86,7 +95,7 @@ fn string<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, index: usize
 }
 
 /// The tokens now: the ones kept, while the document has not changed since.
-fn tokens<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &DOMTokenListData) -> JsResult<Rc<[DomString]>> {
+fn tokens<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &DOMTokenListData<R>) -> JsResult<Rc<[DomString]>> {
     read::<R, _>(s, |doc| {
         let changes = doc.changes();
         if let Some((at, tokens)) = &*list.cached.borrow() {

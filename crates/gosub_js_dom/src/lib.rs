@@ -6,9 +6,10 @@
 //! [`install`] gives a realm its document: the interface objects, `document`, `window` and
 //! `self` on the global.
 //!
-//! Each node has one wrapper in a realm, made when a script first reaches the node and kept
-//! for the realm's life, so `a.parentNode === b` holds and a property a script set on a
-//! wrapper stays.
+//! Each node has one wrapper in a realm, made when a script first reaches the node, so
+//! `a.parentNode === b` holds and a property a script set on a wrapper stays. A wrapper lives
+//! as long as any node of its tree can be reached: in the document, for the realm's life. A
+//! detached tree nothing reaches any more is freed from the document.
 
 mod document;
 mod element;
@@ -52,7 +53,8 @@ const UNFORGEABLE: PropertyFlags = PropertyFlags {
 /// Gives the realm `doc`: its interfaces and `DOMException`, `document`, `window` and `self`
 /// on the global, and the window's `addEventListener`, `removeEventListener` and
 /// `dispatchEvent`.
-/// Once per realm, before any page script; a second call throws a `TypeError`. After an
+/// Once per realm, before any page script; a second call throws a `TypeError`. A document
+/// has one realm at a time: one that another live realm has throws an `Error`. After an
 /// error the realm is half set up and cannot be installed again: discard it.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult<()> {
     if s.namespace::<DomRealm>().is_some() {
@@ -61,8 +63,14 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     let Ok(root) = doc.try_borrow().map(|doc| doc.root()) else {
         return Err(realm::in_use::<R>(s));
     };
+    let data = DomData::new(doc);
+    match data.claim() {
+        Some(true) => {}
+        Some(false) => return Err(s.throw_error(ErrorKind::Error, "the document already has a realm")),
+        None => return Err(realm::in_use::<R>(s)),
+    }
     gosub_js_api::dom_exception::install::<R>(s)?;
-    s.new_namespace::<DomRealm>(DomData::new(doc))?;
+    s.new_namespace::<DomRealm>(data)?;
 
     let global = s.global();
     interface::<R, EventTarget>(s, global)?;

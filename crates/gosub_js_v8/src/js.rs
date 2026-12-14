@@ -15,7 +15,7 @@ mod props;
 mod realm;
 mod scope;
 
-pub use gc::{V8RootSlot, V8TracedSlot, V8Tracer};
+pub use gc::{V8RootSlot, V8TracedSlot, V8Tracer, V8WeakSlot};
 pub use native::V8NativeArgs;
 pub use realm::V8Realm;
 pub use scope::V8Scope;
@@ -38,6 +38,7 @@ impl Runtime for V8 {
 
     type Slot = V8TracedSlot;
     type RootSlot = V8RootSlot;
+    type WeakSlot = V8WeakSlot;
     type Tracer<'t> = V8Tracer<'t>;
 
     /// Starts V8 as [`V8Engine::initialize_with`] does: the entropy source is always the

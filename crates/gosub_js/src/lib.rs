@@ -41,7 +41,7 @@ pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Termin
 pub use convert::{FromJs, IntoJs};
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
-pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer};
+pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer, Weak};
 pub use gosub_shared::dom_string::DomString;
 pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};

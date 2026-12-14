@@ -7,6 +7,8 @@
 //! DOM's definitions written over them (DOM section 4), for the reads `Document` has no
 //! method for.
 
+use std::sync::Arc;
+
 use gosub_html5::document::attributes;
 use gosub_html5::document::document_impl::DocumentImpl;
 use gosub_html5::document::mutation::{self, MutationError};
@@ -54,6 +56,21 @@ pub trait DomTree {
     fn is_connected(&self, id: NodeId) -> bool;
     /// Whether `id` is a node of the document, in the tree or not.
     fn has_node(&self, id: NodeId) -> bool;
+    /// The host of shadow root `id`.
+    fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
+    /// The shadow root of host `id`.
+    fn shadow_root(&self, id: NodeId) -> Option<NodeId>;
+    /// The host of DocumentFragment `id`: a shadow root's host, or the template whose contents
+    /// `id` is.
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
+    /// Deletes `root` and every node below it from the document, shadow trees and template
+    /// contents included, unless the host holds one of them ([`DocumentImpl::pin`]): then it
+    /// deletes nothing and returns false. `root` is the root of a detached tree no script reaches any more.
+    fn free_tree(&mut self, root: NodeId) -> bool;
+    /// Takes the document for the realm that holds `token`: false when another realm has it.
+    fn claim_scripting(&mut self, token: &Arc<()>) -> bool;
+    /// How many nodes stopped being pinned ([`DocumentImpl::pins_released`]).
+    fn pins_released(&self) -> u64;
 
     /// "Pre-insert" `node` into `parent` before `child` (DOM 4.2.3), moving it from where it
     /// was. Returns `node`.
@@ -349,6 +366,30 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn has_node(&self, id: NodeId) -> bool {
         Document::contains(self, id)
+    }
+
+    fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        Document::shadow_host(self, id)
+    }
+
+    fn shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        Document::shadow_root(self, id)
+    }
+
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        Document::fragment_host(self, id)
+    }
+
+    fn free_tree(&mut self, root: NodeId) -> bool {
+        DocumentImpl::free_tree(self, root)
+    }
+
+    fn claim_scripting(&mut self, token: &Arc<()>) -> bool {
+        DocumentImpl::claim_scripting(self, token)
+    }
+
+    fn pins_released(&self) -> u64 {
+        DocumentImpl::pins_released(self)
     }
 
     fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {

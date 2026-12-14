@@ -16,7 +16,7 @@ use gosub_js::{
     class_info, upcast, Accessor, Args, Caught, Class, Constant, Constructor, DomString, Embeds, Ended, ErrorKind,
     FromJs, IndexedProps, IntoJs, Intrinsic, JsResult, Member, MemberFlags, NamedProps, Namespace, NativeFn,
     ObjectClass, ProcessOptions, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin, Terminator,
-    Thrown, Trace, Traced, TracedList, TracedMap, ValueKind, WellKnownSymbol,
+    Thrown, Trace, Traced, TracedList, TracedMap, ValueKind, Weak, WellKnownSymbol,
 };
 use gosub_js_macros::Trace;
 use gosub_js_v8::V8;
@@ -3495,6 +3495,69 @@ fn check_roots<R: Runtime + Collect>() {
     drop(orphan);
 }
 
+fn check_weaks<R: Runtime + Collect>() {
+    let mut first = realm::<R>();
+    let collected = Rc::new(Cell::new(0));
+    let hook = |count: &Rc<Cell<u32>>| -> Box<dyn FnOnce()> {
+        let count = Rc::clone(count);
+        Box::new(move || count.set(count.get() + 1))
+    };
+
+    // a weak does not keep its value: it reads while something else holds the value, and
+    // `collected` runs once after the collector took it
+    let weak: Weak<R> = first.enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        let target = eval::<R>(s, "globalThis.held = makeTarget()");
+        s.weak(target, hook(&collected))
+    });
+    first.enter(|s| {
+        R::collect(s);
+        let target = s.weak_value(&weak).expect("a held value");
+        assert!(s
+            .as_object(target)
+            .and_then(|object| s.unwrap::<Target>(object))
+            .is_some());
+        let held = eval::<R>(s, "held");
+        assert!(s.strict_equals(target, held));
+    });
+    assert_eq!(collected.get(), 0, "collected ran for a value still held");
+
+    // another realm does not get it
+    let mut second = realm::<R>();
+    second.enter(|s| assert!(s.weak_value(&weak).is_none()));
+
+    let before = targets_dropped();
+    first.enter(|s| {
+        eval::<R>(s, "delete globalThis.held");
+        R::collect(s);
+        assert!(s.weak_value(&weak).is_none(), "a weak kept its value");
+    });
+    assert_eq!(targets_dropped(), before + 1, "the target was not collected");
+    assert_eq!(collected.get(), 1);
+
+    // a weak dropped first runs nothing
+    let dropped = Rc::new(Cell::new(0));
+    first.enter(|s| {
+        s.nested(|s| {
+            let target = eval::<R>(s, "makeTarget()");
+            drop(s.weak(target, hook(&dropped)));
+        });
+        R::collect(s);
+    });
+    assert_eq!(dropped.get(), 0, "collected ran for a dropped weak");
+
+    // a weak outlives its realm, and is dropped after it
+    let mut third = realm::<R>();
+    let orphan = third.enter(|s| {
+        install::<R>(s, "makeTarget", 0, make_target::<R>);
+        let target = eval::<R>(s, "globalThis.kept = makeTarget()");
+        s.weak(target, Box::new(|| {}))
+    });
+    drop(third);
+    drop(orphan);
+    drop(weak);
+}
+
 /// A pending promise whose resolver is rooted, and whose outcome script writes to
 /// `globalThis[name]` once it settles. Nothing else holds the promise.
 fn rooted_pending<R: Runtime>(s: &mut R::Scope<'_>, name: &str) -> ResolverRoot<R> {
@@ -4452,6 +4515,80 @@ fn traced_slots_in_maps() {
 #[test]
 fn roots() {
     check_roots::<V8>();
+}
+
+#[test]
+fn weaks() {
+    check_weaks::<V8>();
+}
+
+/// Makes garbage that lives a few calls, long enough to be moved to the old generation, so
+/// that the engine runs a full collection of its own now and then.
+const CHURN: &str = "{
+    globalThis.kept ??= [];
+    kept.push(Array.from({ length: 50000 }, (_, i) => ({ i })));
+    if (kept.length > 4) kept.shift();
+}";
+
+#[test]
+fn a_weak_hook_runs_when_enter_ends_without_a_forced_collection() {
+    // a collection the engine starts on its own leaves the hooks for later; they must have
+    // run once the `enter` it happened in returns, not one collection later
+    let mut realm = realm::<V8>();
+    let collected = Rc::new(Cell::new(0));
+    let weak = realm.enter(|s| {
+        let target = eval::<V8>(s, "globalThis.held = {}");
+        let count = Rc::clone(&collected);
+        s.weak(target, Box::new(move || count.set(count.get() + 1)))
+    });
+    // old enough to be left to a full collection
+    for _ in 0..20 {
+        realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+        });
+    }
+    realm.enter(|s| {
+        eval::<V8>(s, "delete globalThis.held");
+    });
+    for _ in 0..1000 {
+        let gone = realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+            s.weak_value(&weak).is_none()
+        });
+        if gone {
+            assert_eq!(collected.get(), 1, "the hook did not run when enter ended");
+            return;
+        }
+    }
+    panic!("no collection took the value");
+}
+
+#[test]
+fn a_finalization_registry_cleanup_runs_when_enter_ends() {
+    // only that it runs: its order against promise jobs, and where a throw goes, are GOS-758
+    let mut realm = realm::<V8>();
+    realm.enter(|s| {
+        eval::<V8>(
+            s,
+            "globalThis.cleaned = []; \
+             globalThis.registry = new FinalizationRegistry(held => cleaned.push(held)); \
+             registry.register({}, 'a'); true",
+        );
+    });
+    for _ in 0..1000 {
+        let cleaned = realm.enter(|s| {
+            eval::<V8>(s, CHURN);
+            let cleaned = eval::<V8>(s, "cleaned.join()");
+            s.to_string(cleaned)
+                .map(|cleaned| cleaned.to_string())
+                .unwrap_or_default()
+        });
+        if !cleaned.is_empty() {
+            assert_eq!(cleaned, "a");
+            return;
+        }
+    }
+    panic!("the cleanup did not run");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Values that outlive their scope: traced slots for native data, roots for the host.
 //!
-//! Three cases, three answers:
+//! Four cases, four answers:
 //!
 //! - **Native data holds a JS value** (a listener in its event target, a cached `style`
 //!   object): a [`Traced`] slot in the data, reported by the class's [`Trace::trace`]. The
@@ -9,6 +9,8 @@
 //! - **The host holds a JS value outside any object** (a timer callback, a pending module
 //!   load): a [`Root`]. It lives until the root is dropped. A promise's resolver, for a
 //!   promise the host settles later, goes into a [`ResolverRoot`].
+//! - **Native data needs to find a JS value without keeping it alive** (a document's
+//!   wrappers by node): a [`Weak`]. The value goes when nothing else holds it.
 //! - **A root inside native data is a bug**: the data's object would keep itself alive
 //!   through it, and every cycle through it leaks until the realm goes. Namespace data is
 //!   the exception: the realm keeps it until it goes anyway, so a root there adds no cycle.
@@ -290,6 +292,30 @@ impl<R: Runtime> Root<R> {
 
     /// For engines.
     pub fn slot(&self) -> &R::RootSlot {
+        &self.slot
+    }
+}
+
+/// A JS value held without keeping it alive: a cache that must not decide what lives, such
+/// as a document's wrappers by node. Made with [`Scope::weak`], read with
+/// [`Scope::weak_value`], which gives `None` once the value is collected. Unlike a
+/// [`Traced`] slot it needs no tracing, so it may sit anywhere in native data, a `RefCell`
+/// included.
+///
+/// Engines: a weak may be dropped after its realm is gone, and that must be safe, as for
+/// [`Root`].
+pub struct Weak<R: Runtime> {
+    slot: R::WeakSlot,
+}
+
+impl<R: Runtime> Weak<R> {
+    /// For engines.
+    pub fn from_slot(slot: R::WeakSlot) -> Self {
+        Self { slot }
+    }
+
+    /// For engines.
+    pub fn slot(&self) -> &R::WeakSlot {
         &self.slot
     }
 }
