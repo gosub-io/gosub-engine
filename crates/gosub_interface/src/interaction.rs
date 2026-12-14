@@ -120,13 +120,14 @@ pub struct InteractionSnapshot {
 
 impl InteractionSnapshot {
     /// Read `state` against `doc` as it is now. Entries naming a node `doc` no longer has are
-    /// left out; `state` keeps them, which is harmless as node ids are not reused. So are focus
-    /// and the open dropdown when their node is not in the document.
+    /// left out; `state` keeps them, which is harmless as node ids are not reused. So are hover,
+    /// focus and the open dropdown when their node is not in the document: no pointer is over
+    /// a node that is not shown.
     pub fn new<C: HasDocument>(state: &InteractionState, doc: &C::Document) -> Self {
         let live = |id: &NodeId| doc.contains(*id);
         let focus = state.focused_node_in::<C>(doc);
         Self {
-            hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(live)),
+            hovered: ancestors_and_self::<C>(doc, state.hover_leaf.filter(|&id| is_connected::<C>(doc, id))),
             focus,
             focus_visible: focus.is_some() && state.focus_visible,
             focus_within: ancestors_and_self::<C>(doc, focus),

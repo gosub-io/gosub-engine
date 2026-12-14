@@ -5,7 +5,7 @@ use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::parent_node;
-use crate::realm::{self, change, class_list, read, wrap, wrap_opt, write};
+use crate::realm::{self, change, class_list, read, read_matching, throw_dom_error, wrap, wrap_opt, write};
 
 pub struct Element;
 
@@ -197,6 +197,33 @@ impl Element {
     }
 
     #[operation]
+    fn matches<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, selectors: DomString) -> JsResult<bool> {
+        matches::<R>(s, this, &selectors)
+    }
+
+    /// The legacy name of `matches`.
+    #[operation]
+    fn webkit_matches_selector<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<bool> {
+        matches::<R>(s, this, &selectors)
+    }
+
+    #[operation]
+    fn closest<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        selectors: DomString,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        let selectors = selectors.to_string_lossy();
+        let found = read_matching::<R, _>(s, |doc, state| doc.closest(state, this.id(), &selectors))?;
+        let found = found.map_err(|error| throw_dom_error::<R>(s, error))?;
+        wrap_opt::<R>(s, found)
+    }
+
+    #[operation]
     fn get_elements_by_tag_name<'s, R: Runtime>(
         this: &NodeData<R>,
         s: &mut R::Scope<'s>,
@@ -232,6 +259,14 @@ impl HTMLTemplateElement {
         let contents = read::<R, _>(s, |doc| doc.template_contents(this.id()))?;
         wrap_opt::<R>(s, contents)
     }
+}
+
+/// `matches(selectors)`, for it and `webkitMatchesSelector`. A lone surrogate in `selectors`
+/// is read as U+FFFD.
+fn matches<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, selectors: &DomString) -> JsResult<bool> {
+    let selectors = selectors.to_string_lossy();
+    let matched = read_matching::<R, _>(s, |doc, state| doc.matches(state, this.id(), &selectors))?;
+    matched.map_err(|error| throw_dom_error::<R>(s, error))
 }
 
 fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str) -> JsResult<DomString> {

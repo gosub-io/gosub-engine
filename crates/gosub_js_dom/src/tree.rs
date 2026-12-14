@@ -15,6 +15,7 @@ use gosub_html5::document::token_list;
 use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
+use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
 use gosub_shared::byte_stream::Location;
 use gosub_shared::dom_string::DomString;
@@ -92,10 +93,25 @@ pub trait DomTree {
     /// "toggleAttribute": whether the attribute is there afterwards.
     fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError>;
     /// The elements below `root` that match `selectors`, in tree order (DOM 4.2.6); a
-    /// `SyntaxError` for a string that is not a selector list.
-    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError>;
+    /// `SyntaxError` for a string that is not a selector list. `:hover`, `:focus` and the
+    /// user's `:checked` are read from `state`.
+    fn query_selector_all(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Vec<NodeId>, MutationError>;
     /// The first of those, without looking for the rest.
-    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError>;
+    fn query_selector(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Option<NodeId>, MutationError>;
+    /// Whether element `id` matches `selectors`, with itself as `:scope` (DOM 4.9).
+    fn matches(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<bool, MutationError>;
+    /// The first of element `id` and its ancestor elements that matches `selectors` (DOM 4.9).
+    fn closest(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError>;
     /// The elements `collection` holds under `root`, in tree order.
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId>;
     /// The first of `elements` with id, or HTML name, `key`.
@@ -464,12 +480,30 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         token_list::replace::<C>(self, id, attribute, old, new)
     }
 
-    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
-        query::query_selector_all::<C>(self, root, selectors)
+    fn query_selector_all(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Vec<NodeId>, MutationError> {
+        query::query_selector_all::<C>(self, state, root, selectors)
     }
 
-    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
-        query::query_selector::<C>(self, root, selectors)
+    fn query_selector(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Option<NodeId>, MutationError> {
+        query::query_selector::<C>(self, state, root, selectors)
+    }
+
+    fn matches(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<bool, MutationError> {
+        query::matches::<C>(self, state, id, selectors)
+    }
+
+    fn closest(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
+        query::closest::<C>(self, state, id, selectors)
     }
 
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {

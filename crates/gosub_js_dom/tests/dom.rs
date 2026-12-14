@@ -16,11 +16,12 @@ use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
+use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
 use gosub_js::{Caught, DomString, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
 use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
-use gosub_js_dom::DocHandle;
+use gosub_js_dom::{DocHandle, InteractionHandle};
 use gosub_js_v8::V8;
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
@@ -649,11 +650,27 @@ impl gosub_js_dom::DomTree for Counting {
     fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError> {
         self.inner_mut().toggle_attribute(id, name, force)
     }
-    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
-        self.inner().query_selector_all(root, selectors)
+    fn query_selector_all(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Vec<NodeId>, MutationError> {
+        self.inner().query_selector_all(state, root, selectors)
     }
-    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
-        self.inner().query_selector(root, selectors)
+    fn query_selector(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Option<NodeId>, MutationError> {
+        self.inner().query_selector(state, root, selectors)
+    }
+    fn matches(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<bool, MutationError> {
+        self.inner().matches(state, id, selectors)
+    }
+    fn closest(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
+        self.inner().closest(state, id, selectors)
     }
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {
         self.walks.set(self.walks.get() + 1);
@@ -2668,6 +2685,288 @@ fn an_index_loop_over_a_token_list_is_linear() {
     );
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+const FORM_PAGE: &str = "<!DOCTYPE html><body id=b><form id=f><input id=i><input id=c type=checkbox>\
+    <input id=d type=checkbox checked><select id=s><option id=o1 selected><option id=o2></select>\
+    </form><p id=p></p></body>";
+
+/// Each script is true on a realm with `html` as its document and the state `make` gives
+/// lent to it.
+fn check_lent(html: &str, make: impl FnOnce(&DocumentImpl<Config>) -> InteractionState, scripts: &[&str]) {
+    let doc = parse_impl(html);
+    let state: InteractionHandle = Rc::new(RefCell::new(make(&doc.borrow())));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, state)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        for script in scripts {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+        }
+    });
+}
+
+fn named(doc: &DocumentImpl<Config>, id: &str) -> NodeId {
+    doc.node_by_named_id(id).unwrap_or_else(|| panic!("no #{id}"))
+}
+
+/// The pointer over `#i`, which has focus; `#c` checked and `#d` unchecked by the user, `#o2`
+/// picked.
+fn used(doc: &DocumentImpl<Config>) -> InteractionState {
+    let mut state = InteractionState {
+        hover_leaf: Some(named(doc, "i")),
+        focus: Some(named(doc, "i")),
+        ..InteractionState::default()
+    };
+    state.set_checked(named(doc, "c"), Some(true));
+    state.set_checked(named(doc, "d"), Some(false));
+    state.set_selected(named(doc, "s"), Some(named(doc, "o2")));
+    state
+}
+
+#[test]
+fn query_selector_reads_hover_focus_and_checked_from_the_lent_state() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ' b f i'"),
+            "document.querySelector(':hover') === document.documentElement",
+            "document.querySelector(':focus').id === 'i'",
+            "document.querySelector(':focus-visible') === null",
+            &format!("({IDS})(document.querySelectorAll(':focus-within')) === ' b f i'"),
+            &format!("({IDS})(document.querySelectorAll(':checked')) === 'c o2'"),
+            "document.querySelector(':active') === null",
+            &format!("({IDS})(document.getElementById('f').querySelectorAll(':hover')) === 'i'"),
+            "document.body.querySelector('p:hover') === null",
+        ],
+    );
+    check_lent(
+        FORM_PAGE,
+        |doc| InteractionState {
+            focus_visible: true,
+            ..used(doc)
+        },
+        &["document.querySelector(':focus-visible').id === 'i'"],
+    );
+}
+
+#[test]
+fn without_lent_state_only_the_markup_matches() {
+    check(
+        FORM_PAGE,
+        &[
+            "document.querySelector(':hover, :focus, :focus-within, :focus-visible, :active') === null",
+            &format!("({IDS})(document.querySelectorAll(':checked')) === 'd o1'"),
+            "!document.getElementById('i').matches(':hover')",
+        ],
+    );
+}
+
+#[test]
+fn state_naming_a_node_out_of_the_document_matches_nothing() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const i = document.getElementById('i'); i.remove(); true",
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ''"),
+            "document.querySelector(':focus, :focus-within') === null",
+            // a node out of the document is not shown, so the pointer is not over it
+            "!i.matches(':focus') && !i.matches(':hover')",
+        ],
+    );
+    // the same with the hovered node deep in a removed subtree, and back again
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const form = document.getElementById('f'); const i = document.getElementById('i'); \
+             form.remove(); true",
+            // nothing is hovered until the host hit-tests again
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ''"),
+            "form.querySelector(':hover') === null && form.querySelectorAll(':focus-within').length === 0",
+            "i.closest(':hover') === null && i.closest('form') === form && !form.matches(':hover')",
+            "document.body.appendChild(form); true",
+            "form.querySelector(':hover') === i && i.closest(':hover') === i && form.matches(':hover')",
+        ],
+    );
+}
+
+#[test]
+fn a_second_lend_replaces_the_first() {
+    let doc = parse_impl(FORM_PAGE);
+    let (i, p) = (named(&doc.borrow(), "i"), named(&doc.borrow(), "p"));
+    let first: InteractionHandle = Rc::new(RefCell::new(InteractionState {
+        hover_leaf: Some(i),
+        ..InteractionState::default()
+    }));
+    let second: InteractionHandle = Rc::new(RefCell::new(InteractionState {
+        hover_leaf: Some(p),
+        ..InteractionState::default()
+    }));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        let lent = Rc::clone(&first);
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, lent)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        let hovered = |s: &mut <V8 as Runtime>::Scope<'_>| match s.try_catch(|s| {
+            let value = s.evaluate("String(document.querySelector('body :hover')?.id)", &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(_) => panic!("the query failed"),
+        };
+        assert_eq!(hovered(s), "f");
+        let lent = Rc::clone(&second);
+        if s.try_catch(|s| gosub_js_dom::lend_interaction::<V8>(s, lent)).is_err() {
+            panic!("the second lend failed");
+        }
+        assert_eq!(hovered(s), "p");
+        // the first is no longer read, nor borrowed
+        first.borrow_mut().hover_leaf = None;
+        let held = first.borrow_mut();
+        assert_eq!(hovered(s), "p");
+        drop(held);
+    });
+}
+
+#[test]
+fn the_realm_reads_the_state_as_the_host_has_it_now() {
+    let doc = parse_impl(FORM_PAGE);
+    let state: InteractionHandle = Rc::default();
+    let (i, p) = (named(&doc.borrow(), "i"), named(&doc.borrow(), "p"));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        let lent = Rc::clone(&state);
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, lent)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        let hovered = |s: &mut <V8 as Runtime>::Scope<'_>| match s.try_catch(|s| {
+            let value = s.evaluate("String(document.querySelector('body :hover')?.id)", &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(_) => panic!("the query failed"),
+        };
+        assert_eq!(hovered(s), "undefined");
+        state.borrow_mut().hover_leaf = Some(i);
+        assert_eq!(hovered(s), "f");
+        state.borrow_mut().hover_leaf = Some(p);
+        assert_eq!(hovered(s), "p");
+
+        // a host holding the state throws rather than panics
+        let held = state.borrow_mut();
+        for script in [
+            "document.querySelector('p')",
+            "document.querySelectorAll('p')",
+            "document.body.matches('p')",
+            "document.body.closest('p')",
+        ] {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Err(Caught::Exception { message, .. }) => {
+                    assert!(
+                        message.contains("the interaction state is in use by the host"),
+                        "{script}: {message}"
+                    );
+                }
+                _ => panic!("{script} went through with the state held"),
+            }
+        }
+        drop(held);
+    });
+}
+
+#[test]
+fn matches_scopes_to_the_element_and_refuses_invalid_selectors() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const p1 = document.getElementById('p1'); const a = document.getElementById('a'); true",
+            "p1.matches('p.x') && p1.matches('div > p') && !p1.matches('span p')",
+            "a.matches(':scope') && !p1.matches(':scope > p') && !p1.matches(':root')",
+            "document.documentElement.matches(':root') && document.documentElement.matches(':scope')",
+            "p1.matches('P.X') === false && p1.matches('P.x')",
+            &format!("({THROWN})(() => p1.matches('')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p1.matches('p >')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p1.webkitMatchesSelector('[a')) === 'SyntaxError 12'"),
+            "['p', 'div p', ':scope', 'span', ':not(.x)'].every((t) => p1.webkitMatchesSelector(t) === p1.matches(t))",
+            "Element.prototype.matches !== Element.prototype.webkitMatchesSelector",
+            "!('matches' in Document.prototype) && !('closest' in DocumentFragment.prototype)",
+        ],
+    );
+}
+
+#[test]
+fn closest_walks_up_from_the_element_itself() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const p2 = document.getElementById('p2'); true",
+            "p2.closest('p') === p2 && p2.closest('.x') === p2",
+            "p2.closest('span').id === 's1' && p2.closest('div.y').id === 'a'",
+            "p2.closest('html') === document.documentElement",
+            "p2.closest('#p3, svg, table') === null",
+            "p2.closest(':scope') === p2 && p2.closest(':scope *') === null",
+            "p2.closest('div:has(:scope)').id === 'a'",
+            &format!("({THROWN})(() => p2.closest('p,')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p2.closest('')) === 'SyntaxError 12'"),
+        ],
+    );
+}
+
+#[test]
+fn matches_and_closest_work_on_a_detached_element() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const div = document.createElement('div'); div.className = 'out'; \
+             const p = div.appendChild(document.createElement('p')); true",
+            "p.matches('.out > p') && p.matches('div p') && !p.matches('body p')",
+            "p.closest('.out') === div && p.closest('body') === null",
+            "!div.matches(':root') && div.closest(':scope') === div",
+            "const gone = document.getElementById('s1'); gone.remove(); true",
+            "gone.firstChild.closest('span') === gone && gone.firstChild.closest('div') === null",
+            "!gone.firstChild.matches('#a p')",
+        ],
+    );
+}
+
+#[test]
+fn matches_and_closest_read_the_lent_state() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const i = document.getElementById('i'); true",
+            "i.matches(':hover:focus') && i.webkitMatchesSelector(':focus') && !i.matches(':active')",
+            "i.closest('form:focus-within').id === 'f' && i.closest(':hover') === i",
+            "document.getElementById('c').matches(':checked') && !document.getElementById('d').matches(':checked')",
+            "document.getElementById('o2').closest(':checked').id === 'o2' && document.getElementById('o1').closest(':checked') === null",
+            "document.getElementById('p').closest(':hover') === document.body",
+        ],
+    );
 }
 
 const TEMPLATE: &str = "<body><template id=t><p id=in>inside</p></template><div id=d></div></body>";
