@@ -9,7 +9,9 @@ use gosub_html5::parser::Html5Parser;
 use gosub_interface::css3::CssSystem;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::QuirksMode;
-use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
+use gosub_interface::script::{
+    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+};
 use gosub_shared::byte_stream::{ByteStream, Confidence, Encoding};
 use gosub_sonar::ReferrerPolicy;
 use once_cell::sync::Lazy;
@@ -84,21 +86,32 @@ struct UntilCancelled {
 }
 
 impl ScriptHost for UntilCancelled {
-    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+    fn execute_with(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
         if self.cancel.is_cancelled() {
             return Err(ScriptError::new(
                 ScriptErrorKind::Unavailable,
                 "the navigation was cancelled",
             ));
         }
-        self.host.execute(source, origin)
+        self.host.execute_with(source, origin, lent)
     }
 
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+    fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        self.host.microtask_checkpoint()
+        self.host.microtask_checkpoint_with(lent)
+    }
+
+    fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        if !self.cancel.is_cancelled() {
+            self.host.document_readiness(readiness, lent);
+        }
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -736,11 +749,16 @@ mod tests {
 
         struct Counting(std::sync::Arc<AtomicUsize>);
         impl ScriptHost for Counting {
-            fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+            fn execute_with(
+                &mut self,
+                _source: &str,
+                _origin: &ScriptOrigin,
+                _lent: Lent<'_>,
+            ) -> Result<ScriptValue, ScriptError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(ScriptValue::Undefined)
             }
-            fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+            fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -1097,11 +1115,16 @@ mod tests {
 
         struct Recording(Seen);
         impl ScriptHost for Recording {
-            fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+            fn execute_with(
+                &mut self,
+                _source: &str,
+                _origin: &ScriptOrigin,
+                _lent: Lent<'_>,
+            ) -> Result<ScriptValue, ScriptError> {
                 note(&self.0, "script");
                 Ok(ScriptValue::Undefined)
             }
-            fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+            fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
                 Ok(())
             }
             fn terminator(&self) -> ScriptTerminator {

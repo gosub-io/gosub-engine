@@ -2317,6 +2317,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
             heap_bytes: self.zone_context.config_store.get_uint("scripting.heap_limit_bytes"),
             single_threaded: false,
         };
+        let navigator = script::Navigator::new(
+            crate::net::FetcherSettings::from_config(&self.zone_context.config_store).user_agent,
+            self.services.accept_language.as_deref(),
+        );
         let tab_id = self.tab_id;
         let event_tx = self.zone_context.event_tx.clone();
         // the thread keeps this at the URL of the script that is running
@@ -2337,7 +2341,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
 
         Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host(limits, console)),
+            Box::new(move || script::page_host::<C>(limits, &navigator, console)),
             origin,
         ))
     }

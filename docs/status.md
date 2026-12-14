@@ -234,12 +234,13 @@ each other's renders. Tiles cross the process boundary as CPU pixels.
 ## JavaScript
 
 **First slice wired.** With the cargo feature `js`, page scripts and
-`TabCommand::ExecuteScript` run in V8, with `console` and no DOM (see
-[javascript.md](javascript.md)). The crates: `gosub_js` (the engine-neutral traits),
+`TabCommand::ExecuteScript` run in V8, with `console`, `document` (lent per call; read only
+after the first render), `navigator`, `performance`, `queueMicrotask` and timers that never
+fire (see [javascript.md](javascript.md)). The crates: `gosub_js` (the engine-neutral traits),
 `gosub_js_macros` (binding macros), `gosub_js_v8` (V8), `gosub_js_host` (the page's host and
-its thread), `gosub_js_api` (console, fetch headers, URL, storage, events, text encoding,
-base64, DOMException; only `console` is bound), and `gosub_web_platform` (event loop,
-timers, listeners; not used).
+its thread), `gosub_js_dom` (the DOM bindings), `gosub_js_api` (console, fetch headers, URL,
+storage, events, text encoding, base64, DOMException, timers, navigator, performance), and
+`gosub_web_platform` (event loop, timers, listeners; not used).
 
 The WPT harness runs on QuickJS rather than V8.
 `gosub_js_rquickjs_dom` binds the DOM to QuickJS through `rquickjs` so that web-platform-tests

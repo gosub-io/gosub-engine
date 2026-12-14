@@ -10,12 +10,18 @@ description = "The page script host: a ScriptHost generic over a gosub_js runtim
 gosub_interface = { version = "0.1.2", registry = "gosub", path = "../gosub_interface" }
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
 gosub_js_api = { version = "0.1.1", registry = "gosub", path = "../gosub_js_api" }
+gosub_js_dom = { version = "0.1.0", registry = "gosub", path = "../gosub_js_dom" }
+log = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 # path only, as in gosub_js_macros: a neutral crate is tested on the one engine there is
 gosub_js_v8 = { path = "../gosub_js_v8" }
+# a document to lend
+gosub_css3 = { path = "../gosub_css3" }
+gosub_html5 = { path = "../gosub_html5" }
+gosub_shared = { path = "../gosub_shared" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

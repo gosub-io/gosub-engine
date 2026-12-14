@@ -3777,3 +3777,36 @@ fn document_location_is_null_without_a_location() {
         "null"
     );
 }
+
+#[test]
+fn setting_the_title_changes_the_title_element() {
+    check(
+        "<!DOCTYPE html><html><head><title>old</title></head><body></body></html>",
+        &[
+            "document.title = '  new \\t title '; document.title === 'new title'",
+            "document.querySelectorAll('title').length === 1 \
+             && document.querySelector('title').textContent === '  new \\t title '",
+        ],
+    );
+    // no title yet: a new one at the end of head
+    check(
+        "<!DOCTYPE html><html><head><meta charset=utf-8></head><body></body></html>",
+        &[
+            "document.title = 'made'; document.title === 'made'",
+            "document.head.lastChild.localName === 'title' && document.head.lastChild.textContent === 'made'",
+        ],
+    );
+}
+
+#[test]
+fn the_title_keeps_its_code_units() {
+    check(
+        "<!DOCTYPE html><html><head><title>old</title></head><body></body></html>",
+        &[
+            "document.title = ' \\uD800  x\\uDC00 '; document.title === '\\uD800 x\\uDC00'",
+            // a pair split over two text nodes is one character again
+            "const t = document.querySelector('title'); t.textContent = '\\uD83D'; \
+             t.appendChild(document.createTextNode('\\uDE00')); document.title === '\\uD83D\\uDE00'",
+        ],
+    );
+}

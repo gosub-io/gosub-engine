@@ -1,13 +1,16 @@
 //! `Document` (DOM 4.5, with HTML 3.1's additions) and `DocumentFragment` (DOM 4.7).
 
 use gosub_html5::document::mutation::MutationError;
+use gosub_interface::script::DocumentReadiness;
 use gosub_js::{DomString, JsResult, Runtime, Scope};
 use gosub_js_api::location::Location;
 use gosub_js_macros::interface;
+use gosub_shared::node::NodeId;
 
 use crate::node::{Node, NodeData};
 use crate::parent_node;
-use crate::realm::{self, change, held, node_of, read, wrap, wrap_opt, write};
+use crate::realm::{self, change, held, node_of, read, settle, wrap, wrap_opt, write};
+use crate::tree::DomTree;
 
 pub struct Document;
 
@@ -98,6 +101,73 @@ impl Document {
     fn body<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let body = read::<R, _>(s, |doc| doc.body(this.id()))?;
         wrap_opt::<R>(s, body)
+    }
+
+    /// The text of the first `title` element in the document, with ASCII whitespace stripped
+    /// and collapsed (HTML 3.1.3). An SVG document's title is not looked for.
+    #[attribute]
+    fn title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        read::<R, _>(s, |doc| {
+            let Some(title) = title_element(doc, this.id()) else {
+                return DomString::default();
+            };
+            let text = DomString::concat(doc.children(title).iter().filter_map(|&child| doc.text(child)));
+            DomString::join(&text.split_ascii_whitespace().collect::<Vec<_>>(), " ")
+        })
+    }
+
+    /// Replaces the children of the first `title` element with the text, or puts a new
+    /// `title` with it at the end of `head` when there is none (HTML 3.1.3). Without either
+    /// nothing changes. An SVG document element is not handled.
+    fn set_title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        let document = this.id();
+        held::<R>(s, document)?;
+        let former = change::<R, _>(s, |doc| {
+            let title = match title_element(doc, document) {
+                Some(title) => title,
+                None => {
+                    let Some(head) = doc.head(document) else {
+                        return Ok(Vec::new());
+                    };
+                    let title = doc.create_html_element(document, "title")?;
+                    doc.pre_insert(title, head, None)?;
+                    title
+                }
+            };
+            let former = doc.children(title).to_vec();
+            doc.replace_all_with_text(title, value);
+            Ok(former)
+        })?;
+        settle::<R>(s, &former)
+    }
+
+    /// The document's cookies as a script sees them (HTML 3.1.6). The cookie jar does not
+    /// reach the realm yet, so this is what a cookie-averse document gives: the empty string,
+    /// and a set that does nothing.
+    #[attribute]
+    fn cookie<R: Runtime>(_this: &NodeData<R>) -> String {
+        String::new()
+    }
+
+    fn set_cookie<R: Runtime>(_this: &NodeData<R>, _value: DomString) {}
+
+    /// "loading" while the realm's document is parsed, "interactive" once it is and
+    /// "complete" after its deferred scripts ran (HTML 3.1.1). Any other document is
+    /// "complete".
+    #[attribute(readonly)]
+    fn ready_state<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let root = read::<R, _>(s, |doc| doc.root())?;
+        let readiness = if this.id() == root {
+            realm::readiness::<R>(s)?
+        } else {
+            DocumentReadiness::Complete
+        };
+        Ok(match readiness {
+            DocumentReadiness::Loading => "loading",
+            DocumentReadiness::Interactive => "interactive",
+            DocumentReadiness::Complete => "complete",
+        }
+        .to_owned())
     }
 
     /// The window's `location` for the realm's document (HTML 7.2.4), null for any other
@@ -283,4 +353,17 @@ impl DocumentFragment {
     ) -> JsResult<R::Object<'s>> {
         parent_node::query_selector_all::<R>(s, this.id(), &selectors)
     }
+}
+
+/// The first HTML `title` element in tree order under `document`.
+fn title_element(doc: &dyn DomTree, document: NodeId) -> Option<NodeId> {
+    let mut stack = doc.children(document).to_vec();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if doc.is_html_named(node, "title") {
+            return Some(node);
+        }
+        stack.extend(doc.children(node).iter().rev());
+    }
+    None
 }

@@ -7,7 +7,7 @@ use super::document::{DocumentState, Frame, PageFacts};
 use super::BrowsingContext;
 use crate::engine::script::ScriptThread;
 use crate::html::RenderConfiguration;
-use gosub_interface::script::ScriptError;
+use gosub_interface::script::{Lent, ScriptError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -95,6 +95,14 @@ impl<C: RenderConfiguration> PageThread<C> {
         if let Err(error) = queued {
             return Err((error, moving.lock().take()));
         }
+        // a script sent to the thread (ExecuteScript) runs on the document half the thread
+        // holds, whichever install put it there
+        thread.lend_with(Box::new(move |slot, run| {
+            match slot.as_mut().and_then(|kept| kept.downcast_mut::<Resident<C>>()) {
+                Some(resident) => resident.page.lend_to_scripts(run),
+                None => run(Lent::default()),
+            }
+        }));
         Ok(Self {
             thread,
             install,
@@ -283,11 +291,16 @@ mod tests {
         page_gone_first: Arc<parking_lot::Mutex<Option<bool>>>,
     }
     impl ScriptHost for Recording {
-        fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+        fn execute_with(
+            &mut self,
+            _source: &str,
+            _origin: &ScriptOrigin,
+            _lent: Lent<'_>,
+        ) -> Result<ScriptValue, ScriptError> {
             note(&self.seen, "script");
             Ok(ScriptValue::Undefined)
         }
-        fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
             Ok(())
         }
         fn terminator(&self) -> ScriptTerminator {

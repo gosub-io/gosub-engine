@@ -13,6 +13,7 @@ gosub_html5, gosub_engine
    v
 gosub_js_host            the page's host and its thread, generic over the runtime
    |  gosub_js::Runtime                     the engine-neutral traits
+   +--> gosub_js_dom     the DOM bindings: document, nodes, elements, events
    +--> gosub_js_api     Web APIs in plain Rust (console, ...), bound with gosub_js_macros
    v
 gosub_js_v8              gosub_js on V8; the only crate that uses V8
@@ -39,16 +40,27 @@ workspace default is `forbid`): it's an FFI binding layer around V8's C++ API.
 ## `gosub_js_host` — the page's host
 
 `JsHost<R>` implements `ScriptHost` on a `gosub_js` runtime: one realm per page, jitless,
-with the page's heap limit, and `console` on its global object. `ScriptThread` is the
+with the page's heap limit, and on its global object `console`, `DOMException`,
+`navigator`, `performance`, `queueMicrotask`, the timers and, once the page lends its
+document, `document` and `window` (see [The document](#the-document)). `ScriptThread` is the
 thread a page's host runs on, with the time limit of each script. The engine picks the
 runtime (`JsHost<gosub_js_v8::V8>`); this crate names no engine.
 
+## `gosub_js_dom` - the DOM bindings
+
+`document`, `Node`, `Element`, `Text`, `Event` and the rest of the DOM a page script
+reaches, bound with `gosub_js_macros` over a `DomTree` (the engine's `DocumentImpl`). The
+realm does not own the document: its owner lends it per call (`Lending`), see
+[The document](#the-document).
+
 ## `gosub_js_api` — the Web APIs
 
-The Rust implementations of the APIs page scripts would call. Currently that is exactly
-one: a near-complete spec `console` (`log`/`info`/`warn`/`error`/`debug`, `assert`,
-`table`, `group`/`groupCollapsed`/`groupEnd`, `count`, `time`/`timeLog`/`timeEnd`, `dir`,
-`trace`, …) writing through a pluggable `Printer`, bound with `gosub_js_macros`.
+The Rust implementations of the APIs page scripts call: a near-complete spec `console`
+(`log`/`info`/`warn`/`error`/`debug`, `assert`, `table`, `group`/`groupCollapsed`/`groupEnd`,
+`count`, `time`/`timeLog`/`timeEnd`, `dir`, `trace`, ...) writing through a pluggable
+`Printer`, `DOMException`, the timers, and `navigator`, `performance` and `queueMicrotask`
+(`window.rs`), all bound with `gosub_js_macros`. Fetch headers, URL, location, storage and
+text encoding are there too, but not on a page's global yet.
 
 ## `gosub_web_platform` — the runtime host
 
@@ -158,8 +170,35 @@ answered `EACCES` (V8 and libc have fallbacks); the time zone is settled before 
 lockdown (`gosub_sandbox::prime_time_zone`); `RLIMIT_AS` is 64 GiB, for the address space
 V8 reserves and never commits. No executable memory, no threads.
 
-Not there yet: modules, `integrity`, the MIME type check on a fetched script, and every
-DOM binding - there is no `document`.
+Not there yet: modules, `integrity`, the MIME type check on a fetched script.
+
+### The document
+
+The page owns its document; the script realm borrows it. Every call into the host
+(`ScriptHost::execute_with`, `microtask_checkpoint_with`, `document_readiness`) carries a
+`Lent`: the document, to change (`LentDocument::Mut`) or only to read
+(`LentDocument::Shared`), and the page's interaction state (hover, focus) for selectors such
+as `:focus`. Between calls the realm has nothing: a script that reaches the document then
+(a promise job run with nothing lent) gets an `Error`, "the document is in use by the host".
+The realm gets `document` at the first call that lends the document to change, and claims
+it.
+
+- While the page is parsed, the parser lends the document as parsed so far to each
+  script. It pins the nodes it still holds (the open elements, the active formatting
+  elements, the head and form pointers) for the call, so a script that removes one does not
+  get it freed under the parser.
+- `document.readyState` is "loading" during the parse, "interactive" before the deferred
+  scripts run and "complete" after; the parser tells the host each step
+  (`document_readiness`), with the document lent.
+- `ExecuteScript` on the tab's script thread lends the document to change while the page
+  holds the only reference to it, that is before its first render. After that the renderer
+  shares it, and a script may read it but not change it (GOS-787). After a script changed
+  the document the page drops interaction state and a hover target for nodes that are gone.
+- In a renderer process `ExecuteScript` lends nothing yet.
+- Setting `document.title` does nothing.
+- `document.cookie` is empty and setting it does nothing: the cookie jar does not reach the
+  realm yet.
+- Timers can be set and cleared, but no callback runs: there is no event loop (GOS-790).
 
 ## What wiring it up would take
 
@@ -168,14 +207,16 @@ The intended flow: the parser encounters `<script>` → the tab's `WebEventLoop`
 through `gosub_js_macros` bindings → timers and listeners keep running on the event loop between
 scripts. The missing links today, in rough order of size:
 
-1. **DOM bindings** — nothing exposes the document to JS; there is no `document` object.
-   This is the big one (and where `gosub_js_macros` earns its keep).
+1. **DOM bindings** - `gosub_js_dom` gives page scripts `document` while the page is
+   parsed (see [The document](#the-document)); changes made after the first render do not
+   reach the screen yet.
 2. **Engine integration** - with `js` the engine runs a page's scripts (see
    [Scripts in a tab](#scripts-in-a-tab)), but no `WebEventLoop` runs beside them, so
    there are no timers or event listeners yet.
    `document.write`-style parse reentrancy is unwired (see [html5.md](html5.md)).
-3. **API surface** — `console` is the only API bound from `gosub_js_api`; `fetch`, DOM events,
-   and the rest of the platform follow the same pattern once bindings exist.
+3. **API surface** - `console`, `navigator`, `performance`, `queueMicrotask` and the timers
+   are on the global; `fetch`, `location`, storage and the rest of the platform follow the
+   same pattern.
 
 For a taste of the stack working end-to-end today, `cargo run --bin run-js <file.js>`
 runs a file on the page's host, `console` included, and prints the result — engine-free.

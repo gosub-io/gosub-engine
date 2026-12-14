@@ -697,6 +697,14 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.arena.shrink_to_fit();
     }
 
+    fn pin(&mut self, id: NodeId) {
+        DocumentImpl::pin(self, id);
+    }
+
+    fn unpin(&mut self, id: NodeId) {
+        DocumentImpl::unpin(self, id);
+    }
+
     // stylesheets
 
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet] {

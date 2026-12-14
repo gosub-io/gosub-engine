@@ -98,7 +98,7 @@ The transport between the broker and its children: byte channels, length-framed 
 
 ## JavaScript
 
-See [`javascript.md`](javascript.md) for how these crates stack together. Note: the whole scripting stack is currently **built but not wired** — no page script is executed yet.
+See [`javascript.md`](javascript.md) for how these crates stack together. With the cargo feature `js` the engine runs a page's scripts in V8; there is no event loop yet.
 
 ### gosub_js_v8
 
@@ -108,9 +108,13 @@ Rust bindings to the V8 JavaScript engine.
 
 The page script host: a `ScriptHost` generic over a `gosub_js` runtime, with `console` on its global object, and the thread a page's scripts run on. Names no script engine; the engine picks `gosub_js_v8`.
 
+### gosub_js_dom
+
+The DOM bindings page scripts see: `document`, nodes, elements, events, selectors and styles, over the engine's document, which its owner lends the realm per call.
+
 ### gosub_js_api
 
-Implementations of browser Web APIs (console, fetch, DOM, etc.) that are callable from JavaScript inside the engine.
+Implementations of browser Web APIs (console, timers, navigator, performance, fetch headers, URL, ...) that are callable from JavaScript inside the engine.
 
 ### gosub_js_rquickjs_dom
 
@@ -163,6 +167,7 @@ flowchart TD
     engine("gosub_engine ★")
     v8("gosub_js_v8")
     jshost("gosub_js_host")
+    jsdom("gosub_js_dom")
     jsapi("gosub_js_api")
     webplatform("gosub_web_platform")
     ipc("gosub_ipc")
@@ -207,6 +212,9 @@ flowchart TD
     shared --> jsapi
     interface --> jshost
     jsapi --> jshost
+    jsapi --> jsdom
+    html5 --> jsdom
+    jsdom --> jshost
     jshost --> engine
     v8 --> engine
     interface --> webplatform

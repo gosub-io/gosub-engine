@@ -23,7 +23,7 @@ use gosub_interface::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 
 use gosub_interface::html5::ParserOptions;
 use gosub_interface::node::QuirksMode;
-use gosub_interface::script::ScriptHost;
+use gosub_interface::script::{DocumentReadiness, ScriptHost};
 use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::{self, Timer};
@@ -455,7 +455,9 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             .saturating_sub(parser.script_us);
         timing::record(gosub_shared::timing::Timing::DecodeHtml, parse_us, Some(context));
 
+        parser.document_readiness(DocumentReadiness::Interactive);
         parser.run_deferred_scripts();
+        parser.document_readiness(DocumentReadiness::Complete);
         parser.document.shrink_to_fit();
 
         ret

@@ -18,17 +18,54 @@ pub(crate) use gosub_js_host::{unavailable, ConsoleSink, ErrorSink, ScriptLimits
 #[cfg(test)]
 pub(crate) mod test_gate;
 
-/// The engine's script host, or why there is none.
+/// The engine's script host for a page whose document is `C`'s, or why there is none. The
+/// document reaches the scripts lent per call.
 #[cfg(feature = "js")]
-pub(crate) fn page_host(limits: ScriptLimits, console: ConsoleSink) -> Result<Box<dyn ScriptHost>, ScriptError> {
-    Ok(Box::new(gosub_js_host::JsHost::<gosub_js_v8::V8>::new(
-        limits, console,
-    )?))
+pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
+    limits: ScriptLimits,
+    navigator: &Navigator,
+    console: ConsoleSink,
+) -> Result<Box<dyn ScriptHost>, ScriptError> {
+    // what the owner of a document lent to be changed holds in its place meanwhile
+    let stand_in = gosub_html5::document::builder::DocumentBuilderImpl::new_document::<C>(None);
+    let host = gosub_js_host::JsHost::<gosub_js_v8::V8>::new(limits, console)?
+        .navigator(&navigator.user_agent, &navigator.language)?
+        .lends(gosub_js_host::Lending::new(stand_in));
+    Ok(Box::new(host))
 }
 
 #[cfg(not(feature = "js"))]
-pub(crate) fn page_host(_limits: ScriptLimits, _console: ConsoleSink) -> Result<Box<dyn ScriptHost>, ScriptError> {
+#[allow(clippy::extra_unused_type_parameters)] // the same call as with `js`
+pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
+    _limits: ScriptLimits,
+    _navigator: &Navigator,
+    _console: ConsoleSink,
+) -> Result<Box<dyn ScriptHost>, ScriptError> {
     Err(unavailable("this build has no JavaScript engine (cargo feature `js`)"))
+}
+
+/// What `navigator` tells a page's scripts.
+#[cfg_attr(not(feature = "js"), allow(dead_code))] // nothing reads it without an engine
+#[derive(Clone, Debug)]
+pub(crate) struct Navigator {
+    pub user_agent: String,
+    /// A language tag, such as `en-US`.
+    pub language: String,
+}
+
+impl Navigator {
+    /// The `User-Agent` the page was fetched with, and the first language of its
+    /// `Accept-Language`; `en-US` when it names none.
+    pub(crate) fn new(user_agent: String, accept_language: Option<&str>) -> Self {
+        let language = accept_language
+            .and_then(|langs| langs.split(',').next())
+            .and_then(|lang| lang.split(';').next())
+            .map(str::trim)
+            .filter(|lang| !lang.is_empty() && *lang != "*")
+            .unwrap_or("en-US")
+            .to_owned();
+        Self { user_agent, language }
+    }
 }
 
 /// A page's console line in the engine's own log.
@@ -118,14 +155,25 @@ mod tests {
         assert_eq!(to_json(ScriptValue::Json(r#"{"a":[1]}"#.to_owned())), json!({"a": [1]}));
     }
 
+    #[test]
+    fn navigator_language_is_the_first_accepted_language() {
+        let language = |accept: Option<&str>| Navigator::new(String::new(), accept).language;
+        assert_eq!(language(Some("nl-NL,nl;q=0.9,en;q=0.8")), "nl-NL");
+        assert_eq!(language(Some(" fr-CH ;q=1, fr")), "fr-CH");
+        assert_eq!(language(Some("*")), "en-US");
+        assert_eq!(language(Some("")), "en-US");
+        assert_eq!(language(None), "en-US");
+    }
+
     #[cfg(not(feature = "js"))]
     #[test]
     fn a_build_without_js_has_no_host() {
-        let error = page_host(
+        let error = page_host::<crate::html::DefaultRenderConfig>(
             ScriptLimits {
                 heap_bytes: 1 << 20,
                 single_threaded: false,
             },
+            &Navigator::new(String::new(), None),
             Arc::new(|_, _| {}),
         )
         .err()

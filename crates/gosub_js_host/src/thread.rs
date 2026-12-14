@@ -15,7 +15,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
+use gosub_interface::script::{
+    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
@@ -38,6 +40,9 @@ pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
 pub type Slot = Option<Box<dyn std::any::Any>>;
 /// Work on what the page keeps on its script thread, run there in turn with its scripts.
 pub type Task = Box<dyn FnOnce(&mut Slot) + Send>;
+/// Lends a script that is not the parse's what the page keeps on its script thread: calls the
+/// runner it is given once, with the page's document and interaction state, or with nothing.
+pub type Lender = Box<dyn Fn(&mut Slot, &mut dyn FnMut(Lent<'_>)) + Send>;
 
 /// A script that could not be run, and why.
 pub fn unavailable(why: &str) -> ScriptError {
@@ -83,8 +88,12 @@ struct Shared {
     /// URL of the script that is running, or ran last.
     origin: Arc<Mutex<String>>,
     next_id: std::sync::atomic::AtomicU64,
-    /// Makes the host, on the thread, for the first script. Taken then.
+    /// Makes the host, on the thread, for the first script or the parse's first readiness
+    /// step (the realm claims the document then). Taken then.
     make: Mutex<Option<HostFactory>>,
+    /// A lender set since the last script, which the thread takes for it: nothing is lent
+    /// without one.
+    lender: Mutex<Option<Lender>>,
 }
 
 impl Shared {
@@ -137,7 +146,8 @@ enum Queue {
 }
 
 /// The script thread of one page: it parses the page's document and runs its scripts and
-/// tasks. It starts with the first work queued, makes the host for the first script, and stays
+/// tasks. It starts with the first work queued, makes the host for the first script
+/// (or when a parse with scripting on is done), and stays
 /// for as long as the page: a script after the parse runs where the parse did. Dropping this
 /// ends the thread once the work queued before has run: queued scripts still run and get
 /// their reply, queued tasks still run.
@@ -158,8 +168,15 @@ impl ScriptThread {
                 origin,
                 next_id: std::sync::atomic::AtomicU64::new(1),
                 make: Mutex::new(Some(make)),
+                lender: Mutex::new(None),
             }),
         }
+    }
+
+    /// Lends the scripts queued with [`submit`](Self::submit) from here on what `lender` finds
+    /// in the page's [`Slot`].
+    pub fn lend_with(&self, lender: Lender) {
+        *self.shared.lender.lock() = Some(lender);
     }
 
     /// Queues a script and returns its id. Scripts run in the order they are queued, and
@@ -284,7 +301,7 @@ impl ScriptThread {
     }
 }
 
-/// The page's host, made for the first script.
+/// The page's host, made for the first script or the parse's first readiness step.
 struct Host {
     made: Option<Result<Box<dyn ScriptHost>, ScriptError>>,
 }
@@ -307,12 +324,36 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     // Declared after the host, so dropped before it: what the page keeps may hold values of the
     // host's engine, which have to go before the engine does.
     let mut slot: Slot = None;
+    // taken out of `shared`, so that setting one does not wait for a script that runs
+    let mut lender: Option<Lender> = None;
 
     for work in incoming {
         match work {
             Work::Script(job) => {
+                let mut result = None;
+                let mut runner = |lent: Lent<'_>| {
+                    result = Some(run_script(
+                        &host,
+                        shared,
+                        job.id,
+                        false,
+                        &job.source,
+                        &job.origin,
+                        &|_| {},
+                        lent,
+                    ));
+                };
+                if let Some(newer) = shared.lender.lock().take() {
+                    lender = Some(newer);
+                }
+                match &lender {
+                    Some(lender) => lender(&mut slot, &mut runner),
+                    None => runner(Lent::default()),
+                }
+                // a lender that did not call the runner leaves the script unrun
+                let result =
+                    result.unwrap_or_else(|| Err(unavailable("the page did not lend the script its document")));
                 // the reply is the script's one answer
-                let result = run_script(&host, shared, job.id, false, &job.source, &job.origin, &|_| {});
                 (job.reply)(result);
             }
             Work::Parse(job) => {
@@ -330,6 +371,8 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
 
 /// Runs one script on the script thread, marked as running while it does. `report` gets
 /// each failure as it happens, see [`run`].
+// what one run needs: the host, which script, where its errors go and what it is lent
+#[allow(clippy::too_many_arguments)]
 fn run_script(
     host: &RefCell<Host>,
     shared: &Shared,
@@ -338,6 +381,7 @@ fn run_script(
     source: &str,
     origin: &ScriptOrigin,
     report: &dyn Fn(&ScriptError),
+    lent: Lent<'_>,
 ) -> ScriptResult {
     let mut host = host.borrow_mut();
     let host = host.get(shared);
@@ -354,7 +398,7 @@ fn run_script(
         by_parse,
     });
     let result = match host {
-        Ok(host) => run(host.as_mut(), source, origin, report),
+        Ok(host) => run(host.as_mut(), source, origin, report, lent),
         Err(e) => {
             report(e);
             Err(e.clone())
@@ -369,8 +413,14 @@ fn run_script(
 /// its jobs run (HTML 8.1.4.4, "run a classic script": the exception is reported, then the
 /// checkpoint), and then the ending of the jobs, so a script that threw and whose jobs were
 /// ended reports both.
-fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin, report: &dyn Fn(&ScriptError)) -> ScriptResult {
-    let result = host.execute(source, origin);
+fn run(
+    host: &mut dyn ScriptHost,
+    source: &str,
+    origin: &ScriptOrigin,
+    report: &dyn Fn(&ScriptError),
+    mut lent: Lent<'_>,
+) -> ScriptResult {
+    let result = host.execute_with(source, origin, lent.reborrow());
     if let Err(e) = &result {
         report(e);
     }
@@ -383,7 +433,7 @@ fn run(host: &mut dyn ScriptHost, source: &str, origin: &ScriptOrigin, report: &
     }
     // Only an ending (time or memory) fails the checkpoint. It is returned over the script's
     // own exception: it is how the caller learns that the script was ended.
-    if let Err(e) = host.microtask_checkpoint() {
+    if let Err(e) = host.microtask_checkpoint_with(lent) {
         report(&e);
         return Err(e);
     }
@@ -400,14 +450,29 @@ struct ParseHost {
 }
 
 impl ScriptHost for ParseHost {
-    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> ScriptResult {
+    fn execute_with(&mut self, source: &str, origin: &ScriptOrigin, lent: Lent<'_>) -> ScriptResult {
         let id = self.shared.next_id();
-        run_script(&self.host, &self.shared, id, true, source, origin, &*self.on_error)
+        run_script(
+            &self.host,
+            &self.shared,
+            id,
+            true,
+            source,
+            origin,
+            &*self.on_error,
+            lent,
+        )
     }
 
     /// Nothing to do: a script's promise jobs run right after it.
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+    fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
+            host.document_readiness(readiness, lent);
+        }
     }
 
     /// The parse's watch ends a script that runs past the limit; nothing else stops one.
@@ -443,7 +508,7 @@ mod tests {
     }
 
     impl ScriptHost for StubHost {
-        fn execute(&mut self, source: &str, _origin: &ScriptOrigin) -> ScriptResult {
+        fn execute_with(&mut self, source: &str, _origin: &ScriptOrigin, _lent: Lent<'_>) -> ScriptResult {
             // a script whose time runs out just as its JS returns: the watch's request is
             // made after it
             let (source, late) = match source.strip_suffix(" late") {
@@ -472,7 +537,7 @@ mod tests {
             result
         }
 
-        fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
             if let Some(ended) = self.ended() {
                 return Err(ended);
             }
@@ -1197,10 +1262,10 @@ mod tests {
     struct DropHost(Arc<AtomicBool>);
 
     impl ScriptHost for DropHost {
-        fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> ScriptResult {
+        fn execute_with(&mut self, _source: &str, _origin: &ScriptOrigin, _lent: Lent<'_>) -> ScriptResult {
             Ok(ScriptValue::Null)
         }
-        fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
             Ok(())
         }
         fn terminator(&self) -> ScriptTerminator {
@@ -1388,5 +1453,59 @@ mod tests {
 
         assert_eq!(done.recv_timeout(LONG), Ok(()));
         assert!(!made.load(Ordering::SeqCst));
+    }
+
+    /// [`v8_thread`] whose host takes `Doc`s lent, and lends a script what it finds in the slot:
+    /// a `Doc` there, or nothing, without calling the runner when it holds a `String`.
+    fn lending_v8_thread() -> ScriptThread {
+        use crate::host::tests::lent::{lending, to_change, Doc};
+
+        let thread = ScriptThread::new(
+            Box::new(|| {
+                let limits = crate::ScriptLimits {
+                    heap_bytes: 32 * 1024 * 1024,
+                    single_threaded: false,
+                };
+                crate::JsHost::<gosub_js_v8::V8>::new(limits, Arc::new(|_, _| {}))
+                    .map(|host| Box::new(host.lends(lending())) as Box<dyn ScriptHost>)
+            }),
+            Arc::default(),
+        );
+        thread.lend_with(Box::new(|slot, run| {
+            let Some(kept) = slot.as_mut() else {
+                return run(Lent::default());
+            };
+            if let Some(doc) = kept.downcast_mut::<Doc>() {
+                run(to_change(doc));
+            }
+        }));
+        thread
+    }
+
+    #[tokio::test]
+    async fn a_script_sent_to_the_thread_runs_on_what_the_lender_finds_in_the_slot() {
+        use crate::host::tests::lent::parse;
+
+        let thread = lending_v8_thread();
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        assert_eq!(
+            run("typeof document").await,
+            Ok(ScriptValue::String("undefined".to_owned()))
+        );
+        thread
+            .run_task(Box::new(|slot| *slot = Some(Box::new(parse("<p id=a>one</p>")))))
+            .unwrap();
+        assert_eq!(
+            run("document.getElementById('a').textContent").await,
+            Ok(ScriptValue::String("one".to_owned()))
+        );
+
+        // a lender that does not call the runner leaves the script unrun
+        thread
+            .run_task(Box::new(|slot| *slot = Some(Box::new(String::new()))))
+            .unwrap();
+        let error = run("1").await.unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Unavailable);
     }
 }

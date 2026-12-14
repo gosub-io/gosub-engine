@@ -148,7 +148,8 @@ pub fn serve<C: RenderConfiguration>(
                 let known_tiles: HashSet<u64> = known_tiles.into_iter().collect();
                 // The previous document's host goes first: one script heap per tab.
                 scripts.remove(&tab);
-                let page_scripts = script_settings.and_then(|settings| PageScripts::new(settings, &url, request_ends));
+                let page_scripts =
+                    script_settings.and_then(|settings| PageScripts::new::<C>(settings, &url, request_ends));
                 let parser = gosub_html5::parser::Html5ParserOptions {
                     scripting_enabled: script_settings.is_some(),
                     stylesheets: None,
