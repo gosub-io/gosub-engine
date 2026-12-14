@@ -380,6 +380,17 @@ fn native(
     for param in &method.params {
         match param {
             Param::Scope => call_args.push(quote! { s }),
+            // the receiver check above passed, so it is an object
+            Param::This => {
+                body.push(quote! {
+                    let ::core::option::Option::Some(this_object) = s.as_object(args.this()) else {
+                        return ::core::result::Result::Err(
+                            s.throw_error(::gosub_js::ErrorKind::TypeError, "Illegal invocation"),
+                        );
+                    };
+                });
+                call_args.push(quote! { this_object });
+            }
             Param::Js(arg) => {
                 let local = format_ident!("a{}", index);
                 let default = default_fn(f, index, interface, method, arg, cfgs, defaults);

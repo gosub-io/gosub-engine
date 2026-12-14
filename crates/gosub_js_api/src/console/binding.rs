@@ -67,6 +67,15 @@ impl ConsoleObject {
     }
 }
 
+/// Prints `message` as an error, the way an exception nobody caught is shown ("Uncaught
+/// TypeError: ..."): for the bindings the spec tells to "report the exception" and go on (an
+/// event listener, a timer callback). Nothing in a realm without a console. Runs no JS.
+pub fn report<'s, R: Runtime>(s: &mut R::Scope<'s>, message: &str) {
+    if let Some(console) = s.namespace::<ConsoleObject>() {
+        console.with(|c| c.error(&[&message], false));
+    }
+}
+
 /// `value` as %String% gives it, whatever a page made of the global `String`; empty where
 /// that throws. Only a termination is passed on.
 fn text<'s, R: Runtime>(s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<String> {

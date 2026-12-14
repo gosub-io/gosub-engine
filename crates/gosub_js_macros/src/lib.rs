@@ -125,6 +125,10 @@
 //!   `TypeError`. Static members and the constructor take none.
 //! - **Scope.** A method that needs the scope takes `s: &mut R::Scope<'s>`, anywhere after
 //!   the receiver, and is then generic over the runtime: `fn f<'s, R: Runtime>(...)`.
+//! - **Receiver object.** A regular member of an interface whose steps need the object it
+//!   was called on, not only its data (`dispatchEvent` makes it the event's target), takes
+//!   `#[this] object: R::Object<'s>`, anywhere after the receiver. It is not a JS argument.
+//!   A namespace member has none: its `this` is not looked at.
 //! - **Arguments** convert with [`FromJs`](gosub_js::FromJs), in order. A call with fewer
 //!   than the required arguments throws a `TypeError`, as WebIDL says.
 //!   - `#[optional] x: Option<T>`: `optional T x`; `None` when missing or `undefined`.

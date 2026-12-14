@@ -5,11 +5,12 @@ use std::pin::Pin;
 
 use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
-use gosub_js::{DomString, JsResult, Runtime, Scope, Traced, ValueKind};
+use gosub_js::{DomString, Embeds, JsResult, Runtime, Scope, Traced, ValueKind};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
+use crate::event::{EventTarget, EventTargetData};
 use crate::node_list::{NodeList, NodeListData};
 use crate::realm::{change, held, node_of, read, wrap, wrap_opt, write};
 use crate::tree::DomTree;
@@ -17,6 +18,7 @@ use crate::tree::DomTree;
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
 #[derive(Trace)]
 pub struct NodeData<R: Runtime> {
+    target: EventTargetData<R>,
     #[trace(skip)]
     id: NodeId,
     /// `childNodes`, which is `[SameObject]`.
@@ -26,6 +28,7 @@ pub struct NodeData<R: Runtime> {
 impl<R: Runtime> NodeData<R> {
     pub(crate) fn new(id: NodeId) -> Self {
         Self {
+            target: EventTargetData::new(),
             id,
             child_nodes: Traced::boxed(),
         }
@@ -37,10 +40,16 @@ impl<R: Runtime> NodeData<R> {
     }
 }
 
+impl<R: Runtime> Embeds<EventTargetData<R>> for NodeData<R> {
+    fn parent_data(&self) -> &EventTargetData<R> {
+        &self.target
+    }
+}
+
 pub struct Node;
 
-// interface Node : EventTarget; no events or comparison members yet
-#[interface(data = NodeData<R>)]
+// no comparison members yet
+#[interface(extends = EventTarget, data = NodeData<R>)]
 impl Node {
     #[constant]
     pub const ELEMENT_NODE: u16 = 1;

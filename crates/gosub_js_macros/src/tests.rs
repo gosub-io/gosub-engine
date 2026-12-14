@@ -386,6 +386,45 @@ fn all_errors_are_reported_at_once() {
 }
 
 #[test]
+fn the_receiver_object_is_an_object_of_a_regular_member() {
+    let out = expansion(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[this] object: R::Object<'s>, x: u32) {} }",
+    );
+    assert!(!out.contains("compile_error"), "{out}");
+    assert!(out.contains("this_object"), "{out}");
+    // the attribute is gone from the method, and the receiver object is not a JS argument
+    assert!(!out.contains("# [this]"), "{out}");
+    assert!(out.contains("at least 1 argument required"), "{out}");
+
+    fails(
+        "",
+        "impl Element { #[static_operation] fn f<'s, R: Runtime>(#[this] object: R::Object<'s>) {} }",
+        "a static member or constructor has no receiver",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[this] object: R::Value<'s>) {} }",
+        "#[this] takes the receiver as an object",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[this] a: R::Object<'s>, #[this] b: R::Object<'s>) {} }",
+        "the receiver object is taken once",
+    );
+    fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[this] #[optional] a: R::Object<'s>) {} }",
+        "the receiver object is not a JS argument",
+    );
+    namespace_fails(
+        "",
+        "impl Element { #[operation] fn f<'s, R: Runtime>(&self, #[this] object: R::Object<'s>) {} }",
+        "a namespace member has no receiver object",
+    );
+}
+
+#[test]
 fn argument_attributes_are_only_for_js_arguments() {
     fails(
         "",

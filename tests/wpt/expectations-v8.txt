@@ -37,12 +37,12 @@ HARNESS dom/events/Event-constants.html
 FILE dom/events/Event-defaultPrevented-after-dispatch.html
 FILE dom/events/Event-defaultPrevented.html
 FILE dom/events/event-disabled-dynamic.html
+HARNESS dom/events/event-disabled-dynamic.html
 FILE dom/events/Event-dispatch-bubble-canceled.html
 FILE dom/events/Event-dispatch-bubbles-false.html
-HARNESS dom/events/Event-dispatch-bubbles-false.html
 FILE dom/events/Event-dispatch-bubbles-true.html
-HARNESS dom/events/Event-dispatch-bubbles-true.html
 FILE dom/events/Event-dispatch-click.html
+HARNESS dom/events/Event-dispatch-click.html
 FILE dom/events/Event-dispatch-click.tentative.html
 FILE dom/events/Event-dispatch-detached-click.html
 HARNESS dom/events/Event-dispatch-detached-click.html
@@ -52,8 +52,13 @@ FILE dom/events/Event-dispatch-multiple-cancelBubble.html
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
 FILE dom/events/Event-dispatch-omitted-capture.html
 FILE dom/events/Event-dispatch-on-disabled-elements.html
+PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch untrusted 'click' Events at disabled HTML elements.
+PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch untrusted Events at disabled HTML elements.
+PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch CustomEvents at disabled HTML elements.
 FILE dom/events/Event-dispatch-order-at-target.html
+PASS dom/events/Event-dispatch-order-at-target.html :: Listeners are invoked in correct order (AT_TARGET phase)
 FILE dom/events/Event-dispatch-order.html
+HARNESS dom/events/Event-dispatch-order.html
 FILE dom/events/Event-dispatch-other-document.html
 FILE dom/events/Event-dispatch-propagation-stopped.html
 FILE dom/events/Event-dispatch-redispatch.html
@@ -65,18 +70,25 @@ FILE dom/events/Event-dispatch-target-moved.html
 FILE dom/events/Event-dispatch-target-removed.html
 FILE dom/events/Event-dispatch-throwing.html
 FILE dom/events/Event-dispatch-throwing-multiple-globals.html
+HARNESS dom/events/Event-dispatch-throwing-multiple-globals.html
 FILE dom/events/event-global.html
 FILE dom/events/event-global-is-still-set-when-coercing-beforeunload-result.html
 HARNESS dom/events/event-global-is-still-set-when-coercing-beforeunload-result.html
 FILE dom/events/event-global-is-still-set-when-reporting-exception-onerror.html
 HARNESS dom/events/event-global-is-still-set-when-reporting-exception-onerror.html
 FILE dom/events/event-handler-attribute-replace-preserves-passive.html
+PASS dom/events/event-handler-attribute-replace-preserves-passive.html :: Replacing a wheel event handler attribute on body via setAttribute preserves its passive flag
+PASS dom/events/event-handler-attribute-replace-preserves-passive.html :: Replacing a wheel event handler attribute on document element via setAttribute preserves its passive flag
 FILE dom/events/Event-initEvent.html
 FILE dom/events/Event-init-while-dispatching.html
+PASS dom/events/Event-init-while-dispatching.html :: Calling initCustomEvent while dispatching.
+PASS dom/events/Event-init-while-dispatching.html :: Calling initEvent while dispatching.
 FILE dom/events/EventListener-handleEvent-cross-realm.html
+HARNESS dom/events/EventListener-handleEvent-cross-realm.html
 FILE dom/events/EventListener-handleEvent.html
-PASS dom/events/EventListener-handleEvent.html :: throws if `handleEvent` is falsy and not callable
-PASS dom/events/EventListener-handleEvent.html :: throws if `handleEvent` is thruthy and not callable
+PASS dom/events/EventListener-handleEvent.html :: calls `handleEvent` method of `EventListener`
+PASS dom/events/EventListener-handleEvent.html :: performs `Get` every time event is dispatched
+PASS dom/events/EventListener-handleEvent.html :: doesn't call `handleEvent` method on callable `EventListener`
 FILE dom/events/EventListener-incumbent-global-1.sub.html
 HARNESS dom/events/EventListener-incumbent-global-1.sub.html
 FILE dom/events/EventListener-incumbent-global-2.sub.html
@@ -89,19 +101,43 @@ FILE dom/events/EventListener-incumbent-global-subsubframe.sub.html
 HARNESS dom/events/EventListener-incumbent-global-subsubframe.sub.html
 FILE dom/events/EventListener-invoke-legacy.html
 FILE dom/events/EventListenerOptions-capture.html
+PASS dom/events/EventListenerOptions-capture.html :: Capture boolean should be honored correctly
+PASS dom/events/EventListenerOptions-capture.html :: Capture option should be honored correctly
+PASS dom/events/EventListenerOptions-capture.html :: Supports capture option
+PASS dom/events/EventListenerOptions-capture.html :: Equivalence of option values
 FILE dom/events/Event-propagation.html
 HARNESS dom/events/Event-propagation.html
 FILE dom/events/Event-returnValue.html
+PASS dom/events/Event-returnValue.html :: When an event is created, returnValue should be initialized to true.
+PASS dom/events/Event-returnValue.html :: preventDefault() should not change returnValue if cancelable is false.
+PASS dom/events/Event-returnValue.html :: returnValue=false should have no effect if cancelable is false.
+PASS dom/events/Event-returnValue.html :: preventDefault() should change returnValue if cancelable is true.
+PASS dom/events/Event-returnValue.html :: returnValue should change returnValue if cancelable is true.
+PASS dom/events/Event-returnValue.html :: returnValue=true should have no effect once the canceled flag was set.
 FILE dom/events/event-src-element-nullable.html
+PASS dom/events/event-src-element-nullable.html :: Event srcElement should be nullable
 FILE dom/events/Event-stopImmediatePropagation.html
 PASS dom/events/Event-stopImmediatePropagation.html :: Event's stopImmediatePropagation
 FILE dom/events/Event-stopPropagation-cancel-bubbling.html
 FILE dom/events/Event-subclasses-constructors.html
-HARNESS dom/events/Event-subclasses-constructors.html
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (no argument)
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (undefined argument)
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (null argument)
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (empty argument)
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (argument with default values)
+PASS dom/events/Event-subclasses-constructors.html :: Event constructor (argument with non-default values)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (no argument)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (undefined argument)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (null argument)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (empty argument)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (argument with default values)
+PASS dom/events/Event-subclasses-constructors.html :: SubclassedEvent constructor (argument with non-default values)
 FILE dom/events/EventTarget-add-listener-platform-object.html
 PASS dom/events/EventTarget-add-listener-platform-object.html :: addEventListener with a platform object
 FILE dom/events/EventTarget-dispatchEvent.html
 PASS dom/events/EventTarget-dispatchEvent.html :: Calling dispatchEvent(null).
+PASS dom/events/EventTarget-dispatchEvent.html :: Event listeners added during dispatch should be called
+PASS dom/events/EventTarget-dispatchEvent.html :: Capturing event listeners should be called before non-capturing ones
 FILE dom/events/EventTarget-dispatchEvent-returnvalue.html
 FILE dom/events/EventTarget-this-of-listener.html
 FILE dom/events/Event-timestamp-cross-realm-getter.html
@@ -109,7 +145,9 @@ FILE dom/events/Event-timestamp-high-resolution.html
 FILE dom/events/Event-timestamp-high-resolution.https.html
 FILE dom/events/Event-timestamp-safe-resolution.html
 FILE dom/events/Event-type-empty.html
+PASS dom/events/Event-type-empty.html :: Constructor
 FILE dom/events/Event-type.html
+PASS dom/events/Event-type.html :: Event.type should be initialized by the constructor
 FILE dom/events/focus-event-document-move.html
 HARNESS dom/events/focus-event-document-move.html
 FILE dom/events/handler-count.html
@@ -121,6 +159,7 @@ FILE dom/events/label-default-action.html
 FILE dom/events/mouse-event-retarget.html
 FILE dom/events/no-focus-events-at-clicking-editable-content-in-link.html
 FILE dom/events/non-cancelable-when-passive/generic-events-stay-cancelable.html
+PASS dom/events/non-cancelable-when-passive/generic-events-stay-cancelable.html :: A generic event with only passive listeners remains cancelable
 FILE dom/events/non-cancelable-when-passive/non-passive-mousewheel-event-listener-on-body.html
 HARNESS dom/events/non-cancelable-when-passive/non-passive-mousewheel-event-listener-on-body.html
 FILE dom/events/non-cancelable-when-passive/non-passive-mousewheel-event-listener-on-div.html
@@ -202,10 +241,18 @@ HARNESS dom/events/non-cancelable-when-passive/passive-wheel-event-listener-on-r
 FILE dom/events/non-cancelable-when-passive/passive-wheel-event-listener-on-window.html
 HARNESS dom/events/non-cancelable-when-passive/passive-wheel-event-listener-on-window.html
 FILE dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic wheel event with interface Event is not cancelable
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic mousewheel event with interface Event is not cancelable
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchstart event with interface Event is not cancelable
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchmove event with interface Event is not cancelable
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchend event with interface Event is not cancelable
+PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchcancel event with interface Event is not cancelable
 FILE dom/events/pointer-event-document-move.html
 HARNESS dom/events/pointer-event-document-move.html
 FILE dom/events/preventDefault-during-activation-behavior.html
 FILE dom/events/remove-all-listeners.html
+PASS dom/events/remove-all-listeners.html :: Removing all listeners and then adding a new one should work.
+PASS dom/events/remove-all-listeners.html :: Nested usage of once listeners should work.
 FILE dom/events/replace-event-listener-null-browsing-context-crash.html
 HARNESS dom/events/replace-event-listener-null-browsing-context-crash.html
 FILE dom/events/resources/empty-document.html
@@ -272,16 +319,20 @@ HARNESS dom/events/scrolling/scroll-event-fired-to-iframe.html
 FILE dom/events/scrolling/scrollIntoView-in-onscroll-to-sticky.html
 HARNESS dom/events/scrolling/scrollIntoView-in-onscroll-to-sticky.html
 FILE dom/events/scrolling/wheel-event-composed.html
+HARNESS dom/events/scrolling/wheel-event-composed.html
 FILE dom/events/scrolling/wheel-event-no-scroll-after-prevent-default.html
 HARNESS dom/events/scrolling/wheel-event-no-scroll-after-prevent-default.html
 FILE dom/events/scrolling/wheel-event-transactions-basic.html
 HARNESS dom/events/scrolling/wheel-event-transactions-basic.html
 FILE dom/events/scrolling/wheel-event-transactions-multiple-action-chains.html
+HARNESS dom/events/scrolling/wheel-event-transactions-multiple-action-chains.html
 FILE dom/events/scrolling/wheel-event-transactions-target-display-change.html
 HARNESS dom/events/scrolling/wheel-event-transactions-target-display-change.html
 FILE dom/events/scrolling/wheel-event-transactions-target-elements.html
 FILE dom/events/scrolling/wheel-event-transactions-target-move.html
+HARNESS dom/events/scrolling/wheel-event-transactions-target-move.html
 FILE dom/events/scrolling/wheel-event-transactions-target-removal.html
+HARNESS dom/events/scrolling/wheel-event-transactions-target-removal.html
 FILE dom/events/scrolling/wheel-event-transactions-target-resize.html
 HARNESS dom/events/scrolling/wheel-event-transactions-target-resize.html
 FILE dom/events/shadow-relatedTarget.html
@@ -295,6 +346,7 @@ HARNESS dom/events/webkit-animation-start-event.html
 FILE dom/events/webkit-transition-end-event.html
 HARNESS dom/events/webkit-transition-end-event.html
 FILE dom/events/window-composed-path.html
+PASS dom/events/window-composed-path.html :: window target has an empty path after dispatch
 FILE dom/events/window-event-restored-after-throwing-onerror.html
 FILE html/dom/access-key-label.html
 PASS html/dom/access-key-label.html :: Returns non empty string when accesskey is valid
@@ -454,6 +506,7 @@ PASS html/dom/elements/elements-in-the-dom/historical.html :: HTMLElement member
 PASS html/dom/elements/elements-in-the-dom/historical.html :: HTMLElement member must be nuked: commandTriggers
 PASS html/dom/elements/elements-in-the-dom/historical.html :: HTMLElement member must be nuked: dropzone
 FILE html/dom/elements/global-attributes/cdata-dir_auto.html
+HARNESS html/dom/elements/global-attributes/cdata-dir_auto.html
 FILE html/dom/elements/global-attributes/classlist-nonstring.html
 PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains
 PASS html/dom/elements/global-attributes/classlist-nonstring.html :: classList: non-string contains 1
@@ -5948,13 +6001,19 @@ FILE html/dom/render-blocking/element-render-blocking-041.html
 FILE html/dom/render-blocking/non-render-blocking-scripts.optional.html
 HARNESS html/dom/render-blocking/non-render-blocking-scripts.optional.html
 FILE html/dom/render-blocking/parser-blocking-script.html
+HARNESS html/dom/render-blocking/parser-blocking-script.html
 FILE html/dom/render-blocking/parser-inserted-async-inline-module-with-import.html
 FILE html/dom/render-blocking/parser-inserted-async-script.html
+HARNESS html/dom/render-blocking/parser-inserted-async-script.html
 FILE html/dom/render-blocking/parser-inserted-defer-script.html
+HARNESS html/dom/render-blocking/parser-inserted-defer-script.html
 FILE html/dom/render-blocking/parser-inserted-inline-module-with-import.html
 FILE html/dom/render-blocking/parser-inserted-module-script.html
+HARNESS html/dom/render-blocking/parser-inserted-module-script.html
 FILE html/dom/render-blocking/parser-inserted-style-element.html
+HARNESS html/dom/render-blocking/parser-inserted-style-element.html
 FILE html/dom/render-blocking/parser-inserted-stylesheet-link.html
+HARNESS html/dom/render-blocking/parser-inserted-stylesheet-link.html
 FILE html/dom/render-blocking/remove-attr-script-keeps-blocking.html
 HARNESS html/dom/render-blocking/remove-attr-script-keeps-blocking.html
 FILE html/dom/render-blocking/remove-attr-style-keeps-blocking.html
@@ -5970,9 +6029,13 @@ FILE html/dom/render-blocking/render-blocking-during-update-the-rendering-crash.
 HARNESS html/dom/render-blocking/render-blocking-during-update-the-rendering-crash.html
 FILE html/dom/render-blocking/script-inserted-inline-module-with-import.html
 FILE html/dom/render-blocking/script-inserted-module-script.html
+HARNESS html/dom/render-blocking/script-inserted-module-script.html
 FILE html/dom/render-blocking/script-inserted-script.html
+HARNESS html/dom/render-blocking/script-inserted-script.html
 FILE html/dom/render-blocking/script-inserted-style-element.html
+HARNESS html/dom/render-blocking/script-inserted-style-element.html
 FILE html/dom/render-blocking/script-inserted-stylesheet-link.html
+HARNESS html/dom/render-blocking/script-inserted-stylesheet-link.html
 FILE html/dom/resources/self-origin-subframe.html
 HARNESS html/dom/resources/self-origin-subframe.html
 FILE html/dom/self-origin.sub.html

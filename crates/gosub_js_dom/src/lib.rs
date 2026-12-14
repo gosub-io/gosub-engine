@@ -12,6 +12,7 @@
 
 mod document;
 mod element;
+mod event;
 mod html_collection;
 mod node;
 mod node_list;
@@ -24,6 +25,7 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
+pub use event::{CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
@@ -48,7 +50,8 @@ const UNFORGEABLE: PropertyFlags = PropertyFlags {
 };
 
 /// Gives the realm `doc`: its interfaces and `DOMException`, `document`, `window` and `self`
-/// on the global.
+/// on the global, and the window's `addEventListener`, `removeEventListener` and
+/// `dispatchEvent`.
 /// Once per realm, before any page script; a second call throws a `TypeError`. After an
 /// error the realm is half set up and cannot be installed again: discard it.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult<()> {
@@ -62,6 +65,9 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     s.new_namespace::<DomRealm>(DomData::new(doc))?;
 
     let global = s.global();
+    interface::<R, EventTarget>(s, global)?;
+    interface::<R, Event>(s, global)?;
+    interface::<R, CustomEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -85,6 +91,7 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     let document = realm::wrap::<R>(s, root)?;
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
+    event::install_window::<R>(s, global)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }

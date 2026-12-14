@@ -6,8 +6,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gosub_js::{Args, Caught, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator};
-use gosub_js_api::console::{ConsoleObject, CUT, MAX_CALL_TEXT};
+use gosub_js::{
+    Args, Caught, Ended, JsResult, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin, Terminator,
+};
+use gosub_js_api::console::{report, ConsoleObject, CUT, MAX_CALL_TEXT};
+use gosub_js_api::timers::{self, run_next};
 use gosub_js_v8::V8;
 
 use crate::console::Lines;
@@ -336,10 +339,21 @@ fn check_embedded_parent_data<R: Runtime>() {
                return z.click() === 1 && z.label === 'z' && d instanceof Gizmo && d.click() === 1 && d.label === 'd' })()",
             // a value kept in the parent's part of the data
             "(() => { const d = new Doohickey('k'), v = {}; d.keep(v); return d.kept === v })()",
+            // a constructor that makes its instance, to store into it
+            "(() => { const v = {}, z = new Gizmo('z', v); \
+               return z.kept === v && z.label === 'z' && Object.getPrototypeOf(z) === Gizmo.prototype \
+                 && new Gizmo('y').kept === undefined && Gizmo.length === 1 })()",
+            "(() => { class Sub extends Gizmo {} const v = [], c = new Sub('c', v); \
+               return Object.getPrototypeOf(c) === Sub.prototype && c.kept === v })()",
+            // the receiver object, through any class below
+            "(() => { const d = new Doohickey('i'); return d.itself(1) === d && Gadget.prototype.itself.call(d, 1) === d \
+               && Gadget.prototype.itself.length === 1 })()",
         );
         throws!(
             s,
             "Object.getOwnPropertyDescriptor(Widget.prototype, 'label').get.call(new Gadget())" => "TypeError: Illegal invocation",
+            "Gadget.prototype.itself.call({}, 1)" => "TypeError: Illegal invocation",
+            "Gizmo('x')" => "TypeError: Illegal constructor: use 'new'",
         );
     });
 }
@@ -381,6 +395,26 @@ fn console<R: Runtime>(s: &mut R::Scope<'_>) -> Rc<RefCell<Vec<String>>> {
     };
     put::<R>(s, "console", console.into());
     lines
+}
+
+/// A binding reports an exception on the realm's console, as an error; a realm without one
+/// prints nothing.
+fn check_console_report<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        report::<R>(s, "Uncaught RangeError: before");
+        let lines = console::<R>(s);
+        report::<R>(s, "Uncaught TypeError: x is not a function");
+        // whatever a page did to the console object
+        check!(
+            s,
+            "(console.error = () => { throw 1 }, delete globalThis.console, true)"
+        );
+        report::<R>(s, "Uncaught 1");
+        assert_eq!(
+            *lines.borrow(),
+            ["[error] Uncaught TypeError: x is not a function", "[error] Uncaught 1"]
+        );
+    });
 }
 
 fn check_console<R: Runtime>() {
@@ -2299,6 +2333,11 @@ fn v8_console() {
 }
 
 #[test]
+fn v8_console_report() {
+    check_console_report::<V8>();
+}
+
+#[test]
 fn v8_namespace_members() {
     check_namespace_members::<V8>();
 }
@@ -2371,4 +2410,497 @@ fn v8_console_labels_keep_lone_surrogates() {
 #[test]
 fn v8_console_long_labels_keep_lone_surrogates() {
     check_console_long_labels_keep_lone_surrogates::<V8>();
+}
+
+/// Runs the queued timers, each with the microtask checkpoint, as a host does; at most
+/// `budget` of them. Gives how many ran.
+fn pump<R: Runtime>(s: &mut R::Scope<'_>, budget: usize) -> usize {
+    let mut fired = 0;
+    while fired < budget {
+        match run_next::<R>(s, |s| s.run_jobs()) {
+            Ok(true) => fired += 1,
+            Ok(false) => break,
+            Err(ended) => panic!("run_next: {ended}"),
+        }
+    }
+    fired
+}
+
+/// A realm with timers and a console; gives what the console printed.
+fn with_timers<R: Runtime>(f: impl FnOnce(&mut R::Scope<'_>)) -> Vec<String> {
+    let mut printed = Vec::new();
+    realm::<R>().enter(|s| {
+        if s.try_catch(|s| timers::install::<R>(s)).is_err() {
+            panic!("no timers");
+        }
+        let lines = console::<R>(s);
+        f(s);
+        printed = lines.take();
+    });
+    printed
+}
+
+fn check_timers_run_by_due_time<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.seen = []; setTimeout(() => seen.push('late'), 50);
+             setTimeout(() => seen.push('early'), 1); setTimeout(() => seen.push('same-time-second'), 1); true",
+        );
+        assert_eq!(pump::<R>(s, 100), 3);
+        check!(s, "seen.join() === 'early,same-time-second,late'");
+        // nothing left
+        assert_eq!(pump::<R>(s, 100), 0);
+        // the clock moved on: a new 0 ms timer runs after one that was due earlier
+        check!(
+            s,
+            "seen = []; setTimeout(() => seen.push('b'), 0); setTimeout(() => seen.push('a'), -5); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === 'b,a'");
+    });
+}
+
+fn check_a_timer_gets_its_arguments_and_the_global_as_this<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.got = null; const o = {};
+             setTimeout(function (a, b, c) { got = [this === globalThis, a, b === o, c, arguments.length] },
+                 1, 'x', o, undefined); globalThis.o = o; true",
+            "gc(), true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "got.join() === 'true,x,true,,3'");
+    });
+}
+
+fn check_a_cleared_timer_never_runs<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.log = '';
+             clearTimeout(setTimeout(() => log += 'a', 5));
+             clearInterval(setTimeout(() => log += 'b', 5));
+             clearTimeout(setInterval(() => log += 'c', 5));
+             setTimeout(() => log += 'late', '20');
+             const id = setTimeout(() => log += 'cancelled', '10'); clearTimeout(String(id));
+             clearTimeout(); clearTimeout(undefined); clearTimeout(12345); clearInterval(null); true",
+        );
+        assert_eq!(pump::<R>(s, 100), 1);
+        check!(s, "log === 'late'");
+        // a timeout clearing a later one, and itself while it runs
+        check!(
+            s,
+            "log = ''; let later; setTimeout(() => { log += 'first'; clearTimeout(later) }, 1);
+             later = setTimeout(() => log += 'later', 2);
+             const self = setTimeout(() => { clearTimeout(self); log += ',self' }, 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "log === 'first,self'");
+    });
+}
+
+fn check_timer_ids_grow_and_timeouts_convert_as_webidl_long<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "(() => { const a = setTimeout(() => {}), b = setInterval(() => {}, 1), c = setTimeout(() => {});
+                clearInterval(b); return a > 0 && b > a && c > b && Number.isInteger(a) })()",
+            "setTimeout.length === 1 && setInterval.length === 1 && clearTimeout.length === 0
+                && clearInterval.length === 0 && requestAnimationFrame.length === 1 && cancelAnimationFrame.length === 1",
+            // timeouts: NaN, Infinity and a negative are 0; 2 ** 32 + 7 wraps to 7
+            "globalThis.order = []; setTimeout(() => order.push('wrapped'), 2 ** 32 + 7);
+             setTimeout(() => order.push('nan'), NaN); setTimeout(() => order.push('inf'), Infinity);
+             setTimeout(() => order.push('five'), { valueOf() { return 5 } }); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "order.join() === 'nan,inf,five,wrapped'");
+        throws!(
+            s,
+            "setTimeout()" => "TypeError: setTimeout: at least 1 argument required",
+            "setTimeout.call({}, () => {})" => "TypeError: Illegal invocation",
+            "setTimeout(() => {}, Symbol())" => "TypeError: Cannot convert a Symbol value to a number",
+            "setTimeout({ toString() { throw new RangeError('no') } })" => "RangeError: no",
+            "requestAnimationFrame('x')" => "TypeError: requestAnimationFrame: argument 1 is not a function",
+            "cancelAnimationFrame()" => "TypeError: cancelAnimationFrame: at least 1 argument required",
+        );
+        // the handler is converted before the timeout
+        check!(
+            s,
+            "(() => { const seen = []; setTimeout({ toString() { seen.push('h'); return '' } },
+                { valueOf() { seen.push('t'); return 1 } }); return seen.join() === 'h,t' })()",
+        );
+    });
+}
+
+fn check_a_string_handler_runs_as_a_script<R: Runtime>() {
+    let printed = with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.ran = []; setTimeout('ran.push(1)', 2); setTimeout({ toString() { return 'ran.push(2)' } }, 3);
+             setTimeout('syntax error here', 4); setTimeout('throw new TypeError(\\'boom\\')', 5);
+             setTimeout('ran.push(this === globalThis)', 6); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "ran.join() === '1,2,true'");
+    });
+    assert_eq!(printed.len(), 2, "{printed:?}");
+    assert!(printed[0].starts_with("[error] Uncaught SyntaxError"), "{printed:?}");
+    assert_eq!(printed[1], "[error] Uncaught TypeError: boom");
+}
+
+fn check_a_throwing_callback_is_reported<R: Runtime>() {
+    let printed = with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.after = 0; setTimeout(() => { throw new RangeError('first') }, 1);
+             setTimeout(() => after++, 2); requestAnimationFrame(() => { throw 3 }); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "after === 1");
+    });
+    assert_eq!(printed, ["[error] Uncaught RangeError: first", "[error] Uncaught 3"]);
+}
+
+fn check_an_interval_repeats_until_cleared<R: Runtime>() {
+    with_timers::<R>(|s| {
+        // runs at 10, 20 and 30; cleared at 35
+        check!(
+            s,
+            "globalThis.n = 0; const id = setInterval((a) => n += a, 10, 1); setTimeout(() => clearInterval(id), 35); true",
+        );
+        assert_eq!(pump::<R>(s, 100), 4);
+        check!(s, "n === 3");
+        // cleared from its own callback
+        check!(
+            s,
+            "globalThis.m = 0; const me = setInterval(() => { if (++m === 2) clearInterval(me) }, 1); true",
+        );
+        assert_eq!(pump::<R>(s, 100), 2);
+        check!(s, "m === 2");
+    });
+}
+
+/// HTML 8.6: a timer set from a timer task nested more than 5 deep waits at least 4 ms.
+fn check_the_nesting_clamp<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.seen = []; let depth = 0;
+             const chain = () => { seen.push(++depth); if (depth < 8) setTimeout(chain, 0) };
+             setTimeout(chain, 0); setTimeout(() => seen.push('g'), 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === '1,2,3,4,5,6,g,7,8'");
+        // an interval of 0 runs 6 times at once, then every 4 ms: twice more before 10
+        check!(
+            s,
+            "globalThis.runs = 0; const i = setInterval(() => runs++, 0);
+             setTimeout(() => { globalThis.before = runs; clearInterval(i) }, 10); true",
+        );
+        assert!(pump::<R>(s, 100) < 100, "the interval was not clamped");
+        check!(s, "before === 8");
+    });
+}
+
+/// The microtask checkpoint is part of the timer task: a timer set from a promise reaction or
+/// an await continuation of a timer callback has the task's nesting level.
+fn check_the_nesting_clamp_holds_through_the_checkpoint<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.seen = []; let depth = 0;
+             const chain = () => { seen.push(++depth); if (depth < 8) Promise.resolve().then(() => setTimeout(chain, 0)) };
+             setTimeout(chain, 0); setTimeout(() => seen.push('g'), 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === '1,2,3,4,5,6,g,7,8'");
+        check!(
+            s,
+            "globalThis.seen = []; let level = 0;
+             const step = async () => { seen.push(++level); await null; if (level < 8) setTimeout(step, 0) };
+             setTimeout(step, 0); setTimeout(() => seen.push('g'), 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === '1,2,3,4,5,6,g,7,8'");
+    });
+}
+
+fn check_frame_callbacks_share_their_frames_time<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.frames = [];
+             requestAnimationFrame(t => { frames.push(t); requestAnimationFrame(u => frames.push(u)) });
+             requestAnimationFrame(t => frames.push(t));
+             cancelAnimationFrame(requestAnimationFrame(() => frames.push('cancelled')));
+             setTimeout(() => frames.push('timeout'), 20); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "frames.join() === '16,16,timeout,32'");
+        // frame handles are their own: clearing a timer id does not cancel a frame
+        check!(
+            s,
+            "globalThis.f = 0; const h = requestAnimationFrame(() => f++); clearTimeout(h); clearInterval(h); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "f === 1");
+        // a callback that cancels a sibling of its own frame keeps it from running
+        check!(
+            s,
+            "globalThis.r = []; let b; requestAnimationFrame(() => { r.push('A'); cancelAnimationFrame(b) });
+             b = requestAnimationFrame(() => r.push('B')); requestAnimationFrame(() => r.push('C')); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "r.join() === 'A,C'");
+    });
+}
+
+fn check_timers_install_once<R: Runtime>() {
+    realm::<R>().enter(|s| {
+        assert_eq!(run_next::<R>(s, |s| s.run_jobs()), Ok(false));
+        assert!(s.try_catch(|s| timers::install::<R>(s)).is_ok());
+        assert!(s.try_catch(|s| timers::install::<R>(s)).is_err());
+        check!(
+            s,
+            "(() => { const d = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout');
+                return d.writable && d.enumerable && d.configurable && !('GosubTimers' in globalThis) })()",
+        );
+    });
+}
+
+#[test]
+fn v8_timers_run_by_due_time() {
+    check_timers_run_by_due_time::<V8>();
+}
+
+#[test]
+fn v8_a_timer_gets_its_arguments_and_the_global_as_this() {
+    check_a_timer_gets_its_arguments_and_the_global_as_this::<V8>();
+}
+
+#[test]
+fn v8_a_cleared_timer_never_runs() {
+    check_a_cleared_timer_never_runs::<V8>();
+}
+
+#[test]
+fn v8_timer_ids_grow_and_timeouts_convert_as_webidl_long() {
+    check_timer_ids_grow_and_timeouts_convert_as_webidl_long::<V8>();
+}
+
+#[test]
+fn v8_a_string_handler_runs_as_a_script() {
+    check_a_string_handler_runs_as_a_script::<V8>();
+}
+
+#[test]
+fn v8_a_throwing_timer_callback_is_reported() {
+    check_a_throwing_callback_is_reported::<V8>();
+}
+
+#[test]
+fn v8_an_interval_repeats_until_cleared() {
+    check_an_interval_repeats_until_cleared::<V8>();
+}
+
+#[test]
+fn v8_the_nesting_clamp() {
+    check_the_nesting_clamp::<V8>();
+}
+
+#[test]
+fn v8_the_nesting_clamp_holds_through_the_checkpoint() {
+    check_the_nesting_clamp_holds_through_the_checkpoint::<V8>();
+}
+
+#[test]
+fn v8_frame_callbacks_share_their_frames_time() {
+    check_frame_callbacks_share_their_frames_time::<V8>();
+}
+
+#[test]
+fn v8_timers_install_once() {
+    check_timers_install_once::<V8>();
+}
+
+/// Set once the timer callback of `check_a_terminated_timer_callback_ends_run_next` runs.
+static TIMER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn timer_started<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    TIMER_STARTED.store(true, Ordering::SeqCst);
+    Ok(s.undefined())
+}
+
+/// A termination in a callback ends `run_next`, which returns it, and is not reported; the
+/// queue is left as after any run: the timeout is gone, an interval goes again, and the
+/// nesting level is back to that of no timer task.
+fn check_a_terminated_timer_callback_ends_run_next<R: Runtime>() {
+    let mut realm = realm::<R>();
+    let terminator = realm.terminator();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !TIMER_STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        terminator.terminate() && TIMER_STARTED.load(Ordering::SeqCst)
+    });
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    realm.enter(|s| {
+        if s.try_catch(|s| timers::install::<R>(s)).is_err() {
+            panic!("no timers");
+        }
+        let Ok(console) = s.new_namespace::<ConsoleObject>(ConsoleObject::new(Box::new(Lines(Rc::clone(&lines)))))
+        else {
+            panic!("no console");
+        };
+        put::<R>(s, "console", console.into());
+        let Ok(function) = s.new_function("started", 0, timer_started::<R>) else {
+            panic!("no function");
+        };
+        put::<R>(s, "started", function.into());
+        check!(
+            s,
+            "globalThis.ticks = 0; setTimeout(() => { started(); for (;;) {} }, 1);
+             globalThis.ticker = setInterval(() => ticks++, 1); true",
+        );
+        let checked = std::cell::Cell::new(false);
+        let checkpoint = |s: &mut R::Scope<'_>| {
+            checked.set(true);
+            s.run_jobs()
+        };
+        assert_eq!(run_next::<R>(s, checkpoint), Err(Ended::Requested));
+        // no checkpoint after a terminated callback
+        assert!(!checked.get());
+        // the realm runs again in the same call
+        check!(s, "true");
+    });
+    assert!(matches!(stopper.join(), Ok(true)));
+    realm.forget_termination();
+    realm.enter(|s| {
+        // the interval runs, the ended timeout does not run again
+        assert_eq!(pump::<R>(s, 3), 3);
+        check!(
+            s,
+            "ticks === 3",
+            "clearInterval(ticker), true",
+            // a chain set from outside any timer task starts at nesting level 0
+            "globalThis.seen = []; let depth = 0;
+             const chain = () => { seen.push(++depth); if (depth < 8) setTimeout(chain, 0) };
+             setTimeout(chain, 0); setTimeout(() => seen.push('g'), 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === '1,2,3,4,5,6,g,7,8'");
+    });
+    assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+}
+
+#[test]
+fn v8_a_terminated_timer_callback_ends_run_next() {
+    check_a_terminated_timer_callback_ends_run_next::<V8>();
+}
+
+/// HTML 8.11: the callbacks of one frame run in one pass, so a timer due at the frame's time
+/// runs before or after all of them, never between two.
+fn check_a_frame_runs_its_callbacks_in_one_pass<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.r = []; requestAnimationFrame(() => r.push('A'));
+             setTimeout(() => r.push('T'), 16); requestAnimationFrame(() => r.push('B')); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "r.join() === 'A,B,T'");
+        // a 0 ms timeout set from a frame callback waits for the frame's other callbacks
+        check!(
+            s,
+            "r = []; requestAnimationFrame(() => { r.push('A'); setTimeout(() => r.push('f'), 0) });
+             requestAnimationFrame(() => r.push('B')); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "r.join() === 'A,B,f'");
+    });
+}
+
+/// The checkpoint is part of the interval's task: a clear from a promise reaction of its
+/// callback keeps it from going again.
+fn check_an_interval_cleared_in_its_checkpoint_runs_once<R: Runtime>() {
+    with_timers::<R>(|s| {
+        check!(
+            s,
+            "globalThis.runs = 0; const i = setInterval(() => { runs++; Promise.resolve().then(() => clearInterval(i)) }, 1);
+             true",
+        );
+        assert_eq!(pump::<R>(s, 100), 1);
+        check!(s, "runs === 1");
+    });
+}
+
+/// Set once the promise reaction of `check_a_termination_in_the_checkpoint_ends_run_next` runs.
+static CHECKPOINT_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn checkpoint_started<'s, R: Runtime>(s: &mut R::Scope<'s>, _args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    CHECKPOINT_STARTED.store(true, Ordering::SeqCst);
+    Ok(s.undefined())
+}
+
+/// A termination in the checkpoint ends `run_next`, which returns it; the realm runs again,
+/// an interval goes on, and the nesting level is that of no timer task.
+fn check_a_termination_in_the_checkpoint_ends_run_next<R: Runtime>() {
+    let mut realm = realm::<R>();
+    let terminator = realm.terminator();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !CHECKPOINT_STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        terminator.terminate() && CHECKPOINT_STARTED.load(Ordering::SeqCst)
+    });
+    realm.enter(|s| {
+        if s.try_catch(|s| timers::install::<R>(s)).is_err() {
+            panic!("no timers");
+        }
+        let Ok(function) = s.new_function("started", 0, checkpoint_started::<R>) else {
+            panic!("no function");
+        };
+        put::<R>(s, "started", function.into());
+        check!(
+            s,
+            "globalThis.ticks = 0; setTimeout(() => Promise.resolve().then(() => { started(); for (;;) {} }), 1);
+             globalThis.ticker = setInterval(() => ticks++, 1); true",
+        );
+        assert_eq!(run_next::<R>(s, |s| s.run_jobs()), Err(Ended::Requested));
+        check!(s, "true");
+    });
+    assert!(matches!(stopper.join(), Ok(true)));
+    realm.forget_termination();
+    realm.enter(|s| {
+        assert_eq!(pump::<R>(s, 3), 3);
+        check!(
+            s,
+            "ticks === 3",
+            "clearInterval(ticker), true",
+            "globalThis.seen = []; let depth = 0;
+             const chain = () => { seen.push(++depth); if (depth < 8) setTimeout(chain, 0) };
+             setTimeout(chain, 0); setTimeout(() => seen.push('g'), 3); true",
+        );
+        pump::<R>(s, 100);
+        check!(s, "seen.join() === '1,2,3,4,5,6,g,7,8'");
+    });
+}
+
+#[test]
+fn v8_a_frame_runs_its_callbacks_in_one_pass() {
+    check_a_frame_runs_its_callbacks_in_one_pass::<V8>();
+}
+
+#[test]
+fn v8_an_interval_cleared_in_its_checkpoint_runs_once() {
+    check_an_interval_cleared_in_its_checkpoint_runs_once::<V8>();
+}
+
+#[test]
+fn v8_a_termination_in_the_checkpoint_ends_run_next() {
+    check_a_termination_in_the_checkpoint_ends_run_next::<V8>();
 }

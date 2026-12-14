@@ -127,6 +127,12 @@ impl Gadget {
     fn kept<'s, R: Runtime>(this: &GadgetData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
         s.load(this.kept.as_ref()).unwrap_or_else(|| s.undefined())
     }
+
+    /// The object it was called on, and its first argument.
+    #[operation]
+    fn itself<'s, R: Runtime>(_this: &GadgetData<R>, #[this] object: R::Object<'s>, _tag: u32) -> R::Object<'s> {
+        object
+    }
 }
 
 // interface Widget : Gadget, with data of its own that holds Gadget's
@@ -146,9 +152,18 @@ impl Widget {
 // below Widget, with its data, once implied and once named
 #[interface(extends = Widget)]
 impl Gizmo {
+    /// Makes its instance, to keep `kept` in it.
     #[constructor]
-    fn constructor<R: Runtime>(label: String) -> WidgetData<R> {
-        WidgetData::new(&label)
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        label: String,
+        #[optional] kept: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let object = s.new_instance::<Self>(WidgetData::new(&label))?;
+        if let (Some(kept), Some(data)) = (kept, s.unwrap::<Self>(object)) {
+            s.store(data.gadget.kept.as_ref(), Some(kept));
+        }
+        Ok(object)
     }
 }
 
@@ -770,6 +785,20 @@ fn a_child_with_data_that_holds_the_parents() {
     // a parent instance has no child's data
     assert!(s.call_native(label, g, &[], false).is_err());
     assert_eq!(s.error_message(), Some("Illegal invocation"));
+
+    // the receiver object, which is no JS argument
+    let (length, itself, _) = operation(<Gadget as Class<Stub>>::MEMBERS, "itself");
+    assert_eq!(length, 1);
+    assert!(matches!(
+        s.call_native(itself, w, &[Val::Num(1.0)], false),
+        Ok(Val::Obj(_))
+    ));
+    assert!(matches!(
+        (s.call_native(itself, w, &[Val::Num(1.0)], false), w),
+        (Ok(Val::Obj(a)), Val::Obj(b)) if a == b
+    ));
+    assert!(s.call_native(itself, w, &[], false).is_err());
+    assert_eq!(s.error_message(), Some("Gadget.itself: at least 1 argument required"));
 }
 
 #[test]
