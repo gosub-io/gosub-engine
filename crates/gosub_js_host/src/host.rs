@@ -1331,7 +1331,7 @@ pub(crate) mod tests {
                     &origin(),
                     to_change(&mut doc)
                 ),
-                text("A page")
+                text("set")
             );
         }
 

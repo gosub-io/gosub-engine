@@ -5,10 +5,12 @@ use gosub_interface::script::DocumentReadiness;
 use gosub_js::{DomString, JsResult, Runtime, Scope};
 use gosub_js_api::location::Location;
 use gosub_js_macros::interface;
+use gosub_shared::node::NodeId;
 
 use crate::node::{Node, NodeData};
 use crate::parent_node;
-use crate::realm::{self, change, held, node_of, read, wrap, wrap_opt, write};
+use crate::realm::{self, change, held, node_of, read, settle, wrap, wrap_opt, write};
+use crate::tree::DomTree;
 
 pub struct Document;
 
@@ -106,27 +108,43 @@ impl Document {
     #[attribute]
     fn title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
         read::<R, _>(s, |doc| {
-            let mut stack = doc.children(this.id()).to_vec();
-            stack.reverse();
-            while let Some(node) = stack.pop() {
-                if doc.is_html_named(node, "title") {
-                    let text: String = doc
-                        .children(node)
-                        .iter()
-                        .filter_map(|&child| doc.text(child))
-                        .map(|text| text.to_string_lossy().into_owned())
-                        .collect();
-                    return text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-                }
-                stack.extend(doc.children(node).iter().rev());
-            }
-            String::new()
+            let Some(title) = title_element(doc, this.id()) else {
+                return String::new();
+            };
+            let text: String = doc
+                .children(title)
+                .iter()
+                .filter_map(|&child| doc.text(child))
+                .map(|text| text.to_string_lossy().into_owned())
+                .collect();
+            text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
         })
     }
 
-    /// Setting the title is taken and does nothing yet: the page's title does not follow
-    /// the document after the parse. A setter, so strict code that sets it does not throw.
-    fn set_title<R: Runtime>(_this: &NodeData<R>, _value: DomString) {}
+    /// Replaces the children of the first `title` element with the text, or puts a new
+    /// `title` with it at the end of `head` when there is none (HTML 3.1.3). Without either
+    /// nothing changes. An SVG document element is not handled.
+    fn set_title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        let document = this.id();
+        held::<R>(s, document)?;
+        let former = change::<R, _>(s, |doc| {
+            let title = match title_element(doc, document) {
+                Some(title) => title,
+                None => {
+                    let Some(head) = doc.head(document) else {
+                        return Ok(Vec::new());
+                    };
+                    let title = doc.create_html_element(document, "title")?;
+                    doc.pre_insert(title, head, None)?;
+                    title
+                }
+            };
+            let former = doc.children(title).to_vec();
+            doc.replace_all_with_text(title, value);
+            Ok(former)
+        })?;
+        settle::<R>(s, &former)
+    }
 
     /// The document's cookies as a script sees them (HTML 3.1.6). The cookie jar does not
     /// reach the realm yet, so this is what a cookie-averse document gives: the empty string,
@@ -340,4 +358,17 @@ impl DocumentFragment {
     ) -> JsResult<R::Object<'s>> {
         parent_node::query_selector_all::<R>(s, this.id(), &selectors)
     }
+}
+
+/// The first HTML `title` element in tree order under `document`.
+fn title_element(doc: &dyn DomTree, document: NodeId) -> Option<NodeId> {
+    let mut stack = doc.children(document).to_vec();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if doc.is_html_named(node, "title") {
+            return Some(node);
+        }
+        stack.extend(doc.children(node).iter().rev());
+    }
+    None
 }

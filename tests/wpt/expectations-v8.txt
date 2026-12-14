@@ -431,8 +431,22 @@ HARNESS html/dom/documents/dom-tree-accessors/document.images.html
 FILE html/dom/documents/dom-tree-accessors/document.links.html
 FILE html/dom/documents/dom-tree-accessors/document.scripts.html
 FILE html/dom/documents/dom-tree-accessors/document.title-01.html
+PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: document.title with head blown away
+PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: document.title with head blown away 1
+PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: Untitled 2
+PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: PASS 3
 FILE html/dom/documents/dom-tree-accessors/document.title-03.html
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title initial value
 PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one space"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "two  spaces"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one\\ttab"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "two\\t\\ttabs"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one\\nnewline"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "two\\n\\nnewlines"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one\\fform feed"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "two\\f\\fform feeds"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "one\\rcarriage return"
+PASS html/dom/documents/dom-tree-accessors/document.title-03.html :: document.title after setting to "two\\r\\rcarriage returns"
 FILE html/dom/documents/dom-tree-accessors/document.title-05.html
 PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing whitespace in document.title: U+b
 PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing whitespace in document.title: U+85
@@ -458,6 +472,8 @@ PASS html/dom/documents/dom-tree-accessors/document.title-05.html :: Removing wh
 FILE html/dom/documents/dom-tree-accessors/document.title-06.html
 FILE html/dom/documents/dom-tree-accessors/document.title-07.html
 FILE html/dom/documents/dom-tree-accessors/document.title-08.html
+PASS html/dom/documents/dom-tree-accessors/document.title-08.html :: No title element
+PASS html/dom/documents/dom-tree-accessors/document.title-08.html :: title element contains multiple child text nodes
 FILE html/dom/documents/dom-tree-accessors/document.title-09.html
 FILE html/dom/documents/dom-tree-accessors/document.title-not-in-html-svg.html
 FILE html/dom/documents/dom-tree-accessors/Element.getElementsByClassName-null-undef.html
@@ -496,7 +512,9 @@ FILE html/dom/documents/resource-metadata-management/document-compatmode-01.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-02.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-03.html
 FILE html/dom/documents/resource-metadata-management/document-cookie.html
+PASS html/dom/documents/resource-metadata-management/document-cookie.html :: document has no cookie
 PASS html/dom/documents/resource-metadata-management/document-cookie.html :: Empty value
+PASS html/dom/documents/resource-metadata-management/document-cookie.html :: A null char
 FILE html/dom/documents/resource-metadata-management/document-lastModified-01.html
 FILE html/dom/documents/resource-metadata-management/document-lastModified.html
 FILE html/dom/documents/resource-metadata-management/document-readyState.html
