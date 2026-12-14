@@ -15,22 +15,29 @@ use crate::html::DocumentParse;
 
 pub(crate) use gosub_js_host::{fire_event, unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread, Scripts};
 
+mod storage;
 #[cfg(test)]
 pub(crate) mod test_gate;
 
+pub(crate) use storage::page_storage;
+
 /// The engine's script host for a page whose document is `C`'s, or why there is none. The
-/// document reaches the scripts lent per call.
+/// document reaches the scripts lent per call. Without `storage`, reading `localStorage` throws.
 #[cfg(feature = "js")]
 pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     limits: ScriptLimits,
     navigator: &Navigator,
     console: ConsoleSink,
+    storage: Option<gosub_js_api::storage::Opener>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     // what the owner of a document lent to be changed holds in its place meanwhile
     let stand_in = gosub_html5::document::builder::DocumentBuilderImpl::new_document::<C>(None);
-    let host = gosub_js_host::JsHost::<gosub_js_v8::V8>::new(limits, console)?
+    let mut host = gosub_js_host::JsHost::<gosub_js_v8::V8>::new(limits, console)?
         .navigator(&navigator.user_agent, &navigator.language)?
         .lends(gosub_js_host::Lending::new(stand_in));
+    if let Some(storage) = storage {
+        host = host.storage(storage);
+    }
     Ok(Box::new(host))
 }
 
@@ -40,6 +47,7 @@ pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     _limits: ScriptLimits,
     _navigator: &Navigator,
     _console: ConsoleSink,
+    _storage: Option<gosub_js_api::storage::Opener>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     Err(unavailable("this build has no JavaScript engine (cargo feature `js`)"))
 }
@@ -175,6 +183,7 @@ mod tests {
             },
             &Navigator::new(String::new(), None),
             Arc::new(|_, _| {}),
+            None,
         )
         .err()
         .unwrap();

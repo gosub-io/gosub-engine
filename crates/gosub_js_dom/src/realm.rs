@@ -84,6 +84,10 @@ pub struct DomData<R: Runtime> {
     /// `document.readyState`, as the host last said.
     #[trace(skip)]
     readiness: Cell<DocumentReadiness>,
+    /// The script elements the bindings made that have not started yet; see
+    /// [`crate::script`].
+    #[trace(skip)]
+    pub(crate) unstarted_scripts: RefCell<HashSet<NodeId>>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -106,6 +110,7 @@ impl<R: Runtime> DomData<R> {
             window: EventTargetData::new(),
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),
+            unstarted_scripts: RefCell::default(),
         }
     }
 
@@ -428,7 +433,7 @@ fn root_from(doc: &dyn DomTree, id: NodeId, known: impl Fn(NodeId) -> Option<Nod
 }
 
 /// `id` and every node below it, the parent before its children.
-fn subtree(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
+pub(crate) fn subtree(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
     let mut nodes = Vec::new();
     let mut stack = vec![id];
     while let Some(node) = stack.pop() {

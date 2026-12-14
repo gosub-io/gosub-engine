@@ -8916,6 +8916,7 @@ mod tests {
                         limits,
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9097,6 +9098,7 @@ mod tests {
                         limits,
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9147,6 +9149,7 @@ mod tests {
                         limits,
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9188,6 +9191,7 @@ mod tests {
                         limits,
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
+                        None,
                     )
                 }),
                 Arc::default(),

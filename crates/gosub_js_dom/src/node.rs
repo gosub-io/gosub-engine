@@ -478,6 +478,7 @@ fn mutate<'s, R: Runtime>(
 ) -> JsResult<R::Object<'s>> {
     let id = change::<R, _>(s, f)?;
     settle::<R>(s, moved)?;
+    crate::script::inserted::<R>(s, moved)?;
     wrap::<R>(s, id)
 }
 

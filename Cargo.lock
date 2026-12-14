@@ -3412,6 +3412,7 @@ dependencies = [
  "gosub_html5",
  "gosub_interface",
  "gosub_ipc",
+ "gosub_js_api",
  "gosub_js_host",
  "gosub_js_v8",
  "gosub_render_pipeline",

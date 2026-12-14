@@ -174,6 +174,8 @@ impl PageScripts {
                     origin,
                 });
             }),
+            // the renderer keeps no storage (JS-14)
+            None,
         );
         let host = match host {
             Ok(host) => host,

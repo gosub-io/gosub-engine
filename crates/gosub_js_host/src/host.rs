@@ -38,6 +38,8 @@ pub struct JsHost<R: Runtime> {
     dom: Dom,
     /// What the host last said of the document, for a DOM installed after it.
     readiness: DocumentReadiness,
+    /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
+    storage: Option<gosub_js_api::storage::Opener>,
 }
 
 /// Whether the realm has its `document`.
@@ -100,7 +102,8 @@ impl<R: Runtime> JsHost<R> {
                 gosub_js_api::url::install::<R>(s)?;
                 gosub_js_api::window::install_message_channel::<R>(s)?;
                 // run by the page's script thread when they are due (`run_timers_with`)
-                gosub_js_api::timers::install_on_clock::<R>(s)
+                gosub_js_api::timers::install_on_clock::<R>(s)?;
+                gosub_js_api::window::install_idle_callbacks::<R>(s)
             })
             .map_err(|e| unavailable(&format!("no window: {}", caught_text::<R>(e))))?;
             s.try_catch(|s| json_stringify::<R>(s))
@@ -113,6 +116,7 @@ impl<R: Runtime> JsHost<R> {
             lending: None,
             dom: Dom::Waiting,
             readiness: DocumentReadiness::Loading,
+            storage: None,
         })
     }
 
@@ -121,6 +125,14 @@ impl<R: Runtime> JsHost<R> {
     #[must_use]
     pub fn lends(mut self, lending: Lending) -> Self {
         self.lending = Some(lending);
+        self
+    }
+
+    /// The realm's `localStorage` and `sessionStorage` are what `open` gives for the URL of the
+    /// document, once one is lent. Without, reading them throws a `SecurityError`.
+    #[must_use]
+    pub fn storage(mut self, open: gosub_js_api::storage::Opener) -> Self {
+        self.storage = Some(open);
         self
     }
 
@@ -162,6 +174,13 @@ impl<R: Runtime> JsHost<R> {
                         |navigation| log::debug!("a script asked for {navigation:?}, which is not carried out yet");
                     if let Err(e) = s.try_catch(|s| gosub_js_dom::install_location::<R>(s, navigate)) {
                         log::warn!("the page's scripts run without a location: {}", caught_text::<R>(e));
+                    }
+                });
+                let refused: gosub_js_api::storage::Opener = Box::new(|_| None);
+                let open = self.storage.as_ref().unwrap_or(&refused);
+                self.realm.enter(|s| {
+                    if let Err(e) = s.try_catch(|s| gosub_js_dom::install_storage::<R>(s, open)) {
+                        log::warn!("the page's scripts run without storage: {}", caught_text::<R>(e));
                     }
                 });
                 let readiness = self.readiness;
@@ -1604,6 +1623,52 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("https://example.org/a/b.html?q=1#top example.org /a/b.html ?q=1 #top true")
+            );
+        }
+
+        #[test]
+        fn storage_is_what_the_host_gives_for_the_url_of_the_document() {
+            use gosub_js_api::storage::{Areas, Storage};
+            use std::cell::RefCell;
+
+            let asked = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&asked);
+            let mut host = lending_host().storage(Box::new(move |href| {
+                seen.lock().push(href.to_owned());
+                Some(Areas {
+                    local: Box::new(RefCell::new(Storage::new())),
+                    session: Box::new(RefCell::new(Storage::new())),
+                })
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/a".parse().ok();
+
+            assert_eq!(
+                host.execute_with(
+                    "localStorage.setItem('k', 'v'); \
+                     [localStorage.getItem('k'), sessionStorage.getItem('k'), \
+                      typeof requestIdleCallback].join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("v,,function")
+            );
+            assert_eq!(*asked.lock(), ["https://example.org/a"]);
+        }
+
+        #[test]
+        fn without_storage_reading_it_throws_a_security_error() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/a".parse().ok();
+
+            assert_eq!(
+                host.execute_with(
+                    "try { localStorage; 'read' } catch (e) { e.name }",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("SecurityError")
             );
         }
 

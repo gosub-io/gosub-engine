@@ -99,8 +99,8 @@ mod stylesheets;
 
 use formatting::ActiveElement;
 use scope::Scope;
-pub use scripts::ScriptSource;
 use scripts::ScriptTiming;
+pub use scripts::{is_classic_script_type, ScriptSource};
 pub use stylesheets::StylesheetSource;
 
 pub struct Html5ParserOptions {

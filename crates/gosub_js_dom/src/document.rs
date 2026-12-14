@@ -28,6 +28,7 @@ impl Document {
         let local_name = local_name.to_string_lossy();
         held::<R>(s, this.id())?;
         let element = change::<R, _>(s, |doc| doc.create_html_element(this.id(), &local_name))?;
+        crate::script::created::<R>(s, element)?;
         wrap::<R>(s, element)
     }
 
@@ -47,6 +48,7 @@ impl Document {
         let element = change::<R, _>(s, |doc| {
             doc.create_element_ns(this.id(), namespace.as_deref(), &qualified_name)
         })?;
+        crate::script::created::<R>(s, element)?;
         wrap::<R>(s, element)
     }
 
