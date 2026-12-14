@@ -391,6 +391,51 @@ fn escape_keeps_the_focus() {
     assert_eq!(focused_id(&ctx).as_deref(), Some("t"));
 }
 
+/// Keys and clicks on a page without scripts lend the document to nobody: once a render
+/// shares it, a loan is a copy of the whole document.
+#[test]
+fn input_without_scripts_lends_nothing() {
+    use crate::engine::events::MouseButton;
+    use crate::fork_server::protocol::InputEvent;
+    let mut ctx = page(r#"<input id="t" type="text"> <input id="c" type="checkbox">"#);
+    let lends = || super::document::LENDS.with(|lends| lends.get());
+    let before = lends();
+    let (x, y) = center(&ctx, by_id(&ctx, "t"));
+    ctx.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    ctx.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    ctx.input(InputEvent::KeyDown {
+        key: "a".to_owned(),
+        modifiers: 0,
+    });
+    ctx.input(InputEvent::KeyUp {
+        key: "a".to_owned(),
+        modifiers: 0,
+    });
+    render(&mut ctx);
+    let (x, y) = center(&ctx, by_id(&ctx, "c"));
+    ctx.input(InputEvent::PointerDown {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    ctx.input(InputEvent::PointerUp {
+        x,
+        y,
+        button: MouseButton::Left,
+    });
+    assert_eq!(value(&ctx, "t"), "a");
+    assert!(is_checked(&ctx, by_id(&ctx, "c")));
+    assert_eq!(lends(), before, "a page without scripts was lent to them");
+}
+
 #[test]
 fn label_click_reaches_its_control() {
     let mut ctx = page(
