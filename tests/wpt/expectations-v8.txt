@@ -52,6 +52,7 @@ FILE dom/events/Event-dispatch-multiple-cancelBubble.html
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
 FILE dom/events/Event-dispatch-omitted-capture.html
 FILE dom/events/Event-dispatch-on-disabled-elements.html
+HARNESS dom/events/Event-dispatch-on-disabled-elements.html
 PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch untrusted 'click' Events at disabled HTML elements.
 PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch untrusted Events at disabled HTML elements.
 PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch CustomEvents at disabled HTML elements.
@@ -100,6 +101,7 @@ HARNESS dom/events/EventListener-incumbent-global-subframe-2.sub.html
 FILE dom/events/EventListener-incumbent-global-subsubframe.sub.html
 HARNESS dom/events/EventListener-incumbent-global-subsubframe.sub.html
 FILE dom/events/EventListener-invoke-legacy.html
+HARNESS dom/events/EventListener-invoke-legacy.html
 FILE dom/events/EventListenerOptions-capture.html
 PASS dom/events/EventListenerOptions-capture.html :: Capture boolean should be honored correctly
 PASS dom/events/EventListenerOptions-capture.html :: Capture option should be honored correctly
