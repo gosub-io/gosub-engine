@@ -102,9 +102,11 @@ pub trait DomTree {
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId>;
     /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString>;
-    /// The document's change count: while it stays the same, so does every token list and
-    /// collection.
+    /// The document's change count: while it stays the same, so does every token list.
     fn changes(&self) -> u64;
+    /// The counts of the changes `collection` can see: while they stay the same, so does what
+    /// it holds under any root.
+    fn collection_changes(&self, collection: &Collection) -> (u64, u64);
     fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
     fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
     /// Whether the token is there afterwards.
@@ -406,6 +408,15 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn changes(&self) -> u64 {
         DocumentImpl::changes(self)
+    }
+
+    fn collection_changes(&self, collection: &Collection) -> (u64, u64) {
+        let classes = if collection.reads_classes() {
+            self.class_changes()
+        } else {
+            0
+        };
+        (self.tree_changes(), classes)
     }
 
     fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {

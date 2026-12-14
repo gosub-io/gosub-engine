@@ -1,5 +1,6 @@
 //! `HTMLCollection` (DOM 4.2.10.2): a live list of elements. It keeps the elements it read
-//! until the document changes; any change makes it read them again.
+//! until the document has a change it can see: a tree change, or for a class collection a
+//! class or quirks mode change. Any other attribute leaves it alone.
 //!
 //! Written without `#[interface]`, which has no indexed properties: `coll[0]` is a WebIDL
 //! indexed property getter. `Class` has no named properties either, so `coll.someId` is not
@@ -16,6 +17,9 @@ use gosub_shared::node::NodeId;
 use crate::realm::{read, wrap, wrap_opt};
 use crate::tree::DomTree;
 
+/// The counts [`DomTree::collection_changes`] gives.
+type Changes = (u64, u64);
+
 /// Which elements the collection holds, under which node. Holds no nodes: it is live.
 #[derive(Trace)]
 pub struct HTMLCollectionData {
@@ -23,10 +27,10 @@ pub struct HTMLCollectionData {
     root: NodeId,
     #[trace(skip)]
     collection: Collection,
-    /// The elements as of the document's change count, so an index loop does not walk the
-    /// tree on every step.
+    /// The elements as of the document's [`DomTree::collection_changes`], so an index loop
+    /// does not walk the tree on every step, also when it writes attributes.
     #[trace(skip)]
-    cached: RefCell<Option<(u64, Rc<[NodeId]>)>>,
+    cached: RefCell<Option<(Changes, Rc<[NodeId]>)>>,
 }
 
 impl HTMLCollectionData {
@@ -59,9 +63,9 @@ impl HTMLCollectionData {
         }
     }
 
-    /// The elements now: the ones kept, while the document has not changed since.
+    /// The elements now: the ones kept, while the document has had no change they can see.
     fn elements(&self, doc: &dyn DomTree) -> Rc<[NodeId]> {
-        let changes = doc.changes();
+        let changes = doc.collection_changes(&self.collection);
         if let Some((at, elements)) = &*self.cached.borrow() {
             if *at == changes {
                 return Rc::clone(elements);
