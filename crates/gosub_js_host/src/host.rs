@@ -1,19 +1,82 @@
 //! The page's script host on a `gosub_js` runtime.
 
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptHost,
+    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost,
     ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
 };
 use gosub_js_dom::Lending;
+use gosub_shared::node::NodeId;
 
 use crate::console::{self, ConsoleSink};
 use crate::thread::unavailable;
 
 /// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
 const TIMERS_PER_TURN: usize = 64;
+
+/// How often the thread looks for an inserted script that came, while one is on its way.
+const LOAD_POLL: Duration = Duration::from_millis(10);
+
+/// The scripts the page inserts with a `src`: each fetched on a thread of its own, and run on
+/// the script thread when it came ([`ScriptHost::run_timers_with`]).
+#[derive(Default)]
+struct Loads {
+    fetch: parking_lot::Mutex<Option<ScriptFetch>>,
+    /// Fetches still running.
+    pending: AtomicUsize,
+    /// The element, its script's URL, and the text, or `None` when it could not be had.
+    came: parking_lot::Mutex<VecDeque<(NodeId, String, Option<String>)>>,
+}
+
+impl Loads {
+    /// Starts the fetch of the script for `element` at `url`.
+    fn start(self: &Arc<Self>, element: NodeId, url: Option<String>) {
+        let fetch = self.fetch.lock().clone();
+        let (Some(url), Some(fetch)) = (url, fetch) else {
+            self.came.lock().push_back((element, String::new(), None));
+            return;
+        };
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let loads = Arc::clone(self);
+        let failed = Arc::clone(self);
+        let thread_url = url.clone();
+        let spawned = std::thread::Builder::new()
+            .name("script-fetch".to_owned())
+            .spawn(move || {
+                let text = fetch(&thread_url);
+                // in `came` before it leaves `pending`, so the thread never sees neither
+                loads.came.lock().push_back((element, thread_url, text));
+                loads.pending.fetch_sub(1, Ordering::SeqCst);
+            });
+        if let Err(e) = spawned {
+            log::warn!("no thread to fetch {url}: {e}");
+            failed.came.lock().push_back((element, url, None));
+            failed.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// When the thread should look again: now when a script came, soon while one is on its way.
+    fn next(&self) -> Option<Duration> {
+        // `pending` first: a fetch is in `came` before it leaves `pending`, so one that ends
+        // between the two reads is seen in `came`
+        let pending = self.pending.load(Ordering::SeqCst);
+        if !self.came.lock().is_empty() {
+            Some(Duration::ZERO)
+        } else if pending > 0 {
+            Some(LOAD_POLL)
+        } else {
+            None
+        }
+    }
+}
 
 /// Limits for the host of one page.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +103,7 @@ pub struct JsHost<R: Runtime> {
     readiness: DocumentReadiness,
     /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
     storage: Option<gosub_js_api::storage::Opener>,
+    loads: Arc<Loads>,
 }
 
 /// Whether the realm has its `document`.
@@ -117,6 +181,7 @@ impl<R: Runtime> JsHost<R> {
             dom: Dom::Waiting,
             readiness: DocumentReadiness::Loading,
             storage: None,
+            loads: Arc::default(),
         })
     }
 
@@ -183,6 +248,11 @@ impl<R: Runtime> JsHost<R> {
                         log::warn!("the page's scripts run without storage: {}", caught_text::<R>(e));
                     }
                 });
+                let loads = Arc::clone(&self.loads);
+                let loader: Rc<gosub_js_dom::Loader> = Rc::new(move |element, url| loads.start(element, url));
+                self.realm.enter(|s| {
+                    let _ = s.try_catch(|s| gosub_js_dom::set_script_loader::<R>(s, loader));
+                });
                 let readiness = self.readiness;
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
@@ -210,6 +280,31 @@ impl<R: Runtime> JsHost<R> {
             self.realm.drop_jobs();
         }
         result
+    }
+
+    /// Runs the inserted scripts that came, each followed by its checkpoint. Only an ending is
+    /// an error.
+    fn run_loaded(&mut self) -> Result<(), ScriptError> {
+        if self.dom != Dom::Installed {
+            return Ok(());
+        }
+        loop {
+            let Some((element, url, text)) = self.loads.came.lock().pop_front() else {
+                return Ok(());
+            };
+            let result = self.realm.enter(|s| {
+                match s.try_catch(|s| gosub_js_dom::run_loaded_script::<R>(s, element, &url, text.as_deref())) {
+                    Ok(()) => {}
+                    Err(Caught::Terminated(by)) => return Err(ended(by)),
+                    Err(e) => log::debug!("{url} did not run: {}", caught_text::<R>(e)),
+                }
+                s.run_jobs().map_err(ended)
+            });
+            if result.is_err() {
+                self.realm.drop_jobs();
+                return result;
+            }
+        }
     }
 
     fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
@@ -336,13 +431,18 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     }
 
     fn next_timer(&mut self) -> Option<std::time::Duration> {
-        self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s))
+        let timer = self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s));
+        match (timer, self.loads.next()) {
+            (Some(timer), Some(load)) => Some(timer.min(load)),
+            (timer, load) => timer.or(load),
+        }
     }
 
     /// At most [`TIMERS_PER_TURN`] callbacks: timers that keep each other due do not starve
     /// the rest of the thread's work.
     fn run_timers_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
         self.with_lent(lent, |host| {
+            host.run_loaded()?;
             for _ in 0..TIMERS_PER_TURN {
                 let ran = host
                     .realm
@@ -384,6 +484,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
             }
             result
         })
+    }
+
+    fn fetch_scripts_with(&mut self, fetch: ScriptFetch) {
+        *self.loads.fetch.lock() = Some(fetch);
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -1670,6 +1774,55 @@ pub(crate) mod tests {
                 ),
                 text("SecurityError")
             );
+        }
+
+        /// As the script thread does: waits for `next_timer` to say a task is due, then runs it.
+        fn run_due(host: &mut JsHost<V8>, doc: &mut Doc, until: impl Fn(&mut JsHost<V8>, &mut Doc) -> bool) {
+            let start = std::time::Instant::now();
+            while !until(host, doc) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "nothing came");
+                match host.next_timer() {
+                    Some(wait) if wait.is_zero() => host.run_timers_with(to_change(doc)).unwrap(),
+                    Some(wait) => std::thread::sleep(wait),
+                    None => panic!("the host is waiting for nothing"),
+                }
+            }
+        }
+
+        #[test]
+        fn an_inserted_script_is_fetched_off_the_thread_and_runs_as_a_task() {
+            let mut host = lending_host();
+            host.fetch_scripts_with(std::sync::Arc::new(|url: &str| {
+                (url == "https://example.org/x.js").then(|| "window.fromX = 1".to_owned())
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 for (const src of ['x.js', 'gone.js']) { \
+                   const s = document.createElement('script'); s.src = src; \
+                   s.onload = () => seen.push(src + ' load ' + window.fromX); \
+                   s.onerror = () => seen.push(src + ' error'); \
+                   document.head.appendChild(s); \
+                 }",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let seen = |host: &mut JsHost<V8>, doc: &mut Doc| {
+                host.execute_with("seen.slice().sort().join()", &origin(), to_change(doc))
+            };
+            run_due(&mut host, &mut doc, |host, doc| seen(host, doc) != text(""));
+            run_due(&mut host, &mut doc, |host, doc| {
+                seen(host, doc) == text("gone.js error,x.js load 1")
+            });
+            // a fetch thread leaves `pending` just after its script is queued
+            let start = std::time::Instant::now();
+            while host.next_timer().is_some() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5), "still waiting");
+                std::thread::sleep(LOAD_POLL);
+            }
         }
 
         #[test]

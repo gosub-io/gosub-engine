@@ -13,6 +13,10 @@ use std::time::Duration;
 use crate::interaction::InteractionState;
 use gosub_shared::node::NodeId;
 
+/// Fetches the text of the script at an absolute URL, blocking until it has it; `None` for
+/// one that cannot be had. Called on a thread of the host's own, never the script thread.
+pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Where a script came from, for error messages and stack traces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptOrigin {
@@ -286,6 +290,10 @@ pub trait ScriptHost {
     fn dispatch_event(&mut self, _event: &DomEvent, _lent: Lent<'_>) -> Result<bool, ScriptError> {
         Ok(true)
     }
+
+    /// What fetches the scripts a script inserts (`<script src>`) from now on. Without it,
+    /// they fail to load.
+    fn fetch_scripts_with(&mut self, _fetch: ScriptFetch) {}
 
     /// A handle that ends the running script with [`ScriptErrorKind::Terminated`].
     fn terminator(&self) -> ScriptTerminator;

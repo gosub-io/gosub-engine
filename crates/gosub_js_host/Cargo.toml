@@ -11,6 +11,7 @@ gosub_interface = { version = "0.1.2", registry = "gosub", path = "../gosub_inte
 gosub_js = { version = "0.1.0", registry = "gosub", path = "../gosub_js" }
 gosub_js_api = { version = "0.1.1", registry = "gosub", path = "../gosub_js_api" }
 gosub_js_dom = { version = "0.1.0", registry = "gosub", path = "../gosub_js_dom" }
+gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared" }
 log = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
@@ -21,7 +22,6 @@ gosub_js_v8 = { path = "../gosub_js_v8" }
 # a document to lend
 gosub_css3 = { path = "../gosub_css3" }
 gosub_html5 = { path = "../gosub_html5" }
-gosub_shared = { path = "../gosub_shared" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

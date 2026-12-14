@@ -17,6 +17,7 @@ use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
 use gosub_js_api::storage::{Areas, Opener, Storage};
 use gosub_js_v8::V8;
 use gosub_shared::byte_stream::{ByteStream, Encoding};
+use gosub_shared::node::NodeId;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Config;
@@ -210,16 +211,113 @@ fn what_an_inserted_script_throws_is_reported_and_the_insertion_goes_on() {
     assert!(printed.iter().any(|line| line.contains("boom")), "{printed:?}");
 }
 
+/// The scripts the realm asked the loader for: element and URL.
+type Asked = Rc<RefCell<Vec<(NodeId, Option<String>)>>>;
+
+/// [`check`] with a loader that keeps what it is asked for; then each of `came` (URL and
+/// text) is handed back as the host does, and `after` are true.
+fn check_loads(html: &str, scripts: &[&str], came: &[(&str, Option<&str>)], after: &[&str]) -> Asked {
+    let doc = parse(html, Some("https://a.test/dir/page"));
+    let asked: Asked = Rc::default();
+    let seen = Rc::clone(&asked);
+    let mut realm = realm();
+    realm.enter(|s| {
+        let installed = s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, doc)?;
+            gosub_js_dom::set_script_loader::<V8>(s, Rc::new(move |id, url| seen.borrow_mut().push((id, url))))
+        });
+        if installed.is_err() {
+            panic!("install failed");
+        }
+        let truthy =
+            |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            };
+        for script in scripts {
+            truthy(s, script);
+        }
+        for (url, text) in came {
+            let Some(&(id, _)) = asked.borrow().iter().find(|(_, asked)| asked.as_deref() == Some(*url)) else {
+                panic!("{url} was not asked for");
+            };
+            if s.try_catch(|s| gosub_js_dom::run_loaded_script::<V8>(s, id, url, *text))
+                .is_err()
+            {
+                panic!("{url} did not run");
+            }
+        }
+        for script in after {
+            truthy(s, script);
+        }
+    });
+    asked
+}
+
 #[test]
-fn a_script_with_src_does_not_run_its_text() {
-    check(
+fn an_inserted_script_with_src_is_fetched_and_runs_with_load_after() {
+    let asked = check_loads(
         PAGE,
         &[
             MAKE,
-            "globalThis.ran = 0; const s = make('ran++'); s.src = 'x.js'; \
-             document.body.appendChild(s); ran === 0",
+            "globalThis.order = []; const s = make('order.push(\"text\")'); s.src = 'x.js'; \
+             s.onload = () => order.push('load:' + window.fromX); \
+             s.addEventListener('error', () => order.push('error')); \
+             document.body.appendChild(s); order.length === 0",
         ],
+        &[("https://a.test/dir/x.js", Some("window.fromX = 'ran'; order.push('x')"))],
+        &["order.join() === 'x,load:ran'"],
     );
+    assert_eq!(asked.borrow().len(), 1, "fetched once");
+}
+
+#[test]
+fn an_inserted_script_that_cannot_be_had_fires_error() {
+    check_loads(
+        PAGE,
+        &[
+            MAKE,
+            "globalThis.order = []; const s = make(''); s.src = 'https://b.test/gone.js'; \
+             s.onload = () => order.push('load'); s.onerror = e => order.push(e.type); \
+             document.head.appendChild(s); true",
+        ],
+        &[("https://b.test/gone.js", None)],
+        &["order.join() === 'error'"],
+    );
+}
+
+#[test]
+fn a_src_that_is_no_url_is_asked_for_as_none() {
+    let asked = check_loads(
+        PAGE,
+        &[
+            MAKE,
+            "const s = make(''); s.setAttribute('src', ''); document.head.appendChild(s); true",
+            "const t = make(''); t.setAttribute('src', 'https://[x'); document.head.appendChild(t); true",
+        ],
+        &[],
+        &[],
+    );
+    let urls: Vec<_> = asked.borrow().iter().map(|(_, url)| url.clone()).collect();
+    assert_eq!(urls, [None, None]);
+}
+
+#[test]
+fn a_src_script_of_another_type_or_detached_is_not_fetched() {
+    let asked = check_loads(
+        PAGE,
+        &[
+            MAKE,
+            "const m = make(''); m.src = 'm.js'; m.type = 'module'; m.setAttribute('type', 'module'); \
+             document.head.appendChild(m); \
+             const d = document.createElement('div'); const s = make(''); s.src = 'd.js'; \
+             d.appendChild(s); true",
+        ],
+        &[],
+        &[],
+    );
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
 }
 
 /// The areas the realm got, and the URL it asked for them with.

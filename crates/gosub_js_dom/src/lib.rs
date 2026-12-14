@@ -46,6 +46,7 @@ pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
