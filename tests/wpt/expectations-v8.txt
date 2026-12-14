@@ -43,10 +43,23 @@ FILE dom/events/Event-dispatch-bubbles-false.html
 FILE dom/events/Event-dispatch-bubbles-true.html
 FILE dom/events/Event-dispatch-click.html
 HARNESS dom/events/Event-dispatch-click.html
+PASS dom/events/Event-dispatch-click.html :: basic with wrong event class
+PASS dom/events/Event-dispatch-click.html :: disabled checkbox still has activation behavior
+PASS dom/events/Event-dispatch-click.html :: disabled checkbox should fire onclick
+PASS dom/events/Event-dispatch-click.html :: disabled radio should fire onclick
+PASS dom/events/Event-dispatch-click.html :: disabled checkbox should get legacy-canceled-activation behavior 2
+PASS dom/events/Event-dispatch-click.html :: disabled radio should get legacy-canceled-activation behavior 2
+PASS dom/events/Event-dispatch-click.html :: disconnected form should not submit
 FILE dom/events/Event-dispatch-click.tentative.html
+PASS dom/events/Event-dispatch-click.tentative.html :: checkbox morphed into another type should not mutate checked state
+PASS dom/events/Event-dispatch-click.tentative.html :: radio morphed into another type should not steal the existing checked state
 FILE dom/events/Event-dispatch-detached-click.html
 HARNESS dom/events/Event-dispatch-detached-click.html
 FILE dom/events/Event-dispatch-detached-input-and-change.html
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached checkbox should not emit input or change events on click().
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached radio should not emit input or change events on click().
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached checkbox should not emit input or change events on dispatchEvent(new MouseEvent('click')).
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached radio should not emit input or change events on dispatchEvent(new MouseEvent('click')).
 FILE dom/events/Event-dispatch-handlers-changed.html
 FILE dom/events/Event-dispatch-multiple-cancelBubble.html
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
@@ -67,6 +80,17 @@ HARNESS dom/events/Event-dispatch-redispatch.html
 FILE dom/events/Event-dispatch-reenter.html
 FILE dom/events/Event-dispatch-single-activation-behavior.html
 HARNESS dom/events/Event-dispatch-single-activation-behavior.html
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT></INPUT>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT></INPUT>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><BUTTON></BUTTON></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><BUTTON></BUTTON></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <A></A>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <AREA></AREA>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <LABEL><INPUT></INPUT><SPAN></SPAN></LABEL>, only child should be activated.
 FILE dom/events/Event-dispatch-target-moved.html
 FILE dom/events/Event-dispatch-target-removed.html
 FILE dom/events/Event-dispatch-throwing.html
@@ -146,6 +170,7 @@ FILE dom/events/Event-timestamp-cross-realm-getter.html
 FILE dom/events/Event-timestamp-high-resolution.html
 FILE dom/events/Event-timestamp-high-resolution.https.html
 FILE dom/events/Event-timestamp-safe-resolution.html
+PASS dom/events/Event-timestamp-safe-resolution.html :: Event timestamp should not have a resolution better than 5 microseconds
 FILE dom/events/Event-type-empty.html
 PASS dom/events/Event-type-empty.html :: Constructor
 FILE dom/events/Event-type.html
@@ -155,6 +180,8 @@ HARNESS dom/events/focus-event-document-move.html
 FILE dom/events/handler-count.html
 HARNESS dom/events/handler-count.html
 FILE dom/events/KeyEvent-initKeyEvent.html
+PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.initKeyEvent shouldn't be defined (created by constructor)
+PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.prototype.initKeyEvent shouldn't be defined
 FILE dom/events/keypress-dispatch-crash.html
 HARNESS dom/events/keypress-dispatch-crash.html
 FILE dom/events/label-default-action.html
@@ -1137,6 +1164,7 @@ PASS html/dom/historical.html :: document cannot find applet
 PASS html/dom/historical.html :: window cannot find applet
 PASS html/dom/historical.html :: HTMLTableDataCellElement interface is removed
 PASS html/dom/historical.html :: HTMLTableHeaderCellElement interface is removed
+PASS html/dom/historical.html :: HashChangeEvent's initHashChangeEvent method is removed
 FILE html/dom/idlharness.https.html
 ERROR html/dom/idlharness.https.html
 FILE html/dom/partial-updates/tentative/chained-streaming-templates-with-custom-element.html
