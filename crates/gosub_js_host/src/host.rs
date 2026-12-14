@@ -1,9 +1,13 @@
 //! The page's script host on a `gosub_js` runtime.
 
-use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
+use gosub_interface::script::{
+    DocumentReadiness, Lent, LentDocument, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
+    ScriptValue,
+};
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
 };
+use gosub_js_dom::Lending;
 
 use crate::console::{self, ConsoleSink};
 use crate::thread::unavailable;
@@ -19,12 +23,26 @@ pub struct ScriptLimits {
     pub single_threaded: bool,
 }
 
-/// A page's [`ScriptHost`] on the runtime `R`: one realm, with `console` on its global.
+/// A page's [`ScriptHost`] on the runtime `R`: one realm, with `console` and `DOMException`
+/// on its global, and the page's `document` once one is lent ([`JsHost::lends`]).
 pub struct JsHost<R: Runtime> {
     realm: R::Realm,
     /// `JSON.stringify` as the realm started with it, for a script's value: a page can
     /// replace the global one.
     stringify: Root<R>,
+    /// Where the realm finds the document its owner lends each call.
+    lending: Option<Lending>,
+    dom: Dom,
+}
+
+/// Whether the realm has its `document`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dom {
+    /// Installed at the first call that lends a document to change: the realm claims it.
+    Waiting,
+    Installed,
+    /// Installing failed; the realm runs without one.
+    Failed,
 }
 
 impl<R: Runtime> JsHost<R> {
@@ -68,23 +86,61 @@ impl<R: Runtime> JsHost<R> {
         let stringify = realm.enter(|s| {
             s.try_catch(|s| console::install::<R>(s, sink))
                 .map_err(|e| unavailable(&format!("no console: {}", caught_text::<R>(e))))?;
+            // also where there is no document: an API without one throws it too
+            s.try_catch(|s| gosub_js_api::dom_exception::install::<R>(s))
+                .map_err(|e| unavailable(&format!("no DOMException: {}", caught_text::<R>(e))))?;
             s.try_catch(|s| json_stringify::<R>(s))
                 .map_err(|e| unavailable(&format!("no JSON.stringify: {}", caught_text::<R>(e))))
         })?;
 
-        Ok(Self { realm, stringify })
+        Ok(Self {
+            realm,
+            stringify,
+            lending: None,
+            dom: Dom::Waiting,
+        })
     }
-}
 
-impl<R: Runtime> ScriptHost for JsHost<R> {
-    /// A script that is ended (time or memory) takes the promise jobs queued since the last
-    /// checkpoint with it, unrun: there is no telling what they would do, and the next
-    /// checkpoint, the next script's, would run them. A reaction to a promise that is still
-    /// pending is not queued yet, so it stays: whatever settles the promise later (a script,
-    /// host code) queues it, and it runs in that checkpoint, on that one's time. Dropping the
-    /// queue is the host's own step; keeping a pending promise's reactions is HTML's (aborting
-    /// a script empties only its stack, 8.1.4.5), and V8 cannot skip a single job.
-    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+    /// The page's document reaches the realm through `lending`, lent for each call. A call
+    /// that lends a document of another type than `lending`'s lends none.
+    #[must_use]
+    pub fn lends(mut self, lending: Lending) -> Self {
+        self.lending = Some(lending);
+        self
+    }
+
+    /// Runs `run` with what `lent` lends in the realm's hands. The first document lent to be
+    /// changed gets the realm its `document`.
+    fn with_lent<T>(&mut self, lent: Lent<'_>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(lending) = self.lending.clone() else {
+            return run(self);
+        };
+        let Lent { document, interaction } = lent;
+        let to_change = matches!(document, Some(LentDocument::Mut(_)));
+        lending.lend(document, interaction, || {
+            // a loan the lending refused (another type, or one already out) installs nothing
+            if to_change && self.dom == Dom::Waiting && lending.lent_to_change() {
+                self.install_dom(&lending);
+            }
+            run(self)
+        })
+    }
+
+    fn install_dom(&mut self, lending: &Lending) {
+        let installed = self.realm.enter(|s| {
+            s.try_catch(|s| gosub_js_dom::install_lent::<R>(s, lending))
+                .map_err(|e| caught_text::<R>(e))
+        });
+        self.dom = match installed {
+            Ok(()) => Dom::Installed,
+            Err(e) => {
+                log::warn!("the page's scripts run without a document: {e}");
+                Dom::Failed
+            }
+        };
+    }
+
+    fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
             line: origin.line,
@@ -113,9 +169,31 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
 
         result
     }
+}
 
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
-        self.realm.enter(|s| s.run_jobs()).map_err(ended)
+impl<R: Runtime> ScriptHost for JsHost<R> {
+    /// A script that is ended (time or memory) takes the promise jobs queued since the last
+    /// checkpoint with it, unrun: there is no telling what they would do, and the next
+    /// checkpoint, the next script's, would run them. A reaction to a promise that is still
+    /// pending is not queued yet, so it stays: whatever settles the promise later (a script,
+    /// host code) queues it, and it runs in that checkpoint, on that one's time. Dropping the
+    /// queue is the host's own step; keeping a pending promise's reactions is HTML's (aborting
+    /// a script empties only its stack, 8.1.4.5), and V8 cannot skip a single job.
+    fn execute_with(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.with_lent(lent, |host| host.run(source, origin))
+    }
+
+    fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
+        self.with_lent(lent, |host| host.realm.enter(|s| s.run_jobs()).map_err(ended))
+    }
+
+    fn document_readiness(&mut self, _readiness: DocumentReadiness, lent: Lent<'_>) {
+        self.with_lent(lent, |_| {});
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -215,7 +293,7 @@ fn caught_text<R: Runtime>(caught: Caught<'_, R>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gosub_interface::script::ConsoleLevel;
     use gosub_js_v8::V8;
@@ -1037,5 +1115,169 @@ mod tests {
             *lines.lock(),
             [line(ConsoleLevel::Log, "n: 1"), line(ConsoleLevel::Log, "n: 2")]
         );
+    }
+
+    #[test]
+    fn dom_exception_is_there_without_a_document() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "typeof document + ' ' + new DOMException('m', 'NotFoundError').code",
+                &origin()
+            ),
+            Ok(ScriptValue::String("undefined 8".to_owned()))
+        );
+    }
+
+    pub(crate) mod lent {
+        use super::*;
+        use gosub_css3::system::Css3System;
+        use gosub_html5::document::builder::DocumentBuilderImpl;
+        use gosub_html5::document::document_impl::DocumentImpl;
+        use gosub_html5::parser::Html5Parser;
+        use gosub_interface::config::ModuleConfiguration;
+        use gosub_interface::document::Document as _;
+        use gosub_interface::script::DocumentReadiness;
+        use gosub_shared::byte_stream::{ByteStream, Encoding};
+        use gosub_shared::node::NodeId;
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub(crate) struct Config;
+
+        impl ModuleConfiguration for Config {
+            type CssSystem = Css3System;
+            type Document = DocumentImpl<Self>;
+            type HtmlParser = Html5Parser<'static, Self>;
+        }
+
+        pub(crate) type Doc = DocumentImpl<Config>;
+
+        pub(crate) fn parse(html: &str) -> Doc {
+            let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+            let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+            Html5Parser::<Config>::parse_document(&mut stream, &mut doc, None).unwrap();
+            doc
+        }
+
+        fn lending_host() -> JsHost<V8> {
+            host().lends(lending())
+        }
+
+        pub(crate) fn lending() -> Lending {
+            Lending::new(DocumentBuilderImpl::new_document::<Config>(None))
+        }
+
+        pub(crate) fn to_change(doc: &mut Doc) -> Lent<'_> {
+            Lent {
+                document: Some(LentDocument::Mut(doc)),
+                interaction: None,
+            }
+        }
+
+        fn text(value: &str) -> Result<ScriptValue, ScriptError> {
+            Ok(ScriptValue::String(value.to_owned()))
+        }
+
+        const PAGE: &str = "<p id=a>one</p>";
+
+        #[test]
+        fn a_script_reads_and_changes_the_document_lent_to_it() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+
+            assert_eq!(
+                host.execute_with(
+                    "const a = document.getElementById('a'); a.textContent = 'two'; a.localName",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("p")
+            );
+            let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+            assert_eq!(doc.text_value(doc.children(a)[0]), Some("two"));
+        }
+
+        #[test]
+        fn promise_jobs_run_with_the_document_lent_to_the_checkpoint() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+
+            host.execute_with(
+                "Promise.resolve().then(() => { document.getElementById('a').textContent = 'job' })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            assert_eq!(host.microtask_checkpoint_with(to_change(&mut doc)), Ok(()));
+            let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+            assert_eq!(doc.text_value(doc.children(a)[0]), Some("job"));
+        }
+
+        #[test]
+        fn a_script_with_nothing_lent_cannot_reach_the_document() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+
+            let error = host.execute("document.body", &origin()).unwrap_err();
+            assert_eq!(error.message, "Error: the document is in use by the host");
+            assert_eq!(host.execute("typeof document", &origin()), text("object"));
+        }
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct Other;
+
+        impl ModuleConfiguration for Other {
+            type CssSystem = Css3System;
+            type Document = DocumentImpl<Self>;
+            type HtmlParser = Html5Parser<'static, Self>;
+        }
+
+        #[test]
+        fn a_document_of_another_type_does_not_cost_the_realm_its_document() {
+            let mut host = lending_host();
+            let mut other = DocumentBuilderImpl::new_document::<Other>(None);
+            let lent = Lent {
+                document: Some(LentDocument::Mut(&mut other)),
+                interaction: None,
+            };
+            assert_eq!(host.execute_with("typeof document", &origin(), lent), text("undefined"));
+
+            let mut doc = parse(PAGE);
+            assert_eq!(
+                host.execute_with(
+                    "document.getElementById('a').textContent",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("one")
+            );
+        }
+
+        #[test]
+        fn a_shared_document_is_read_only_and_does_not_get_the_realm_its_document() {
+            let mut host = lending_host();
+            let shared = std::sync::Arc::new(parse(PAGE));
+            let read = |host: &mut JsHost<V8>, source: &str| {
+                host.execute_with(
+                    source,
+                    &origin(),
+                    Lent {
+                        document: Some(LentDocument::Shared(&shared)),
+                        interaction: None,
+                    },
+                )
+            };
+
+            // the realm claims the document it scripts, which takes a document lent to change
+            assert_eq!(read(&mut host, "typeof document"), text("undefined"));
+
+            let mut doc = parse(PAGE);
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(read(&mut host, "document.getElementById('a').textContent"), text("one"));
+            let error = read(&mut host, "document.body.textContent = 'x'").unwrap_err();
+            assert_eq!(error.message, "Error: the document is in use by the host");
+        }
     }
 }

@@ -18,16 +18,26 @@ pub(crate) use gosub_js_host::{unavailable, ConsoleSink, ErrorSink, ScriptLimits
 #[cfg(test)]
 pub(crate) mod test_gate;
 
-/// The engine's script host, or why there is none.
+/// The engine's script host for a page whose document is `C`'s, or why there is none. The
+/// document reaches the scripts lent per call.
 #[cfg(feature = "js")]
-pub(crate) fn page_host(limits: ScriptLimits, console: ConsoleSink) -> Result<Box<dyn ScriptHost>, ScriptError> {
-    Ok(Box::new(gosub_js_host::JsHost::<gosub_js_v8::V8>::new(
-        limits, console,
-    )?))
+pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
+    limits: ScriptLimits,
+    console: ConsoleSink,
+) -> Result<Box<dyn ScriptHost>, ScriptError> {
+    // what the owner of a document lent to be changed holds in its place meanwhile
+    let stand_in = gosub_html5::document::builder::DocumentBuilderImpl::new_document::<C>(None);
+    let host =
+        gosub_js_host::JsHost::<gosub_js_v8::V8>::new(limits, console)?.lends(gosub_js_host::Lending::new(stand_in));
+    Ok(Box::new(host))
 }
 
 #[cfg(not(feature = "js"))]
-pub(crate) fn page_host(_limits: ScriptLimits, _console: ConsoleSink) -> Result<Box<dyn ScriptHost>, ScriptError> {
+#[allow(clippy::extra_unused_type_parameters)] // the same call as with `js`
+pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
+    _limits: ScriptLimits,
+    _console: ConsoleSink,
+) -> Result<Box<dyn ScriptHost>, ScriptError> {
     Err(unavailable("this build has no JavaScript engine (cargo feature `js`)"))
 }
 
@@ -121,7 +131,7 @@ mod tests {
     #[cfg(not(feature = "js"))]
     #[test]
     fn a_build_without_js_has_no_host() {
-        let error = page_host(
+        let error = page_host::<crate::html::DefaultRenderConfig>(
             ScriptLimits {
                 heap_bytes: 1 << 20,
                 single_threaded: false,

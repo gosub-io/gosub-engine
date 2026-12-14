@@ -5,7 +5,7 @@ use crate::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::parser::Html5Parser;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
-use gosub_interface::script::ScriptOrigin;
+use gosub_interface::script::{DocumentReadiness, Lent, LentDocument, ScriptOrigin};
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::Timer;
 use log::warn;
@@ -68,6 +68,14 @@ pub trait ScriptSource: Send + Sync + std::fmt::Debug {
     ///
     /// `None` for a script that could not be had; it must not hang instead.
     fn fetch_blocking(&self, url: &str) -> Option<String>;
+}
+
+/// The document being parsed, lent to a script to read and change.
+fn lend(document: &mut dyn std::any::Any) -> Lent<'_> {
+    Lent {
+        document: Some(LentDocument::Mut(document)),
+        interaction: None,
+    }
 }
 
 impl<C: HasDocument> Html5Parser<'_, C> {
@@ -145,14 +153,54 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     }
 
     fn execute_script(&mut self, source: &str, origin: &ScriptOrigin) -> bool {
-        let Some(host) = self.script_host.as_mut() else {
+        if self.script_host.is_none() {
             return false;
-        };
-        if let Err(e) = host.execute(source, origin) {
-            log::debug!("script in {} failed: {e}", origin.url);
         }
+        let held = self.pin_held_nodes();
+        if let Some(host) = self.script_host.as_mut() {
+            if let Err(e) = host.execute_with(source, origin, lend(&mut *self.document)) {
+                log::debug!("script in {} failed: {e}", origin.url);
+            }
+        }
+        self.unpin(&held);
 
         true
+    }
+
+    /// Pins the nodes the parser holds by id and goes on using: the open elements, the active
+    /// formatting elements, and the head and form element pointers. A script can detach any of
+    /// them, and the realm frees a detached tree nothing reaches; the parser still inserts into
+    /// it, or clones it. Freeing happens only while a script runs, so they are pinned around
+    /// each call. Returns what to unpin after it.
+    fn pin_held_nodes(&mut self) -> Vec<NodeId> {
+        let held: Vec<NodeId> = self
+            .open_elements
+            .iter()
+            .copied()
+            .chain(self.active_formatting_elements.iter().filter_map(|e| e.node_id()))
+            .chain(self.head_element)
+            .chain(self.form_element)
+            .collect();
+        for &id in &held {
+            self.document.pin(id);
+        }
+        held
+    }
+
+    fn unpin(&mut self, held: &[NodeId]) {
+        for &id in held {
+            self.document.unpin(id);
+        }
+    }
+
+    /// Tells the host how far the document has loaded.
+    pub(crate) fn document_readiness(&mut self, readiness: DocumentReadiness) {
+        if !self.scripting_enabled || self.is_fragment_case {
+            return;
+        }
+        if let Some(host) = self.script_host.as_mut() {
+            host.document_readiness(readiness, lend(&mut *self.document));
+        }
     }
 
     /// Runs the `defer` and `async` scripts, in document order, now that the document has
@@ -174,11 +222,16 @@ impl<C: HasDocument> Html5Parser<'_, C> {
 
     /// The promise jobs a script queued run once no script is on the stack.
     pub(crate) fn script_checkpoint(&mut self) {
+        if self.script_host.is_none() {
+            return;
+        }
+        let held = self.pin_held_nodes();
         if let Some(host) = self.script_host.as_mut() {
-            if let Err(e) = host.microtask_checkpoint() {
+            if let Err(e) = host.microtask_checkpoint_with(lend(&mut *self.document)) {
                 log::debug!("promise job failed: {e}");
             }
         }
+        self.unpin(&held);
     }
 
     /// Whether an SVG script blocks the parser, and so waits for the stylesheets before it
@@ -303,7 +356,12 @@ mod script_tests {
     struct Recorder(Arc<Mutex<Vec<Call>>>);
 
     impl ScriptHost for Recorder {
-        fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> std::result::Result<ScriptValue, ScriptError> {
+        fn execute_with(
+            &mut self,
+            source: &str,
+            origin: &ScriptOrigin,
+            _lent: Lent<'_>,
+        ) -> std::result::Result<ScriptValue, ScriptError> {
             self.0.lock().push(Call::Execute {
                 source: source.to_owned(),
                 url: origin.url.clone(),
@@ -315,7 +373,7 @@ mod script_tests {
             Ok(ScriptValue::Undefined)
         }
 
-        fn microtask_checkpoint(&mut self) -> std::result::Result<(), ScriptError> {
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> std::result::Result<(), ScriptError> {
             self.0.lock().push(Call::Checkpoint);
             Ok(())
         }
@@ -795,5 +853,154 @@ mod script_tests {
             ran("<script defer>first()</script><script async>second()</script><script src=\"/a.js\"></script>"),
             ["first()", "second()", "a()"]
         );
+    }
+
+    /// A host that hands each script the document the parser lends it, and logs what it is
+    /// told.
+    type OnScript = Box<dyn FnMut(&mut DocumentImpl<Config>)>;
+
+    struct OnDocument {
+        on_script: OnScript,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptHost for OnDocument {
+        fn execute_with(
+            &mut self,
+            source: &str,
+            _origin: &ScriptOrigin,
+            lent: Lent<'_>,
+        ) -> std::result::Result<ScriptValue, ScriptError> {
+            self.log.lock().push(source.to_owned());
+            let Some(LentDocument::Mut(doc)) = lent.document else {
+                panic!("{source}: no document lent to change");
+            };
+            (self.on_script)(doc.downcast_mut().expect("the parser's document"));
+            Ok(ScriptValue::Undefined)
+        }
+
+        fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> std::result::Result<(), ScriptError> {
+            assert!(
+                matches!(lent.document, Some(LentDocument::Mut(_))),
+                "jobs are lent it too"
+            );
+            Ok(())
+        }
+
+        fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+            let lent = matches!(lent.document, Some(LentDocument::Mut(_)));
+            self.log.lock().push(format!("{readiness:?} lent={lent}"));
+        }
+
+        fn terminator(&self) -> ScriptTerminator {
+            ScriptTerminator::noop()
+        }
+    }
+
+    /// Parses `html`, calling `on_script` with the document at each script. The document, and
+    /// what the host was told.
+    fn parse_lending(
+        html: &str,
+        on_script: impl FnMut(&mut DocumentImpl<Config>) + 'static,
+    ) -> (DocumentImpl<Config>, Vec<String>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let options = Html5ParserOptions {
+            scripting_enabled: true,
+            stylesheets: None,
+            scripts: Some(Box::new(OnDocument {
+                on_script: Box::new(on_script),
+                log: Arc::clone(&log),
+            })),
+            script_sources: None,
+        };
+        let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+        let url = Url::parse("https://example.test/page.html").unwrap();
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let log = log.lock().clone();
+        (doc, log)
+    }
+
+    fn by_id(doc: &DocumentImpl<Config>, id: &str) -> Option<NodeId> {
+        doc.node_by_dom_id_in(NodeId::root(), &id.into())
+    }
+
+    #[test]
+    fn a_script_is_lent_the_document_as_parsed_so_far_and_its_change_stays() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let (doc, _) = parse_lending("<p id=a>one</p><script>s()</script><p id=b>two</p>", move |doc| {
+            saw.lock().push((by_id(doc, "a").is_some(), by_id(doc, "b").is_some()));
+            let a = by_id(doc, "a").unwrap();
+            doc.set_attribute(a, "class", "seen");
+        });
+
+        assert_eq!(*seen.lock(), [(true, false)]);
+        let a = by_id(&doc, "a").unwrap();
+        assert_eq!(doc.attributes(a).and_then(|a| a.get("class")), Some("seen"));
+        assert!(by_id(&doc, "b").is_some());
+    }
+
+    #[test]
+    fn the_nodes_the_parser_holds_are_pinned_while_a_script_runs() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let html = "<html id=html><head id=head></head><body id=body>\
+                    <form id=form><b id=b><p id=p><script>s()</script></p></b></form><i id=i>x</i>";
+        let ids = ["html", "head", "body", "form", "b", "p", "i"];
+        let (doc, _) = parse_lending(html, move |doc| {
+            for id in ids {
+                saw.lock()
+                    .push((id, by_id(doc, id).is_some_and(|node| doc.is_pinned(node))));
+            }
+        });
+
+        // open: html body form b p; the head and form pointers; b is a formatting element
+        assert_eq!(
+            *seen.lock(),
+            [
+                ("html", true),
+                ("head", true),
+                ("body", true),
+                ("form", true),
+                ("b", true),
+                ("p", true),
+                ("i", false)
+            ]
+        );
+        for id in ids {
+            let node = by_id(&doc, id).unwrap();
+            assert!(!doc.is_pinned(node), "{id} let go after the script");
+        }
+    }
+
+    #[test]
+    fn an_open_element_a_script_detaches_is_not_freed_and_still_takes_content() {
+        let kept = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&kept);
+        let (doc, _) = parse_lending("<div id=d><script>s()</script>after</div>", move |doc| {
+            let div = by_id(doc, "d").unwrap();
+            doc.detach(div);
+            *keep.lock() = Some((div, doc.free_tree(div)));
+        });
+
+        let (div, freed) = kept.lock().unwrap();
+        assert!(!freed, "pinned while open");
+        assert!(doc.node_by_id(div).is_some());
+        let text: String = doc
+            .children(div)
+            .iter()
+            .filter_map(|&child| doc.text_value(child))
+            .collect();
+        assert_eq!(text, "after");
+        assert_eq!(doc.parent(div), None);
+    }
+
+    #[test]
+    fn the_host_hears_when_the_document_is_parsed_with_the_document_lent() {
+        let (_, log) = parse_lending("<script>first()</script><p>x</p>", |_| {});
+
+        assert_eq!(log, ["first()", "Interactive lent=true", "Complete lent=true"]);
     }
 }

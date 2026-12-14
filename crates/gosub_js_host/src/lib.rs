@@ -12,5 +12,6 @@ mod host;
 mod thread;
 
 pub use console::ConsoleSink;
+pub use gosub_js_dom::Lending;
 pub use host::{JsHost, ScriptLimits};
 pub use thread::{unavailable, DocumentParse, ErrorSink, HostFactory, ScriptThread, Slot, Task};

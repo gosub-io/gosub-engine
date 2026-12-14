@@ -13,7 +13,9 @@ use crate::fork_server::protocol::{
 use crate::net::resource_loader::ResourceLoader;
 use crate::net::types::ResourceKind;
 use gosub_html5::parser::ScriptSource;
-use gosub_interface::script::{ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue};
+use gosub_interface::script::{
+    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+};
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -116,17 +118,23 @@ impl Inner {
     }
 
     /// Runs a script with `limit` to spend. What it leaves is for its promise jobs.
-    fn execute(&mut self, limit: Duration, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+    fn execute(
+        &mut self,
+        limit: Duration,
+        source: &str,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
         // an instant, not what is left: the jobs may start later than the script ended
         self.jobs_end = Instant::now() + limit;
-        self.bounded(limit, |host| host.execute(source, origin))
+        self.bounded(limit, |host| host.execute_with(source, origin, lent))
     }
 
     /// Runs the promise jobs of the script that ran last, in the time it left. The alarm
     /// asks once, so they get a deadline of their own.
-    fn jobs(&mut self) -> Result<(), ScriptError> {
+    fn jobs(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
         let left = self.jobs_end.saturating_duration_since(Instant::now());
-        self.bounded(left, |host| host.microtask_checkpoint())
+        self.bounded(left, |host| host.microtask_checkpoint_with(lent))
     }
 }
 
@@ -141,14 +149,18 @@ pub(super) struct PageScripts {
 
 impl PageScripts {
     /// A host for the document at `url`, or `None` when this build has no script engine.
-    pub(super) fn new(settings: ScriptSettings, url: &str, request_ends: Instant) -> Option<Self> {
+    pub(super) fn new<C: crate::html::RenderConfiguration>(
+        settings: ScriptSettings,
+        url: &str,
+        request_ends: Instant,
+    ) -> Option<Self> {
         let reports = Arc::new(Mutex::new(Reports::default()));
         let console = Arc::clone(&reports);
         let limits = ScriptLimits {
             heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
             single_threaded: true,
         };
-        let host = script::page_host(
+        let host = script::page_host::<C>(
             limits,
             Arc::new(move |level, text| {
                 let mut reports = console.lock();
@@ -201,13 +213,13 @@ impl PageScripts {
         };
         self.reports.lock().origin = clip_script_text(origin.url.clone());
         let mut inner = self.inner.borrow_mut();
-        let result = inner.execute(limit, source, &origin);
+        let result = inner.execute(limit, source, &origin, Lent::default());
         // Then its promise jobs, unless it was ended, in what is left of `limit`. Jobs that
         // are ended report that over the script's own exception. Both as the script thread
         // has it.
         let result = match result {
             Err(e) if e.kind != ScriptErrorKind::Exception => Err(e),
-            result => inner.jobs().and(result),
+            result => inner.jobs(Lent::default()).and(result),
         };
         drop(inner);
 
@@ -240,24 +252,33 @@ struct Parsing {
 }
 
 impl ScriptHost for Parsing {
-    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+    fn execute_with(
+        &mut self,
+        source: &str,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
         self.reports.lock().origin = clip_script_text(origin.url.clone());
         let mut inner = self.inner.borrow_mut();
         let limit = inner.limit;
-        let result = inner.execute(limit, source, origin);
+        let result = inner.execute(limit, source, origin, lent);
         if let Err(e) = &result {
             self.reports.lock().error(e);
         }
         result
     }
 
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+    fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
         let mut inner = self.inner.borrow_mut();
-        let result = inner.jobs();
+        let result = inner.jobs(lent);
         if let Err(e) = &result {
             self.reports.lock().error(e);
         }
         result
+    }
+
+    fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        self.inner.borrow_mut().host.document_readiness(readiness, lent);
     }
 
     fn terminator(&self) -> ScriptTerminator {

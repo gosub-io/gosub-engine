@@ -2,10 +2,14 @@
 //!
 //! The engine and the HTML parser talk to a script engine through [`ScriptHost`] only.
 //! Source text goes in and plain data comes out: no script value, object or callback
-//! crosses this interface, so nothing here names a script engine.
+//! crosses this interface, so nothing here names a script engine. What a script works on, the
+//! document and what the user did to it, its owner lends for the call ([`Lent`]).
 
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+
+use crate::interaction::InteractionState;
 
 /// Where a script came from, for error messages and stack traces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,16 +115,71 @@ impl fmt::Debug for ScriptTerminator {
     }
 }
 
+/// The document a script runs on, as its owner holds it (`C::Document`), lent for one call.
+pub enum LentDocument<'a> {
+    /// The scripts may read and change it.
+    Mut(&'a mut dyn Any),
+    /// An `Arc<C::Document>` the owner shares with others: the scripts may read it, and a
+    /// change throws.
+    Shared(&'a dyn Any),
+}
+
+/// What the owner of a document lends its scripts for one call. The host gives it back when
+/// the call returns; between calls the scripts have no document.
+#[derive(Default)]
+pub struct Lent<'a> {
+    pub document: Option<LentDocument<'a>>,
+    /// What the user did to the document, as its selectors read it (`:hover`, `:focus`).
+    pub interaction: Option<&'a mut InteractionState>,
+}
+
+impl Lent<'_> {
+    /// The same loan for a shorter call, so it can be lent again after it.
+    pub fn reborrow(&mut self) -> Lent<'_> {
+        Lent {
+            document: match &mut self.document {
+                Some(LentDocument::Mut(document)) => Some(LentDocument::Mut(&mut **document)),
+                Some(LentDocument::Shared(document)) => Some(LentDocument::Shared(*document)),
+                None => None,
+            },
+            interaction: self.interaction.as_deref_mut(),
+        }
+    }
+}
+
+/// How far a document has loaded (HTML 3.1.3, "current document readiness").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentReadiness {
+    Loading,
+    /// Parsed; its deferred scripts are still to run.
+    Interactive,
+    Complete,
+}
+
 /// A script engine with one global scope: what one document's scripts run in.
 pub trait ScriptHost {
-    /// Runs a classic script to completion. A script that is ended (terminated, or out of
-    /// memory) takes the promise jobs queued since the last checkpoint with it, unrun. Its
-    /// reactions to promises still pending stay, and run in the checkpoint of whatever
-    /// settles them, on its time.
-    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError>;
+    /// Runs a classic script to completion, with what `lent` lends it. A script that is ended
+    /// (terminated, or out of memory) takes the promise jobs queued since the last checkpoint
+    /// with it, unrun. Its reactions to promises still pending stay, and run in the checkpoint
+    /// of whatever settles them, on its time.
+    fn execute_with(&mut self, source: &str, origin: &ScriptOrigin, lent: Lent<'_>)
+        -> Result<ScriptValue, ScriptError>;
 
-    /// Runs the promise jobs the scripts so far have queued.
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError>;
+    /// [`execute_with`](ScriptHost::execute_with), with nothing lent.
+    fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+        self.execute_with(source, origin, Lent::default())
+    }
+
+    /// Runs the promise jobs the scripts so far have queued, with what `lent` lends them.
+    fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError>;
+
+    /// [`microtask_checkpoint_with`](ScriptHost::microtask_checkpoint_with), with nothing lent.
+    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+        self.microtask_checkpoint_with(Lent::default())
+    }
+
+    /// The document `lent` lends has reached `readiness`. Runs no page script.
+    fn document_readiness(&mut self, _readiness: DocumentReadiness, _lent: Lent<'_>) {}
 
     /// A handle that ends the running script with [`ScriptErrorKind::Terminated`].
     fn terminator(&self) -> ScriptTerminator;
@@ -137,11 +196,16 @@ pub trait ScriptHost {
 pub struct NullScriptHost;
 
 impl ScriptHost for NullScriptHost {
-    fn execute(&mut self, _source: &str, _origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+    fn execute_with(
+        &mut self,
+        _source: &str,
+        _origin: &ScriptOrigin,
+        _lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
         Ok(ScriptValue::Undefined)
     }
 
-    fn microtask_checkpoint(&mut self) -> Result<(), ScriptError> {
+    fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
         Ok(())
     }
 

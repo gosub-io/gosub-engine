@@ -274,6 +274,11 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// this once it is done; a document that keeps no spare capacity leaves it as is.
     fn shrink_to_fit(&mut self) {}
 
+    /// Marks `id` as held by its owner, so a script cannot have it freed while it is (an
+    /// element the parser still has open). Counted: each `pin` is undone by one `unpin`.
+    fn pin(&mut self, id: NodeId);
+    fn unpin(&mut self, id: NodeId);
+
     // CSS stylesheets
 
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet];

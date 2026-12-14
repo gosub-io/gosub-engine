@@ -2337,7 +2337,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         });
 
         Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host(limits, console)),
+            Box::new(move || script::page_host::<C>(limits, console)),
             origin,
         ))
     }

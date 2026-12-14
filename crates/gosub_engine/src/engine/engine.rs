@@ -10115,6 +10115,56 @@ mod tests {
 
     #[cfg(feature = "js")]
     #[tokio::test]
+    async fn page_scripts_read_and_change_the_document_as_it_is_parsed() {
+        let html = "<p id=a>one</p>\
+                    <script>const a = document.getElementById('a'); console.log(a.textContent);\
+                    a.textContent = 'two'; var left = document.querySelectorAll('p').length</script>\
+                    <p>b</p><script>console.log(a.textContent, document.querySelectorAll('p').length)</script>";
+
+        assert_eq!(page_script_output(true, html).await, ["one", "two 2", "left: 1.0"]);
+    }
+
+    /// The document is the page's for a script sent after the load, also on a page that ran
+    /// no script of its own.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn execute_script_sees_the_document_the_page_was_parsed_into() {
+        use crate::events::{NavigationEvent, TabCommand};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<p id=a>one</p><p>two</p>".to_owned(),
+            base_url: "https://example.test/page.html".into(),
+        })
+        .await
+        .expect("load");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Finished { .. },
+                    ..
+                }) = events.recv().await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "document.getElementById('a').textContent + ' ' + document.querySelectorAll('p').length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("one 2"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "js")]
+    #[tokio::test]
     async fn an_inline_script_that_fails_is_reported_and_the_next_one_runs() {
         let html = "<html>\n<body>\n<script>\n  missing()\n</script>\n<script>console.log('after')</script>";
 

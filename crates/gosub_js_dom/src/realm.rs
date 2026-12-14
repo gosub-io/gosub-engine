@@ -28,6 +28,7 @@ use crate::element::{Element, HTMLElement, HTMLTemplateElement};
 use crate::event::EventTargetData;
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
+use crate::lend::DocSource;
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
@@ -46,7 +47,7 @@ pub type InteractionHandle = Rc<RefCell<InteractionState>>;
 #[derive(Trace)]
 pub struct DomData<R: Runtime> {
     #[trace(skip)]
-    doc: DocHandle,
+    doc: Rc<dyn DocSource>,
     /// The state the host lent with [`lend_interaction`]; an empty one until then.
     #[trace(skip)]
     interaction: RefCell<InteractionHandle>,
@@ -85,7 +86,7 @@ pub struct DomData<R: Runtime> {
 }
 
 impl<R: Runtime> DomData<R> {
-    pub(crate) fn new(doc: DocHandle) -> Self {
+    pub(crate) fn new(doc: Rc<dyn DocSource>) -> Self {
         Self {
             doc,
             interaction: RefCell::default(),
@@ -112,9 +113,9 @@ impl<R: Runtime> DomData<R> {
     }
 
     /// Takes the document for this realm: false when another realm has it, `None` when the
-    /// host holds the document.
+    /// host holds the document, or lends it to be read only.
     pub(crate) fn claim(&self) -> Option<bool> {
-        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let mut doc = self.doc.write()?;
         Some(doc.claim_scripting(&self.claim))
     }
 }
@@ -162,18 +163,18 @@ pub(crate) fn dom<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<&'s DomData<
 }
 
 /// Runs `f` on the realm's document. No script runs while it is borrowed. A document the
-/// host holds mutably throws an `Error` rather than panic in the callback.
+/// host holds mutably, or does not lend, throws an `Error` rather than panic in the callback.
 pub(crate) fn read<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&dyn DomTree) -> T) -> JsResult<T> {
     let dom = dom::<R>(s)?;
-    match dom.doc.try_borrow() {
-        Ok(doc) => Ok(f(&*doc)),
-        Err(_) => Err(in_use::<R>(s)),
+    match dom.doc.read() {
+        Some(doc) => Ok(f(&*doc)),
+        None => Err(in_use::<R>(s)),
     }
 }
 
 /// Runs `f` on the realm's document, to change it. No script runs while it is borrowed. A
-/// document the host holds throws an `Error` rather than panic in the callback. Frees the
-/// trees whose wrappers were collected first.
+/// document the host holds, or lends to be read only, throws an `Error` rather than panic in
+/// the callback. Frees the trees whose wrappers were collected first.
 pub(crate) fn write<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn DomTree) -> T) -> JsResult<T> {
     free_collected::<R>(s)?;
     write_now::<R, _>(s, f)
@@ -181,9 +182,9 @@ pub(crate) fn write<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut
 
 fn write_now<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn DomTree) -> T) -> JsResult<T> {
     let dom = dom::<R>(s)?;
-    match dom.doc.try_borrow_mut() {
-        Ok(mut doc) => Ok(f(&mut *doc)),
-        Err(_) => Err(in_use::<R>(s)),
+    match dom.doc.write() {
+        Some(mut doc) => Ok(f(&mut *doc)),
+        None => Err(in_use::<R>(s)),
     }
 }
 
@@ -582,7 +583,7 @@ pub(crate) fn settle<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -> 
 fn free_collected<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
     let dom = dom::<R>(s)?;
     // a document the host holds: keep the lists for the next write, which this one is not
-    if dom.doc.try_borrow_mut().is_err() {
+    if dom.doc.write().is_none() {
         return Ok(());
     }
     let roots = match dom.collected.try_borrow_mut() {

@@ -8722,5 +8722,66 @@ mod tests {
                 settle(&mut ctx).await;
             }
         }
+
+        /// A script sent to the page's thread (ExecuteScript) is lent the document half's
+        /// document: to change while nothing renders from it, to read once a render shares it.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_on_the_thread_is_lent_the_document_to_change_until_it_is_rendered() {
+            use gosub_interface::script::{ScriptError, ScriptValue};
+
+            async fn run(thread: &ScriptThread, source: &str) -> Result<ScriptValue, ScriptError> {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let sent = thread.submit(
+                    source.to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = reply.send(result);
+                    }),
+                );
+                sent.unwrap();
+                answer.await.unwrap()
+            }
+            fn text(value: &str) -> Result<ScriptValue, ScriptError> {
+                Ok(ScriptValue::String(value.to_owned()))
+            }
+
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(limits, Arc::new(|_, _| {}))
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+
+            let changed = run(
+                &thread,
+                "const a = document.getElementById('a'); a.textContent = 'two'; a.textContent",
+            );
+            assert_eq!(changed.await, text("two"));
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("two"), "changed in the document half's hands");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("two")
+            );
+            let error = run(&thread, "document.getElementById('a').textContent = 'three'")
+                .await
+                .unwrap_err();
+            assert_eq!(error.message, "Error: the document is in use by the host");
+        }
     }
 }

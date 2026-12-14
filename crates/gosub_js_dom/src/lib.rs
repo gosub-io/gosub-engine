@@ -17,6 +17,7 @@ mod element;
 mod event;
 mod html_collection;
 mod html_element;
+mod lend;
 mod node;
 mod node_list;
 mod parent_node;
@@ -24,6 +25,8 @@ mod realm;
 mod style;
 mod token_list;
 mod tree;
+
+use std::rc::Rc;
 
 use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
 
@@ -33,6 +36,7 @@ pub use element::{Element, HTMLElement, HTMLTemplateElement};
 pub use event::{CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
+pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, DocHandle, DomData, DomRealm, InteractionHandle};
@@ -63,10 +67,21 @@ const UNFORGEABLE: PropertyFlags = PropertyFlags {
 /// has one realm at a time: one that another live realm has throws an `Error`. After an
 /// error the realm is half set up and cannot be installed again: discard it.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult<()> {
+    install_source::<R>(s, Rc::new(lend::Owned(doc)))
+}
+
+/// [`install`] for a document its owner lends the realm per call through `lending`, with the
+/// interaction state it lends. Only while one is lent to be changed: the realm claims it.
+pub fn install_lent<'s, R: Runtime>(s: &mut R::Scope<'s>, lending: &Lending) -> JsResult<()> {
+    install_source::<R>(s, lending.source())?;
+    lend_interaction::<R>(s, lending.interaction())
+}
+
+fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSource>) -> JsResult<()> {
     if s.namespace::<DomRealm>().is_some() {
         return Err(s.throw_error(ErrorKind::TypeError, "the realm already has a document"));
     }
-    let Ok(root) = doc.try_borrow().map(|doc| doc.root()) else {
+    let Some(root) = doc.read().map(|doc| doc.root()) else {
         return Err(realm::in_use::<R>(s));
     };
     let data = DomData::new(doc);

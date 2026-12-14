@@ -7,6 +7,7 @@
 //! One is made per document and dropped with it.
 
 use super::*;
+use gosub_interface::script::{Lent, LentDocument};
 
 /// The document half of a [`BrowsingContext`]; see the module docs.
 pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRenderConfig> {
@@ -319,6 +320,34 @@ impl<C: RenderConfiguration> DocumentState<C> {
     #[cfg(test)]
     pub(super) fn document(&self) -> Option<&Arc<EngineDocument<C>>> {
         self.document.as_ref()
+    }
+
+    /// Calls `run` once, with the document and the interaction state lent to a script of the
+    /// page. The document is lent to be changed while nothing else holds it (no render yet);
+    /// once a render shares it, to be read only, until a change can reach the screen.
+    /// Afterwards the ids this half keeps are let go of where the script freed their node.
+    pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) {
+        let Some(doc) = self.document.as_mut() else {
+            return run(Lent::default());
+        };
+        if Arc::get_mut(doc).is_none() {
+            return run(Lent {
+                document: Some(LentDocument::Shared(&*doc)),
+                interaction: Some(&mut self.interaction),
+            });
+        }
+        let changes = doc.changes();
+        run(Lent {
+            document: Arc::get_mut(doc).map(|doc| LentDocument::Mut(doc)),
+            interaction: Some(&mut self.interaction),
+        });
+        if doc.changes() != changes {
+            self.interaction.prune::<C>(doc);
+            if self.hover_leaf.is_some_and(|leaf| !doc.contains(leaf)) {
+                self.hover_leaf = None;
+            }
+            self.damage.rebuild();
+        }
     }
 
     /// Install the rasterizer the tab got after this document.

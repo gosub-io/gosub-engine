@@ -1,0 +1,200 @@
+//! A document its owner lends the realm for one call at a time.
+//!
+//! The owner keeps the document: the parser holds it while it parses, the engine shares it with
+//! what renders it. For each call into the realm it lends it, and the realm reads and changes it
+//! through the [`Lending`] it was installed with. Between calls the realm has none: a script
+//! that reaches for it then throws the error of a document the host holds.
+
+use std::any::Any;
+use std::cell::{Ref, RefCell, RefMut};
+use std::mem;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gosub_interface::interaction::InteractionState;
+use gosub_interface::script::LentDocument;
+
+use crate::realm::InteractionHandle;
+use crate::tree::DomTree;
+
+/// Where the realm finds its document when it reads or changes it. `None` when it has none to
+/// read, or none it may change: the member throws.
+pub(crate) trait DocSource {
+    fn read(&self) -> Option<Ref<'_, dyn DomTree>>;
+    fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>>;
+}
+
+/// A document the realm has for its life, as [`crate::install`] takes it.
+pub(crate) struct Owned(pub(crate) Rc<RefCell<dyn DomTree>>);
+
+impl DocSource for Owned {
+    fn read(&self) -> Option<Ref<'_, dyn DomTree>> {
+        self.0.try_borrow().ok()
+    }
+
+    fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>> {
+        self.0.try_borrow_mut().ok()
+    }
+}
+
+/// The owner's half of a lent document: [`Lending::lend`] puts it in the realm's hands for one
+/// call. Cloning gives another handle to the same slot.
+#[derive(Clone)]
+pub struct Lending {
+    slot: Rc<dyn Slot>,
+    interaction: InteractionHandle,
+}
+
+impl Lending {
+    /// A slot for documents of type `D`. `stand_in` is any `D`: while a document is lent to be
+    /// changed, its owner holds the stand-in in its place.
+    pub fn new<D: DomTree + Any>(stand_in: D) -> Self {
+        Self {
+            slot: Rc::new(TypedSlot {
+                lent: RefCell::new(Lent::Nothing),
+                stand_in: RefCell::new(Some(stand_in)),
+            }),
+            interaction: InteractionHandle::default(),
+        }
+    }
+
+    /// Runs `run` with `document` and `interaction` in the realm's hands, and gives them back
+    /// after it, also when it panics. A document of another type than the slot's is not lent.
+    pub fn lend<T>(
+        &self,
+        document: Option<LentDocument<'_>>,
+        interaction: Option<&mut InteractionState>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let mut back = GiveBack {
+            slot: &*self.slot,
+            document: None,
+            interaction: None,
+            state: &self.interaction,
+        };
+        if let Some(mut document) = document {
+            if self.slot.put(&mut document) {
+                back.document = Some(document);
+            }
+        }
+        if let Some(interaction) = interaction {
+            mem::swap(&mut *self.interaction.borrow_mut(), interaction);
+            back.interaction = Some(interaction);
+        }
+
+        run()
+    }
+
+    /// Whether a document is lent to be changed right now.
+    pub fn lent_to_change(&self) -> bool {
+        self.slot.write().is_some()
+    }
+
+    pub(crate) fn source(&self) -> Rc<dyn DocSource> {
+        let slot: Rc<dyn Slot> = Rc::clone(&self.slot);
+        slot
+    }
+
+    pub(crate) fn interaction(&self) -> InteractionHandle {
+        Rc::clone(&self.interaction)
+    }
+}
+
+/// Puts back what [`Lending::lend`] lent when it is dropped.
+struct GiveBack<'a, 'd> {
+    slot: &'a dyn Slot,
+    document: Option<LentDocument<'d>>,
+    interaction: Option<&'d mut InteractionState>,
+    state: &'a InteractionHandle,
+}
+
+impl Drop for GiveBack<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(document) = &mut self.document {
+            self.slot.take(document);
+        }
+        if let Some(interaction) = self.interaction.take() {
+            mem::swap(&mut *self.state.borrow_mut(), interaction);
+        }
+    }
+}
+
+trait Slot: DocSource {
+    /// Puts `document` in the slot, if it is of the slot's type. Whether it did.
+    fn put(&self, document: &mut LentDocument<'_>) -> bool;
+    /// Gives back the document `put` took from `document`.
+    fn take(&self, document: &mut LentDocument<'_>);
+}
+
+enum Lent<D> {
+    Nothing,
+    Mut(D),
+    Shared(Arc<D>),
+}
+
+struct TypedSlot<D> {
+    lent: RefCell<Lent<D>>,
+    /// What the owner holds while its document is lent to be changed: the slot's when none is.
+    stand_in: RefCell<Option<D>>,
+}
+
+impl<D: DomTree + Any> DocSource for TypedSlot<D> {
+    fn read(&self) -> Option<Ref<'_, dyn DomTree>> {
+        let lent = self.lent.try_borrow().ok()?;
+        Ref::filter_map(lent, |lent| match lent {
+            Lent::Nothing => None,
+            Lent::Mut(document) => Some(document as &dyn DomTree),
+            Lent::Shared(document) => Some(&**document as &dyn DomTree),
+        })
+        .ok()
+    }
+
+    fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>> {
+        let lent = self.lent.try_borrow_mut().ok()?;
+        RefMut::filter_map(lent, |lent| match lent {
+            Lent::Mut(document) => Some(document as &mut dyn DomTree),
+            Lent::Nothing | Lent::Shared(_) => None,
+        })
+        .ok()
+    }
+}
+
+impl<D: DomTree + Any> Slot for TypedSlot<D> {
+    fn put(&self, document: &mut LentDocument<'_>) -> bool {
+        let mut lent = self.lent.borrow_mut();
+        // one loan at a time: a second would put the first one's document out of reach
+        if !matches!(*lent, Lent::Nothing) {
+            return false;
+        }
+        match document {
+            LentDocument::Mut(document) => {
+                let Some(document) = document.downcast_mut::<D>() else {
+                    return false;
+                };
+                let Some(mut stand_in) = self.stand_in.borrow_mut().take() else {
+                    return false;
+                };
+                mem::swap(document, &mut stand_in);
+                *lent = Lent::Mut(stand_in);
+                true
+            }
+            LentDocument::Shared(document) => {
+                let Some(document) = document.downcast_ref::<Arc<D>>() else {
+                    return false;
+                };
+                *lent = Lent::Shared(Arc::clone(document));
+                true
+            }
+        }
+    }
+
+    fn take(&self, document: &mut LentDocument<'_>) {
+        let lent = mem::replace(&mut *self.lent.borrow_mut(), Lent::Nothing);
+        if let (Lent::Mut(mut lent), LentDocument::Mut(document)) = (lent, document) {
+            if let Some(document) = document.downcast_mut::<D>() {
+                mem::swap(document, &mut lent);
+                *self.stand_in.borrow_mut() = Some(lent);
+            }
+        }
+    }
+}
