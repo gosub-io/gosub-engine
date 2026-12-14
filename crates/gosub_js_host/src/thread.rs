@@ -16,7 +16,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gosub_interface::script::{
-    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+    DocumentReadiness, Lent, MouseInput, PageEvent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
+    ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -40,6 +41,8 @@ pub type DocumentParse = Box<dyn FnOnce(Box<dyn ScriptHost>) + Send>;
 pub type Slot = Option<Box<dyn std::any::Any>>;
 /// Work on what the page keeps on its script thread, run there in turn with its scripts.
 pub type Task = Box<dyn FnOnce(&mut Slot) + Send>;
+/// A [`Task`] that also reaches the page's scripts.
+pub type ScriptTask = Box<dyn FnOnce(&mut Slot, &mut Scripts<'_>) + Send>;
 /// Lends a script that is not the parse's what the page keeps on its script thread: calls the
 /// runner it is given once, with the page's document and interaction state, or with nothing.
 pub type Lender = Box<dyn Fn(&mut Slot, &mut dyn FnMut(Lent<'_>)) + Send>;
@@ -68,6 +71,48 @@ enum Work {
     Script(Job),
     Parse(ParseJob),
     Task(Task),
+    ScriptTask(ScriptTask),
+}
+
+/// The page's scripts as a [`ScriptTask`] reaches them.
+pub struct Scripts<'a> {
+    /// `None` while the page has no host: none was made, or it failed.
+    host: Option<&'a mut dyn ScriptHost>,
+    shared: &'a Shared,
+}
+
+impl Scripts<'_> {
+    /// Whether the page has scripts: a host was made for them.
+    pub fn active(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// [`ScriptHost::dispatch_mouse_with`], timed as a timer is: the watch ends a listener
+    /// that runs past the limit. Without scripts nothing listens: true.
+    pub fn dispatch_mouse(&mut self, event: &MouseInput, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.timed(|host| host.dispatch_mouse_with(event, lent))
+    }
+
+    /// [`ScriptHost::dispatch_event_with`], timed as [`Self::dispatch_mouse`] is.
+    pub fn dispatch_event(&mut self, event: &PageEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.timed(|host| host.dispatch_event_with(event, lent))
+    }
+
+    fn timed(
+        &mut self,
+        run: impl FnOnce(&mut dyn ScriptHost) -> Result<bool, ScriptError>,
+    ) -> Result<bool, ScriptError> {
+        let Some(host) = self.host.as_deref_mut() else {
+            return Ok(true);
+        };
+        let running = Running {
+            id: self.shared.next_id(),
+            since: Instant::now(),
+            by_parse: false,
+            by_task: true,
+        };
+        self.shared.running(host, running, run)
+    }
 }
 
 /// The script the thread is running.
@@ -255,6 +300,12 @@ impl ScriptThread {
         self.queue(Work::Task(task))
     }
 
+    /// [`run_task`](Self::run_task) for a task that also reaches the page's scripts. It does
+    /// not make a host for them: a page whose scripts never ran has none.
+    pub fn run_task_with_scripts(&self, task: ScriptTask) -> Result<(), ScriptError> {
+        self.queue(Work::ScriptTask(task))
+    }
+
     /// Queues the parse of the page's document: `parse` runs on the script thread with the
     /// page's host, and `on_error` gets the scripts that fail. `finished` is dropped when
     /// `parse` has returned.
@@ -408,6 +459,15 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
                 drop(job.finished);
             }
             Work::Task(task) => task(&mut slot),
+            Work::ScriptTask(task) => {
+                let mut host = host.borrow_mut();
+                let host = host.made.as_mut().and_then(|made| made.as_mut().ok());
+                let mut scripts = Scripts {
+                    host: host.map(|host| &mut **host as &mut dyn ScriptHost),
+                    shared,
+                };
+                task(&mut slot, &mut scripts);
+            }
         }
         wake = run_timers(&host, shared, &mut slot, &mut lender);
     }

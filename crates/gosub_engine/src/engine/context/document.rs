@@ -97,6 +97,8 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The referrer policy that link asks for (see [`crate::html::link_referrer_policy`]);
     /// `None` leaves the document's.
     pub(super) hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
+    /// The press a page's scripts wait for the release of, and the click count.
+    pub(super) mouse: super::mouse::Mouse,
     /// Cursor shape for what is under the pointer, as the tab half hit it (see [`Self::hover`]).
     pub(super) hover_cursor: CursorShape,
     /// Gestures in progress and what the last one asked of the embedder; see [`PageInput`].
@@ -287,6 +289,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_chain_sensitive: false,
             hover_link_url: None,
             hover_link_policy: None,
+            mouse: Default::default(),
             hover_cursor: CursorShape::Default,
             input: setup.input,
             autofocus: Default::default(),

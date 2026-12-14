@@ -1,8 +1,8 @@
 //! The page's script host on a `gosub_js` runtime.
 
 use gosub_interface::script::{
-    DocumentReadiness, Lent, LentDocument, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
-    ScriptValue,
+    DocumentReadiness, Lent, LentDocument, MouseInput, PageEvent, ScriptError, ScriptErrorKind, ScriptHost,
+    ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -282,6 +282,60 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                 log::debug!("a listener for the document's readiness was ended: {e}");
             }
         });
+    }
+
+    fn dispatch_mouse_with(&mut self, event: &MouseInput, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.with_lent(lent, |host| {
+            if host.dom != Dom::Installed {
+                return Ok(true);
+            }
+            let init = gosub_js_dom::MouseInit {
+                client_x: event.client_x,
+                client_y: event.client_y,
+                screen_x: event.client_x,
+                screen_y: event.client_y,
+                button: event.button,
+                detail: event.detail,
+                ..Default::default()
+            };
+            let result = host.realm.enter(|s| {
+                let fired =
+                    match s.try_catch(|s| gosub_js_dom::fire_mouse::<R>(s, event.target, event.kind, init, true)) {
+                        Ok(not_canceled) => not_canceled,
+                        // a target the realm cannot reach: nothing listened
+                        Err(Caught::Exception { .. }) => true,
+                        Err(Caught::Terminated(by)) => return Err(ended(by)),
+                    };
+                s.run_jobs().map_err(ended)?;
+                Ok(fired)
+            });
+            if result.is_err() {
+                host.realm.drop_jobs();
+            }
+            result
+        })
+    }
+
+    fn dispatch_event_with(&mut self, event: &PageEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.with_lent(lent, |host| {
+            if host.dom != Dom::Installed {
+                return Ok(true);
+            }
+            let result = host.realm.enter(|s| {
+                let fired = match s.try_catch(|s| gosub_js_dom::fire_cancelable::<R>(s, event.target, event.kind)) {
+                    Ok(not_canceled) => not_canceled,
+                    // a target the realm cannot reach: nothing listened
+                    Err(Caught::Exception { .. }) => true,
+                    Err(Caught::Terminated(by)) => return Err(ended(by)),
+                };
+                s.run_jobs().map_err(ended)?;
+                Ok(fired)
+            });
+            if result.is_err() {
+                host.realm.drop_jobs();
+            }
+            result
+        })
     }
 
     fn next_timer(&mut self) -> Option<std::time::Duration> {
@@ -1560,6 +1614,157 @@ pub(crate) mod tests {
                     &origin()
                 ),
                 Ok(ScriptValue::String("https://example.com/c?x=1 1,2".to_owned()))
+            );
+        }
+
+        const CLICKS: &str = "<div id=d><button id=b>b</button></div>\
+            <input id=c type=checkbox><input id=r type=radio checked>";
+
+        #[test]
+        fn click_fires_a_mouse_event_that_is_not_trusted() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const b = document.getElementById('b'); \
+                     document.getElementById('d').addEventListener('click', (e) => seen.push( \
+                         e.constructor.name + ' ' + (e instanceof Event) + ' ' + e.isTrusted + ' ' + e.bubbles + \
+                         ' ' + e.cancelable + ' ' + e.detail + ' ' + (e.target === b) + ' ' + (e.view === window))); \
+                     b.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("MouseEvent true false true true 1 true true")
+            );
+        }
+
+        #[test]
+        fn a_click_inside_a_click_listener_of_the_same_element_is_not_fired() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "let n = 0; const b = document.getElementById('b'); \
+                     b.addEventListener('click', () => { n++; b.click() }); b.click(); b.click(); n",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                Ok(ScriptValue::Number(2.0))
+            );
+        }
+
+        #[test]
+        fn click_toggles_a_checkbox_before_the_listeners_and_back_when_they_cancel() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const c = document.getElementById('c'); \
+                     c.addEventListener('click', (e) => { seen.push('click ' + c.checked); if (seen.length > 3) e.preventDefault() }); \
+                     c.addEventListener('input', () => seen.push('input')); \
+                     c.addEventListener('change', () => seen.push('change ' + c.checked)); \
+                     c.click(); c.click(); seen.push('after ' + c.checked); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("click true,input,change true,click false,after true")
+            );
+        }
+
+        #[test]
+        fn click_on_a_checked_radio_button_fires_no_change() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const r = document.getElementById('r'); \
+                     r.addEventListener('change', () => seen.push('change')); \
+                     r.addEventListener('click', () => seen.push('click ' + r.checked)); \
+                     r.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("click true")
+            );
+        }
+
+        #[test]
+        fn a_mouse_event_takes_its_init() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const e = new MouseEvent('mousedown', { clientX: 3, clientY: 4.5, button: 2, buttons: 2, \
+                         detail: 2, ctrlKey: true, bubbles: true }); \
+                     [e.type, e.clientX, e.y, e.button, e.buttons, e.detail, e.ctrlKey, e.shiftKey, e.bubbles, \
+                      e.relatedTarget, e.isTrusted, new MouseEvent('x').button].join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("mousedown,3,4.5,2,2,2,true,false,true,,false,0")
+            );
+        }
+
+        #[test]
+        fn an_onclick_property_is_a_listener_and_false_from_it_cancels() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const b = document.getElementById('b'); \
+                     seen.push(b.onclick === null); \
+                     b.addEventListener('click', () => seen.push('first')); \
+                     b.onclick = function (e) { seen.push('handler ' + (this === b)); return false }; \
+                     b.addEventListener('click', (e) => seen.push('last ' + e.defaultPrevented)); \
+                     b.click(); \
+                     b.onclick = () => seen.push('replaced, same place'); b.click(); \
+                     b.onclick = null; seen.push(b.onclick); b.click(); \
+                     document.onclick = () => seen.push('document'); window.onclick = () => seen.push('window'); \
+                     b.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text(
+                    "true,first,handler true,last true,first,replaced, same place,last false,,first,last false,\
+                     first,last false,document,window"
+                )
+            );
+        }
+
+        #[test]
+        fn a_mouse_event_from_the_engine_is_trusted_and_says_when_it_was_canceled() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+            let b = doc.node_by_dom_id_in(NodeId::root(), &"b".into()).unwrap();
+
+            host.execute_with(
+                "globalThis.seen = []; document.addEventListener('click', (e) => { \
+                     seen.push(e.type + ' ' + e.isTrusted + ' ' + e.clientX + ' ' + e.detail + ' ' + e.target.id); \
+                     Promise.resolve().then(() => seen.push('job')); \
+                     if (seen.length > 2) e.preventDefault() })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let click = MouseInput {
+                kind: "click",
+                target: b,
+                button: 0,
+                client_x: 7.0,
+                client_y: 8.0,
+                detail: 1,
+            };
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(false));
+            assert_eq!(
+                host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
+                text("click true 7 1 b,job,click true 7 1 b,job")
             );
         }
 

@@ -61,6 +61,7 @@ mod document;
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+mod mouse;
 // Not switched on yet: only tests move a document half onto its thread.
 #[cfg_attr(not(test), allow(dead_code))]
 mod page_thread;
@@ -2436,6 +2437,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // A pointer move that resizes a textarea lays the page out again: the frame tick paces
         // those, as the tab worker does for one answered here.
         let paced = matches!(event, crate::fork_server::protocol::InputEvent::PointerMove { .. });
+        // On its thread the page's scripts see the mouse first (see `mouse`)
+        if let Some(PageHandle::Thread(thread)) = self.page.as_mut() {
+            let take = move |page: &mut DocumentState<C>, scripts: &mut crate::engine::script::Scripts<'_>| {
+                let before = page.damage.reports();
+                let effects = page.input_with_scripts(event, scripts);
+                (effects, page.damage.reports() != before)
+            };
+            // a thread that is gone says so when the replies are taken
+            let _ = thread.post_with_scripts(take, move |ctx, (effects, changed)| {
+                ctx.input_effects
+                    .extend(effects.into_iter().map(|effect| (provenance, effect)));
+                if changed {
+                    ctx.page_notes.dirty = true;
+                    ctx.page_notes.render_now |= !(paced && ctx.is_resizing());
+                }
+            });
+            return Some(InputTaken::Posted);
+        }
         let take = move |page: &mut DocumentState<C>| {
             // What this event changed, not what was pending before it: a half a renderer stands
             // in for keeps the damage it was made with.
@@ -7858,8 +7877,11 @@ mod tests {
         use super::{script_thread, settle};
         use crate::engine::script::ScriptThread;
         use crate::engine::settings_store;
+        use crate::fork_server::protocol::InputEvent;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
+        #[cfg(feature = "js")]
+        use gosub_interface::script::{ScriptError, ScriptValue};
 
         type Ctx = BrowsingContext<DefaultRenderConfig>;
 
@@ -8747,22 +8769,7 @@ mod tests {
                 Ok(ScriptValue::String(value.to_owned()))
             }
 
-            let mut ctx = context("<p id=a>one</p>");
-            let thread = Arc::new(ScriptThread::new(
-                Box::new(|| {
-                    let limits = crate::engine::script::ScriptLimits {
-                        heap_bytes: 32 * 1024 * 1024,
-                        single_threaded: false,
-                    };
-                    crate::engine::script::page_host::<DefaultRenderConfig>(
-                        limits,
-                        &crate::engine::script::Navigator::new(String::new(), None),
-                        Arc::new(|_, _| {}),
-                    )
-                }),
-                Arc::default(),
-            ));
-            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            let (mut ctx, thread) = on_scripted_thread("<p id=a>one</p>");
 
             let changed = run(
                 &thread,
@@ -8867,6 +8874,185 @@ mod tests {
                 Some("five"),
                 "the render reads the changed document"
             );
+        }
+
+        /// `on_thread`, with a thread that makes the page a V8 host as a navigation does.
+        #[cfg(feature = "js")]
+        fn on_scripted_thread(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// Runs `script` on the page's thread and waits for its news.
+        #[cfg(feature = "js")]
+        async fn run_script(ctx: &mut Ctx, thread: &ScriptThread, script: &str) -> Result<ScriptValue, ScriptError> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    script.to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .unwrap();
+            let result = rx.await.unwrap();
+            ctx.apply_page_replies().unwrap();
+            result
+        }
+
+        /// A press and a release on the page, taken in turn on its thread.
+        #[cfg(feature = "js")]
+        async fn press_and_release(ctx: &mut Ctx, x: f64, y: f64) -> Vec<crate::fork_server::protocol::Effect> {
+            use crate::engine::events::MouseButton;
+            ctx.update_hover(x, y);
+            let down = InputEvent::PointerDown {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            let up = InputEvent::PointerUp {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(up), Some(InputTaken::Posted));
+            settle(ctx).await;
+            ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect()
+        }
+
+        const LINKS: &str = r#"<a id=go href="/next" style="display:block;height:40px">go</a><a id=stay href="/no" style="display:block;height:40px"><span id=in>stay</span></a>"#;
+
+        fn navigates(effects: &[crate::fork_server::protocol::Effect]) -> Vec<String> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    crate::fork_server::protocol::Effect::Navigate { url, .. } => Some(url.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// A press and release on a page with scripts fire mousedown, mouseup and click at the
+        /// element under the pointer; the link is followed at the click, unless a listener
+        /// canceled it.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_click_on_the_page_reaches_its_listeners_and_a_canceled_one_follows_no_link() {
+            let (mut ctx, thread) = on_scripted_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; \
+                 for (const kind of ['mousedown', 'mouseup', 'click', 'dblclick']) \
+                     document.addEventListener(kind, (e) => seen.push(kind + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.detail)); \
+                 document.getElementById('stay').addEventListener('click', (e) => e.preventDefault())",
+            )
+            .await
+            .unwrap();
+
+            let effects = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "followed at the click");
+            let effects = press_and_release(&mut ctx, 20.0, 60.0).await;
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "canceled");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "mousedown go true 1,mouseup go true 1,click go true 1,\
+                     mousedown in true 1,mouseup in true 1,click in true 1"
+                        .to_owned()
+                ))
+            );
+        }
+
+        #[cfg(feature = "js")]
+        const FORM: &str = r#"<form id=f action="/go"><input id=q name=q value=x style="display:block;height:30px;margin:0"><button id=b style="display:block;height:30px;margin:0">go</button></form>"#;
+
+        /// A form a click on its submit button or Enter in its field submits gets a `submit`
+        /// event first; when a listener cancels it, nothing is navigated to.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_submit_a_listener_cancels_navigates_nowhere() {
+            let (mut ctx, thread) = on_scripted_thread(FORM);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; globalThis.cancel = true; \
+                 document.addEventListener('submit', (e) => { \
+                     seen.push(e.type + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.cancelable); \
+                     if (cancel) e.preventDefault() })",
+            )
+            .await
+            .unwrap();
+
+            let button = press_and_release(&mut ctx, 20.0, 55.0).await;
+            assert_eq!(
+                navigates(&button),
+                Vec::<String>::new(),
+                "the click's submit was canceled"
+            );
+
+            let field = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&field), Vec::<String>::new());
+            let enter = InputEvent::KeyDown {
+                key: "Enter".to_owned(),
+                modifiers: 0,
+            };
+            assert_eq!(ctx.input(enter.clone()), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "Enter's submit was canceled");
+
+            run_script(&mut ctx, &thread, "cancel = false").await.unwrap();
+            assert_eq!(ctx.input(enter), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects).len(), 1, "not canceled: submitted");
+            assert!(navigates(&effects)[0].contains("/go?q=x"), "{effects:?}");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "submit f true true,submit f true true,submit f true true".to_owned()
+                ))
+            );
+        }
+
+        /// Without scripts a press on a link follows it at once, as before.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_press_on_a_link_of_a_page_without_scripts_follows_it() {
+            let (mut ctx, _thread) = on_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.update_hover(20.0, 20.0);
+            let down = InputEvent::PointerDown {
+                x: 20.0,
+                y: 20.0,
+                button: crate::engine::events::MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "at the press");
         }
 
         /// A timer a script set runs on the page's thread when it is due, also after the

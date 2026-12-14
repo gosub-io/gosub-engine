@@ -128,6 +128,10 @@ struct ResizeDrag {
 pub(crate) struct PageInput {
     /// A form submit triggered by the last click/key, for the tab worker to navigate.
     pending_submission: Option<Submission>,
+    /// The form `pending_submission` submits, and once that was taken, the form it submitted:
+    /// for the `submit` event a page with scripts gets (see `take_submitted_form`).
+    submission_form: Option<NodeId>,
+    submitted_form: Option<NodeId>,
     /// A submit the form's constraints stopped, for the tab worker to tell the embedder.
     invalid_report: Option<InvalidReport>,
     /// Range slider being dragged: the input and its layout element (for track geometry).
@@ -590,7 +594,13 @@ impl PageInput {
 
     /// The submission the last click/Enter asked for, if any (consumed).
     pub fn take_submission(&mut self) -> Option<Submission> {
+        self.submitted_form = self.submission_form.take();
         self.pending_submission.take()
+    }
+
+    /// The form the submission [`Self::take_submission`] last handed out submits (consumed).
+    pub fn take_submitted_form(&mut self) -> Option<NodeId> {
+        self.submitted_form.take()
     }
 
     /// The submit constraint validation stopped since the last call (consumed).
@@ -645,12 +655,14 @@ impl PageInput {
                 };
                 // The latest attempt is the one that counts.
                 self.pending_submission = None;
+                self.submission_form = None;
                 self.invalid_report = Some(report);
                 return true;
             }
         }
         self.invalid_report = None;
         self.pending_submission = form::submission(&doc, &host.interaction_snapshot(), form, submitter, &base);
+        self.submission_form = self.pending_submission.is_some().then_some(form);
         self.pending_submission.is_some()
     }
 

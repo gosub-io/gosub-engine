@@ -5,7 +5,7 @@
 
 use super::document::{DocumentState, Frame, PageFacts};
 use super::BrowsingContext;
-use crate::engine::script::ScriptThread;
+use crate::engine::script::{ScriptThread, Scripts};
 use crate::html::RenderConfiguration;
 use gosub_interface::script::{Lent, ScriptError};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,9 +136,18 @@ impl<C: RenderConfiguration> PageThread<C> {
         call: impl FnOnce(&mut DocumentState<C>) -> R + Send + 'static,
         then: impl FnOnce(&mut BrowsingContext<C>, R) + Send + 'static,
     ) -> Result<(), ScriptError> {
+        self.post_with_scripts(move |page, _| call(page), then)
+    }
+
+    /// [`Self::post`] for a call that also reaches the page's scripts.
+    pub fn post_with_scripts<R: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&mut DocumentState<C>, &mut Scripts<'_>) -> R + Send + 'static,
+        then: impl FnOnce(&mut BrowsingContext<C>, R) + Send + 'static,
+    ) -> Result<(), ScriptError> {
         let panicked = Arc::clone(&self.panicked);
         let install = self.install;
-        let queued = self.thread.run_task(Box::new(move |slot| {
+        let queued = self.thread.run_task_with_scripts(Box::new(move |slot, scripts| {
             // Without this handle's document half here its install was refused, and its channel
             // is closed: the handle finds the thread gone. The half another install put there is
             // not this handle's to call or answer for.
@@ -152,7 +161,7 @@ impl<C: RenderConfiguration> PageThread<C> {
             // The thread still ends with a panic of the call or of the reply (the frame, the
             // facts); what it said is kept for the tab half.
             let run = std::panic::AssertUnwindSafe(move || {
-                let out = call(&mut resident.page);
+                let out = call(&mut resident.page, scripts);
                 let epoch = resident.page.scene_epoch;
                 let frame = (epoch != resident.sent_epoch).then(|| (epoch, resident.page.frame()));
                 resident.sent_epoch = epoch;

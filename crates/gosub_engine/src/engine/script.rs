@@ -13,7 +13,7 @@ use gosub_interface::script::{ConsoleLevel, ScriptError, ScriptHost, ScriptValue
 
 use crate::html::DocumentParse;
 
-pub(crate) use gosub_js_host::{unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread};
+pub(crate) use gosub_js_host::{unavailable, ConsoleSink, ErrorSink, ScriptLimits, ScriptThread, Scripts};
 
 #[cfg(test)]
 pub(crate) mod test_gate;

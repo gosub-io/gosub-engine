@@ -33,7 +33,10 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
-pub use event::{fire, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData, FireAt};
+pub use event::{
+    fire, fire_cancelable, fire_mouse, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData,
+    FireAt, MouseEvent, MouseEventData, MouseInit,
+};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
 pub use lend::Lending;
@@ -97,6 +100,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, EventTarget>(s, global)?;
     interface::<R, Event>(s, global)?;
     interface::<R, CustomEvent>(s, global)?;
+    interface::<R, MouseEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -128,6 +132,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
     event::install_window::<R>(s, global)?;
+    event::install_handlers::<R>(s)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }

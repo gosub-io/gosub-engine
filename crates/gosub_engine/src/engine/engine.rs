@@ -5756,6 +5756,14 @@ mod tests {
         })
         .await
         .expect("press");
+        // with scripts the link is followed at the click, after the release
+        tab.send(TabCommand::MouseUp {
+            x: 20.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        })
+        .await
+        .expect("release");
         assert!(
             wait_for(&mut event_rx, |ev| matches!(
                 ev,

@@ -79,6 +79,9 @@ pub struct DomData<R: Runtime> {
     input_values: RefCell<HashMap<NodeId, String>>,
     #[trace(skip)]
     input_checked: RefCell<HashMap<NodeId, bool>>,
+    /// The elements whose `click()` is running (HTML's "click in progress flag").
+    #[trace(skip)]
+    pub(crate) clicking: RefCell<Vec<NodeId>>,
     /// The window's listeners: the global is not an `EventTarget` instance yet.
     pub(crate) window: EventTargetData<R>,
     /// What an event's `timeStamp` counts from.
@@ -107,6 +110,7 @@ impl<R: Runtime> DomData<R> {
             datasets: TracedMap::new(),
             input_values: RefCell::default(),
             input_checked: RefCell::default(),
+            clicking: RefCell::default(),
             window: EventTargetData::new(),
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),

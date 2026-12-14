@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::interaction::InteractionState;
+use gosub_shared::node::NodeId;
 
 /// Where a script came from, for error messages and stack traces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -157,6 +158,31 @@ pub enum DocumentReadiness {
     Complete,
 }
 
+/// A mouse event the user caused, for the page's listeners (UI Events 3.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseInput {
+    /// `mousedown`, `mouseup`, `click` or `dblclick`.
+    pub kind: &'static str,
+    /// The element it is fired at.
+    pub target: NodeId,
+    /// 0 for the main button, 1 the middle, 2 the secondary one.
+    pub button: i16,
+    /// Where it happened in the viewport, in CSS px.
+    pub client_x: f64,
+    pub client_y: f64,
+    /// The click count.
+    pub detail: i32,
+}
+
+/// An event the engine fires at the page that is not a mouse event: `submit` (HTML
+/// 4.10.21.3). It bubbles and can be canceled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageEvent {
+    pub kind: &'static str,
+    /// The element it is fired at.
+    pub target: NodeId,
+}
+
 /// A script engine with one global scope: what one document's scripts run in.
 pub trait ScriptHost {
     /// Runs a classic script to completion, with what `lent` lends it. A script that is ended
@@ -183,6 +209,18 @@ pub trait ScriptHost {
     /// (`readystatechange`; `DOMContentLoaded` and the window's `load` at `Complete`), which
     /// runs the page's listeners.
     fn document_readiness(&mut self, _readiness: DocumentReadiness, _lent: Lent<'_>) {}
+
+    /// Fires `event` at its target in the document `lent` lends, then runs the promise jobs its
+    /// listeners queued. False when a listener canceled it: its default action is not done.
+    fn dispatch_mouse_with(&mut self, _event: &MouseInput, _lent: Lent<'_>) -> Result<bool, ScriptError> {
+        Ok(true)
+    }
+
+    /// Fires `event`, trusted, bubbling and cancelable, at its target in the document `lent`
+    /// lends, then runs the promise jobs. False when a listener canceled it.
+    fn dispatch_event_with(&mut self, _event: &PageEvent, _lent: Lent<'_>) -> Result<bool, ScriptError> {
+        Ok(true)
+    }
 
     /// How long until a timer the scripts set is due: zero when one is, `None` when none is
     /// set.
