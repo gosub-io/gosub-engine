@@ -3797,3 +3797,16 @@ fn setting_the_title_changes_the_title_element() {
         ],
     );
 }
+
+#[test]
+fn the_title_keeps_its_code_units() {
+    check(
+        "<!DOCTYPE html><html><head><title>old</title></head><body></body></html>",
+        &[
+            "document.title = ' \\uD800  x\\uDC00 '; document.title === '\\uD800 x\\uDC00'",
+            // a pair split over two text nodes is one character again
+            "const t = document.querySelector('title'); t.textContent = '\\uD83D'; \
+             t.appendChild(document.createTextNode('\\uDE00')); document.title === '\\uD83D\\uDE00'",
+        ],
+    );
+}

@@ -106,18 +106,13 @@ impl Document {
     /// The text of the first `title` element in the document, with ASCII whitespace stripped
     /// and collapsed (HTML 3.1.3). An SVG document's title is not looked for.
     #[attribute]
-    fn title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+    fn title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
         read::<R, _>(s, |doc| {
             let Some(title) = title_element(doc, this.id()) else {
-                return String::new();
+                return DomString::default();
             };
-            let text: String = doc
-                .children(title)
-                .iter()
-                .filter_map(|&child| doc.text(child))
-                .map(|text| text.to_string_lossy().into_owned())
-                .collect();
-            text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+            let text = DomString::concat(doc.children(title).iter().filter_map(|&child| doc.text(child)));
+            DomString::join(&text.split_ascii_whitespace().collect::<Vec<_>>(), " ")
         })
     }
 
