@@ -140,9 +140,9 @@ impl BrokeredLoader {
     /// applies the private-network and opaque-response policies to it. A
     /// `Document` here would read as a navigation there, which reaches
     /// loopback and skips the opaque-response filter, and the renderer is
-    /// the one naming it. `kind` picks the mixed-content handling, and is
-    /// what the tab's records (network log, mixed-content findings) call the
-    /// load, as for an in-process one.
+    /// the one naming it. `kind` picks the mixed-content handling and the
+    /// destination, and is what the tab's records (network log, mixed-content
+    /// findings) call the load, as for an in-process one.
     fn request(&self, url: &Url, kind: ResourceKind, document: Option<(Url, ReferrerPolicy)>) -> FetchRequest {
         let mut headers = http::HeaderMap::new();
         if let Some(langs) = &self.accept_language {
@@ -391,7 +391,8 @@ mod tests {
 
     /// A secure page's stylesheet over plain `http` is mixed content and refused before anything
     /// connects (198.51.100.0/24 is a documentation range: nothing answers there). So is an image
-    /// from a `srcset` or `<picture>`, where a plain `<img src>` would be upgraded.
+    /// from a `srcset` or `<picture>`, and a plain `<img src>` on an IP host, which is not
+    /// upgraded (Mixed Content 4.1).
     #[test]
     fn a_secure_document_cannot_load_blockable_content_insecurely() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -415,6 +416,7 @@ mod tests {
         for (url, kind) in [
             ("http://198.51.100.1/a.css", ResourceKind::Stylesheet),
             ("http://198.51.100.1/a.png", ResourceKind::Image { imageset: true }),
+            ("http://198.51.100.1/a.png", ResourceKind::Image { imageset: false }),
         ] {
             let started = std::time::Instant::now();
             match for_page.load(&Url::parse(url).unwrap(), kind) {
@@ -430,7 +432,8 @@ mod tests {
 
     /// The renderer names the kind, so it never decides how the I/O side
     /// treats the request: a `Document` it asks for is still a subresource
-    /// (`Asset`), and only the mixed-content handling follows the kind.
+    /// (`Asset`), and only the mixed-content handling and destination follow
+    /// the kind.
     #[test]
     fn a_renderer_named_document_stays_a_subresource() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -466,7 +469,8 @@ mod tests {
             Some((page, ReferrerPolicy::default())),
         );
         assert_ne!(
-            req.mixed_content, image.mixed_content,
+            (req.mixed_content, req.destination),
+            (image.mixed_content, image.destination),
             "the kind still picks the mixed-content handling"
         );
     }
