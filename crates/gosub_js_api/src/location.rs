@@ -17,6 +17,13 @@ pub enum Navigation {
     /// The same document at `url`, which differs from the page's URL in its fragment only
     /// (HTML 7.4.2.3.3, "navigate to a fragment").
     Fragment(Url),
+    /// `history.pushState`: a new entry of the same document at `url`, with the state the
+    /// realm keeps under `state` (see [`crate::history`]).
+    Push { url: Url, state: u64 },
+    /// `history.replaceState`: the current entry is at `url` now, with this state.
+    Replace { url: Url, state: u64 },
+    /// `history.go(delta)`: that many entries back (negative) or forward; 0 reloads.
+    Traverse(i32),
 }
 
 /// What the realm's one `Location` carries.
@@ -125,6 +132,15 @@ pub fn navigated<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<(
         *location.url.borrow_mut() = url;
     }
     Ok(())
+}
+
+/// The URL the realm's `location` says, if it has one.
+pub(crate) fn current<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Option<Url>> {
+    let global = s.global();
+    let value = s.get(global, "location")?;
+    Ok(s.as_object(value)
+        .and_then(|object| s.unwrap::<Location>(object))
+        .map(|location| location.url.borrow().clone()))
 }
 
 /// Gives the realm a `Location` for `url`, as `location` on the global, and the `Location`

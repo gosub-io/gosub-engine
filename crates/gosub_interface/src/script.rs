@@ -214,6 +214,26 @@ pub enum EventDetail {
         old_url: String,
         new_url: String,
     },
+    /// `popstate`: the document is at `url` now, at a history entry of its own. `state` is the
+    /// key its scripts keep the entry's state under ([`ScriptNavigation::Push`]); `None` for an
+    /// entry without one.
+    PopState {
+        url: String,
+        state: Option<u64>,
+    },
+}
+
+/// A navigation a page's scripts ask of the tab that shows it (HTML 7.4.3, the `History`
+/// interface). The scripts keep each entry's state themselves, under a key: the tab keeps
+/// only the key, and gives it back when it returns to the entry (`EventDetail::PopState`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptNavigation {
+    /// `pushState`: a new entry of the same document at `url`, after the current one.
+    Push { url: String, state: u64 },
+    /// `replaceState`: the current entry is at `url` now, with this state.
+    Replace { url: String, state: u64 },
+    /// `go(delta)`: that many entries back (negative) or forward; 0 reloads.
+    Traverse(i32),
 }
 
 /// An event the engine fires at a page's listeners: the user typed, focus moved, the URL's

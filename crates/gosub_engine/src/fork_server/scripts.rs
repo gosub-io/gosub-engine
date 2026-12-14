@@ -176,6 +176,8 @@ impl PageScripts {
             }),
             // the renderer keeps no storage (JS-14)
             None,
+            // what its scripts ask of the tab does not leave the renderer yet (JS-14)
+            None,
         );
         let host = match host {
             Ok(host) => host,

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gosub_interface::script::{
     DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost,
-    ScriptOrigin, ScriptTerminator, ScriptValue,
+    ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -150,6 +150,8 @@ pub struct JsHost<R: Runtime> {
     /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
     storage: Option<gosub_js_api::storage::Opener>,
     loads: Arc<Loads>,
+    /// Where the history entries and traversals the page's scripts ask for go.
+    navigate: Option<Rc<dyn Fn(ScriptNavigation)>>,
 }
 
 /// Whether the realm has its `document`.
@@ -228,6 +230,7 @@ impl<R: Runtime> JsHost<R> {
             readiness: DocumentReadiness::Loading,
             storage: None,
             loads: Arc::default(),
+            navigate: None,
         })
     }
 
@@ -244,6 +247,15 @@ impl<R: Runtime> JsHost<R> {
     #[must_use]
     pub fn storage(mut self, open: gosub_js_api::storage::Opener) -> Self {
         self.storage = Some(open);
+        self
+    }
+
+    /// The history entries and traversals the page's scripts ask for (`history.pushState`,
+    /// `history.back()`) go to `navigate`, which runs inside the script's call. Without it
+    /// they are only logged.
+    #[must_use]
+    pub fn navigates(mut self, navigate: impl Fn(ScriptNavigation) + 'static) -> Self {
+        self.navigate = Some(Rc::new(navigate));
         self
     }
 
@@ -280,9 +292,9 @@ impl<R: Runtime> JsHost<R> {
         });
         self.dom = match installed {
             Ok(()) => {
+                let sink = self.navigate.clone();
                 self.realm.enter(|s| {
-                    let navigate =
-                        |navigation| log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+                    let navigate = move |navigation| asked(sink.as_deref(), navigation);
                     if let Err(e) = s.try_catch(|s| gosub_js_dom::install_location::<R>(s, navigate)) {
                         log::warn!("the page's scripts run without a location: {}", caught_text::<R>(e));
                     }
@@ -545,6 +557,32 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
 
     fn forget_termination(&mut self) {
         self.realm.forget_termination();
+    }
+}
+
+/// Hands what a script asked for to `sink`. A new fragment through `location.hash` is not
+/// carried out yet.
+fn asked(sink: Option<&dyn Fn(ScriptNavigation)>, navigation: gosub_js_api::location::Navigation) {
+    use gosub_js_api::location::Navigation;
+
+    let navigation = match navigation {
+        Navigation::Push { url, state } => ScriptNavigation::Push {
+            url: url.href().to_owned(),
+            state,
+        },
+        Navigation::Replace { url, state } => ScriptNavigation::Replace {
+            url: url.href().to_owned(),
+            state,
+        },
+        Navigation::Traverse(delta) => ScriptNavigation::Traverse(delta),
+        Navigation::Fragment(_) => {
+            log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+            return;
+        }
+    };
+    match sink {
+        Some(sink) => sink(navigation),
+        None => log::debug!("a script asked for {navigation:?}, which nothing carries out"),
     }
 }
 

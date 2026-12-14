@@ -43,8 +43,11 @@ FILE dom/events/Event-dispatch-bubbles-false.html
 FILE dom/events/Event-dispatch-bubbles-true.html
 FILE dom/events/Event-dispatch-click.html
 HARNESS dom/events/Event-dispatch-click.html
+PASS dom/events/Event-dispatch-click.html :: basic with click()
 PASS dom/events/Event-dispatch-click.html :: basic with wrong event class
 PASS dom/events/Event-dispatch-click.html :: disabled checkbox still has activation behavior
+PASS dom/events/Event-dispatch-click.html :: disconnected checkbox should be checked
+PASS dom/events/Event-dispatch-click.html :: disconnected radio should be checked
 PASS dom/events/Event-dispatch-click.html :: disabled checkbox should fire onclick
 PASS dom/events/Event-dispatch-click.html :: disabled radio should fire onclick
 PASS dom/events/Event-dispatch-click.html :: disabled checkbox should get legacy-canceled-activation behavior 2
@@ -60,6 +63,8 @@ PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached checkb
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached radio should not emit input or change events on click().
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached checkbox should not emit input or change events on dispatchEvent(new MouseEvent('click')).
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached radio should not emit input or change events on dispatchEvent(new MouseEvent('click')).
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached checkbox should emit input and change events on click().
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached radio should emit input and change events on click().
 FILE dom/events/Event-dispatch-handlers-changed.html
 FILE dom/events/Event-dispatch-multiple-cancelBubble.html
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
@@ -80,17 +85,17 @@ HARNESS dom/events/Event-dispatch-redispatch.html
 FILE dom/events/Event-dispatch-reenter.html
 FILE dom/events/Event-dispatch-single-activation-behavior.html
 HARNESS dom/events/Event-dispatch-single-activation-behavior.html
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT></INPUT>, only child should be activated.
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT></INPUT>, only child should be activated.
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT type=checkbox></INPUT>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <INPUT type=radio></INPUT>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT type=submit></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT type=image></INPUT></FORM>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><INPUT type=reset></INPUT></FORM>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><BUTTON></BUTTON></FORM>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <FORM><BUTTON></BUTTON></FORM>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <A></A>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <AREA></AREA>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.
-PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <LABEL><INPUT></INPUT><SPAN></SPAN></LABEL>, only child should be activated.
+PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.
 FILE dom/events/Event-dispatch-target-moved.html
 FILE dom/events/Event-dispatch-target-removed.html
 FILE dom/events/Event-dispatch-throwing.html
@@ -1987,13 +1992,299 @@ PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): I
 PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to "\\0"
 PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to object "test-toString"
 PASS html/dom/reflection-forms.html :: input.defaultChecked (<input checked>): IDL set to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.disabled: typeof IDL attribute
+PASS html/dom/reflection-forms.html :: input.disabled: IDL get with DOM attribute unset
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to ""
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to " foo "
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to undefined
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to null
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to 7
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to 1.5
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to "5%"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to "+100"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to ".5"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to true
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to false
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to NaN
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to Infinity
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to -Infinity
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to "\\0"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.disabled: setAttribute() to "disabled"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to ""
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to " foo "
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to undefined
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to null
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to 7
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to 1.5
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to "5%"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to "+100"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to ".5"
 PASS html/dom/reflection-forms.html :: input.disabled: IDL set to true
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to false
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to NaN
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to Infinity
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to -Infinity
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to "\\0"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.disabled: IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms.html :: input.formAction: IDL get with DOM attribute unset
 PASS html/dom/reflection-forms.html :: input.formAction: setAttribute() to ""
 PASS html/dom/reflection-forms.html :: input.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms.html :: input.readOnly: IDL set to true
 PASS html/dom/reflection-forms.html :: input.required: IDL set to true
+PASS html/dom/reflection-forms.html :: input.type: typeof IDL attribute
+PASS html/dom/reflection-forms.html :: input.type: IDL get with DOM attribute unset
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to ""
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to undefined
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to 7
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to 1.5
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "5%"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "+100"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to ".5"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to true
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to false
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to NaN
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to Infinity
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to -Infinity
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to null
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "hidden"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xhidden"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "hidden\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "idden"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "HIDDEN"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "text"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xtext"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "text\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ext"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "TEXT"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "search"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xsearch"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "search\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "earch"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "SEARCH"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ſearch"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "tel"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xtel"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "tel\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "el"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "TEL"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "url"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xurl"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "url\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "rl"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "URL"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "email"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xemail"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "email\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "mail"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "EMAIL"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "password"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xpassword"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "password\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "assword"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "PASSWORD"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "paſſword"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "date"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xdate"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "date\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ate"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "DATE"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "time"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xtime"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "time\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ime"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "TIME"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "datetime-local"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xdatetime-local"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "datetime-local\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "atetime-local"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "DATETIME-LOCAL"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "number"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xnumber"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "number\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "umber"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "NUMBER"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "range"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xrange"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "range\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ange"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "RANGE"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "color"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xcolor"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "color\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "olor"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "COLOR"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "checkbox"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xcheckbox"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "checkbox\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "heckbox"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "CHECKBOX"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "checKbox"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "radio"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xradio"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "radio\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "adio"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "RADIO"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "file"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xfile"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "file\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ile"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "FILE"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "submit"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xsubmit"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "submit\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ubmit"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "SUBMIT"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ſubmit"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "image"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "ximage"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "image\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "mage"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "IMAGE"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "reset"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xreset"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "reset\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "eset"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "RESET"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "reſet"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "button"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "xbutton"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "button\\0"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "utton"
+PASS html/dom/reflection-forms.html :: input.type: setAttribute() to "BUTTON"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to ""
+PASS html/dom/reflection-forms.html :: input.type: IDL set to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms.html :: input.type: IDL set to undefined
+PASS html/dom/reflection-forms.html :: input.type: IDL set to 7
+PASS html/dom/reflection-forms.html :: input.type: IDL set to 1.5
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "5%"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "+100"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to ".5"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to true
+PASS html/dom/reflection-forms.html :: input.type: IDL set to false
+PASS html/dom/reflection-forms.html :: input.type: IDL set to object "[object Object]"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to NaN
+PASS html/dom/reflection-forms.html :: input.type: IDL set to Infinity
+PASS html/dom/reflection-forms.html :: input.type: IDL set to -Infinity
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to null
+PASS html/dom/reflection-forms.html :: input.type: IDL set to object "test-toString"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to object "test-valueOf"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "hidden"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xhidden"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "hidden\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "idden"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "HIDDEN"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "text"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xtext"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "text\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ext"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "TEXT"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "search"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xsearch"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "search\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "earch"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "SEARCH"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ſearch"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "tel"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xtel"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "tel\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "el"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "TEL"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "url"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xurl"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "url\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "rl"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "URL"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "email"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xemail"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "email\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "mail"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "EMAIL"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "password"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xpassword"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "password\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "assword"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "PASSWORD"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "paſſword"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "date"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xdate"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "date\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ate"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "DATE"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "time"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xtime"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "time\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ime"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "TIME"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "datetime-local"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xdatetime-local"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "datetime-local\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "atetime-local"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "DATETIME-LOCAL"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "number"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xnumber"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "number\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "umber"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "NUMBER"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "range"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xrange"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "range\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ange"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "RANGE"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "color"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xcolor"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "color\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "olor"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "COLOR"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "checkbox"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xcheckbox"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "checkbox\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "heckbox"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "CHECKBOX"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "checKbox"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "radio"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xradio"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "radio\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "adio"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "RADIO"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "file"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xfile"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "file\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ile"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "FILE"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "submit"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xsubmit"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "submit\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ubmit"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "SUBMIT"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ſubmit"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "image"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "ximage"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "image\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "mage"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "IMAGE"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "reset"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xreset"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "reset\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "eset"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "RESET"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "reſet"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "button"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "xbutton"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "button\\0"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "utton"
+PASS html/dom/reflection-forms.html :: input.type: IDL set to "BUTTON"
 PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): typeof IDL attribute
 PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): IDL get with DOM attribute unset
 PASS html/dom/reflection-forms.html :: input.defaultValue (<input value>): setAttribute() to ""
@@ -2485,13 +2776,111 @@ PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input ch
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to "\\0"
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to object "test-toString"
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultChecked (<input checked>): IDL set to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: typeof IDL attribute
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL get with DOM attribute unset
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to " foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: setAttribute() to "disabled"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to " foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to ".5"
 PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: IDL get with DOM attribute unset
 PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: setAttribute() to ""
 PASS html/dom/reflection-forms-weekmonth.html :: input.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.readOnly: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.required: IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: typeof IDL attribute
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL get with DOM attribute unset
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "month"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "xmonth"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "month\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "onth"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "MONTH"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "week"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "xweek"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "week\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "eek"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "WEEK"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: setAttribute() to "weeK"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to ""
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to undefined
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to 7
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to 1.5
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "5%"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "+100"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to ".5"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to true
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to false
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to object "[object Object]"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to NaN
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to -Infinity
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to null
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to object "test-toString"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to object "test-valueOf"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "month"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "xmonth"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "month\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "onth"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "MONTH"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "week"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "xweek"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "week\\0"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "eek"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "WEEK"
+PASS html/dom/reflection-forms-weekmonth.html :: input.type: IDL set to "weeK"
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): typeof IDL attribute
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): IDL get with DOM attribute unset
 PASS html/dom/reflection-forms-weekmonth.html :: input.defaultValue (<input value>): setAttribute() to ""

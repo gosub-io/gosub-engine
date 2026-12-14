@@ -2,6 +2,7 @@
 //! `HTMLInputElement` (HTML 4.10.5) and `HTMLScriptElement` (HTML 4.12.1).
 
 use gosub_js::{DomString, JsResult, Runtime};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::interface;
 
 use crate::element::HTMLElement;
@@ -32,9 +33,21 @@ impl HTMLAnchorElement {
 
 pub struct HTMLInputElement;
 
-// interface HTMLInputElement : HTMLElement, the value and checkedness members
+// interface HTMLInputElement : HTMLElement, its type, the value and checkedness members, and
+// the selection offsets
 #[interface(name = "HTMLInputElement", extends = HTMLElement)]
 impl HTMLInputElement {
+    /// The `type` attribute's state as its keyword in lower case; `text` for a missing or
+    /// unknown one (HTML 4.10.5).
+    #[attribute(name = "type")]
+    fn kind<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        read::<R, _>(s, |doc| input_type(doc, this.id()).to_owned())
+    }
+
+    fn set_kind<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set::<R>(s, this, "type", &value)
+    }
+
     /// The value the user typed or a script set, or else the `value` attribute. A checkbox or
     /// radio button without the attribute is `on` (HTML 4.10.5.4, "default/on").
     #[attribute]
@@ -94,6 +107,24 @@ impl HTMLInputElement {
         set::<R>(s, this, "value", &value)
     }
 
+    /// Reflects the `disabled` attribute.
+    #[attribute]
+    fn disabled<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        read::<R, _>(s, |doc| {
+            doc.get_attribute(this.id(), &DomString::from("disabled")).is_some()
+        })
+    }
+
+    fn set_disabled<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
+        write::<R, _>(s, |doc| {
+            if value {
+                let _ = doc.set_attribute(this.id(), &DomString::from("disabled"), DomString::default());
+            } else {
+                doc.remove_attribute(this.id(), &DomString::from("disabled"));
+            }
+        })
+    }
+
     /// The checkedness the user or a script gave it, or else whether the `checked` attribute
     /// is there.
     #[attribute]
@@ -123,6 +154,123 @@ impl HTMLInputElement {
             }
         })
     }
+
+    /// Where the selection starts, in code units; the caret when nothing is selected, the end
+    /// of the value before the user or a script put it anywhere. Null for an input that has
+    /// no selection, such as a checkbox (HTML 4.10.5.2.10).
+    #[attribute]
+    fn selection_start<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<u32>> {
+        Ok(selection::<R>(s, this)?.map(|(start, _)| start))
+    }
+
+    /// Moves the caret there, ending a selection; a value past the end is the end. Nothing
+    /// happens before the user or a script gave the input a value of its own.
+    fn set_selection_start<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: u32) -> JsResult<()> {
+        set_caret::<R>(s, this, value)
+    }
+
+    /// Where the selection ends, in code units; the caret when nothing is selected.
+    #[attribute]
+    fn selection_end<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<u32>> {
+        Ok(selection::<R>(s, this)?.map(|(_, end)| end))
+    }
+
+    /// As the `selectionStart` setter.
+    fn set_selection_end<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: u32) -> JsResult<()> {
+        set_caret::<R>(s, this, value)
+    }
+}
+
+/// The keyword of input `id`'s type: its `type` attribute when that names one, else `text`
+/// (HTML 4.10.5, the "missing value default" and "invalid value default").
+fn input_type(doc: &dyn DomTree, id: NodeId) -> &'static str {
+    const TYPES: [&str; 22] = [
+        "hidden",
+        "text",
+        "search",
+        "tel",
+        "url",
+        "email",
+        "password",
+        "date",
+        "month",
+        "week",
+        "time",
+        "datetime-local",
+        "number",
+        "range",
+        "color",
+        "checkbox",
+        "radio",
+        "file",
+        "submit",
+        "image",
+        "reset",
+        "button",
+    ];
+    let written = doc
+        .get_attribute(id, &DomString::from("type"))
+        .and_then(DomString::as_str);
+    written
+        .and_then(|t| TYPES.into_iter().find(|known| t.eq_ignore_ascii_case(known)))
+        .unwrap_or("text")
+}
+
+/// Whether input `id` is of a type the selection members apply to (HTML 4.10.5.1): text,
+/// search, URL, telephone and password.
+fn has_selection(doc: &dyn DomTree, id: NodeId) -> bool {
+    matches!(input_type(doc, id), "text" | "search" | "url" | "tel" | "password")
+}
+
+/// The selection of text input `this` as (start, end) in code units, or `None` for an input
+/// without one.
+fn selection<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>) -> JsResult<Option<(u32, u32)>> {
+    let id = this.id();
+    if !read::<R, _>(s, |doc| has_selection(doc, id))? {
+        return Ok(None);
+    }
+    let edit = change_interaction::<R, _>(s, |state| {
+        state.edits.get(&id).map(|e| (e.value.clone(), e.caret, e.anchor))
+    })?;
+    let (value, caret, anchor) = match edit {
+        Some(edit) => edit,
+        None => {
+            let value = read::<R, _>(s, |doc| {
+                doc.get_attribute(id, &DomString::from("value"))
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })?;
+            let end = value.chars().count();
+            (value, end, None)
+        }
+    };
+    let units = |chars: usize| value.chars().take(chars).map(char::len_utf16).sum::<usize>() as u32;
+    let (a, b) = (units(caret), units(anchor.unwrap_or(caret)));
+    Ok(Some((a.min(b), a.max(b))))
+}
+
+/// Puts the caret of text input `this` at `units` code units into its value.
+fn set_caret<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, units: u32) -> JsResult<()> {
+    let id = this.id();
+    if !read::<R, _>(s, |doc| has_selection(doc, id))? {
+        let message = "this input has no selection";
+        return Err(dom_exception::throw::<R>(s, ErrorName::InvalidStateError, message));
+    }
+    change_interaction::<R, _>(s, |state| {
+        if let Some(edit) = state.edits.get_mut(&id) {
+            let mut seen = 0;
+            let caret = edit
+                .value
+                .chars()
+                .take_while(|c| {
+                    seen += c.len_utf16();
+                    seen <= units as usize
+                })
+                .count();
+            edit.caret = caret;
+            edit.anchor = None;
+        }
+    })
 }
 
 pub struct HTMLScriptElement;

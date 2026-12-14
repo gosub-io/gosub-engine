@@ -220,6 +220,7 @@ fn location_hash_asks_the_host_for_a_fragment_navigation() {
         .iter()
         .map(|nav| match nav {
             Navigation::Fragment(url) => url.href(),
+            other => panic!("not a fragment navigation: {other:?}"),
         })
         .collect();
     assert_eq!(

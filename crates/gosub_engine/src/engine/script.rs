@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 
-use gosub_interface::script::{ConsoleLevel, ScriptError, ScriptHost, ScriptValue};
+use gosub_interface::script::{ConsoleLevel, ScriptError, ScriptHost, ScriptNavigation, ScriptValue};
 
 use crate::html::DocumentParse;
 
@@ -23,14 +23,19 @@ pub(crate) mod test_gate;
 
 pub(crate) use storage::page_storage;
 
+/// Where the history entries and traversals a page's scripts ask for go: the tab worker.
+pub(crate) type NavigationSink = Arc<dyn Fn(ScriptNavigation) + Send + Sync>;
+
 /// The engine's script host for a page whose document is `C`'s, or why there is none. The
 /// document reaches the scripts lent per call. Without `storage`, reading `localStorage` throws.
+/// What they ask of the tab goes to `navigate`; without one it is only logged.
 #[cfg(feature = "js")]
 pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     limits: ScriptLimits,
     navigator: &Navigator,
     console: ConsoleSink,
     storage: Option<gosub_js_api::storage::Opener>,
+    navigate: Option<NavigationSink>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     // what the owner of a document lent to be changed holds in its place meanwhile
     let stand_in = gosub_html5::document::builder::DocumentBuilderImpl::new_document::<C>(None);
@@ -39,6 +44,9 @@ pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
         .lends(gosub_js_host::Lending::new(stand_in));
     if let Some(storage) = storage {
         host = host.storage(storage);
+    }
+    if let Some(navigate) = navigate {
+        host = host.navigates(move |navigation| navigate(navigation));
     }
     Ok(Box::new(host))
 }
@@ -50,6 +58,7 @@ pub(crate) fn page_host<C: crate::html::RenderConfiguration>(
     _navigator: &Navigator,
     _console: ConsoleSink,
     _storage: Option<gosub_js_api::storage::Opener>,
+    _navigate: Option<NavigationSink>,
 ) -> Result<Box<dyn ScriptHost>, ScriptError> {
     Err(unavailable("this build has no JavaScript engine (cargo feature `js`)"))
 }
@@ -185,6 +194,7 @@ mod tests {
             },
             &Navigator::new(String::new(), None),
             Arc::new(|_, _| {}),
+            None,
             None,
         )
         .err()
