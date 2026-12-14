@@ -49,7 +49,7 @@ const JAVASCRIPT_MIME_TYPES: [&str; 16] = [
 
 /// Whether a script element with these `type` and `language` attributes is a classic
 /// script: no type, or a JavaScript MIME type. A module or a data block is not.
-fn is_classic_script_type(type_attr: Option<&str>, language: Option<&str>) -> bool {
+pub fn is_classic_script_type(type_attr: Option<&str>, language: Option<&str>) -> bool {
     let is_javascript = |mime: &str| JAVASCRIPT_MIME_TYPES.iter().any(|js| mime.eq_ignore_ascii_case(js));
 
     match (type_attr, language) {

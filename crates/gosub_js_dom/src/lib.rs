@@ -23,6 +23,7 @@ mod node;
 mod node_list;
 mod parent_node;
 mod realm;
+mod script;
 mod style;
 mod token_list;
 mod tree;
@@ -45,6 +46,7 @@ pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
@@ -160,6 +162,15 @@ pub fn install_location<'s, R: Runtime>(
         Some(url) => gosub_js_api::location::install::<R>(s, url, navigate),
         None => Err(s.throw_error(ErrorKind::TypeError, "the document has no URL")),
     }
+}
+
+/// Gives the realm `localStorage` and `sessionStorage`: what `open` gives for the URL of its
+/// document, as [`gosub_js_api::storage::install`] says. Once per realm, after [`install`] or
+/// [`install_lent`].
+pub fn install_storage<'s, R: Runtime>(s: &mut R::Scope<'s>, open: &gosub_js_api::storage::Opener) -> JsResult<()> {
+    let href = realm::read::<R, _>(s, |doc| doc.url())?;
+    let areas = href.and_then(|href| open(&href));
+    gosub_js_api::storage::install::<R>(s, areas)
 }
 
 /// Puts the interface object of `C` on `global`, under its name.

@@ -339,7 +339,12 @@ where
         let options = gosub_html5::parser::Html5ParserOptions {
             stylesheets,
             scripting_enabled,
-            scripts: host.map(|host| {
+            scripts: host.map(|mut host| {
+                // what the page's scripts insert later is fetched as the parse fetches
+                if let Some(sources) = &script_sources {
+                    let sources = std::sync::Arc::clone(sources);
+                    host.fetch_scripts_with(std::sync::Arc::new(move |url: &str| sources.fetch_blocking(url)));
+                }
                 Box::new(UntilCancelled {
                     host,
                     cancel: script_cancel,

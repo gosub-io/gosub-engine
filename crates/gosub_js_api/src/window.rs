@@ -1,6 +1,7 @@
 //! The small parts of the window a page reads while it loads: `navigator` (HTML 8.9.1),
-//! `performance` (High Resolution Time 3 and User Timing 3), `queueMicrotask` (HTML 8.1.7.3)
-//! and a minimal `MessageChannel` (HTML 9.4.4).
+//! `performance` (High Resolution Time 3 and User Timing 3), `queueMicrotask` (HTML 8.1.7.3),
+//! a minimal `MessageChannel` (HTML 9.4.4) and `requestIdleCallback` (W3C requestIdleCallback)
+//! over timers.
 //!
 //! `navigator` and `performance` are namespace objects here, not instances of their
 //! interfaces: a page reads their members, and `navigator instanceof Navigator` is false.
@@ -154,5 +155,42 @@ pub fn install_message_channel<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult
             },
         )?;
     }
+    Ok(())
+}
+
+/// Puts `requestIdleCallback` and `cancelIdleCallback` on the global, over `setTimeout`: the
+/// callback runs as a task soon after, with a deadline of 50 ms from then (the longest idle
+/// period of W3C requestIdleCallback). After the timers.
+pub fn install_idle_callbacks<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    const IDLE: &str = "(function (setTimeout, clearTimeout) {
+        function requestIdleCallback(callback) {
+            if (typeof callback !== 'function') {
+                throw new TypeError('requestIdleCallback: the callback is not a function');
+            }
+            return setTimeout(function () {
+                const end = performance.now() + 50;
+                callback({
+                    didTimeout: false,
+                    timeRemaining: function () { return Math.max(0, end - performance.now()); }
+                });
+            }, 1);
+        }
+        function cancelIdleCallback(handle) { clearTimeout(handle); }
+        globalThis.requestIdleCallback = requestIdleCallback;
+        globalThis.cancelIdleCallback = cancelIdleCallback;
+    })";
+    let origin = ScriptOrigin {
+        url: "gosub:idle-callbacks".to_owned(),
+        ..Default::default()
+    };
+    let define = s.evaluate(IDLE, &origin)?;
+    let Some(define) = s.as_function(define) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "requestIdleCallback could not be defined"));
+    };
+    let global = s.global();
+    let set_timeout = s.get(global, "setTimeout")?;
+    let clear_timeout = s.get(global, "clearTimeout")?;
+    let undefined = s.undefined();
+    s.call(define, undefined, &[set_timeout, clear_timeout])?;
     Ok(())
 }

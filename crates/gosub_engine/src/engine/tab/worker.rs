@@ -2352,8 +2352,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
             script::test_gate::pass(&gate);
         });
 
+        let storage = script::page_storage(
+            Arc::clone(&self.services.storage),
+            self.services.partition_policy,
+            self.zone_id,
+            self.tab_id,
+        );
         Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host::<C>(limits, &navigator, console)),
+            Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage))),
             origin,
         ))
     }
