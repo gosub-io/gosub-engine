@@ -453,7 +453,7 @@ fn mutate<'s, R: Runtime>(
 /// The nodes inserting `node` moves: the node, or a fragment's children, which go without it.
 fn inserted<'s, R: Runtime>(s: &mut R::Scope<'s>, node: NodeId) -> JsResult<Vec<NodeId>> {
     read::<R, _>(s, |doc| match doc.node_type(node) {
-        NodeType::ShadowRootNode => doc.children(node).to_vec(),
+        NodeType::DocumentFragmentNode | NodeType::ShadowRootNode => doc.children(node).to_vec(),
         _ => vec![node],
     })
 }

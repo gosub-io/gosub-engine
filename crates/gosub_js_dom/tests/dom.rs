@@ -3081,6 +3081,27 @@ fn elements_a_script_makes_and_drops_are_freed() {
 }
 
 #[test]
+fn children_a_fragment_inserts_keep_their_wrappers() {
+    check(
+        "<body></body>",
+        &[
+            "(() => { const f = document.createDocumentFragment(); const p = document.createElement('p'); \
+             p.id = 'q'; p.mark = 7; p.addEventListener('k', () => { globalThis.hit = 1; }); \
+             f.appendChild(p); document.body.appendChild(f); return true; })()",
+            "(() => { const f = document.createDocumentFragment(); const r = document.createElement('p'); \
+             r.id = 'r'; r.mark = 8; f.appendChild(r); document.body.insertBefore(f, document.body.firstChild); \
+             const g = document.createDocumentFragment(); const t = document.createElement('p'); \
+             t.id = 't'; t.mark = 9; g.appendChild(t); document.body.replaceChild(g, document.getElementById('r')); \
+             return true; })()",
+            GC,
+            CHANGE,
+            "document.getElementById('q').mark === 7 && document.getElementById('t').mark === 9",
+            "(document.getElementById('q').dispatchEvent(new Event('k')), globalThis.hit === 1)",
+        ],
+    );
+}
+
+#[test]
 fn text_content_in_a_loop_frees_the_children_it_replaces() {
     // the old text nodes never had a wrapper: freed at once, no collection needed
     let counts = node_counts(
