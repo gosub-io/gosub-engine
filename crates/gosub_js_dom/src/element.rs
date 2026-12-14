@@ -1,6 +1,9 @@
-//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8) and `HTMLTemplateElement` (HTML 4.12.3).
+//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8, with `style` and `dataset`) and
+//! `HTMLTemplateElement` (HTML 4.12.3).
 
+use gosub_interface::node::NodeType;
 use gosub_js::{DomString, ErrorKind, IntoJs, JsResult, Runtime, Scope};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
@@ -240,13 +243,158 @@ impl Element {
     ) -> JsResult<R::Object<'s>> {
         parent_node::elements_by_class_name::<R>(s, this.id(), &class_names)
     }
+
+    /// The fragment serialization of the children (HTML 8.5), a template's contents' for a
+    /// template.
+    #[attribute(name = "innerHTML")]
+    fn inner_html<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        read::<R, _>(s, |doc| doc.serialize_children(this.id()))
+    }
+
+    /// Parses the value with this element as the context and puts the nodes in place of the
+    /// children, or of a template's contents' children. `null` clears them, as
+    /// `[LegacyNullToEmptyString]` asks.
+    fn set_inner_html<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: Option<DomString>,
+    ) -> JsResult<()> {
+        let markup = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        write::<R, _>(s, |doc| {
+            let nodes = doc.parse_fragment(Some(this.id()), &markup);
+            let target = doc.template_contents(this.id()).unwrap_or(this.id());
+            doc.replace_all(target, &nodes);
+        })
+    }
+
+    /// The serialization of the element itself (HTML 8.5).
+    #[attribute(name = "outerHTML")]
+    fn outer_html<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        read::<R, _>(s, |doc| doc.serialize(this.id()))
+    }
+
+    /// Replaces the element with the nodes the value parses into, with its parent as the
+    /// context, or a `body` element when the parent is a fragment. Nothing happens to an
+    /// element without a parent; one whose parent is the document cannot be replaced.
+    fn set_outer_html<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: Option<DomString>,
+    ) -> JsResult<()> {
+        let markup = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = this.id();
+        let parent = read::<R, _>(s, |doc| doc.parent(id).map(|parent| (parent, doc.node_type(parent))))?;
+        let Some((parent, parent_type)) = parent else {
+            return Ok(());
+        };
+        let context = match parent_type {
+            NodeType::DocumentNode => {
+                return Err(dom_exception::throw::<R>(
+                    s,
+                    ErrorName::NoModificationAllowedError,
+                    "the document element cannot be replaced by markup",
+                ))
+            }
+            NodeType::ElementNode => Some(parent),
+            _ => None,
+        };
+        change::<R, _>(s, |doc| {
+            for node in doc.parse_fragment(context, &markup) {
+                doc.pre_insert(node, parent, Some(id))?;
+            }
+            doc.pre_remove(id, parent).map(|_| ())
+        })
+    }
+
+    /// Parses `text` and inserts the nodes before the element, as its first or last children,
+    /// or after it (HTML 8.5).
+    #[operation(name = "insertAdjacentHTML")]
+    fn insert_adjacent_html<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        position: DomString,
+        text: DomString,
+    ) -> JsResult<()> {
+        let id = this.id();
+        let given = position.to_string_lossy();
+        let Some(position) = ["beforebegin", "afterbegin", "beforeend", "afterend"]
+            .into_iter()
+            .find(|p| p.eq_ignore_ascii_case(&given))
+        else {
+            return Err(dom_exception::throw::<R>(
+                s,
+                ErrorName::SyntaxError,
+                "the position is not one of beforebegin, afterbegin, beforeend and afterend",
+            ));
+        };
+        let markup = text.to_string_lossy();
+        let outside = matches!(position, "beforebegin" | "afterend");
+        let context = if outside {
+            let parent = read::<R, _>(s, |doc| {
+                doc.parent(id)
+                    .filter(|&parent| doc.node_type(parent) != NodeType::DocumentNode)
+            })?;
+            match parent {
+                Some(parent) => parent,
+                None => {
+                    return Err(dom_exception::throw::<R>(
+                        s,
+                        ErrorName::NoModificationAllowedError,
+                        "the element has no parent to insert into",
+                    ))
+                }
+            }
+        } else {
+            id
+        };
+        change::<R, _>(s, |doc| {
+            // a fragment or the html element parses as if in a body
+            let context = Some(context).filter(|&c| doc.is_element(c) && !doc.is_html_named(c, "html"));
+            let nodes = doc.parse_fragment(context, &markup);
+            let (parent, before) = match position {
+                "beforebegin" => (doc.parent(id), Some(id)),
+                "afterbegin" => (Some(id), doc.children(id).first().copied()),
+                "beforeend" => (Some(id), None),
+                _ => (doc.parent(id), doc.next_sibling(id)),
+            };
+            let Some(parent) = parent else { return Ok(()) };
+            for node in nodes {
+                doc.pre_insert(node, parent, before)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 pub struct HTMLElement;
 
-// interface HTMLElement : Element, none of its own members yet
+// interface HTMLElement : Element, with ElementCSSInlineStyle and HTMLOrSVGElement
 #[interface(name = "HTMLElement", extends = Element)]
-impl HTMLElement {}
+impl HTMLElement {
+    /// `[SameObject, PutForwards=cssText]`: the same declaration each time, and assigning to
+    /// it sets the declaration's `cssText`. Cached by hand, as `classList` is.
+    #[attribute]
+    fn style<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::style::<R>(s, this.id())
+    }
+
+    /// `[PutForwards=cssText]` (WebIDL 3.7.6), as `classList`'s setter does it.
+    fn set_style<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
+        let element = wrap::<R>(s, this.id())?;
+        let style = s.get(element, "style")?;
+        let Some(style) = s.as_object(style) else {
+            return Err(s.throw_error(ErrorKind::TypeError, "HTMLElement.style is not an object"));
+        };
+        s.try_set(style, "cssText", value)?;
+        Ok(())
+    }
+
+    /// `[SameObject]`.
+    #[attribute(readonly)]
+    fn dataset<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::dataset::<R>(s, this.id())
+    }
+}
 
 pub struct HTMLTemplateElement;
 

@@ -22,11 +22,14 @@ use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
 
+use crate::dataset::{DOMStringMap, DOMStringMapData};
 use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement, HTMLTemplateElement};
 use crate::event::EventTargetData;
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
+use crate::html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
+use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
 use crate::tree::DomTree;
 
@@ -65,6 +68,15 @@ pub struct DomData<R: Runtime> {
     /// realm drops this.
     #[trace(skip)]
     claim: Arc<()>,
+    /// Each element's `style` and `dataset`, which are `[SameObject]`.
+    styles: TracedMap<NodeId, R>,
+    datasets: TracedMap<NodeId, R>,
+    /// The value and checkedness a script gave an `input`, which the attributes no longer
+    /// say (HTML 4.10.5, the dirty value and dirty checkedness flags).
+    #[trace(skip)]
+    input_values: RefCell<HashMap<NodeId, String>>,
+    #[trace(skip)]
+    input_checked: RefCell<HashMap<NodeId, bool>>,
     /// The window's listeners: the global is not an `EventTarget` instance yet.
     pub(crate) window: EventTargetData<R>,
     /// What an event's `timeStamp` counts from.
@@ -86,6 +98,10 @@ impl<R: Runtime> DomData<R> {
             pinned: RefCell::new(Vec::new()),
             pins_released: Cell::new(0),
             claim: Arc::new(()),
+            styles: TracedMap::new(),
+            datasets: TracedMap::new(),
+            input_values: RefCell::default(),
+            input_checked: RefCell::default(),
             window: EventTargetData::new(),
             time_origin: Instant::now(),
         }
@@ -206,6 +222,7 @@ pub(crate) fn throw_dom_error<'s, R: Runtime>(s: &mut R::Scope<'s>, error: Mutat
             dom_exception::throw::<R>(s, ErrorName::InvalidCharacterError, message)
         }
         MutationError::Syntax(message) => dom_exception::throw::<R>(s, ErrorName::SyntaxError, message),
+        MutationError::Namespace(message) => dom_exception::throw::<R>(s, ErrorName::NamespaceError, message),
     }
 }
 
@@ -257,6 +274,48 @@ pub(crate) fn collection<'s, R: Runtime>(s: &mut R::Scope<'s>, data: HTMLCollect
     Ok(list)
 }
 
+/// Element `id`'s `style`: the declaration made before, or a new one.
+pub(crate) fn style<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.styles.load(s, &id).and_then(|style| s.as_object(style)) {
+        return Ok(object);
+    }
+    let style = s.new_instance::<CSSStyleDeclaration>(CSSStyleDeclarationData::new(id))?;
+    dom.styles.insert(s, id, style.into());
+    Ok(style)
+}
+
+/// Element `id`'s `dataset`: the map made before, or a new one.
+pub(crate) fn dataset<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
+    let dom = dom::<R>(s)?;
+    if let Some(object) = dom.datasets.load(s, &id).and_then(|map| s.as_object(map)) {
+        return Ok(object);
+    }
+    let map = s.new_instance::<DOMStringMap>(DOMStringMapData::new(id))?;
+    dom.datasets.insert(s, id, map.into());
+    Ok(map)
+}
+
+/// The value a script set on `input` element `id`, if it set one.
+pub(crate) fn input_value<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<Option<String>> {
+    Ok(dom::<R>(s)?.input_values.borrow().get(&id).cloned())
+}
+
+pub(crate) fn set_input_value<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, value: String) -> JsResult<()> {
+    dom::<R>(s)?.input_values.borrow_mut().insert(id, value);
+    Ok(())
+}
+
+/// The checkedness a script set on `input` element `id`, if it set one.
+pub(crate) fn input_checked<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<Option<bool>> {
+    Ok(dom::<R>(s)?.input_checked.borrow().get(&id).copied())
+}
+
+pub(crate) fn set_input_checked<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, checked: bool) -> JsResult<()> {
+    dom::<R>(s)?.input_checked.borrow_mut().insert(id, checked);
+    Ok(())
+}
+
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type
 /// says, in its tree's group. A node the document does not hold has none.
 pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<R::Object<'s>> {
@@ -268,11 +327,17 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
     // `node_type` only answers for a node the document holds, so `has_node` goes first
     let kind = read::<R, _>(s, |doc| {
         doc.has_node(id).then(|| {
-            let html = doc.is_html_element(id);
-            (doc.node_type(id), html, html && doc.local_name(id) == Some("template"))
+            let html = doc.is_html_element(id).then(|| match doc.local_name(id) {
+                Some("a") => Html::Anchor,
+                Some("input") => Html::Input,
+                Some("script") => Html::Script,
+                Some("template") => Html::Template,
+                _ => Html::Other,
+            });
+            (doc.node_type(id), html)
         })
     })?;
-    let Some((node_type, html, template)) = kind else {
+    let Some((node_type, html)) = kind else {
         return Err(gone::<R>(s));
     };
     let data = NodeData::new(id);
@@ -281,9 +346,14 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         NodeType::DocTypeNode => s.new_instance::<DocumentType>(data),
         NodeType::TextNode => s.new_instance::<Text>(data),
         NodeType::CommentNode => s.new_instance::<Comment>(data),
-        NodeType::ElementNode if template => s.new_instance::<HTMLTemplateElement>(data),
-        NodeType::ElementNode if html => s.new_instance::<HTMLElement>(data),
-        NodeType::ElementNode => s.new_instance::<Element>(data),
+        NodeType::ElementNode => match html {
+            Some(Html::Anchor) => s.new_instance::<HTMLAnchorElement>(data),
+            Some(Html::Input) => s.new_instance::<HTMLInputElement>(data),
+            Some(Html::Script) => s.new_instance::<HTMLScriptElement>(data),
+            Some(Html::Template) => s.new_instance::<HTMLTemplateElement>(data),
+            Some(Html::Other) => s.new_instance::<HTMLElement>(data),
+            None => s.new_instance::<Element>(data),
+        },
         // a ShadowRoot is a DocumentFragment; the ShadowRoot interface is not bound yet
         NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => s.new_instance::<DocumentFragment>(data),
     }?;
@@ -297,6 +367,15 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
     let weak = s.weak(wrapper.into(), Box::new(|| {}));
     dom.wrappers.borrow_mut().by_node.insert(id, weak);
     Ok(wrapper)
+}
+
+/// The HTML element interfaces a wrapper can have.
+enum Html {
+    Anchor,
+    Input,
+    Script,
+    Template,
+    Other,
 }
 
 /// The `TypeError` for a node the document no longer holds, such as one the host deleted.

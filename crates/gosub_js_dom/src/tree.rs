@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gosub_html5::document::attributes;
 use gosub_html5::document::document_impl::DocumentImpl;
+use gosub_html5::document::markup;
 use gosub_html5::document::mutation::{self, MutationError};
 use gosub_html5::document::query::{self, Collection};
 use gosub_html5::document::token_list;
@@ -83,6 +84,13 @@ pub trait DomTree {
     /// "String replace all" (DOM 4.2.3): `parent`'s children make way for one text node with
     /// `data`, or none when `data` is empty.
     fn replace_all_with_text(&mut self, parent: NodeId, data: DomString);
+    /// "Replace all" (DOM 4.2.3) with `nodes`: new nodes from [`DomTree::parse_fragment`].
+    fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]);
+    /// The HTML fragment parsing algorithm (HTML 13.4) on `markup` with `context` as the
+    /// context element, or a `body` element when `None`: the top-level nodes, not in the tree.
+    fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId>;
+    /// The HTML serialization of `id` and its subtree, as `outerHTML` gives it.
+    fn serialize(&self, id: NodeId) -> String;
     /// "createElement" (DOM 4.5): an HTML element of `document` named `local_name` in ASCII
     /// lower case, not in the tree; refused for a name that is not a valid element local name.
     fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError>;
@@ -92,6 +100,17 @@ pub trait DomTree {
     fn create_comment(&mut self, document: NodeId, data: DomString) -> NodeId;
     /// An empty DocumentFragment of `document` (DOM 4.7).
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId;
+    /// "createElementNS" (DOM 4.5): an element of `document` in `namespace` named
+    /// `qualified_name`, not in the tree.
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError>;
+    /// `url` parsed against the document's URL and serialized; `None` when it does not parse,
+    /// or the document has no URL.
+    fn resolve_url(&self, url: &str) -> Option<String>;
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -232,6 +251,13 @@ pub trait DomTree {
             }
             NodeType::DocumentNode | NodeType::DocTypeNode => None,
         }
+    }
+
+    /// The HTML serialization of `id`'s children (HTML 13.3, "fragment serializing
+    /// algorithm"), as `innerHTML` gives it: a template's are its contents'.
+    fn serialize_children(&self, id: NodeId) -> String {
+        let id = self.template_contents(id).unwrap_or(id);
+        self.children(id).iter().map(|&child| self.serialize(child)).collect()
     }
 
     /// The document element: `document`'s element child.
@@ -408,6 +434,18 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         mutation::replace_all_with_text::<C>(self, parent, data);
     }
 
+    fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]) {
+        mutation::replace_all::<C>(self, parent, nodes);
+    }
+
+    fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {
+        markup::parse_fragment::<C>(self, context, markup)
+    }
+
+    fn serialize(&self, id: NodeId) -> String {
+        Document::write_from_node(self, id)
+    }
+
     fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError> {
         let element = mutation::create_html_element::<C>(self, local_name)?;
         Ok(give_to(self, element, document))
@@ -426,6 +464,20 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
         let fragment = Document::create_document_fragment(self, Location::default());
         give_to(self, fragment, document)
+    }
+
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError> {
+        let element = mutation::create_element_ns::<C>(self, namespace, qualified_name)?;
+        Ok(give_to(self, element, document))
+    }
+
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        Document::url(self)?.join(url).ok().map(String::from)
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

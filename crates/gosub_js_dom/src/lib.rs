@@ -11,26 +11,32 @@
 //! as long as any node of its tree can be reached: in the document, for the realm's life. A
 //! detached tree nothing reaches any more is freed from the document.
 
+mod dataset;
 mod document;
 mod element;
 mod event;
 mod html_collection;
+mod html_element;
 mod node;
 mod node_list;
 mod parent_node;
 mod realm;
+mod style;
 mod token_list;
 mod tree;
 
 use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
 
+pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
 pub use event::{CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
+pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 
@@ -84,17 +90,24 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
     interface::<R, Element>(s, global)?;
     interface::<R, HTMLElement>(s, global)?;
     interface::<R, HTMLTemplateElement>(s, global)?;
+    interface::<R, HTMLAnchorElement>(s, global)?;
+    interface::<R, HTMLInputElement>(s, global)?;
+    interface::<R, HTMLScriptElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
     interface::<R, NodeList>(s, global)?;
     interface::<R, HTMLCollection>(s, global)?;
     interface::<R, DOMTokenList>(s, global)?;
+    interface::<R, CSSStyleDeclaration>(s, global)?;
+    interface::<R, DOMStringMap>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
     let token_list = s.constructor::<DOMTokenList>()?;
     value_iterable::<R>(s, token_list)?;
     let collection = s.constructor::<HTMLCollection>()?;
     array_iterator::<R>(s, collection)?;
+    let style = s.constructor::<CSSStyleDeclaration>()?;
+    style_properties::<R>(s, style)?;
 
     let document = realm::wrap::<R>(s, root)?;
     s.define(global, "document", document.into(), UNFORGEABLE)?;
@@ -156,6 +169,29 @@ fn array_iterator<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'
     let values = s.get(array_prototype, "values")?;
     let undefined = s.undefined();
     s.call(define, undefined, &[prototype.into(), values])?;
+    Ok(())
+}
+
+/// The named CSS properties of `CSSStyleDeclaration` (`style.fontSize`), as accessors on its
+/// prototype over `getPropertyValue` and `setProperty`.
+fn style_properties<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function<'s>) -> JsResult<()> {
+    let prototype = s.get(interface.into(), "prototype")?;
+    let prototype = as_object::<R>(s, prototype)?;
+    let origin = ScriptOrigin {
+        url: "gosub:dom".to_owned(),
+        ..Default::default()
+    };
+    let define = s.evaluate(style::DEFINE_PROPERTIES, &origin)?;
+    let Some(define) = s.as_function(define) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the style properties could not be defined"));
+    };
+    let mut names = Vec::with_capacity(style::PROPERTIES.len());
+    for name in style::PROPERTIES {
+        names.push(s.string(name)?.into());
+    }
+    let names = s.new_array(&names)?;
+    let undefined = s.undefined();
+    s.call(define, undefined, &[prototype.into(), names.into()])?;
     Ok(())
 }
 

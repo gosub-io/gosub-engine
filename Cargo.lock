@@ -3550,6 +3550,7 @@ dependencies = [
  "gosub_js_macros",
  "gosub_js_v8",
  "gosub_shared",
+ "url",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ pub enum MutationError {
     NotFound(&'static str),
     InvalidCharacter(&'static str),
     Syntax(&'static str),
+    Namespace(&'static str),
 }
 
 /// Whether `node` is `of` or one of its host-including ancestors (DOM 4.2.2): parents, and
@@ -317,6 +318,14 @@ pub fn pre_remove<C: HasDocument>(
 /// `data` goes in unless `data` is empty.
 pub fn replace_all_with_text<C: HasDocument>(doc: &mut C::Document, parent: NodeId, data: impl Into<DomString>) {
     let data = data.into();
+    let text = (!data.is_empty()).then(|| doc.create_text(data, Location::default()));
+    replace_all::<C>(doc, parent, text.as_slice());
+}
+
+/// "Replace all" (DOM 4.2.3): `parent`'s children are taken out, and `nodes` go in, in order.
+/// The nodes are new ones, not in the tree, that an element or fragment may hold: nothing is
+/// checked.
+pub fn replace_all<C: HasDocument>(doc: &mut C::Document, parent: NodeId, nodes: &[NodeId]) {
     let children = doc.children(parent).to_vec();
     // DOM 4.2.3 removes them in tree order. That order shows only under a select: a removed
     // option runs the selectedness steps on the select it leaves, which read the options still
@@ -332,10 +341,9 @@ pub fn replace_all_with_text<C: HasDocument>(doc: &mut C::Document, parent: Node
             doc.detach(child);
         }
     }
-    if !data.is_empty() {
-        let text = doc.create_text(data, Location::default());
-        // a new text node under an element or fragment: nothing to refuse
-        let _ = doc.attach(text, parent, None);
+    for &node in nodes {
+        // a new node under an element or fragment: nothing to refuse
+        let _ = doc.attach(node, parent, None);
     }
 }
 
@@ -353,6 +361,28 @@ pub fn create_html_element<C: HasDocument>(doc: &mut C::Document, local_name: &s
         Attributes::new(),
         Location::default(),
     ))
+}
+
+/// "createElementNS" (DOM 4.5): an element in `namespace` named `qualified_name`, not in the
+/// tree. The document keeps no prefix, so `svg:rect` is a `rect`, and holds no element in no
+/// namespace: `None` and `""` give one in the HTML namespace.
+pub fn create_element_ns<C: HasDocument>(
+    doc: &mut C::Document,
+    namespace: Option<&str>,
+    qualified_name: &str,
+) -> Result<NodeId, MutationError> {
+    let namespace = namespace.filter(|namespace| !namespace.is_empty());
+    let (prefix, local_name) = match qualified_name.split_once(':') {
+        Some((prefix, local_name)) => (Some(prefix), local_name),
+        None => (None, qualified_name),
+    };
+    if prefix.is_some_and(str::is_empty) || !is_valid_element_local_name(local_name) {
+        return Err(MutationError::InvalidCharacter("not a valid element name"));
+    }
+    if prefix.is_some() && namespace.is_none() {
+        return Err(MutationError::Namespace("a prefixed name needs a namespace"));
+    }
+    Ok(doc.create_element(local_name, namespace, Attributes::new(), Location::default()))
 }
 
 /// Whether `name` is a "valid element local name" (DOM 4.5, as `createElement` checks it).
