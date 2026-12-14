@@ -115,6 +115,8 @@ pub trait DomTree {
     fn url(&self) -> Option<String> {
         None
     }
+    /// Told each time the realm takes the document to write to it.
+    fn note_write(&mut self) {}
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -486,6 +488,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn url(&self) -> Option<String> {
         Document::url(self).map(String::from)
+    }
+
+    fn note_write(&mut self) {
+        DocumentImpl::note_write(self);
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

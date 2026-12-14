@@ -8724,10 +8724,11 @@ mod tests {
         }
 
         /// A script sent to the page's thread (ExecuteScript) is lent the document half's
-        /// document: to change while nothing renders from it, to read once a render shares it.
+        /// document to change, also once a render shares it: the change is news for the tab
+        /// half, which has the page rendered again.
         #[cfg(feature = "js")]
         #[tokio::test(flavor = "current_thread")]
-        async fn a_script_on_the_thread_is_lent_the_document_to_change_until_it_is_rendered() {
+        async fn a_script_on_the_thread_changes_the_document_before_and_after_it_is_rendered() {
             use gosub_interface::script::{ScriptError, ScriptValue};
 
             async fn run(thread: &ScriptThread, source: &str) -> Result<ScriptValue, ScriptError> {
@@ -8778,14 +8779,136 @@ mod tests {
 
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            let rendered = ctx.scene_epoch;
             assert_eq!(
                 run(&thread, "document.getElementById('a').textContent").await,
                 text("two")
             );
-            let error = run(&thread, "document.getElementById('a').textContent = 'three'")
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'three'").await,
+                text("three")
+            );
+            ctx.page_replies_ready().await;
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the change is news");
+            assert!(ctx.take_page_notes().dirty);
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("three"));
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("three")
+            );
+
+            // text data alone is a change too
+            assert_eq!(
+                run(&thread, "document.getElementById('a').firstChild.data = 'four'").await,
+                text("four")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
                 .await
-                .unwrap_err();
-            assert_eq!(error.message, "Error: the document is in use by the host");
+                .expect("the text change is news");
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the text change is news");
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("four")
+            );
+
+            // a node one script makes is there for the next, also when nothing shown changed
+            assert_eq!(
+                run(&thread, "globalThis.kept = document.createElement('b'); kept.nodeName").await,
+                text("B")
+            );
+            assert_eq!(
+                run(
+                    &thread,
+                    "const t = document.createTextNode('x'); document.body.appendChild(kept); \
+                     [t === kept, kept.nodeName, kept.parentNode === document.body].join()"
+                )
+                .await,
+                text("false,B,true")
+            );
+
+            // a write that shows nothing, then a change: the render is made from the change
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run(&thread, "globalThis.more = document.createElement('i'); more.nodeName").await,
+                text("I")
+            );
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'five'").await,
+                text("five")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .expect("the change is news");
+            ctx.apply_page_replies().unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let rendered = super::ask(&mut ctx, |page| {
+                let doc = &page.document_adapter.as_ref().unwrap().doc;
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(
+                rendered.as_deref(),
+                Some("five"),
+                "the render reads the changed document"
+            );
+        }
+
+        /// A script after the render that changes nothing leaves the render as it is.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_that_reads_the_rendered_document_renders_nothing() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    "document.getElementById('a').textContent".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = reply.send(result);
+                    }),
+                )
+                .unwrap();
+            assert!(answer.await.unwrap().is_ok());
+            // a post after the script: its answer comes after any news of the script
+            settle(&mut ctx).await;
+            ctx.page_do(|_| ());
+            settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            assert!(!ctx.take_page_notes().dirty);
         }
     }
 }

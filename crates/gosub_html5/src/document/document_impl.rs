@@ -62,6 +62,12 @@ pub struct DocumentImpl<C: HasDocument> {
     changes: u64,
     /// The part of `changes` that moves nodes; see [`DocumentImpl::tree_changes`].
     tree_changes: u64,
+    /// Bumped by every change to text or comment data, which `changes` leaves out; see
+    /// [`DocumentImpl::data_changes`].
+    data_changes: u64,
+    /// Bumped each time a script takes the document to write to it; see
+    /// [`DocumentImpl::writes`].
+    writes: u64,
     /// The part that can change which elements have a class; see
     /// [`DocumentImpl::class_changes`].
     class_changes: u64,
@@ -89,6 +95,40 @@ pub struct DocumentImpl<C: HasDocument> {
     element_names: HashMap<String, usize>,
     /// Set by `node_by_id_mut`, whose caller may change attributes behind `element_names`.
     element_names_unknown: bool,
+}
+
+/// A copy with the same node ids, for an owner that shares the document and lends a copy to
+/// be changed. The copy keeps the realm's claim and the pins.
+impl<C: HasDocument> Clone for DocumentImpl<C> {
+    fn clone(&self) -> Self {
+        Self {
+            url: self.url.clone(),
+            arena: self.arena.clone(),
+            named_id_elements: self.named_id_elements.clone(),
+            named_ids_by_node: self.named_ids_by_node.clone(),
+            selectedness: self.selectedness.clone(),
+            doctype: self.doctype,
+            quirks_mode: self.quirks_mode,
+            scripting_enabled: self.scripting_enabled,
+            stylesheets: self.stylesheets.clone(),
+            pending_stylesheets: self.pending_stylesheets.clone(),
+            parse_errors: self.parse_errors.clone(),
+            changes: self.changes,
+            tree_changes: self.tree_changes,
+            data_changes: self.data_changes,
+            writes: self.writes,
+            class_changes: self.class_changes,
+            pins: self.pins.clone(),
+            pins_released: self.pins_released,
+            scripting: self.scripting.clone(),
+            owners: self.owners.clone(),
+            inert_documents: self.inert_documents.clone(),
+            several_documents: self.several_documents,
+            name_changes: self.name_changes,
+            element_names: self.element_names.clone(),
+            element_names_unknown: self.element_names_unknown,
+        }
+    }
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -124,6 +164,8 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             parse_errors: Vec::new(),
             changes: 0,
             tree_changes: 0,
+            data_changes: 0,
+            writes: 0,
             class_changes: 0,
             pins: NodeIdMap::default(),
             pins_released: 0,
@@ -575,6 +617,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         };
         if let NodeDataTypeInternal::Text(ref mut t) = node.data {
             t.value = value.into();
+            self.data_changes = self.data_changes.wrapping_add(1);
         }
     }
 
@@ -586,6 +629,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             // In-place append: the backing String grows geometrically, so merging N adjacent
             // text runs into this node stays amortized O(total length) instead of O(N^2).
             t.value.push_str(value);
+            self.data_changes = self.data_changes.wrapping_add(1);
             true
         } else {
             false
@@ -612,6 +656,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         };
         if let NodeDataTypeInternal::Comment(ref mut c) = node.data {
             c.value = value.into();
+            self.data_changes = self.data_changes.wrapping_add(1);
         }
     }
 
@@ -1225,6 +1270,26 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     #[must_use]
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// How many changes to text or comment data the document has had: with [`Self::changes`],
+    /// whether anything it shows may have changed.
+    #[must_use]
+    pub fn data_changes(&self) -> u64 {
+        self.data_changes
+    }
+
+    /// How many times a script took the document to write to it, whether or not it changed
+    /// anything: a node it made and did not attach, a pin, its claim. A copy lent to a
+    /// script is kept when this moved.
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// Counts a script taking the document to write to it; see [`Self::writes`].
+    pub fn note_write(&mut self) {
+        self.writes = self.writes.wrapping_add(1);
     }
 
     /// How many tree changes the document has had: nodes attached, detached, deleted or
@@ -1954,6 +2019,26 @@ mod tests {
     /// `state` read against `doc` as a style pass reads it.
     fn snapshot(doc: &DocumentImpl<Config>, state: &InteractionState) -> InteractionSnapshot {
         InteractionSnapshot::new::<Config>(state, doc)
+    }
+
+    /// A copy has the same nodes under the same ids, and changes apart from the original.
+    #[test]
+    fn a_copy_keeps_the_node_ids_and_changes_on_its_own() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let p = element_with_id(&mut doc, "p", root, Some("a"));
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+
+        let mut copy = doc.clone();
+        assert_eq!(copy.node_by_dom_id_in(root, &"a".into()), Some(p));
+        assert_eq!(copy.changes(), doc.changes());
+        assert_eq!(copy.stylesheets.len(), 1);
+
+        let em = element(&mut copy, "em", p);
+        assert_ne!(copy.changes(), doc.changes());
+        assert!(copy.contains(em));
+        assert!(!doc.contains(em));
+        assert!(doc.children(p).is_empty());
     }
 
     #[test]

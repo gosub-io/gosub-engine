@@ -18,8 +18,11 @@ static INSTALLS: AtomicU64 = AtomicU64::new(0);
 /// What the tab half does with a task's answer.
 pub(super) type Then<C> = Box<dyn FnOnce(&mut BrowsingContext<C>) + Send>;
 
-/// The answer to one posted task.
+/// The answer to one posted task, or news nothing posted asked for: a script the thread ran on
+/// its own (a timer, ExecuteScript) changed the document.
 pub(super) struct PageReply<C: RenderConfiguration> {
+    /// An answer to a post; news is not, and comes in between the answers.
+    pub posted: bool,
     pub facts: PageFacts,
     /// A render the task made: its scene epoch and the frame it left.
     pub frame: Option<(u64, Option<Frame>)>,
@@ -95,11 +98,21 @@ impl<C: RenderConfiguration> PageThread<C> {
         if let Err(error) = queued {
             return Err((error, moving.lock().take()));
         }
-        // a script sent to the thread (ExecuteScript) runs on the document half the thread
-        // holds, whichever install put it there
+        // a script the thread runs on its own (ExecuteScript, a timer) runs on the document half
+        // the thread holds, whichever install put it there; what it changed goes to the tab half
+        // as news
         thread.lend_with(Box::new(move |slot, run| {
             match slot.as_mut().and_then(|kept| kept.downcast_mut::<Resident<C>>()) {
-                Some(resident) => resident.page.lend_to_scripts(run),
+                Some(resident) => {
+                    if resident.page.lend_to_scripts(run) {
+                        let _ = resident.replies.send(PageReply {
+                            posted: false,
+                            facts: resident.page.facts(),
+                            frame: None,
+                            then: Box::new(|_| {}),
+                        });
+                    }
+                }
                 None => run(Lent::default()),
             }
         }));
@@ -144,6 +157,7 @@ impl<C: RenderConfiguration> PageThread<C> {
                 let frame = (epoch != resident.sent_epoch).then(|| (epoch, resident.page.frame()));
                 resident.sent_epoch = epoch;
                 let _ = resident.replies.send(PageReply {
+                    posted: true,
                     facts: resident.page.facts(),
                     frame,
                     then: Box::new(move |ctx| then(ctx, out)),
@@ -186,9 +200,20 @@ impl<C: RenderConfiguration> PageThread<C> {
                 Err(_) => return Err(self.gone()),
             }
         }
-        let due = usize::try_from(through.saturating_sub(self.handed)).unwrap_or(usize::MAX);
-        let replies: Vec<_> = self.taken.drain(..due.min(self.taken.len())).collect();
-        self.handed += replies.len() as u64;
+        // news goes out with the answers around it, and counts as no post's
+        let mut due = through.saturating_sub(self.handed);
+        let mut end = 0;
+        for reply in &self.taken {
+            if reply.posted {
+                if due == 0 {
+                    break;
+                }
+                due -= 1;
+            }
+            end += 1;
+        }
+        let replies: Vec<_> = self.taken.drain(..end).collect();
+        self.handed += replies.iter().filter(|reply| reply.posted).count() as u64;
         Ok(replies)
     }
 
@@ -230,8 +255,10 @@ impl<C: RenderConfiguration> PageThread<C> {
     }
 
     fn took(&mut self, reply: PageReply<C>) {
-        debug_assert!(self.owed > 0, "a reply to nothing posted");
-        self.owed = self.owed.saturating_sub(1);
+        if reply.posted {
+            debug_assert!(self.owed > 0, "a reply to nothing posted");
+            self.owed = self.owed.saturating_sub(1);
+        }
         self.taken.push(reply);
     }
 
@@ -244,7 +271,7 @@ impl<C: RenderConfiguration> PageThread<C> {
             .lock()
             .clone()
             .unwrap_or_else(|| "the document thread ended".to_owned());
-        self.handed += self.taken.len() as u64;
+        self.handed += self.taken.iter().filter(|reply| reply.posted).count() as u64;
         (std::mem::take(&mut self.taken), why)
     }
 }

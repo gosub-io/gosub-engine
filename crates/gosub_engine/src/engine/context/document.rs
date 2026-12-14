@@ -323,31 +323,56 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// Calls `run` once, with the document and the interaction state lent to a script of the
-    /// page. The document is lent to be changed while nothing else holds it (no render yet);
-    /// once a render shares it, to be read only, until a change can reach the screen.
-    /// Afterwards the ids this half keeps are let go of where the script freed their node.
-    pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) {
+    /// page, to be changed. While nothing else holds the document (no render yet) it is lent
+    /// itself. Once a render shares it a copy is lent, which takes its place when the script
+    /// wrote to it (a node it made and keeps, a pin, also when nothing shown changed). When
+    /// the script changed what the page shows, the render made from the old document is
+    /// dropped and the page rendered anew. Afterwards the ids this half keeps are let go of
+    /// where the script freed their node. Returns whether the script changed what it shows.
+    pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
         let Some(doc) = self.document.as_mut() else {
-            return run(Lent::default());
+            run(Lent::default());
+            return false;
         };
-        if Arc::get_mut(doc).is_none() {
-            return run(Lent {
-                document: Some(LentDocument::Shared(&*doc)),
-                interaction: Some(&mut self.interaction),
-            });
-        }
-        let changes = doc.changes();
-        run(Lent {
-            document: Arc::get_mut(doc).map(|doc| LentDocument::Mut(doc)),
-            interaction: Some(&mut self.interaction),
-        });
-        if doc.changes() != changes {
+        let shown = |doc: &EngineDocument<C>| (doc.changes(), doc.data_changes());
+        let before = shown(doc);
+        let changed = match Arc::get_mut(doc) {
+            Some(doc) => {
+                run(Lent {
+                    document: Some(LentDocument::Mut(doc)),
+                    interaction: Some(&mut self.interaction),
+                });
+                shown(doc) != before
+            }
+            None => {
+                // A copy per call, also when the script changes nothing: the render reads the
+                // document while it is shared, so it cannot be lent itself.
+                let writes = doc.writes();
+                let mut copy = EngineDocument::<C>::clone(doc);
+                run(Lent {
+                    document: Some(LentDocument::Mut(&mut copy)),
+                    interaction: Some(&mut self.interaction),
+                });
+                if copy.writes() != writes {
+                    *doc = Arc::new(copy);
+                }
+                shown(doc) != before
+            }
+        };
+        if changed {
+            // Made from the document before the change. Also when it was lent itself: a
+            // copy kept for a script's write alone leaves them holding the one it replaced.
+            self.document_adapter = None;
+            self.retained_layout = None;
+            self.hover_fingerprints = None;
+            let doc = &**doc;
             self.interaction.prune::<C>(doc);
             if self.hover_leaf.is_some_and(|leaf| !doc.contains(leaf)) {
                 self.hover_leaf = None;
             }
             self.damage.rebuild();
         }
+        changed
     }
 
     /// Install the rasterizer the tab got after this document.

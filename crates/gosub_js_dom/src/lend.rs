@@ -151,11 +151,14 @@ impl<D: DomTree + Any> DocSource for TypedSlot<D> {
 
     fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>> {
         let lent = self.lent.try_borrow_mut().ok()?;
-        RefMut::filter_map(lent, |lent| match lent {
+        let mut document = RefMut::filter_map(lent, |lent| match lent {
             Lent::Mut(document) => Some(document as &mut dyn DomTree),
             Lent::Nothing | Lent::Shared(_) => None,
         })
-        .ok()
+        .ok()?;
+        // the owner keeps a copy it lent when this moved
+        document.note_write();
+        Some(document)
     }
 }
 
