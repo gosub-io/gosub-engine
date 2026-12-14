@@ -17,6 +17,71 @@ use gosub_render_pipeline::painter::text_field;
 use gosub_render_pipeline::render::backend::PixelFormat;
 use gosub_render_pipeline::tiler::Tile;
 
+/// The input layer of a page driven straight, as `input::dispatch_event` drives it, and what it
+/// leaves for the tab read back: the forms tests reach a control without a pointer event's hit
+/// test, and see a report or a submission the event path would hand on as an effect.
+pub(super) trait DriveInput {
+    fn focus_at(&mut self, vp_x: f64, vp_y: f64) -> bool;
+    fn activate_at(&mut self, vp_x: f64, vp_y: f64) -> bool;
+    fn set_picker_value(&mut self, value: &str) -> bool;
+    fn drag_move(&mut self, vp_x: f64, vp_y: f64) -> bool;
+    fn edit_key(&mut self, key: &str, ctrl_or_meta: bool, alt: bool, shift: bool) -> bool;
+    fn insert_text(&mut self, text: &str) -> bool;
+    fn focus_step(&mut self, backwards: bool) -> bool;
+    fn end_picker(&mut self);
+    fn take_picker_request(&mut self) -> Option<crate::engine::input::PickerRequest>;
+    fn take_submission(&mut self) -> Option<crate::engine::input::Submission>;
+    fn take_invalid_report(&mut self) -> Option<crate::engine::input::InvalidReport>;
+    fn take_clipboard_write(&mut self) -> Option<String>;
+    fn take_paste_request(&mut self) -> bool;
+    fn focused_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)>;
+}
+
+impl<C: RenderConfiguration> DriveInput for DocumentState<C> {
+    fn focus_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
+        input::with_input(self, |input, host| input.focus_at(host, vp_x, vp_y))
+    }
+    fn activate_at(&mut self, vp_x: f64, vp_y: f64) -> bool {
+        input::with_input(self, |input, host| input.activate_at(host, vp_x, vp_y))
+    }
+    fn set_picker_value(&mut self, value: &str) -> bool {
+        input::with_input(self, |input, host| input.set_picker_value(host, value))
+    }
+    fn drag_move(&mut self, vp_x: f64, vp_y: f64) -> bool {
+        input::with_input(self, |input, host| input.drag_move(host, vp_x, vp_y))
+    }
+    fn edit_key(&mut self, key: &str, ctrl_or_meta: bool, alt: bool, shift: bool) -> bool {
+        input::with_input(self, |input, host| input.edit_key(host, key, ctrl_or_meta, alt, shift))
+    }
+    fn insert_text(&mut self, text: &str) -> bool {
+        input::with_input(self, |input, host| input.insert_text(host, text))
+    }
+    fn focus_step(&mut self, backwards: bool) -> bool {
+        input::with_input(self, |input, host| input.focus_step(host, backwards))
+    }
+    fn end_picker(&mut self) {
+        input::EventHost::page_input(self).end_picker();
+    }
+    fn take_picker_request(&mut self) -> Option<crate::engine::input::PickerRequest> {
+        input::EventHost::page_input(self).take_picker_request()
+    }
+    fn take_submission(&mut self) -> Option<crate::engine::input::Submission> {
+        input::EventHost::page_input(self).take_submission()
+    }
+    fn take_invalid_report(&mut self) -> Option<crate::engine::input::InvalidReport> {
+        input::EventHost::page_input(self).take_invalid_report()
+    }
+    fn take_clipboard_write(&mut self) -> Option<String> {
+        input::EventHost::page_input(self).take_clipboard_write()
+    }
+    fn take_paste_request(&mut self) -> bool {
+        input::EventHost::page_input(self).take_paste_request()
+    }
+    fn focused_link(&self) -> Option<(String, Option<gosub_sonar::ReferrerPolicy>)> {
+        PageInput::focused_link(self)
+    }
+}
+
 struct StubRasterizer;
 
 impl Rasterable for StubRasterizer {
@@ -722,9 +787,9 @@ fn color_input_asks_the_embedder_and_takes_its_answers() {
         .page_mut()
         .take_picker_request()
         .expect("a click asks for the picker");
-    assert_eq!(req.node, by_id(&ctx, "c"));
     assert_eq!(req.kind, crate::engine::events::PickerKind::Color);
     assert_eq!(req.value, "#0066cc", "the value is handed over sanitised");
+    // over the control that asked
     let b = border_box(&ctx, by_id(&ctx, "c"));
     assert_eq!((req.anchor.x, req.anchor.y), (b.x, b.y));
     assert_eq!((req.anchor.width, req.anchor.height), (b.width, b.height));
@@ -760,8 +825,8 @@ fn color_input_asks_the_embedder_and_takes_its_answers() {
     assert!(ctx.page_mut().take_picker_request().is_some());
     click(&mut ctx, "l");
     assert_eq!(
-        ctx.page_mut().take_picker_request().map(|r| r.node),
-        Some(by_id(&ctx, "c"))
+        ctx.page_mut().take_picker_request().map(|r| (r.anchor.x, r.anchor.y)),
+        Some((b.x, b.y))
     );
 
     // A disabled control asks for nothing.
@@ -1588,7 +1653,7 @@ fn a_window_blur_while_the_open_select_is_out_of_the_document_sticks() {
     let body = doc(&ctx).parent(w).expect("in the body");
 
     edit_document(&mut ctx, |doc| doc.detach(w));
-    ctx.page_mut().with_input(|input, host| input.blur(host));
+    input::with_input(ctx.page_mut(), |input, host| input.blur(host));
     edit_document(&mut ctx, |doc| doc.attach(w, body, None).expect("back in the body"));
 
     assert!(ix(&ctx).open_select().is_none());
@@ -2467,16 +2532,30 @@ fn the_report_skips_an_invalid_control_that_is_hidden() {
     assert_eq!(focused_id(&ctx).as_deref(), Some("f"));
 }
 
-/// A report not read before the document is replaced is dropped with it: its node belongs to
-/// the page that is gone.
+/// The focus effect carries the focused control's border box where it shows: in viewport px,
+/// with the place of its layer on the page, here moved by a transform.
 #[test]
-fn a_new_document_drops_an_unread_report() {
-    let mut ctx = page(r#"<form action="/go"><input id="f" required><button id="go">go</button></form>"#);
-    click(&mut ctx, "go");
-    let mut next = gosub_html5::html_compile::<DefaultRenderConfig>("<!DOCTYPE html><p>next</p>");
-    next.url = Some(url::Url::parse("http://test.local/next.html").unwrap_or_else(|_| unreachable!()));
-    ctx.set_document(Arc::new(next), None);
-    assert!(ctx.page_mut().take_invalid_report().is_none());
+fn the_focus_bounds_are_where_the_control_shows() {
+    use crate::fork_server::protocol::{Effect, InputEvent};
+    let mut ctx = page(
+        r#"<div style="margin:0;transform:translateY(40px)"><input id="f" style="display:block;margin:0;width:100px;height:20px"></div>"#,
+    );
+    let effects = ctx.page_mut().input(InputEvent::KeyDown {
+        key: "Tab".into(),
+        modifiers: 0,
+    });
+    let bounds = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Focus { bounds, .. } => *bounds,
+            _ => None,
+        })
+        .expect("the focus moved, with bounds");
+    let b = border_box(&ctx, by_id(&ctx, "f"));
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (b.x, b.y + 40.0, b.width, b.height)
+    );
 }
 
 /// Submit the form in `html` through the button with id `go` and return the request body.
@@ -3559,6 +3638,48 @@ mod on_thread {
 
         assert!(!ctx.flush_autofocus());
         assert!(!ctx.page_replies_due(), "nothing left to flush: not posted");
+    }
+
+    /// A flush while one is out is not posted: the one out answers for both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn autofocus_on_the_thread_is_flushed_once_at_a_time() {
+        let mut ctx = page(r#"<input id="a" autofocus>"#);
+        move_to_thread(&mut ctx);
+
+        assert!(!ctx.flush_autofocus());
+        let posts = ctx.page_posts();
+        assert!(!ctx.flush_autofocus());
+        assert_eq!(ctx.page_posts(), posts, "one out");
+        settle(&mut ctx).await;
+        assert!(ctx.take_page_notes().focus_moved);
+    }
+
+    /// A hover repaint answered while a textarea is resized is drawn at the tick, as the moves
+    /// of the resize are.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hover_repaint_during_a_resize_is_paced_by_the_tick() {
+        let mut ctx = page(
+            r#"<style>#h:hover { color: red }</style><textarea id="ta" rows="3" cols="20">x</textarea>
+            <p id="h" style="width:200px;height:40px">hover me</p>"#,
+        );
+        let b = border_box(&ctx, by_id(&ctx, "ta"));
+        let (gx, gy) = (b.x + b.width - 4.0, b.y + b.height - 4.0);
+        let (hx, hy) = center(&ctx, by_id(&ctx, "h"));
+        move_to_thread(&mut ctx);
+        ctx.update_hover(gx, gy);
+        ctx.input(InputEvent::PointerDown {
+            x: gx,
+            y: gy,
+            button: crate::engine::events::MouseButton::Left,
+        });
+        settle(&mut ctx).await;
+        assert!(ctx.is_resizing());
+        let _ = ctx.take_page_notes();
+
+        ctx.update_hover(hx, hy);
+        settle(&mut ctx).await;
+        let notes = ctx.take_page_notes();
+        assert!(notes.dirty && !notes.render_now, "{notes:?}");
     }
 
     /// An image that lands for the document half on its thread: the tab half takes the store's

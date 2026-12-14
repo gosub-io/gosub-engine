@@ -1,6 +1,12 @@
 //! Gates a test can hold a page script at, so it decides when the script ends instead of
 //! racing a time limit. A console call whose text is `gate:<name>` waits there until the
-//! test opens `<name>`. Names are process-wide: give each test its own.
+//! test opens `<name>`.
+//!
+//! A test can also ask which thread code ran on: a console call whose text is
+//! `thread:<name>` notes its thread under `<name>`, as [`note_thread`] does for code a test
+//! posts.
+//!
+//! Gate and thread names are process-wide: give each test its own.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -18,6 +24,9 @@ static GATES: LazyLock<(Mutex<Gates>, Condvar)> = LazyLock::new(Default::default
 
 /// Called on the script thread with the text of every console call.
 pub(crate) fn pass(text: &str) {
+    if let Some(name) = text.strip_prefix("thread:") {
+        note_thread(name);
+    }
     let Some(name) = text.strip_prefix("gate:") else {
         return;
     };
@@ -40,6 +49,24 @@ pub(crate) fn open(name: &str) {
 /// How many scripts wait at `name`.
 pub(crate) fn waiting(name: &str) -> usize {
     GATES.0.lock().waiting.get(name).copied().unwrap_or_default()
+}
+
+/// A thread as noted: its id and its name.
+pub(crate) type Noted = (std::thread::ThreadId, Option<String>);
+
+static THREADS: LazyLock<Mutex<HashMap<String, Noted>>> = LazyLock::new(Default::default);
+
+/// Note the thread this runs on, and its name, under `name`.
+pub(crate) fn note_thread(name: &str) {
+    let thread = std::thread::current();
+    THREADS
+        .lock()
+        .insert(name.to_owned(), (thread.id(), thread.name().map(str::to_owned)));
+}
+
+/// The thread noted under `name`, and its name.
+pub(crate) fn thread_of(name: &str) -> Option<Noted> {
+    THREADS.lock().get(name).cloned()
 }
 
 /// Opens `name` when dropped, so a test that fails before it opens the gate does not leave
