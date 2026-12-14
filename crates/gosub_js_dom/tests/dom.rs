@@ -2501,3 +2501,43 @@ fn template_contents_go_in_as_their_children() {
         ],
     );
 }
+
+#[test]
+fn document_location_is_the_window_location() {
+    let doc = parse(TEMPLATE);
+    let url = match gosub_js_api::url::Url::parse("https://a.test/todo/#/active", None) {
+        Ok(url) => url,
+        Err(err) => panic!("{err}"),
+    };
+    realm().enter(|s| {
+        let installed = s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, doc)?;
+            gosub_js_api::location::install::<V8>(s, url, |_| {})
+        });
+        if installed.is_err() {
+            panic!("install failed");
+        }
+        for script in [
+            "document.location === location && document.location === window.location",
+            "document.location.hash === '#/active'",
+            // a template's contents live in a document of their own, which has no browsing context
+            "globalThis.inert = document.getElementById('t').content.ownerDocument; inert !== document",
+            "inert.location === null",
+        ] {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn document_location_is_null_without_a_location() {
+    assert_eq!(eval(PAGE, "String(document.location)"), "null");
+    assert_eq!(
+        eval(PAGE, "globalThis.location = {fake: 1}; String(document.location)"),
+        "null"
+    );
+}

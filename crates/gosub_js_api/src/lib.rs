@@ -8,6 +8,7 @@ pub mod console;
 pub mod dom_exception;
 pub mod events;
 pub mod headers;
+pub mod location;
 pub mod storage;
 pub mod text_encoding;
 pub mod timers;
