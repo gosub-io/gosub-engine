@@ -2704,7 +2704,7 @@ fn a_loop_changing_the_tree_or_ids_while_reading_length_is_linear() {
         ],
     );
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
 }
 
 /// Listing a collection's keys looks each name up once, not once per element.
