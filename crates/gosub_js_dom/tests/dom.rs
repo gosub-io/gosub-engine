@@ -662,8 +662,17 @@ impl gosub_js_dom::DomTree for Counting {
     fn collection_changes(&self, collection: &Collection) -> (u64, u64) {
         self.inner().collection_changes(collection)
     }
+    fn name_changes(&self) -> u64 {
+        self.inner().name_changes()
+    }
+    fn may_name(&self, key: &str) -> bool {
+        self.inner().may_name(key)
+    }
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
         self.inner().named_item(elements, key)
+    }
+    fn supported_names(&self, elements: &[NodeId]) -> Vec<(String, NodeId)> {
+        self.inner().supported_names(elements)
     }
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
         self.inner().tokens(id, attribute)
@@ -2219,6 +2228,96 @@ fn named_item_takes_the_id_then_the_name_of_an_html_element() {
     );
 }
 
+const NAMED_PAGE: &str = "<body><div id=root class=k><p id=a name=n1 class=k></p><p id=b></p>\
+    <svg id=s name=sv></svg><p name=a id=dup class=k></p><p id=length></p><p name=item></p>\
+    <p id=toString></p><p id=42></p><p id='' name=''></p><p id=x\u{FFFD}></p></div></body>";
+
+#[test]
+fn a_collection_has_its_ids_and_html_names_as_properties() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "coll.a === coll.namedItem('a') && coll.a.id === 'a' && coll['a'] === coll.a",
+            "coll.n1.id === 'a' && coll.b.id === 'b' && coll.dup.id === 'dup'",
+            "coll.s.id === 's' && coll.sv === undefined",
+            "coll[''] === undefined && !('' in coll)",
+            "coll['x\\uFFFD'].id === 'x\\uFFFD' && coll['x\\uD800'] === undefined",
+            "coll.nosuch === undefined && !('nosuch' in coll)",
+            "'a' in coll && coll.hasOwnProperty('n1') && Object.hasOwn(coll, 'b')",
+            "document.getElementsByTagName('p').a.id === 'a' && document.getElementsByTagName('p').s === undefined",
+            "document.getElementsByClassName('k').root.id === 'root' && document.getElementsByClassName('k').b === undefined",
+            "document.body.children.root.id === 'root'",
+            "const loose = document.createElement('div'), q = document.createElement('p'); \
+             q.id = 'q'; loose.appendChild(q); loose.children.q === q && loose.children.q === q",
+            "(q.setAttribute('name', 'qn'), q.id = 'q2', loose.children.qn === q && loose.children.q === undefined)",
+        ],
+    );
+}
+
+#[test]
+fn a_collection_member_hides_a_name_and_a_number_stays_an_index() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "coll.length === 10 && coll.namedItem('length').id === 'length'",
+            "Object.getOwnPropertyNames(coll).slice(10).join() === 'a,n1,b,s,dup,42,x\\uFFFD'",
+            "typeof coll.item === 'function' && typeof coll.toString === 'function'",
+            "coll[42] === undefined && coll['42'] === undefined && coll.namedItem('42').id === '42'",
+            "const three = document.createElement('p'); three.id = '3'; \
+             coll[0].parentNode.insertBefore(three, coll[0]); coll['3'] === coll[3] && coll[3].id === 's'",
+            "coll.namedItem('3') === three && coll[0] === three",
+            "Object.getOwnPropertyNames(coll).filter((k) => k === '3').length === 1",
+            "Object.entries(coll).filter(([k]) => k === '3').length === 1 && Object.values(coll).length === coll.length",
+            "(three.remove(), coll.zz = 1, coll.zz === 1)",
+            "(document.getElementById('b').id = 'zz', coll.zz === 1 && coll.namedItem('zz').id === 'zz')",
+        ],
+    );
+}
+
+/// WebIDL asks whether a name is supported before it looks at the prototype chain, so a name
+/// that is not never reaches a proxy there.
+#[test]
+fn a_name_the_collection_does_not_support_does_not_reach_the_prototype_chain() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "Object.setPrototypeOf(coll, new Proxy(HTMLCollection.prototype, { \
+             getOwnPropertyDescriptor() { throw new Error('trap'); }, has() { throw new Error('trap'); } })); true",
+            "Object.getOwnPropertyDescriptor(coll, 'nosuch') === undefined",
+            "!Object.hasOwn(coll, 'nosuch') && delete coll.nosuch",
+            "(() => { try { Object.getOwnPropertyDescriptor(coll, 'a'); } catch (e) { return e.message === 'trap'; } })()",
+        ],
+    );
+}
+
+#[test]
+fn a_named_property_is_read_only_unenumerable_and_live() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "const d = Object.getOwnPropertyDescriptor(coll, 'a'); \
+             d.value === coll.a && !d.writable && !d.enumerable && d.configurable",
+            "Object.getOwnPropertyDescriptor(coll, 'length') === undefined",
+            "Object.keys(coll).join() === '0,1,2,3,4,5,6,7,8,9'",
+            "(() => { for (const k in coll) if (k === 'a' || k === 'n1') return false; return true; })()",
+            "Object.getOwnPropertyNames(coll).join() === '0,1,2,3,4,5,6,7,8,9,a,n1,b,s,dup,42,x\\uFFFD'",
+            "(coll.a = 5, coll.a.id === 'a')",
+            "delete coll.a === false && coll.a.id === 'a'",
+            "(() => { 'use strict'; try { coll.a = 5; } catch (e) { return e instanceof TypeError; } })()",
+            "(() => { 'use strict'; try { delete coll.a; } catch (e) { return e instanceof TypeError; } })()",
+            "(() => { try { Object.defineProperty(coll, 'a', { value: 1 }); } catch (e) { return e instanceof TypeError; } })()",
+            "delete coll.nosuch && (Object.defineProperty(coll, 'own', { value: 2 }), coll.own === 2)",
+            "(document.getElementById('a').id = 'renamed', coll.a.id === 'dup' && coll.renamed.id === 'renamed')",
+            "(document.getElementById('root').appendChild(document.createElement('p')).id = 'late', coll.late === coll[10])",
+            "(document.getElementById('dup').remove(), coll.a === undefined && coll.dup === undefined)",
+        ],
+    );
+}
+
 #[test]
 fn get_elements_by_tag_name_is_live_and_lower_cases_for_html() {
     check(
@@ -2477,6 +2576,78 @@ fn a_change_the_collection_reads_is_seen() {
             "(document.body.firstChild.remove(), tags.length === 2 && tags[0].id === 'b')",
         ],
     );
+}
+
+/// A write a collection's names do not read leaves them, so an index loop that writes one
+/// on each step is linear: `c.length` asks first whether `length` is a supported name.
+#[test]
+fn an_index_loop_writing_an_attribute_the_names_do_not_read_is_linear() {
+    let html = format!("<body>{}</body>", "<p id=x name=y class=c></p>".repeat(5000));
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "(() => { const c = document.body.children; \
+             for (let i = 0; i < c.length; i++) c[i].className = 'd' + i; return c.x === c[0]; })()",
+            "(() => { const c = document.getElementsByTagName('p'); \
+             for (let i = 0; i < c.length; i++) c[i].className = 'e' + i; return c.y === c[0]; })()",
+            "(() => { const c = document.getElementsByTagName('p'); \
+             for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); return c.x === c[0]; })()",
+            "(() => { const c = document.body.children; \
+             for (let i = 0; i < c.length; i++) document.body.setAttribute('data-y', i); return c.length === 5000; })()",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+/// After a tree change, or an `id` write anywhere, `c.length` costs no more than the walk
+/// the collection makes anyway: a name no element has is answered by the document.
+#[test]
+fn a_loop_changing_the_tree_or_ids_while_reading_length_is_linear() {
+    let html = format!(
+        "<body><p id=other></p><div id=d>{}</div></body>",
+        "<p id=x></p>".repeat(5000)
+    );
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const d = document.getElementById('d'), other = document.getElementById('other'); true",
+            "(() => { const c = d.children; for (let i = 0; i < c.length; i++) { other.id = 'o' + i; c[i]; } \
+             return c.x === c[0]; })()",
+            "(() => { const c = d.children; for (let i = 0; i < c.length; i++) c[i].id = 'j' + i; \
+             return c.j4999 === c[4999]; })()",
+            "(() => { const c = d.children; while (c.length) c.item(0).remove(); return c.j0 === undefined; })()",
+            "(() => { const c = d.children; for (let i = 0; i < 5000; i++) { d.appendChild(document.createElement('p')); \
+             if (c.length !== i + 1) return false; } return true; })()",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+/// Listing a collection's keys looks each name up once, not once per element.
+#[test]
+fn listing_the_keys_of_a_collection_with_names_is_linear() {
+    let html = format!(
+        "<body>{}</body>",
+        (0..5000)
+            .map(|n| format!("<p id=i{n} name=n{n}></p>"))
+            .collect::<String>()
+    );
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const c = document.body.children; true",
+            "Object.keys(c).length === 5000",
+            "(() => { let n = 0; for (const k in c) n++; return n; })() === 5003",
+            "Object.getOwnPropertyNames(c).length === 15000",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
 }
 
 /// An index loop that only reads a token list splits the attribute once, not once per

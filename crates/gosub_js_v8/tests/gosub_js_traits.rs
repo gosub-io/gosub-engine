@@ -2450,6 +2450,16 @@ fn check_mixed<R: Runtime>() {
             .collect();
         assert_eq!(names, ["a", "5"]);
 
+        // a name that is a supported index is listed once, as the index
+        let mixed = bag::<R, Mixed>(s, &[("a", 1.0), ("1", 2.0), ("01", 3.0)]);
+        put::<R>(s, "mixed", mixed.into());
+        check!(
+            s,
+            "mixed[1] === 2 && mixed['01'] === 3",
+            "JSON.stringify(Reflect.ownKeys(mixed)) === '[\"0\",\"1\",\"2\",\"a\",\"01\"]'",
+            "JSON.stringify(Object.entries(mixed)) === '[[\"0\",1],[\"1\",2],[\"2\",3],[\"a\",1],[\"01\",3]]'",
+        );
+
         // a name that is an array index past the length
         let mixed = bag::<R, Mixed>(s, &[("a", 1.0), ("7", 2.0)]);
         put::<R>(s, "mixed", mixed.into());

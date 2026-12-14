@@ -100,6 +100,9 @@ pub trait DomTree {
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId>;
     /// The first of `elements` with id, or HTML name, `key`.
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId>;
+    /// The ids and HTML names of `elements`, each once, in order, with the first element each
+    /// names (DOM 4.2.10.2).
+    fn supported_names(&self, elements: &[NodeId]) -> Vec<(String, NodeId)>;
     /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString>;
     /// The document's change count: while it stays the same, so does every token list.
@@ -107,6 +110,12 @@ pub trait DomTree {
     /// The counts of the changes `collection` can see: while they stay the same, so does what
     /// it holds under any root.
     fn collection_changes(&self, collection: &Collection) -> (u64, u64);
+    /// The count of `id` and `name` attribute writes: with the collection's changes, while it
+    /// stays the same, so do its supported names.
+    fn name_changes(&self) -> u64;
+    /// False when no element in the document, in a tree or not, has `key` as its id or HTML
+    /// name: then no collection supports it.
+    fn may_name(&self, key: &str) -> bool;
     fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
     fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
     /// Whether the token is there afterwards.
@@ -419,6 +428,14 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         (self.tree_changes(), classes)
     }
 
+    fn name_changes(&self) -> u64 {
+        DocumentImpl::name_changes(self)
+    }
+
+    fn may_name(&self, key: &str) -> bool {
+        DocumentImpl::may_name(self, key)
+    }
+
     fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         token_list::add::<C>(self, id, attribute, tokens)
     }
@@ -461,5 +478,9 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
         query::named_item::<C>(self, elements, key)
+    }
+
+    fn supported_names(&self, elements: &[NodeId]) -> Vec<(String, NodeId)> {
+        query::supported_names::<C>(self, elements)
     }
 }
