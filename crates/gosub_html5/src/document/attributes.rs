@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use cow_utils::CowUtils;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 use crate::document::mutation::{MutationError, Probe};
@@ -37,9 +38,9 @@ fn check_name(name: &str) -> Result<(), MutationError> {
     }
 }
 
-/// "getAttribute": the value of `element`'s attribute `name`.
-pub fn get_attribute<'d, C: HasDocument>(doc: &'d C::Document, element: NodeId, name: &str) -> Option<&'d str> {
-    doc.attribute(element, &name_for::<C>(doc, element, name))
+/// "getAttribute": the value of `element`'s attribute `name`, lone surrogates kept.
+pub fn get_attribute<'d, C: HasDocument>(doc: &'d C::Document, element: NodeId, name: &str) -> Option<&'d DomString> {
+    doc.attributes(element)?.get_dom(&name_for::<C>(doc, element, name))
 }
 
 /// The names of `element`'s attributes, in their order.
@@ -54,7 +55,7 @@ pub fn set_attribute<C: HasDocument>(
     doc: &mut C::Document,
     element: NodeId,
     name: &str,
-    value: &str,
+    value: impl Into<DomString>,
 ) -> Result<(), MutationError> {
     check_name(name)?;
     let name = name_for::<C>(doc, element, name);
@@ -139,7 +140,10 @@ mod tests {
         }
         assert_eq!(attribute_names::<Config>(&doc, html), ["viewbox"]);
         assert_eq!(attribute_names::<Config>(&doc, svg), ["viewBox"]);
-        assert_eq!(get_attribute::<Config>(&doc, html, "VIEWBOX"), Some("1"));
+        assert_eq!(
+            get_attribute::<Config>(&doc, html, "VIEWBOX").map(DomString::lossy),
+            Some("1")
+        );
         assert_eq!(get_attribute::<Config>(&doc, svg, "viewbox"), None);
 
         remove_attribute::<Config>(&mut doc, html, "ViewBox");
@@ -154,7 +158,7 @@ mod tests {
             assert_eq!(set_attribute::<Config>(&mut doc, e, name, value), Ok(()));
         }
         assert_eq!(attribute_names::<Config>(&doc, e), ["a", "b", "c"]);
-        assert_eq!(get_attribute::<Config>(&doc, e, "a"), Some("3"));
+        assert_eq!(get_attribute::<Config>(&doc, e, "a").map(DomString::lossy), Some("3"));
     }
 
     #[test]
@@ -193,12 +197,18 @@ mod tests {
             toggle_attribute::<Config>(&mut doc, e, Probe::Text("Hidden"), None),
             Ok(true)
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), Some(""));
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, "hidden").map(DomString::lossy),
+            Some("")
+        );
         assert_eq!(
             toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), Some(true)),
             Ok(true)
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), Some(""));
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, "hidden").map(DomString::lossy),
+            Some("")
+        );
         assert_eq!(
             toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), None),
             Ok(false)
@@ -238,9 +248,15 @@ mod tests {
             toggle_attribute::<Config>(&mut doc, e, unpaired, Some(false)),
             Ok(false)
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "data-\u{fffd}"), Some("v"));
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, "data-\u{fffd}").map(DomString::lossy),
+            Some("v")
+        );
         assert_eq!(toggle_attribute::<Config>(&mut doc, e, unpaired, None), Ok(true));
         assert_eq!(attribute_names::<Config>(&doc, e), ["data-\u{fffd}"]);
-        assert_eq!(get_attribute::<Config>(&doc, e, "data-\u{fffd}"), Some("v"));
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, "data-\u{fffd}").map(DomString::lossy),
+            Some("v")
+        );
     }
 }

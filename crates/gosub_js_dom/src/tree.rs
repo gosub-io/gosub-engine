@@ -17,6 +17,7 @@ use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::node::NodeType;
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 /// A document, read and changed through node ids.
@@ -37,13 +38,14 @@ pub trait DomTree {
     /// An element's namespace; `None` for any other node, or an element in none.
     fn namespace(&self, id: NodeId) -> Option<&str>;
     /// A text node's data.
-    fn text(&self, id: NodeId) -> Option<&str>;
+    fn text(&self, id: NodeId) -> Option<&DomString>;
     /// A comment's data.
-    fn comment(&self, id: NodeId) -> Option<&str>;
+    fn comment(&self, id: NodeId) -> Option<&DomString>;
     /// A doctype's name, public id and system id.
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)>;
-    /// The first element in tree order in `document` whose id is `id`.
-    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId>;
+    /// The first element in tree order in `document` whose id is `id`, lone surrogates
+    /// included.
+    fn element_by_id(&self, document: NodeId, id: &DomString) -> Option<NodeId>;
     fn next_sibling(&self, id: NodeId) -> Option<NodeId>;
     fn previous_sibling(&self, id: NodeId) -> Option<NodeId>;
     /// Whether `id`'s shadow-including root is a document (DOM 4.2.2, "connected"), the page's
@@ -62,29 +64,29 @@ pub trait DomTree {
     fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError>;
     /// "String replace all" (DOM 4.2.3): `parent`'s children make way for one text node with
     /// `data`, or none when `data` is empty.
-    fn replace_all_with_text(&mut self, parent: NodeId, data: &str);
+    fn replace_all_with_text(&mut self, parent: NodeId, data: DomString);
     /// "createElement" (DOM 4.5): an HTML element of `document` named `local_name` in ASCII
     /// lower case, not in the tree; refused for a name that is not a valid element local name.
     fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError>;
     /// A text node of `document`, not in the tree.
-    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId;
+    fn create_text(&mut self, document: NodeId, data: DomString) -> NodeId;
     /// A comment of `document`, not in the tree.
-    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId;
+    fn create_comment(&mut self, document: NodeId, data: DomString) -> NodeId;
     /// An empty DocumentFragment of `document` (DOM 4.7).
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId;
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
-    fn set_character_data(&mut self, id: NodeId, data: &str);
+    fn set_character_data(&mut self, id: NodeId, data: DomString);
 
     /// The value of element `id`'s attribute `name` (DOM 4.9 "getAttribute": the name is
     /// lower-cased for an HTML element).
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str>;
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString>;
     /// Element `id`'s attribute names, in order.
     fn attribute_names(&self, id: NodeId) -> Vec<String>;
     fn has_attributes(&self, id: NodeId) -> bool;
     /// "setAttribute"; refused for a name that is not a valid attribute local name.
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError>;
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError>;
     /// "removeAttribute".
     fn remove_attribute(&mut self, id: NodeId, name: &str);
     /// "toggleAttribute": whether the attribute is there afterwards.
@@ -99,22 +101,28 @@ pub trait DomTree {
     /// The first of `elements` with id, or HTML name, `key`.
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId>;
     /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
-    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String>;
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString>;
     /// The document's change count: while it stays the same, so does every token list and
     /// collection.
     fn changes(&self) -> u64;
-    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError>;
-    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError>;
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError>;
     /// Whether the token is there afterwards.
     fn toggle_token(
         &mut self,
         id: NodeId,
         attribute: &str,
-        token: Probe<'_>,
+        token: &DomString,
         force: Option<bool>,
     ) -> Result<bool, MutationError>;
     /// False, and nothing changed, when `old` is not there.
-    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError>;
+    fn replace_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        old: &DomString,
+        new: &DomString,
+    ) -> Result<bool, MutationError>;
 
     fn is_element(&self, id: NodeId) -> bool {
         self.node_type(id) == NodeType::ElementNode
@@ -126,7 +134,7 @@ pub trait DomTree {
     }
 
     /// A text node's or a comment's data: the `CharacterData` of DOM 4.10.
-    fn character_data(&self, id: NodeId) -> Option<&str> {
+    fn character_data(&self, id: NodeId) -> Option<&DomString> {
         self.text(id).or_else(|| self.comment(id))
     }
 
@@ -165,20 +173,18 @@ pub trait DomTree {
     /// `textContent` (DOM 4.4, "get text content"): the data of a text node or comment, the
     /// text of every text node below an element or fragment in tree order, and `None` for a
     /// document or doctype.
-    fn text_content(&self, id: NodeId) -> Option<String> {
+    fn text_content(&self, id: NodeId) -> Option<DomString> {
         match self.node_type(id) {
-            NodeType::TextNode | NodeType::CommentNode => self.character_data(id).map(str::to_owned),
+            NodeType::TextNode | NodeType::CommentNode => self.character_data(id).cloned(),
             NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
-                let mut text = String::new();
+                let mut texts = Vec::new();
                 // a stack, not recursion: a parsed tree can be deeper than the call stack
                 let mut stack: Vec<NodeId> = self.children(id).iter().rev().copied().collect();
                 while let Some(node) = stack.pop() {
-                    if let Some(data) = self.text(node) {
-                        text.push_str(data);
-                    }
+                    texts.extend(self.text(node));
                     stack.extend(self.children(node).iter().rev());
                 }
-                Some(text)
+                Some(DomString::concat(texts))
             }
             NodeType::DocumentNode | NodeType::DocTypeNode => None,
         }
@@ -276,12 +282,12 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::namespace(self, id)
     }
 
-    fn text(&self, id: NodeId) -> Option<&str> {
-        self.text_value(id)
+    fn text(&self, id: NodeId) -> Option<&DomString> {
+        self.text_data(id)
     }
 
-    fn comment(&self, id: NodeId) -> Option<&str> {
-        self.comment_value(id)
+    fn comment(&self, id: NodeId) -> Option<&DomString> {
+        self.comment_data(id)
     }
 
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)> {
@@ -292,8 +298,8 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         ))
     }
 
-    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId> {
-        self.node_by_named_id_in(document, id)
+    fn element_by_id(&self, document: NodeId, id: &DomString) -> Option<NodeId> {
+        self.node_by_dom_id_in(document, id)
     }
 
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -330,7 +336,7 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         mutation::pre_remove::<C>(self, child, parent)
     }
 
-    fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
+    fn replace_all_with_text(&mut self, parent: NodeId, data: DomString) {
         mutation::replace_all_with_text::<C>(self, parent, data);
     }
 
@@ -339,12 +345,12 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Ok(give_to(self, element, document))
     }
 
-    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId {
+    fn create_text(&mut self, document: NodeId, data: DomString) -> NodeId {
         let text = Document::create_text(self, data, Location::default());
         give_to(self, text, document)
     }
 
-    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
+    fn create_comment(&mut self, document: NodeId, data: DomString) -> NodeId {
         let comment = Document::create_comment(self, data, Location::default());
         give_to(self, comment, document)
     }
@@ -362,7 +368,7 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         }
     }
 
-    fn set_character_data(&mut self, id: NodeId, data: &str) {
+    fn set_character_data(&mut self, id: NodeId, data: DomString) {
         match Document::node_type(self, id) {
             NodeType::TextNode => self.set_text_value(id, data),
             NodeType::CommentNode => self.set_comment_value(id, data),
@@ -370,7 +376,7 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         }
     }
 
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&DomString> {
         attributes::get_attribute::<C>(self, id, name)
     }
 
@@ -382,7 +388,7 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::attributes(self, id).is_some_and(|attributes| !attributes.is_empty())
     }
 
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError> {
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: DomString) -> Result<(), MutationError> {
         attributes::set_attribute::<C>(self, id, name, value)
     }
 
@@ -394,7 +400,7 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         attributes::toggle_attribute::<C>(self, id, name, force)
     }
 
-    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
         token_list::tokens::<C>(self, id, attribute)
     }
 
@@ -402,11 +408,11 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         DocumentImpl::changes(self)
     }
 
-    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError> {
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         token_list::add::<C>(self, id, attribute, tokens)
     }
 
-    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError> {
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         token_list::remove::<C>(self, id, attribute, tokens)
     }
 
@@ -414,13 +420,19 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         &mut self,
         id: NodeId,
         attribute: &str,
-        token: Probe<'_>,
+        token: &DomString,
         force: Option<bool>,
     ) -> Result<bool, MutationError> {
         token_list::toggle::<C>(self, id, attribute, token, force)
     }
 
-    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
+    fn replace_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        old: &DomString,
+        new: &DomString,
+    ) -> Result<bool, MutationError> {
         token_list::replace::<C>(self, id, attribute, old, new)
     }
 

@@ -165,12 +165,12 @@ impl Node {
 
     /// The data of a text node or comment, `null` for the others.
     #[attribute]
-    fn node_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
-        read::<R, _>(s, |doc| doc.character_data(this.id).map(str::to_owned))
+    fn node_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<DomString>> {
+        read::<R, _>(s, |doc| doc.character_data(this.id).cloned())
     }
 
     #[attribute]
-    fn text_content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
+    fn text_content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<DomString>> {
         read::<R, _>(s, |doc| doc.text_content(this.id))
     }
 
@@ -195,10 +195,10 @@ impl Node {
         s: &mut R::Scope<'s>,
         value: Option<DomString>,
     ) -> JsResult<()> {
-        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        let value = value.unwrap_or_default();
         write::<R, _>(s, |doc| {
             if doc.character_data(this.id).is_some() {
-                doc.set_character_data(this.id, &value);
+                doc.set_character_data(this.id, value);
             }
         })
     }
@@ -210,12 +210,12 @@ impl Node {
         s: &mut R::Scope<'s>,
         value: Option<DomString>,
     ) -> JsResult<()> {
-        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        let value = value.unwrap_or_default();
         write::<R, _>(s, |doc| match doc.node_type(this.id) {
             NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
-                doc.replace_all_with_text(this.id, &value)
+                doc.replace_all_with_text(this.id, value)
             }
-            NodeType::TextNode | NodeType::CommentNode => doc.set_character_data(this.id, &value),
+            NodeType::TextNode | NodeType::CommentNode => doc.set_character_data(this.id, value),
             NodeType::DocumentNode | NodeType::DocTypeNode => {}
         })
     }
@@ -341,24 +341,25 @@ pub struct CharacterData;
 #[interface(extends = Node)]
 impl CharacterData {
     #[attribute]
-    fn data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
-        read::<R, _>(s, |doc| doc.character_data(this.id).unwrap_or_default().to_owned())
+    fn data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        read::<R, _>(s, |doc| doc.character_data(this.id).cloned().unwrap_or_default())
     }
 
     /// `[LegacyNullToEmptyString]`, by hand: `null` is the empty string, not "null".
     fn set_data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
         let value = match s.kind(value) {
-            ValueKind::Null => String::new(),
-            _ => s.to_dom_string(value)?.to_string_lossy().into_owned(),
+            ValueKind::Null => DomString::default(),
+            _ => s.to_dom_string(value)?,
         };
-        write::<R, _>(s, |doc| doc.set_character_data(this.id, &value))
+        write::<R, _>(s, |doc| doc.set_character_data(this.id, value))
     }
 
     /// In UTF-16 code units, as a JS string counts them.
     #[attribute(readonly)]
     fn length<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
         let units = read::<R, _>(s, |doc| {
-            doc.character_data(this.id).unwrap_or_default().encode_utf16().count()
+            doc.character_data(this.id)
+                .map_or(0, |data| data.lossy().encode_utf16().count())
         })?;
         Ok(u32::try_from(units).unwrap_or(u32::MAX))
     }

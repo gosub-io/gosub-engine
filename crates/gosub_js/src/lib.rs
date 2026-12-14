@@ -26,7 +26,6 @@
 pub mod class;
 pub mod control;
 pub mod convert;
-pub mod dom_string;
 pub mod error;
 pub mod fast;
 pub mod gc;
@@ -40,10 +39,10 @@ pub use class::{
 };
 pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Terminator};
 pub use convert::{FromJs, IntoJs};
-pub use dom_string::DomString;
 pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
 pub use fast::{FastPath, FastType};
 pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer};
+pub use gosub_shared::dom_string::DomString;
 pub use namespace::Namespace;
 pub use native::{Args, NativeFn, RawArgs};
 pub use runtime::{Accessor, ObjectClass, PropertyFlags, Realm, Runtime, Scope, ValueKind, WellKnownSymbol};

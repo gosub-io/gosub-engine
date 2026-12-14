@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gosub_html5::document::mutation::Probe;
 use gosub_js::{
     Args, Class, DomString, ErrorKind, FromJs, IndexedProps, IntoJs, JsResult, Member, Runtime, Scope, ValueKind,
 };
@@ -26,7 +25,7 @@ pub struct DOMTokenListData {
     /// The tokens as of the document's change count, so an index loop does not split the
     /// attribute on every step.
     #[trace(skip)]
-    cached: RefCell<Option<(u64, Rc<[String]>)>>,
+    cached: RefCell<Option<(u64, Rc<[DomString]>)>>,
 }
 
 impl DOMTokenListData {
@@ -87,7 +86,7 @@ fn string<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, index: usize
 }
 
 /// The tokens now: the ones kept, while the document has not changed since.
-fn tokens<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &DOMTokenListData) -> JsResult<Rc<[String]>> {
+fn tokens<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &DOMTokenListData) -> JsResult<Rc<[DomString]>> {
     read::<R, _>(s, |doc| {
         let changes = doc.changes();
         if let Some((at, tokens)) = &*list.cached.borrow() {
@@ -95,7 +94,7 @@ fn tokens<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &DOMTokenListData) -> JsRe
                 return Rc::clone(tokens);
             }
         }
-        let tokens: Rc<[String]> = doc.tokens(list.element, list.attribute).into();
+        let tokens: Rc<[DomString]> = doc.tokens(list.element, list.attribute).into();
         *list.cached.borrow_mut() = Some((changes, Rc::clone(&tokens)));
         tokens
     })
@@ -114,29 +113,23 @@ fn item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R:
     let token = tokens::<R>(s, list)?
         .get(usize::try_from(index).unwrap_or(usize::MAX))
         .cloned();
-    <Option<String> as IntoJs<R>>::into_js(token, s)
+    <Option<DomString> as IntoJs<R>>::into_js(token, s)
 }
 
-/// A string that is not valid text (a lone surrogate) is in no set: stored tokens are text.
 fn contains<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     require::<R>(s, args, 1, "contains")?;
     let token = string::<R>(s, args, 0)?;
-    let present = match token.as_str() {
-        Some(token) => tokens::<R>(s, list)?.iter().any(|t| t == token),
-        None => false,
-    };
+    let present = tokens::<R>(s, list)?.contains(&token);
     Ok(s.boolean(present))
 }
 
-/// Writes the tokens; one that is not valid text is stored lossy.
 fn add<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     let mut new = Vec::with_capacity(args.len());
     for index in 0..args.len() {
-        new.push(string::<R>(s, args, index)?.to_string_lossy().into_owned());
+        new.push(string::<R>(s, args, index)?);
     }
-    let new: Vec<&str> = new.iter().map(String::as_str).collect();
     change::<R, _>(s, |doc| doc.add_tokens(list.element, list.attribute, &new))?;
     Ok(s.undefined())
 }
@@ -147,18 +140,11 @@ fn remove<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<
     for index in 0..args.len() {
         gone.push(string::<R>(s, args, index)?);
     }
-    let lossy: Vec<_> = gone.iter().map(DomString::to_string_lossy).collect();
-    let probes: Vec<Probe<'_>> = gone
-        .iter()
-        .zip(&lossy)
-        .map(|(token, lossy)| probe(token, lossy))
-        .collect();
-    change::<R, _>(s, |doc| doc.remove_tokens(list.element, list.attribute, &probes))?;
+    change::<R, _>(s, |doc| doc.remove_tokens(list.element, list.attribute, &gone))?;
     Ok(s.undefined())
 }
 
-/// `toggle(token, optional boolean force)`: a token that is not valid text is in no set, and
-/// is stored lossy when added.
+/// `toggle(token, optional boolean force)`.
 fn toggle<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     require::<R>(s, args, 1, "toggle")?;
@@ -168,21 +154,17 @@ fn toggle<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<
         _ if s.kind(args.get(1)) == ValueKind::Undefined => None,
         _ => Some(<bool as FromJs<R>>::from_js(s, args.get(1))?),
     };
-    let lossy = token.to_string_lossy();
-    let token = probe(&token, &lossy);
-    let present = change::<R, _>(s, |doc| doc.toggle_token(list.element, list.attribute, token, force))?;
+    let present = change::<R, _>(s, |doc| doc.toggle_token(list.element, list.attribute, &token, force))?;
     Ok(s.boolean(present))
 }
 
-/// `replace(token, newToken)`: `token` is compared, `newToken` written (lossy).
+/// `replace(token, newToken)`.
 fn replace<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     require::<R>(s, args, 2, "replace")?;
     let old = string::<R>(s, args, 0)?;
-    let new = string::<R>(s, args, 1)?.to_string_lossy().into_owned();
-    let lossy = old.to_string_lossy();
-    let old = probe(&old, &lossy);
-    let done = change::<R, _>(s, |doc| doc.replace_token(list.element, list.attribute, old, &new))?;
+    let new = string::<R>(s, args, 1)?;
+    let done = change::<R, _>(s, |doc| doc.replace_token(list.element, list.attribute, &old, &new))?;
     Ok(s.boolean(done))
 }
 
@@ -197,31 +179,22 @@ fn supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResul
     ))
 }
 
-/// `token` to compare against what the document holds, with `lossy` its text form for the
-/// checks and for storing.
-pub(crate) fn probe<'a>(token: &'a DomString, lossy: &'a str) -> Probe<'a> {
-    match token.as_str() {
-        Some(text) => Probe::Text(text),
-        None => Probe::NotText { lossy },
-    }
-}
-
 /// `value`, and the stringifier: the attribute's value as it is, not the token set.
 fn value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     let value = read::<R, _>(s, |doc| {
         doc.get_attribute(list.element, list.attribute)
+            .cloned()
             .unwrap_or_default()
-            .to_owned()
     })?;
-    <String as IntoJs<R>>::into_js(value, s)
+    <DomString as IntoJs<R>>::into_js(value, s)
 }
 
 fn set_value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     // no count check: a setter called without a value sets it from undefined (WebIDL 3.7.6)
     let list = this::<R>(s, args)?;
-    let value = string::<R>(s, args, 0)?.to_string_lossy().into_owned();
-    change::<R, _>(s, |doc| doc.set_attribute(list.element, list.attribute, &value))?;
+    let value = string::<R>(s, args, 0)?;
+    change::<R, _>(s, |doc| doc.set_attribute(list.element, list.attribute, value))?;
     Ok(s.undefined())
 }
 
@@ -237,7 +210,7 @@ fn indexed_get<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, index: 
         .get(usize::try_from(index).unwrap_or(usize::MAX))
         .cloned()
     {
-        Some(token) => Ok(Some(<String as IntoJs<R>>::into_js(token, s)?)),
+        Some(token) => Ok(Some(<DomString as IntoJs<R>>::into_js(token, s)?)),
         None => Ok(None),
     }
 }

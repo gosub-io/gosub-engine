@@ -21,6 +21,7 @@ use crate::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::node::{is_valid_shadow_host_name, NodeType, QuirksMode, ShadowRootInit};
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use gosub_shared::types::ParseError;
 
@@ -35,11 +36,12 @@ pub struct DocumentImpl<C: HasDocument> {
     /// Elements by `id`, per tree: keyed by the tree's root, the document or a shadow root.
     /// Every holder of a duplicate id is included; lookups find the first by walking the tree.
     /// An `IndexMap` keeps each id's hash, so growing the map does not hash every id again.
-    named_id_elements: NodeIdMap<IndexMap<Arc<str>, NodeIdSet>>,
+    /// Keyed on the id's code units, so an id with a lone surrogate is found by itself only.
+    named_id_elements: NodeIdMap<IndexMap<Arc<DomString>, NodeIdSet>>,
     /// Reverse index of `named_id_elements`: the tree and id each node is registered under.
     /// Kept in sync so unregistering a node does not require scanning the whole map. Shares
     /// the id with the key in `named_id_elements`.
-    named_ids_by_node: NodeIdMap<(NodeId, Arc<str>)>,
+    named_ids_by_node: NodeIdMap<(NodeId, Arc<DomString>)>,
     /// Which `<option>`s are selected, kept up to date by every tree and attribute change.
     selectedness: Selectedness,
     pub doctype: DocumentType,
@@ -134,11 +136,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.register_node(NodeImpl::new_document_fragment(location))
     }
 
-    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
+    fn create_text(&mut self, value: impl Into<DomString>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_text(location, value))
     }
 
-    fn create_comment(&mut self, value: &str, location: Location) -> NodeId {
+    fn create_comment(&mut self, value: impl Into<DomString>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_comment(location, value))
     }
 
@@ -324,7 +326,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Element(ref e) => e.attribute(name).map(String::as_str),
+            NodeDataTypeInternal::Element(ref e) => e.attribute(name),
             _ => None,
         }
     }
@@ -336,7 +338,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         }
     }
 
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+    fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<DomString>) {
         self.changed();
         let had = self.attribute(id, name).is_some();
         if let Some(node) = self.arena.node_ref_mut(id) {
@@ -518,17 +520,24 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn text_value(&self, id: NodeId) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Text(ref t) => Some(t.value.as_str()),
+            NodeDataTypeInternal::Text(ref t) => Some(t.value()),
             _ => None,
         }
     }
 
-    fn set_text_value(&mut self, id: NodeId, value: &str) {
+    fn text_data(&self, id: NodeId) -> Option<&DomString> {
+        match self.arena.node_ref(id)?.data {
+            NodeDataTypeInternal::Text(ref t) => Some(&t.value),
+            _ => None,
+        }
+    }
+
+    fn set_text_value(&mut self, id: NodeId, value: impl Into<DomString>) {
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
         if let NodeDataTypeInternal::Text(ref mut t) = node.data {
-            t.value = value.to_owned();
+            t.value = value.into();
         }
     }
 
@@ -548,17 +557,24 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn comment_value(&self, id: NodeId) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Comment(ref c) => Some(c.value.as_str()),
+            NodeDataTypeInternal::Comment(ref c) => Some(c.value()),
             _ => None,
         }
     }
 
-    fn set_comment_value(&mut self, id: NodeId, value: &str) {
+    fn comment_data(&self, id: NodeId) -> Option<&DomString> {
+        match self.arena.node_ref(id)?.data {
+            NodeDataTypeInternal::Comment(ref c) => Some(&c.value),
+            _ => None,
+        }
+    }
+
+    fn set_comment_value(&mut self, id: NodeId, value: impl Into<DomString>) {
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
         if let NodeDataTypeInternal::Comment(ref mut c) = node.data {
-            c.value = value.to_owned();
+            c.value = value.into();
         }
     }
 
@@ -617,7 +633,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn node_by_named_id(&self, name_id: &str) -> Option<NodeId> {
-        self.first_named_id_holder(NodeId::root(), name_id)
+        self.first_named_id_holder(NodeId::root(), &DomString::from(name_id))
     }
 
     fn tree_root(&self, id: NodeId) -> NodeId {
@@ -625,7 +641,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn node_by_named_id_in(&self, root: NodeId, name_id: &str) -> Option<NodeId> {
-        self.first_named_id_holder(root, name_id)
+        self.first_named_id_holder(root, &DomString::from(name_id))
+    }
+
+    fn node_by_dom_id_in(&self, root: NodeId, id: &DomString) -> Option<NodeId> {
+        self.first_named_id_holder(root, id)
     }
 
     fn node_count(&self) -> usize {
@@ -1033,7 +1053,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             self.arena
                 .node_ref(node_id)
                 .and_then(NodeImpl::get_element_data)
-                .and_then(|data| data.attribute("id"))
+                .and_then(|data| data.attributes().get_dom("id"))
                 .filter(|v| !v.is_empty())
         });
         let (Some(registry), Some(id_value)) = (registry, id_value) else {
@@ -1044,11 +1064,11 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if self
             .named_ids_by_node
             .get(&node_id)
-            .is_some_and(|(r, v)| *r == registry && **v == **id_value)
+            .is_some_and(|(r, v)| *r == registry && **v == *id_value)
         {
             return;
         }
-        let id_value: Arc<str> = Arc::from(id_value.as_str());
+        let id_value = Arc::new(id_value.clone());
         self.unregister_named_id(node_id);
         self.named_id_elements
             .entry(registry)
@@ -1078,7 +1098,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     }
 
     /// The first element in tree order with `id` `name_id`, in the tree below `root`.
-    fn first_named_id_holder(&self, root: NodeId, name_id: &str) -> Option<NodeId> {
+    fn first_named_id_holder(&self, root: NodeId, name_id: &DomString) -> Option<NodeId> {
         if self.has_id_registry(root) {
             let holders = self.named_id_elements.get(&root)?.get(name_id)?;
             if holders.len() <= PAIRWISE_HOLDER_LIMIT {
@@ -1099,7 +1119,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             };
             let holds = node
                 .get_element_data()
-                .and_then(|data| data.attribute("id"))
+                .and_then(|data| data.attributes().get_dom("id"))
                 .is_some_and(|v| v == name_id);
             if holds {
                 return Some(id);
@@ -1569,10 +1589,10 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 let _ = writeln!(f, r#"{buffer}<!DOCTYPE {name} "{pub_identifier}" "{sys_identifier}">"#);
             }
             NodeDataTypeInternal::Text(data) => {
-                let _ = writeln!(f, r#"{buffer}"{}""#, data.value);
+                let _ = writeln!(f, r#"{buffer}"{}""#, data.value());
             }
             NodeDataTypeInternal::Comment(CommentData { value, .. }) => {
-                let _ = writeln!(f, "{buffer}<!-- {value} -->");
+                let _ = writeln!(f, "{buffer}<!-- {} -->", value.lossy());
             }
             NodeDataTypeInternal::Element(element) => {
                 let _ = write!(f, "{}<{}", buffer, element.name);
@@ -2643,6 +2663,35 @@ mod tests {
     }
 
     #[test]
+    fn an_id_with_a_lone_surrogate_is_found_by_its_code_units() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let lone = DomString::from_utf16(&[0x69, 0xD800]);
+        let replaced = DomString::from("i\u{FFFD}");
+        let div = element_with_id(&mut doc, "div", root, None);
+        let p = element_with_id(&mut doc, "p", root, Some("i\u{FFFD}"));
+
+        doc.set_attribute(div, "id", lone.clone());
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), Some(div));
+        assert_eq!(doc.node_by_dom_id_in(root, &replaced), Some(p), "U+FFFD is its own id");
+        assert_eq!(doc.node_by_named_id("i\u{FFFD}"), Some(p));
+
+        doc.set_attribute(div, "id", "plain");
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), None, "a renamed id stops resolving");
+
+        // past the pairwise limit the lookup walks the tree, comparing code units there too
+        let holders: Vec<NodeId> = (0..=PAIRWISE_HOLDER_LIMIT)
+            .map(|_| {
+                let e = element_with_id(&mut doc, "span", root, None);
+                doc.set_attribute(e, "id", lone.clone());
+                e
+            })
+            .collect();
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), Some(holders[0]));
+        assert_eq!(doc.node_by_dom_id_in(root, &replaced), Some(p));
+    }
+
+    #[test]
     fn set_and_remove_attribute_keep_the_named_ids_current() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let root = doc.root();
@@ -2842,7 +2891,7 @@ mod tests {
             let mut v: Vec<_> = doc
                 .named_ids_by_node
                 .iter()
-                .map(|(n, (r, id))| (n.as_usize(), r.as_usize(), id.to_string()))
+                .map(|(n, (r, id))| (n.as_usize(), r.as_usize(), id.lossy().to_owned()))
                 .collect();
             v.sort();
             v
@@ -3196,12 +3245,19 @@ mod tests {
             if attrs.is_empty() || attrs.len() > 3 {
                 continue;
             }
-            let strings: usize = attrs.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
+            let mut strings = Walk::new();
+            for (name, _) in attrs.iter() {
+                name.heap_size(&mut strings);
+                if let Some(value) = attrs.get_dom(name) {
+                    value.heap_size(&mut strings);
+                }
+            }
+            let strings = strings.owned();
             let mut walk = Walk::new();
             attrs.heap_size(&mut walk);
             lists.push((attrs.len(), walk.owned() - strings));
         }
-        let entry = size_of::<(String, String)>();
+        let entry = size_of::<(String, DomString)>();
         assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
     }
 
@@ -3220,6 +3276,50 @@ mod tests {
         doc.set_comment_value(text, "not a comment");
         assert_eq!(doc.text_value(text), Some("text"));
         assert_eq!(doc.comment_value(text), None);
+    }
+
+    #[test]
+    fn character_data_and_attribute_values_keep_lone_surrogates() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let lone = DomString::from_utf16(&[0x61, 0xD800]);
+        let text = doc.create_text(lone.clone(), Location::default());
+        let comment = doc.create_comment(lone.clone(), Location::default());
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        for node in [text, comment, p] {
+            doc.attach_node(node, root, None).unwrap();
+        }
+        doc.set_attribute(p, "class", lone.clone());
+
+        assert_eq!(doc.text_data(text), Some(&lone));
+        assert_eq!(doc.text_value(text), Some("a\u{fffd}"));
+        assert_eq!(doc.comment_data(comment), Some(&lone));
+        assert_eq!(doc.comment_value(comment), Some("a\u{fffd}"));
+        assert_eq!(doc.attributes(p).and_then(|a| a.get_dom("class")), Some(&lone));
+        assert_eq!(doc.attribute(p, "class"), Some("a\u{fffd}"));
+        let classes: Vec<&str> = doc
+            .arena
+            .node_ref(p)
+            .unwrap()
+            .get_element_data()
+            .unwrap()
+            .classlist()
+            .iter()
+            .collect();
+        assert_eq!(classes, ["a\u{fffd}"]);
+
+        assert!(doc.append_text_value(text, "b"));
+        assert_eq!(
+            doc.text_data(text).map(DomString::to_utf16),
+            Some(vec![0x61, 0xD800, 0x62])
+        );
+        let low = DomString::from_utf16(&[0xDC00]);
+        doc.set_text_value(text, low.clone());
+        doc.set_comment_value(comment, low.clone());
+        assert_eq!(doc.text_data(text), Some(&low));
+        assert_eq!(doc.comment_data(comment), Some(&low));
+        assert_eq!(doc.text_data(comment), None);
+        assert_eq!(doc.comment_data(text), None);
     }
 
     #[test]

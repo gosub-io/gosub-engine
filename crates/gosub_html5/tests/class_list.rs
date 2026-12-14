@@ -25,7 +25,7 @@ fn element(class: Option<&str>) -> (DocumentImpl<Config>, NodeId) {
     let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
     let mut attributes = Attributes::new();
     if let Some(class) = class {
-        attributes.insert("class".into(), class.into());
+        attributes.insert("class".into(), class);
     }
     let id = doc.create_element("p", Some(HTML_NAMESPACE), attributes, Location::default());
     assert_eq!(doc.attach(id, doc.root(), None), Ok(()));

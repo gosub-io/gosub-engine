@@ -55,7 +55,7 @@ fn many_attributes_keep_source_order_and_the_first_duplicate() {
     assert_eq!(attributes.len(), N);
     for (i, (name, value)) in attributes.iter().enumerate() {
         assert_eq!(
-            (name.as_str(), value.as_str()),
+            (name.as_str(), value),
             (format!("a{i}").as_str(), i.to_string().as_str())
         );
     }

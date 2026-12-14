@@ -1,8 +1,10 @@
+use gosub_shared::dom_string::DomString;
+
 #[derive(Debug, PartialEq, Clone)]
 /// Data structure for comment nodes
 pub struct CommentData {
     /// The actual comment value
-    pub value: String,
+    pub value: DomString,
 }
 
 impl Default for CommentData {
@@ -14,16 +16,17 @@ impl Default for CommentData {
 impl CommentData {
     #[must_use]
     fn new() -> Self {
-        Self { value: String::new() }
-    }
-
-    pub(crate) fn with_value(value: &str) -> Self {
         Self {
-            value: value.to_owned(),
+            value: DomString::default(),
         }
     }
 
+    pub(crate) fn with_value(value: impl Into<DomString>) -> Self {
+        Self { value: value.into() }
+    }
+
+    /// The text, with a lone surrogate as U+FFFD.
     pub fn value(&self) -> &str {
-        &self.value
+        self.value.lossy()
     }
 }
