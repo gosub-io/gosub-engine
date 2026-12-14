@@ -159,7 +159,10 @@ impl Walk {
 /// The text a token holds itself, not counting a function's arguments.
 fn text_len(value: &CssValue) -> usize {
     match value {
-        CssValue::String(text) | CssValue::Unit(_, text) | CssValue::Function(text, _) => text.len(),
+        CssValue::String(text)
+        | CssValue::QuotedString(text)
+        | CssValue::Unit(_, text)
+        | CssValue::Function(text, _) => text.len(),
         _ => 0,
     }
 }

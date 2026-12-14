@@ -538,16 +538,8 @@ fn sets_property(name: &str, property: &str) -> bool {
         })
 }
 
-fn unquote(s: &str) -> String {
-    let b = s.as_bytes();
-    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-/// `None` only for `none`/`normal`, which suppress the box entirely.
+/// The text a keyword in `content` stands for. `None` only for `none`/`normal`, which suppress
+/// the box entirely. A quoted string is its own text and does not come here.
 fn content_token_to_string(s: &str) -> Option<String> {
     match s {
         "none" | "normal" => None,
@@ -555,7 +547,7 @@ fn content_token_to_string(s: &str) -> Option<String> {
         "open-quote" => Some("\u{201C}".to_string()),
         "close-quote" => Some("\u{201D}".to_string()),
         "no-open-quote" | "no-close-quote" => Some(String::new()),
-        _ => Some(unquote(s)),
+        _ => Some(s.to_string()),
     }
 }
 
@@ -584,13 +576,16 @@ fn resolve_content_function<S: CssSystem>(name: &str, args: &[S::Value], counter
             .iter()
             .map(|&value| list_marker::counter_text(&style, value))
             .collect();
-        parts.join(text(1).unwrap_or(""))
+        parts.join(args.get(1).and_then(|arg| arg.as_quoted_string()).unwrap_or(""))
     } else {
         String::new()
     }
 }
 
 fn content_value_to_string<S: CssSystem>(v: &S::Value, counters: CounterValues) -> Option<String> {
+    if let Some(text) = v.as_quoted_string() {
+        return Some(text.to_string());
+    }
     if let Some(s) = v.as_string() {
         return content_token_to_string(s);
     }
@@ -611,7 +606,10 @@ fn content_value_to_string<S: CssSystem>(v: &S::Value, counters: CounterValues) 
 
 /// `None` => generate no box (`content: none | normal`); `Some("")` => an empty box.
 fn resolve_content<S: CssSystem>(p: &S::Property, counters: CounterValues) -> Option<String> {
-    // A single string/keyword token.
+    // A single string or keyword.
+    if let Some(text) = p.as_quoted_string() {
+        return Some(text.to_string());
+    }
     if let Some(s) = p.as_string() {
         return content_token_to_string(s);
     }
@@ -637,7 +635,7 @@ fn resolve_content<S: CssSystem>(p: &S::Property, counters: CounterValues) -> Op
 fn content_generates_box<S: CssSystem>(p: &S::Property) -> bool {
     match p.as_string() {
         Some(token) => content_token_to_string(token).is_some(),
-        None => p.as_list().is_some() || p.as_function().is_some(),
+        None => p.as_quoted_string().is_some() || p.as_list().is_some() || p.as_function().is_some(),
     }
 }
 

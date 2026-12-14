@@ -127,8 +127,7 @@ impl Css3<'_> {
                 Ok(Some(node))
             }
             TokenType::UnicodeRange(value) => {
-                // Stored as a string node (e.g. for the `unicode-range` @font-face descriptor).
-                let node = Node::new(NodeType::String { value }, t.location);
+                let node = Node::new(NodeType::UnicodeRange { value }, t.location);
                 Ok(Some(node))
             }
             TokenType::Ident(value) => {

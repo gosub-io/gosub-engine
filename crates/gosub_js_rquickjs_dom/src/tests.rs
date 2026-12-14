@@ -438,8 +438,9 @@ fn content_is_validated_like_every_other_property() {
          const b = getComputedStyle(document.getElementById('b')).content; \
          a + '|' + b;",
     );
-    // A dropped declaration leaves the property at its initial value.
-    assert_eq!(value, "x|normal");
+    // A dropped declaration leaves the property at its initial value. A string serializes
+    // quoted (CSSOM "serialize a string").
+    assert_eq!(value, "\"x\"|normal");
 }
 
 #[test]

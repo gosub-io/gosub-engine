@@ -151,6 +151,136 @@ fn font_short_form(values: Vec<CssValue>) -> Vec<CssValue> {
     out
 }
 
+/// Whether `text` can be written as an identifier as it is, with no escape: a letter, `_` or a
+/// non-ASCII code point first (or `-` and then one of those), name code points after.
+fn is_plain_ident(text: &str) -> bool {
+    let start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+    let name = |c: char| start(c) || c.is_ascii_digit() || c == '-';
+    let rest = text.strip_prefix('-').unwrap_or(text);
+    rest.chars().next().is_some_and(start) && rest.chars().all(name)
+}
+
+/// The CSS-wide keywords and `default`, which no `<custom-ident>` may be (css-values-4 §4.2).
+fn is_reserved_ident(word: &str) -> bool {
+    ["initial", "inherit", "unset", "revert", "revert-layer", "default"]
+        .iter()
+        .any(|reserved| word.eq_ignore_ascii_case(reserved))
+}
+
+/// `animation-name`: a `<keyframes-name>` string serializes as an identifier unless it is a keyword
+/// the identifier may not be (css-animations-1 §3), so `"something"` is `something` and `"none"`
+/// stays a string. Only a name that needs no escape is written as one; the rest stay strings,
+/// which read back as the same name.
+fn keyframes_name_form(values: Vec<CssValue>) -> Vec<CssValue> {
+    values
+        .into_iter()
+        .map(|value| match value {
+            CssValue::QuotedString(name)
+                if is_plain_ident(&name) && !is_reserved_ident(&name) && !name.eq_ignore_ascii_case("none") =>
+            {
+                CssValue::String(name)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// `font-family`: a quoted family name that a sequence of identifiers spells the same serializes
+/// as that sequence (css-fonts-4 §2.1: the identifiers joined by single spaces are the name). A
+/// name with a generic family or a CSS-wide keyword in it stays quoted, since unquoted it would
+/// mean that keyword.
+fn family_name_form(values: Vec<CssValue>) -> Vec<CssValue> {
+    const GENERIC: [&str; 13] = [
+        "serif",
+        "sans-serif",
+        "monospace",
+        "cursive",
+        "fantasy",
+        "system-ui",
+        "ui-serif",
+        "ui-sans-serif",
+        "ui-monospace",
+        "ui-rounded",
+        "math",
+        "emoji",
+        "fangsong",
+    ];
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let CssValue::QuotedString(name) = &value else {
+            out.push(value);
+            continue;
+        };
+        let words: Vec<&str> = name.split(' ').collect();
+        let spelled = words.iter().all(|word| {
+            is_plain_ident(word)
+                && !is_reserved_ident(word)
+                && !GENERIC.iter().any(|generic| word.eq_ignore_ascii_case(generic))
+        });
+        if spelled {
+            out.extend(words.iter().map(|word| CssValue::String((*word).to_string())));
+        } else {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The cells of one `grid-template-areas` row, or `None` when the row holds a trash token
+/// (css-grid-2 §7.3): a name is a run of name code points, a null cell a run of `.`.
+fn grid_area_cells(row: &str) -> Option<usize> {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
+    let mut chars = row.chars().peekable();
+    let mut cells = 0;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let same: &dyn Fn(char) -> bool = if c == '.' {
+            &|c| c == '.'
+        } else if name(c) {
+            &name
+        } else {
+            return None;
+        };
+        while chars.next_if(|&c| same(c)).is_some() {}
+        cells += 1;
+    }
+    Some(cells)
+}
+
+/// What a property's grammar cannot say about the strings in it, and without which the
+/// declaration is invalid. A value still holding a `var()` waits for substitution, as it does
+/// for the grammar.
+fn strings_are_valid(property: &str, input: &[CssValue]) -> bool {
+    if crate::matcher::syntax_matcher::contains_substitution(input) {
+        return true;
+    }
+    let mut strings = input.iter().filter_map(|value| match value {
+        CssValue::QuotedString(text) => Some(text.as_str()),
+        _ => None,
+    });
+    match property {
+        // The string form of a `<keyframes-name>` excludes the empty string (css-animations-1 §3).
+        "animation-name" => strings.all(|name| !name.is_empty()),
+        // An OpenType language system tag, padded to four characters with spaces when shorter
+        // (css-fonts-4 §6.13). A tag's characters are U+0020-U+007E, as for a feature tag;
+        // an empty string is no tag.
+        "font-language-override" => {
+            strings.all(|tag| (1..=4).contains(&tag.len()) && tag.chars().all(|c| (' '..='~').contains(&c)))
+        }
+        // Every row holds at least one cell, and all rows the same number (css-grid-2 §7.3).
+        "grid-template-areas" => {
+            let mut columns = None;
+            strings.all(|row| match grid_area_cells(row) {
+                Some(cells) if cells > 0 => *columns.get_or_insert(cells) == cells,
+                _ => false,
+            })
+        }
+        _ => true,
+    }
+}
+
 /// The `display` an element computes to when it is blockified (css-display-3 §2.7): absolutely
 /// positioned, floated, or the root. An inline-level outer display becomes block-level and the
 /// inner display is kept, in the short form: `inline-block` and `inline` become `block`,
@@ -271,18 +401,24 @@ impl PropertyDefinition {
     /// Matches a list of values against the current definition
     #[must_use]
     pub fn matches(&self, input: &[CssValue]) -> bool {
-        self.syntax.matches(input)
+        self.syntax.matches(input) && strings_are_valid(&self.name, input)
     }
 
     /// The canonical form of `input` for this property, or `None` when it is not a valid value;
     /// see [`CssSyntaxTree::canonical`]. A property whose spec defines a shorter serialization
-    /// than its grammar produces gets it here: `display` (css-display-3 §2.7).
+    /// than its grammar produces gets it here: `display` (css-display-3 §2.7), and the strings of
+    /// `animation-name` and `font-family` that an identifier spells the same.
     #[must_use]
     pub fn canonical(&self, input: &[CssValue]) -> Option<Vec<CssValue>> {
+        if !strings_are_valid(&self.name, input) {
+            return None;
+        }
         let values = self.syntax.canonical(input)?;
         Some(match self.name.as_str() {
             "display" => display_short_form(values),
             "font" => font_short_form(values),
+            "animation-name" => keyframes_name_form(values),
+            "font-family" => family_name_form(values),
             _ => values,
         })
     }
@@ -296,6 +432,9 @@ impl PropertyDefinition {
     /// `border-width: 1px` and `border-style: solid` behind after the declaration as a whole was
     /// rejected, and they reached the element as if the author had written them.
     pub fn matches_and_shorthands(&self, input: &[CssValue], fix_list: &mut FixList) -> bool {
+        if !strings_are_valid(&self.name, input) {
+            return false;
+        }
         let Some(shorthands) = &self.shorthands else {
             if !self.syntax.matches(input) {
                 return false;
@@ -1129,6 +1268,10 @@ const INITIAL_OVERRIDES: [(&str, &str); 4] = [
 fn initial_token(text: &str) -> CssValue {
     if text == "0" {
         return CssValue::Zero;
+    }
+    // A quoted initial (`-ms-filter`'s `""`) is a string. The data writes none with an escape.
+    if let Some(string) = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        return CssValue::QuotedString(string.to_string());
     }
     CssValue::parse_str(text).unwrap_or_else(|_| CssValue::String(text.to_string()))
 }
@@ -2812,13 +2955,16 @@ mod tests {
 
         assert_true!(def.matches(&[str!("normal")]));
 
-        assert_true!(def.matches(&[str!("wgth"), CssValue::Number(100.0, NumberKind::Integer)]));
+        let tag = |tag: &str| CssValue::QuotedString(tag.to_string());
+        assert_true!(def.matches(&[tag("wgth"), CssValue::Number(100.0, NumberKind::Integer)]));
+        // An axis tag is a `<string>`; an identifier is not one.
+        assert_false!(def.matches(&[str!("wgth"), CssValue::Number(100.0, NumberKind::Integer)]));
 
         assert_true!(def.matches(&[
-            str!("wgth"),
+            tag("wgth"),
             CssValue::Number(100.0, NumberKind::Integer),
             CssValue::Comma,
-            str!("ital"),
+            tag("ital"),
             CssValue::Number(100.0, NumberKind::Integer)
         ]));
     }

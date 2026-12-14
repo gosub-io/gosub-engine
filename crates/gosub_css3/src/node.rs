@@ -134,6 +134,10 @@ pub enum NodeType {
     String {
         value: CompactString,
     },
+    /// A unicode-range token (`U+0-7F`): neither an identifier nor a string.
+    UnicodeRange {
+        value: CompactString,
+    },
     Url {
         url: CompactString,
     },
@@ -500,7 +504,7 @@ impl Display for Node {
             NodeType::Percentage { value } => format!("{value}%"),
             NodeType::Dimension { value, unit } => format!("{value}{unit}"),
             NodeType::Hash { value } => format!("#{}", value.clone()),
-            NodeType::String { value } => value.to_string(),
+            NodeType::String { value } | NodeType::UnicodeRange { value } => value.to_string(),
             NodeType::Url { url } => url.to_string(),
             NodeType::Function { name, arguments } => {
                 let args = arguments

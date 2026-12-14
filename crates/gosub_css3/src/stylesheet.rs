@@ -10,7 +10,7 @@ use gosub_shared::errors::CssResult;
 use gosub_shared::node::NodeId;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -1442,8 +1442,13 @@ pub enum CssValue {
     /// `<integer>` even though it is ten.
     Number(f64, NumberKind),
     Percentage(f64),
-    /// An identifier or a quoted string: css-syntax keeps them apart, this does not yet.
+    /// An identifier: a keyword (`none`, `red`) or a name (`serif`, an animation's name). Also
+    /// the target of a `url()`, which keeps it here whichever way it was written.
     String(String),
+    /// A `<string>`: the value of a quoted string token, without its quotes and escapes. Kept
+    /// apart from [`CssValue::String`] so `"normal"` is never read as the keyword `normal`, and
+    /// so it serializes quoted again.
+    QuotedString(String),
     /// A delimiter that is structure in a value, not text: the `/` of `16 / 9`, the `[` and
     /// `]` of a grid line-name list, the `+ - *` of a math expression. Kept apart from
     /// [`CssValue::String`] so a quoted `"["` or `"/"` is never taken for one.
@@ -1551,7 +1556,7 @@ impl gosub_shared::memory::HeapSize for CssRule {
 impl gosub_shared::memory::HeapSize for CssValue {
     fn heap_size(&self, walk: &mut gosub_shared::memory::Walk) {
         match self {
-            CssValue::String(text) | CssValue::Delim(text) => text.heap_size(walk),
+            CssValue::String(text) | CssValue::QuotedString(text) | CssValue::Delim(text) => text.heap_size(walk),
             CssValue::Unit(_, unit) => unit.heap_size(walk),
             CssValue::Function(name, args) => {
                 name.heap_size(walk);
@@ -1613,13 +1618,22 @@ fn text_uses_viewport_units(text: &str) -> bool {
         })
 }
 
-/// Escape what a quoted CSS string cannot carry literally: the quote that delimits it, and the
-/// backslash that does the escaping.
-fn escape_url(url: &str) -> std::borrow::Cow<'_, str> {
-    if !url.contains(['"', '\\']) {
-        return std::borrow::Cow::Borrowed(url);
+/// Write `text` as a quoted CSS string (cssom-1 §2.1, "serialize a string"): the quote and the
+/// backslash escaped, a control character as its code point, a NUL as U+FFFD.
+fn write_string(f: &mut std::fmt::Formatter<'_>, text: &str) -> std::fmt::Result {
+    f.write_char('"')?;
+    for c in text.chars() {
+        match c {
+            '\0' => f.write_char('\u{FFFD}')?,
+            '\u{1}'..='\u{1f}' | '\u{7f}' => write!(f, "\\{:x} ", u32::from(c))?,
+            '"' | '\\' => {
+                f.write_char('\\')?;
+                f.write_char(c)?;
+            }
+            _ => f.write_char(c)?,
+        }
     }
-    std::borrow::Cow::Owned(url.cow_replace('\\', "\\\\").cow_replace('"', "\\\"").into_owned())
+    f.write_char('"')
 }
 
 impl Display for CssValue {
@@ -1638,13 +1652,18 @@ impl Display for CssValue {
             CssValue::Number(num, _) => write!(f, "{}", *num as f32),
             CssValue::Percentage(p) => write!(f, "{}%", *p as f32),
             CssValue::String(s) | CssValue::Delim(s) => write!(f, "{s}"),
+            CssValue::QuotedString(s) => write_string(f, s),
             CssValue::Unit(val, unit) => write!(f, "{}{unit}", *val as f32),
             // A `url()` always serializes with its argument quoted, whatever the author wrote.
             // The unquoted `url(x)` form is a token the CSS syntax defines, not a string, and
             // writing it back out unquoted loses the distinction for anything containing a
             // character the unquoted form cannot carry.
             CssValue::Function(name, args) if name.eq_ignore_ascii_case("url") => match args.as_slice() {
-                [CssValue::String(url)] => write!(f, "url(\"{}\")", escape_url(url)),
+                [CssValue::String(url)] => {
+                    write!(f, "url(")?;
+                    write_string(f, url)?;
+                    write!(f, ")")
+                }
                 _ => write!(f, "url()"),
             },
             // A parenthesized group inside a math expression is held as a call with no name,
@@ -1811,7 +1830,9 @@ impl CssValue {
                 unit.make_ascii_lowercase();
                 Ok(CssValue::Unit(value, unit.into()))
             }
-            crate::node::NodeType::String { value } => Ok(CssValue::String(value.into())),
+            crate::node::NodeType::String { value } => Ok(CssValue::QuotedString(value.into())),
+            // Bare, as written; the `unicode-range` descriptor reads it as text.
+            crate::node::NodeType::UnicodeRange { value } => Ok(CssValue::String(value.into())),
             crate::node::NodeType::Hash { value } => Ok(CssValue::hash_color(&value)),
             // Keep the operator character (e.g. `/` in `16 / 9` or `font: 14px/1.5`)
             // as a string so it can match a `/` literal in a value grammar. Discarding
@@ -2269,6 +2290,14 @@ impl gosub_interface::css3::CssValue for CssValue {
         }
     }
 
+    fn as_quoted_string(&self) -> Option<&str> {
+        if let CssValue::QuotedString(str) = &self {
+            Some(str)
+        } else {
+            None
+        }
+    }
+
     fn as_percentage(&self) -> Option<f32> {
         if let CssValue::Percentage(percent) = &self {
             Some(*percent as f32)
@@ -2379,6 +2408,206 @@ mod test {
         // raw inside it.
         assert_eq!(url(r#"a"b"#).to_string(), r#"url("a\"b")"#);
         assert_eq!(url(r"a\b").to_string(), r#"url("a\\b")"#);
+    }
+
+    #[test]
+    fn a_url_escapes_a_control_character() {
+        let url = |u: &str| CssValue::Function("url".to_string(), vec![CssValue::String(u.to_string())]);
+        assert_eq!(url("a\nb").to_string(), r#"url("a\a b")"#);
+    }
+
+    /// The declarations of the first rule of `css`, invalid ones dropped as a page's would be.
+    fn declarations(css: &str) -> Vec<CssDeclaration> {
+        let config = gosub_shared::config::ParserConfig {
+            ignore_errors: true,
+            ..Default::default()
+        };
+        let sheet = crate::Css3::parse_str(css, config, CssOrigin::Author, "test.css").expect("the sheet parses");
+        sheet
+            .rules
+            .first()
+            .map(|rule| rule.declarations().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Each declaration of the first rule of `css`, serialized.
+    fn serialized(css: &str) -> Vec<String> {
+        declarations(css)
+            .iter()
+            .map(|declaration| format!("{}: {}", declaration.property, declaration.value))
+            .collect()
+    }
+
+    #[test]
+    fn a_string_and_an_identifier_stay_apart() {
+        let value = |css: &str| (*declarations(css)[0].value).clone();
+        assert_eq!(
+            value(r#"a { content: "normal" }"#),
+            CssValue::QuotedString("normal".into())
+        );
+        assert_eq!(value("a { content: normal }"), CssValue::String("normal".into()));
+        assert_ne!(value(r#"a { content: "none" }"#), value("a { content: none }"));
+    }
+
+    #[test]
+    fn a_string_serializes_quoted() {
+        assert_eq!(serialized(r#"a { content: "hello" }"#), [r#"content: "hello""#]);
+        assert_eq!(serialized(r#"a { content: "" }"#), [r#"content: """#]);
+        assert_eq!(serialized(r#"a { content: "it's" }"#), [r#"content: "it's""#]);
+        assert_eq!(serialized(r#"a { content: 'say "hi"' }"#), [r#"content: "say \"hi\"""#]);
+        assert_eq!(serialized(r#"a { content: "a\\b" }"#), [r#"content: "a\\b""#]);
+        assert_eq!(
+            serialized(r#"a { grid-template-areas: "a b" "c d" }"#),
+            [r#"grid-template-areas: "a b" "c d""#]
+        );
+        assert_eq!(serialized(r#"a { quotes: "<" ">" }"#), [r#"quotes: "<" ">""#]);
+        assert_eq!(
+            serialized(r#"a { font-family: "Foo", serif }"#),
+            [r#"font-family: "Foo", serif"#]
+        );
+        assert_eq!(
+            serialized(r#"a { animation-name: "spin" }"#),
+            [r#"animation-name: "spin""#]
+        );
+        assert_eq!(
+            serialized(r#"a { font-feature-settings: "liga" 1 }"#),
+            [r#"font-feature-settings: "liga" 1"#]
+        );
+        // An identifier stays bare.
+        assert_eq!(serialized("a { animation-name: spin }"), ["animation-name: spin"]);
+    }
+
+    /// A unicode-range token is no `<string>` and no identifier: it serializes bare and reads
+    /// back as itself, and it names no grid line.
+    #[test]
+    fn a_unicode_range_is_not_a_string() {
+        assert!(serialized("a { grid-template-columns: [u+a] 1fr }").is_empty());
+        assert!(serialized("a { grid-template-columns: [U+26] 1fr }").is_empty());
+        assert_eq!(serialized("a { grid-template-columns: [a] 1fr }").len(), 1);
+        assert_eq!(serialized("a { --x: U+26 }"), ["--x: U+26"]);
+        assert_eq!(serialized("a { unicode-range: U+0-7F }"), ["unicode-range: U+0-7F"]);
+        let value = (*declarations("a { content: U+26 }")[0].value).clone();
+        assert!(!matches!(value, CssValue::QuotedString(_)), "{value:?}");
+    }
+
+    #[test]
+    fn a_string_escapes_what_it_cannot_hold_raw() {
+        let string = |text: &str| CssValue::QuotedString(text.to_string()).to_string();
+        assert_eq!(string(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(string(r"a\b"), r#""a\\b""#);
+        // A control character is written as its code point, then the space that ends the escape.
+        assert_eq!(string("a\nb"), r#""a\a b""#);
+        assert_eq!(string("\u{1}\u{1f}\u{7f}"), r#""\1 \1f \7f ""#);
+        assert_eq!(string("a\0b"), "\"a\u{FFFD}b\"");
+        assert_eq!(string("\u{2022} "), "\"\u{2022} \"");
+    }
+
+    /// A serialized string is read back as the one declaration it came from, whatever the string
+    /// holds: a `;`, a bracket, `!important`, an escaped newline. Written bare, each of these
+    /// read back as something else.
+    #[test]
+    fn a_serialized_string_reads_back_as_the_same_declaration() {
+        for written in [
+            r#""x; color: red""#,
+            r#""(; color: red)""#,
+            r#""x !important""#,
+            r#""'\A ; color: red; x: '""#,
+            r#""}a{color:red""#,
+        ] {
+            let first = declarations(&format!("a {{ content: {written} }}"));
+            assert_eq!(first.len(), 1, "{written}");
+            let again = declarations(&format!("a {{ content: {} }}", first[0].value));
+            assert_eq!(again.len(), 1, "{written} -> {}", first[0].value);
+            assert_eq!(again[0].value, first[0].value, "{written}");
+            assert!(!again[0].important, "{written}");
+        }
+    }
+
+    /// Serialized as `getPropertyValue` gives it: in the property's canonical form.
+    fn canonical(name: &str, value: &str) -> Option<String> {
+        let declared = declarations(&format!("a {{ {name}: {value} }}"));
+        let definitions = crate::matcher::property_definitions::get_css_definitions();
+        let definition = definitions.find_property(name).expect("a known property");
+        definition
+            .canonical(declared[0].value.to_slice())
+            .map(|values| CssValue::from_vec(values).to_string())
+    }
+
+    /// A keyframes name or a family name written as a string serializes as the identifiers that
+    /// name the same thing, unless unquoted it would be a keyword.
+    #[test]
+    fn a_string_an_identifier_spells_the_same_serializes_as_one() {
+        let canonical = |name, value| canonical(name, value).expect("valid");
+        assert_eq!(canonical("animation-name", r#""something""#), "something");
+        assert_eq!(
+            canonical("animation-name", r#""none", "INITIAL", x"#),
+            r#""none", "INITIAL", x"#
+        );
+        assert_eq!(canonical("animation-name", r#""default""#), r#""default""#);
+        assert_eq!(canonical("animation-name", r#""two words""#), r#""two words""#);
+        assert_eq!(canonical("animation-name", r#""1st""#), r#""1st""#);
+        assert_eq!(
+            canonical("font-family", r#""New Century Schoolbook", serif"#),
+            "New Century Schoolbook, serif"
+        );
+        assert_eq!(
+            canonical("font-family", "'21st Century', fantasy"),
+            r#""21st Century", fantasy"#
+        );
+        assert_eq!(
+            canonical("font-family", r#""inherit", "serif""#),
+            r#""inherit", "serif""#
+        );
+        assert_eq!(canonical("font-family", r#""Times Serif""#), r#""Times Serif""#);
+        assert_eq!(canonical("font-family", r#""a  b""#), r#""a  b""#);
+    }
+
+    /// What the grammars of these properties do not say about their strings.
+    #[test]
+    fn strings_a_grammar_admits_but_the_property_does_not() {
+        let valid = |name, value| canonical(name, value).is_some();
+        assert!(!valid("animation-name", r#""""#));
+        assert!(valid("animation-name", r#"" ""#));
+        assert!(!valid("font-language-override", r#""""#));
+        assert!(!valid("font-language-override", r#""turkish""#));
+        assert!(!valid("font-language-override", "\"x\u{f8}x\""));
+        assert!(!valid("font-language-override", r#""ENG  ""#));
+        assert!(valid("font-language-override", r#""ENG ""#));
+        assert!(valid("font-language-override", r#""1 %""#));
+        assert!(!valid("font-language-override", r#""\1 a""#));
+        assert!(!valid("grid-template-areas", r#""""#));
+        assert!(!valid("grid-template-areas", r#"" ""#));
+        assert!(!valid("grid-template-areas", r#""a" """#));
+        assert!(!valid("grid-template-areas", r#""a b" "c""#));
+        assert!(!valid("grid-template-areas", r#""a ! b""#));
+        assert!(valid("grid-template-areas", r#""a b" ". c""#));
+        assert!(valid("grid-template-areas", r#""a.b" "c d e""#));
+        assert!(valid("grid-template-areas", r#""a...b""#));
+        // The rules wait for substitution, as the grammar does.
+        assert!(valid("grid-template-areas", r#"var(--rows) """#));
+        assert!(valid("animation-name", r#"var(--a, "")"#));
+    }
+
+    #[test]
+    fn a_string_does_not_match_a_keyword_nor_an_identifier_a_string() {
+        let valid = |name: &str, value: &str| {
+            let declared = declarations(&format!("a {{ {name}: {value} }}"));
+            let definitions = crate::matcher::property_definitions::get_css_definitions();
+            let definition = definitions.find_property(name).expect("a known property");
+            definition.matches(declared[0].value.to_slice())
+        };
+        assert!(valid("display", "block"));
+        assert!(!valid("display", r#""block""#));
+        assert!(!valid("color", r#""red""#));
+        assert!(!valid("width", r#""auto""#));
+        assert!(valid("grid-row", "a"));
+        assert!(!valid("grid-row", r#""a""#));
+        assert!(valid("content", r#""hello""#));
+        assert!(!valid("content", "hello"));
+        assert!(valid("quotes", r#""a" "b""#));
+        assert!(!valid("quotes", "a b"));
+        assert!(!valid("grid-template-areas", "a"));
+        assert!(!valid("font-feature-settings", "liga 1"));
     }
 
     #[test]
