@@ -30,7 +30,7 @@ use crate::tab::{TabId, TabSink};
 use crate::util::spawn_named;
 use crate::zone::{ZoneContext, ZoneId};
 use anyhow::{anyhow, Context};
-use gosub_interface::script::{ScriptError, ScriptOrigin};
+use gosub_interface::script::{ScriptError, ScriptNavigation, ScriptOrigin};
 use gosub_render_pipeline::rasterizer::RasterStrategy;
 use gosub_render_pipeline::render::backend::{
     CompositeView, CompositorSink, ErasedSurface, ExternalHandle, PresentMode, RenderBackend, SurfaceSize,
@@ -54,6 +54,11 @@ const MAX_FAVICON_BYTES: usize = 512 * 1024;
 /// pinch rasterizes at every pause in it; longer, and the text stays soft visibly long after the
 /// fingers stop.
 const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The most entries one document holds in the tab's history (Chrome and Firefox keep 50 a
+/// tab). A `pushState` past it replaces the current entry instead, so a page cannot grow the
+/// history, and the snapshot every change sends, without end.
+const MAX_DOCUMENT_ENTRIES: usize = 50;
 
 /// Move an accepted offer's spooled body to `target_path`, returning the bytes written.
 /// Blocking; callers run it on the blocking pool.
@@ -298,6 +303,13 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// it was sent to.
     local_script_replies: tokio::sync::mpsc::UnboundedSender<LocalScriptReply>,
     local_script_inbox: tokio::sync::mpsc::UnboundedReceiver<LocalScriptReply>,
+    /// What the scripts of a page asked of the tab (`history.pushState`, `history.back()`),
+    /// each with the thread they ran on.
+    script_asks: tokio::sync::mpsc::UnboundedSender<ScriptAsk>,
+    script_ask_inbox: tokio::sync::mpsc::UnboundedReceiver<ScriptAsk>,
+    /// Asked by the scripts of the document a navigation is loading: carried out once that
+    /// document commits, dropped when another one does.
+    waiting_script_asks: Vec<ScriptAsk>,
     /// Answers of the scripts sent to the renderer, from the threads that waited for them.
     remote_script_replies: tokio::sync::mpsc::UnboundedSender<RemoteScriptReply>,
     remote_script_inbox: tokio::sync::mpsc::UnboundedReceiver<RemoteScriptReply>,
@@ -531,6 +543,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
         let (remote_script_replies, remote_script_inbox) = tokio::sync::mpsc::unbounded_channel();
         let (local_script_replies, local_script_inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (script_asks, script_ask_inbox) = tokio::sync::mpsc::unbounded_channel();
         Self {
             tab_id,
             zone_id,
@@ -544,6 +557,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
             script_page: 0,
             local_script_replies,
             local_script_inbox,
+            script_asks,
+            script_ask_inbox,
+            waiting_script_asks: Vec::new(),
             remote_script_published: 0,
             remote_script_done: Default::default(),
             zone_context,
@@ -756,6 +772,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     let event = local_script_event(self.tab_id, sent_to, self.script_page, result);
                     self.send_event(event);
                 }
+
+                // A history entry or traversal a page's scripts asked for
+                Some(ask) = self.script_ask_inbox.recv() => self.on_script_ask(ask),
 
                 // The answer of the document half on its thread, or its thread ending
                 () = self.context.page_replies_ready(), if self.context.page_on_thread() => {
@@ -1117,6 +1136,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // Whatever the entry was before, it now holds the document this fetch got.
                 if let Some(entry) = self.history.current().filter(|_| !self.stand_in) {
                     self.history.set_post(entry, post);
+                    self.history.set_document(entry, Some(self.script_page), None);
                 }
                 self.document_entry = self.history.current();
                 self.scroll_reset = false;
@@ -1160,6 +1180,16 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 // A new page: whatever the old one held or focused is gone.
                 self.page_capture = false;
                 self.page_focus = None;
+                // what its scripts asked for while it was parsed
+                for (from, navigation) in std::mem::take(&mut self.waiting_script_asks) {
+                    if self
+                        .script
+                        .as_ref()
+                        .is_some_and(|thread| std::ptr::eq(from.as_ptr(), Arc::as_ptr(thread)))
+                    {
+                        self.script_navigate(navigation);
+                    }
+                }
             }
             NavigationResult::NoContent { nav_id, url } => {
                 self.end_navigation_in_place(nav_id, url, "no content");
@@ -2358,10 +2388,24 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.zone_id,
             self.tab_id,
         );
-        Arc::new(script::ScriptThread::new(
-            Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage))),
+
+        // what the page's scripts ask of the tab comes back with the thread they ran on, so the
+        // asks of a page that is gone are told apart
+        let ran_on = Arc::new(std::sync::OnceLock::<std::sync::Weak<script::ScriptThread>>::new());
+        let from = Arc::clone(&ran_on);
+        let asks = self.script_asks.clone();
+        let navigate: script::NavigationSink = Arc::new(move |navigation| {
+            if let Some(thread) = from.get() {
+                let _ = asks.send((thread.clone(), navigation));
+            }
+        });
+
+        let thread = Arc::new(script::ScriptThread::new(
+            Box::new(move || script::page_host::<C>(limits, &navigator, console, Some(storage), Some(navigate))),
             origin,
-        ))
+        ));
+        let _ = ran_on.set(Arc::downgrade(&thread));
+        thread
     }
 
     /// Where the document `nav_id` loads is parsed, and its scripts run if they do. The thread
@@ -2828,14 +2872,26 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     .is_some_and(|e| e.post);
                 let entry = self.history.push(url.clone(), Some(self.title.clone()));
                 self.history.set_post(entry, post);
+                self.history.set_document(entry, Some(self.script_page), None);
             }
             HistoryIntent::Reload | HistoryIntent::Replace | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
         }
         self.document_entry = self.history.current();
         self.scroll_reset = false;
         let before = self.current_url.replace(url.clone());
-        if let Some(before) = before.filter(|before| before.fragment() != url.fragment()) {
-            self.context.fragment_navigated(before.to_string(), url.to_string());
+        if let Some(before) = before {
+            let state = match history {
+                // a key of the shown document's realm only: one made by an earlier document of
+                // the entry names another state here
+                HistoryIntent::Traverse(entry) => self
+                    .history
+                    .entry(entry)
+                    .filter(|e| e.document == Some(self.script_page))
+                    .and_then(|e| e.state),
+                _ => None,
+            };
+            self.context
+                .same_document_navigated(before.to_string(), url.to_string(), state);
         }
 
         // Layout already exists, so the target can be scrolled to right away. A traversal to
@@ -2860,6 +2916,94 @@ impl<C: RenderConfiguration> TabWorker<C> {
             event: NavigationEvent::Finished { nav_id, url },
         });
         self.emit_history_changed();
+    }
+
+    /// Whether `entry` is one of the shown document's own (see `HistoryEntry::document`).
+    fn shows_document_of(&self, entry: HistoryEntryId) -> bool {
+        !self.is_loading
+            && !self.stand_in
+            && self
+                .history
+                .entry(entry)
+                .is_some_and(|e| e.document == Some(self.script_page))
+    }
+
+    /// What a page's scripts asked of the tab: carried out for the current document, kept
+    /// for the one a navigation is loading, dropped for a page that is gone.
+    fn on_script_ask(&mut self, (from, navigation): ScriptAsk) {
+        let ran_on =
+            |thread: &Arc<crate::engine::script::ScriptThread>| std::ptr::eq(from.as_ptr(), Arc::as_ptr(thread));
+        if self.script.as_ref().is_some_and(ran_on) {
+            self.script_navigate(navigation);
+        } else if self.pending_script.as_ref().is_some_and(|(_, thread)| ran_on(thread)) {
+            self.waiting_script_asks.push((from, navigation));
+        }
+    }
+
+    /// `history.pushState` / `replaceState` (HTML 7.4.3, "URL and history update steps"): an
+    /// entry of the shown document, without a load or an event, and the address shows it. A
+    /// push past [`MAX_DOCUMENT_ENTRIES`] replaces the current entry.
+    /// `history.go`: a traversal as the back and forward buttons make, or a reload for 0.
+    fn script_navigate(&mut self, navigation: ScriptNavigation) {
+        let (url, state, push) = match navigation {
+            ScriptNavigation::Push { url, state } => (url, state, true),
+            ScriptNavigation::Replace { url, state } => (url, state, false),
+            ScriptNavigation::Traverse(0) => {
+                let _ = self.handle_tab_command(TabCommand::Reload { ignore_cache: false });
+                return;
+            }
+            ScriptNavigation::Traverse(delta) => {
+                self.traverse_by(delta);
+                return;
+            }
+        };
+        // The realm checked the URL may be rewritten to ("can have its URL rewritten"); the
+        // entry must still be the shown document's, which a traversal on its way has left.
+        let Some(entry) = self.document_entry.filter(|&e| Some(e) == self.history.current()) else {
+            return;
+        };
+        let Ok(url) = Url::parse(&url) else {
+            return;
+        };
+        if self.is_loading || self.stand_in {
+            return;
+        }
+        if push && self.history.entries_of(self.script_page) < MAX_DOCUMENT_ENTRIES {
+            self.save_scroll();
+            let post = self.history.entry(entry).is_some_and(|e| e.post);
+            let new = self.history.push(url.clone(), Some(self.title.clone()));
+            self.history.set_post(new, post);
+            self.history.set_document(new, Some(self.script_page), Some(state));
+            self.document_entry = Some(new);
+        } else {
+            self.history.replace_current_url(url.clone());
+            self.history.set_document(entry, Some(self.script_page), Some(state));
+        }
+        self.current_url = Some(url);
+        self.emit_history_changed();
+    }
+
+    /// `delta` entries back (negative) or forward, as that many presses of the buttons; nothing
+    /// when there are not that many.
+    fn traverse_by(&mut self, delta: i32) {
+        self.make_waiting_navigations();
+        self.save_scroll();
+        let before = self.history.clone();
+        let mut target = None;
+        for _ in 0..delta.unsigned_abs() {
+            target = if delta < 0 {
+                self.history.go_back()
+            } else {
+                self.history.go_forward(None)
+            };
+            if target.is_none() {
+                self.history = before;
+                return;
+            }
+        }
+        if let Some(entry) = target {
+            self.traverse_history(entry);
+        }
     }
 
     /// Set the scroll offset immediately (clamped by the context) and re-render.
@@ -2951,8 +3095,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
             HistoryIntent::Reload => false,
             HistoryIntent::Push | HistoryIntent::Replace => url.fragment().is_some() && self.is_same_document(&url),
             // Only within the document an entry holds: none of a restored history's entries
-            // holds the page from before it, though it may be at the same address.
-            HistoryIntent::Traverse(_) => self.document_entry.is_some() && self.is_same_document(&url),
+            // holds the page from before it, though it may be at the same address. An entry the
+            // document made of itself (`history.pushState`) may differ in more than the fragment.
+            HistoryIntent::Traverse(entry) => {
+                self.document_entry.is_some() && (self.is_same_document(&url) || self.shows_document_of(entry))
+            }
             HistoryIntent::StandIn => false,
         };
         if same_document {
@@ -4430,6 +4577,9 @@ fn take_ready<T>(done: &mut RemoteScriptsDone<T>, published: &mut u64, current: 
 
 /// A script's answer from the script thread: the page it was sent to, and its value.
 type LocalScriptReply = (u64, Result<serde_json::Value, ScriptError>);
+
+/// What a page's scripts asked of the tab, and the thread they ran on.
+type ScriptAsk = (std::sync::Weak<crate::engine::script::ScriptThread>, ScriptNavigation);
 
 /// The event for the answer of a script that ran here. As a renderer's answer: one for a
 /// page that is gone is an error.

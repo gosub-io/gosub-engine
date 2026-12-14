@@ -208,3 +208,158 @@ fn focus_takes_only_an_element_that_can_have_it() {
         ],
     );
 }
+
+#[test]
+fn an_input_says_its_type_in_lower_case() {
+    check(
+        "<body><input id=n><input id=c type=CheckBox><input id=u type=bogus></body>",
+        &[
+            "document.getElementById('n').type === 'text'",
+            "document.getElementById('c').type === 'checkbox'",
+            "document.getElementById('u').type === 'text'",
+            "const n = document.getElementById('n'); n.type = 'Radio'; n.type === 'radio' && n.getAttribute('type') === 'Radio'",
+        ],
+    );
+}
+
+#[test]
+fn a_text_input_has_selection_offsets_and_a_checkbox_has_none() {
+    check(
+        "<body><input id=t value='h\u{e9}llo'><input id=c type=checkbox></body>",
+        &[
+            "const t = document.getElementById('t'); t.selectionStart === 5 && t.selectionEnd === 5",
+            // code units, not characters
+            "t.value = 'a\u{1F600}b'; t.selectionStart === 4 && t.selectionEnd === 4",
+            "t.selectionStart = 1; t.selectionStart === 1 && t.selectionEnd === 1",
+            "t.selectionEnd = 99; t.selectionStart === 4",
+            "const c = document.getElementById('c'); c.selectionStart === null && c.selectionEnd === null",
+            // React writes them back in strict mode
+            "(() => { 'use strict'; t.selectionStart = 0; t.selectionEnd = 0; return true; })()",
+            &throws("c.selectionStart = 0", "InvalidStateError"),
+            &throws("c.selectionEnd = 0", "InvalidStateError"),
+        ],
+    );
+}
+
+#[test]
+fn get_selection_gives_an_empty_selection() {
+    check(
+        "<body><p>text</p></body>",
+        &[
+            "const w = window.getSelection(); w instanceof Selection && w.rangeCount === 0 && w.isCollapsed",
+            "w.type === 'None' && w.anchorNode === null && w.focusNode === null && String(w) === ''",
+            "w.removeAllRanges(); w.addRange({}); w.rangeCount === 0",
+            &throws("w.getRangeAt(0)", "IndexSizeError"),
+            "document.getSelection() instanceof Selection",
+        ],
+    );
+}
+
+#[test]
+fn an_iframe_is_an_html_iframe_element_and_the_document_has_its_window() {
+    check(
+        "<body><iframe id=f></iframe><template id=t><p></p></template></body>",
+        &[
+            "document.getElementById('f') instanceof HTMLIFrameElement",
+            "!(document.body instanceof HTMLIFrameElement)",
+            "document.createElement('iframe') instanceof HTMLElement",
+            "document.defaultView === window",
+            "document.getElementById('t').content.ownerDocument.defaultView === null",
+        ],
+    );
+}
+
+#[test]
+fn a_pop_state_event_is_made_from_its_dictionary() {
+    check(
+        "<body></body>",
+        &[
+            "const p = new PopStateEvent('popstate', { state: { a: 1 } }); p instanceof Event && p.state.a === 1",
+            "new PopStateEvent('popstate').state === null",
+            "new PopStateEvent('popstate', { state: 0 }).state === 0",
+        ],
+    );
+}
+
+#[test]
+fn popstate_moves_the_location_and_gives_the_entry_state() {
+    use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+
+    V8::init(&ProcessOptions {
+        jitless: true,
+        single_threaded: true,
+        flags: Vec::new(),
+    });
+    let mut realm = match <V8 as Runtime>::Realm::new(&RealmOptions::default()) {
+        Ok(realm) => realm,
+        Err(err) => panic!("no realm: {err}"),
+    };
+    let origin = || ScriptOrigin {
+        url: "test.js".to_owned(),
+        ..Default::default()
+    };
+    let doc = parse("<body></body>");
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&asked);
+    realm.enter(|s| {
+        let installed = s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, doc)?;
+            gosub_js_dom::install_location::<V8>(s, move |nav| sink.borrow_mut().push(format!("{nav:?}")))
+        });
+        if installed.is_err() {
+            panic!("install failed");
+        }
+        let run =
+            |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            };
+        run(
+            s,
+            "globalThis.log = []; history.pushState({ step: 1 }, '', '?step=1');
+             history.pushState({ step: 2 }, '', '?step=2');
+             addEventListener('popstate', e => log.push(e.isTrusted + ' ' + (e.state && e.state.step) + ' '
+                 + location.search + ' ' + (history.state === e.state))); true",
+        );
+        let popstate = |url: &str, state| {
+            DomEvent::new(
+                EventTarget::Window,
+                "popstate",
+                false,
+                false,
+                EventDetail::PopState {
+                    url: url.to_owned(),
+                    state,
+                },
+            )
+        };
+        for event in [
+            popstate("https://example.com/dir/page.html?step=1", Some(0)),
+            popstate("https://example.com/dir/page.html", None),
+        ] {
+            if s.try_catch(|s| gosub_js_dom::fire_event::<V8>(s, &event)).is_err() {
+                panic!("fire failed");
+            }
+        }
+        run(s, "log.join() === 'true 1 ?step=1 true,true null  true'");
+    });
+    assert_eq!(asked.borrow().len(), 2, "{:?}", asked.borrow());
+}
+
+#[test]
+fn click_skips_a_disabled_control_and_a_detached_checkbox_fires_no_input_or_change() {
+    check(
+        "<body><input id=c type=checkbox disabled></body>",
+        &[
+            "const c = document.getElementById('c'); c.disabled === true",
+            "c.click(); c.checked === false",
+            "c.disabled = false; !c.hasAttribute('disabled') && (c.click(), c.checked)",
+            "const d = document.createElement('input'); d.type = 'checkbox'; globalThis.heard = [];
+             d.addEventListener('input', () => heard.push('input'));
+             d.addEventListener('change', () => heard.push('change'));
+             d.click(); d.checked && heard.length === 0",
+            "document.body.appendChild(d); d.click(); !d.checked && heard.join() === 'input,change'",
+        ],
+    );
+}

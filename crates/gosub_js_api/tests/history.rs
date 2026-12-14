@@ -1,0 +1,225 @@
+//! `history` on V8, driven from scripts: what it asks the host for, and what `location` and
+//! `history.state` say after it.
+
+// panics are how a test helper fails
+#![allow(clippy::panic)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js_api::location::{self, Navigation};
+use gosub_js_api::url::Url;
+use gosub_js_api::{dom_exception, history};
+use gosub_js_v8::V8;
+
+fn realm() -> <V8 as Runtime>::Realm {
+    V8::init(&ProcessOptions {
+        jitless: true,
+        single_threaded: true,
+        flags: Vec::new(),
+    });
+    match <V8 as Runtime>::Realm::new(&RealmOptions::default()) {
+        Ok(realm) => realm,
+        Err(err) => panic!("no realm: {err}"),
+    }
+}
+
+fn origin() -> ScriptOrigin {
+    ScriptOrigin {
+        url: "test.js".to_owned(),
+        ..Default::default()
+    }
+}
+
+/// What a navigation asks for, as text.
+fn said(navigation: &Navigation) -> String {
+    match navigation {
+        Navigation::Fragment(url) => format!("fragment {}", url.href()),
+        Navigation::Push { url, state } => format!("push {} {state}", url.href()),
+        Navigation::Replace { url, state } => format!("replace {} {state}", url.href()),
+        Navigation::Traverse(delta) => format!("traverse {delta}"),
+    }
+}
+
+/// Each script is true on a realm with `location` at `href` and `history`; `then` runs after
+/// them, in the realm. Gives what the scripts asked for.
+fn check_then(href: &str, scripts: &[&str], then: impl FnOnce(&mut <V8 as Runtime>::Scope<'_>)) -> Vec<String> {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&asked);
+    let url = match Url::parse(href, None) {
+        Ok(url) => url,
+        Err(err) => panic!("{href}: {err}"),
+    };
+    realm().enter(|s| {
+        let installed = s.try_catch(|s| {
+            dom_exception::install::<V8>(s)?;
+            let navigate: Rc<dyn Fn(Navigation)> = Rc::new(move |nav: Navigation| sink.borrow_mut().push(said(&nav)));
+            let asks = Rc::clone(&navigate);
+            location::install::<V8>(s, url, move |nav| asks(nav))?;
+            history::install::<V8>(s, navigate)
+        });
+        if installed.is_err() {
+            panic!("install failed");
+        }
+        for script in scripts {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+        }
+        then(s);
+    });
+    asked.take()
+}
+
+fn check(href: &str, scripts: &[&str]) -> Vec<String> {
+    check_then(href, scripts, |_| {})
+}
+
+const PAGE: &str = "https://example.com/dir/page.html?a=1#top";
+
+#[test]
+fn push_state_moves_the_location_and_asks_for_an_entry() {
+    let asked = check(
+        PAGE,
+        &[
+            "history instanceof History && history.length === 1 && history.state === null",
+            "history.pushState({ step: 1 }, '', '?step=1'); location.href === 'https://example.com/dir/page.html?step=1'",
+            "location.search === '?step=1' && history.state.step === 1 && history.length === 2",
+            "history.pushState({ step: 2 }, 'title', 'other.html#x'); location.pathname === '/dir/other.html'",
+            "location.hash === '#x' && history.state.step === 2 && history.length === 3",
+            // no URL: the entry is at the document's URL
+            "history.pushState(null, ''); location.href === 'https://example.com/dir/other.html#x'",
+            "history.state === null",
+        ],
+    );
+    assert_eq!(
+        asked,
+        [
+            "push https://example.com/dir/page.html?step=1 0",
+            "push https://example.com/dir/other.html#x 1",
+            "push https://example.com/dir/other.html#x 2",
+        ]
+    );
+}
+
+#[test]
+fn replace_state_keeps_the_length() {
+    let asked = check(
+        PAGE,
+        &[
+            "history.replaceState({ idx: 0 }, ''); history.length === 1 && history.state.idx === 0",
+            "location.href === 'https://example.com/dir/page.html?a=1#top'",
+            "history.replaceState({ idx: 1 }, '', '/root'); location.pathname === '/root' && history.length === 1",
+            "history.state.idx === 1",
+        ],
+    );
+    assert_eq!(
+        asked,
+        [
+            "replace https://example.com/dir/page.html?a=1#top 0",
+            "replace https://example.com/root 1",
+        ]
+    );
+}
+
+#[test]
+fn a_url_the_document_cannot_be_rewritten_to_is_a_security_error() {
+    let throws = |script: &str| {
+        format!(
+            "(() => {{ try {{ {script}; return false; }} \
+             catch (e) {{ return e instanceof DOMException && e.name === 'SecurityError'; }} }})()"
+        )
+    };
+    let asked = check(
+        PAGE,
+        &[
+            &throws("history.pushState(null, '', 'https://other.example/')"),
+            &throws("history.replaceState(null, '', 'http://example.com/dir/page.html')"),
+            &throws("history.pushState(null, '', 'https://example.com:8443/')"),
+            &throws("history.pushState(null, '', 'https://user@example.com/')"),
+            "location.href === 'https://example.com/dir/page.html?a=1#top' && history.length === 1",
+        ],
+    );
+    assert!(asked.is_empty(), "{asked:?}");
+    // a file: URL keeps its path; its query and fragment may change
+    let asked = check(
+        "file:///tmp/page.html",
+        &[
+            "history.pushState(null, '', '?x=1'); location.search === '?x=1'",
+            &throws("history.pushState(null, '', 'other.html')"),
+        ],
+    );
+    assert_eq!(asked, ["push file:///tmp/page.html?x=1 0"]);
+}
+
+#[test]
+fn back_forward_and_go_ask_for_a_traversal() {
+    let asked = check(
+        PAGE,
+        &[
+            "history.back(); history.forward(); history.go(-2); history.go(); true",
+            // the page moves only when the host traverses
+            "location.href === 'https://example.com/dir/page.html?a=1#top'",
+        ],
+    );
+    assert_eq!(asked, ["traverse -1", "traverse 1", "traverse -2", "traverse 0"]);
+}
+
+#[test]
+fn a_restored_entry_gives_its_state_back() {
+    check_then(
+        PAGE,
+        &[
+            "globalThis.first = { step: 1 }; history.pushState(first, '', '?1'); true",
+            "history.pushState({ step: 2 }, '', '?2'); history.state.step === 2",
+        ],
+        |s| {
+            let restored = |s: &mut <V8 as Runtime>::Scope<'_>, key| {
+                let value = match s.try_catch(|s| history::restore::<V8>(s, key)) {
+                    Ok(value) => value,
+                    Err(_) => panic!("restore threw"),
+                };
+                let global = s.global();
+                let _ = s.set(global, "restored", value);
+                match s.try_catch(|s| {
+                    s.evaluate(
+                        "restored === history.state && String(history.state && history.state.step)",
+                        &origin(),
+                    )
+                }) {
+                    Ok(value) => s.to_string(value).unwrap_or_default(),
+                    Err(_) => panic!("read threw"),
+                }
+            };
+            assert_eq!(restored(s, Some(0)), "1");
+            assert_eq!(restored(s, None), "null");
+            assert_eq!(restored(s, Some(1)), "2");
+        },
+    );
+}
+
+#[test]
+fn a_null_or_missing_url_keeps_the_documents_url() {
+    let asked = check(
+        "https://example.com/dir/page.html?a=1#top",
+        &[
+            "history.pushState({ a: 1 }, '', null); location.href === 'https://example.com/dir/page.html?a=1#top'",
+            "history.pushState({ a: 2 }, '', undefined); location.pathname === '/dir/page.html'",
+            "history.pushState({ a: 3 }, ''); history.state.a === 3",
+            "history.replaceState(null, null, null); history.state === null && location.hash === '#top'",
+        ],
+    );
+    let page = "https://example.com/dir/page.html?a=1#top";
+    assert_eq!(
+        asked,
+        [
+            format!("push {page} 0"),
+            format!("push {page} 1"),
+            format!("push {page} 2"),
+            format!("replace {page} 3"),
+        ]
+    );
+}

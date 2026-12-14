@@ -25,7 +25,7 @@ use gosub_shared::node::NodeId;
 
 use crate::dataset::{DOMStringMap, DOMStringMapData};
 use crate::document::{Document, DocumentFragment};
-use crate::element::{Element, HTMLElement, HTMLTemplateElement};
+use crate::element::{Element, HTMLElement, HTMLIFrameElement, HTMLTemplateElement};
 use crate::event::EventTargetData;
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
@@ -345,6 +345,7 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         doc.has_node(id).then(|| {
             let html = doc.is_html_element(id).then(|| match doc.local_name(id) {
                 Some("a") => Html::Anchor,
+                Some("iframe") => Html::IFrame,
                 Some("input") => Html::Input,
                 Some("script") => Html::Script,
                 Some("template") => Html::Template,
@@ -364,6 +365,7 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
         NodeType::CommentNode => s.new_instance::<Comment>(data),
         NodeType::ElementNode => match html {
             Some(Html::Anchor) => s.new_instance::<HTMLAnchorElement>(data),
+            Some(Html::IFrame) => s.new_instance::<HTMLIFrameElement>(data),
             Some(Html::Input) => s.new_instance::<HTMLInputElement>(data),
             Some(Html::Script) => s.new_instance::<HTMLScriptElement>(data),
             Some(Html::Template) => s.new_instance::<HTMLTemplateElement>(data),
@@ -388,6 +390,7 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
 /// The HTML element interfaces a wrapper can have.
 enum Html {
     Anchor,
+    IFrame,
     Input,
     Script,
     Template,

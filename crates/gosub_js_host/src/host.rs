@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gosub_interface::script::{
     DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost,
-    ScriptOrigin, ScriptTerminator, ScriptValue,
+    ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -25,19 +25,33 @@ const TIMERS_PER_TURN: usize = 64;
 /// How often the thread looks for an inserted script that came, while one is on its way.
 const LOAD_POLL: Duration = Duration::from_millis(10);
 
-/// The scripts the page inserts with a `src`: each fetched on a thread of its own, and run on
-/// the script thread when it came ([`ScriptHost::run_timers_with`]).
+/// The most inserted scripts fetched at once; the rest wait for one of those threads.
+const FETCHES_AT_ONCE: usize = 6;
+
+/// The scripts the page inserts with a `src`: fetched on at most [`FETCHES_AT_ONCE`] threads
+/// of their own, and run on the script thread when they came ([`ScriptHost::run_timers_with`]).
 #[derive(Default)]
 struct Loads {
     fetch: parking_lot::Mutex<Option<ScriptFetch>>,
-    /// Fetches still running.
+    /// Fetches waiting or running.
     pending: AtomicUsize,
+    waiting: parking_lot::Mutex<Waiting>,
     /// The element, its script's URL, and the text, or `None` when it could not be had.
     came: parking_lot::Mutex<VecDeque<(NodeId, String, Option<String>)>>,
 }
 
+/// The scripts no fetch thread took yet, each with what fetches it, and how many of those
+/// threads run.
+#[derive(Default)]
+struct Waiting {
+    scripts: VecDeque<(NodeId, String, ScriptFetch)>,
+    threads: usize,
+}
+
 impl Loads {
-    /// Starts the fetch of the script for `element` at `url`.
+    /// Starts the fetch of the script for `element` at `url`, or queues it while
+    /// [`FETCHES_AT_ONCE`] run: a page that inserts scripts without end must not start a
+    /// thread for each.
     fn start(self: &Arc<Self>, element: NodeId, url: Option<String>) {
         let fetch = self.fetch.lock().clone();
         let (Some(url), Some(fetch)) = (url, fetch) else {
@@ -45,21 +59,53 @@ impl Loads {
             return;
         };
         self.pending.fetch_add(1, Ordering::SeqCst);
+        let mut waiting = self.waiting.lock();
+        waiting.scripts.push_back((element, url, fetch));
+        if waiting.threads >= FETCHES_AT_ONCE {
+            return;
+        }
+        waiting.threads += 1;
+        drop(waiting);
         let loads = Arc::clone(self);
-        let failed = Arc::clone(self);
-        let thread_url = url.clone();
         let spawned = std::thread::Builder::new()
             .name("script-fetch".to_owned())
-            .spawn(move || {
-                let text = fetch(&thread_url);
-                // in `came` before it leaves `pending`, so the thread never sees neither
-                loads.came.lock().push_back((element, thread_url, text));
-                loads.pending.fetch_sub(1, Ordering::SeqCst);
-            });
+            .spawn(move || loads.fetch_waiting());
         if let Err(e) = spawned {
-            log::warn!("no thread to fetch {url}: {e}");
-            failed.came.lock().push_back((element, url, None));
-            failed.pending.fetch_sub(1, Ordering::SeqCst);
+            log::warn!("no thread to fetch scripts: {e}");
+            let mut waiting = self.waiting.lock();
+            waiting.threads -= 1;
+            // the threads still running take what waits; without one it cannot be had
+            if waiting.threads == 0 {
+                let failed: Vec<_> = waiting.scripts.drain(..).collect();
+                drop(waiting);
+                for (element, url, _) in failed {
+                    self.came.lock().push_back((element, url, None));
+                    self.pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// A fetch thread: fetches what waits until nothing does.
+    fn fetch_waiting(&self) {
+        loop {
+            let next = {
+                let mut waiting = self.waiting.lock();
+                let next = waiting.scripts.pop_front();
+                // under the same lock as the push in `start`, so a script queued just now
+                // is taken here or gets a thread there
+                if next.is_none() {
+                    waiting.threads -= 1;
+                }
+                next
+            };
+            let Some((element, url, fetch)) = next else {
+                return;
+            };
+            let text = fetch(&url);
+            // in `came` before it leaves `pending`, so the thread never sees neither
+            self.came.lock().push_back((element, url, text));
+            self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -104,6 +150,8 @@ pub struct JsHost<R: Runtime> {
     /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
     storage: Option<gosub_js_api::storage::Opener>,
     loads: Arc<Loads>,
+    /// Where the history entries and traversals the page's scripts ask for go.
+    navigate: Option<Rc<dyn Fn(ScriptNavigation)>>,
 }
 
 /// Whether the realm has its `document`.
@@ -182,6 +230,7 @@ impl<R: Runtime> JsHost<R> {
             readiness: DocumentReadiness::Loading,
             storage: None,
             loads: Arc::default(),
+            navigate: None,
         })
     }
 
@@ -198,6 +247,15 @@ impl<R: Runtime> JsHost<R> {
     #[must_use]
     pub fn storage(mut self, open: gosub_js_api::storage::Opener) -> Self {
         self.storage = Some(open);
+        self
+    }
+
+    /// The history entries and traversals the page's scripts ask for (`history.pushState`,
+    /// `history.back()`) go to `navigate`, which runs inside the script's call. Without it
+    /// they are only logged.
+    #[must_use]
+    pub fn navigates(mut self, navigate: impl Fn(ScriptNavigation) + 'static) -> Self {
+        self.navigate = Some(Rc::new(navigate));
         self
     }
 
@@ -234,9 +292,9 @@ impl<R: Runtime> JsHost<R> {
         });
         self.dom = match installed {
             Ok(()) => {
+                let sink = self.navigate.clone();
                 self.realm.enter(|s| {
-                    let navigate =
-                        |navigation| log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+                    let navigate = move |navigation| asked(sink.as_deref(), navigation);
                     if let Err(e) = s.try_catch(|s| gosub_js_dom::install_location::<R>(s, navigate)) {
                         log::warn!("the page's scripts run without a location: {}", caught_text::<R>(e));
                     }
@@ -502,6 +560,32 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     }
 }
 
+/// Hands what a script asked for to `sink`. A new fragment through `location.hash` is not
+/// carried out yet.
+fn asked(sink: Option<&dyn Fn(ScriptNavigation)>, navigation: gosub_js_api::location::Navigation) {
+    use gosub_js_api::location::Navigation;
+
+    let navigation = match navigation {
+        Navigation::Push { url, state } => ScriptNavigation::Push {
+            url: url.href().to_owned(),
+            state,
+        },
+        Navigation::Replace { url, state } => ScriptNavigation::Replace {
+            url: url.href().to_owned(),
+            state,
+        },
+        Navigation::Traverse(delta) => ScriptNavigation::Traverse(delta),
+        Navigation::Fragment(_) => {
+            log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+            return;
+        }
+    };
+    match sink {
+        Some(sink) => sink(navigation),
+        None => log::debug!("a script asked for {navigation:?}, which nothing carries out"),
+    }
+}
+
 /// The global `JSON.stringify`, rooted.
 fn json_stringify<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Root<R>> {
     let global = s.global();
@@ -633,6 +717,60 @@ pub(crate) mod tests {
         ScriptOrigin {
             url: "https://example.org/".to_owned(),
             line: 0,
+        }
+    }
+
+    #[test]
+    fn inserted_scripts_are_fetched_on_a_bounded_number_of_threads() {
+        use std::sync::atomic::AtomicBool;
+
+        let go = Arc::new(AtomicBool::new(false));
+        let at_once = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let loads = Arc::new(Loads::default());
+        *loads.fetch.lock() = Some({
+            let (go, at_once, most) = (Arc::clone(&go), Arc::clone(&at_once), Arc::clone(&most));
+            Arc::new(move |url: &str| {
+                let now = at_once.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                // a server that does not answer until the test says so
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at_once.fetch_sub(1, Ordering::SeqCst);
+                Some(url.to_owned())
+            })
+        });
+
+        let scripts = 4 * FETCHES_AT_ONCE;
+        for n in 0..scripts {
+            loads.start(NodeId::from(n), Some(format!("https://example.org/{n}.js")));
+        }
+        let start = std::time::Instant::now();
+        while most.load(Ordering::SeqCst) < FETCHES_AT_ONCE {
+            assert!(start.elapsed() < Duration::from_secs(5), "the fetches did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // time for any thread more than the bound to show up
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(most.load(Ordering::SeqCst), FETCHES_AT_ONCE);
+        assert_eq!(loads.next(), Some(LOAD_POLL), "the waiting ones are pending");
+        // one inserted after the fetcher changed is fetched by the new one, also when it
+        // waits for a thread the old one started
+        *loads.fetch.lock() = Some(Arc::new(|_: &str| Some("new".to_owned())));
+        loads.start(NodeId::from(scripts), Some("https://example.org/new.js".to_owned()));
+
+        go.store(true, Ordering::SeqCst);
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the fetches did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let came = loads.came.lock();
+        assert_eq!(came.len(), scripts + 1, "every script came");
+        for (element, url, text) in came.iter() {
+            let fetched_by_new = usize::from(*element) == scripts;
+            let expected = if fetched_by_new { "new" } else { url.as_str() };
+            assert_eq!(text.as_deref(), Some(expected), "{url}");
         }
     }
 

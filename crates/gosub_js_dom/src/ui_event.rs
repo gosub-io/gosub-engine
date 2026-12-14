@@ -1,6 +1,6 @@
 //! The events the engine fires for what the user does: `KeyboardEvent` (UI Events 5.6),
-//! `FocusEvent` (5.2) and `HashChangeEvent` (HTML 7.4.5), and [`fire`], which makes one from
-//! the engine's description and dispatches it.
+//! `FocusEvent` (5.2), `HashChangeEvent` (HTML 7.4.5) and `PopStateEvent` (7.4.4), and
+//! [`fire`], which makes one from the engine's description and dispatches it.
 //!
 //! They extend `Event` directly: `UIEvent` (`view`, `detail`) is not here yet.
 
@@ -325,9 +325,59 @@ impl HashChangeEvent {
     }
 }
 
+#[derive(Trace)]
+pub struct PopStateEventData<R: Runtime> {
+    event: EventData<R>,
+    state: Pin<Box<Traced<R>>>,
+}
+
+impl<R: Runtime> Embeds<EventData<R>> for PopStateEventData<R> {
+    fn parent_data(&self) -> &EventData<R> {
+        &self.event
+    }
+}
+
+pub struct PopStateEvent;
+
+#[interface(extends = Event, data = PopStateEventData<R>)]
+impl PopStateEvent {
+    /// Makes its instance, to keep `state` in it.
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional] init: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let (event, _) = event_init::<R>(s, init, false, "PopStateEvent constructor")?;
+        let state = match init_object::<R>(s, init) {
+            Some(object) => Some(s.get(object, "state")?),
+            None => None,
+        };
+        let data = PopStateEventData {
+            event: EventData::new(kind, &event, now::<R>(s)?),
+            state: Traced::boxed(),
+        };
+        let object = s.new_instance::<Self>(data)?;
+        if let (Some(state), Some(data)) = (state, s.unwrap::<Self>(object)) {
+            s.store(data.state.as_ref(), Some(state));
+        }
+        Ok(object)
+    }
+
+    /// `null` unless the event was given one.
+    #[attribute(readonly)]
+    fn state<'s, R: Runtime>(this: &PopStateEventData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        match s.load(this.state.as_ref()) {
+            Some(state) if !matches!(s.kind(state), ValueKind::Undefined) => state,
+            _ => s.null(),
+        }
+    }
+}
+
 /// Makes the event the engine describes and dispatches it at its target, as one the user
 /// caused (`isTrusted`). False when a listener canceled it. A node that is no longer in the
-/// document gets nothing. `hashchange` moves `location` to the new URL first.
+/// document gets nothing. `hashchange` and `popstate` move `location` to the new URL first;
+/// `popstate` also makes the entry's state `history.state`.
 pub fn fire_event<'s, R: Runtime>(s: &mut R::Scope<'s>, event: &DomEvent) -> JsResult<bool> {
     let target = match event.target {
         Target::Window => s.global(),
@@ -370,6 +420,18 @@ pub fn fire_event<'s, R: Runtime>(s: &mut R::Scope<'s>, event: &DomEvent) -> JsR
                 old_url: old_url.clone(),
                 new_url: new_url.clone(),
             })?
+        }
+        EventDetail::PopState { url, state } => {
+            gosub_js_api::location::navigated::<R>(s, url)?;
+            let state = gosub_js_api::history::restore::<R>(s, *state)?;
+            let object = s.new_instance::<PopStateEvent>(PopStateEventData {
+                event: data,
+                state: Traced::boxed(),
+            })?;
+            if let Some(data) = s.unwrap::<PopStateEvent>(object) {
+                s.store(data.state.as_ref(), Some(state));
+            }
+            object
         }
     };
     dispatch::<R>(s, target, object, "the engine's event")

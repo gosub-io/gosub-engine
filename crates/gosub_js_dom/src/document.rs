@@ -195,6 +195,20 @@ impl Document {
             .filter(|&object| s.unwrap::<Location>(object).is_some()))
     }
 
+    /// The window of the realm's document (HTML 7.2.2.2, "browsing context"), null for any
+    /// other: a document a script made has none.
+    #[attribute(readonly)]
+    fn default_view<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let root = read::<R, _>(s, |doc| doc.root())?;
+        Ok((this.id() == root).then(|| s.global()))
+    }
+
+    /// An empty selection (see [`crate::selection`]).
+    #[operation]
+    fn get_selection<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        crate::selection::get::<R>(s)
+    }
+
     /// Puts a `body` or `frameset` element in place of the body element, or appends it to
     /// the document element when there is no body (HTML 3.1.4).
     fn set_body<'s, R: Runtime>(

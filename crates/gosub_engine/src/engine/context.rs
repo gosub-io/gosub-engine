@@ -2480,22 +2480,35 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         Some(InputTaken::Document { changed })
     }
 
-    /// The document moved from `old_url` to `new_url`, which differ in their fragment, without
-    /// a load: its `hashchange` listeners hear of it (HTML 7.4.2.3.3, "navigate to a
-    /// fragment"), and `location` says the new URL.
-    pub(crate) fn fragment_navigated(&mut self, old_url: String, new_url: String) {
+    /// The document moved from `old_url` to another entry of its own, at `new_url`, without a
+    /// load: a fragment, or a traversal to an entry it made. `state` is the key its scripts keep
+    /// the entry's state under. Its `popstate` listeners hear of it, then its `hashchange` ones
+    /// when the fragment changed (HTML 7.4.6.2, "update document for history step
+    /// application"), and `location` says the new URL.
+    pub(crate) fn same_document_navigated(&mut self, old_url: String, new_url: String, state: Option<u64>) {
         use crate::engine::input::EventHost as _;
         use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+        let fragment = |url: &str| url.split_once('#').map(|(_, fragment)| fragment.to_owned());
+        let hashchange = fragment(&old_url) != fragment(&new_url);
         let fire = move |page: &mut DocumentState<C>| {
             let before = page.damage.reports();
-            let event = DomEvent::new(
+            let url = new_url.clone();
+            page.fire(DomEvent::new(
                 EventTarget::Window,
-                "hashchange",
+                "popstate",
                 false,
                 false,
-                EventDetail::HashChange { old_url, new_url },
-            );
-            page.fire(event);
+                EventDetail::PopState { url, state },
+            ));
+            if hashchange {
+                page.fire(DomEvent::new(
+                    EventTarget::Window,
+                    "hashchange",
+                    false,
+                    false,
+                    EventDetail::HashChange { old_url, new_url },
+                ));
+            }
             page.damage.reports() != before
         };
         self.page_task_then(fire, |ctx, changed| {
@@ -8917,6 +8930,7 @@ mod tests {
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
                         None,
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9099,6 +9113,7 @@ mod tests {
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
                         None,
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9150,6 +9165,7 @@ mod tests {
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
                         None,
+                        None,
                     )
                 }),
                 Arc::default(),
@@ -9191,6 +9207,7 @@ mod tests {
                         limits,
                         &crate::engine::script::Navigator::new(String::new(), None),
                         Arc::new(|_, _| {}),
+                        None,
                         None,
                     )
                 }),
@@ -9394,20 +9411,51 @@ mod tests {
             }
         }
 
-        /// A fragment navigation tells the page's hashchange listeners the URLs.
+        /// A fragment navigation tells the page's popstate listeners, then its hashchange
+        /// listeners the URLs.
         #[cfg(feature = "js")]
         #[tokio::test(flavor = "current_thread")]
-        async fn a_fragment_navigation_fires_hashchange() {
+        async fn a_fragment_navigation_fires_popstate_and_hashchange() {
             let (mut ctx, thread) = with_scripts("<p>x</p>");
-            let setup = "window.log = []; window.addEventListener('hashchange', e =>
-                log.push(e.constructor.name + ' ' + e.oldURL + ' ' + e.newURL + ' ' + e.bubbles)); 'ok'";
+            let setup = "window.log = [];
+                window.addEventListener('popstate', e =>
+                    log.push(e.constructor.name + ' ' + e.state + ' ' + location.hash));
+                window.addEventListener('hashchange', e =>
+                    log.push(e.constructor.name + ' ' + e.oldURL + ' ' + e.newURL + ' ' + e.bubbles)); 'ok'";
             assert_eq!(script(&thread, setup).await, "ok");
-            ctx.fragment_navigated("http://test.local/".to_owned(), "http://test.local/#/active".to_owned());
+            ctx.same_document_navigated(
+                "http://test.local/".to_owned(),
+                "http://test.local/#/active".to_owned(),
+                None,
+            );
             settle(&mut ctx).await;
             assert_eq!(
                 script(&thread, "log.join()").await,
-                "HashChangeEvent http://test.local/ http://test.local/#/active false"
+                "PopStateEvent null #/active,HashChangeEvent http://test.local/ http://test.local/#/active false"
             );
+        }
+
+        /// A traversal to an entry the page pushed gives it back its state, and fires no
+        /// hashchange when the fragment stays.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_traversal_in_the_document_gives_the_state_back() {
+            let (mut ctx, thread) = with_scripts("<p>x</p>");
+            let setup = "window.log = [];
+                history.pushState({ step: 1 }, '', '?step=1');
+                history.pushState({ step: 2 }, '', '?step=2');
+                window.addEventListener('popstate', e =>
+                    log.push(e.state.step + ' ' + history.state.step + ' ' + location.search));
+                window.addEventListener('hashchange', () => log.push('hashchange')); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            // the first pushState's key
+            ctx.same_document_navigated(
+                "http://test.local/?step=2".to_owned(),
+                "http://test.local/?step=1".to_owned(),
+                Some(0),
+            );
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join()").await, "1 1 ?step=1");
         }
     }
 }

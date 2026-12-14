@@ -41,6 +41,14 @@ pub struct HistoryEntry {
     /// The page is the answer to a POST. Its body is not kept, so after a restore the entry
     /// can no longer be reached (see [`History::restored`]).
     pub post: bool,
+    /// The loaded document that holds this entry, as the tab numbers them: the entries a
+    /// document made of itself (a fragment, `history.pushState`) share its number, and moving
+    /// between them does not load it again. `None` for an entry no document holds yet. Not
+    /// saved with the history.
+    pub document: Option<u64>,
+    /// The key the document's scripts keep this entry's state under (`history.pushState`),
+    /// given back to them when the page returns here. Not saved with the history.
+    pub state: Option<u64>,
     parent: Option<HistoryEntryId>,
     children: Vec<HistoryEntryId>,
     /// Which child to follow on a plain "forward": the most recently visited one.
@@ -87,6 +95,8 @@ impl History {
             scroll: (0, 0),
             navigable: true,
             post: false,
+            document: None,
+            state: None,
             parent: self.current,
             children: Vec::new(),
             preferred_child: None,
@@ -104,6 +114,14 @@ impl History {
     pub fn set_post(&mut self, id: HistoryEntryId, post: bool) {
         if let Some(entry) = self.entries.get_mut(id.0) {
             entry.post = post;
+        }
+    }
+
+    /// Record which document holds `id`, and the key of its state.
+    pub fn set_document(&mut self, id: HistoryEntryId, document: Option<u64>, state: Option<u64>) {
+        if let Some(entry) = self.entries.get_mut(id.0) {
+            entry.document = document;
+            entry.state = state;
         }
     }
 
@@ -133,6 +151,11 @@ impl History {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// How many entries `document` holds (see [`HistoryEntry::document`]), on every branch.
+    pub fn entries_of(&self, document: u64) -> usize {
+        self.entries.iter().filter(|e| e.document == Some(document)).count()
     }
 
     /// Update the current entry's title (once the document's `<title>` is known).
@@ -262,10 +285,14 @@ impl History {
     }
 
     /// This history as a tab restored from it holds it: the POST answers, whose bodies are
-    /// gone, can no longer be reached. Also returns the entry the tab should show: the current
-    /// one, or for a POST answer its nearest reachable ancestor; `None` when there is none.
+    /// gone, can no longer be reached, and no entry is held by a document of the tab yet. Also
+    /// returns the entry the tab should show: the current one, or for a POST answer its nearest
+    /// reachable ancestor; `None` when there is none.
     pub fn restored(mut self) -> (History, Option<HistoryEntryId>) {
         for entry in &mut self.entries {
+            // numbered by the tab the history comes from
+            entry.document = None;
+            entry.state = None;
             if entry.post {
                 entry.navigable = false;
             }
@@ -361,6 +388,8 @@ impl TryFrom<HistoryData> for History {
                 scroll: e.scroll,
                 navigable: e.navigable,
                 post: e.post,
+                document: None,
+                state: None,
                 parent: e.parent.map(HistoryEntryId),
                 children: Vec::new(),
                 preferred_child: e.preferred_child.map(HistoryEntryId),
@@ -648,5 +677,19 @@ mod tests {
 
         let (empty, target) = History::default().restored();
         assert_eq!((empty.len(), target), (0, None));
+    }
+
+    #[test]
+    fn a_restored_history_holds_no_document_of_the_tab_it_came_from() {
+        let mut h = History::default();
+        let page = h.push(u("https://a/"), None);
+        let pushed = h.push(u("https://a/?step=1"), None);
+        h.set_document(page, Some(1), None);
+        h.set_document(pushed, Some(1), Some(0));
+        let (h, _) = h.restored();
+        for id in [page, pushed] {
+            let entry = h.entry(id).expect("entry");
+            assert_eq!((entry.document, entry.state), (None, None));
+        }
     }
 }

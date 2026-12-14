@@ -10050,6 +10050,162 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The URL of the tab's current history entry once it ends with `suffix`, or the last one
+    /// seen.
+    #[cfg(feature = "js")]
+    async fn entry_url_becomes(tab: &crate::tab::TabHandle, suffix: &str) -> String {
+        let mut seen = String::new();
+        for _ in 0..400 {
+            seen = tab
+                .history()
+                .current_entry()
+                .map(|e| e.url.to_string())
+                .unwrap_or_default();
+            if seen.ends_with(suffix) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        seen
+    }
+
+    /// `history.pushState` makes entries of the same document, also from the parse: the tab's
+    /// address follows them, and back (the user's or `history.back()`) moves between them
+    /// without a load, the page hearing `popstate` with each entry's state.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn push_state_entries_are_traversed_in_the_document() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<html><body><script>
+                window.log = [];
+                addEventListener('popstate', e => log.push(location.search + ' ' + JSON.stringify(e.state)));
+                history.pushState({ step: 1 }, '', '?step=1');
+            </script></body></html>",
+        )
+        .await;
+        assert_eq!(entry_url_becomes(&tab, "?step=1").await, "https://example.test/?step=1");
+        let answer = script_answer(&tab, &mut events, "history.pushState({ step: 2 }, '', '?step=2'); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "?step=2").await, "https://example.test/?step=2");
+        assert_eq!(tab.history().len(), 3);
+        assert_eq!(
+            tab.url().map(String::from).as_deref(),
+            Some("https://example.test/?step=2")
+        );
+
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "?step=1").await, "https://example.test/?step=1");
+        let answer = script_answer(&tab, &mut events, "history.back(); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+
+        // the same realm heard both: the document was not loaded again
+        let answer = script_answer(&tab, &mut events, "log.join(' | ')").await;
+        assert_eq!(script_value(answer), serde_json::json!("?step=1 {\"step\":1} |  null"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Back to entries an earlier document gave a state, taken in the shown document by their
+    /// URL, gives `null`: the key was made by the other document's realm.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_state_of_an_earlier_document_is_not_given_to_the_shown_one() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>history.replaceState({ who: 'first' }, '')</script>",
+        )
+        .await;
+        tab.navigate("https://example.test/#a").await.expect("navigate");
+        assert!(finished_url(&mut events).await.ends_with("#a"));
+        tab.send(TabCommand::LoadHtml {
+            html: "<script>
+                window.log = [];
+                addEventListener('popstate', e => log.push(location.hash + ' ' + JSON.stringify(e.state)));
+                history.replaceState({ who: 'second' }, '');
+            </script>"
+                .to_owned(),
+            base_url: "https://example.test/#a".into(),
+        })
+        .await
+        .expect("load");
+        assert!(finished_url(&mut events).await.ends_with("#a"));
+
+        // the load made its own entry at #a: back twice to the first document's
+        tab.send(TabCommand::GoBack).await.expect("back");
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "log.join(' | ') + ' / ' + JSON.stringify(history.state)",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("#a null |  null / null"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A document's scripts make at most 50 entries in the tab's history: a push past them
+    /// replaces the current one, so a page that pushes in a loop cannot grow the history.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn pushes_past_the_cap_replace_the_current_entry() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body></body></html>").await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "for (let i = 1; i <= 500; i++) history.pushState(null, '', '?' + i); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "?500").await, "https://example.test/?500");
+        // the page's own entry and 49 pushes; ?50 to ?499 were replaced on the way
+        assert_eq!(tab.history().len(), 50);
+        tab.send(crate::events::TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "?48").await, "https://example.test/?48");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A `file:` document may push entries that change its query and fragment: the tab makes
+    /// them as the realm does, though the two URLs are not of one origin.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_file_document_pushes_an_entry_with_another_query() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><body></body></html>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState(null, '', '?x=1#y'); location.href",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!("file:///pages/page.html?x=1#y"));
+        assert_eq!(entry_url_becomes(&tab, "?x=1#y").await, "file:///pages/page.html?x=1#y");
+        assert_eq!(tab.history().len(), 2);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// Loads `html` and returns what its scripts wrote to the console and the errors they
     /// ended with, as they came.
     #[cfg(feature = "js")]

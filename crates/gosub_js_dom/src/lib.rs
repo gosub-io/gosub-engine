@@ -24,6 +24,7 @@ mod node_list;
 mod parent_node;
 mod realm;
 mod script;
+mod selection;
 mod style;
 mod token_list;
 mod tree;
@@ -35,7 +36,7 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 
 pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
-pub use element::{Element, HTMLElement, HTMLTemplateElement};
+pub use element::{Element, HTMLElement, HTMLIFrameElement, HTMLTemplateElement};
 pub use event::{
     fire, fire_mouse, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData, FireAt, MouseEvent,
     MouseEventData, MouseInit,
@@ -47,11 +48,13 @@ pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
 pub use script::{run_loaded_script, set_script_loader, Loader};
+pub use selection::Selection;
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 pub use ui_event::{
     fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
+    PopStateEvent, PopStateEventData,
 };
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
@@ -111,6 +114,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, KeyboardEvent>(s, global)?;
     interface::<R, FocusEvent>(s, global)?;
     interface::<R, HashChangeEvent>(s, global)?;
+    interface::<R, PopStateEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -119,6 +123,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, Element>(s, global)?;
     interface::<R, HTMLElement>(s, global)?;
     interface::<R, HTMLTemplateElement>(s, global)?;
+    interface::<R, HTMLIFrameElement>(s, global)?;
     interface::<R, HTMLAnchorElement>(s, global)?;
     interface::<R, HTMLInputElement>(s, global)?;
     interface::<R, HTMLScriptElement>(s, global)?;
@@ -129,6 +134,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, DOMTokenList>(s, global)?;
     interface::<R, CSSStyleDeclaration>(s, global)?;
     interface::<R, DOMStringMap>(s, global)?;
+    interface::<R, Selection>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
     let token_list = s.constructor::<DOMTokenList>()?;
@@ -142,14 +148,16 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
     event::install_window::<R>(s, global)?;
+    selection::install_window::<R>(s, global)?;
     event::install_handlers::<R>(s)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }
 
-/// Gives the realm `location` for the URL of its document, `about:blank` when it has none.
-/// `navigate` gets each navigation a script asks for, as [`gosub_js_api::location::install`]
-/// says. Once per realm, after [`install`] or [`install_lent`].
+/// Gives the realm `location` for the URL of its document, `about:blank` when it has none,
+/// and `history`. `navigate` gets each navigation a script asks for through either, as
+/// [`gosub_js_api::location::install`] and [`gosub_js_api::history::install`] say. Once per
+/// realm, after [`install`] or [`install_lent`].
 pub fn install_location<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     navigate: impl Fn(gosub_js_api::location::Navigation) + 'static,
@@ -158,10 +166,13 @@ pub fn install_location<'s, R: Runtime>(
     let url = href
         .and_then(|href| gosub_js_api::url::Url::parse(&href, None).ok())
         .or_else(|| gosub_js_api::url::Url::parse("about:blank", None).ok());
-    match url {
-        Some(url) => gosub_js_api::location::install::<R>(s, url, navigate),
-        None => Err(s.throw_error(ErrorKind::TypeError, "the document has no URL")),
-    }
+    let Some(url) = url else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the document has no URL"));
+    };
+    let navigate: Rc<dyn Fn(gosub_js_api::location::Navigation)> = Rc::new(navigate);
+    let asks = Rc::clone(&navigate);
+    gosub_js_api::location::install::<R>(s, url, move |navigation| asks(navigation))?;
+    gosub_js_api::history::install::<R>(s, navigate)
 }
 
 /// Gives the realm `localStorage` and `sessionStorage`: what `open` gives for the URL of its

@@ -1,5 +1,5 @@
-//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8, with `style`, `dataset` and `click()`) and
-//! `HTMLTemplateElement` (HTML 4.12.3).
+//! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8, with `style`, `dataset` and `click()`),
+//! `HTMLTemplateElement` (HTML 4.12.3) and `HTMLIFrameElement` (HTML 4.8.5) without its members.
 
 use gosub_interface::node::NodeType;
 use gosub_js::{DomString, ErrorKind, IntoJs, JsResult, Runtime, Scope};
@@ -400,14 +400,14 @@ impl HTMLElement {
     }
 
     /// HTML 6.4.4, `click()`: a `click` that is not trusted, unless one of this element's is
-    /// running. A checkbox is toggled and a radio button checked before it, and set back when
-    /// the click is canceled; when it is not, `input` and `change` follow. Following a link is
-    /// not done yet.
+    /// running or it is a disabled form control. A checkbox is toggled and a radio button
+    /// checked before it, and set back when the click is canceled; when it is not, `input` and
+    /// `change` follow for a connected one. Following a link is not done yet.
     #[operation]
     fn click<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         let id = this.id();
         let dom = realm::dom::<R>(s)?;
-        if dom.clicking.borrow().contains(&id) {
+        if dom.clicking.borrow().contains(&id) || read::<R, _>(s, |doc| disabled_control(doc, id))? {
             return Ok(());
         }
         dom.clicking.borrow_mut().push(id);
@@ -431,6 +431,15 @@ impl HTMLElement {
     fn blur<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         crate::focus::blur::<R>(s, this.id())
     }
+}
+
+/// Whether `id` is a form control with its own `disabled` attribute (a disabled `fieldset`
+/// around it is not looked at).
+fn disabled_control(doc: &dyn DomTree, id: NodeId) -> bool {
+    ["input", "button", "select", "textarea"]
+        .iter()
+        .any(|name| doc.is_html_named(id, name))
+        && doc.get_attribute(id, &DomString::from("disabled")).is_some()
 }
 
 /// Whether `id` is an `input` of type `checkbox` (`Some(false)`) or `radio` (`Some(true)`).
@@ -487,13 +496,20 @@ fn click_now<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
                     state.set_checked(node, checked);
                 }
             })?;
-        } else if checkedness::<R>(s, id)? != was {
+        } else if checkedness::<R>(s, id)? != was && read::<R, _>(s, |doc| doc.is_connected(id))? {
             fire::<R>(s, FireAt::Node(id), "input", true)?;
             fire::<R>(s, FireAt::Node(id), "change", true)?;
         }
     }
     Ok(())
 }
+
+pub struct HTMLIFrameElement;
+
+// interface HTMLIFrameElement : HTMLElement, none of its members: there is no nested browsing
+// context, so a page can only tell an iframe from another element
+#[interface(name = "HTMLIFrameElement", extends = HTMLElement)]
+impl HTMLIFrameElement {}
 
 pub struct HTMLTemplateElement;
 
