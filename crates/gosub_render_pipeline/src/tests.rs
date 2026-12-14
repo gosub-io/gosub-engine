@@ -618,6 +618,59 @@ mod rendertree_from_engine {
         );
     }
 
+    /// CSS reads a surrogate as U+FFFD, so `.\FFFD` is the class U+FFFD and not a class a
+    /// script set to a lone surrogate: classes compare by code units. No-quirks page: the
+    /// quirks-mode class fallback still compares the text.
+    #[test]
+    fn a_class_rule_does_not_match_a_lone_surrogate_class() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_interface::style::LengthPercentageAuto;
+        use gosub_shared::dom_string::DomString;
+
+        let html = "<!DOCTYPE html><html><head><style>
+          div { width: 200px }
+          .\\FFFD { width: 100px }
+        </style></head><body><div id=\"lone\">a</div><div id=\"text\" class=\"\u{fffd}\">b</div></body></html>";
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let root = doc.root();
+        let lone = find_node_by_id_attr(&doc, root, "lone").expect("lone");
+        doc.set_attribute(lone, "class", DomString::from_utf16(&[0xD800]));
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let width = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, root, id).expect(id);
+            adapter.computed_style(node).size.width
+        };
+        assert_eq!(width("text"), LengthPercentageAuto::Px(100.0));
+        assert_eq!(width("lone"), LengthPercentageAuto::Px(200.0));
+    }
+
+    /// `[a\FFFD]` names the attribute `a` U+FFFD, not one a script named with a lone
+    /// surrogate: attribute names compare by code units.
+    #[test]
+    fn an_attribute_rule_does_not_match_a_lone_surrogate_name() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_interface::style::LengthPercentageAuto;
+        use gosub_shared::dom_string::DomString;
+
+        let html = "<html><head><style>
+          div { width: 200px }
+          [a\\FFFD] { width: 100px }
+        </style></head><body><div id=\"lone\">a</div><div id=\"text\" a\u{fffd}>b</div></body></html>";
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let root = doc.root();
+        let lone = find_node_by_id_attr(&doc, root, "lone").expect("lone");
+        doc.set_attribute(lone, &DomString::from_utf16(&[0x61, 0xD800]), "");
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let width = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, root, id).expect(id);
+            adapter.computed_style(node).size.width
+        };
+        assert_eq!(width("text"), LengthPercentageAuto::Px(100.0));
+        assert_eq!(width("lone"), LengthPercentageAuto::Px(200.0));
+    }
+
     /// An invalid argument of `:is()` drops out of its specificity: `li:is(.x, #fake:nope)` is
     /// (0,1,1), so the earlier `#list li` (1,0,1) wins.
     #[test]

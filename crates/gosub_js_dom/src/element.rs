@@ -1,7 +1,6 @@
 //! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8) and `HTMLTemplateElement` (HTML 4.12.3).
 
-use gosub_html5::document::mutation::Probe;
-use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope};
+use gosub_js::{DomString, ErrorKind, IntoJs, JsResult, Runtime, Scope};
 use gosub_js_macros::interface;
 
 use crate::node::{remove_node, tag_name, Node, NodeData};
@@ -83,23 +82,18 @@ impl Element {
         let names = read::<R, _>(s, |doc| doc.attribute_names(this.id()))?;
         let mut values = Vec::with_capacity(names.len());
         for name in names {
-            values.push(s.string(&name)?.into());
+            values.push(<DomString as IntoJs<R>>::into_js(name, s)?);
         }
         s.new_array(&values)
     }
 
-    /// A name that is not valid text (a lone surrogate) names no attribute: the document
-    /// keeps names as text. The same holds for `hasAttribute` and `removeAttribute`.
     #[operation]
     fn get_attribute<'s, R: Runtime>(
         this: &NodeData<R>,
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
     ) -> JsResult<Option<DomString>> {
-        let Some(name) = qualified_name.as_str() else {
-            return Ok(None);
-        };
-        read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).cloned())
+        read::<R, _>(s, |doc| doc.get_attribute(this.id(), &qualified_name).cloned())
     }
 
     #[operation]
@@ -108,13 +102,9 @@ impl Element {
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
     ) -> JsResult<bool> {
-        let Some(name) = qualified_name.as_str() else {
-            return Ok(false);
-        };
-        read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).is_some())
+        read::<R, _>(s, |doc| doc.get_attribute(this.id(), &qualified_name).is_some())
     }
 
-    /// A name that is not valid text is stored lossy; the value keeps its lone surrogates.
     #[operation]
     fn set_attribute<'s, R: Runtime>(
         this: &NodeData<R>,
@@ -122,7 +112,7 @@ impl Element {
         qualified_name: DomString,
         value: DomString,
     ) -> JsResult<()> {
-        set::<R>(s, this, &qualified_name.to_string_lossy(), value)
+        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))
     }
 
     #[operation]
@@ -131,10 +121,7 @@ impl Element {
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
     ) -> JsResult<()> {
-        let Some(name) = qualified_name.as_str() else {
-            return Ok(());
-        };
-        write::<R, _>(s, |doc| doc.remove_attribute(this.id(), name))
+        write::<R, _>(s, |doc| doc.remove_attribute(this.id(), &qualified_name))
     }
 
     #[operation]
@@ -144,9 +131,7 @@ impl Element {
         qualified_name: DomString,
         #[optional] force: Option<bool>,
     ) -> JsResult<bool> {
-        let lossy = qualified_name.to_string_lossy();
-        let name = probe(&qualified_name, &lossy);
-        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), name, force))
+        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &qualified_name, force))
     }
 
     #[attribute(readonly)]
@@ -250,18 +235,13 @@ impl HTMLTemplateElement {
 }
 
 fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str) -> JsResult<DomString> {
-    read::<R, _>(s, |doc| doc.get_attribute(this.id(), name).cloned().unwrap_or_default())
+    let name = DomString::from(name);
+    read::<R, _>(s, |doc| {
+        doc.get_attribute(this.id(), &name).cloned().unwrap_or_default()
+    })
 }
 
 fn set<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str, value: DomString) -> JsResult<()> {
-    change::<R, _>(s, |doc| doc.set_attribute(this.id(), name, value))
-}
-
-/// `name` to compare against the names the document holds, with `lossy` its text form for the
-/// checks and for storing.
-fn probe<'a>(name: &'a DomString, lossy: &'a str) -> Probe<'a> {
-    match name.as_str() {
-        Some(text) => Probe::Text(text),
-        None => Probe::NotText { lossy },
-    }
+    let name = DomString::from(name);
+    change::<R, _>(s, |doc| doc.set_attribute(this.id(), &name, value))
 }

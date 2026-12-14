@@ -434,7 +434,7 @@ mod tests {
             test.output,
             &[Token::StartTag {
                 name: "h".into(),
-                attributes: Attributes::from([("a".into(), "&noti;")]),
+                attributes: Attributes::from([("a", "&noti;")]),
                 is_self_closing: false,
                 location: Location::default(),
             }],

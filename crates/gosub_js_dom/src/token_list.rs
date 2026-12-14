@@ -183,7 +183,7 @@ fn supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResul
 fn value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
     let list = this::<R>(s, args)?;
     let value = read::<R, _>(s, |doc| {
-        doc.get_attribute(list.element, list.attribute)
+        doc.get_attribute(list.element, &DomString::from(list.attribute))
             .cloned()
             .unwrap_or_default()
     })?;
@@ -194,7 +194,9 @@ fn set_value<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResu
     // no count check: a setter called without a value sets it from undefined (WebIDL 3.7.6)
     let list = this::<R>(s, args)?;
     let value = string::<R>(s, args, 0)?;
-    change::<R, _>(s, |doc| doc.set_attribute(list.element, list.attribute, value))?;
+    change::<R, _>(s, |doc| {
+        doc.set_attribute(list.element, &DomString::from(list.attribute), value)
+    })?;
     Ok(s.undefined())
 }
 

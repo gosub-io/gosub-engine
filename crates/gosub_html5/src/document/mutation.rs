@@ -24,23 +24,6 @@ pub enum MutationError {
     Syntax(&'static str),
 }
 
-/// An attribute name a script compares against what the document holds. A script's string may
-/// not be valid text (a lone surrogate): it is checked, and stored, as its lossy text, and
-/// matches nothing held, since the document holds names as text.
-#[derive(Clone, Copy, Debug)]
-pub enum Probe<'a> {
-    Text(&'a str),
-    NotText { lossy: &'a str },
-}
-
-impl Probe<'_> {
-    pub(crate) fn checked(&self) -> &str {
-        match self {
-            Probe::Text(text) | Probe::NotText { lossy: text } => text,
-        }
-    }
-}
-
 /// Whether `node` is `of` or one of its host-including ancestors (DOM 4.2.2): parents, and
 /// from a shadow root or template contents on to its host.
 fn is_host_including_inclusive_ancestor<C: HasDocument>(doc: &C::Document, node: NodeId, of: NodeId) -> bool {

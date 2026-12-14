@@ -50,7 +50,7 @@ impl<C: HasDocument> TreeOutputGenerator<C> {
 
                 if self.document.node_type(node_id) == NodeType::ElementNode {
                     if let Some(attrs) = self.document.attributes(node_id) {
-                        let mut sorted_attrs: Vec<(&String, &str)> = attrs.iter().collect();
+                        let mut sorted_attrs: Vec<(&str, &str)> = attrs.iter().collect();
                         sorted_attrs.sort_by(|a, b| a.0.cmp(b.0));
 
                         for (key, value) in &sorted_attrs {
