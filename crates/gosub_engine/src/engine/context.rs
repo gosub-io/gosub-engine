@@ -8869,6 +8869,57 @@ mod tests {
             );
         }
 
+        /// A timer a script set runs on the page's thread when it is due, also after the
+        /// render: what it changes is news, and the page is rendered again.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_timer_changes_the_rendered_document_on_its_own() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let rendered = ctx.scene_epoch;
+
+            thread
+                .submit(
+                    "setTimeout(() => { document.getElementById('a').textContent = 'late' }, 30)".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(|_| {}),
+                )
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .unwrap();
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.take_page_notes().dirty, "the timer's change is news");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("late"));
+        }
+
         /// A script after the render that changes nothing leaves the render as it is.
         #[cfg(feature = "js")]
         #[tokio::test(flavor = "current_thread")]

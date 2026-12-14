@@ -33,7 +33,7 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
-pub use event::{CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData};
+pub use event::{fire, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData, FireAt};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
 pub use lend::Lending;

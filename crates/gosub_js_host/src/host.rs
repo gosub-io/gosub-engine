@@ -12,6 +12,9 @@ use gosub_js_dom::Lending;
 use crate::console::{self, ConsoleSink};
 use crate::thread::unavailable;
 
+/// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
+const TIMERS_PER_TURN: usize = 64;
+
 /// Limits for the host of one page.
 #[derive(Clone, Copy, Debug)]
 pub struct ScriptLimits {
@@ -95,9 +98,9 @@ impl<R: Runtime> JsHost<R> {
                 gosub_js_api::window::install_performance::<R>(s)?;
                 gosub_js_api::window::install_queue_microtask::<R>(s)?;
                 gosub_js_api::url::install::<R>(s)?;
-                // the callbacks wait for an event loop to run them (GOS-790); till then a
-                // page that sets a timer at least does not throw
-                gosub_js_api::timers::install::<R>(s)
+                gosub_js_api::window::install_message_channel::<R>(s)?;
+                // run by the page's script thread when they are due (`run_timers_with`)
+                gosub_js_api::timers::install_on_clock::<R>(s)
             })
             .map_err(|e| unavailable(&format!("no window: {}", caught_text::<R>(e))))?;
             s.try_catch(|s| json_stringify::<R>(s))
@@ -174,6 +177,22 @@ impl<R: Runtime> JsHost<R> {
         };
     }
 
+    /// Fires the trusted event `kind` at the document or window, then runs the promise jobs
+    /// its listeners queued. Only an ending is an error.
+    fn fire(&mut self, at: gosub_js_dom::FireAt, kind: &str, bubbles: bool) -> Result<(), ScriptError> {
+        let result = self.realm.enter(|s| {
+            match s.try_catch(|s| gosub_js_dom::fire::<R>(s, at, kind, bubbles)) {
+                Ok(()) | Err(Caught::Exception { .. }) => {}
+                Err(Caught::Terminated(by)) => return Err(ended(by)),
+            }
+            s.run_jobs().map_err(ended)
+        });
+        if result.is_err() {
+            self.realm.drop_jobs();
+        }
+        result
+    }
+
     fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
@@ -226,15 +245,68 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         self.with_lent(lent, |host| host.realm.enter(|s| s.run_jobs()).map_err(ended))
     }
 
+    /// HTML 13.2.7, "the end": `readystatechange` at each step, and at `Complete`
+    /// `DOMContentLoaded` before it and the window's `load` after it. A listener that is ended
+    /// ends the steps.
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        use gosub_js_dom::FireAt;
+
         self.readiness = readiness;
         self.with_lent(lent, |host| {
-            if host.dom == Dom::Installed {
+            if host.dom != Dom::Installed {
+                return;
+            }
+            let set = |host: &mut Self, readiness| {
                 host.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
                 });
+            };
+            let fired = match readiness {
+                DocumentReadiness::Loading => {
+                    set(host, readiness);
+                    Ok(())
+                }
+                DocumentReadiness::Interactive => {
+                    set(host, readiness);
+                    host.fire(FireAt::Document, "readystatechange", false)
+                }
+                DocumentReadiness::Complete => host
+                    .fire(FireAt::Document, "DOMContentLoaded", true)
+                    .and_then(|()| {
+                        set(host, readiness);
+                        host.fire(FireAt::Document, "readystatechange", false)
+                    })
+                    .and_then(|()| host.fire(FireAt::Window, "load", false)),
+            };
+            if let Err(e) = fired {
+                log::debug!("a listener for the document's readiness was ended: {e}");
             }
         });
+    }
+
+    fn next_timer(&mut self) -> Option<std::time::Duration> {
+        self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s))
+    }
+
+    /// At most [`TIMERS_PER_TURN`] callbacks: timers that keep each other due do not starve
+    /// the rest of the thread's work.
+    fn run_timers_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
+        self.with_lent(lent, |host| {
+            for _ in 0..TIMERS_PER_TURN {
+                let ran = host
+                    .realm
+                    .enter(|s| gosub_js_api::timers::run_due::<R>(s, |s| s.run_jobs()));
+                match ran {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(by) => {
+                        host.realm.drop_jobs();
+                        return Err(ended(by));
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -1225,6 +1297,59 @@ pub(crate) mod tests {
         );
     }
 
+    /// Runs the host's timers until none is left, waiting for each to be due.
+    fn run_all_timers(host: &mut JsHost<V8>) {
+        while let Some(wait) = host.next_timer() {
+            std::thread::sleep(wait);
+            assert_eq!(host.run_timers_with(Lent::default()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_timer_is_due_on_the_wall_clock_and_runs_then() {
+        let mut host = host();
+        assert_eq!(host.next_timer(), None);
+
+        host.execute(
+            "globalThis.seen = []; setTimeout((a) => seen.push(a), 300, 'late'); \
+             setTimeout(() => { seen.push('soon'); Promise.resolve().then(() => seen.push('job')) }, 0)",
+            &origin(),
+        )
+        .unwrap();
+        assert_eq!(host.next_timer(), Some(Duration::ZERO));
+        assert_eq!(host.run_timers_with(Lent::default()), Ok(()));
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("soon,job".to_owned()))
+        );
+        let wait = host.next_timer().unwrap();
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(300), "{wait:?}");
+        run_all_timers(&mut host);
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("soon,job,late".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_message_posted_on_a_channel_arrives_as_a_task() {
+        let mut host = host();
+
+        host.execute(
+            "globalThis.seen = []; const channel = new MessageChannel(); \
+             channel.port1.onmessage = (e) => seen.push('on ' + e.data); \
+             channel.port1.addEventListener('message', (e) => seen.push('listener ' + e.data)); \
+             channel.port2.postMessage(7); seen.push('posted')",
+            &origin(),
+        )
+        .unwrap();
+        run_all_timers(&mut host);
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("posted,on 7,listener 7".to_owned()))
+        );
+    }
+
     pub(crate) mod lent {
         use super::*;
         use gosub_css3::system::Css3System;
@@ -1435,6 +1560,33 @@ pub(crate) mod tests {
                     &origin()
                 ),
                 Ok(ScriptValue::String("https://example.com/c?x=1 1,2".to_owned()))
+            );
+        }
+
+        #[test]
+        fn the_end_of_the_parse_fires_ready_state_changes_dom_content_loaded_and_load() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 const note = (e) => seen.push(e.type + ':' + document.readyState + ':' + e.isTrusted); \
+                 document.addEventListener('readystatechange', note); \
+                 document.addEventListener('DOMContentLoaded', note); \
+                 window.addEventListener('DOMContentLoaded', (e) => seen.push('bubbled')); \
+                 window.addEventListener('load', (e) => { note(e); Promise.resolve().then(() => seen.push('job')) })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with("seen.join(' ')", &origin(), to_change(&mut doc)),
+                text(
+                    "readystatechange:interactive:true DOMContentLoaded:interactive:true bubbled \
+                     readystatechange:complete:true load:complete:true job"
+                )
             );
         }
 

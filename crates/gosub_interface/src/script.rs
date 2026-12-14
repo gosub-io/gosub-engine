@@ -8,6 +8,7 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::interaction::InteractionState;
 
@@ -178,8 +179,22 @@ pub trait ScriptHost {
         self.microtask_checkpoint_with(Lent::default())
     }
 
-    /// The document `lent` lends has reached `readiness`. Runs no page script.
+    /// The document `lent` lends has reached `readiness`. Fires what HTML fires then
+    /// (`readystatechange`; `DOMContentLoaded` and the window's `load` at `Complete`), which
+    /// runs the page's listeners.
     fn document_readiness(&mut self, _readiness: DocumentReadiness, _lent: Lent<'_>) {}
+
+    /// How long until a timer the scripts set is due: zero when one is, `None` when none is
+    /// set.
+    fn next_timer(&mut self) -> Option<Duration> {
+        None
+    }
+
+    /// Runs the timer callbacks that are due, each followed by its microtask checkpoint, with
+    /// what `lent` lends them. Only an ending (time or memory) is an error.
+    fn run_timers_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
+        Ok(())
+    }
 
     /// A handle that ends the running script with [`ScriptErrorKind::Terminated`].
     fn terminator(&self) -> ScriptTerminator;

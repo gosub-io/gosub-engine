@@ -4,11 +4,13 @@
 //! animation frames (<https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html>),
 //! on a virtual clock.
 //!
-//! There is no real clock and no event loop. The host fires the timers one at a time with
-//! [`run_next`], after the page's scripts ran; each one moves the realm's virtual "now" to
-//! its due time, so a test never waits on wall-clock time. Animation frames are every
-//! [`FRAME_MS`] of that clock; the callbacks of one frame run in one pass, before a timer due
-//! at the same time. Timers in a live page are not here yet.
+//! On a virtual clock ([`install`]) there is no event loop: the host fires the timers one at
+//! a time with [`run_next`], after the page's scripts ran; each one moves the realm's virtual
+//! "now" to its due time, so a test never waits on wall-clock time. On the wall clock
+//! ([`install_on_clock`]), for a live page, "now" is the time since the timers were installed:
+//! the host asks [`next_due`] how long until the next one and runs it with [`run_due`]. Animation
+//! frames are every [`FRAME_MS`] of the clock, not the frames the tab paints; the callbacks of
+//! one frame run in one pass, before a timer due at the same time.
 //!
 //! The queue is the data of a namespace that is never put on the global, so the realm keeps
 //! it and the callbacks in it as long as it lives.
@@ -18,6 +20,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use gosub_js::{
     Args, Caught, DomString, Ended, ErrorKind, JsResult, NativeFn, PropertyFlags, Runtime, Scope, ScriptOrigin,
@@ -27,8 +30,7 @@ use gosub_js_macros::{namespace, Trace};
 
 use crate::console;
 
-/// The time between two animation frames, in virtual milliseconds. Nothing is painted; it is
-/// the delay that makes a frame callback run in a pumped queue.
+/// The time between two animation frames, in milliseconds of the realm's clock.
 pub const FRAME_MS: f64 = 16.0;
 
 /// HTML 8.6, timer initialization step 5: past this nesting level a timeout is at least
@@ -86,8 +88,11 @@ struct Entry {
 
 #[derive(Default)]
 struct Queue {
-    /// The virtual time, in milliseconds since the realm's timers were installed.
+    /// The time, in milliseconds since the realm's timers were installed: virtual, or as the
+    /// wall clock last read it.
     now: f64,
+    /// When the timers were installed, on the wall clock; `None` on a virtual clock.
+    clock: Option<Instant>,
     order: u64,
     next_timer: i32,
     next_frame: u32,
@@ -100,6 +105,19 @@ struct Queue {
 }
 
 impl Queue {
+    /// The time now: on the wall clock read anew, never going back.
+    fn time(&mut self) -> f64 {
+        if let Some(clock) = self.clock {
+            self.now = self.now.max(clock.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.now
+    }
+
+    /// When the entry that runs next is due.
+    fn next_due(&self) -> Option<f64> {
+        self.entries.iter().map(|entry| entry.due).min_by(f64::total_cmp)
+    }
+
     fn push(&mut self, due: f64, kind: Kind) {
         self.order += 1;
         self.entries.push(Entry {
@@ -146,9 +164,12 @@ pub struct TimerData<R: Runtime> {
 }
 
 impl<R: Runtime> TimerData<R> {
-    fn new() -> Self {
+    fn new(clock: Option<Instant>) -> Self {
         Self {
-            queue: RefCell::new(Queue::default()),
+            queue: RefCell::new(Queue {
+                clock,
+                ..Queue::default()
+            }),
             handlers: TracedMap::new(),
             arguments: TracedMap::new(),
         }
@@ -166,13 +187,22 @@ pub struct TimerRealm;
 impl TimerRealm {}
 
 /// Puts `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`,
-/// `requestAnimationFrame` and `cancelAnimationFrame` on the global, over a new queue. Once
-/// per realm; a second call throws a `TypeError`.
+/// `requestAnimationFrame` and `cancelAnimationFrame` on the global, over a new queue on a
+/// virtual clock. Once per realm; a second call throws a `TypeError`.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    install_with::<R>(s, None)
+}
+
+/// [`install`], on the wall clock: from now on.
+pub fn install_on_clock<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    install_with::<R>(s, Some(Instant::now()))
+}
+
+fn install_with<'s, R: Runtime>(s: &mut R::Scope<'s>, clock: Option<Instant>) -> JsResult<()> {
     if s.namespace::<TimerRealm>().is_some() {
         return Err(s.throw_error(ErrorKind::TypeError, "the realm already has timers"));
     }
-    s.new_namespace::<TimerRealm>(TimerData::new())?;
+    s.new_namespace::<TimerRealm>(TimerData::new(clock))?;
     let global = s.global();
     let functions: [(&str, u32, NativeFn<R>); 6] = [
         ("setTimeout", 1, set_timeout::<R>),
@@ -216,6 +246,27 @@ pub fn run_next<'s, R: Runtime>(
     // the callback's handles go with it
     s.nested(|s| fire::<R>(s, data, entry, now, checkpoint))?;
     Ok(true)
+}
+
+/// How long until the timer or frame callback that runs next is due on the wall clock: zero
+/// when it is; `None` when nothing is queued. On a virtual clock, as if no time passed.
+pub fn next_due<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Option<Duration> {
+    let data = s.namespace::<TimerRealm>()?;
+    let mut queue = data.queue.borrow_mut();
+    let due = queue.next_due()?;
+    let wait = (due - queue.time()).max(0.0);
+    Some(Duration::from_secs_f64(wait / 1000.0))
+}
+
+/// [`run_next`], when the callback that runs next is due on the wall clock: false when none is.
+pub fn run_due<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    checkpoint: impl for<'t> FnOnce(&mut R::Scope<'t>) -> Result<(), Ended>,
+) -> Result<bool, Ended> {
+    if next_due::<R>(s).is_none_or(|wait| !wait.is_zero()) {
+        return Ok(false);
+    }
+    run_next::<R>(s, checkpoint)
 }
 
 fn fire<'s, R: Runtime>(
@@ -280,7 +331,7 @@ fn fire<'s, R: Runtime>(
     let mut queue = data.queue.borrow_mut();
     queue.running = previous;
     if repeat && queue.active.contains(&id) {
-        let due = queue.now + f64::from(clamp(timeout, nesting));
+        let due = queue.time() + f64::from(clamp(timeout, nesting));
         queue.push(
             due,
             Kind::Timer {
@@ -404,7 +455,7 @@ fn start<'s, R: Runtime>(
         let mut queue = data.queue.borrow_mut();
         let id = next_id(&mut queue);
         let nesting = queue.running.unwrap_or(0);
-        let due = queue.now + f64::from(clamp(timeout, nesting));
+        let due = queue.time() + f64::from(clamp(timeout, nesting));
         (id, due, nesting)
     };
     let key = Key::Timer(id);
@@ -499,7 +550,7 @@ fn request_animation_frame<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s,
     let key = Key::Frame(handle);
     data.handlers.insert(s, key, callback.into());
     let mut queue = data.queue.borrow_mut();
-    let frame = ((queue.now / FRAME_MS).floor() + 1.0) * FRAME_MS;
+    let frame = ((queue.time() / FRAME_MS).floor() + 1.0) * FRAME_MS;
     queue.push(frame, Kind::Frame { handle });
     Ok(s.number(f64::from(handle)))
 }

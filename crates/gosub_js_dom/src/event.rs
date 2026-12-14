@@ -292,6 +292,8 @@ pub struct EventData<R: Runtime> {
     /// The targets of the dispatch going on, from the target out; empty otherwise.
     path: TracedList<R>,
     time_stamp: f64,
+    /// Fired by the engine rather than made by a script.
+    trusted: Cell<bool>,
 }
 
 /// An `EventInit`, or the `EventInit` part of a `CustomEventInit`.
@@ -361,6 +363,7 @@ impl<R: Runtime> EventData<R> {
             current_target: Traced::boxed(),
             path: TracedList::new(),
             time_stamp,
+            trusted: Cell::new(false),
         }
     }
 
@@ -506,11 +509,11 @@ impl Event {
         this.composed.get()
     }
 
-    /// False: every event is made or dispatched by a script; the engine fires none yet.
+    /// Whether the engine fired it, rather than a script.
     #[attribute(readonly)]
     #[legacy_unforgeable]
-    fn is_trusted<R: Runtime>(_this: &EventData<R>) -> bool {
-        false
+    fn is_trusted<R: Runtime>(this: &EventData<R>) -> bool {
+        this.trusted.get()
     }
 
     #[attribute(readonly)]
@@ -781,6 +784,35 @@ fn call<'s, R: Runtime>(
     };
     s.call(function, this, &[event.into()])?;
     Ok(())
+}
+
+/// Where the engine fires an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FireAt {
+    /// The realm's document.
+    Document,
+    /// The window, the global.
+    Window,
+}
+
+/// Fires a trusted `Event` of `kind` that cannot be canceled, at the realm's document or
+/// window. What a listener throws is reported; only a termination is an error.
+pub fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, at: FireAt, kind: &str, bubbles: bool) -> JsResult<()> {
+    let target = match at {
+        FireAt::Window => s.global(),
+        FireAt::Document => {
+            let root = read::<R, _>(s, |doc| doc.root())?;
+            wrap::<R>(s, root)?
+        }
+    };
+    let init = Init {
+        bubbles,
+        ..Init::default()
+    };
+    let data = EventData::new(DomString::from(kind), &init, now::<R>(s)?);
+    data.trusted.set(true);
+    let event = s.new_instance::<Event>(data)?;
+    dispatch::<R>(s, target, event, "fire").map(drop)
 }
 
 /// Puts the window's `addEventListener`, `removeEventListener` and `dispatchEvent` on the

@@ -12,8 +12,8 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use gosub_interface::script::{
     DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
@@ -77,6 +77,9 @@ struct Running {
     since: std::time::Instant,
     /// Run by a parse, whose watch ends it (see [`Shared::watch_parse`]).
     by_parse: bool,
+    /// Run by the thread on its own (a timer), and ended by the watch the parse leaves behind
+    /// ([`watch_tasks`]).
+    by_task: bool,
 }
 
 struct Shared {
@@ -99,6 +102,16 @@ struct Shared {
 impl Shared {
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Marks `running` as what runs for `run`. A request to stop that came too late for what ran
+    /// before is forgotten first, as in [`run_script`].
+    fn running<T>(&self, host: &mut dyn ScriptHost, running: Running, run: impl FnOnce(&mut dyn ScriptHost) -> T) -> T {
+        host.forget_termination();
+        *self.running.lock() = Some(running);
+        let out = run(host);
+        *self.running.lock() = None;
+        out
     }
 
     /// Ends each script of a parse that is still running `limit` after it started, until
@@ -221,6 +234,10 @@ impl ScriptThread {
             .spawn(move || {
                 shared.watch_parse(limit, &done);
                 let _ = watched.send(());
+                // from here on the thread's timers are watched, for as long as the thread is
+                let tasks = Arc::downgrade(&shared);
+                drop(shared);
+                watch_tasks(&tasks, limit);
             })
             .map_err(|e| unavailable(&format!("no script watch: {e}")))?;
         // not queued: `finished` goes, and with it the watch
@@ -319,6 +336,16 @@ impl Host {
     }
 }
 
+/// Ends a timer callback that is still running `limit` after it started, until the thread
+/// is gone.
+fn watch_tasks(shared: &Weak<Shared>, limit: Duration) {
+    while let Some(watched) = shared.upgrade() {
+        let wait = watched.check(|running| running.by_task, limit);
+        drop(watched);
+        std::thread::sleep(wait);
+    }
+}
+
 fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     let host = Rc::new(RefCell::new(Host { made: None }));
     // Declared after the host, so dropped before it: what the page keeps may hold values of the
@@ -326,8 +353,24 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
     let mut slot: Slot = None;
     // taken out of `shared`, so that setting one does not wait for a script that runs
     let mut lender: Option<Lender> = None;
+    // when the next timer of the page's scripts is due
+    let mut wake: Option<Instant> = None;
 
-    for work in incoming {
+    loop {
+        let work = match wake {
+            None => match incoming.recv() {
+                Ok(work) => work,
+                Err(_) => break,
+            },
+            Some(at) => match incoming.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    wake = run_timers(&host, shared, &mut slot, &mut lender);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match work {
             Work::Script(job) => {
                 let mut result = None;
@@ -366,7 +409,39 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
             }
             Work::Task(task) => task(&mut slot),
         }
+        wake = run_timers(&host, shared, &mut slot, &mut lender);
     }
+}
+
+/// Runs the timers of the page's scripts that are due, lent what the page keeps on the thread,
+/// and returns when the next one is due. Not before the page is kept here, nor without a host:
+/// the parse's scripts set timers before there is a page to lend them.
+fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &mut Option<Lender>) -> Option<Instant> {
+    if slot.is_none() {
+        return None;
+    }
+    if let Some(newer) = shared.lender.lock().take() {
+        *lender = Some(newer);
+    }
+    let lender = lender.as_ref()?;
+    let mut host = host.borrow_mut();
+    let host = host.made.as_mut()?.as_mut().ok()?;
+    if host.next_timer()?.is_zero() {
+        let running = Running {
+            id: shared.next_id(),
+            since: Instant::now(),
+            by_parse: false,
+            by_task: true,
+        };
+        shared.running(host.as_mut(), running, |host| {
+            lender(slot, &mut |lent| {
+                if let Err(e) = host.run_timers_with(lent) {
+                    log::debug!("the page's timers were ended: {e}");
+                }
+            });
+        });
+    }
+    host.next_timer().map(|wait| Instant::now() + wait)
 }
 
 /// Runs one script on the script thread, marked as running while it does. `report` gets
@@ -396,6 +471,7 @@ fn run_script(
         id,
         since: std::time::Instant::now(),
         by_parse,
+        by_task: false,
     });
     let result = match host {
         Ok(host) => run(host.as_mut(), source, origin, report, lent),
@@ -469,9 +545,17 @@ impl ScriptHost for ParseHost {
         Ok(())
     }
 
+    /// Runs the listeners it fires as a script of the parse, which the parse's watch ends.
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
         if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
-            host.document_readiness(readiness, lent);
+            let running = Running {
+                id: self.shared.next_id(),
+                since: Instant::now(),
+                by_parse: true,
+                by_task: false,
+            };
+            self.shared
+                .running(host.as_mut(), running, |host| host.document_readiness(readiness, lent));
         }
     }
 
@@ -897,6 +981,46 @@ mod tests {
         );
     }
 
+    /// A thread with a page kept on it (an empty one) and a lender that lends nothing, after a
+    /// parse with `limit` that runs nothing.
+    async fn v8_page_thread(limit: Duration) -> ScriptThread {
+        let thread = v8_thread();
+        thread.lend_with(Box::new(|_, run| run(Lent::default())));
+        let parsed = thread
+            .parse_on_thread(Box::new(|_| {}), limit, Arc::new(|_| {}))
+            .unwrap();
+        parsed.await;
+        thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
+        thread
+    }
+
+    #[tokio::test]
+    async fn on_v8_a_timer_fires_on_its_own_when_it_is_due() {
+        let thread = v8_page_thread(LONG).await;
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        let set = "globalThis.seen = []; setTimeout(() => seen.push('b'), 600); \
+                   setTimeout(() => seen.push('a'), 300); queueMicrotask(() => seen.push('job')); 1";
+        assert_eq!(run(set).await, Ok(ScriptValue::Number(1.0)));
+        assert_eq!(run("seen.join()").await, Ok(ScriptValue::String("job".to_owned())));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(run("seen.join()").await, Ok(ScriptValue::String("job,a,b".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn on_v8_a_timer_that_runs_away_is_ended_and_the_thread_goes_on() {
+        let thread = v8_page_thread(Duration::from_millis(100)).await;
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        let runaway = "setTimeout(() => { for (;;) {} }, 0); setTimeout(() => globalThis.after = 1, 30); 1";
+        assert_eq!(run(runaway).await, Ok(ScriptValue::Number(1.0)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let next = tokio::time::timeout(Duration::from_secs(10), run("typeof after"));
+        assert!(next.await.is_ok(), "the runaway timer was ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(run("after").await, Ok(ScriptValue::Number(1.0)));
+    }
+
     #[tokio::test]
     async fn a_parse_runs_its_scripts_on_its_own_thread_and_reports_the_failures() {
         let (thread, checkpoints) = stub_thread();
@@ -1139,6 +1263,7 @@ mod tests {
                 id: 1,
                 since: std::time::Instant::now() - ago,
                 by_parse: true,
+                by_task: false,
             });
         };
         let parse = |running: &Running| running.by_parse;
