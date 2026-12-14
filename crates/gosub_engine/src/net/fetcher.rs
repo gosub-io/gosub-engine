@@ -637,6 +637,47 @@ mod fetcher_context_tests {
         req.build()
     }
 
+    /// A secure page's `<img>` that redirects to plain `http` on an IP host is refused at that
+    /// hop as mixed content, not upgraded to `https` (Mixed Content 4.1). The fetcher judges each
+    /// hop by the request's destination, `image`, which `Sec-Fetch-Dest` shows on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_redirected_to_an_ip_host_is_blocked_as_mixed_content() {
+        use crate::net::types::SubresourceOf as _;
+        let (listener, port, seen) = listen("127.0.0.1").await;
+        // 198.51.100.0/24 is a documentation range: an upgraded request would hang connecting.
+        serve(listener, seen.clone(), |_| {
+            "HTTP/1.1 302 Found\r\nLocation: http://198.51.100.1/a.png\r\n".to_string()
+        });
+        // A loopback page is a secure context, and its own server is not mixed content.
+        let page = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let (fetcher, reference) = navigating_tab(&page, &page, &[]);
+        let req = crate::net::types::FetchRequest::builder(
+            http::Method::GET,
+            Url::parse(&format!("http://127.0.0.1:{port}/a.png")).unwrap(),
+        )
+        .with_reference(reference)
+        .with_kind(ResourceKind::Asset)
+        .subresource_of(
+            &page,
+            gosub_sonar::ReferrerPolicy::default(),
+            crate::net::types::ResourceKind::Image { imageset: false },
+        )
+        .build();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), fetcher.fetch(req))
+            .await
+            .expect("the redirect is refused, not followed to a host that never answers");
+        match result {
+            FetchResult::Error(gosub_sonar::NetError::Blocked { reason, url }) => {
+                assert_eq!(reason, gosub_sonar::BlockReason::MixedContent);
+                assert_eq!(url.as_str(), "http://198.51.100.1/a.png");
+            }
+            other => panic!("expected a mixed-content block, got {other:?}"),
+        }
+        let first = seen.lock().get("/a.png").cloned().expect("the first hop went out");
+        assert!(first.contains("\r\nsec-fetch-dest: image\r\n"), "{first}");
+    }
+
     /// A navigation answered from a stale cached response is revalidated by a request of the
     /// fetcher's own. That request has a row of its own, but its progress is not the
     /// navigation's: the navigation already finished, and must not look like it loads again.
