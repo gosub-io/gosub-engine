@@ -251,7 +251,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             return;
         }
 
-        let Some(rel) = attributes.get("rel").cloned() else {
+        let Some(rel) = attributes.get("rel").map(str::to_owned) else {
             log::debug!("link element without 'rel' attribute not supported yet");
             return;
         };
@@ -300,7 +300,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 // Recorded, not fetched. The parser has no business opening sockets: the
                 // resource pipeline is already fetching this sheet (and everything else the
                 // document links), and it fills the slot in once the bytes are here.
-                let media = attributes.get("media").map(String::as_str);
+                let media = attributes.get("media");
                 self.document.add_pending_stylesheet(css_url.as_str(), media);
             }
             _ => {

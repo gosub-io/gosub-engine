@@ -10,7 +10,7 @@ use std::pin::Pin;
 use gosub_js::{
     class_info, Accessor, Args, Caught, Class, ClassInfo, DomString, Ended, ErrorKind, InitError, JsResult, Namespace,
     NativeFn, ObjectClass, Position, ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root,
-    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind, WellKnownSymbol,
+    Runtime, Scope, ScriptOrigin, Terminator, Thrown, Trace, Traced, Tracer, ValueKind, Weak, WellKnownSymbol,
 };
 
 pub struct Stub;
@@ -116,6 +116,8 @@ impl Runtime for Stub {
     type Terminator = StubTerminator;
     type Slot = Cell<Option<Val>>;
     type RootSlot = Val;
+    /// Nothing is ever collected here, so a weak value holds on.
+    type WeakSlot = Val;
     type Tracer<'t> = StubTracer;
 
     fn init(_options: &ProcessOptions) -> bool {
@@ -596,6 +598,14 @@ impl<'s> Scope<'s, Stub> for StubScope {
 
     fn rooted_resolver(&mut self, root: &ResolverRoot<Stub>) -> Option<Val> {
         self.rooted(root.root())
+    }
+
+    fn weak(&mut self, value: Val, _collected: Box<dyn FnOnce()>) -> Weak<Stub> {
+        Weak::from_slot(value)
+    }
+
+    fn weak_value(&mut self, weak: &Weak<Stub>) -> Option<Val> {
+        Some(*weak.slot())
     }
 
     fn enqueue_job(&mut self, _f: Val) {}

@@ -3519,6 +3519,9 @@ dependencies = [
 [[package]]
 name = "gosub_js"
 version = "0.1.0"
+dependencies = [
+ "gosub_shared",
+]
 
 [[package]]
 name = "gosub_js_api"
@@ -3547,6 +3550,7 @@ dependencies = [
  "gosub_js_macros",
  "gosub_js_v8",
  "gosub_shared",
+ "url",
 ]
 
 [[package]]

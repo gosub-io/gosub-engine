@@ -195,7 +195,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             return false;
         }
         let attributes = self.document.attributes(script);
-        let attribute = |name: &str| attributes.and_then(|a| a.get(name)).map(String::as_str);
+        let attribute = |name: &str| attributes.and_then(|a| a.get(name));
 
         if !is_classic_script_type(attribute("type"), attribute("language")) {
             return false;
@@ -215,7 +215,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// has nothing in it, or is external with nowhere to get it from.
     fn classic_script(&self, script: NodeId) -> Option<Script> {
         let attributes = self.document.attributes(script);
-        let attribute = |name: &str| attributes.and_then(|a| a.get(name)).map(String::as_str);
+        let attribute = |name: &str| attributes.and_then(|a| a.get(name));
 
         if !is_classic_script_type(attribute("type"), attribute("language")) {
             return None;

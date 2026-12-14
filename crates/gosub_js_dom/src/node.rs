@@ -12,7 +12,7 @@ use gosub_shared::node::NodeId;
 
 use crate::event::{EventTarget, EventTargetData};
 use crate::node_list::{NodeList, NodeListData};
-use crate::realm::{change, held, node_of, read, wrap, wrap_opt, write};
+use crate::realm::{change, held, node_of, read, settle, wrap, wrap_opt, write};
 use crate::tree::DomTree;
 
 /// What every node's wrapper carries: `Node` and all the interfaces below it share it.
@@ -23,6 +23,13 @@ pub struct NodeData<R: Runtime> {
     id: NodeId,
     /// `childNodes`, which is `[SameObject]`.
     child_nodes: Pin<Box<Traced<R>>>,
+    /// An element's `classList`, which is `[SameObject]`.
+    class_list: Pin<Box<Traced<R>>>,
+    /// An element's, document's or fragment's `children`, `[SameObject]` as well.
+    children: Pin<Box<Traced<R>>>,
+    /// The group of the wrappers of this node's tree, which keeps them all alive while this
+    /// one lives.
+    group: Pin<Box<Traced<R>>>,
 }
 
 impl<R: Runtime> NodeData<R> {
@@ -31,12 +38,27 @@ impl<R: Runtime> NodeData<R> {
             target: EventTargetData::new(),
             id,
             child_nodes: Traced::boxed(),
+            class_list: Traced::boxed(),
+            children: Traced::boxed(),
+            group: Traced::boxed(),
         }
     }
 
     /// The node this wraps.
     pub fn id(&self) -> NodeId {
         self.id
+    }
+
+    pub(crate) fn class_list(&self) -> Pin<&Traced<R>> {
+        self.class_list.as_ref()
+    }
+
+    pub(crate) fn children(&self) -> Pin<&Traced<R>> {
+        self.children.as_ref()
+    }
+
+    pub(crate) fn group(&self) -> Pin<&Traced<R>> {
+        self.group.as_ref()
     }
 }
 
@@ -136,7 +158,13 @@ impl Node {
     #[attribute(readonly)]
     #[same_object(cache = child_nodes)]
     fn child_nodes<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        s.new_instance::<NodeList>(NodeListData::children_of(this.id))
+        // the list holds the node's wrapper, so a script that keeps only the list keeps the node
+        let owner = wrap::<R>(s, this.id)?;
+        let list = s.new_instance::<NodeList>(NodeListData::children_of(this.id))?;
+        if let Some(data) = s.unwrap::<NodeList>(list) {
+            data.hold(s, owner);
+        }
+        Ok(list)
     }
 
     #[attribute(readonly)]
@@ -165,12 +193,12 @@ impl Node {
 
     /// The data of a text node or comment, `null` for the others.
     #[attribute]
-    fn node_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
-        read::<R, _>(s, |doc| doc.character_data(this.id).map(str::to_owned))
+    fn node_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<DomString>> {
+        read::<R, _>(s, |doc| doc.character_data(this.id).cloned())
     }
 
     #[attribute]
-    fn text_content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<String>> {
+    fn text_content<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<DomString>> {
         read::<R, _>(s, |doc| doc.text_content(this.id))
     }
 
@@ -195,10 +223,10 @@ impl Node {
         s: &mut R::Scope<'s>,
         value: Option<DomString>,
     ) -> JsResult<()> {
-        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        let value = value.unwrap_or_default();
         write::<R, _>(s, |doc| {
             if doc.character_data(this.id).is_some() {
-                doc.set_character_data(this.id, &value);
+                doc.set_character_data(this.id, value);
             }
         })
     }
@@ -210,14 +238,20 @@ impl Node {
         s: &mut R::Scope<'s>,
         value: Option<DomString>,
     ) -> JsResult<()> {
-        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-        write::<R, _>(s, |doc| match doc.node_type(this.id) {
+        let value = value.unwrap_or_default();
+        let former = write::<R, _>(s, |doc| match doc.node_type(this.id) {
             NodeType::ElementNode | NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => {
-                doc.replace_all_with_text(this.id, &value)
+                let former = doc.children(this.id).to_vec();
+                doc.replace_all_with_text(this.id, value);
+                former
             }
-            NodeType::TextNode | NodeType::CommentNode => doc.set_character_data(this.id, &value),
-            NodeType::DocumentNode | NodeType::DocTypeNode => {}
-        })
+            NodeType::TextNode | NodeType::CommentNode => {
+                doc.set_character_data(this.id, value);
+                Vec::new()
+            }
+            NodeType::DocumentNode | NodeType::DocTypeNode => Vec::new(),
+        })?;
+        settle::<R>(s, &former)
     }
 
     #[operation]
@@ -227,7 +261,8 @@ impl Node {
         node: R::Object<'s>,
     ) -> JsResult<R::Object<'s>> {
         let node = node_of::<R>(s, node, "Node.appendChild: the node")?;
-        mutate::<R>(s, |doc| doc.pre_insert(node, this.id, None))
+        let moved = inserted::<R>(s, node)?;
+        mutate::<R>(s, &moved, |doc| doc.pre_insert(node, this.id, None))
     }
 
     #[operation]
@@ -242,7 +277,8 @@ impl Node {
             Some(child) => Some(node_of::<R>(s, child, "Node.insertBefore: the child")?),
             None => None,
         };
-        mutate::<R>(s, |doc| doc.pre_insert(node, this.id, child))
+        let moved = inserted::<R>(s, node)?;
+        mutate::<R>(s, &moved, |doc| doc.pre_insert(node, this.id, child))
     }
 
     #[operation]
@@ -254,7 +290,9 @@ impl Node {
     ) -> JsResult<R::Object<'s>> {
         let node = node_of::<R>(s, node, "Node.replaceChild: the node")?;
         let child = node_of::<R>(s, child, "Node.replaceChild: the child")?;
-        mutate::<R>(s, |doc| doc.replace_child(child, node, this.id))
+        let mut moved = inserted::<R>(s, node)?;
+        moved.push(child);
+        mutate::<R>(s, &moved, |doc| doc.replace_child(child, node, this.id))
     }
 
     #[operation]
@@ -264,7 +302,7 @@ impl Node {
         child: R::Object<'s>,
     ) -> JsResult<R::Object<'s>> {
         let child = node_of::<R>(s, child, "Node.removeChild: the child")?;
-        mutate::<R>(s, |doc| doc.pre_remove(child, this.id))
+        mutate::<R>(s, &[child], |doc| doc.pre_remove(child, this.id))
     }
 
     /// A copy of this node, with its descendants when `subtree`. The copy of a document is a
@@ -341,24 +379,25 @@ pub struct CharacterData;
 #[interface(extends = Node)]
 impl CharacterData {
     #[attribute]
-    fn data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
-        read::<R, _>(s, |doc| doc.character_data(this.id).unwrap_or_default().to_owned())
+    fn data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        read::<R, _>(s, |doc| doc.character_data(this.id).cloned().unwrap_or_default())
     }
 
     /// `[LegacyNullToEmptyString]`, by hand: `null` is the empty string, not "null".
     fn set_data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: R::Value<'s>) -> JsResult<()> {
         let value = match s.kind(value) {
-            ValueKind::Null => String::new(),
-            _ => s.to_dom_string(value)?.to_string_lossy().into_owned(),
+            ValueKind::Null => DomString::default(),
+            _ => s.to_dom_string(value)?,
         };
-        write::<R, _>(s, |doc| doc.set_character_data(this.id, &value))
+        write::<R, _>(s, |doc| doc.set_character_data(this.id, value))
     }
 
     /// In UTF-16 code units, as a JS string counts them.
     #[attribute(readonly)]
     fn length<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
         let units = read::<R, _>(s, |doc| {
-            doc.character_data(this.id).unwrap_or_default().encode_utf16().count()
+            doc.character_data(this.id)
+                .map_or(0, |data| data.lossy().encode_utf16().count())
         })?;
         Ok(u32::try_from(units).unwrap_or(u32::MAX))
     }
@@ -400,13 +439,23 @@ pub struct Comment;
 impl Comment {}
 
 /// Runs a mutation and wraps the node it returns, or throws the `DOMException` it refused
-/// with.
+/// with. `moved` are the nodes it takes from one tree to another, for [`settle`].
 fn mutate<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
+    moved: &[NodeId],
     f: impl FnOnce(&mut dyn DomTree) -> Result<NodeId, MutationError>,
 ) -> JsResult<R::Object<'s>> {
     let id = change::<R, _>(s, f)?;
+    settle::<R>(s, moved)?;
     wrap::<R>(s, id)
+}
+
+/// The nodes inserting `node` moves: the node, or a fragment's children, which go without it.
+fn inserted<'s, R: Runtime>(s: &mut R::Scope<'s>, node: NodeId) -> JsResult<Vec<NodeId>> {
+    read::<R, _>(s, |doc| match doc.node_type(node) {
+        NodeType::DocumentFragmentNode | NodeType::ShadowRootNode => doc.children(node).to_vec(),
+        _ => vec![node],
+    })
 }
 
 /// `ChildNode.remove()`: takes the node out of its parent, if it has one.
@@ -416,5 +465,6 @@ pub(crate) fn remove_node<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> J
             // its own parent: nothing to refuse
             let _ = doc.pre_remove(id, parent);
         }
-    })
+    })?;
+    settle::<R>(s, &[id])
 }

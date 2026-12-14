@@ -32,11 +32,11 @@ use std::pin::Pin;
 
 use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
-use crate::dom_string::DomString;
 use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
-use crate::gc::{ResolverRoot, Root, Traced, Tracer};
+use crate::gc::{ResolverRoot, Root, Traced, Tracer, Weak};
 use crate::namespace::Namespace;
 use crate::native::{NativeFn, RawArgs};
+use crate::DomString;
 
 /// A JavaScript engine, as a family of types. Implemented by a marker type per engine
 /// (`gosub_js_v8::V8`); bindings are generic over it.
@@ -68,6 +68,9 @@ pub trait Runtime: Sized + 'static {
     type Slot: Default + 'static;
     /// What a [`Root`] holds. Engines: V8 `Global`, SpiderMonkey `PersistentRooted`.
     type RootSlot: 'static;
+    /// What a [`Weak`] holds. Engines: V8 a weak `Global`, SpiderMonkey `WeakHeapPtr` with a
+    /// sweep hook.
+    type WeakSlot: 'static;
     /// Handed to [`Trace::trace`](crate::Trace::trace) while the collector marks.
     type Tracer<'t>: Tracer<Self>;
 
@@ -108,6 +111,11 @@ pub trait Realm<R: Runtime>: Sized {
     ///
     /// Engines: enter the realm (V8: the isolate and its context; SpiderMonkey: the global's
     /// realm) for the duration, and leave it again however `f` returns.
+    ///
+    /// Engines: when `f` returns, run the work the engine left for later on this thread, so
+    /// that [`Scope::weak`] hooks have run by then. V8: the isolate's platform tasks, which
+    /// include `FinalizationRegistry` cleanups; they run before the promise jobs `f` left,
+    /// and with no checkpoint after them (GOS-758).
     fn enter<T>(&mut self, f: impl for<'s> FnOnce(&mut R::Scope<'s>) -> T) -> T;
 
     /// Ends the realm's running script from any thread.
@@ -485,6 +493,17 @@ pub trait Scope<'s, R: Runtime> {
     ///
     /// Engines: check the root's realm, as for [`Scope::rooted`].
     fn rooted_resolver(&mut self, root: &ResolverRoot<R>) -> Option<R::Resolver<'s>>;
+    /// Holds `value` without keeping it alive. After the collector has freed the value,
+    /// `collected` runs once, on the realm's thread, at a time the engine picks: it may run
+    /// late, during an engine call, or not at all (when the realm goes first). It gets no
+    /// scope and must not call into the engine; it runs only while the `Weak` lives.
+    ///
+    /// Engines: run `collected` outside the marking, as V8's second-pass weak callback does,
+    /// and by the time the `enter` in which the collector freed the value returns.
+    fn weak(&mut self, value: R::Value<'s>, collected: Box<dyn FnOnce()>) -> Weak<R>;
+    /// The value, while it lives; `None` once it is collected, or for a `Weak` another realm
+    /// made.
+    fn weak_value(&mut self, weak: &Weak<R>) -> Option<R::Value<'s>>;
 
     /// Queues `f` as a microtask (`queueMicrotask`).
     fn enqueue_job(&mut self, f: R::Function<'s>);

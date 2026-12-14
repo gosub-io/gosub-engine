@@ -266,7 +266,7 @@ impl GosubCssStyleDeclaration {
         if declarations.is_empty() {
             doc.remove_attribute(self.id, "style");
         } else {
-            doc.set_attribute(self.id, "style", &join_declarations(declarations));
+            doc.set_attribute(self.id, "style", join_declarations(declarations));
         }
         drop(doc);
         crate::style_cache::invalidate();

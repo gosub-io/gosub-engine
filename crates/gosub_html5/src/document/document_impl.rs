@@ -1,12 +1,13 @@
 use core::fmt::Debug;
 use gosub_interface::css3::CssSystem;
 use gosub_interface::document::{AttachError, Document, DocumentType, PendingStylesheet};
-use gosub_shared::attributes::Attributes;
+use gosub_shared::attributes::{AttributeName, Attributes};
 use indexmap::map::Entry;
 use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use url::Url;
 
 use crate::document::node_id_hash::{NodeIdMap, NodeIdSet};
@@ -21,6 +22,7 @@ use crate::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::node::{is_valid_shadow_host_name, NodeType, QuirksMode, ShadowRootInit};
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use gosub_shared::types::ParseError;
 
@@ -35,11 +37,12 @@ pub struct DocumentImpl<C: HasDocument> {
     /// Elements by `id`, per tree: keyed by the tree's root, the document or a shadow root.
     /// Every holder of a duplicate id is included; lookups find the first by walking the tree.
     /// An `IndexMap` keeps each id's hash, so growing the map does not hash every id again.
-    named_id_elements: NodeIdMap<IndexMap<Arc<str>, NodeIdSet>>,
+    /// Keyed on the id's code units, so an id with a lone surrogate is found by itself only.
+    named_id_elements: NodeIdMap<IndexMap<Arc<DomString>, NodeIdSet>>,
     /// Reverse index of `named_id_elements`: the tree and id each node is registered under.
     /// Kept in sync so unregistering a node does not require scanning the whole map. Shares
     /// the id with the key in `named_id_elements`.
-    named_ids_by_node: NodeIdMap<(NodeId, Arc<str>)>,
+    named_ids_by_node: NodeIdMap<(NodeId, Arc<DomString>)>,
     /// Which `<option>`s are selected, kept up to date by every tree and attribute change.
     selectedness: Selectedness,
     pub doctype: DocumentType,
@@ -54,9 +57,21 @@ pub struct DocumentImpl<C: HasDocument> {
     /// them; see [`DocumentImpl::set_parse_errors`].
     parse_errors: Vec<ParseError>,
     /// Bumped by every change to the tree, an attribute or the quirks mode, so a reader that
-    /// keeps a result (a live collection) can tell whether it still holds. See
+    /// keeps a result (a token list) can tell whether it still holds. See
     /// [`DocumentImpl::changes`].
     changes: u64,
+    /// The part of `changes` that moves nodes; see [`DocumentImpl::tree_changes`].
+    tree_changes: u64,
+    /// The part that can change which elements have a class; see
+    /// [`DocumentImpl::class_changes`].
+    class_changes: u64,
+    /// Nodes the host holds by id, with a count each: see [`DocumentImpl::pin`].
+    pins: NodeIdMap<u32>,
+    /// How many pins were let go of for good: see [`DocumentImpl::pins_released`].
+    pins_released: u64,
+    /// What the realm that runs scripts on this document holds, while it lives: see
+    /// [`DocumentImpl::claim_scripting`].
+    scripting: Option<Weak<()>>,
     /// The node document of each node that does not belong to the main document. Nearly every
     /// node does, so a map keeps the arena slots the size they are.
     owners: NodeIdMap<NodeId>,
@@ -66,6 +81,14 @@ pub struct DocumentImpl<C: HasDocument> {
     /// Whether a document node besides the main one was ever made (an inert document, a copy
     /// of a document). Until then every node is the main document's.
     several_documents: bool,
+    /// The part that writes an `id` or `name` attribute; see [`DocumentImpl::name_changes`].
+    name_changes: u64,
+    /// How many elements have each non-empty `id`, and each non-empty `name` of an HTML
+    /// element: every element the document made, in a tree or not. See
+    /// [`DocumentImpl::may_name`].
+    element_names: HashMap<String, usize>,
+    /// Set by `node_by_id_mut`, whose caller may change attributes behind `element_names`.
+    element_names_unknown: bool,
 }
 
 impl<C: HasDocument> PartialEq for DocumentImpl<C> {
@@ -100,9 +123,17 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             pending_stylesheets: Vec::new(),
             parse_errors: Vec::new(),
             changes: 0,
+            tree_changes: 0,
+            class_changes: 0,
+            pins: NodeIdMap::default(),
+            pins_released: 0,
+            scripting: None,
             owners: NodeIdMap::default(),
             inert_documents: NodeIdMap::default(),
             several_documents: false,
+            name_changes: 0,
+            element_names: HashMap::new(),
+            element_names_unknown: false,
         };
         let root = NodeImpl::new_document(Location::default());
         doc.arena.register_node(root);
@@ -134,11 +165,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.register_node(NodeImpl::new_document_fragment(location))
     }
 
-    fn create_text(&mut self, value: impl Into<String>, location: Location) -> NodeId {
+    fn create_text(&mut self, value: impl Into<DomString>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_text(location, value))
     }
 
-    fn create_comment(&mut self, value: &str, location: Location) -> NodeId {
+    fn create_comment(&mut self, value: impl Into<DomString>, location: Location) -> NodeId {
         self.register_node(NodeImpl::new_comment(location, value))
     }
 
@@ -210,7 +241,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         if let Some(document) = copied_document {
             self.refresh_named_ids(document, Some(document));
         }
-        self.changed();
+        self.tree_changed();
         root
     }
 
@@ -324,7 +355,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Element(ref e) => e.attribute(name).map(String::as_str),
+            NodeDataTypeInternal::Element(ref e) => e.attribute(name),
             _ => None,
         }
     }
@@ -336,32 +367,40 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         }
     }
 
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
-        self.changed();
-        let had = self.attribute(id, name).is_some();
+    fn set_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, value: impl Into<DomString>) {
+        self.count_attribute_change(name);
+        let had = self.attributes(id).is_some_and(|a| a.contains_key(name));
+        let names = matches!(name.as_text(), Some("id" | "name"));
+        if names {
+            self.count_element_names(id, false);
+        }
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
-                e.add_attribute(name, value);
+                e.add_attribute(name.to_dom_string(), value);
             }
         }
-        if name == "id" {
-            self.refresh_named_id(id);
+        if names {
+            self.count_element_names(id, true);
         }
-        self.selectedness_attribute_changed(id, name, had, true);
+        self.attribute_changed(id, name, had, true);
     }
 
-    fn remove_attribute(&mut self, id: NodeId, name: &str) {
-        self.changed();
-        let had = self.attribute(id, name).is_some();
+    fn remove_attribute<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N) {
+        self.count_attribute_change(name);
+        let had = self.attributes(id).is_some_and(|a| a.contains_key(name));
+        let names = matches!(name.as_text(), Some("id" | "name"));
+        if names {
+            self.count_element_names(id, false);
+        }
         if let Some(node) = self.arena.node_ref_mut(id) {
             if let NodeDataTypeInternal::Element(ref mut e) = node.data {
                 e.remove_attribute(name);
             }
         }
-        if name == "id" {
-            self.refresh_named_id(id);
+        if names {
+            self.count_element_names(id, true);
         }
-        self.selectedness_attribute_changed(id, name, had, false);
+        self.attribute_changed(id, name, had, false);
     }
 
     fn is_option_selected(&self, id: NodeId) -> bool {
@@ -383,7 +422,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn add_class(&mut self, id: NodeId, class: &str) {
-        self.changed();
+        self.class_changed();
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
@@ -435,7 +474,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             log::warn!("set_template_contents: refusing {fragment} as the contents of {id}");
             return;
         }
-        self.changed();
+        self.tree_changed();
         let previous = self.fragment_contents(id).filter(|&previous| previous != fragment);
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
@@ -467,7 +506,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     // shadow trees
 
     fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit, location: Location) -> Option<NodeId> {
-        self.changed();
+        self.tree_changed();
         // The eligibility half of the spec's "attach a shadow root"; failing it is the
         // NotSupportedError the caller is expected to recover from.
         let host_node = self.arena.node_ref(host)?;
@@ -518,17 +557,24 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn text_value(&self, id: NodeId) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Text(ref t) => Some(t.value.as_str()),
+            NodeDataTypeInternal::Text(ref t) => Some(t.value()),
             _ => None,
         }
     }
 
-    fn set_text_value(&mut self, id: NodeId, value: &str) {
+    fn text_data(&self, id: NodeId) -> Option<&DomString> {
+        match self.arena.node_ref(id)?.data {
+            NodeDataTypeInternal::Text(ref t) => Some(&t.value),
+            _ => None,
+        }
+    }
+
+    fn set_text_value(&mut self, id: NodeId, value: impl Into<DomString>) {
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
         if let NodeDataTypeInternal::Text(ref mut t) = node.data {
-            t.value = value.to_owned();
+            t.value = value.into();
         }
     }
 
@@ -548,17 +594,24 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
 
     fn comment_value(&self, id: NodeId) -> Option<&str> {
         match self.arena.node_ref(id)?.data {
-            NodeDataTypeInternal::Comment(ref c) => Some(c.value.as_str()),
+            NodeDataTypeInternal::Comment(ref c) => Some(c.value()),
             _ => None,
         }
     }
 
-    fn set_comment_value(&mut self, id: NodeId, value: &str) {
+    fn comment_data(&self, id: NodeId) -> Option<&DomString> {
+        match self.arena.node_ref(id)?.data {
+            NodeDataTypeInternal::Comment(ref c) => Some(&c.value),
+            _ => None,
+        }
+    }
+
+    fn set_comment_value(&mut self, id: NodeId, value: impl Into<DomString>) {
         let Some(node) = self.arena.node_ref_mut(id) else {
             return;
         };
         if let NodeDataTypeInternal::Comment(ref mut c) = node.data {
-            c.value = value.to_owned();
+            c.value = value.into();
         }
     }
 
@@ -594,7 +647,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn set_quirks_mode(&mut self, mode: QuirksMode) {
-        self.changed();
+        self.class_changed();
         self.quirks_mode = mode;
     }
 
@@ -617,7 +670,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn node_by_named_id(&self, name_id: &str) -> Option<NodeId> {
-        self.first_named_id_holder(NodeId::root(), name_id)
+        self.first_named_id_holder(NodeId::root(), &DomString::from(name_id))
     }
 
     fn tree_root(&self, id: NodeId) -> NodeId {
@@ -625,7 +678,11 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     }
 
     fn node_by_named_id_in(&self, root: NodeId, name_id: &str) -> Option<NodeId> {
-        self.first_named_id_holder(root, name_id)
+        self.first_named_id_holder(root, &DomString::from(name_id))
+    }
+
+    fn node_by_dom_id_in(&self, root: NodeId, id: &DomString) -> Option<NodeId> {
+        self.first_named_id_holder(root, id)
     }
 
     fn node_count(&self) -> usize {
@@ -963,6 +1020,19 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         }
     }
 
+    /// What follows a write of attribute `name` on `id`: the id index and selectedness. `old`
+    /// and `new` say whether `name` was there before and is now.
+    fn attribute_changed<N: AttributeName + ?Sized>(&mut self, id: NodeId, name: &N, old: bool, new: bool) {
+        // the names these steps follow are text, so a name with a lone surrogate is none of them
+        let Some(name) = name.as_text() else {
+            return;
+        };
+        if name == "id" {
+            self.refresh_named_id(id);
+        }
+        self.selectedness_attribute_changed(id, name, old, new);
+    }
+
     /// The option, optgroup and select attribute change steps
     /// (<https://html.spec.whatwg.org/#the-option-element:html-element-attribute-change-steps>).
     /// `old` and `new` say whether `name` was there before and is now.
@@ -1033,7 +1103,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             self.arena
                 .node_ref(node_id)
                 .and_then(NodeImpl::get_element_data)
-                .and_then(|data| data.attribute("id"))
+                .and_then(|data| data.attributes().get_dom("id"))
                 .filter(|v| !v.is_empty())
         });
         let (Some(registry), Some(id_value)) = (registry, id_value) else {
@@ -1044,11 +1114,11 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if self
             .named_ids_by_node
             .get(&node_id)
-            .is_some_and(|(r, v)| *r == registry && **v == **id_value)
+            .is_some_and(|(r, v)| *r == registry && **v == *id_value)
         {
             return;
         }
-        let id_value: Arc<str> = Arc::from(id_value.as_str());
+        let id_value = Arc::new(id_value.clone());
         self.unregister_named_id(node_id);
         self.named_id_elements
             .entry(registry)
@@ -1078,7 +1148,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     }
 
     /// The first element in tree order with `id` `name_id`, in the tree below `root`.
-    fn first_named_id_holder(&self, root: NodeId, name_id: &str) -> Option<NodeId> {
+    fn first_named_id_holder(&self, root: NodeId, name_id: &DomString) -> Option<NodeId> {
         if self.has_id_registry(root) {
             let holders = self.named_id_elements.get(&root)?.get(name_id)?;
             if holders.len() <= PAIRWISE_HOLDER_LIMIT {
@@ -1099,7 +1169,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
             };
             let holds = node
                 .get_element_data()
-                .and_then(|data| data.attribute("id"))
+                .and_then(|data| data.attributes().get_dom("id"))
                 .is_some_and(|v| v == name_id);
             if holds {
                 return Some(id);
@@ -1149,8 +1219,167 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         self.changes
     }
 
+    /// How many tree changes the document has had: nodes attached, detached, deleted or
+    /// copied, template contents and shadow roots. A live collection that reads only the tree
+    /// holds while this stays the same.
+    #[must_use]
+    pub fn tree_changes(&self) -> u64 {
+        self.tree_changes
+    }
+
+    /// How many changes the document has had that can change which elements have a class: a
+    /// `class` attribute set or removed, a class added, the quirks mode (classes then compare
+    /// without case).
+    #[must_use]
+    pub fn class_changes(&self) -> u64 {
+        self.class_changes
+    }
+
+    /// How many changes the document has had that set or removed an `id` or `name` attribute:
+    /// with the tree changes, what a collection's supported names (DOM 4.2.10.2) can see.
+    #[must_use]
+    pub fn name_changes(&self) -> u64 {
+        self.name_changes
+    }
+
+    /// Whether some element may have `key` as its `id`, or, an HTML element, as its `name`.
+    /// False means none has: then no collection supports `key` as a name (DOM 4.2.10.2),
+    /// which a collection can tell without looking at its elements.
+    #[must_use]
+    pub fn may_name(&self, key: &str) -> bool {
+        self.element_names_unknown || self.element_names.contains_key(key)
+    }
+
+    /// Adds element `id`'s `id` and HTML `name` values to `element_names`, or takes them out.
+    fn count_element_names(&mut self, id: NodeId, add: bool) {
+        let html = self.namespace(id) == Some(HTML_NAMESPACE);
+        let values = [Some("id"), html.then_some("name")];
+        for attribute in values.into_iter().flatten() {
+            let Some(value) = self.attribute(id, attribute).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let value = value.to_owned();
+            if add {
+                *self.element_names.entry(value).or_default() += 1;
+            } else if let Some(count) = self.element_names.get_mut(&value) {
+                *count -= 1;
+                if *count == 0 {
+                    self.element_names.remove(&value);
+                }
+            }
+        }
+    }
+
     fn changed(&mut self) {
         self.changes = self.changes.wrapping_add(1);
+    }
+
+    fn tree_changed(&mut self) {
+        self.changed();
+        self.tree_changes = self.tree_changes.wrapping_add(1);
+    }
+
+    fn class_changed(&mut self) {
+        self.changed();
+        self.class_changes = self.class_changes.wrapping_add(1);
+    }
+
+    /// A change to attribute `name`: `class` counts towards [`DocumentImpl::class_changes`],
+    /// `id` and `name` towards [`DocumentImpl::name_changes`].
+    fn count_attribute_change<N: AttributeName + ?Sized>(&mut self, name: &N) {
+        match name.as_text() {
+            Some("class") => self.class_changed(),
+            Some("id" | "name") => {
+                self.changed();
+                self.name_changes = self.name_changes.wrapping_add(1);
+            }
+            _ => self.changed(),
+        }
+    }
+
+    /// Marks `id` as held by the host (a hovered or focused node, an element the parser still
+    /// has open), so that freeing a detached tree leaves a tree with `id` in it alone. Pins
+    /// count: each `pin` is undone by one [`DocumentImpl::unpin`].
+    pub fn pin(&mut self, id: NodeId) {
+        *self.pins.entry(id).or_insert(0) += 1;
+    }
+
+    /// Undoes one [`DocumentImpl::pin`] of `id`. A tree that was kept for the pin is freed the
+    /// next time the realm that scripts the document frees what it no longer reaches.
+    pub fn unpin(&mut self, id: NodeId) {
+        if let Some(count) = self.pins.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                self.pins.remove(&id);
+                self.pins_released = self.pins_released.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Whether the host holds `id`: see [`DocumentImpl::pin`].
+    #[must_use]
+    pub fn is_pinned(&self, id: NodeId) -> bool {
+        self.pins.contains_key(&id)
+    }
+
+    /// Deletes the detached tree under `root`, shadow trees and template contents included,
+    /// unless the host pinned a node in it ([`DocumentImpl::pin`]): then it deletes nothing.
+    /// Returns whether it deleted the tree; false too when `root` is no detached root, or is a
+    /// document (an inert one stays: its document and the template contents it owns name it).
+    ///
+    /// One pass over the tree: the whole tree goes, so no node is taken out of a child list or
+    /// a select's list of options one at a time, as [`DocumentImpl::delete_node_by_id`] does.
+    pub fn free_tree(&mut self, root: NodeId) -> bool {
+        let detached = self.arena.node_ref(root).is_some_and(|node| node.parent_id().is_none())
+            && self.fragment_host(root).is_none()
+            && !self.is_document(root);
+        if !detached {
+            return false;
+        }
+        let mut nodes = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            nodes.push(node);
+            if let Some(node) = self.arena.node_ref(node) {
+                stack.extend(node.children.iter().copied());
+            }
+            stack.extend(self.shadow_root(node));
+            stack.extend(self.fragment_contents(node));
+        }
+        if nodes.iter().any(|&node| self.is_pinned(node)) {
+            return false;
+        }
+        self.changed();
+        for &node in &nodes {
+            // a shadow root's registry goes with its last id
+            self.unregister_named_id(node);
+            self.selectedness.remove(node);
+            self.selectedness.forget_select(node);
+            self.owners.remove(&node);
+        }
+        for node in nodes {
+            self.arena.delete_node(node);
+        }
+        true
+    }
+
+    /// How many nodes stopped being pinned: equal counts mean no tree kept for a pin can have
+    /// become free in between.
+    #[must_use]
+    pub fn pins_released(&self) -> u64 {
+        self.pins_released
+    }
+
+    /// Lets the realm that holds `token` run scripts on this document, unless another realm
+    /// does: one realm per document, so the realm that frees a tree nothing reaches knows of
+    /// every wrapper there is. A realm's claim ends when it drops its token. Returns whether
+    /// the claim was taken.
+    pub fn claim_scripting(&mut self, token: &Arc<()>) -> bool {
+        if self.scripting.as_ref().is_some_and(|held| held.strong_count() > 0) {
+            return false;
+        }
+        self.scripting = Some(Arc::downgrade(token));
+        true
     }
 
     /// Fetch a node reference by id (internal - not in the Document trait)
@@ -1161,6 +1390,10 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     /// Counts as a change: the caller may change anything about the node.
     pub fn node_by_id_mut(&mut self, node_id: NodeId) -> Option<&mut NodeImpl> {
         self.changed();
+        self.tree_changes = self.tree_changes.wrapping_add(1);
+        self.class_changes = self.class_changes.wrapping_add(1);
+        self.name_changes = self.name_changes.wrapping_add(1);
+        self.element_names_unknown = true;
         self.arena.node_ref_mut(node_id)
     }
 
@@ -1182,6 +1415,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         }
         // Not in the document tree yet, so its `id` is registered by `attach_node`.
         self.arena.register_node_with_node_id(node, node_id);
+        self.count_element_names(node_id, true);
         if selectedness::is_html::<C>(self, node_id, "option") {
             let selected = self.attribute(node_id, "selected").is_some();
             self.selectedness.add(node_id, selected);
@@ -1205,7 +1439,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         parent_id: NodeId,
         position: Option<usize>,
     ) -> Result<(), AttachError> {
-        self.changed();
+        self.tree_changed();
         // Checked before anything moves: a missing node would otherwise be pushed into the
         // parent's children first and only then be found missing.
         if self.arena.node_ref(node_id).is_none() || self.arena.node_ref(parent_id).is_none() {
@@ -1381,7 +1615,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
     }
 
     pub fn detach_node(&mut self, node_id: NodeId) {
-        self.changed();
+        self.tree_changed();
         let Some(parent) = self.node_by_id(node_id).map(NodeImpl::parent_id) else {
             return;
         };
@@ -1423,7 +1657,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         if node_id != NodeId::root() && self.is_document(node_id) {
             self.forget_document(node_id);
         }
-        self.changed();
+        self.tree_changed();
         // The host and its shadow root each name the other, so deleting either clears the link
         // the other way round. Done here and not in `Document::remove` because this inherent
         // method is public.
@@ -1481,6 +1715,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         // The node and everything below it leave the document tree, so `getElementById` must
         // stop finding them. The arena only drops this one slot.
         self.refresh_named_ids(node_id, None);
+        self.count_element_names(node_id, false);
         let children = self.children(node_id).to_vec();
         self.orphan_children(node_id);
         self.arena.delete_node(node_id);
@@ -1569,10 +1804,10 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 let _ = writeln!(f, r#"{buffer}<!DOCTYPE {name} "{pub_identifier}" "{sys_identifier}">"#);
             }
             NodeDataTypeInternal::Text(data) => {
-                let _ = writeln!(f, r#"{buffer}"{}""#, data.value);
+                let _ = writeln!(f, r#"{buffer}"{}""#, data.value());
             }
             NodeDataTypeInternal::Comment(CommentData { value, .. }) => {
-                let _ = writeln!(f, "{buffer}<!-- {value} -->");
+                let _ = writeln!(f, "{buffer}<!-- {} -->", value.lossy());
             }
             NodeDataTypeInternal::Element(element) => {
                 let _ = write!(f, "{}<{}", buffer, element.name);
@@ -2018,6 +2253,30 @@ mod tests {
         assert!(ix.is_hovered(root));
     }
 
+    #[test]
+    fn a_hovered_node_out_of_the_document_is_not_hovered() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let div = element(&mut doc, "div", root);
+        let wrapper = element(&mut doc, "div", div);
+        let leaf = element(&mut doc, "span", wrapper);
+        let state = InteractionState {
+            hover_leaf: Some(leaf),
+            ..Default::default()
+        };
+
+        doc.detach_node(wrapper);
+        let ix = snapshot(&doc, &state);
+        for id in [leaf, wrapper, div, root] {
+            assert!(!ix.is_hovered(id), "{id:?}");
+        }
+
+        // the state keeps the leaf, so it is hovered again once it is back
+        doc.attach_node(wrapper, div, None).unwrap();
+        let ix = snapshot(&doc, &state);
+        assert!(ix.is_hovered(leaf) && ix.is_hovered(div));
+    }
+
     /// html > select > (a, b, c), with `b` picked.
     fn picked_option(doc: &mut DocumentImpl<Config>) -> (NodeId, NodeId, NodeId, InteractionState) {
         let root = doc.root();
@@ -2203,6 +2462,44 @@ mod tests {
             assert_eq!(ix.selected_option::<Config>(&doc, select), Some(option), "{namespace}");
             assert!(!ix.is_checked::<Config>(&doc, foreign), "{namespace}");
         }
+    }
+
+    /// The id index and selectedness follow `id` and `selected`, given as text or as a
+    /// `DomString`; a name with a lone surrogate after them is another attribute.
+    #[test]
+    fn a_name_with_a_lone_surrogate_is_not_id_or_selected() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let select = element(&mut doc, "select", root);
+        let a = element(&mut doc, "option", select);
+        let b = element(&mut doc, "option", select);
+        let id_lone = DomString::from_utf16(&[0x69, 0x64, 0xD800]);
+        let selected_lone = DomString::from_utf16(&[0x73, 0x65, 0x6C, 0x65, 0x63, 0x74, 0x65, 0x64, 0xD800]);
+
+        doc.set_attribute(b, "id", "x");
+        doc.set_attribute(b, &id_lone, "y");
+        assert_eq!(doc.node_by_named_id("x"), Some(b));
+        assert_eq!(doc.node_by_named_id("y"), None);
+        doc.remove_attribute(b, &id_lone);
+        assert_eq!(doc.node_by_named_id("x"), Some(b));
+        doc.set_attribute(b, &DomString::from("id"), "z");
+        assert_eq!(doc.node_by_named_id("x"), None);
+        assert_eq!(doc.node_by_named_id("z"), Some(b));
+        doc.remove_attribute(b, &DomString::from("id"));
+        assert_eq!(doc.node_by_named_id("z"), None);
+
+        let selected = |doc: &DocumentImpl<Config>| {
+            snapshot(doc, &InteractionState::default()).selected_option::<Config>(doc, select)
+        };
+        assert_eq!(selected(&doc), Some(a));
+        doc.set_attribute(b, &selected_lone, "");
+        assert!(!doc.is_option_selected(b));
+        assert_eq!(selected(&doc), Some(a));
+        doc.set_attribute(b, &DomString::from("selected"), "");
+        assert!(doc.is_option_selected(b));
+        assert_eq!(selected(&doc), Some(b));
+        doc.remove_attribute(b, &DomString::from("selected"));
+        assert!(!doc.is_option_selected(b));
     }
 
     #[test]
@@ -2643,6 +2940,35 @@ mod tests {
     }
 
     #[test]
+    fn an_id_with_a_lone_surrogate_is_found_by_its_code_units() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let lone = DomString::from_utf16(&[0x69, 0xD800]);
+        let replaced = DomString::from("i\u{FFFD}");
+        let div = element_with_id(&mut doc, "div", root, None);
+        let p = element_with_id(&mut doc, "p", root, Some("i\u{FFFD}"));
+
+        doc.set_attribute(div, "id", lone.clone());
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), Some(div));
+        assert_eq!(doc.node_by_dom_id_in(root, &replaced), Some(p), "U+FFFD is its own id");
+        assert_eq!(doc.node_by_named_id("i\u{FFFD}"), Some(p));
+
+        doc.set_attribute(div, "id", "plain");
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), None, "a renamed id stops resolving");
+
+        // past the pairwise limit the lookup walks the tree, comparing code units there too
+        let holders: Vec<NodeId> = (0..=PAIRWISE_HOLDER_LIMIT)
+            .map(|_| {
+                let e = element_with_id(&mut doc, "span", root, None);
+                doc.set_attribute(e, "id", lone.clone());
+                e
+            })
+            .collect();
+        assert_eq!(doc.node_by_dom_id_in(root, &lone), Some(holders[0]));
+        assert_eq!(doc.node_by_dom_id_in(root, &replaced), Some(p));
+    }
+
+    #[test]
     fn set_and_remove_attribute_keep_the_named_ids_current() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let root = doc.root();
@@ -2842,7 +3168,7 @@ mod tests {
             let mut v: Vec<_> = doc
                 .named_ids_by_node
                 .iter()
-                .map(|(n, (r, id))| (n.as_usize(), r.as_usize(), id.to_string()))
+                .map(|(n, (r, id))| (n.as_usize(), r.as_usize(), id.lossy().to_owned()))
                 .collect();
             v.sort();
             v
@@ -3196,12 +3522,17 @@ mod tests {
             if attrs.is_empty() || attrs.len() > 3 {
                 continue;
             }
-            let strings: usize = attrs.iter().map(|(n, v)| n.capacity() + v.capacity()).sum();
+            let mut strings = Walk::new();
+            for (name, value) in attrs.iter_dom() {
+                name.heap_size(&mut strings);
+                value.heap_size(&mut strings);
+            }
+            let strings = strings.owned();
             let mut walk = Walk::new();
             attrs.heap_size(&mut walk);
             lists.push((attrs.len(), walk.owned() - strings));
         }
-        let entry = size_of::<(String, String)>();
+        let entry = size_of::<(DomString, DomString)>();
         assert_eq!(lists, [(1, entry), (2, 2 * entry), (3, 3 * entry), (1, entry)]);
     }
 
@@ -3220,6 +3551,50 @@ mod tests {
         doc.set_comment_value(text, "not a comment");
         assert_eq!(doc.text_value(text), Some("text"));
         assert_eq!(doc.comment_value(text), None);
+    }
+
+    #[test]
+    fn character_data_and_attribute_values_keep_lone_surrogates() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let lone = DomString::from_utf16(&[0x61, 0xD800]);
+        let text = doc.create_text(lone.clone(), Location::default());
+        let comment = doc.create_comment(lone.clone(), Location::default());
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        for node in [text, comment, p] {
+            doc.attach_node(node, root, None).unwrap();
+        }
+        doc.set_attribute(p, "class", lone.clone());
+
+        assert_eq!(doc.text_data(text), Some(&lone));
+        assert_eq!(doc.text_value(text), Some("a\u{fffd}"));
+        assert_eq!(doc.comment_data(comment), Some(&lone));
+        assert_eq!(doc.comment_value(comment), Some("a\u{fffd}"));
+        assert_eq!(doc.attributes(p).and_then(|a| a.get_dom("class")), Some(&lone));
+        assert_eq!(doc.attribute(p, "class"), Some("a\u{fffd}"));
+        let classes: Vec<&str> = doc
+            .arena
+            .node_ref(p)
+            .unwrap()
+            .get_element_data()
+            .unwrap()
+            .classlist()
+            .iter()
+            .collect();
+        assert_eq!(classes, ["a\u{fffd}"]);
+
+        assert!(doc.append_text_value(text, "b"));
+        assert_eq!(
+            doc.text_data(text).map(DomString::to_utf16),
+            Some(vec![0x61, 0xD800, 0x62])
+        );
+        let low = DomString::from_utf16(&[0xDC00]);
+        doc.set_text_value(text, low.clone());
+        doc.set_comment_value(comment, low.clone());
+        assert_eq!(doc.text_data(text), Some(&low));
+        assert_eq!(doc.comment_data(comment), Some(&low));
+        assert_eq!(doc.text_data(comment), None);
+        assert_eq!(doc.comment_data(text), None);
     }
 
     #[test]
@@ -3271,6 +3646,185 @@ mod tests {
             before,
             "making a node or changing text is no tree change"
         );
+    }
+
+    #[test]
+    fn a_change_counts_as_tree_or_class_only_when_it_is_one() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        let counts = |doc: &DocumentImpl<Config>| (doc.tree_changes(), doc.class_changes());
+        let mut last = counts(&doc);
+        let mut step = |doc: &DocumentImpl<Config>, tree: bool, class: bool, what: &str| {
+            let now = counts(doc);
+            assert_eq!(now.0 != last.0, tree, "{what}: tree");
+            assert_eq!(now.1 != last.1, class, "{what}: class");
+            last = now;
+        };
+        doc.attach_node(p, root, None).unwrap();
+        step(&doc, true, false, "attach");
+        doc.set_attribute(p, "data-x", "1");
+        step(&doc, false, false, "other attribute");
+        doc.remove_attribute(p, "data-x");
+        step(&doc, false, false, "remove other attribute");
+        doc.set_attribute(p, "id", "a");
+        step(&doc, false, false, "id");
+        doc.set_attribute(p, "class", "a");
+        step(&doc, false, true, "class");
+        doc.add_class(p, "b");
+        step(&doc, false, true, "add class");
+        doc.remove_attribute(p, "class");
+        step(&doc, false, true, "remove class");
+        doc.set_quirks_mode(QuirksMode::Quirks);
+        step(&doc, false, true, "quirks mode");
+        doc.clone_node(p);
+        step(&doc, true, false, "clone");
+        doc.detach_node(p);
+        step(&doc, true, false, "detach");
+        doc.relocate_node(p, root);
+        step(&doc, true, false, "relocate");
+        doc.node_by_id_mut(p);
+        step(&doc, true, true, "node by id mut");
+        let template = doc.create_element("template", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        Document::set_template_contents(&mut doc, template, template);
+        step(&doc, true, false, "template contents");
+        doc.attach_shadow_root(p, ShadowRootInit::new(ShadowRootMode::Open), Location::default())
+            .expect("a p takes a shadow root");
+        step(&doc, true, false, "shadow root");
+        let text = doc.create_text("t", Location::default());
+        doc.set_text_value(text, "u");
+        step(&doc, false, false, "new text");
+        doc.delete_node_by_id(text);
+        step(&doc, true, false, "delete");
+    }
+
+    #[test]
+    fn pins_count() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let text = doc.create_text("t", Location::default());
+        assert!(!doc.is_pinned(text));
+        doc.pin(text);
+        doc.pin(text);
+        doc.unpin(text);
+        assert!(doc.is_pinned(text), "one unpin undid two pins");
+        let released = doc.pins_released();
+        doc.unpin(text);
+        assert!(!doc.is_pinned(text));
+        assert_eq!(doc.pins_released(), released + 1);
+        // an unpin without a pin does nothing
+        doc.unpin(text);
+        assert_eq!(doc.pins_released(), released + 1);
+        doc.pin(text);
+        assert!(doc.is_pinned(text));
+    }
+
+    #[test]
+    fn free_tree_deletes_a_detached_tree_and_what_indexes_it() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let root = doc.root();
+        let element = |doc: &mut DocumentImpl<Config>, name: &str, attribute: Option<(&str, &str)>| {
+            let mut attributes = Attributes::new();
+            if let Some((key, value)) = attribute {
+                attributes.insert(key.to_owned(), value.to_owned());
+            }
+            doc.create_element(name, Some(HTML_NAMESPACE), attributes, Location::default())
+        };
+        let div = element(&mut doc, "div", None);
+        // a select with one option, selected
+        let select = element(&mut doc, "select", None);
+        let option = element(&mut doc, "option", None);
+        doc.attach_node(select, div, None).expect("a select goes in a div");
+        doc.attach_node(option, select, None)
+            .expect("an option goes in a select");
+        // a select whose options are all disabled
+        let empty = element(&mut doc, "select", None);
+        let disabled = element(&mut doc, "option", Some(("disabled", "")));
+        doc.attach_node(empty, div, None).expect("a select goes in a div");
+        doc.attach_node(disabled, empty, None)
+            .expect("an option goes in a select");
+        // an id in a shadow tree, registered under its shadow root
+        let shadow = doc
+            .attach_shadow_root(div, ShadowRootInit::new(ShadowRootMode::Open), Location::default())
+            .expect("a div takes a shadow root");
+        let named = element(&mut doc, "p", Some(("id", "named")));
+        doc.attach_node(named, shadow, None).expect("a p goes in a shadow root");
+        doc.attach_node(div, root, None).expect("a div goes in the document");
+        assert!(!doc.free_tree(div), "an attached tree was freed");
+        assert!(!doc.free_tree(select), "a child was freed as a root");
+
+        doc.detach_node(div);
+        // one more disabled option runs the selectedness setting, which finds none enabled
+        let later = element(&mut doc, "option", Some(("disabled", "")));
+        doc.attach_node(later, empty, None).expect("an option goes in a select");
+        assert!(doc.selectedness.is_selected(option));
+        assert!(doc.selectedness.has_no_enabled(empty));
+        assert!(doc.named_ids_by_node.contains_key(&named));
+        assert!(doc.named_id_elements.contains_key(&shadow));
+        let count = doc.node_count();
+        doc.pin(option);
+        assert!(!doc.free_tree(div), "a tree with a pinned node was freed");
+        assert_eq!(doc.node_count(), count);
+        doc.unpin(option);
+
+        assert!(doc.free_tree(div));
+        assert_eq!(doc.node_count(), count - 8);
+        assert!([div, select, option, empty, disabled, later, shadow, named]
+            .iter()
+            .all(|&node| !doc.contains(node)));
+        assert!(!doc.selectedness.is_option(option) && !doc.selectedness.is_option(disabled));
+        assert!(doc.selectedness.selected_in(select).is_empty());
+        assert!(!doc.selectedness.has_no_enabled(empty));
+        assert!(!doc.named_ids_by_node.contains_key(&named));
+        assert!(!doc.named_id_elements.contains_key(&shadow));
+    }
+
+    #[test]
+    fn free_tree_takes_template_contents_along_and_refuses_a_document() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let inert = doc.template_contents_owner(root);
+        let section = detached_element(&mut doc, "section", None);
+        let tpl = element_with_id(&mut doc, "template", section, None);
+        let contents = doc.template_contents(tpl).unwrap();
+        let inside = element_with_id(&mut doc, "b", contents, None);
+        assert!(!doc.free_tree(root), "the document was freed");
+        assert!(!doc.free_tree(inert), "an inert document was freed");
+        assert!(
+            !doc.free_tree(contents),
+            "template contents were freed without their template"
+        );
+        assert!(doc.contains(inert) && doc.contains(contents));
+
+        assert!(doc.free_tree(section));
+        assert!([section, tpl, contents, inside].iter().all(|&node| !doc.contains(node)));
+        assert!(doc.contains(inert));
+        assert_eq!(doc.template_contents_owner(root), inert);
+    }
+
+    #[test]
+    fn free_tree_forgets_the_documents_of_the_nodes_it_frees() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let inert = doc.template_contents_owner(root);
+        let div = element_with_id(&mut doc, "div", inert, None);
+        let tpl = element_with_id(&mut doc, "template", div, None);
+        let contents = doc.template_contents(tpl).unwrap();
+        doc.detach_node(div);
+        assert_eq!(doc.owners.get(&div), Some(&inert));
+        assert_eq!(doc.owners.get(&contents), Some(&inert));
+
+        assert!(doc.free_tree(div));
+        assert!([div, tpl, contents].iter().all(|node| !doc.owners.contains_key(node)));
+    }
+
+    #[test]
+    fn a_scripting_claim_lasts_while_its_token_lives() {
+        let mut doc: DocumentImpl<Config> = Document::new(DocumentType::HTML, None);
+        let first = Arc::new(());
+        assert!(doc.claim_scripting(&first));
+        assert!(!doc.claim_scripting(&Arc::new(())), "a second claim was taken");
+        drop(first);
+        assert!(doc.claim_scripting(&Arc::new(())), "a claim outlived its token");
     }
 
     #[test]
@@ -3893,5 +4447,69 @@ mod tests {
         assert_eq!(doc.owner_document(tpl), root);
         assert_eq!(doc.owner_document(contents), main_inert);
         assert_eq!(doc.owner_document(p), main_inert);
+    }
+
+    #[test]
+    fn may_name_knows_every_id_and_html_name_in_or_out_of_the_tree() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let mut attributes = Attributes::new();
+        attributes.insert("id".to_string(), "made".to_string());
+        attributes.insert("name".to_string(), "n".to_string());
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), attributes, Location::default());
+        assert!(
+            doc.may_name("made") && doc.may_name("n"),
+            "made with them, not in a tree"
+        );
+        let mut attributes = Attributes::new();
+        attributes.insert("name".to_string(), "svgname".to_string());
+        let svg = doc.create_element("svg", Some(crate::node::SVG_NAMESPACE), attributes, Location::default());
+        assert!(!doc.may_name("svgname"), "a name outside HTML is no name");
+        doc.set_attribute(svg, "id", "s");
+        assert!(doc.may_name("s"));
+        doc.set_attribute(p, "id", "");
+        assert!(
+            !doc.may_name("made") && !doc.may_name(""),
+            "replaced, and empty is none"
+        );
+        doc.set_attribute(p, "id", "s");
+        doc.remove_attribute(svg, "id");
+        assert!(doc.may_name("s"), "the p still has it");
+        let copy = doc.clone_node(p);
+        doc.delete_node_by_id(copy);
+        assert!(doc.may_name("s"), "a copy counts apart from its original");
+        doc.remove_attribute(p, "name");
+        assert!(!doc.may_name("n"));
+        doc.delete_node_by_id(p);
+        assert!(!doc.may_name("s"), "gone with its element");
+        assert!(!doc.may_name("length"));
+        doc.node_by_id_mut(svg);
+        assert!(doc.may_name("length"), "after raw access any name may be there");
+    }
+
+    #[test]
+    fn only_an_id_or_name_write_is_a_name_change() {
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+        let root = doc.root();
+        let p = doc.create_element("p", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+        doc.attach_node(p, root, None).unwrap();
+        let mut last = doc.name_changes();
+        let mut step = |doc: &DocumentImpl<Config>, name: bool, what: &str| {
+            assert_eq!(doc.name_changes() != last, name, "{what}");
+            last = doc.name_changes();
+        };
+        doc.set_attribute(p, "data-x", "1");
+        step(&doc, false, "other attribute");
+        doc.set_attribute(p, "class", "a");
+        step(&doc, false, "class");
+        doc.set_attribute(p, "id", "a");
+        step(&doc, true, "id");
+        doc.set_attribute(p, "name", "n");
+        step(&doc, true, "name");
+        doc.remove_attribute(p, "id");
+        step(&doc, true, "remove id");
+        doc.remove_attribute(p, "name");
+        step(&doc, true, "remove name");
+        doc.node_by_id_mut(p);
+        step(&doc, true, "node by id mut");
     }
 }

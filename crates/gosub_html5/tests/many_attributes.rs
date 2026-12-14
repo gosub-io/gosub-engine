@@ -54,9 +54,6 @@ fn many_attributes_keep_source_order_and_the_first_duplicate() {
     let attributes = doc.attributes(div).expect("attributes");
     assert_eq!(attributes.len(), N);
     for (i, (name, value)) in attributes.iter().enumerate() {
-        assert_eq!(
-            (name.as_str(), value.as_str()),
-            (format!("a{i}").as_str(), i.to_string().as_str())
-        );
+        assert_eq!((name, value), (format!("a{i}").as_str(), i.to_string().as_str()));
     }
 }

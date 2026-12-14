@@ -1,24 +1,25 @@
 //! An element's attributes by name, as the DOM reads and changes them (DOM 4.9): the name
 //! is lower-cased for an HTML element, and a name that cannot be an attribute's is refused.
+//! Names compare by code units, so a lone surrogate a script puts in one is kept.
 //!
 //! The document has no attribute namespaces, so a qualified name is the attribute's name.
 //! Every document here is an HTML document.
 
 use std::borrow::Cow;
 
-use cow_utils::CowUtils;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
-use crate::document::mutation::{MutationError, Probe};
+use crate::document::mutation::MutationError;
 use crate::node::HTML_NAMESPACE;
 
 /// `name` as the element's attribute list holds it: in ASCII lower case for an element in
 /// the HTML namespace.
-fn name_for<'n, C: HasDocument>(doc: &C::Document, element: NodeId, name: &'n str) -> Cow<'n, str> {
-    if doc.namespace(element) == Some(HTML_NAMESPACE) {
-        name.cow_to_ascii_lowercase()
+fn name_for<'n, C: HasDocument>(doc: &C::Document, element: NodeId, name: &'n DomString) -> Cow<'n, DomString> {
+    if doc.namespace(element) == Some(HTML_NAMESPACE) && name.as_wtf8().iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(name.to_ascii_lowercase())
     } else {
         Cow::Borrowed(name)
     }
@@ -29,23 +30,28 @@ pub fn is_valid_attribute_local_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '\0' | '/' | '=' | '>'))
 }
 
-fn check_name(name: &str) -> Result<(), MutationError> {
-    if is_valid_attribute_local_name(name) {
+fn check_name(name: &DomString) -> Result<(), MutationError> {
+    // a lone surrogate is none of the code points refused, and neither is the U+FFFD it reads as
+    if is_valid_attribute_local_name(name.lossy()) {
         Ok(())
     } else {
         Err(MutationError::InvalidCharacter("not a valid attribute name"))
     }
 }
 
-/// "getAttribute": the value of `element`'s attribute `name`.
-pub fn get_attribute<'d, C: HasDocument>(doc: &'d C::Document, element: NodeId, name: &str) -> Option<&'d str> {
-    doc.attribute(element, &name_for::<C>(doc, element, name))
+/// "getAttribute": the value of `element`'s attribute `name`, lone surrogates kept.
+pub fn get_attribute<'d, C: HasDocument>(
+    doc: &'d C::Document,
+    element: NodeId,
+    name: &DomString,
+) -> Option<&'d DomString> {
+    doc.attributes(element)?.get_dom(&*name_for::<C>(doc, element, name))
 }
 
-/// The names of `element`'s attributes, in their order.
-pub fn attribute_names<C: HasDocument>(doc: &C::Document, element: NodeId) -> Vec<String> {
+/// The names of `element`'s attributes, in their order, lone surrogates kept.
+pub fn attribute_names<C: HasDocument>(doc: &C::Document, element: NodeId) -> Vec<DomString> {
     doc.attributes(element)
-        .map(|attributes| attributes.iter().map(|(name, _)| name.clone()).collect())
+        .map(|attributes| attributes.iter_dom().map(|(name, _)| name.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -53,19 +59,19 @@ pub fn attribute_names<C: HasDocument>(doc: &C::Document, element: NodeId) -> Ve
 pub fn set_attribute<C: HasDocument>(
     doc: &mut C::Document,
     element: NodeId,
-    name: &str,
-    value: &str,
+    name: &DomString,
+    value: impl Into<DomString>,
 ) -> Result<(), MutationError> {
     check_name(name)?;
     let name = name_for::<C>(doc, element, name);
-    doc.set_attribute(element, &name, value);
+    doc.set_attribute(element, &*name, value);
     Ok(())
 }
 
 /// "removeAttribute". Nothing happens when there is no such attribute.
-pub fn remove_attribute<C: HasDocument>(doc: &mut C::Document, element: NodeId, name: &str) {
+pub fn remove_attribute<C: HasDocument>(doc: &mut C::Document, element: NodeId, name: &DomString) {
     let name = name_for::<C>(doc, element, name);
-    doc.remove_attribute(element, &name);
+    doc.remove_attribute(element, &*name);
 }
 
 /// "toggleAttribute": adds `name` with an empty value or removes it, unless `force` says which
@@ -73,26 +79,21 @@ pub fn remove_attribute<C: HasDocument>(doc: &mut C::Document, element: NodeId, 
 pub fn toggle_attribute<C: HasDocument>(
     doc: &mut C::Document,
     element: NodeId,
-    name: Probe<'_>,
+    name: &DomString,
     force: Option<bool>,
 ) -> Result<bool, MutationError> {
-    check_name(name.checked())?;
-    let stored = name_for::<C>(doc, element, name.checked());
-    let present = match name {
-        Probe::Text(_) => doc.attribute(element, &stored).is_some(),
-        Probe::NotText { .. } => false,
-    };
+    check_name(name)?;
+    let name = name_for::<C>(doc, element, name);
+    let present = doc
+        .attributes(element)
+        .is_some_and(|attributes| attributes.contains_key(&*name));
     match (present, force) {
         (false, None | Some(true)) => {
-            // a name that is not text is added as its lossy text; an attribute held under
-            // that text is another attribute and keeps its value
-            if doc.attribute(element, &stored).is_none() {
-                doc.set_attribute(element, &stored, "");
-            }
+            doc.set_attribute(element, &*name, "");
             Ok(true)
         }
         (true, None | Some(false)) => {
-            doc.remove_attribute(element, &stored);
+            doc.remove_attribute(element, &*name);
             Ok(false)
         }
         (present, _) => Ok(present),
@@ -135,14 +136,17 @@ mod tests {
         let html = element(&mut doc, HTML_NAMESPACE);
         let svg = element(&mut doc, SVG_NAMESPACE);
         for id in [html, svg] {
-            assert_eq!(set_attribute::<Config>(&mut doc, id, "viewBox", "1"), Ok(()));
+            assert_eq!(set_attribute::<Config>(&mut doc, id, &"viewBox".into(), "1"), Ok(()));
         }
         assert_eq!(attribute_names::<Config>(&doc, html), ["viewbox"]);
         assert_eq!(attribute_names::<Config>(&doc, svg), ["viewBox"]);
-        assert_eq!(get_attribute::<Config>(&doc, html, "VIEWBOX"), Some("1"));
-        assert_eq!(get_attribute::<Config>(&doc, svg, "viewbox"), None);
+        assert_eq!(
+            get_attribute::<Config>(&doc, html, &"VIEWBOX".into()).map(DomString::lossy),
+            Some("1")
+        );
+        assert_eq!(get_attribute::<Config>(&doc, svg, &"viewbox".into()), None);
 
-        remove_attribute::<Config>(&mut doc, html, "ViewBox");
+        remove_attribute::<Config>(&mut doc, html, &"ViewBox".into());
         assert!(attribute_names::<Config>(&doc, html).is_empty());
     }
 
@@ -151,10 +155,13 @@ mod tests {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let e = element(&mut doc, HTML_NAMESPACE);
         for (name, value) in [("a", "1"), ("b", "2"), ("a", "3"), ("c", "4")] {
-            assert_eq!(set_attribute::<Config>(&mut doc, e, name, value), Ok(()));
+            assert_eq!(set_attribute::<Config>(&mut doc, e, &name.into(), value), Ok(()));
         }
         assert_eq!(attribute_names::<Config>(&doc, e), ["a", "b", "c"]);
-        assert_eq!(get_attribute::<Config>(&doc, e, "a"), Some("3"));
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, &"a".into()).map(DomString::lossy),
+            Some("3")
+        );
     }
 
     #[test]
@@ -164,19 +171,23 @@ mod tests {
         let refused = MutationError::InvalidCharacter("not a valid attribute name");
         for name in ["", "a b", "a\tb", "a/b", "a=b", "a>b", "a\0b"] {
             assert_eq!(
-                set_attribute::<Config>(&mut doc, e, name, "v"),
+                set_attribute::<Config>(&mut doc, e, &name.into(), "v"),
                 Err(refused),
                 "{name:?}"
             );
             assert_eq!(
-                toggle_attribute::<Config>(&mut doc, e, Probe::Text(name), None),
+                toggle_attribute::<Config>(&mut doc, e, &name.into(), None),
                 Err(refused),
                 "{name:?}"
             );
         }
         assert!(attribute_names::<Config>(&doc, e).is_empty());
         for name in ["1", "-", "a\u{b}b", "\u{e9}", "a\"b", "data-x"] {
-            assert_eq!(set_attribute::<Config>(&mut doc, e, name, "v"), Ok(()), "{name:?}");
+            assert_eq!(
+                set_attribute::<Config>(&mut doc, e, &name.into(), "v"),
+                Ok(()),
+                "{name:?}"
+            );
         }
     }
 
@@ -185,62 +196,84 @@ mod tests {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let e = element(&mut doc, HTML_NAMESPACE);
         assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), Some(false)),
+            toggle_attribute::<Config>(&mut doc, e, &"hidden".into(), Some(false)),
             Ok(false)
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), None);
+        assert_eq!(get_attribute::<Config>(&doc, e, &"hidden".into()), None);
         assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("Hidden"), None),
-            Ok(true)
-        );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), Some(""));
-        assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), Some(true)),
-            Ok(true)
-        );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), Some(""));
-        assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), None),
-            Ok(false)
-        );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), None);
-        assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), Some(true)),
+            toggle_attribute::<Config>(&mut doc, e, &"Hidden".into(), None),
             Ok(true)
         );
         assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, Probe::Text("hidden"), Some(false)),
+            get_attribute::<Config>(&doc, e, &"hidden".into()).map(DomString::lossy),
+            Some("")
+        );
+        assert_eq!(
+            toggle_attribute::<Config>(&mut doc, e, &"hidden".into(), Some(true)),
+            Ok(true)
+        );
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, &"hidden".into()).map(DomString::lossy),
+            Some("")
+        );
+        assert_eq!(
+            toggle_attribute::<Config>(&mut doc, e, &"hidden".into(), None),
             Ok(false)
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "hidden"), None);
+        assert_eq!(get_attribute::<Config>(&doc, e, &"hidden".into()), None);
+        assert_eq!(
+            toggle_attribute::<Config>(&mut doc, e, &"hidden".into(), Some(true)),
+            Ok(true)
+        );
+        assert_eq!(
+            toggle_attribute::<Config>(&mut doc, e, &"hidden".into(), Some(false)),
+            Ok(false)
+        );
+        assert_eq!(get_attribute::<Config>(&doc, e, &"hidden".into()), None);
     }
 
     #[test]
     fn an_id_set_or_removed_is_found_or_not_by_id() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let e = element(&mut doc, HTML_NAMESPACE);
-        assert_eq!(set_attribute::<Config>(&mut doc, e, "ID", "x"), Ok(()));
+        assert_eq!(set_attribute::<Config>(&mut doc, e, &"ID".into(), "x"), Ok(()));
         assert_eq!(doc.node_by_named_id("x"), Some(e));
-        assert_eq!(set_attribute::<Config>(&mut doc, e, "id", "y"), Ok(()));
+        assert_eq!(set_attribute::<Config>(&mut doc, e, &"id".into(), "y"), Ok(()));
         assert_eq!(doc.node_by_named_id("x"), None);
         assert_eq!(doc.node_by_named_id("y"), Some(e));
-        remove_attribute::<Config>(&mut doc, e, "id");
+        remove_attribute::<Config>(&mut doc, e, &"id".into());
         assert_eq!(doc.node_by_named_id("y"), None);
     }
 
     #[test]
-    fn toggling_a_name_that_is_not_text_never_removes_a_held_one() {
+    fn a_name_with_a_lone_surrogate_is_its_own_attribute() {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
         let e = element(&mut doc, HTML_NAMESPACE);
-        assert_eq!(set_attribute::<Config>(&mut doc, e, "data-\u{fffd}", "v"), Ok(()));
-        let unpaired = Probe::NotText { lossy: "data-\u{fffd}" };
+        let lone = DomString::from_utf16(&[0x64, 0xD800]);
+        let upper = DomString::from_utf16(&[0x44, 0xD800]);
         assert_eq!(
-            toggle_attribute::<Config>(&mut doc, e, unpaired, Some(false)),
-            Ok(false)
+            set_attribute::<Config>(&mut doc, e, &"d\u{fffd}".into(), "text"),
+            Ok(())
         );
-        assert_eq!(get_attribute::<Config>(&doc, e, "data-\u{fffd}"), Some("v"));
-        assert_eq!(toggle_attribute::<Config>(&mut doc, e, unpaired, None), Ok(true));
-        assert_eq!(attribute_names::<Config>(&doc, e), ["data-\u{fffd}"]);
-        assert_eq!(get_attribute::<Config>(&doc, e, "data-\u{fffd}"), Some("v"));
+        assert_eq!(set_attribute::<Config>(&mut doc, e, &upper, "lone"), Ok(()));
+        assert_eq!(
+            attribute_names::<Config>(&doc, e),
+            [DomString::from("d\u{fffd}"), lone.clone()]
+        );
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, &lone).map(DomString::lossy),
+            Some("lone")
+        );
+        assert_eq!(
+            get_attribute::<Config>(&doc, e, &"d\u{fffd}".into()).map(DomString::lossy),
+            Some("text")
+        );
+
+        assert_eq!(toggle_attribute::<Config>(&mut doc, e, &upper, None), Ok(false));
+        assert_eq!(get_attribute::<Config>(&doc, e, &lone), None);
+        assert_eq!(toggle_attribute::<Config>(&mut doc, e, &lone, None), Ok(true));
+        assert_eq!(get_attribute::<Config>(&doc, e, &lone).map(DomString::lossy), Some(""));
+        remove_attribute::<Config>(&mut doc, e, &lone);
+        assert_eq!(attribute_names::<Config>(&doc, e), [DomString::from("d\u{fffd}")]);
     }
 }

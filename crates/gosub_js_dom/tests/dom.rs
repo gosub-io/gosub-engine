@@ -10,17 +10,18 @@ use std::rc::Rc;
 use gosub_css3::system::Css3System;
 use gosub_html5::document::builder::DocumentBuilderImpl;
 use gosub_html5::document::document_impl::DocumentImpl;
-use gosub_html5::document::mutation::{MutationError, Probe};
+use gosub_html5::document::mutation::MutationError;
 use gosub_html5::document::query::Collection;
 use gosub_html5::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
+use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
-use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
+use gosub_js::{Caught, DomString, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
 use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
-use gosub_js_dom::DocHandle;
+use gosub_js_dom::{DocHandle, InteractionHandle};
 use gosub_js_v8::V8;
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::{ByteStream, Encoding, Location};
@@ -90,20 +91,18 @@ fn check(html: &str, scripts: &[&str]) {
     check_doc(parse(html), scripts);
 }
 
-/// Each script is true on a realm with `doc` as its document.
+/// Each script is true on a realm with `doc` as its document. Each runs in an `enter` of its
+/// own, as a task would, so a [`GC`] step has collected before the next script.
 fn check_doc(doc: DocHandle, scripts: &[&str]) {
-    realm().enter(|s| {
+    let mut realm = realm();
+    realm.enter(|s| {
         if s.try_catch(|s| gosub_js_dom::install::<V8>(s, doc)).is_err() {
             panic!("install failed");
         }
-        for script in scripts {
-            match s.try_catch(|s| s.evaluate(script, &origin())) {
-                Ok(value) => assert!(s.to_boolean(value), "{script}"),
-                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
-                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
-            }
-        }
     });
+    for &script in scripts {
+        realm.enter(|s| run(s, script));
+    }
 }
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title></head>\
@@ -182,7 +181,7 @@ fn a_wrapper_outlives_a_collection_while_its_node_lives() {
         PAGE,
         &[
             "document.getElementById('child').mark = 'kept'; true",
-            "gc(); true",
+            GC,
             "document.getElementById('child').mark === 'kept'",
             "document.getElementById('parent').childNodes[1].mark === 'kept'",
         ],
@@ -338,6 +337,24 @@ fn get_element_by_id_finds_the_first_in_tree_order() {
             "document.getElementById('a').localName === 'div'",
             "document.getElementById('b') === null",
             "document.getElementById('\\uD800') === null",
+        ],
+    );
+}
+
+#[test]
+fn get_element_by_id_finds_an_id_with_a_lone_surrogate() {
+    check(
+        "<body><div id=d></div><p id='i\u{fffd}'></p></body>",
+        &[
+            "const d = document.getElementById('d'), p = document.getElementById('i\\ufffd'); \
+             p !== null && (d.id = 'i\\ud800', document.getElementById(d.id) === d)",
+            "document.getElementById('i\\ud800') === d",
+            "document.getElementById('i\\ufffd') === p",
+            "(d.setAttribute('id', '\\udc00'), document.getElementById('\\udc00') === d)",
+            "document.getElementById('i\\ud800') === null",
+            "(d.removeAttribute('id'), document.getElementById('\\udc00') === null)",
+            "(d.id = '\\ud800', d.remove(), document.getElementById('\\ud800') === null)",
+            "(document.body.appendChild(d), document.getElementById('\\ud800') === d)",
         ],
     );
 }
@@ -577,16 +594,16 @@ impl gosub_js_dom::DomTree for Counting {
     fn namespace(&self, id: NodeId) -> Option<&str> {
         self.inner().namespace(id)
     }
-    fn text(&self, id: NodeId) -> Option<&str> {
+    fn text(&self, id: NodeId) -> Option<&DomString> {
         self.inner().text(id)
     }
-    fn comment(&self, id: NodeId) -> Option<&str> {
+    fn comment(&self, id: NodeId) -> Option<&DomString> {
         self.inner().comment(id)
     }
     fn doctype(&self, id: NodeId) -> Option<(&str, &str, &str)> {
         self.inner().doctype(id)
     }
-    fn element_by_id(&self, document: NodeId, id: &str) -> Option<NodeId> {
+    fn element_by_id(&self, document: NodeId, id: &DomString) -> Option<NodeId> {
         self.inner().element_by_id(document, id)
     }
     fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
@@ -601,6 +618,24 @@ impl gosub_js_dom::DomTree for Counting {
     fn has_node(&self, id: NodeId) -> bool {
         Some(id) != self.gone && self.inner().has_node(id)
     }
+    fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().shadow_host(id)
+    }
+    fn shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().shadow_root(id)
+    }
+    fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
+        self.inner().fragment_host(id)
+    }
+    fn free_tree(&mut self, root: NodeId) -> bool {
+        self.inner_mut().free_tree(root)
+    }
+    fn claim_scripting(&mut self, token: &std::sync::Arc<()>) -> bool {
+        self.inner_mut().claim_scripting(token)
+    }
+    fn pins_released(&self) -> u64 {
+        self.inner().pins_released()
+    }
     fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
         self.inner_mut().pre_insert(node, parent, child)
     }
@@ -610,80 +645,134 @@ impl gosub_js_dom::DomTree for Counting {
     fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
         self.inner_mut().pre_remove(child, parent)
     }
-    fn replace_all_with_text(&mut self, parent: NodeId, data: &str) {
+    fn replace_all_with_text(&mut self, parent: NodeId, data: DomString) {
         self.inner_mut().replace_all_with_text(parent, data);
     }
-    fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+    fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]) {
+        self.inner_mut().replace_all(parent, nodes);
+    }
+    fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {
+        self.inner_mut().parse_fragment(context, markup)
+    }
+    fn serialize(&self, id: NodeId) -> String {
+        self.inner().serialize(id)
+    }
+    fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString> {
         self.inner().get_attribute(id, name)
     }
-    fn attribute_names(&self, id: NodeId) -> Vec<String> {
+    fn attribute_names(&self, id: NodeId) -> Vec<DomString> {
         self.inner().attribute_names(id)
     }
     fn has_attributes(&self, id: NodeId) -> bool {
         self.inner().has_attributes(id)
     }
-    fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), MutationError> {
+    fn set_attribute(&mut self, id: NodeId, name: &DomString, value: DomString) -> Result<(), MutationError> {
         self.inner_mut().set_attribute(id, name, value)
     }
-    fn remove_attribute(&mut self, id: NodeId, name: &str) {
+    fn remove_attribute(&mut self, id: NodeId, name: &DomString) {
         self.inner_mut().remove_attribute(id, name);
     }
-    fn toggle_attribute(&mut self, id: NodeId, name: Probe<'_>, force: Option<bool>) -> Result<bool, MutationError> {
+    fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError> {
         self.inner_mut().toggle_attribute(id, name, force)
     }
-    fn query_selector_all(&self, root: NodeId, selectors: &str) -> Result<Vec<NodeId>, MutationError> {
-        self.inner().query_selector_all(root, selectors)
+    fn query_selector_all(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Vec<NodeId>, MutationError> {
+        self.inner().query_selector_all(state, root, selectors)
     }
-    fn query_selector(&self, root: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
-        self.inner().query_selector(root, selectors)
+    fn query_selector(
+        &self,
+        state: &InteractionState,
+        root: NodeId,
+        selectors: &str,
+    ) -> Result<Option<NodeId>, MutationError> {
+        self.inner().query_selector(state, root, selectors)
+    }
+    fn matches(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<bool, MutationError> {
+        self.inner().matches(state, id, selectors)
+    }
+    fn closest(&self, state: &InteractionState, id: NodeId, selectors: &str) -> Result<Option<NodeId>, MutationError> {
+        self.inner().closest(state, id, selectors)
     }
     fn collection(&self, root: NodeId, collection: &Collection) -> Vec<NodeId> {
         self.walks.set(self.walks.get() + 1);
         self.inner().collection(root, collection)
     }
+    fn collection_changes(&self, collection: &Collection) -> (u64, u64) {
+        self.inner().collection_changes(collection)
+    }
+    fn name_changes(&self) -> u64 {
+        self.inner().name_changes()
+    }
+    fn may_name(&self, key: &str) -> bool {
+        self.inner().may_name(key)
+    }
     fn named_item(&self, elements: &[NodeId], key: &str) -> Option<NodeId> {
         self.inner().named_item(elements, key)
     }
-    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<String> {
+    fn supported_names(&self, elements: &[NodeId]) -> Vec<(String, NodeId)> {
+        self.inner().supported_names(elements)
+    }
+    fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
         self.inner().tokens(id, attribute)
     }
     fn changes(&self) -> u64 {
         self.inner().changes()
     }
-    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[&str]) -> Result<(), MutationError> {
+    fn add_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         self.inner_mut().add_tokens(id, attribute, tokens)
     }
-    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[Probe<'_>]) -> Result<(), MutationError> {
+    fn remove_tokens(&mut self, id: NodeId, attribute: &str, tokens: &[DomString]) -> Result<(), MutationError> {
         self.inner_mut().remove_tokens(id, attribute, tokens)
     }
     fn toggle_token(
         &mut self,
         id: NodeId,
         attribute: &str,
-        token: Probe<'_>,
+        token: &DomString,
         force: Option<bool>,
     ) -> Result<bool, MutationError> {
         self.inner_mut().toggle_token(id, attribute, token, force)
     }
-    fn replace_token(&mut self, id: NodeId, attribute: &str, old: Probe<'_>, new: &str) -> Result<bool, MutationError> {
+    fn replace_token(
+        &mut self,
+        id: NodeId,
+        attribute: &str,
+        old: &DomString,
+        new: &DomString,
+    ) -> Result<bool, MutationError> {
         self.inner_mut().replace_token(id, attribute, old, new)
     }
     fn create_html_element(&mut self, document: NodeId, local_name: &str) -> Result<NodeId, MutationError> {
         self.inner_mut().create_html_element(document, local_name)
     }
-    fn create_text(&mut self, document: NodeId, data: &str) -> NodeId {
+    fn create_text(&mut self, document: NodeId, data: DomString) -> NodeId {
         self.inner_mut().create_text(document, data)
     }
-    fn create_comment(&mut self, document: NodeId, data: &str) -> NodeId {
+    fn create_comment(&mut self, document: NodeId, data: DomString) -> NodeId {
         self.inner_mut().create_comment(document, data)
     }
     fn create_document_fragment(&mut self, document: NodeId) -> NodeId {
         self.inner_mut().create_document_fragment(document)
     }
+    fn create_element_ns(
+        &mut self,
+        document: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+    ) -> Result<NodeId, MutationError> {
+        self.inner_mut().create_element_ns(document, namespace, qualified_name)
+    }
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        self.inner().resolve_url(url)
+    }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }
-    fn set_character_data(&mut self, id: NodeId, data: &str) {
+    fn set_character_data(&mut self, id: NodeId, data: DomString) {
         self.inner_mut().set_character_data(id, data);
     }
 }
@@ -703,7 +792,10 @@ fn an_element_sibling_is_found_without_listing_the_siblings() {
         gone: None,
     };
     let root = tree.root();
-    let (Some(a), Some(b)) = (tree.element_by_id(root, "a"), tree.element_by_id(root, "b")) else {
+    let (Some(a), Some(b)) = (
+        tree.element_by_id(root, &"a".into()),
+        tree.element_by_id(root, &"b".into()),
+    ) else {
         panic!("no a or b");
     };
     assert_eq!(tree.next_element_sibling(a), Some(b));
@@ -738,7 +830,7 @@ fn a_node_the_document_does_not_hold_is_not_asked_its_type() {
 fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template>light</div>");
     let doc = doc.borrow();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), &"h".into()) else {
         panic!("no host");
     };
     let Some(shadow) = doc.shadow_root(host) else {
@@ -757,7 +849,7 @@ fn a_node_in_the_shadow_tree_of_a_connected_host_is_connected() {
 fn a_shadow_tree_of_a_detached_host_is_not_connected() {
     let doc = parse_impl("<div id=h><template shadowrootmode=open><span>s</span></template></div>");
     let mut doc = doc.borrow_mut();
-    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), "h") else {
+    let Some(host) = gosub_js_dom::DomTree::element_by_id(&*doc, NodeId::root(), &"h".into()) else {
         panic!("no host");
     };
     doc.detach(host);
@@ -1106,6 +1198,33 @@ fn a_document_the_host_holds_throws_instead_of_panicking() {
         run(s, "document.body.textContent = 'y'");
         assert_eq!(run(s, "document.body.textContent"), "y");
     });
+}
+
+#[test]
+fn a_write_the_host_blocks_frees_nothing_and_the_next_one_frees_all() {
+    let doc = parse_impl("<body></body>");
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+    });
+    let start = doc.borrow().node_count();
+    realm.enter(|s| run(s, "for (let i = 0; i < 100; i++) document.createElement('div'); true"));
+    realm.enter(|s| run(s, GC));
+    let shared = doc.borrow();
+    realm.enter(|s| {
+        run(
+            s,
+            "try { document.body.appendChild(document.createElement('i')); false } \
+             catch (e) { e.message.includes('in use') }",
+        )
+    });
+    drop(shared);
+    realm.enter(|s| run(s, CHANGE));
+    // the divs, which the blocked write could not free, are freed by the next one
+    assert_eq!(doc.borrow().node_count(), start + 1);
 }
 
 #[test]
@@ -1986,20 +2105,98 @@ fn a_bad_token_throws_before_anything_changes() {
 }
 
 #[test]
-fn a_name_or_token_that_is_not_text_matches_nothing_stored() {
+fn an_attribute_name_keeps_its_lone_surrogates() {
+    // a lone surrogate names its own attribute, not the U+FFFD one
     check(
-        "<body><div id=d data-\u{fffd}=v class='\u{fffd} k'></div></body>",
+        "<body><div id=d data-\u{fffd}=v></div><svg id=s></svg></body>",
+        &[
+            "const d = document.getElementById('d'); \
+             d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
+            "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd')",
+            "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
+            "(d.setAttribute('a\\ud800', 'x'), d.getAttribute('a\\ud800') === 'x' && d.hasAttribute('a\\ud800') && !d.hasAttribute('a\\ufffd'))",
+            "const names = d.getAttributeNames(); \
+             names.length === 3 && names[2] === 'a\\ud800'",
+            "(d.setAttribute('A\\ud800', 'y'), d.getAttribute('a\\ud800') === 'y' && d.getAttributeNames().length === 3)",
+            "d.toggleAttribute('b\\udc00') === true && d.getAttribute('b\\udc00') === '' && d.getAttributeNames()[3] === 'b\\udc00'",
+            "d.toggleAttribute('B\\udc00') === false && !d.hasAttribute('b\\udc00')",
+            "(d.removeAttribute('a\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd')",
+            "(d.setAttribute('c\\ud800', '1'), d.cloneNode(false).getAttribute('c\\ud800') === '1')",
+            "const svg = document.getElementById('s'); \
+             (svg.setAttribute('V\\ud800', '1'), svg.getAttributeNames()[1] === 'V\\ud800' && svg.getAttribute('v\\ud800') === null)",
+        ],
+    );
+}
+
+#[test]
+fn an_attribute_value_keeps_its_lone_surrogates() {
+    check(
+        "<body><div id=d></div><svg id=s></svg></body>",
         &[
             "const d = document.getElementById('d'), list = d.classList; \
-             d.getAttribute('data-\\ud800') === null && !d.hasAttribute('data-\\udc00') && d.getAttribute('data-\\ufffd') === 'v'",
-            "!list.contains('\\ud800') && list.contains('\\ufffd')",
+             (d.setAttribute('a', '\\ud800'), d.getAttribute('a') === '\\ud800')",
+            "(d.setAttribute('a', 'x\\udc00y'), d.getAttribute('a') === 'x\\udc00y')",
+            "(d.setAttribute('a', '\\ud83d\\ude00'), d.getAttribute('a') === '\\u{1f600}')",
+            "(d.setAttribute('a', '\\ude00\\ud83d'), d.getAttribute('a') === '\\ude00\\ud83d')",
+            "(d.id = 'i\\ud800', d.id === 'i\\ud800' && d.getAttribute('id') === 'i\\ud800')",
+            "(d.className = '\\ud800', d.className === '\\ud800' && list.value === '\\ud800' && String(list) === '\\ud800')",
+            "(d.classList = 'k\\udfff', d.className === 'k\\udfff')",
+            "(list.value = '\\udbff', d.getAttribute('class') === '\\udbff')",
+            "(d.setAttribute('b', '\\ud800'), d.cloneNode(false).getAttribute('b') === '\\ud800')",
+            "const svg = document.getElementById('s'); \
+             (svg.setAttribute('viewBox', '\\ud800'), svg.getAttribute('viewBox') === '\\ud800')",
+        ],
+    );
+}
+
+#[test]
+fn a_token_keeps_its_lone_surrogates() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             (d.className = '\\ud800 \\ufffd', list.length === 2 && list[0] === '\\ud800' && list.item(1) === '\\ufffd')",
+            "list.contains('\\ud800') && list.contains('\\ufffd') && !list.contains('\\udc00')",
+            "(list.add('b'), d.className === '\\ud800 \\ufffd b')",
+            "(list.remove('zz'), d.getAttribute('class') === '\\ud800 \\ufffd b')",
+            "(list.add('\\udc00'), d.className === '\\ud800 \\ufffd b \\udc00')",
+            "list.toggle('\\udc00') === false && d.className === '\\ud800 \\ufffd b'",
+            "list.toggle('x\\udbff') === true && d.className === '\\ud800 \\ufffd b x\\udbff'",
+            "list.replace('\\ud800', 'y\\udfff') === true && d.className === 'y\\udfff \\ufffd b x\\udbff'",
+            "(list.remove('\\ufffd', 'y\\udfff'), d.className === 'b x\\udbff')",
+        ],
+    );
+    // a lone surrogate is not the U+FFFD token
+    check(
+        "<body><div id=d class='\u{fffd} k'></div></body>",
+        &[
+            "const d = document.getElementById('d'), list = d.classList; \
+             !list.contains('\\ud800') && list.contains('\\ufffd')",
             "(list.remove('\\ud800'), d.className === '\\ufffd k')",
             "list.replace('\\ud800', 'x') === false && d.className === '\\ufffd k'",
-            "(d.removeAttribute('data-\\ud800'), d.getAttributeNames().join() === 'id,data-\\ufffd,class')",
             "list.toggle('\\ud800', false) === false && d.className === '\\ufffd k'",
-            "list.toggle('\\ud800') === true && d.className === '\\ufffd k'",
-            "d.toggleAttribute('data-\\ud800', false) === false && d.getAttribute('data-\\ufffd') === 'v'",
-            "d.toggleAttribute('data-\\ud800') === true && d.getAttributeNames().join() === 'id,data-\\ufffd,class' && d.getAttribute('data-\\ufffd') === 'v'",
+            "list.toggle('\\ud800') === true && d.className === '\\ufffd k \\ud800'",
+            "(list.remove('\\ud800'), d.className === '\\ufffd k')",
+        ],
+    );
+}
+
+#[test]
+fn character_data_keeps_its_lone_surrogates() {
+    check(
+        "<body><p id=p></p></body>",
+        &[
+            "const p = document.getElementById('p'); document.createTextNode('\\ud800').data === '\\ud800'",
+            "const c = document.createComment('\\udc00'); c.data === '\\udc00' && c.nodeValue === '\\udc00'",
+            "(c.textContent = 'a\\ud800', c.data === 'a\\ud800')",
+            "const t = document.createTextNode(''); (t.data = '\\ud800', t.data === '\\ud800' && t.length === 1)",
+            "(t.nodeValue = 'x\\udfff', t.data === 'x\\udfff')",
+            "(t.textContent = '\\udbff', t.textContent === '\\udbff')",
+            "(p.textContent = '\\ud800', p.firstChild.data === '\\ud800' && p.textContent === '\\ud800')",
+            "(p.cloneNode(true).textContent === '\\ud800')",
+            "(p.textContent = '', p.appendChild(document.createTextNode('\\ud83d')), \
+              p.appendChild(document.createTextNode('\\ude00')), p.textContent === '\\u{1f600}')",
+            "(p.appendChild(document.createTextNode('\\ud800')), p.textContent === '\\u{1f600}\\ud800')",
         ],
     );
 }
@@ -2107,6 +2304,96 @@ fn named_item_takes_the_id_then_the_name_of_an_html_element() {
             "document.body.children.namedItem('k').id === 'first'",
             "document.body.children.namedItem('first').id === 'first'",
             "document.body.children.namedItem('k2') === null",
+        ],
+    );
+}
+
+const NAMED_PAGE: &str = "<body><div id=root class=k><p id=a name=n1 class=k></p><p id=b></p>\
+    <svg id=s name=sv></svg><p name=a id=dup class=k></p><p id=length></p><p name=item></p>\
+    <p id=toString></p><p id=42></p><p id='' name=''></p><p id=x\u{FFFD}></p></div></body>";
+
+#[test]
+fn a_collection_has_its_ids_and_html_names_as_properties() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "coll.a === coll.namedItem('a') && coll.a.id === 'a' && coll['a'] === coll.a",
+            "coll.n1.id === 'a' && coll.b.id === 'b' && coll.dup.id === 'dup'",
+            "coll.s.id === 's' && coll.sv === undefined",
+            "coll[''] === undefined && !('' in coll)",
+            "coll['x\\uFFFD'].id === 'x\\uFFFD' && coll['x\\uD800'] === undefined",
+            "coll.nosuch === undefined && !('nosuch' in coll)",
+            "'a' in coll && coll.hasOwnProperty('n1') && Object.hasOwn(coll, 'b')",
+            "document.getElementsByTagName('p').a.id === 'a' && document.getElementsByTagName('p').s === undefined",
+            "document.getElementsByClassName('k').root.id === 'root' && document.getElementsByClassName('k').b === undefined",
+            "document.body.children.root.id === 'root'",
+            "const loose = document.createElement('div'), q = document.createElement('p'); \
+             q.id = 'q'; loose.appendChild(q); loose.children.q === q && loose.children.q === q",
+            "(q.setAttribute('name', 'qn'), q.id = 'q2', loose.children.qn === q && loose.children.q === undefined)",
+        ],
+    );
+}
+
+#[test]
+fn a_collection_member_hides_a_name_and_a_number_stays_an_index() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "coll.length === 10 && coll.namedItem('length').id === 'length'",
+            "Object.getOwnPropertyNames(coll).slice(10).join() === 'a,n1,b,s,dup,42,x\\uFFFD'",
+            "typeof coll.item === 'function' && typeof coll.toString === 'function'",
+            "coll[42] === undefined && coll['42'] === undefined && coll.namedItem('42').id === '42'",
+            "const three = document.createElement('p'); three.id = '3'; \
+             coll[0].parentNode.insertBefore(three, coll[0]); coll['3'] === coll[3] && coll[3].id === 's'",
+            "coll.namedItem('3') === three && coll[0] === three",
+            "Object.getOwnPropertyNames(coll).filter((k) => k === '3').length === 1",
+            "Object.entries(coll).filter(([k]) => k === '3').length === 1 && Object.values(coll).length === coll.length",
+            "(three.remove(), coll.zz = 1, coll.zz === 1)",
+            "(document.getElementById('b').id = 'zz', coll.zz === 1 && coll.namedItem('zz').id === 'zz')",
+        ],
+    );
+}
+
+/// WebIDL asks whether a name is supported before it looks at the prototype chain, so a name
+/// that is not never reaches a proxy there.
+#[test]
+fn a_name_the_collection_does_not_support_does_not_reach_the_prototype_chain() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "Object.setPrototypeOf(coll, new Proxy(HTMLCollection.prototype, { \
+             getOwnPropertyDescriptor() { throw new Error('trap'); }, has() { throw new Error('trap'); } })); true",
+            "Object.getOwnPropertyDescriptor(coll, 'nosuch') === undefined",
+            "!Object.hasOwn(coll, 'nosuch') && delete coll.nosuch",
+            "(() => { try { Object.getOwnPropertyDescriptor(coll, 'a'); } catch (e) { return e.message === 'trap'; } })()",
+        ],
+    );
+}
+
+#[test]
+fn a_named_property_is_read_only_unenumerable_and_live() {
+    check(
+        NAMED_PAGE,
+        &[
+            "const coll = document.getElementById('root').children; true",
+            "const d = Object.getOwnPropertyDescriptor(coll, 'a'); \
+             d.value === coll.a && !d.writable && !d.enumerable && d.configurable",
+            "Object.getOwnPropertyDescriptor(coll, 'length') === undefined",
+            "Object.keys(coll).join() === '0,1,2,3,4,5,6,7,8,9'",
+            "(() => { for (const k in coll) if (k === 'a' || k === 'n1') return false; return true; })()",
+            "Object.getOwnPropertyNames(coll).join() === '0,1,2,3,4,5,6,7,8,9,a,n1,b,s,dup,42,x\\uFFFD'",
+            "(coll.a = 5, coll.a.id === 'a')",
+            "delete coll.a === false && coll.a.id === 'a'",
+            "(() => { 'use strict'; try { coll.a = 5; } catch (e) { return e instanceof TypeError; } })()",
+            "(() => { 'use strict'; try { delete coll.a; } catch (e) { return e instanceof TypeError; } })()",
+            "(() => { try { Object.defineProperty(coll, 'a', { value: 1 }); } catch (e) { return e instanceof TypeError; } })()",
+            "delete coll.nosuch && (Object.defineProperty(coll, 'own', { value: 2 }), coll.own === 2)",
+            "(document.getElementById('a').id = 'renamed', coll.a.id === 'dup' && coll.renamed.id === 'renamed')",
+            "(document.getElementById('root').appendChild(document.createElement('p')).id = 'late', coll.late === coll[10])",
+            "(document.getElementById('dup').remove(), coll.a === undefined && coll.dup === undefined)",
         ],
     );
 }
@@ -2320,6 +2607,129 @@ fn an_index_loop_over_a_live_collection_is_linear() {
     assert_eq!(tree.borrow().walks.get(), 4);
 }
 
+/// Writing an attribute a live collection does not read leaves the elements it keeps, so an
+/// index loop that writes one on each element walks the tree once.
+#[test]
+fn an_index_loop_writing_an_attribute_the_collection_does_not_read_walks_once() {
+    let html = format!("<body>{}</body>", "<p class=c></p>".repeat(50));
+    let loops = [
+        "(() => { const c = document.getElementsByTagName('p'); \
+         for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); \
+         return c[49].getAttribute('data-x') === '49'; })()",
+        "(() => { const c = document.getElementsByClassName('c'); \
+         for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); \
+         return c.length === 50; })()",
+        "(() => { const c = document.getElementsByTagName('p'); \
+         for (let i = 0; i < c.length; i++) c[i].className = 'd' + i; \
+         return c.length === 50; })()",
+        "(() => { const c = document.body.children; \
+         for (let i = 0; i < c.length; i++) c[i].removeAttribute('data-x'); \
+         return c.length === 50; })()",
+    ];
+    for script in loops {
+        let Ok(doc) = Rc::try_unwrap(parse_impl(&html)) else {
+            panic!("document still shared");
+        };
+        let tree = Rc::new(RefCell::new(Counting {
+            doc: doc.into_inner(),
+            lists: std::cell::Cell::new(0),
+            walks: std::cell::Cell::new(0),
+            gone: None,
+        }));
+        check_doc(tree.clone(), &[script]);
+        assert_eq!(tree.borrow().walks.get(), 1, "{script}");
+    }
+}
+
+/// A change a live collection can see still makes it read its elements again.
+#[test]
+fn a_change_the_collection_reads_is_seen() {
+    check(
+        "<body><p id=a class=c></p><p id=b></p></body>",
+        &[
+            "const tags = document.getElementsByTagName('p'); const cs = document.getElementsByClassName('c'); true",
+            "tags.length === 2 && cs.length === 1",
+            "(document.getElementById('b').className = 'c', cs.length === 2 && cs[1].id === 'b')",
+            "(document.getElementById('a').removeAttribute('class'), cs.length === 1 && cs[0].id === 'b')",
+            "(document.getElementById('b').classList.remove('c'), cs.length === 0)",
+            "(document.body.appendChild(document.createElement('p')), tags.length === 3)",
+            "(document.body.firstChild.remove(), tags.length === 2 && tags[0].id === 'b')",
+        ],
+    );
+}
+
+/// A write a collection's names do not read leaves them, so an index loop that writes one
+/// on each step is linear: `c.length` asks first whether `length` is a supported name.
+#[test]
+fn an_index_loop_writing_an_attribute_the_names_do_not_read_is_linear() {
+    let html = format!("<body>{}</body>", "<p id=x name=y class=c></p>".repeat(5000));
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "(() => { const c = document.body.children; \
+             for (let i = 0; i < c.length; i++) c[i].className = 'd' + i; return c.x === c[0]; })()",
+            "(() => { const c = document.getElementsByTagName('p'); \
+             for (let i = 0; i < c.length; i++) c[i].className = 'e' + i; return c.y === c[0]; })()",
+            "(() => { const c = document.getElementsByTagName('p'); \
+             for (let i = 0; i < c.length; i++) c[i].setAttribute('data-x', i); return c.x === c[0]; })()",
+            "(() => { const c = document.body.children; \
+             for (let i = 0; i < c.length; i++) document.body.setAttribute('data-y', i); return c.length === 5000; })()",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+/// After a tree change, or an `id` write anywhere, `c.length` costs no more than the walk
+/// the collection makes anyway: a name no element has is answered by the document.
+#[test]
+fn a_loop_changing_the_tree_or_ids_while_reading_length_is_linear() {
+    let html = format!(
+        "<body><p id=other></p><div id=d>{}</div></body>",
+        "<p id=x></p>".repeat(5000)
+    );
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const d = document.getElementById('d'), other = document.getElementById('other'); true",
+            "(() => { const c = d.children; for (let i = 0; i < c.length; i++) { other.id = 'o' + i; c[i]; } \
+             return c.x === c[0]; })()",
+            "(() => { const c = d.children; for (let i = 0; i < c.length; i++) c[i].id = 'j' + i; \
+             return c.j4999 === c[4999]; })()",
+            "(() => { const c = d.children; while (c.length) c.item(0).remove(); return c.j0 === undefined; })()",
+            "(() => { const c = d.children; for (let i = 0; i < 5000; i++) { d.appendChild(document.createElement('p')); \
+             if (c.length !== i + 1) return false; } return true; })()",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+/// Listing a collection's keys looks each name up once, not once per element.
+#[test]
+fn listing_the_keys_of_a_collection_with_names_is_linear() {
+    let html = format!(
+        "<body>{}</body>",
+        (0..5000)
+            .map(|n| format!("<p id=i{n} name=n{n}></p>"))
+            .collect::<String>()
+    );
+    let started = std::time::Instant::now();
+    check(
+        &html,
+        &[
+            "const c = document.body.children; true",
+            "Object.keys(c).length === 5000",
+            "(() => { let n = 0; for (const k in c) n++; return n; })() === 5003",
+            "Object.getOwnPropertyNames(c).length === 15000",
+        ],
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
 /// An index loop that only reads a token list splits the attribute once, not once per
 /// `length` and `[i]`.
 #[test]
@@ -2338,6 +2748,832 @@ fn an_index_loop_over_a_token_list_is_linear() {
     );
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+const FORM_PAGE: &str = "<!DOCTYPE html><body id=b><form id=f><input id=i><input id=c type=checkbox>\
+    <input id=d type=checkbox checked><select id=s><option id=o1 selected><option id=o2></select>\
+    </form><p id=p></p></body>";
+
+/// Each script is true on a realm with `html` as its document and the state `make` gives
+/// lent to it.
+fn check_lent(html: &str, make: impl FnOnce(&DocumentImpl<Config>) -> InteractionState, scripts: &[&str]) {
+    let doc = parse_impl(html);
+    let state: InteractionHandle = Rc::new(RefCell::new(make(&doc.borrow())));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, state)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        for script in scripts {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+        }
+    });
+}
+
+fn named(doc: &DocumentImpl<Config>, id: &str) -> NodeId {
+    doc.node_by_named_id(id).unwrap_or_else(|| panic!("no #{id}"))
+}
+
+/// The pointer over `#i`, which has focus; `#c` checked and `#d` unchecked by the user, `#o2`
+/// picked.
+fn used(doc: &DocumentImpl<Config>) -> InteractionState {
+    let mut state = InteractionState {
+        hover_leaf: Some(named(doc, "i")),
+        focus: Some(named(doc, "i")),
+        ..InteractionState::default()
+    };
+    state.set_checked(named(doc, "c"), Some(true));
+    state.set_checked(named(doc, "d"), Some(false));
+    state.set_selected(named(doc, "s"), Some(named(doc, "o2")));
+    state
+}
+
+#[test]
+fn query_selector_reads_hover_focus_and_checked_from_the_lent_state() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ' b f i'"),
+            "document.querySelector(':hover') === document.documentElement",
+            "document.querySelector(':focus').id === 'i'",
+            "document.querySelector(':focus-visible') === null",
+            &format!("({IDS})(document.querySelectorAll(':focus-within')) === ' b f i'"),
+            &format!("({IDS})(document.querySelectorAll(':checked')) === 'c o2'"),
+            "document.querySelector(':active') === null",
+            &format!("({IDS})(document.getElementById('f').querySelectorAll(':hover')) === 'i'"),
+            "document.body.querySelector('p:hover') === null",
+        ],
+    );
+    check_lent(
+        FORM_PAGE,
+        |doc| InteractionState {
+            focus_visible: true,
+            ..used(doc)
+        },
+        &["document.querySelector(':focus-visible').id === 'i'"],
+    );
+}
+
+#[test]
+fn without_lent_state_only_the_markup_matches() {
+    check(
+        FORM_PAGE,
+        &[
+            "document.querySelector(':hover, :focus, :focus-within, :focus-visible, :active') === null",
+            &format!("({IDS})(document.querySelectorAll(':checked')) === 'd o1'"),
+            "!document.getElementById('i').matches(':hover')",
+        ],
+    );
+}
+
+#[test]
+fn state_naming_a_node_out_of_the_document_matches_nothing() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const i = document.getElementById('i'); i.remove(); true",
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ''"),
+            "document.querySelector(':focus, :focus-within') === null",
+            // a node out of the document is not shown, so the pointer is not over it
+            "!i.matches(':focus') && !i.matches(':hover')",
+        ],
+    );
+    // the same with the hovered node deep in a removed subtree, and back again
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const form = document.getElementById('f'); const i = document.getElementById('i'); \
+             form.remove(); true",
+            // nothing is hovered until the host hit-tests again
+            &format!("({IDS})(document.querySelectorAll(':hover')) === ''"),
+            "form.querySelector(':hover') === null && form.querySelectorAll(':focus-within').length === 0",
+            "i.closest(':hover') === null && i.closest('form') === form && !form.matches(':hover')",
+            "document.body.appendChild(form); true",
+            "form.querySelector(':hover') === i && i.closest(':hover') === i && form.matches(':hover')",
+        ],
+    );
+}
+
+#[test]
+fn a_second_lend_replaces_the_first() {
+    let doc = parse_impl(FORM_PAGE);
+    let (i, p) = (named(&doc.borrow(), "i"), named(&doc.borrow(), "p"));
+    let first: InteractionHandle = Rc::new(RefCell::new(InteractionState {
+        hover_leaf: Some(i),
+        ..InteractionState::default()
+    }));
+    let second: InteractionHandle = Rc::new(RefCell::new(InteractionState {
+        hover_leaf: Some(p),
+        ..InteractionState::default()
+    }));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        let lent = Rc::clone(&first);
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, lent)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        let hovered = |s: &mut <V8 as Runtime>::Scope<'_>| match s.try_catch(|s| {
+            let value = s.evaluate("String(document.querySelector('body :hover')?.id)", &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(_) => panic!("the query failed"),
+        };
+        assert_eq!(hovered(s), "f");
+        let lent = Rc::clone(&second);
+        if s.try_catch(|s| gosub_js_dom::lend_interaction::<V8>(s, lent)).is_err() {
+            panic!("the second lend failed");
+        }
+        assert_eq!(hovered(s), "p");
+        // the first is no longer read, nor borrowed
+        first.borrow_mut().hover_leaf = None;
+        let held = first.borrow_mut();
+        assert_eq!(hovered(s), "p");
+        drop(held);
+    });
+}
+
+#[test]
+fn the_realm_reads_the_state_as_the_host_has_it_now() {
+    let doc = parse_impl(FORM_PAGE);
+    let state: InteractionHandle = Rc::default();
+    let (i, p) = (named(&doc.borrow(), "i"), named(&doc.borrow(), "p"));
+    realm().enter(|s| {
+        let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+        let lent = Rc::clone(&state);
+        if s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, handle)?;
+            gosub_js_dom::lend_interaction::<V8>(s, lent)
+        })
+        .is_err()
+        {
+            panic!("install failed");
+        }
+        let hovered = |s: &mut <V8 as Runtime>::Scope<'_>| match s.try_catch(|s| {
+            let value = s.evaluate("String(document.querySelector('body :hover')?.id)", &origin())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(_) => panic!("the query failed"),
+        };
+        assert_eq!(hovered(s), "undefined");
+        state.borrow_mut().hover_leaf = Some(i);
+        assert_eq!(hovered(s), "f");
+        state.borrow_mut().hover_leaf = Some(p);
+        assert_eq!(hovered(s), "p");
+
+        // a host holding the state throws rather than panics
+        let held = state.borrow_mut();
+        for script in [
+            "document.querySelector('p')",
+            "document.querySelectorAll('p')",
+            "document.body.matches('p')",
+            "document.body.closest('p')",
+        ] {
+            match s.try_catch(|s| s.evaluate(script, &origin())) {
+                Err(Caught::Exception { message, .. }) => {
+                    assert!(
+                        message.contains("the interaction state is in use by the host"),
+                        "{script}: {message}"
+                    );
+                }
+                _ => panic!("{script} went through with the state held"),
+            }
+        }
+        drop(held);
+    });
+}
+
+#[test]
+fn matches_scopes_to_the_element_and_refuses_invalid_selectors() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const p1 = document.getElementById('p1'); const a = document.getElementById('a'); true",
+            "p1.matches('p.x') && p1.matches('div > p') && !p1.matches('span p')",
+            "a.matches(':scope') && !p1.matches(':scope > p') && !p1.matches(':root')",
+            "document.documentElement.matches(':root') && document.documentElement.matches(':scope')",
+            "p1.matches('P.X') === false && p1.matches('P.x')",
+            &format!("({THROWN})(() => p1.matches('')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p1.matches('p >')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p1.webkitMatchesSelector('[a')) === 'SyntaxError 12'"),
+            "['p', 'div p', ':scope', 'span', ':not(.x)'].every((t) => p1.webkitMatchesSelector(t) === p1.matches(t))",
+            "Element.prototype.matches !== Element.prototype.webkitMatchesSelector",
+            "!('matches' in Document.prototype) && !('closest' in DocumentFragment.prototype)",
+        ],
+    );
+}
+
+#[test]
+fn closest_walks_up_from_the_element_itself() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const p2 = document.getElementById('p2'); true",
+            "p2.closest('p') === p2 && p2.closest('.x') === p2",
+            "p2.closest('span').id === 's1' && p2.closest('div.y').id === 'a'",
+            "p2.closest('html') === document.documentElement",
+            "p2.closest('#p3, svg, table') === null",
+            "p2.closest(':scope') === p2 && p2.closest(':scope *') === null",
+            "p2.closest('div:has(:scope)').id === 'a'",
+            &format!("({THROWN})(() => p2.closest('p,')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p2.closest('')) === 'SyntaxError 12'"),
+        ],
+    );
+}
+
+#[test]
+fn matches_and_closest_work_on_a_detached_element() {
+    check(
+        QUERY_PAGE,
+        &[
+            "const div = document.createElement('div'); div.className = 'out'; \
+             const p = div.appendChild(document.createElement('p')); true",
+            "p.matches('.out > p') && p.matches('div p') && !p.matches('body p')",
+            "p.closest('.out') === div && p.closest('body') === null",
+            "!div.matches(':root') && div.closest(':scope') === div",
+            "const gone = document.getElementById('s1'); gone.remove(); true",
+            "gone.firstChild.closest('span') === gone && gone.firstChild.closest('div') === null",
+            "!gone.firstChild.matches('#a p')",
+        ],
+    );
+}
+
+#[test]
+fn matches_and_closest_read_the_lent_state() {
+    check_lent(
+        FORM_PAGE,
+        used,
+        &[
+            "const i = document.getElementById('i'); true",
+            "i.matches(':hover:focus') && i.webkitMatchesSelector(':focus') && !i.matches(':active')",
+            "i.closest('form:focus-within').id === 'f' && i.closest(':hover') === i",
+            "document.getElementById('c').matches(':checked') && !document.getElementById('d').matches(':checked')",
+            "document.getElementById('o2').closest(':checked').id === 'o2' && document.getElementById('o1').closest(':checked') === null",
+            "document.getElementById('p').closest(':hover') === document.body",
+        ],
+    );
+}
+
+/// Runs each script (each must be true) on a realm with `html` as its document, each in an
+/// `enter` of its own, and gives the document's node count after each.
+fn node_counts(html: &str, scripts: &[&str]) -> Vec<usize> {
+    let doc = parse_impl(html);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+    });
+    let mut counts = Vec::new();
+    for &script in scripts {
+        realm.enter(|s| run(s, script));
+        counts.push(doc.borrow().node_count());
+    }
+    counts
+}
+
+/// A full collection, run as a task when the `enter` ends (see [`node_counts`]), so that it
+/// takes all a script can no longer reach. A `gc()` that runs at once also scans the native
+/// stack for pointers into the cppgc heap, and a stale word there (one a test thread before
+/// left on a reused stack, say) can keep a tree alive now and then.
+const GC: &str = "gc({ type: 'major', execution: 'async' }); true";
+
+/// A change after a collection: frees what the collection left unreachable, and adds one node.
+const CHANGE: &str = "document.body.appendChild(document.createElement('i')); true";
+
+#[test]
+fn elements_a_script_makes_and_drops_are_freed() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "for (let i = 0; i < 2000; i++) document.createElement('div'); true",
+            "for (let i = 0; i < 100; i++) { document.createTextNode('t'); document.createComment('c'); } true",
+            "document.body.removeChild(document.getElementById('p')); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 2000);
+    assert_eq!(counts[2], counts[1] + 200);
+    // the removed p and its text are kept while the script may still hold the p
+    assert_eq!(counts[3], counts[2], "{counts:?}");
+    assert_eq!(counts[5], counts[0] - 2 + 1, "{counts:?}");
+}
+
+#[test]
+fn children_a_fragment_inserts_keep_their_wrappers() {
+    check(
+        "<body></body>",
+        &[
+            "(() => { const f = document.createDocumentFragment(); const p = document.createElement('p'); \
+             p.id = 'q'; p.mark = 7; p.addEventListener('k', () => { globalThis.hit = 1; }); \
+             f.appendChild(p); document.body.appendChild(f); return true; })()",
+            "(() => { const f = document.createDocumentFragment(); const r = document.createElement('p'); \
+             r.id = 'r'; r.mark = 8; f.appendChild(r); document.body.insertBefore(f, document.body.firstChild); \
+             const g = document.createDocumentFragment(); const t = document.createElement('p'); \
+             t.id = 't'; t.mark = 9; g.appendChild(t); document.body.replaceChild(g, document.getElementById('r')); \
+             return true; })()",
+            GC,
+            CHANGE,
+            "document.getElementById('q').mark === 7 && document.getElementById('t').mark === 9",
+            "(document.getElementById('q').dispatchEvent(new Event('k')), globalThis.hit === 1)",
+        ],
+    );
+}
+
+#[test]
+fn text_content_in_a_loop_frees_the_children_it_replaces() {
+    // the old text nodes never had a wrapper: freed at once, no collection needed
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "const p = document.getElementById('p'); for (let i = 0; i < 1000; i++) p.textContent = 'x' + i; true",
+        ],
+    );
+    assert_eq!(counts[1], counts[0], "{counts:?}");
+
+    // the old text nodes had a wrapper: freed once it is collected
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "const p = document.getElementById('p'); \
+             for (let i = 0; i < 500; i++) { p.firstChild.mark = i; p.textContent = 'x' + i } true",
+            GC,
+            CHANGE,
+            "p.textContent === 'x499'",
+        ],
+    );
+    // the first text node and the 499 made by the loop, each marked before it was replaced
+    assert_eq!(counts[1], counts[0] + 500);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+#[test]
+fn copies_a_script_drops_are_freed() {
+    let counts = node_counts(
+        "<body><div id=d><p>a<b>b</b></p><!--c--></div></body>",
+        &[
+            "true",
+            "const d = document.getElementById('d'); for (let i = 0; i < 100; i++) d.cloneNode(true); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 600);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+#[test]
+fn a_removed_tree_is_freed_with_its_template_and_shadow_contents() {
+    let counts = node_counts(
+        "<body><div id=h><template shadowrootmode=open><span>s</span></template>light</div>\
+         <section id=t><template><b>x</b></template></section></body>",
+        &[
+            "true",
+            "document.getElementById('h').remove(); document.getElementById('t').remove(); true",
+            GC,
+            CHANGE,
+        ],
+    );
+    // freed: the div, its shadow root, the span, its text and "light"; the section, the
+    // template, its contents and their b and text. The change adds one
+    assert_eq!(counts[3], counts[0] - 10 + 1, "{counts:?}");
+}
+
+#[test]
+fn a_node_a_script_holds_is_not_freed() {
+    check(
+        "<body><p id=p>old</p></body>",
+        &[
+            "globalThis.kept = document.getElementById('p').removeChild(document.getElementById('p').firstChild); true",
+            GC,
+            CHANGE,
+            "kept.data === 'old' && kept.parentNode === null",
+            "document.getElementById('p').appendChild(kept) === kept && document.getElementById('p').textContent === 'old'",
+        ],
+    );
+}
+
+#[test]
+fn a_held_node_keeps_every_wrapper_of_its_tree() {
+    check(
+        "<body></body>",
+        &[
+            "{ const r = document.createElement('div'); \
+             r.appendChild(document.createElement('p')).appendChild(document.createElement('span')); \
+             r.firstChild.firstChild.mark = 'm'; \
+             globalThis.ref = new WeakRef(r.firstChild.firstChild); \
+             globalThis.seen = new WeakMap([[r.firstChild.firstChild, 1]]); \
+             globalThis.root = r } true",
+            GC,
+            CHANGE,
+            // the span is reached through the p, which never had a wrapper of its own kept
+            "root.firstChild.firstChild.mark === 'm'",
+            "ref.deref() === root.firstChild.firstChild",
+            "seen.get(root.firstChild.firstChild) === 1",
+            // holding the deepest node keeps the root too
+            "globalThis.leaf = root.firstChild.firstChild; root.mark = 'r'; delete globalThis.root; true",
+            GC,
+            CHANGE,
+            "leaf.parentNode.parentNode.mark === 'r'",
+        ],
+    );
+}
+
+#[test]
+fn a_tree_put_back_in_the_document_keeps_its_wrappers() {
+    check(
+        "<body></body>",
+        &[
+            "{ const r = document.createElement('div'); r.appendChild(document.createElement('span')).mark = 's'; \
+             globalThis.root = r } true",
+            GC,
+            CHANGE,
+            "document.body.appendChild(root); delete globalThis.root; true",
+            GC,
+            CHANGE,
+            // after the `i` the first change added
+            "document.body.childNodes[1].firstChild.mark === 's'",
+        ],
+    );
+}
+
+#[test]
+fn a_node_moved_to_another_tree_lives_with_that_tree() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const a = document.createElement('div'); const c = a.appendChild(document.createElement('span')); \
+             c.mark = 'c'; a.appendChild(document.createElement('em')); \
+             globalThis.b = document.createElement('section'); b.appendChild(c) } true",
+            GC,
+            CHANGE,
+            "b.firstChild.mark === 'c' && b.firstChild.parentNode === b",
+        ],
+    );
+    // a and its em are freed; b and the span stay
+    assert_eq!(counts[1], counts[0] + 4);
+    assert_eq!(counts[3], counts[0] + 2 + 1, "{counts:?}");
+}
+
+#[test]
+fn a_list_keeps_its_node() {
+    check(
+        "<body></body>",
+        &[
+            "globalThis.kids = (() => { const d = document.createElement('div'); \
+             d.appendChild(document.createElement('i')); return d.childNodes })(); \
+             globalThis.classes = (() => { const d = document.createElement('div'); \
+             d.className = 'a'; return d.classList })(); true",
+            GC,
+            CHANGE,
+            "kids.length === 1 && kids[0].nodeName === 'I'",
+            "classes.contains('a') && (classes.add('b'), classes.value === 'a b')",
+        ],
+    );
+}
+
+#[test]
+fn a_static_list_keeps_the_trees_its_nodes_went_to() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            // the spans never had a wrapper; emptying the div makes each a tree of its own
+            "{ const d = document.createElement('div'); \
+             d.appendChild(document.createElement('span')).appendChild(document.createElement('b')); \
+             d.appendChild(document.createElement('span')); \
+             globalThis.found = d.querySelectorAll('span'); d.textContent = '' } true",
+            GC,
+            CHANGE,
+            "found.length === 2 && found[0].firstChild.nodeName === 'B' && found[1].parentNode === null",
+            "found[0].firstChild.mark = 'm'; true",
+            GC,
+            CHANGE,
+            "found[0].firstChild.mark === 'm'",
+            "delete globalThis.found; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 4);
+    // the div is freed, the spans and the b stay with the list
+    assert_eq!(counts[3], counts[0] + 3 + 1, "{counts:?}");
+    assert_eq!(counts[11], counts[0] + 3, "{counts:?}");
+}
+
+#[test]
+fn a_live_collection_keeps_its_root() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const d = document.createElement('div'); d.mark = 'd'; \
+             d.appendChild(document.createElement('span')).appendChild(document.createElement('b')); \
+             globalThis.bs = d.getElementsByTagName('b'); \
+             const e = document.createElement('div'); e.className = 'x'; \
+             e.appendChild(document.createElement('p')).className = 'x'; \
+             globalThis.xs = e.getElementsByClassName('x'); \
+             const f = document.createElement('div'); f.appendChild(document.createElement('em')); \
+             globalThis.kids = f.children } true",
+            GC,
+            CHANGE,
+            "bs.length === 1 && bs[0].parentNode.parentNode.mark === 'd'",
+            "xs.length === 1 && xs[0].nodeName === 'P'",
+            "kids.length === 1 && kids[0].nodeName === 'EM'",
+            "delete globalThis.bs; delete globalThis.xs; delete globalThis.kids; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 7);
+    assert_eq!(counts[3], counts[0] + 7 + 1, "{counts:?}");
+    assert_eq!(counts[9], counts[0] + 2, "{counts:?}");
+}
+
+#[test]
+fn children_lives_as_long_as_its_node() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const d = document.createElement('div'); d.appendChild(document.createElement('p')); \
+             d.children.mark = 'k'; globalThis.root = d; document.body.children.mark = 'b' } true",
+            GC,
+            CHANGE,
+            "root.children.mark === 'k' && root.children === root.children && document.body.children.mark === 'b'",
+            "delete globalThis.root; true",
+            GC,
+            CHANGE,
+        ],
+    );
+    assert_eq!(counts[1], counts[0] + 2);
+    // the div and its p are freed once nothing holds the div, though its children was read
+    assert_eq!(counts[7], counts[0] + 2, "{counts:?}");
+}
+
+#[test]
+fn wrappers_of_the_document_outlive_every_collection() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "document.getElementById('p').firstChild.mark = 1; true",
+            GC,
+            CHANGE,
+            "document.getElementById('p').firstChild.mark === 1",
+        ],
+    );
+    assert_eq!(counts[3], counts[0] + 1);
+}
+
+#[test]
+fn freeing_a_wide_tree_is_linear() {
+    let html = format!("<body><div id=w>{}</div></body>", "<i></i>".repeat(80000));
+    let started = std::time::Instant::now();
+    let counts = node_counts(
+        &html,
+        &["true", "document.getElementById('w').remove(); true", GC, CHANGE],
+    );
+    let took = started.elapsed();
+    assert_eq!(counts[3], counts[0] - 80001 + 1, "{counts:?}");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn freeing_a_select_with_many_options_is_linear() {
+    // a select left without an enabled option walks its list on every option it loses
+    let html = format!(
+        "<body><select id=s>{}</select></body>",
+        "<option disabled>o</option>".repeat(20000)
+    );
+    let started = std::time::Instant::now();
+    let counts = node_counts(
+        &html,
+        &["true", "document.getElementById('s').remove(); true", GC, CHANGE],
+    );
+    let took = started.elapsed();
+    assert_eq!(counts[3], counts[0] - 40001 + 1, "{counts:?}");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn insert_before_moves_a_node_out_of_the_tree_it_leaves() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "true",
+            "{ const a = document.createElement('div'); const c = a.appendChild(document.createElement('span')); \
+             c.mark = 'c'; a.appendChild(document.createElement('em')); \
+             globalThis.b = document.createElement('section'); const first = b.appendChild(document.createElement('p')); \
+             b.insertBefore(c, first) } true",
+            GC,
+            CHANGE,
+            "b.firstChild.mark === 'c' && b.firstChild.parentNode === b && b.lastChild.nodeName === 'P'",
+        ],
+    );
+    // a and its em are freed; b, its p and the span stay
+    assert_eq!(counts[1], counts[0] + 5);
+    assert_eq!(counts[3], counts[0] + 3 + 1, "{counts:?}");
+}
+
+#[test]
+fn replace_child_frees_the_node_it_takes_out() {
+    let counts = node_counts(
+        "<body><p id=p>x</p></body>",
+        &[
+            "true",
+            "{ const p = document.getElementById('p'); const n = document.createElement('b'); n.mark = 'n'; \
+             p.firstChild.mark = 'o'; p.replaceChild(n, p.firstChild) } true",
+            GC,
+            CHANGE,
+            "document.getElementById('p').firstChild.mark === 'n'",
+        ],
+    );
+    // the b is added and the old text freed
+    assert_eq!(counts[1], counts[0] + 1);
+    assert_eq!(counts[3], counts[0] + 1, "{counts:?}");
+}
+
+/// Runs `script`, which must be true.
+fn run(s: &mut <V8 as Runtime>::Scope<'_>, script: &str) {
+    match s.try_catch(|s| s.evaluate(script, &origin())) {
+        Ok(value) => assert!(s.to_boolean(value), "{script}"),
+        Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+        Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+    }
+}
+
+#[test]
+fn a_node_the_host_pinned_is_not_freed_until_it_lets_go() {
+    let doc = parse_impl("<body><p id=p>x</p><p id=q>y</p></body>");
+    let (pinned, other) = {
+        let doc = doc.borrow();
+        let (Some(p), Some(q)) = (doc.node_by_named_id("p"), doc.node_by_named_id("q")) else {
+            panic!("no p or q");
+        };
+        (doc.children(p)[0], doc.children(q)[0])
+    };
+    // as the host would for a hovered node
+    doc.borrow_mut().pin(pinned);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(
+            s,
+            "document.getElementById('p').textContent = 'x2'; document.getElementById('q').textContent = 'y2'; true",
+        );
+        assert!(doc.borrow().contains(pinned), "a pinned node was freed");
+        assert!(!doc.borrow().contains(other), "an unpinned node was kept");
+        assert_eq!(doc.borrow().parent(pinned), None);
+
+        doc.borrow_mut().unpin(pinned);
+        run(s, CHANGE);
+        assert!(
+            !doc.borrow().contains(pinned),
+            "the node was kept after the host let go"
+        );
+    });
+}
+
+#[test]
+fn an_element_the_parser_has_open_is_not_freed() {
+    // the parser pins the elements it still has open; a parser-blocking script can remove one
+    let doc = parse_impl("<body><div id=open><i>a</i></div></body>");
+    let open = {
+        let doc = doc.borrow();
+        let Some(open) = doc.node_by_named_id("open") else {
+            panic!("no div");
+        };
+        open
+    };
+    doc.borrow_mut().pin(open);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(s, "document.getElementById('open').remove(); true");
+    });
+    realm.enter(|s| run(s, GC));
+    realm.enter(|s| run(s, CHANGE));
+    {
+        let doc = doc.borrow();
+        assert!(doc.contains(open), "an open element was freed");
+        assert_eq!(doc.node_type(open), NodeType::ElementNode);
+        assert_eq!(doc.children(open).len(), 1);
+    }
+    // the parser can still insert into it
+    let text = doc.borrow_mut().create_text("b", Location::default());
+    if doc.borrow_mut().attach(text, open, None).is_err() {
+        panic!("no insert into the open element");
+    }
+    assert_eq!(doc.borrow().children(open).len(), 2);
+
+    doc.borrow_mut().unpin(open);
+    realm.enter(|s| run(s, CHANGE));
+    assert!(
+        !doc.borrow().contains(open),
+        "the element was kept after the parser let go"
+    );
+    assert!(!doc.borrow().contains(text));
+}
+
+#[test]
+fn a_document_has_one_realm_at_a_time() {
+    let doc = parse_impl("<body></body>");
+    let mut first = realm();
+    first.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle))
+            .is_err()
+        {
+            panic!("install failed");
+        }
+    });
+    realm().enter(
+        |s| match s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle)) {
+            Err(Caught::Exception { message, .. }) => {
+                assert!(message.contains("the document already has a realm"), "{message}");
+            }
+            _ => panic!("a second realm took the document"),
+        },
+    );
+    drop(first);
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, Rc::clone(&doc) as DocHandle))
+            .is_err()
+        {
+            panic!("the document stayed taken after its realm went");
+        }
+        run(s, "document.body.nodeName === 'BODY'");
+    });
+}
+
+#[test]
+fn a_pinned_tree_costs_nothing_until_its_pin_goes() {
+    // a removed tree the host still holds a node of is tried again only once a pin goes
+    let html = format!(
+        "<body><div id=w><b id=held></b>{}</div></body>",
+        "<i></i>".repeat(50000)
+    );
+    let doc = parse_impl(&html);
+    let (w, held) = {
+        let doc = doc.borrow();
+        let (Some(w), Some(held)) = (doc.node_by_named_id("w"), doc.node_by_named_id("held")) else {
+            panic!("no w or held");
+        };
+        (w, held)
+    };
+    doc.borrow_mut().pin(held);
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        run(s, "document.getElementById('w').remove(); true");
+    });
+    realm.enter(|s| run(s, GC));
+    let started = std::time::Instant::now();
+    realm.enter(|s| {
+        run(
+            s,
+            "for (let i = 0; i < 5000; i++) document.body.setAttribute('n', i); true",
+        )
+    });
+    let took = started.elapsed();
+    assert!(doc.borrow().contains(w), "a tree with a pinned node was freed");
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+
+    doc.borrow_mut().unpin(held);
+    realm.enter(|s| run(s, CHANGE));
+    assert!(!doc.borrow().contains(w), "the tree was kept after its pin went");
 }
 
 const TEMPLATE: &str = "<body><template id=t><p id=in>inside</p></template><div id=d></div></body>";

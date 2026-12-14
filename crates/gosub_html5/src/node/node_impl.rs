@@ -7,6 +7,7 @@ use crate::node::data::text::TextData;
 use gosub_interface::node::{NodeType, ShadowRootInit};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::Location;
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 
 /// Node data variants
@@ -126,12 +127,12 @@ impl NodeImpl {
     }
 
     #[must_use]
-    pub fn new_comment(location: Location, value: &str) -> Self {
+    pub fn new_comment(location: Location, value: impl Into<DomString>) -> Self {
         Self::new(location, NodeDataTypeInternal::Comment(CommentData::with_value(value)))
     }
 
     #[must_use]
-    pub fn new_text(location: Location, value: impl Into<String>) -> Self {
+    pub fn new_text(location: Location, value: impl Into<DomString>) -> Self {
         Self::new(location, NodeDataTypeInternal::Text(TextData::with_value(value)))
     }
 

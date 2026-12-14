@@ -3,7 +3,8 @@ use crate::node::elements::{
 };
 use crate::node::{HTML_NAMESPACE, MATHML_NAMESPACE, SVG_NAMESPACE};
 use core::fmt::{Debug, Formatter};
-use gosub_shared::attributes::Attributes;
+use gosub_shared::attributes::{AttributeName, Attributes};
+use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
 use gosub_shared::position_index::{PositionIndex, INDEX_FROM};
 use std::borrow::Cow;
@@ -14,18 +15,21 @@ use std::fmt;
 /// The attribute is the source of truth. `ElementData` rebuilds this list on every write to
 /// `class`, and its class methods write the attribute back, so the two cannot drift apart.
 ///
+/// A class keeps the lone surrogates a script set in `class`, and classes compare by code
+/// units (DOM 7.1), so a selector's `\u{FFFD}` is not a class `\u{D800}`.
+///
 /// Most elements have a class or two, so the set is a plain `Vec` and a lookup scans it. Past
 /// `INDEX_FROM` classes it also keeps a hashed index, so parsing a long `class` attribute and
 /// matching selectors against it stay linear.
 #[derive(Clone, Default)]
 pub struct ClassListImpl {
-    classes: Vec<String>,
+    classes: Vec<DomString>,
     index: Option<Box<PositionIndex>>,
 }
 
 impl gosub_shared::memory::HeapSize for ClassListImpl {
     fn heap_size(&self, walk: &mut gosub_shared::memory::Walk) {
-        walk.bytes(self.classes.capacity() * size_of::<String>());
+        walk.bytes(self.classes.capacity() * size_of::<DomString>());
         for class in &self.classes {
             class.heap_size(walk);
         }
@@ -41,8 +45,9 @@ impl ClassListImpl {
         Self::default()
     }
 
+    /// The classes as text, with a lone surrogate as U+FFFD.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.classes.iter().map(String::as_str)
+        self.classes.iter().map(DomString::lossy)
     }
 
     pub fn len(&self) -> usize {
@@ -54,45 +59,49 @@ impl ClassListImpl {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.position(name).is_some()
+        self.position(name.as_bytes()).is_some()
     }
 
+    /// The classes as text, with a lone surrogate as U+FFFD.
     pub fn as_vec(&self) -> Vec<String> {
-        self.classes.clone()
+        self.iter().map(str::to_owned).collect()
     }
 
-    fn position(&self, name: &str) -> Option<usize> {
+    /// `name`'s position; `name` is WTF-8 (see `DomString::as_wtf8`), so a `str` is too.
+    fn position(&self, name: &[u8]) -> Option<usize> {
         match &self.index {
-            Some(index) => index.find(&self.classes, name, String::as_str),
-            None => self.classes.iter().position(|class| class == name),
+            Some(index) => index.find(&self.classes, name, DomString::as_wtf8),
+            None => self.classes.iter().position(|class| class.as_wtf8() == name),
         }
     }
 
     /// Appends `name` unless it is already there.
-    fn insert(&mut self, name: &str) {
+    fn insert(&mut self, name: DomString) {
         let found = match &mut self.index {
-            Some(index) => index.find_or_reserve(&self.classes, name, String::as_str).is_some(),
-            None => self.classes.iter().any(|class| class == name),
+            Some(index) => index
+                .find_or_reserve(&self.classes, name.as_wtf8(), DomString::as_wtf8)
+                .is_some(),
+            None => self.classes.contains(&name),
         };
         if found {
             return;
         }
-        self.classes.push(name.to_owned());
+        self.classes.push(name);
         if self.index.is_none() && self.classes.len() > INDEX_FROM {
-            self.index = Some(Box::new(PositionIndex::new(&self.classes, String::as_str)));
+            self.index = Some(Box::new(PositionIndex::new(&self.classes, DomString::as_wtf8)));
         }
     }
 
     fn remove_at(&mut self, pos: usize) {
         if let Some(index) = &mut self.index {
-            index.remove(&self.classes[pos], pos);
+            index.remove(self.classes[pos].as_wtf8(), pos);
         }
         self.classes.remove(pos);
     }
 
     /// Removes `name`, keeping the order of the rest.
     fn remove(&mut self, name: &str) {
-        if let Some(pos) = self.position(name) {
+        if let Some(pos) = self.position(name.as_bytes()) {
             self.remove_at(pos);
         }
     }
@@ -100,10 +109,10 @@ impl ClassListImpl {
     /// The ordered set replace: whichever of `old` and `new` comes first becomes `new`, and
     /// the other one goes. Returns false, and changes nothing, when `old` is not present.
     fn replace(&mut self, old: &str, new: &str) -> bool {
-        let Some(old_pos) = self.position(old) else {
+        let Some(old_pos) = self.position(old.as_bytes()) else {
             return false;
         };
-        match self.position(new) {
+        match self.position(new.as_bytes()) {
             Some(new_pos) if new_pos == old_pos => {}
             Some(new_pos) if new_pos < old_pos => {
                 self.remove_at(old_pos);
@@ -114,11 +123,11 @@ impl ClassListImpl {
                     self.remove_at(new_pos);
                 }
                 if let Some(index) = &mut self.index {
-                    index.forget(old, old_pos);
+                    index.forget(old.as_bytes(), old_pos);
                 }
-                self.classes[old_pos] = new.to_owned();
+                self.classes[old_pos] = DomString::from(new);
                 if let Some(index) = &mut self.index {
-                    index.insert(&self.classes, old_pos, String::as_str);
+                    index.insert(&self.classes, old_pos, DomString::as_wtf8);
                 }
             }
         }
@@ -126,8 +135,8 @@ impl ClassListImpl {
     }
 
     /// The ordered set serializer: the tokens joined by a single space.
-    fn serialize(&self) -> String {
-        self.classes.join(" ")
+    fn serialize(&self) -> DomString {
+        DomString::join(&self.classes, " ")
     }
 }
 
@@ -140,7 +149,7 @@ impl PartialEq for ClassListImpl {
 
 impl Debug for ClassListImpl {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        struct Classes<'a>(&'a [String]);
+        struct Classes<'a>(&'a [DomString]);
         impl Debug for Classes<'_> {
             fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
                 f.debug_set().entries(self.0).finish()
@@ -152,9 +161,9 @@ impl Debug for ClassListImpl {
     }
 }
 
-impl From<&str> for ClassListImpl {
+impl From<&DomString> for ClassListImpl {
     /// The ordered set parser: split on ASCII whitespace, drop duplicates, keep first order.
-    fn from(class_string: &str) -> Self {
+    fn from(class_string: &DomString) -> Self {
         let mut list = ClassListImpl {
             classes: Vec::with_capacity(class_string.split_ascii_whitespace().count()),
             index: None,
@@ -164,6 +173,12 @@ impl From<&str> for ClassListImpl {
         }
         list.classes.shrink_to_fit();
         list
+    }
+}
+
+impl From<&str> for ClassListImpl {
+    fn from(class_string: &str) -> Self {
+        ClassListImpl::from(&DomString::from(class_string))
     }
 }
 
@@ -213,10 +228,7 @@ impl Debug for ElementData {
 
 impl ElementData {
     pub(crate) fn new(name: &str, namespace: Option<&str>, attributes: Attributes) -> Self {
-        let class_list = attributes
-            .get("class")
-            .map(|value| ClassListImpl::from(value.as_str()))
-            .unwrap_or_default();
+        let class_list = attributes.get_dom("class").map(ClassListImpl::from).unwrap_or_default();
         Self {
             name: name.into(),
             namespace: Some(static_namespace(namespace.unwrap_or(HTML_NAMESPACE))),
@@ -246,7 +258,7 @@ impl ElementData {
         &self.class_list
     }
 
-    pub fn attribute(&self, name: &str) -> Option<&String> {
+    pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes.get(name)
     }
 
@@ -254,15 +266,16 @@ impl ElementData {
         &self.attributes
     }
 
-    pub fn add_attribute(&mut self, name: &str, value: &str) {
-        self.attributes.insert(name.into(), value.into());
+    pub fn add_attribute(&mut self, name: impl Into<DomString>, value: impl Into<DomString>) {
+        let (name, value) = (name.into(), value.into());
         if name == "class" {
-            self.class_list = ClassListImpl::from(value);
+            self.class_list = ClassListImpl::from(&value);
         }
+        self.attributes.insert(name, value);
     }
 
-    pub fn remove_attribute(&mut self, name: &str) {
-        if name == "class" {
+    pub fn remove_attribute<N: AttributeName + ?Sized>(&mut self, name: &N) {
+        if name.wtf8() == b"class" {
             self.class_list = ClassListImpl::new();
         }
         self.attributes.remove(name);
@@ -273,7 +286,7 @@ impl ElementData {
         if !is_valid_token(class_name) {
             return;
         }
-        self.class_list.insert(class_name);
+        self.class_list.insert(DomString::from(class_name));
         self.update_class_attribute();
     }
 
@@ -324,7 +337,7 @@ impl ElementData {
         if !self.attributes.contains_key("class") && self.class_list.is_empty() {
             return;
         }
-        self.attributes.insert("class".into(), self.class_list.serialize());
+        self.attributes.insert("class", self.class_list.serialize());
     }
 
     pub fn matches_tag_and_attrs_without_order(&self, other_data: &ElementData) -> bool {
@@ -401,7 +414,7 @@ mod tests {
     fn element(class: Option<&str>) -> ElementData {
         let mut attributes = Attributes::new();
         if let Some(class) = class {
-            attributes.insert("class".into(), class.into());
+            attributes.insert("class", class);
         }
         ElementData::new("div", None, attributes)
     }
@@ -411,7 +424,7 @@ mod tests {
     }
 
     fn class_attr(e: &ElementData) -> Option<&str> {
-        e.attribute("class").map(String::as_str)
+        e.attribute("class")
     }
 
     /// The parser's namespaces are borrowed, any other is kept as given; both compare by value.
@@ -592,7 +605,63 @@ mod tests {
         let list = ClassListImpl::from("a b a");
         let mut walk = Walk::new();
         list.heap_size(&mut walk);
-        assert_eq!(walk.owned(), 2 * size_of::<String>() + "a".len() + "b".len());
+        assert_eq!(walk.owned(), 2 * size_of::<DomString>() + "a".len() + "b".len());
+    }
+
+    fn with_class(units: &[u16]) -> ElementData {
+        let mut e = element(None);
+        e.add_attribute("class", DomString::from_utf16(units));
+        e
+    }
+
+    /// Classes compare by code units: a selector's U+FFFD is not a lone surrogate, in a short
+    /// list and in one with an index.
+    #[test]
+    fn a_class_with_a_lone_surrogate_is_not_the_replacement_character() {
+        let short = with_class(&[0xD800, 0x20, 0x62]);
+        let mut units = vec![0xD800];
+        for i in 0..INDEX_FROM {
+            units.extend([0x20, 0x63, 0x30 + i as u16]);
+        }
+        units.extend([0x20, 0x62]);
+        let long = with_class(&units);
+        assert!(long.classlist().index.is_some());
+        for e in [&short, &long] {
+            assert!(!e.classlist().contains("\u{fffd}"));
+            assert!(e.classlist().contains("b"));
+        }
+
+        let both = with_class(&[0xD800, 0x20, 0xFFFD]);
+        assert_eq!(both.classlist().len(), 2);
+        assert!(both.classlist().contains("\u{fffd}"));
+        assert_eq!(classes(&both), ["\u{fffd}", "\u{fffd}"]);
+    }
+
+    /// The class methods write the list back to `class`; a lone surrogate in it stays, in a
+    /// short list and in one with an index.
+    #[test]
+    fn class_methods_keep_a_lone_surrogate_in_the_attribute() {
+        let units = |e: &ElementData| e.attributes().get_dom("class").map(DomString::to_utf16);
+        let filler: Vec<u16> = (0..INDEX_FROM as u16).flat_map(|i| [0x20, 0x63, 0x41 + i]).collect();
+        for head in [vec![0xD800], [&[0xD800][..], &filler].concat()] {
+            let with = |tail: &[u16]| Some([&head[..], tail].concat());
+            let mut e = with_class(&[&head[..], &[0x20, 0x61]].concat());
+            assert_eq!(e.classlist().index.is_some(), head.len() > 1);
+            e.add_class("c");
+            assert_eq!(units(&e), with(&[0x20, 0x61, 0x20, 0x63]));
+            e.remove_class("a");
+            assert_eq!(units(&e), with(&[0x20, 0x63]));
+            assert!(e.toggle_class("d", None));
+            assert_eq!(units(&e), with(&[0x20, 0x63, 0x20, 0x64]));
+            assert!(e.replace_class("c", "z"));
+            assert_eq!(units(&e), with(&[0x20, 0x7A, 0x20, 0x64]));
+            // U+FFFD names no class here, so nothing changes
+            e.remove_class("\u{fffd}");
+            assert!(!e.replace_class("\u{fffd}", "y"));
+            assert!(!e.toggle_class("\u{fffd}", Some(false)));
+            assert_eq!(units(&e), with(&[0x20, 0x7A, 0x20, 0x64]));
+            assert!(!e.classlist().contains("\u{fffd}") && e.classlist().contains("z"));
+        }
     }
 
     /// Past `INDEX_FROM` classes `contains` answers from the index; every change has to keep

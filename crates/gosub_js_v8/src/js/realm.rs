@@ -292,12 +292,16 @@ impl Realm<V8> for V8Realm {
         // SAFETY: only turned back into an `Isolate` in `Restore::drop`, while the realm lives
         let _restore = Restore(unsafe { self.isolate.as_raw_isolate_ptr() });
 
-        v8::scope!(let scope, &mut self.isolate);
-        let context = v8::Local::new(scope, &self.context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let scope: &mut v8::PinScope<'_, '_> = scope;
-        // SAFETY: the realm's context is entered, and its isolate has the realm's state.
-        f(unsafe { V8Scope::from_pin(scope) })
+        let out = {
+            v8::scope!(let scope, &mut self.isolate);
+            let context = v8::Local::new(scope, &self.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let scope: &mut v8::PinScope<'_, '_> = scope;
+            // SAFETY: the realm's context is entered, and its isolate has the realm's state.
+            f(unsafe { V8Scope::from_pin(scope) })
+        };
+        run_tasks(&self.isolate);
+        out
     }
 
     fn terminator(&self) -> V8Terminator {
@@ -321,6 +325,22 @@ impl Realm<V8> for V8Realm {
         // the old queue goes with its jobs, none of them run
         self.jobs = jobs;
     }
+}
+
+/// Runs the tasks V8 left for the isolate's thread, when `enter` ends: no scope is open and
+/// no JS is on the stack, as in a browser between two tasks. Without this they wait for the
+/// next collection, which runs what it finds pending first.
+///
+/// Among them: the second-pass weak callbacks of a collection V8 started on its own (the
+/// `collected` hooks of [`Scope::weak`]), V8's own collection and memory reducer steps, and
+/// `FinalizationRegistry` cleanups, which call script: they run before the promise jobs the
+/// script left, no checkpoint follows them and an exception there is reported to no one
+/// (GOS-758). A task that is not due yet stays queued.
+fn run_tasks(isolate: &v8::Isolate) {
+    let Some(platform) = V8Engine::platform() else {
+        return;
+    };
+    while v8::Platform::pump_message_loop(&platform, isolate, false) {}
 }
 
 /// Puts the heap limit back, when `enter` ends, if a script ran into it. A termination

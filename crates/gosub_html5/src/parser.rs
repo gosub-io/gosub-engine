@@ -648,7 +648,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
                 comment: value,
                 location,
                 ..
-            } => self.document.create_comment(value, *location),
+            } => self.document.create_comment(value.as_str(), *location),
             Token::Text {
                 text: value, location, ..
             } => self.document.create_text(value.as_str(), *location),

@@ -1,10 +1,14 @@
 //! Finding elements under a node (DOM 4.2.6, 4.4, 4.5): by selector, by qualified name and by
 //! class names. Each walks the descendants of a root in tree order; the root itself is not
-//! one of them, and neither are shadow trees.
+//! one of them, and neither are shadow trees. `matches` and `closest` (DOM 4.9) test an
+//! element itself and its ancestors against a selector instead.
+
+use std::collections::HashSet;
 
 use cow_utils::CowUtils;
 use gosub_css3::matcher::styling::match_selector_in_scope;
 use gosub_css3::parse_selector_list;
+use gosub_css3::stylesheet::CssSelector;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::interaction::{InteractionSnapshot, InteractionState};
@@ -30,39 +34,76 @@ fn descendants<C: HasDocument>(doc: &C::Document, root: NodeId) -> impl Iterator
 
 /// "Scope-match a selectors string" (DOM 4.2.6): the elements below `root` that match
 /// `selectors`, in tree order. A string that is not a selector list is a `SyntaxError`.
+/// `:hover`, `:focus` and the user's `:checked` are read from `state`.
 pub fn query_selector_all<C: HasDocument>(
     doc: &C::Document,
+    state: &InteractionState,
     root: NodeId,
     selectors: &str,
 ) -> Result<Vec<NodeId>, MutationError> {
-    scope_match::<C, _>(doc, root, selectors, |found| found.collect())
+    scope_match::<C, _>(doc, state, root, selectors, |found| found.collect())
 }
 
 /// The first element `query_selector_all` would give, found without looking further.
 pub fn query_selector<C: HasDocument>(
     doc: &C::Document,
+    state: &InteractionState,
     root: NodeId,
     selectors: &str,
 ) -> Result<Option<NodeId>, MutationError> {
-    scope_match::<C, _>(doc, root, selectors, |found| found.next())
+    scope_match::<C, _>(doc, state, root, selectors, |found| found.next())
+}
+
+/// "matches(selectors)" (DOM 4.9): whether `element` matches `selectors`, with itself as the
+/// scoping root.
+pub fn matches<C: HasDocument>(
+    doc: &C::Document,
+    state: &InteractionState,
+    element: NodeId,
+    selectors: &str,
+) -> Result<bool, MutationError> {
+    let selector = parse(selectors)?;
+    let ix = InteractionSnapshot::new::<C>(state, doc);
+    Ok(match_selector_in_scope::<C>(
+        doc,
+        &ix,
+        element,
+        &selector,
+        Some(element),
+    ))
+}
+
+/// "closest(selectors)" (DOM 4.9): the first of `element` and its ancestor elements that
+/// matches `selectors`, with `element` as the scoping root.
+pub fn closest<C: HasDocument>(
+    doc: &C::Document,
+    state: &InteractionState,
+    element: NodeId,
+    selectors: &str,
+) -> Result<Option<NodeId>, MutationError> {
+    let selector = parse(selectors)?;
+    let ix = InteractionSnapshot::new::<C>(state, doc);
+    let mut inclusive_ancestors = std::iter::successors(Some(element), |&id| doc.parent(id))
+        .take_while(|&id| doc.node_type(id) == NodeType::ElementNode);
+    Ok(inclusive_ancestors.find(|&id| match_selector_in_scope::<C>(doc, &ix, id, &selector, Some(element))))
+}
+
+fn parse(selectors: &str) -> Result<CssSelector, MutationError> {
+    parse_selector_list(selectors).ok_or(MutationError::Syntax("not a valid selector"))
 }
 
 /// Hands the matching elements below `root` to `take`. `:scope` is `root`, unless that is the
-/// document: then there is no scoping root and `:scope` is `:root` (Selectors 4 :scope). There is
-/// no interaction state here: `:hover`, `:focus` and their kind are the engine's state, not the
-/// document's, and match nothing.
+/// document: then there is no scoping root and `:scope` is `:root` (Selectors 4 :scope).
 fn scope_match<C: HasDocument, T>(
     doc: &C::Document,
+    state: &InteractionState,
     root: NodeId,
     selectors: &str,
     take: impl FnOnce(&mut dyn Iterator<Item = NodeId>) -> T,
 ) -> Result<T, MutationError> {
-    let Some(selector) = parse_selector_list(selectors) else {
-        return Err(MutationError::Syntax("not a valid selector"));
-    };
+    let selector = parse(selectors)?;
     let scoping_root = (doc.node_type(root) != NodeType::DocumentNode).then_some(root);
-    let state = InteractionState::default();
-    let ix = InteractionSnapshot::new::<C>(&state, doc);
+    let ix = InteractionSnapshot::new::<C>(state, doc);
     let mut found =
         descendants::<C>(doc, root).filter(|&id| match_selector_in_scope::<C>(doc, &ix, id, &selector, scoping_root));
     Ok(take(&mut found))
@@ -70,7 +111,7 @@ fn scope_match<C: HasDocument, T>(
 
 /// Which elements under a root an `HTMLCollection` holds (DOM 4.2.10.2). It keeps no nodes:
 /// a collection is live, and whoever keeps its elements checks them against the document's
-/// change count.
+/// tree changes, and its class changes when [`Collection::reads_classes`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Collection {
     /// The root's element children (`children`).
@@ -110,6 +151,13 @@ impl Collection {
         } else {
             Self::ClassNames(wanted)
         }
+    }
+
+    /// Whether which elements it holds can change with an element's classes or the quirks
+    /// mode, not only with the tree.
+    #[must_use]
+    pub fn reads_classes(&self) -> bool {
+        matches!(self, Self::ClassNames(_))
     }
 
     /// The elements, in tree order.
@@ -167,6 +215,27 @@ pub fn named_item<C: HasDocument>(doc: &C::Document, elements: &[NodeId], key: &
     })
 }
 
+/// A collection's supported property names (DOM 4.2.10.2): per element of `elements` its id,
+/// then, for an HTML element, its `name` attribute; each once, none empty. Each comes with the
+/// first element it names, which is what `namedItem` gives for it.
+pub fn supported_names<C: HasDocument>(doc: &C::Document, elements: &[NodeId]) -> Vec<(String, NodeId)> {
+    let mut names: Vec<(String, NodeId)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for &id in elements {
+        let name = if doc.namespace(id) == Some(HTML_NAMESPACE) {
+            doc.attribute(id, "name")
+        } else {
+            None
+        };
+        for key in [doc.attribute(id, "id"), name].into_iter().flatten() {
+            if !key.is_empty() && seen.insert(key) {
+                names.push((key.to_owned(), id));
+            }
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +275,10 @@ mod tests {
         doc.node_by_named_id(id).unwrap_or_else(|| panic!("no #{id}"))
     }
 
+    fn none() -> InteractionState {
+        InteractionState::default()
+    }
+
     const PAGE: &str = "<!DOCTYPE html><body id=b><div id=a class='x y'><p id=p1 class=x></p>\
         <span id=s1><p id=p2 class='Y x'></p></span></div><p id=p3></p>\
         <svg id=svg><foreignObject id=fo></foreignObject></svg></body>";
@@ -214,17 +287,17 @@ mod tests {
     fn a_selector_finds_descendants_in_tree_order_and_not_the_root() {
         let doc = html_compile::<Config>(PAGE);
         let a = by_id(&doc, "a");
-        let found = query_selector_all::<Config>(&doc, doc.root(), "p, div").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), doc.root(), "p, div").expect("valid");
         assert_eq!(ids(&doc, &found), ["a", "p1", "p2", "p3"]);
-        let found = query_selector_all::<Config>(&doc, a, "div, .x").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), a, "div, .x").expect("valid");
         assert_eq!(ids(&doc, &found), ["p1", "p2"]);
-        let found = query_selector_all::<Config>(&doc, a, "div p").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), a, "div p").expect("valid");
         assert_eq!(
             ids(&doc, &found),
             ["p1", "p2"],
             "an ancestor outside the root still counts"
         );
-        let found = query_selector_all::<Config>(&doc, doc.root(), "span > p:not(.y)").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), doc.root(), "span > p:not(.y)").expect("valid");
         assert_eq!(ids(&doc, &found), ["p2"]);
     }
 
@@ -236,20 +309,20 @@ mod tests {
             "", " ", "p,", ",p", "p,,div", "p {}", "<p>", "#", "p)", "p >", "> p", "p ~", ":nosuch(", "[a",
         ] {
             assert_eq!(
-                query_selector_all::<Config>(&doc, doc.root(), text),
+                query_selector_all::<Config>(&doc, &none(), doc.root(), text),
                 refused,
                 "{text:?}"
             );
         }
-        let found = query_selector_all::<Config>(&doc, doc.root(), " p , div ").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), doc.root(), " p , div ").expect("valid");
         assert_eq!(ids(&doc, &found), ["a", "p1", "p2", "p3"]);
         // `:scope` is the element the query runs on, which is never one of the results
         let a = by_id(&doc, "a");
-        let found = query_selector_all::<Config>(&doc, a, ":scope > p, :scope").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), a, ":scope > p, :scope").expect("valid");
         assert_eq!(ids(&doc, &found), ["p1"]);
-        let found = query_selector_all::<Config>(&doc, a, ":is(span, :scope) > p").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), a, ":is(span, :scope) > p").expect("valid");
         assert_eq!(ids(&doc, &found), ["p1", "p2"]);
-        let found = query_selector_all::<Config>(&doc, a, "p:not(:scope > *)").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), a, "p:not(:scope > *)").expect("valid");
         assert_eq!(ids(&doc, &found), ["p2"]);
     }
 
@@ -257,9 +330,9 @@ mod tests {
     fn on_the_document_scope_is_the_root_element() {
         let doc = html_compile::<Config>(PAGE);
         let html = doc.children(doc.root())[1];
-        let found = query_selector_all::<Config>(&doc, doc.root(), ":scope").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), doc.root(), ":scope").expect("valid");
         assert_eq!(found, [html]);
-        let found = query_selector_all::<Config>(&doc, doc.root(), ":scope > body").expect("valid");
+        let found = query_selector_all::<Config>(&doc, &none(), doc.root(), ":scope > body").expect("valid");
         assert_eq!(ids(&doc, &found), ["b"]);
     }
 
@@ -269,13 +342,13 @@ mod tests {
         let root = doc.root();
         for text in ["p", ".x", "span p", "#nosuch", ":scope"] {
             assert_eq!(
-                query_selector::<Config>(&doc, root, text),
-                query_selector_all::<Config>(&doc, root, text).map(|found| found.first().copied()),
+                query_selector::<Config>(&doc, &none(), root, text),
+                query_selector_all::<Config>(&doc, &none(), root, text).map(|found| found.first().copied()),
                 "{text:?}"
             );
         }
         assert_eq!(
-            query_selector::<Config>(&doc, root, "p >"),
+            query_selector::<Config>(&doc, &none(), root, "p >"),
             Err(MutationError::Syntax("not a valid selector"))
         );
     }
@@ -300,5 +373,130 @@ mod tests {
         assert!(elements_by_class_names(&doc, root, " \t").is_empty());
         doc.set_quirks_mode(QuirksMode::Quirks);
         assert_eq!(ids(&doc, &elements_by_class_names(&doc, root, "y X")), ["a", "p2"]);
+    }
+
+    #[test]
+    fn supported_names_are_ids_then_html_names_in_order_each_once() {
+        let doc = html_compile::<Config>(
+            "<body><p id=a name=b></p><p name=c id=''></p><svg id=s name=n></svg>\
+             <p id=b name=a></p><p name=''></p><i id=c></i></body>",
+        );
+        let elements = elements_by_tag_name(&doc, doc.root(), "*");
+        let names = supported_names::<Config>(&doc, &elements);
+        let named: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(name, id)| (name.as_str(), doc.attribute(*id, "id").unwrap_or("-")))
+            .collect();
+        // `c` is the name of the element with the empty id, before `i#c`
+        assert_eq!(named, [("a", "a"), ("b", "a"), ("c", ""), ("s", "s")]);
+        assert!(supported_names::<Config>(&doc, &[]).is_empty());
+    }
+
+    const FORM: &str = "<!DOCTYPE html><body id=b><form id=f><input id=i><input id=c type=checkbox>\
+        <input id=d type=checkbox checked><select id=s><option id=o1 selected><option id=o2></select>\
+        </form><p id=p></p></body>";
+
+    #[test]
+    fn interaction_pseudo_classes_read_the_state() {
+        let doc = html_compile::<Config>(FORM);
+        let root = doc.root();
+        let found = |state: &InteractionState, text: &str| {
+            ids(
+                &doc,
+                &query_selector_all::<Config>(&doc, state, root, text).expect("valid"),
+            )
+        };
+        for text in [":hover", ":focus", ":focus-visible", ":focus-within", ":active"] {
+            assert!(found(&none(), text).is_empty(), "{text}");
+        }
+        assert_eq!(found(&none(), ":checked"), ["d", "o1"]);
+
+        let mut state = InteractionState {
+            hover_leaf: Some(by_id(&doc, "i")),
+            focus: Some(by_id(&doc, "i")),
+            ..InteractionState::default()
+        };
+        state.set_checked(by_id(&doc, "c"), Some(true));
+        state.set_checked(by_id(&doc, "d"), Some(false));
+        state.set_selected(by_id(&doc, "s"), Some(by_id(&doc, "o2")));
+        // the html element has no id
+        assert_eq!(found(&state, ":hover"), ["-", "b", "f", "i"]);
+        assert_eq!(found(&state, ":focus"), ["i"]);
+        assert!(found(&state, ":focus-visible").is_empty());
+        assert_eq!(found(&state, ":focus-within"), ["-", "b", "f", "i"]);
+        assert_eq!(found(&state, ":checked"), ["c", "o2"]);
+        assert!(
+            found(&state, ":active").is_empty(),
+            ":active matches nothing, as in styling"
+        );
+        state.focus_visible = true;
+        assert_eq!(found(&state, ":focus-visible"), ["i"]);
+        let f = by_id(&doc, "f");
+        let scoped = query_selector_all::<Config>(&doc, &state, f, ":hover").expect("valid");
+        assert_eq!(ids(&doc, &scoped), ["i"], "the root is not one of its results");
+        assert_eq!(
+            query_selector::<Config>(&doc, &state, root, "p:hover, input:focus"),
+            Ok(Some(by_id(&doc, "i")))
+        );
+    }
+
+    #[test]
+    fn matches_scopes_to_the_element_itself() {
+        let doc = html_compile::<Config>(PAGE);
+        let a = by_id(&doc, "a");
+        let p1 = by_id(&doc, "p1");
+        let yes = |id, text| matches::<Config>(&doc, &none(), id, text);
+        assert_eq!(yes(p1, "p.x"), Ok(true));
+        assert_eq!(yes(p1, "div > p"), Ok(true));
+        assert_eq!(yes(p1, "span p"), Ok(false));
+        assert_eq!(yes(a, ":scope"), Ok(true));
+        assert_eq!(
+            yes(p1, ":scope > p"),
+            Ok(false),
+            "the element is the scope, not its parent"
+        );
+        assert_eq!(yes(p1, ":root"), Ok(false));
+        for text in ["", "p,", "p >", "[a"] {
+            assert_eq!(
+                yes(p1, text),
+                Err(MutationError::Syntax("not a valid selector")),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn closest_walks_up_from_the_element_itself() {
+        let doc = html_compile::<Config>(PAGE);
+        let p2 = by_id(&doc, "p2");
+        let up = |text| closest::<Config>(&doc, &none(), p2, text).map(|found| found.map(|id| ids(&doc, &[id])));
+        assert_eq!(up("p"), Ok(Some(vec!["p2".to_owned()])), "itself first");
+        assert_eq!(up("span"), Ok(Some(vec!["s1".to_owned()])));
+        assert_eq!(up(".x"), Ok(Some(vec!["p2".to_owned()])));
+        assert_eq!(up("div.y"), Ok(Some(vec!["a".to_owned()])));
+        assert_eq!(up("html"), Ok(Some(vec!["-".to_owned()])));
+        assert_eq!(up("svg, #p3, table"), Ok(None));
+        assert_eq!(up(":scope"), Ok(Some(vec!["p2".to_owned()])));
+        assert_eq!(up(":scope *"), Ok(None), "no ancestor is inside the scope");
+        assert_eq!(up("div:has(:scope)"), Ok(Some(vec!["a".to_owned()])));
+        assert_eq!(up("p >"), Err(MutationError::Syntax("not a valid selector")));
+    }
+
+    #[test]
+    fn matches_and_closest_read_the_state() {
+        let doc = html_compile::<Config>(FORM);
+        let i = by_id(&doc, "i");
+        let state = InteractionState {
+            hover_leaf: Some(i),
+            focus: Some(i),
+            ..InteractionState::default()
+        };
+        assert_eq!(matches::<Config>(&doc, &none(), i, ":hover"), Ok(false));
+        assert_eq!(matches::<Config>(&doc, &state, i, ":hover:focus"), Ok(true));
+        assert_eq!(
+            closest::<Config>(&doc, &state, i, "form:focus-within"),
+            Ok(Some(by_id(&doc, "f")))
+        );
+        assert_eq!(closest::<Config>(&doc, &none(), i, "form:focus-within"), Ok(None));
     }
 }

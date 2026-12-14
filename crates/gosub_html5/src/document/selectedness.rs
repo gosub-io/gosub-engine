@@ -59,6 +59,12 @@ impl Selectedness {
         select
     }
 
+    /// Forget a deleted select, with no option left in its list.
+    pub(crate) fn forget_select(&mut self, select: NodeId) {
+        self.selected.remove(&select);
+        self.without_enabled.remove(&select);
+    }
+
     pub(crate) fn is_option(&self, id: NodeId) -> bool {
         self.options.contains_key(&id)
     }

@@ -228,14 +228,23 @@ fn write_node<C: HasDocument>(
                 buf.push_str(name);
                 let overrides = attrs(id);
                 if let Some(attrs) = doc.attributes(id) {
-                    for (attr_name, attr_value) in attrs {
-                        if overrides.iter().any(|(name, _)| name == attr_name) {
+                    for (attr_name, attr_value) in attrs.iter_dom() {
+                        // A name with a lone surrogate is written as its text, with U+FFFD, so
+                        // two such names can come out the same. HTML keeps the first on reparse;
+                        // in XML a repeated name makes the whole document ill-formed, so there
+                        // such a name is left out.
+                        let attr_name = match (attr_name.as_str(), format) {
+                            (Some(text), _) => text,
+                            (None, Format::Html) => attr_name.lossy(),
+                            (None, Format::Xml) => continue,
+                        };
+                        if overrides.iter().any(|(name, _)| *name == attr_name) {
                             continue;
                         }
                         buf.push(' ');
                         write_attribute_name(attr_name, buf);
                         buf.push_str("=\"");
-                        write_escaped(attr_value, true, format, buf);
+                        write_escaped(attr_value.lossy(), true, format, buf);
                         buf.push('"');
                     }
                 }

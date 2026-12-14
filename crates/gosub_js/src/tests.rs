@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::rc::Rc;
 
@@ -7,7 +7,7 @@ use crate::convert::{clamp, enforce_range, finite, wrap_integer};
 use crate::{
     Accessor, Caught, Class, DomString, Ended, ErrorKind, InitError, JsResult, Namespace, NativeFn, ObjectClass,
     ProcessOptions, PropertyFlags, RawArgs, Realm, RealmOptions, ResolverRoot, Root, Runtime, Scope, ScriptOrigin,
-    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, WellKnownSymbol,
+    Terminator, Thrown, Trace, Traced, TracedList, TracedMap, Tracer, ValueKind, Weak, WellKnownSymbol,
 };
 use crate::{FromJs, IntoJs};
 
@@ -83,6 +83,7 @@ impl Runtime for Mock {
     type Terminator = Unused;
     type Slot = ();
     type RootSlot = ();
+    type WeakSlot = ();
     type Tracer<'t> = Unused;
 
     fn init(_: &ProcessOptions) -> bool {
@@ -357,6 +358,12 @@ impl<'s> Scope<'s, Mock> for MockScope {
     fn rooted(&mut self, _: &Root<Mock>) -> Option<Handle> {
         unused!()
     }
+    fn weak(&mut self, _: Handle, _: Box<dyn FnOnce()>) -> Weak<Mock> {
+        unused!()
+    }
+    fn weak_value(&mut self, _: &Weak<Mock>) -> Option<Handle> {
+        unused!()
+    }
     fn root_resolver(&mut self, _: Handle) -> ResolverRoot<Mock> {
         unused!()
     }
@@ -525,77 +532,4 @@ fn slots_are_known_through_the_types_that_hold_them() {
     // the cells hold none, by their const check
     assert!(!slots::<RefCell<Vec<String>>>());
     assert!(!slots::<Rc<RefCell<String>>>());
-}
-
-#[test]
-fn dom_string_code_units_survive_a_round_trip() {
-    let cases: &[&[u16]] = &[
-        &[],
-        &[0x61],
-        &[0xD800],
-        &[0xDC00],
-        &[0xDBFF],
-        &[0xDFFF],
-        // a reversed pair is two lone surrogates
-        &[0xDC00, 0xD800],
-        &[0x61, 0xD800, 0x62],
-        &[0xD800, 0xD800],
-        // a pair, then a lone high one at the end
-        &[0xD83D, 0xDE00, 0xD83D],
-        &[0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0xD800],
-    ];
-    for &units in cases {
-        assert_eq!(DomString::from_utf16(units).to_utf16(), units, "{units:x?}");
-    }
-}
-
-#[test]
-fn dom_string_without_a_lone_surrogate_is_a_str() {
-    let pair = DomString::from_utf16(&[0x61, 0xD83D, 0xDE00]);
-    assert_eq!(pair.as_str(), Some("a\u{1F600}"));
-    assert_eq!(DomString::from_utf16(&[]).as_str(), Some(""));
-    assert_eq!(DomString::from_utf16(&[0x61, 0xD800]).as_str(), None);
-    assert_eq!(DomString::from("abc").to_utf16(), [0x61, 0x62, 0x63]);
-}
-
-#[test]
-fn dom_string_lossy_text_is_the_usvstring_conversion() {
-    let cases: &[&[u16]] = &[
-        &[0x61, 0xD800, 0x62],
-        &[0xDC00, 0xD800],
-        &[0xD83D, 0xDE00, 0xDFFF],
-        &[0x20AC],
-    ];
-    for &units in cases {
-        let usv = String::from_utf16_lossy(units);
-        assert_eq!(DomString::from_utf16(units).to_string_lossy(), usv, "{units:x?}");
-    }
-}
-
-#[test]
-fn dom_strings_are_equal_by_code_units() {
-    let lone = DomString::from_utf16(&[0xD800]);
-    let replaced = DomString::from_utf16(&[0xFFFD]);
-    assert_ne!(lone, replaced);
-    assert_eq!(lone, DomString::from_utf16(&[0xD800]));
-    assert_eq!(replaced, DomString::from("\u{FFFD}"));
-    assert_eq!(DomString::from_utf16(&[0x61]), DomString::from(String::from("a")));
-    assert!(replaced == "\u{FFFD}" && lone != "\u{FFFD}");
-    let set: HashSet<DomString> = [lone.clone(), replaced, DomString::from_utf16(&[0xD800])].into();
-    assert_eq!(set.len(), 2);
-    assert!(set.contains(&lone));
-}
-
-#[test]
-fn dom_string_debug_shows_lone_surrogates() {
-    assert_eq!(
-        format!("{:?}", DomString::from_utf16(&[0x61, 0xD800, 0x22])),
-        "\"a\\u{d800}\\\"\""
-    );
-    assert_eq!(format!("{:?}", DomString::from("a\"")), "\"a\\\"\"");
-    // escaped as `str` escapes it, with or without a lone surrogate
-    let text = DomString::from_utf16(&[0x27, 0x0A, 0x5C]);
-    assert_eq!(format!("{text:?}"), format!("{:?}", "'\n\\"));
-    let lone = DomString::from_utf16(&[0x27, 0x0A, 0x5C, 0xD800]);
-    assert_eq!(format!("{lone:?}"), r#""'\n\\\u{d800}""#);
 }
