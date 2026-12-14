@@ -8,8 +8,10 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::interaction::InteractionState;
+use gosub_shared::node::NodeId;
 
 /// Where a script came from, for error messages and stack traces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -156,6 +158,83 @@ pub enum DocumentReadiness {
     Complete,
 }
 
+/// A mouse event the user caused, for the page's listeners (UI Events 3.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseInput {
+    /// `mousedown`, `mouseup`, `click` or `dblclick`.
+    pub kind: &'static str,
+    /// The element it is fired at.
+    pub target: NodeId,
+    /// 0 for the main button, 1 the middle, 2 the secondary one.
+    pub button: i16,
+    /// Where it happened in the viewport, in CSS px.
+    pub client_x: f64,
+    pub client_y: f64,
+    /// The click count.
+    pub detail: i32,
+}
+
+/// What an event the engine fires is aimed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventTarget {
+    Window,
+    Node(NodeId),
+}
+
+/// A keyboard event's members (UI Events 5.6.1), as the engine fills them in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyInit {
+    pub key: String,
+    pub code: String,
+    /// The legacy `keyCode`; for `keypress`, the character's code, as `charCode` is.
+    pub key_code: u32,
+    pub char_code: u32,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// What an event carries beyond `Event`'s members, and so which interface it is made with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventDetail {
+    /// An `Event`.
+    Plain,
+    Keyboard(KeyInit),
+    /// A `FocusEvent`; `related` is the element focus came from or goes to.
+    Focus {
+        related: Option<NodeId>,
+    },
+    /// `hashchange`: the URL before and after the fragment navigation.
+    HashChange {
+        old_url: String,
+        new_url: String,
+    },
+}
+
+/// An event the engine fires at a page's listeners: the user typed, focus moved, the URL's
+/// fragment changed. Data only, like everything else that crosses this interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomEvent {
+    pub target: EventTarget,
+    pub kind: String,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub detail: EventDetail,
+}
+
+impl DomEvent {
+    pub fn new(target: EventTarget, kind: &str, bubbles: bool, cancelable: bool, detail: EventDetail) -> Self {
+        Self {
+            target,
+            kind: kind.to_owned(),
+            bubbles,
+            cancelable,
+            detail,
+        }
+    }
+}
+
 /// A script engine with one global scope: what one document's scripts run in.
 pub trait ScriptHost {
     /// Runs a classic script to completion, with what `lent` lends it. A script that is ended
@@ -178,8 +257,35 @@ pub trait ScriptHost {
         self.microtask_checkpoint_with(Lent::default())
     }
 
-    /// The document `lent` lends has reached `readiness`. Runs no page script.
+    /// The document `lent` lends has reached `readiness`. Fires what HTML fires then
+    /// (`readystatechange`; `DOMContentLoaded` and the window's `load` at `Complete`), which
+    /// runs the page's listeners.
     fn document_readiness(&mut self, _readiness: DocumentReadiness, _lent: Lent<'_>) {}
+
+    /// Fires `event` at its target in the document `lent` lends, then runs the promise jobs its
+    /// listeners queued. False when a listener canceled it: its default action is not done.
+    fn dispatch_mouse_with(&mut self, _event: &MouseInput, _lent: Lent<'_>) -> Result<bool, ScriptError> {
+        Ok(true)
+    }
+
+    /// How long until a timer the scripts set is due: zero when one is, `None` when none is
+    /// set.
+    fn next_timer(&mut self) -> Option<Duration> {
+        None
+    }
+
+    /// Runs the timer callbacks that are due, each followed by its microtask checkpoint, with
+    /// what `lent` lends them. Only an ending (time or memory) is an error.
+    fn run_timers_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Fires `event` at the listeners of the document `lent` lends, then runs the promise jobs
+    /// they queued. False when a listener canceled it. Without listeners, a document or a
+    /// realm, nothing runs and it is not canceled. Only an ending (time or memory) is an error.
+    fn dispatch_event(&mut self, _event: &DomEvent, _lent: Lent<'_>) -> Result<bool, ScriptError> {
+        Ok(true)
+    }
 
     /// A handle that ends the running script with [`ScriptErrorKind::Terminated`].
     fn terminator(&self) -> ScriptTerminator;

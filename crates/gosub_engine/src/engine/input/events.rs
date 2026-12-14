@@ -3,10 +3,12 @@
 //! [`InputEvent`] and acts on the [`Effect`]s that come back, after judging each
 //! (`engine::tab::remote_effects`), whichever of the two holds the page.
 
+use super::page_events::{self, Seen};
 use super::{InputHost, KeyOutcome, PageInput};
 use crate::engine::context::ScrollKey;
 use crate::engine::events::{CursorShape, Modifiers, MouseButton};
 use crate::fork_server::protocol::{Effect, HitCursor, InputEvent, WireRect, WireReferrerPolicy};
+use gosub_interface::script::DomEvent;
 use gosub_shared::node::NodeId;
 
 /// A page that takes input as events: an [`InputHost`] that also keeps the page's
@@ -22,6 +24,11 @@ pub(crate) trait EventHost: InputHost {
     fn link_target(&self, href: &str) -> Option<String>;
     /// The border box of `node`'s layout element, in viewport CSS px.
     fn control_bounds(&self, node: NodeId) -> Option<WireRect>;
+    /// Fires `event` at the page's listeners; false when one canceled it. A page whose scripts
+    /// are elsewhere, or that has none, fires nothing.
+    fn fire(&mut self, _event: DomEvent) -> bool {
+        true
+    }
 }
 
 /// The input layer, run against `host`. Taken out for the call: the host borrow is the whole
@@ -54,7 +61,23 @@ pub(crate) fn dispatch_event<H: EventHost>(host: &mut H, event: InputEvent) -> V
     };
     let mut effects = Vec::new();
 
+    // The page's listeners get a key before the engine acts on it, and may cancel it. What
+    // they change themselves (a script's focus(), a value) is theirs: it is seen before the
+    // engine acts, so no event is fired for it twice.
+    let taken_by_page = match &event {
+        InputEvent::KeyDown { key, modifiers } => {
+            !page_events::key_down(host, key, Modifiers::from_bits_truncate(*modifiers))
+        }
+        InputEvent::KeyUp { key, modifiers } => {
+            page_events::key_up(host, key, Modifiers::from_bits_truncate(*modifiers));
+            false
+        }
+        _ => false,
+    };
+    let seen = Seen::of(host);
+
     match event {
+        InputEvent::KeyDown { .. } if taken_by_page => {}
         InputEvent::PointerDown { x, y, button } => {
             if button == MouseButton::Left {
                 // Click-to-focus before any activation; a link under the pointer is the tab's
@@ -116,6 +139,8 @@ pub(crate) fn dispatch_event<H: EventHost>(host: &mut H, event: InputEvent) -> V
             with_input(host, |input, host| input.blur(host));
         }
     }
+
+    seen.fire_changes(host);
 
     let focus_after = host.interaction_snapshot().focused_node();
     if focus_after != focus_before {

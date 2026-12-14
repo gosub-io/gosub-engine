@@ -6,7 +6,12 @@ use gosub_js_macros::interface;
 
 use crate::element::HTMLElement;
 use crate::node::NodeData;
-use crate::realm::{self, change, read, write};
+use gosub_interface::document::ControlEditState;
+use gosub_interface::interaction::InteractionState;
+use gosub_shared::node::NodeId;
+
+use crate::realm::{change, change_interaction, read, write};
+use crate::tree::DomTree;
 
 pub struct HTMLAnchorElement;
 
@@ -30,11 +35,12 @@ pub struct HTMLInputElement;
 // interface HTMLInputElement : HTMLElement, the value and checkedness members
 #[interface(name = "HTMLInputElement", extends = HTMLElement)]
 impl HTMLInputElement {
-    /// The value a script set, or else the `value` attribute. A checkbox or radio button
-    /// without the attribute is `on` (HTML 4.10.5.4, "default/on").
+    /// The value the user typed or a script set, or else the `value` attribute. A checkbox or
+    /// radio button without the attribute is `on` (HTML 4.10.5.4, "default/on").
     #[attribute]
     fn value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
-        if let Some(value) = realm::input_value::<R>(s, this.id())? {
+        let id = this.id();
+        if let Some(value) = change_interaction::<R, _>(s, |state| state.edits.get(&id).map(|e| e.value.clone()))? {
             return Ok(DomString::from(value));
         }
         read::<R, _>(s, |doc| {
@@ -50,7 +56,8 @@ impl HTMLInputElement {
         })
     }
 
-    /// Sets the value, not the attribute: the value is dirty from then on. A checkbox, radio,
+    /// Sets the value, not the attribute: the value is dirty from then on, and a new one puts
+    /// the caret after it (HTML 4.10.5.4, "value" mode). A checkbox, radio,
     /// hidden or button input has no value of its own and sets the attribute (HTML 4.10.5.4,
     /// the "default" and "default/on" modes). `null` is the empty string.
     fn set_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: Option<DomString>) -> JsResult<()> {
@@ -69,7 +76,8 @@ impl HTMLInputElement {
                 doc.set_attribute(this.id(), &DomString::from("value"), DomString::from(value))
             });
         }
-        realm::set_input_value::<R>(s, this.id(), value)
+        let id = this.id();
+        change_interaction::<R, _>(s, |state| set_edit_value(state, id, value))
     }
 
     /// Reflects the `value` attribute.
@@ -86,19 +94,16 @@ impl HTMLInputElement {
         set::<R>(s, this, "value", &value)
     }
 
-    /// The checkedness a script set, or else whether the `checked` attribute is there.
+    /// The checkedness the user or a script gave it, or else whether the `checked` attribute
+    /// is there.
     #[attribute]
     fn checked<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
-        if let Some(checked) = realm::input_checked::<R>(s, this.id())? {
-            return Ok(checked);
-        }
-        read::<R, _>(s, |doc| {
-            doc.get_attribute(this.id(), &DomString::from("checked")).is_some()
-        })
+        checkedness::<R>(s, this.id())
     }
 
+    /// A radio button that becomes checked unchecks the others of its group (HTML 4.10.5.1.16).
     fn set_checked<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
-        realm::set_input_checked::<R>(s, this.id(), value)
+        set_checkedness::<R>(s, this.id(), value)
     }
 
     /// Reflects the `checked` attribute.
@@ -163,4 +168,85 @@ fn url_attribute<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name:
 fn set<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str, value: &DomString) -> JsResult<()> {
     let name = DomString::from(name);
     change::<R, _>(s, |doc| doc.set_attribute(this.id(), &name, value.clone()))
+}
+
+/// Gives text control `id` the value `value` as a script sets it: the caret goes after it when
+/// it changed, and what the user typed is gone with the old value.
+/// The checkedness the user or a script gave `id`, or else whether its `checked` attribute is
+/// there.
+pub(crate) fn checkedness<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<bool> {
+    if let Some(checked) = change_interaction::<R, _>(s, |state| state.checked.get(&id).copied())? {
+        return Ok(checked);
+    }
+    read::<R, _>(s, |doc| doc.get_attribute(id, &DomString::from("checked")).is_some())
+}
+
+/// Sets the checkedness of `id`; a radio button that becomes checked unchecks the others of
+/// its group (HTML 4.10.5.1.16).
+pub(crate) fn set_checkedness<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, value: bool) -> JsResult<()> {
+    let group = if value {
+        read::<R, _>(s, |doc| radio_group(doc, id))?
+    } else {
+        Vec::new()
+    };
+    change_interaction::<R, _>(s, |state| {
+        state.set_checked(id, Some(value));
+        for other in group {
+            state.set_checked(other, Some(false));
+        }
+    })
+}
+
+pub(crate) fn set_edit_value(state: &mut InteractionState, id: NodeId, value: String) {
+    let caret = value.chars().count();
+    match state.edits.get_mut(&id) {
+        Some(edit) if edit.value == value => {}
+        Some(edit) => {
+            edit.value = value;
+            edit.caret = caret;
+            edit.anchor = None;
+        }
+        None => state.set_edit(id, Some(ControlEditState::new(value, caret))),
+    }
+}
+
+/// The other radio buttons of `id`'s group: in its tree, with the same `name` and the same
+/// form (HTML 4.10.5.1.16). The form is the nearest `form` ancestor; the `form` attribute is
+/// not read. Empty for one that is not a radio button or has no name.
+pub(crate) fn radio_group(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
+    let name = DomString::from("name");
+    let is_radio = |n: NodeId| {
+        doc.is_html_named(n, "input")
+            && doc
+                .get_attribute(n, &DomString::from("type"))
+                .and_then(DomString::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+    };
+    let form = |n: NodeId| {
+        let mut current = doc.parent(n);
+        while let Some(p) = current {
+            if doc.is_html_named(p, "form") {
+                return Some(p);
+            }
+            current = doc.parent(p);
+        }
+        None
+    };
+    let Some(group) = doc.get_attribute(id, &name).filter(|n| !n.is_empty() && is_radio(id)) else {
+        return Vec::new();
+    };
+    let owner = form(id);
+    let mut root = id;
+    while let Some(parent) = doc.parent(root) {
+        root = parent;
+    }
+    let mut others = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n != id && is_radio(n) && doc.get_attribute(n, &name) == Some(group) && form(n) == owner {
+            others.push(n);
+        }
+        stack.extend(doc.children(n).iter().rev());
+    }
+    others
 }

@@ -61,6 +61,7 @@ mod document;
 // tests, but there is no `allow-unreachable-in-tests` to match.
 #[allow(clippy::unreachable)]
 mod forms_tests;
+mod mouse;
 // Not switched on yet: only tests move a document half onto its thread.
 #[cfg_attr(not(test), allow(dead_code))]
 mod page_thread;
@@ -2436,6 +2437,24 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // A pointer move that resizes a textarea lays the page out again: the frame tick paces
         // those, as the tab worker does for one answered here.
         let paced = matches!(event, crate::fork_server::protocol::InputEvent::PointerMove { .. });
+        // On its thread the page's scripts see the mouse first (see `mouse`)
+        if let Some(PageHandle::Thread(thread)) = self.page.as_mut() {
+            let take = move |page: &mut DocumentState<C>, scripts: &mut crate::engine::script::Scripts<'_>| {
+                let before = page.damage.reports();
+                let effects = page.input_with_scripts(event, scripts);
+                (effects, page.damage.reports() != before)
+            };
+            // a thread that is gone says so when the replies are taken
+            let _ = thread.post_with_scripts(take, move |ctx, (effects, changed)| {
+                ctx.input_effects
+                    .extend(effects.into_iter().map(|effect| (provenance, effect)));
+                if changed {
+                    ctx.page_notes.dirty = true;
+                    ctx.page_notes.render_now |= !(paced && ctx.is_resizing());
+                }
+            });
+            return Some(InputTaken::Posted);
+        }
         let take = move |page: &mut DocumentState<C>| {
             // What this event changed, not what was pending before it: a half a renderer stands
             // in for keeps the damage it was made with.
@@ -2459,6 +2478,32 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.input_effects
             .extend(effects.into_iter().map(|effect| (provenance, effect)));
         Some(InputTaken::Document { changed })
+    }
+
+    /// The document moved from `old_url` to `new_url`, which differ in their fragment, without
+    /// a load: its `hashchange` listeners hear of it (HTML 7.4.2.3.3, "navigate to a
+    /// fragment"), and `location` says the new URL.
+    pub(crate) fn fragment_navigated(&mut self, old_url: String, new_url: String) {
+        use crate::engine::input::EventHost as _;
+        use gosub_interface::script::{DomEvent, EventDetail, EventTarget};
+        let fire = move |page: &mut DocumentState<C>| {
+            let before = page.damage.reports();
+            let event = DomEvent::new(
+                EventTarget::Window,
+                "hashchange",
+                false,
+                false,
+                EventDetail::HashChange { old_url, new_url },
+            );
+            page.fire(event);
+            page.damage.reports() != before
+        };
+        self.page_task_then(fire, |ctx, changed| {
+            if changed {
+                ctx.page_notes.dirty = true;
+                ctx.page_notes.render_now = true;
+            }
+        });
     }
 
     /// What the answers of the document half on its thread asked of the tab worker since the
@@ -7858,8 +7903,11 @@ mod tests {
         use super::{script_thread, settle};
         use crate::engine::script::ScriptThread;
         use crate::engine::settings_store;
+        use crate::fork_server::protocol::InputEvent;
         use crate::html::DefaultRenderConfig;
         use gosub_css3::system::Css3System;
+        #[cfg(feature = "js")]
+        use gosub_interface::script::{ScriptError, ScriptValue};
 
         type Ctx = BrowsingContext<DefaultRenderConfig>;
 
@@ -8724,10 +8772,11 @@ mod tests {
         }
 
         /// A script sent to the page's thread (ExecuteScript) is lent the document half's
-        /// document: to change while nothing renders from it, to read once a render shares it.
+        /// document to change, also once a render shares it: the change is news for the tab
+        /// half, which has the page rendered again.
         #[cfg(feature = "js")]
         #[tokio::test(flavor = "current_thread")]
-        async fn a_script_on_the_thread_is_lent_the_document_to_change_until_it_is_rendered() {
+        async fn a_script_on_the_thread_changes_the_document_before_and_after_it_is_rendered() {
             use gosub_interface::script::{ScriptError, ScriptValue};
 
             async fn run(thread: &ScriptThread, source: &str) -> Result<ScriptValue, ScriptError> {
@@ -8746,22 +8795,7 @@ mod tests {
                 Ok(ScriptValue::String(value.to_owned()))
             }
 
-            let mut ctx = context("<p id=a>one</p>");
-            let thread = Arc::new(ScriptThread::new(
-                Box::new(|| {
-                    let limits = crate::engine::script::ScriptLimits {
-                        heap_bytes: 32 * 1024 * 1024,
-                        single_threaded: false,
-                    };
-                    crate::engine::script::page_host::<DefaultRenderConfig>(
-                        limits,
-                        &crate::engine::script::Navigator::new(String::new(), None),
-                        Arc::new(|_, _| {}),
-                    )
-                }),
-                Arc::default(),
-            ));
-            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            let (mut ctx, thread) = on_scripted_thread("<p id=a>one</p>");
 
             let changed = run(
                 &thread,
@@ -8778,14 +8812,598 @@ mod tests {
 
             ctx.rebuild_pipeline_cache_if_needed();
             settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            let rendered = ctx.scene_epoch;
             assert_eq!(
                 run(&thread, "document.getElementById('a').textContent").await,
                 text("two")
             );
-            let error = run(&thread, "document.getElementById('a').textContent = 'three'")
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'three'").await,
+                text("three")
+            );
+            ctx.page_replies_ready().await;
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the change is news");
+            assert!(ctx.take_page_notes().dirty);
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("three"));
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("three")
+            );
+
+            // text data alone is a change too
+            assert_eq!(
+                run(&thread, "document.getElementById('a').firstChild.data = 'four'").await,
+                text("four")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
                 .await
-                .unwrap_err();
-            assert_eq!(error.message, "Error: the document is in use by the host");
+                .expect("the text change is news");
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.page_needs_render(), "the text change is news");
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent").await,
+                text("four")
+            );
+
+            // a node one script makes is there for the next, also when nothing shown changed
+            assert_eq!(
+                run(&thread, "globalThis.kept = document.createElement('b'); kept.nodeName").await,
+                text("B")
+            );
+            assert_eq!(
+                run(
+                    &thread,
+                    "const t = document.createTextNode('x'); document.body.appendChild(kept); \
+                     [t === kept, kept.nodeName, kept.parentNode === document.body].join()"
+                )
+                .await,
+                text("false,B,true")
+            );
+
+            // a write that shows nothing, then a change: the render is made from the change
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run(&thread, "globalThis.more = document.createElement('i'); more.nodeName").await,
+                text("I")
+            );
+            assert_eq!(
+                run(&thread, "document.getElementById('a').textContent = 'five'").await,
+                text("five")
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .expect("the change is news");
+            ctx.apply_page_replies().unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let rendered = super::ask(&mut ctx, |page| {
+                let doc = &page.document_adapter.as_ref().unwrap().doc;
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(
+                rendered.as_deref(),
+                Some("five"),
+                "the render reads the changed document"
+            );
+        }
+
+        /// `on_thread`, with a thread that makes the page a V8 host as a navigation does.
+        #[cfg(feature = "js")]
+        fn on_scripted_thread(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// Runs `script` on the page's thread and waits for its news.
+        #[cfg(feature = "js")]
+        async fn run_script(ctx: &mut Ctx, thread: &ScriptThread, script: &str) -> Result<ScriptValue, ScriptError> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    script.to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = tx.send(result);
+                    }),
+                )
+                .unwrap();
+            let result = rx.await.unwrap();
+            ctx.apply_page_replies().unwrap();
+            result
+        }
+
+        /// A press and a release on the page, taken in turn on its thread.
+        #[cfg(feature = "js")]
+        async fn press_and_release(ctx: &mut Ctx, x: f64, y: f64) -> Vec<crate::fork_server::protocol::Effect> {
+            use crate::engine::events::MouseButton;
+            ctx.update_hover(x, y);
+            let down = InputEvent::PointerDown {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            let up = InputEvent::PointerUp {
+                x,
+                y,
+                button: MouseButton::Left,
+            };
+            assert_eq!(ctx.input(up), Some(InputTaken::Posted));
+            settle(ctx).await;
+            ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect()
+        }
+
+        const LINKS: &str = r#"<a id=go href="/next" style="display:block;height:40px">go</a><a id=stay href="/no" style="display:block;height:40px"><span id=in>stay</span></a>"#;
+
+        fn navigates(effects: &[crate::fork_server::protocol::Effect]) -> Vec<String> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    crate::fork_server::protocol::Effect::Navigate { url, .. } => Some(url.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// A press and release on a page with scripts fire mousedown, mouseup and click at the
+        /// element under the pointer; the link is followed at the click, unless a listener
+        /// canceled it.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_click_on_the_page_reaches_its_listeners_and_a_canceled_one_follows_no_link() {
+            let (mut ctx, thread) = on_scripted_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; \
+                 for (const kind of ['mousedown', 'mouseup', 'click', 'dblclick']) \
+                     document.addEventListener(kind, (e) => seen.push(kind + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.detail)); \
+                 document.getElementById('stay').addEventListener('click', (e) => e.preventDefault())",
+            )
+            .await
+            .unwrap();
+
+            let effects = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "followed at the click");
+            let effects = press_and_release(&mut ctx, 20.0, 60.0).await;
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "canceled");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "mousedown go true 1,mouseup go true 1,click go true 1,\
+                     mousedown in true 1,mouseup in true 1,click in true 1"
+                        .to_owned()
+                ))
+            );
+        }
+
+        #[cfg(feature = "js")]
+        const FORM: &str = r#"<form id=f action="/go"><input id=q name=q value=x style="display:block;height:30px;margin:0"><button id=b style="display:block;height:30px;margin:0">go</button></form>"#;
+
+        /// A form a click on its submit button or Enter in its field submits gets a `submit`
+        /// event first; when a listener cancels it, nothing is navigated to.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_submit_a_listener_cancels_navigates_nowhere() {
+            let (mut ctx, thread) = on_scripted_thread(FORM);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            run_script(
+                &mut ctx,
+                &thread,
+                "globalThis.seen = []; globalThis.cancel = true; \
+                 document.addEventListener('submit', (e) => { \
+                     seen.push(e.type + ' ' + e.target.id + ' ' + e.isTrusted + ' ' + e.cancelable); \
+                     if (cancel) e.preventDefault() })",
+            )
+            .await
+            .unwrap();
+
+            let button = press_and_release(&mut ctx, 20.0, 55.0).await;
+            assert_eq!(
+                navigates(&button),
+                Vec::<String>::new(),
+                "the click's submit was canceled"
+            );
+
+            let field = press_and_release(&mut ctx, 20.0, 20.0).await;
+            assert_eq!(navigates(&field), Vec::<String>::new());
+            let enter = InputEvent::KeyDown {
+                key: "Enter".to_owned(),
+                modifiers: 0,
+            };
+            assert_eq!(ctx.input(enter.clone()), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), Vec::<String>::new(), "Enter's submit was canceled");
+
+            run_script(&mut ctx, &thread, "cancel = false").await.unwrap();
+            assert_eq!(ctx.input(enter), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects).len(), 1, "not canceled: submitted");
+            assert!(navigates(&effects)[0].contains("/go?q=x"), "{effects:?}");
+            assert_eq!(
+                run_script(&mut ctx, &thread, "seen.join()").await,
+                Ok(ScriptValue::String(
+                    "submit f true true,submit f true true,submit f true true".to_owned()
+                ))
+            );
+        }
+
+        /// Without scripts a press on a link follows it at once, as before.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_press_on_a_link_of_a_page_without_scripts_follows_it() {
+            let (mut ctx, _thread) = on_thread(LINKS);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.update_hover(20.0, 20.0);
+            let down = InputEvent::PointerDown {
+                x: 20.0,
+                y: 20.0,
+                button: crate::engine::events::MouseButton::Left,
+            };
+            assert_eq!(ctx.input(down), Some(InputTaken::Posted));
+            settle(&mut ctx).await;
+            let effects: Vec<_> = ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect();
+            assert_eq!(navigates(&effects), vec!["/next".to_owned()], "at the press");
+        }
+
+        /// A timer a script set runs on the page's thread when it is due, also after the
+        /// render: what it changes is news, and the page is rendered again.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_timer_changes_the_rendered_document_on_its_own() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let rendered = ctx.scene_epoch;
+
+            thread
+                .submit(
+                    "setTimeout(() => { document.getElementById('a').textContent = 'late' }, 30)".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(|_| {}),
+                )
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), ctx.page_replies_ready())
+                .await
+                .unwrap();
+            ctx.apply_page_replies().unwrap();
+            assert!(ctx.take_page_notes().dirty, "the timer's change is news");
+
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_ne!(ctx.scene_epoch, rendered, "rendered again");
+            let held = super::ask(&mut ctx, |page| {
+                let doc = page.document().unwrap();
+                let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+                doc.text_value(doc.children(a)[0]).map(str::to_owned)
+            })
+            .await;
+            assert_eq!(held.as_deref(), Some("late"));
+        }
+
+        /// A script after the render that changes nothing leaves the render as it is.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_that_reads_the_rendered_document_renders_nothing() {
+            let mut ctx = context("<p id=a>one</p>");
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.take_page_notes();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            thread
+                .submit(
+                    "document.getElementById('a').textContent".to_owned(),
+                    gosub_interface::script::ScriptOrigin::default(),
+                    Box::new(move |result| {
+                        let _ = reply.send(result);
+                    }),
+                )
+                .unwrap();
+            assert!(answer.await.unwrap().is_ok());
+            // a post after the script: its answer comes after any news of the script
+            settle(&mut ctx).await;
+            ctx.page_do(|_| ());
+            settle(&mut ctx).await;
+            assert!(!ctx.page_needs_render());
+            assert!(!ctx.take_page_notes().dirty);
+        }
+
+        /// A page script thread with the engine's own host, and the context's page moved onto it.
+        #[cfg(feature = "js")]
+        fn with_scripts(body: &str) -> (Ctx, Arc<ScriptThread>) {
+            let mut ctx = context(body);
+            let thread = Arc::new(ScriptThread::new(
+                Box::new(|| {
+                    let limits = crate::engine::script::ScriptLimits {
+                        heap_bytes: 32 * 1024 * 1024,
+                        single_threaded: false,
+                    };
+                    crate::engine::script::page_host::<DefaultRenderConfig>(
+                        limits,
+                        &crate::engine::script::Navigator::new(String::new(), None),
+                        Arc::new(|_, _| {}),
+                    )
+                }),
+                Arc::default(),
+            ));
+            ctx.move_page_to_thread(Arc::clone(&thread)).unwrap();
+            (ctx, thread)
+        }
+
+        /// `source`'s value as text, or what it threw.
+        #[cfg(feature = "js")]
+        async fn script(thread: &ScriptThread, source: &str) -> String {
+            use gosub_interface::script::ScriptValue;
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let sent = thread.submit(
+                source.to_owned(),
+                gosub_interface::script::ScriptOrigin::default(),
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            );
+            sent.unwrap();
+            match answer.await.unwrap() {
+                Ok(ScriptValue::String(text)) => text,
+                Ok(other) => format!("{other:?}"),
+                Err(error) => error.message,
+            }
+        }
+
+        /// What the user types reaches the page's key and form listeners, in the order a
+        /// browser fires them, and the value they read is what was typed.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn typing_fires_key_input_and_change_events() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f value=x><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['keydown', 'keypress', 'keyup']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + e.key + ':' + e.keyCode + ':' + e.which + ':' + e.isTrusted));
+                for (const k of ['input', 'change']) f.addEventListener(k, e => log.push(e.type + ':' + f.value));
+                for (const k of ['focus', 'blur', 'focusin', 'focusout']) f.addEventListener(k, e =>
+                    log.push(e.type + ':' + (e.relatedTarget ? e.relatedTarget.id : null)));
+                f.focus(); log.push('active:' + document.activeElement.id); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let key = |key: &str| InputEvent::KeyDown {
+                key: key.to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(key("a"));
+            ctx.input(InputEvent::KeyUp {
+                key: "a".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(key("Enter"));
+            ctx.input(key("Tab"));
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ')").await,
+                "focus:null focusin:null active:f \
+                 keydown:a:65:65:true keypress:a:97:97:true input:xa keyup:a:65:65:true \
+                 keydown:Enter:13:13:true keypress:Enter:13:13:true change:xa \
+                 keydown:Tab:9:9:true blur:o focusout:o"
+            );
+        }
+
+        /// Escape leaves the focus where it is: an edit's keyup Escape handler sees the field
+        /// still focused, and the only blur is its own.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn escape_keeps_the_focus() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', e => { log.push('keyup:' + (document.activeElement === f)); f.blur(); });
+                f.addEventListener('blur', () => log.push('blur')); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyDown {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "keyup:true blur");
+        }
+
+        /// A keyup listener that blurs the field (TodoMVC's Escape) fires the blur once.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_blur_from_a_keyup_listener_is_fired_once() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                f.addEventListener('keyup', () => f.blur());
+                for (const k of ['blur', 'focusout']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.input(InputEvent::KeyUp {
+                key: "Escape".to_owned(),
+                modifiers: 0,
+            });
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "blur focusout");
+        }
+
+        /// Enter in a textarea is a new line: the change waits for the blur.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn enter_in_a_textarea_does_not_commit_it() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<textarea id=f></textarea><input id=o>");
+            let setup = "window.log = []; const f = document.getElementById('f');
+                for (const k of ['input', 'change']) f.addEventListener(k, () => log.push(k)); f.focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for key in ["a", "Enter", "b", "Tab"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: key.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "log.join(' ')").await, "input input input change");
+        }
+
+        /// A canceled keydown or keypress keeps the key from the field.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_canceled_key_is_not_typed() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts("<input id=f>");
+            let setup = "const f = document.getElementById('f'); f.focus();
+                f.addEventListener('keydown', e => { if (e.key === 'b') e.preventDefault(); });
+                f.addEventListener('keypress', e => { if (e.key === 'c') e.preventDefault(); }); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            for k in ["a", "b", "c", "d"] {
+                ctx.input(InputEvent::KeyDown {
+                    key: k.to_owned(),
+                    modifiers: 0,
+                });
+            }
+            settle(&mut ctx).await;
+            assert_eq!(script(&thread, "f.value").await, "ad");
+        }
+
+        /// Space on a focused checkbox toggles it with input and change; a radio button checked
+        /// by the user fires them, the one it unchecked does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_toggled_control_fires_input_and_change() {
+            use crate::fork_server::protocol::InputEvent;
+            let (mut ctx, thread) = with_scripts(
+                "<input id=c type=checkbox><input id=r1 type=radio name=g checked><input id=r2 type=radio name=g>",
+            );
+            let setup = "window.log = [];
+                for (const el of document.querySelectorAll('input'))
+                    for (const k of ['input', 'change']) el.addEventListener(k, e => log.push(k + ':' + el.id + ':' + el.checked));
+                document.getElementById('c').focus(); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            let space = || InputEvent::KeyDown {
+                key: " ".to_owned(),
+                modifiers: 0,
+            };
+            ctx.input(space());
+            assert_eq!(
+                script(&thread, "document.getElementById('r2').focus(); 'ok'").await,
+                "ok"
+            );
+            ctx.input(space());
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join(' ') + ' ' + document.getElementById('r1').checked").await,
+                "input:c:true change:c:true input:r2:true change:r2:true false"
+            );
+        }
+
+        /// A script that changes a value, a checkedness or the focus of a rendered page has it
+        /// rendered again; one that only reads them does not.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_script_changing_the_form_state_damages_the_page() {
+            let (mut ctx, thread) = with_scripts("<input id=f><input id=c type=checkbox>");
+            // the realm gets its document from a script before the render, as a page's own do
+            assert_eq!(script(&thread, "document.body.tagName").await, "BODY");
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            let damaged = |page: &mut DocumentState<DefaultRenderConfig>| page.facts().needs_render;
+            assert!(!super::ask(&mut ctx, damaged).await, "rendered");
+            for change in [
+                "document.getElementById('f').value",
+                "document.getElementById('f').value = 'x'",
+                "document.getElementById('c').checked = true",
+                "document.getElementById('f').focus()",
+            ] {
+                let answer = script(&thread, change).await;
+                assert!(!answer.contains("Error"), "{change}: {answer}");
+                let read_only = !change.contains('=') && !change.contains("focus");
+                assert_eq!(super::ask(&mut ctx, damaged).await, !read_only, "{change}");
+                ctx.rebuild_pipeline_cache_if_needed();
+                settle(&mut ctx).await;
+            }
+        }
+
+        /// A fragment navigation tells the page's hashchange listeners the URLs.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_fragment_navigation_fires_hashchange() {
+            let (mut ctx, thread) = with_scripts("<p>x</p>");
+            let setup = "window.log = []; window.addEventListener('hashchange', e =>
+                log.push(e.constructor.name + ' ' + e.oldURL + ' ' + e.newURL + ' ' + e.bubbles)); 'ok'";
+            assert_eq!(script(&thread, setup).await, "ok");
+            ctx.fragment_navigated("http://test.local/".to_owned(), "http://test.local/#/active".to_owned());
+            settle(&mut ctx).await;
+            assert_eq!(
+                script(&thread, "log.join()").await,
+                "HashChangeEvent http://test.local/ http://test.local/#/active false"
+            );
         }
     }
 }

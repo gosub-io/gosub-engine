@@ -21,6 +21,8 @@ use gosub_js_api::console;
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 
+use gosub_shared::node::NodeId;
+
 use crate::node::Node;
 use crate::realm::{dom, read, wrap};
 
@@ -155,7 +157,7 @@ fn read_options<'s, R: Runtime>(
 }
 
 /// A `boolean` dictionary member: `None` when it is `undefined`.
-fn member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<bool>> {
+pub(crate) fn member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<bool>> {
     let value = s.get(object, key)?;
     if matches!(s.kind(value), ValueKind::Undefined) {
         return Ok(None);
@@ -286,6 +288,8 @@ pub struct EventData<R: Runtime> {
     canceled: Cell<bool>,
     in_passive_listener: Cell<bool>,
     dispatching: Cell<bool>,
+    /// Fired by the engine for what the user did, not by a script.
+    pub(crate) trusted: Cell<bool>,
     phase: Cell<u16>,
     target: Pin<Box<Traced<R>>>,
     current_target: Pin<Box<Traced<R>>>,
@@ -296,16 +300,16 @@ pub struct EventData<R: Runtime> {
 
 /// An `EventInit`, or the `EventInit` part of a `CustomEventInit`.
 #[derive(Default)]
-struct Init {
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
+pub(crate) struct Init {
+    pub(crate) bubbles: bool,
+    pub(crate) cancelable: bool,
+    pub(crate) composed: bool,
 }
 
 /// Reads an `EventInit` dictionary; `detail` reads the `detail` of a `CustomEventInit` too,
 /// after the inherited members. A value that is not `undefined`, `null` or an object is a
 /// `TypeError`.
-fn event_init<'s, R: Runtime>(
+pub(crate) fn event_init<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     value: Option<R::Value<'s>>,
     detail: bool,
@@ -335,7 +339,7 @@ fn event_init<'s, R: Runtime>(
 }
 
 /// Milliseconds since the realm's time origin, coarsened to 0.1 ms: the event's `timeStamp`.
-fn now<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<f64> {
+pub(crate) fn now<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<f64> {
     Ok(coarsen(dom::<R>(s)?.time_origin()))
 }
 
@@ -345,7 +349,7 @@ fn coarsen(origin: Instant) -> f64 {
 }
 
 impl<R: Runtime> EventData<R> {
-    fn new(kind: DomString, init: &Init, time_stamp: f64) -> Self {
+    pub(crate) fn new(kind: DomString, init: &Init, time_stamp: f64) -> Self {
         Self {
             kind: RefCell::new(kind),
             bubbles: Cell::new(init.bubbles),
@@ -356,6 +360,7 @@ impl<R: Runtime> EventData<R> {
             canceled: Cell::new(false),
             in_passive_listener: Cell::new(false),
             dispatching: Cell::new(false),
+            trusted: Cell::new(false),
             phase: Cell::new(Event::NONE),
             target: Traced::boxed(),
             current_target: Traced::boxed(),
@@ -506,11 +511,11 @@ impl Event {
         this.composed.get()
     }
 
-    /// False: every event is made or dispatched by a script; the engine fires none yet.
+    /// True for an event the engine fired for what the user did, false for one a script made.
     #[attribute(readonly)]
     #[legacy_unforgeable]
-    fn is_trusted<R: Runtime>(_this: &EventData<R>) -> bool {
-        false
+    fn is_trusted<R: Runtime>(this: &EventData<R>) -> bool {
+        this.trusted.get()
     }
 
     #[attribute(readonly)]
@@ -591,6 +596,186 @@ impl CustomEvent {
         this.event.initialize(s, kind, bubbles, cancelable);
         s.store(this.detail.as_ref(), detail);
     }
+}
+
+/// What a mouse event says besides the event's own: `MouseEventInit`, with `UIEventInit`'s
+/// `detail` and `EventModifierInit`'s keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MouseInit {
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub client_x: f64,
+    pub client_y: f64,
+    pub button: i16,
+    pub buttons: u16,
+    /// The click count, for `click`, `dblclick`, `mousedown` and `mouseup`.
+    pub detail: i32,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+}
+
+/// A `MouseEvent`'s data: an event's, and what [`MouseInit`] says.
+#[derive(Trace)]
+pub struct MouseEventData<R: Runtime> {
+    event: EventData<R>,
+    #[trace(skip)]
+    init: MouseInit,
+}
+
+impl<R: Runtime> Embeds<EventData<R>> for MouseEventData<R> {
+    fn parent_data(&self) -> &EventData<R> {
+        &self.event
+    }
+}
+
+/// A numeric dictionary member, 0 when it is `undefined`.
+fn number<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<f64> {
+    let value = s.get(object, key)?;
+    if matches!(s.kind(value), ValueKind::Undefined) {
+        return Ok(0.0);
+    }
+    let number = s.to_number(value)?;
+    Ok(if number.is_finite() { number } else { 0.0 })
+}
+
+pub struct MouseEvent;
+
+// interface MouseEvent : UIEvent, with UIEvent's detail and view on it: there is no UIEvent yet
+#[interface(extends = Event, data = MouseEventData<R>)]
+impl MouseEvent {
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional] init: Option<R::Value<'s>>,
+    ) -> JsResult<MouseEventData<R>> {
+        let object = init.and_then(|value| s.as_object(value));
+        let (event, _) = event_init::<R>(s, init, false, "MouseEvent constructor")?;
+        let mut mouse = MouseInit::default();
+        if let Some(object) = object {
+            mouse.screen_x = number::<R>(s, object, "screenX")?;
+            mouse.screen_y = number::<R>(s, object, "screenY")?;
+            mouse.client_x = number::<R>(s, object, "clientX")?;
+            mouse.client_y = number::<R>(s, object, "clientY")?;
+            // WebIDL short, unsigned short and long: wrapped, as the binding of each would
+            mouse.button = number::<R>(s, object, "button")? as i64 as i16;
+            mouse.buttons = number::<R>(s, object, "buttons")? as i64 as u16;
+            mouse.detail = number::<R>(s, object, "detail")? as i64 as i32;
+            mouse.ctrl_key = member::<R>(s, object, "ctrlKey")?.unwrap_or(false);
+            mouse.shift_key = member::<R>(s, object, "shiftKey")?.unwrap_or(false);
+            mouse.alt_key = member::<R>(s, object, "altKey")?.unwrap_or(false);
+            mouse.meta_key = member::<R>(s, object, "metaKey")?.unwrap_or(false);
+        }
+        Ok(MouseEventData {
+            event: EventData::new(kind, &event, now::<R>(s)?),
+            init: mouse,
+        })
+    }
+
+    #[attribute(readonly)]
+    fn screen_x<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.screen_x
+    }
+
+    #[attribute(readonly)]
+    fn screen_y<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.screen_y
+    }
+
+    #[attribute(readonly)]
+    fn client_x<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.client_x
+    }
+
+    #[attribute(readonly)]
+    fn client_y<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.client_y
+    }
+
+    /// The legacy alias of `clientX`.
+    #[attribute(readonly)]
+    fn x<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.client_x
+    }
+
+    #[attribute(readonly)]
+    fn y<R: Runtime>(this: &MouseEventData<R>) -> f64 {
+        this.init.client_y
+    }
+
+    #[attribute(readonly)]
+    fn button<R: Runtime>(this: &MouseEventData<R>) -> i16 {
+        this.init.button
+    }
+
+    #[attribute(readonly)]
+    fn buttons<R: Runtime>(this: &MouseEventData<R>) -> u16 {
+        this.init.buttons
+    }
+
+    #[attribute(readonly)]
+    fn detail<R: Runtime>(this: &MouseEventData<R>) -> i32 {
+        this.init.detail
+    }
+
+    /// The window: the global.
+    #[attribute(readonly)]
+    fn view<'s, R: Runtime>(_this: &MouseEventData<R>, s: &mut R::Scope<'s>) -> R::Object<'s> {
+        s.global()
+    }
+
+    /// Always null: no event the engine fires has one yet.
+    #[attribute(readonly)]
+    fn related_target<'s, R: Runtime>(_this: &MouseEventData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.null()
+    }
+
+    #[attribute(readonly)]
+    fn ctrl_key<R: Runtime>(this: &MouseEventData<R>) -> bool {
+        this.init.ctrl_key
+    }
+
+    #[attribute(readonly)]
+    fn shift_key<R: Runtime>(this: &MouseEventData<R>) -> bool {
+        this.init.shift_key
+    }
+
+    #[attribute(readonly)]
+    fn alt_key<R: Runtime>(this: &MouseEventData<R>) -> bool {
+        this.init.alt_key
+    }
+
+    #[attribute(readonly)]
+    fn meta_key<R: Runtime>(this: &MouseEventData<R>) -> bool {
+        this.init.meta_key
+    }
+}
+
+/// Fires a `MouseEvent` of `kind` at `target`. It bubbles and can be canceled, as the
+/// `mousedown`, `mouseup`, `click` and `dblclick` of UI Events 3.5 do. `trusted` when the user
+/// did it rather than a script (`click()`). False when a listener canceled it.
+pub fn fire_mouse<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: NodeId,
+    kind: &str,
+    init: MouseInit,
+    trusted: bool,
+) -> JsResult<bool> {
+    let target = wrap::<R>(s, target)?;
+    let event = Init {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+    };
+    let data = MouseEventData {
+        event: EventData::new(DomString::from(kind), &event, now::<R>(s)?),
+        init,
+    };
+    data.event.trusted.set(trusted);
+    let event = s.new_instance::<MouseEvent>(data)?;
+    dispatch::<R>(s, target, event, "fire")
 }
 
 /// One stop of a dispatch: a target and its listener list.
@@ -783,6 +968,37 @@ fn call<'s, R: Runtime>(
     Ok(())
 }
 
+/// Where the engine fires an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FireAt {
+    /// The realm's document.
+    Document,
+    /// The window, the global.
+    Window,
+    Node(NodeId),
+}
+
+/// Fires a trusted `Event` of `kind` that cannot be canceled, at the realm's document or
+/// window. What a listener throws is reported; only a termination is an error.
+pub fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, at: FireAt, kind: &str, bubbles: bool) -> JsResult<()> {
+    let target = match at {
+        FireAt::Window => s.global(),
+        FireAt::Document => {
+            let root = read::<R, _>(s, |doc| doc.root())?;
+            wrap::<R>(s, root)?
+        }
+        FireAt::Node(id) => wrap::<R>(s, id)?,
+    };
+    let init = Init {
+        bubbles,
+        ..Init::default()
+    };
+    let data = EventData::new(DomString::from(kind), &init, now::<R>(s)?);
+    data.trusted.set(true);
+    let event = s.new_instance::<Event>(data)?;
+    dispatch::<R>(s, target, event, "fire").map(drop)
+}
+
 /// Puts the window's `addEventListener`, `removeEventListener` and `dispatchEvent` on the
 /// global, over the realm's window listeners.
 pub(crate) fn install_window<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Object<'s>) -> JsResult<()> {
@@ -795,6 +1011,76 @@ pub(crate) fn install_window<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Ob
         let function = s.new_function(name, length, call)?;
         s.define(global, name, function.into(), PropertyFlags::DEFAULT)?;
     }
+    Ok(())
+}
+
+/// Puts the event handler IDL attributes (HTML 8.1.8.1) on `HTMLElement` and `Document`
+/// instances and on the window: `onclick` and the like. A handler is a listener added at its
+/// first set, which calls what the attribute holds then; one that returns false cancels the
+/// event. Defined by a script: an attribute per event and target is a lot of members for what
+/// is one accessor pair. The `onclick="..."` content attributes are not compiled.
+pub(crate) fn install_handlers<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    const HANDLERS: &str = "(function (targets, windowOnly) {
+        const kept = new WeakMap();
+        const common = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error',
+            'focus', 'input', 'keydown', 'keypress', 'keyup', 'load', 'mousedown', 'mouseenter',
+            'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'reset', 'resize',
+            'scroll', 'select', 'submit', 'wheel'];
+        function define(target, type) {
+            Object.defineProperty(target, 'on' + type, {
+                get: function () {
+                    const handlers = kept.get(this);
+                    return (handlers && handlers[type] && handlers[type].handler) || null;
+                },
+                set: function (value) {
+                    const handler = (typeof value === 'function' || (typeof value === 'object' && value !== null))
+                        ? value : null;
+                    let handlers = kept.get(this);
+                    if (!handlers) { handlers = Object.create(null); kept.set(this, handlers); }
+                    const entry = handlers[type];
+                    if (entry) { entry.handler = handler; return; }
+                    if (handler === null) { return; }
+                    const added = { handler: handler };
+                    handlers[type] = added;
+                    this.addEventListener(type, function (event) {
+                        const call = added.handler;
+                        if (typeof call !== 'function') { return; }
+                        if (call.call(this, event) === false) { event.preventDefault(); }
+                    });
+                },
+                enumerable: true,
+                configurable: true
+            });
+        }
+        targets.forEach(function (target) { common.forEach(function (type) { define(target, type); }); });
+        windowOnly.forEach(function (type) { define(globalThis, type); });
+        common.forEach(function (type) { define(globalThis, type); });
+    })";
+    let origin = gosub_js::ScriptOrigin {
+        url: "gosub:event-handlers".to_owned(),
+        ..Default::default()
+    };
+    let define = s.evaluate(HANDLERS, &origin)?;
+    let Some(define) = s.as_function(define) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "the event handlers could not be defined"));
+    };
+    let mut prototypes = Vec::new();
+    for interface in ["HTMLElement", "Document"] {
+        let global = s.global();
+        let constructor = s.get(global, interface)?;
+        let Some(constructor) = s.as_object(constructor) else {
+            return Err(s.throw_error(ErrorKind::TypeError, "an interface is missing"));
+        };
+        prototypes.push(s.get(constructor, "prototype")?);
+    }
+    let targets = s.new_array(&prototypes)?;
+    let mut window_only = Vec::new();
+    for kind in ["hashchange", "message", "popstate", "beforeunload", "unload"] {
+        window_only.push(s.string(kind)?.into());
+    }
+    let window_only = s.new_array(&window_only)?;
+    let undefined = s.undefined();
+    s.call(define, undefined, &[targets.into(), window_only.into()])?;
     Ok(())
 }
 

@@ -15,6 +15,7 @@ mod dataset;
 mod document;
 mod element;
 mod event;
+mod focus;
 mod html_collection;
 mod html_element;
 mod lend;
@@ -25,6 +26,7 @@ mod realm;
 mod style;
 mod token_list;
 mod tree;
+mod ui_event;
 
 use std::rc::Rc;
 
@@ -33,7 +35,10 @@ use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, Script
 pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLTemplateElement};
-pub use event::{CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData};
+pub use event::{
+    fire, fire_mouse, CustomEvent, CustomEventData, Event, EventData, EventTarget, EventTargetData, FireAt, MouseEvent,
+    MouseEventData, MouseInit,
+};
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
 pub use lend::Lending;
@@ -43,6 +48,9 @@ pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, I
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
+pub use ui_event::{
+    fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
+};
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
 /// configurable.
@@ -97,6 +105,10 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, EventTarget>(s, global)?;
     interface::<R, Event>(s, global)?;
     interface::<R, CustomEvent>(s, global)?;
+    interface::<R, MouseEvent>(s, global)?;
+    interface::<R, KeyboardEvent>(s, global)?;
+    interface::<R, FocusEvent>(s, global)?;
+    interface::<R, HashChangeEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -128,8 +140,26 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
     event::install_window::<R>(s, global)?;
+    event::install_handlers::<R>(s)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
+}
+
+/// Gives the realm `location` for the URL of its document, `about:blank` when it has none.
+/// `navigate` gets each navigation a script asks for, as [`gosub_js_api::location::install`]
+/// says. Once per realm, after [`install`] or [`install_lent`].
+pub fn install_location<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    navigate: impl Fn(gosub_js_api::location::Navigation) + 'static,
+) -> JsResult<()> {
+    let href = realm::read::<R, _>(s, |doc| doc.url())?;
+    let url = href
+        .and_then(|href| gosub_js_api::url::Url::parse(&href, None).ok())
+        .or_else(|| gosub_js_api::url::Url::parse("about:blank", None).ok());
+    match url {
+        Some(url) => gosub_js_api::location::install::<R>(s, url, navigate),
+        None => Err(s.throw_error(ErrorKind::TypeError, "the document has no URL")),
+    }
 }
 
 /// Puts the interface object of `C` on `global`, under its name.

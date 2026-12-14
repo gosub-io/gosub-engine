@@ -97,6 +97,8 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// The referrer policy that link asks for (see [`crate::html::link_referrer_policy`]);
     /// `None` leaves the document's.
     pub(super) hover_link_policy: Option<gosub_sonar::ReferrerPolicy>,
+    /// The press a page's scripts wait for the release of, and the click count.
+    pub(super) mouse: super::mouse::Mouse,
     /// Cursor shape for what is under the pointer, as the tab half hit it (see [`Self::hover`]).
     pub(super) hover_cursor: CursorShape,
     /// Gestures in progress and what the last one asked of the embedder; see [`PageInput`].
@@ -287,6 +289,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             hover_chain_sensitive: false,
             hover_link_url: None,
             hover_link_policy: None,
+            mouse: Default::default(),
             hover_cursor: CursorShape::Default,
             input: setup.input,
             autofocus: Default::default(),
@@ -323,31 +326,67 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// Calls `run` once, with the document and the interaction state lent to a script of the
-    /// page. The document is lent to be changed while nothing else holds it (no render yet);
-    /// once a render shares it, to be read only, until a change can reach the screen.
-    /// Afterwards the ids this half keeps are let go of where the script freed their node.
-    pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) {
-        let Some(doc) = self.document.as_mut() else {
-            return run(Lent::default());
-        };
-        if Arc::get_mut(doc).is_none() {
-            return run(Lent {
-                document: Some(LentDocument::Shared(&*doc)),
-                interaction: Some(&mut self.interaction),
-            });
+    /// page, to be changed. While nothing else holds the document (no render yet) it is lent
+    /// itself. Once a render shares it a copy is lent, which takes its place when the script
+    /// wrote to it (a node it made and keeps, a pin, also when nothing shown changed). When
+    /// the script changed what the page shows, the render made from the old document is
+    /// dropped and the page rendered anew. Afterwards the ids this half keeps are let go of
+    /// where the script freed their node. Returns whether the script changed what it shows,
+    /// or the focus, a value or a checkedness; the page is rendered again then.
+    pub(super) fn lend_to_scripts(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
+        let before = ScriptVisible::of(&self.interaction);
+        let changed = self.lend(run);
+        if ScriptVisible::of(&self.interaction) == before {
+            return changed;
         }
-        let changes = doc.changes();
-        run(Lent {
-            document: Arc::get_mut(doc).map(|doc| LentDocument::Mut(doc)),
-            interaction: Some(&mut self.interaction),
-        });
-        if doc.changes() != changes {
+        self.damage.rebuild();
+        true
+    }
+
+    fn lend(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
+        let Some(doc) = self.document.as_mut() else {
+            run(Lent::default());
+            return false;
+        };
+        let shown = |doc: &EngineDocument<C>| (doc.changes(), doc.data_changes());
+        let before = shown(doc);
+        let changed = match Arc::get_mut(doc) {
+            Some(doc) => {
+                run(Lent {
+                    document: Some(LentDocument::Mut(doc)),
+                    interaction: Some(&mut self.interaction),
+                });
+                shown(doc) != before
+            }
+            None => {
+                // A copy per call, also when the script changes nothing: the render reads the
+                // document while it is shared, so it cannot be lent itself.
+                let writes = doc.writes();
+                let mut copy = EngineDocument::<C>::clone(doc);
+                run(Lent {
+                    document: Some(LentDocument::Mut(&mut copy)),
+                    interaction: Some(&mut self.interaction),
+                });
+                if copy.writes() != writes {
+                    *doc = Arc::new(copy);
+                }
+                shown(doc) != before
+            }
+        };
+        if changed {
+            // Made from the document before the change. Also when it was lent itself: a
+            // copy kept for a script's write alone leaves them holding the one it replaced.
+            self.document_adapter = None;
+            self.retained_layout = None;
+            self.hover_fingerprints = None;
+            let doc = &**doc;
             self.interaction.prune::<C>(doc);
             if self.hover_leaf.is_some_and(|leaf| !doc.contains(leaf)) {
                 self.hover_leaf = None;
             }
             self.damage.rebuild();
         }
+        changed
     }
 
     /// Install the rasterizer the tab got after this document.
@@ -1445,6 +1484,25 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 }
 
+/// What a script can change in the interaction state and the page shows: the focus, the
+/// typed values and the checkedness.
+#[derive(PartialEq)]
+struct ScriptVisible {
+    focus: Option<NodeId>,
+    values: std::collections::HashMap<NodeId, String>,
+    checked: std::collections::HashMap<NodeId, bool>,
+}
+
+impl ScriptVisible {
+    fn of(state: &InteractionState) -> Self {
+        Self {
+            focus: state.focus,
+            values: state.edits.iter().map(|(&id, edit)| (id, edit.value.clone())).collect(),
+            checked: state.checked.clone(),
+        }
+    }
+}
+
 impl<C: RenderConfiguration> HasConfig for DocumentState<C> {
     fn config(&self) -> &Config {
         &self.config_store
@@ -1524,6 +1582,12 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
     /// As written: the tab resolves it against the document it navigates from.
     fn link_target(&self, href: &str) -> Option<String> {
         Some(href.to_owned())
+    }
+
+    fn fire(&mut self, event: gosub_interface::script::DomEvent) -> bool {
+        let mut fired = true;
+        self.lend_to_scripts(&mut |lent| fired = crate::engine::script::fire_event(&event, lent));
+        fired
     }
 
     fn control_bounds(&self, node: NodeId) -> Option<crate::fork_server::protocol::WireRect> {

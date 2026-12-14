@@ -1,8 +1,8 @@
 //! The page's script host on a `gosub_js` runtime.
 
 use gosub_interface::script::{
-    DocumentReadiness, Lent, LentDocument, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
-    ScriptValue,
+    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptHost,
+    ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -11,6 +11,9 @@ use gosub_js_dom::Lending;
 
 use crate::console::{self, ConsoleSink};
 use crate::thread::unavailable;
+
+/// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
+const TIMERS_PER_TURN: usize = 64;
 
 /// Limits for the host of one page.
 #[derive(Clone, Copy, Debug)]
@@ -94,9 +97,10 @@ impl<R: Runtime> JsHost<R> {
             s.try_catch(|s| {
                 gosub_js_api::window::install_performance::<R>(s)?;
                 gosub_js_api::window::install_queue_microtask::<R>(s)?;
-                // the callbacks wait for an event loop to run them (GOS-790); till then a
-                // page that sets a timer at least does not throw
-                gosub_js_api::timers::install::<R>(s)
+                gosub_js_api::url::install::<R>(s)?;
+                gosub_js_api::window::install_message_channel::<R>(s)?;
+                // run by the page's script thread when they are due (`run_timers_with`)
+                gosub_js_api::timers::install_on_clock::<R>(s)
             })
             .map_err(|e| unavailable(&format!("no window: {}", caught_text::<R>(e))))?;
             s.try_catch(|s| json_stringify::<R>(s))
@@ -153,6 +157,13 @@ impl<R: Runtime> JsHost<R> {
         });
         self.dom = match installed {
             Ok(()) => {
+                self.realm.enter(|s| {
+                    let navigate =
+                        |navigation| log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+                    if let Err(e) = s.try_catch(|s| gosub_js_dom::install_location::<R>(s, navigate)) {
+                        log::warn!("the page's scripts run without a location: {}", caught_text::<R>(e));
+                    }
+                });
                 let readiness = self.readiness;
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
@@ -164,6 +175,22 @@ impl<R: Runtime> JsHost<R> {
                 Dom::Failed
             }
         };
+    }
+
+    /// Fires the trusted event `kind` at the document or window, then runs the promise jobs
+    /// its listeners queued. Only an ending is an error.
+    fn fire(&mut self, at: gosub_js_dom::FireAt, kind: &str, bubbles: bool) -> Result<(), ScriptError> {
+        let result = self.realm.enter(|s| {
+            match s.try_catch(|s| gosub_js_dom::fire::<R>(s, at, kind, bubbles)) {
+                Ok(()) | Err(Caught::Exception { .. }) => {}
+                Err(Caught::Terminated(by)) => return Err(ended(by)),
+            }
+            s.run_jobs().map_err(ended)
+        });
+        if result.is_err() {
+            self.realm.drop_jobs();
+        }
+        result
     }
 
     fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
@@ -218,15 +245,126 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         self.with_lent(lent, |host| host.realm.enter(|s| s.run_jobs()).map_err(ended))
     }
 
+    /// HTML 13.2.7, "the end": `readystatechange` at each step, and at `Complete`
+    /// `DOMContentLoaded` before it and the window's `load` after it. A listener that is ended
+    /// ends the steps.
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
+        use gosub_js_dom::FireAt;
+
         self.readiness = readiness;
         self.with_lent(lent, |host| {
-            if host.dom == Dom::Installed {
+            if host.dom != Dom::Installed {
+                return;
+            }
+            let set = |host: &mut Self, readiness| {
                 host.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
                 });
+            };
+            let fired = match readiness {
+                DocumentReadiness::Loading => {
+                    set(host, readiness);
+                    Ok(())
+                }
+                DocumentReadiness::Interactive => {
+                    set(host, readiness);
+                    host.fire(FireAt::Document, "readystatechange", false)
+                }
+                DocumentReadiness::Complete => host
+                    .fire(FireAt::Document, "DOMContentLoaded", true)
+                    .and_then(|()| {
+                        set(host, readiness);
+                        host.fire(FireAt::Document, "readystatechange", false)
+                    })
+                    .and_then(|()| host.fire(FireAt::Window, "load", false)),
+            };
+            if let Err(e) = fired {
+                log::debug!("a listener for the document's readiness was ended: {e}");
             }
         });
+    }
+
+    fn dispatch_mouse_with(&mut self, event: &MouseInput, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.with_lent(lent, |host| {
+            if host.dom != Dom::Installed {
+                return Ok(true);
+            }
+            let init = gosub_js_dom::MouseInit {
+                client_x: event.client_x,
+                client_y: event.client_y,
+                screen_x: event.client_x,
+                screen_y: event.client_y,
+                button: event.button,
+                detail: event.detail,
+                ..Default::default()
+            };
+            let result = host.realm.enter(|s| {
+                let fired =
+                    match s.try_catch(|s| gosub_js_dom::fire_mouse::<R>(s, event.target, event.kind, init, true)) {
+                        Ok(not_canceled) => not_canceled,
+                        // a target the realm cannot reach: nothing listened
+                        Err(Caught::Exception { .. }) => true,
+                        Err(Caught::Terminated(by)) => return Err(ended(by)),
+                    };
+                s.run_jobs().map_err(ended)?;
+                Ok(fired)
+            });
+            if result.is_err() {
+                host.realm.drop_jobs();
+            }
+            result
+        })
+    }
+
+    fn next_timer(&mut self) -> Option<std::time::Duration> {
+        self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s))
+    }
+
+    /// At most [`TIMERS_PER_TURN`] callbacks: timers that keep each other due do not starve
+    /// the rest of the thread's work.
+    fn run_timers_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
+        self.with_lent(lent, |host| {
+            for _ in 0..TIMERS_PER_TURN {
+                let ran = host
+                    .realm
+                    .enter(|s| gosub_js_api::timers::run_due::<R>(s, |s| s.run_jobs()));
+                match ran {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(by) => {
+                        host.realm.drop_jobs();
+                        return Err(ended(by));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A realm without its document has no listener to fire at. What a listener throws is
+    /// reported on the console by the dispatch; a script ended in one ends the dispatch.
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        self.with_lent(lent, |host| {
+            if host.dom != Dom::Installed {
+                return Ok(true);
+            }
+            let result = host.realm.enter(|s| {
+                let fired = match s.try_catch(|s| gosub_js_dom::fire_event::<R>(s, event)) {
+                    Ok(fired) => fired,
+                    Err(Caught::Terminated(by)) => return Err(ended(by)),
+                    Err(e) => {
+                        log::debug!("{} event not fired: {}", event.kind, caught_text::<R>(e));
+                        true
+                    }
+                };
+                s.run_jobs().map_err(ended)?;
+                Ok(fired)
+            });
+            if result.is_err() {
+                host.realm.drop_jobs();
+            }
+            result
+        })
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -1217,6 +1355,59 @@ pub(crate) mod tests {
         );
     }
 
+    /// Runs the host's timers until none is left, waiting for each to be due.
+    fn run_all_timers(host: &mut JsHost<V8>) {
+        while let Some(wait) = host.next_timer() {
+            std::thread::sleep(wait);
+            assert_eq!(host.run_timers_with(Lent::default()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_timer_is_due_on_the_wall_clock_and_runs_then() {
+        let mut host = host();
+        assert_eq!(host.next_timer(), None);
+
+        host.execute(
+            "globalThis.seen = []; setTimeout((a) => seen.push(a), 300, 'late'); \
+             setTimeout(() => { seen.push('soon'); Promise.resolve().then(() => seen.push('job')) }, 0)",
+            &origin(),
+        )
+        .unwrap();
+        assert_eq!(host.next_timer(), Some(Duration::ZERO));
+        assert_eq!(host.run_timers_with(Lent::default()), Ok(()));
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("soon,job".to_owned()))
+        );
+        let wait = host.next_timer().unwrap();
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(300), "{wait:?}");
+        run_all_timers(&mut host);
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("soon,job,late".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_message_posted_on_a_channel_arrives_as_a_task() {
+        let mut host = host();
+
+        host.execute(
+            "globalThis.seen = []; const channel = new MessageChannel(); \
+             channel.port1.onmessage = (e) => seen.push('on ' + e.data); \
+             channel.port1.addEventListener('message', (e) => seen.push('listener ' + e.data)); \
+             channel.port2.postMessage(7); seen.push('posted')",
+            &origin(),
+        )
+        .unwrap();
+        run_all_timers(&mut host);
+        assert_eq!(
+            host.execute("seen.join()", &origin()),
+            Ok(ScriptValue::String("posted,on 7,listener 7".to_owned()))
+        );
+    }
+
     pub(crate) mod lent {
         use super::*;
         use gosub_css3::system::Css3System;
@@ -1396,6 +1587,215 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("null")
+            );
+        }
+
+        #[test]
+        fn location_is_the_url_of_the_document_lent_to_it() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/a/b.html?q=1#top".parse().ok();
+
+            assert_eq!(
+                host.execute_with(
+                    "[location.href, location.hostname, location.pathname, location.search, \
+                      location.hash, document.location === location].join(' ')",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("https://example.org/a/b.html?q=1#top example.org /a/b.html ?q=1 #top true")
+            );
+        }
+
+        #[test]
+        fn url_and_url_search_params_are_on_the_global() {
+            let mut host = host();
+
+            assert_eq!(
+                host.execute(
+                    "new URL('../c?x=1', 'https://example.com/a/b').href + ' ' + \
+                     new URLSearchParams('a=1&a=2').getAll('a').join(',')",
+                    &origin()
+                ),
+                Ok(ScriptValue::String("https://example.com/c?x=1 1,2".to_owned()))
+            );
+        }
+
+        const CLICKS: &str = "<div id=d><button id=b>b</button></div>\
+            <input id=c type=checkbox><input id=r type=radio checked>";
+
+        #[test]
+        fn click_fires_a_mouse_event_that_is_not_trusted() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const b = document.getElementById('b'); \
+                     document.getElementById('d').addEventListener('click', (e) => seen.push( \
+                         e.constructor.name + ' ' + (e instanceof Event) + ' ' + e.isTrusted + ' ' + e.bubbles + \
+                         ' ' + e.cancelable + ' ' + e.detail + ' ' + (e.target === b) + ' ' + (e.view === window))); \
+                     b.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("MouseEvent true false true true 1 true true")
+            );
+        }
+
+        #[test]
+        fn a_click_inside_a_click_listener_of_the_same_element_is_not_fired() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "let n = 0; const b = document.getElementById('b'); \
+                     b.addEventListener('click', () => { n++; b.click() }); b.click(); b.click(); n",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                Ok(ScriptValue::Number(2.0))
+            );
+        }
+
+        #[test]
+        fn click_toggles_a_checkbox_before_the_listeners_and_back_when_they_cancel() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const c = document.getElementById('c'); \
+                     c.addEventListener('click', (e) => { seen.push('click ' + c.checked); if (seen.length > 3) e.preventDefault() }); \
+                     c.addEventListener('input', () => seen.push('input')); \
+                     c.addEventListener('change', () => seen.push('change ' + c.checked)); \
+                     c.click(); c.click(); seen.push('after ' + c.checked); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("click true,input,change true,click false,after true")
+            );
+        }
+
+        #[test]
+        fn click_on_a_checked_radio_button_fires_no_change() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const r = document.getElementById('r'); \
+                     r.addEventListener('change', () => seen.push('change')); \
+                     r.addEventListener('click', () => seen.push('click ' + r.checked)); \
+                     r.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("click true")
+            );
+        }
+
+        #[test]
+        fn a_mouse_event_takes_its_init() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const e = new MouseEvent('mousedown', { clientX: 3, clientY: 4.5, button: 2, buttons: 2, \
+                         detail: 2, ctrlKey: true, bubbles: true }); \
+                     [e.type, e.clientX, e.y, e.button, e.buttons, e.detail, e.ctrlKey, e.shiftKey, e.bubbles, \
+                      e.relatedTarget, e.isTrusted, new MouseEvent('x').button].join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("mousedown,3,4.5,2,2,2,true,false,true,,false,0")
+            );
+        }
+
+        #[test]
+        fn an_onclick_property_is_a_listener_and_false_from_it_cancels() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "const seen = []; const b = document.getElementById('b'); \
+                     seen.push(b.onclick === null); \
+                     b.addEventListener('click', () => seen.push('first')); \
+                     b.onclick = function (e) { seen.push('handler ' + (this === b)); return false }; \
+                     b.addEventListener('click', (e) => seen.push('last ' + e.defaultPrevented)); \
+                     b.click(); \
+                     b.onclick = () => seen.push('replaced, same place'); b.click(); \
+                     b.onclick = null; seen.push(b.onclick); b.click(); \
+                     document.onclick = () => seen.push('document'); window.onclick = () => seen.push('window'); \
+                     b.click(); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text(
+                    "true,first,handler true,last true,first,replaced, same place,last false,,first,last false,\
+                     first,last false,document,window"
+                )
+            );
+        }
+
+        #[test]
+        fn a_mouse_event_from_the_engine_is_trusted_and_says_when_it_was_canceled() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+            let b = doc.node_by_dom_id_in(NodeId::root(), &"b".into()).unwrap();
+
+            host.execute_with(
+                "globalThis.seen = []; document.addEventListener('click', (e) => { \
+                     seen.push(e.type + ' ' + e.isTrusted + ' ' + e.clientX + ' ' + e.detail + ' ' + e.target.id); \
+                     Promise.resolve().then(() => seen.push('job')); \
+                     if (seen.length > 2) e.preventDefault() })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let click = MouseInput {
+                kind: "click",
+                target: b,
+                button: 0,
+                client_x: 7.0,
+                client_y: 8.0,
+                detail: 1,
+            };
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(false));
+            assert_eq!(
+                host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
+                text("click true 7 1 b,job,click true 7 1 b,job")
+            );
+        }
+
+        #[test]
+        fn the_end_of_the_parse_fires_ready_state_changes_dom_content_loaded_and_load() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 const note = (e) => seen.push(e.type + ':' + document.readyState + ':' + e.isTrusted); \
+                 document.addEventListener('readystatechange', note); \
+                 document.addEventListener('DOMContentLoaded', note); \
+                 window.addEventListener('DOMContentLoaded', (e) => seen.push('bubbled')); \
+                 window.addEventListener('load', (e) => { note(e); Promise.resolve().then(() => seen.push('job')) })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with("seen.join(' ')", &origin(), to_change(&mut doc)),
+                text(
+                    "readystatechange:interactive:true DOMContentLoaded:interactive:true bubbled \
+                     readystatechange:complete:true load:complete:true job"
+                )
             );
         }
 

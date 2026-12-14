@@ -380,6 +380,18 @@ fn click_focuses_and_clicking_elsewhere_blurs() {
 }
 
 #[test]
+fn escape_keeps_the_focus() {
+    let mut ctx = page(r#"<input id="t" type="text">"#);
+    click(&mut ctx, "t");
+    // as the tab worker sends it: through the key handling, not only the field's
+    ctx.input(crate::fork_server::protocol::InputEvent::KeyDown {
+        key: "Escape".to_owned(),
+        modifiers: 0,
+    });
+    assert_eq!(focused_id(&ctx).as_deref(), Some("t"));
+}
+
+#[test]
 fn label_click_reaches_its_control() {
     let mut ctx = page(
         r#"<label id="l1"><input id="c1" type="checkbox"> by wrapping</label>

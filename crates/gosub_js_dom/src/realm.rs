@@ -73,12 +73,9 @@ pub struct DomData<R: Runtime> {
     /// Each element's `style` and `dataset`, which are `[SameObject]`.
     styles: TracedMap<NodeId, R>,
     datasets: TracedMap<NodeId, R>,
-    /// The value and checkedness a script gave an `input`, which the attributes no longer
-    /// say (HTML 4.10.5, the dirty value and dirty checkedness flags).
+    /// The elements whose `click()` is running (HTML's "click in progress flag").
     #[trace(skip)]
-    input_values: RefCell<HashMap<NodeId, String>>,
-    #[trace(skip)]
-    input_checked: RefCell<HashMap<NodeId, bool>>,
+    pub(crate) clicking: RefCell<Vec<NodeId>>,
     /// The window's listeners: the global is not an `EventTarget` instance yet.
     pub(crate) window: EventTargetData<R>,
     /// What an event's `timeStamp` counts from.
@@ -105,8 +102,7 @@ impl<R: Runtime> DomData<R> {
             claim: Arc::new(()),
             styles: TracedMap::new(),
             datasets: TracedMap::new(),
-            input_values: RefCell::default(),
-            input_checked: RefCell::default(),
+            clicking: RefCell::default(),
             window: EventTargetData::new(),
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),
@@ -312,24 +308,19 @@ pub(crate) fn dataset<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsRes
     Ok(map)
 }
 
-/// The value a script set on `input` element `id`, if it set one.
-pub(crate) fn input_value<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<Option<String>> {
-    Ok(dom::<R>(s)?.input_values.borrow().get(&id).cloned())
-}
-
-pub(crate) fn set_input_value<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, value: String) -> JsResult<()> {
-    dom::<R>(s)?.input_values.borrow_mut().insert(id, value);
-    Ok(())
-}
-
-/// The checkedness a script set on `input` element `id`, if it set one.
-pub(crate) fn input_checked<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<Option<bool>> {
-    Ok(dom::<R>(s)?.input_checked.borrow().get(&id).copied())
-}
-
-pub(crate) fn set_input_checked<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, checked: bool) -> JsResult<()> {
-    dom::<R>(s)?.input_checked.borrow_mut().insert(id, checked);
-    Ok(())
+/// Runs `f` on the interaction state the host lent, to change it: a control's value and
+/// checkedness live there (HTML 4.10.5, the dirty value and dirty checkedness flags), where
+/// the engine types into and paints from, and so does the focus. State the host holds
+/// throws an `Error`.
+pub(crate) fn change_interaction<'s, R: Runtime, T>(
+    s: &mut R::Scope<'s>,
+    f: impl FnOnce(&mut InteractionState) -> T,
+) -> JsResult<T> {
+    let state = Rc::clone(&dom::<R>(s)?.interaction.borrow());
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return Err(s.throw_error(ErrorKind::Error, "the interaction state is in use by the host"));
+    };
+    Ok(f(&mut state))
 }
 
 /// The wrapper of node `id`: the one made before, or a new one of the class its node type

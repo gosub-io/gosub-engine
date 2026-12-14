@@ -60,6 +60,9 @@ impl Lending {
 
     /// Runs `run` with `document` and `interaction` in the realm's hands, and gives them back
     /// after it, also when it panics. A document of another type than the slot's is not lent.
+    /// What scripts set in the realm's own state while none was lent (the parse's scripts) goes
+    /// to `interaction` here, where it has nothing for the same control; the realm keeps none of
+    /// it. Lending is not nested: an inner lend would take the outer state's entries so.
     pub fn lend<T>(
         &self,
         document: Option<LentDocument<'_>>,
@@ -79,6 +82,22 @@ impl Lending {
         }
         if let Some(interaction) = interaction {
             mem::swap(&mut *self.interaction.borrow_mut(), interaction);
+            // what scripts set while no state was lent (the parse's) is the page's: handed over
+            // once, without overriding what the owner has
+            let mut lent = self.interaction.borrow_mut();
+            for (id, edit) in interaction.edits.drain() {
+                lent.edits.entry(id).or_insert(edit);
+            }
+            for (id, checked) in interaction.checked.drain() {
+                lent.checked.entry(id).or_insert(checked);
+            }
+            let focus = interaction.focus.take();
+            let focus_visible = mem::take(&mut interaction.focus_visible);
+            if lent.focus.is_none() {
+                lent.focus = focus;
+                lent.focus_visible = focus_visible;
+            }
+            drop(lent);
             back.interaction = Some(interaction);
         }
 
@@ -151,11 +170,14 @@ impl<D: DomTree + Any> DocSource for TypedSlot<D> {
 
     fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>> {
         let lent = self.lent.try_borrow_mut().ok()?;
-        RefMut::filter_map(lent, |lent| match lent {
+        let mut document = RefMut::filter_map(lent, |lent| match lent {
             Lent::Mut(document) => Some(document as &mut dyn DomTree),
             Lent::Nothing | Lent::Shared(_) => None,
         })
-        .ok()
+        .ok()?;
+        // the owner keeps a copy it lent when this moved
+        document.note_write();
+        Some(document)
     }
 }
 

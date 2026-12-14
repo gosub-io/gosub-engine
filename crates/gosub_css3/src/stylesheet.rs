@@ -65,7 +65,7 @@ pub fn prefers_dark() -> bool {
 }
 
 /// Severity of a CSS error
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Severity {
     /// A critical error that will prevent the stylesheet from being applied
     Error,
@@ -86,7 +86,7 @@ impl Display for Severity {
 }
 
 /// Defines a CSS log during
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CssLog {
     /// Severity of the error
     pub severity: Severity,
@@ -544,6 +544,28 @@ impl CssStylesheet {
             .write()
             .insert(SelectorIndex::build(&self.rules))
             .candidates(keys, out);
+    }
+}
+
+/// A copy without the selector index, which the copy builds again when it first matches.
+impl Clone for CssStylesheet {
+    fn clone(&self) -> Self {
+        Self {
+            rules: self.rules.clone(),
+            font_faces: self.font_faces.clone(),
+            imports: self.imports.clone(),
+            property_rules: self.property_rules.clone(),
+            uses_viewport_units: self.uses_viewport_units,
+            origin: self.origin,
+            scope: self.scope,
+            url: std::sync::Arc::clone(&self.url),
+            fetched: self.fetched,
+            parse_log: self.parse_log.clone(),
+            dropped: self.dropped.clone(),
+            imported_from: self.imported_from.clone(),
+            layers: self.layers.clone(),
+            index: parking_lot::RwLock::new(None),
+        }
     }
 }
 
