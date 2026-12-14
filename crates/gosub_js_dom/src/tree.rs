@@ -111,6 +111,10 @@ pub trait DomTree {
     /// `url` parsed against the document's URL and serialized; `None` when it does not parse,
     /// or the document has no URL.
     fn resolve_url(&self, url: &str) -> Option<String>;
+    /// The document's URL, serialized; `None` when it has none.
+    fn url(&self) -> Option<String> {
+        None
+    }
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
@@ -478,6 +482,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn resolve_url(&self, url: &str) -> Option<String> {
         Document::url(self)?.join(url).ok().map(String::from)
+    }
+
+    fn url(&self) -> Option<String> {
+        Document::url(self).map(String::from)
     }
 
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {

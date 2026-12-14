@@ -94,6 +94,7 @@ impl<R: Runtime> JsHost<R> {
             s.try_catch(|s| {
                 gosub_js_api::window::install_performance::<R>(s)?;
                 gosub_js_api::window::install_queue_microtask::<R>(s)?;
+                gosub_js_api::url::install::<R>(s)?;
                 // the callbacks wait for an event loop to run them (GOS-790); till then a
                 // page that sets a timer at least does not throw
                 gosub_js_api::timers::install::<R>(s)
@@ -153,6 +154,13 @@ impl<R: Runtime> JsHost<R> {
         });
         self.dom = match installed {
             Ok(()) => {
+                self.realm.enter(|s| {
+                    let navigate =
+                        |navigation| log::debug!("a script asked for {navigation:?}, which is not carried out yet");
+                    if let Err(e) = s.try_catch(|s| gosub_js_dom::install_location::<R>(s, navigate)) {
+                        log::warn!("the page's scripts run without a location: {}", caught_text::<R>(e));
+                    }
+                });
                 let readiness = self.readiness;
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
@@ -1396,6 +1404,37 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("null")
+            );
+        }
+
+        #[test]
+        fn location_is_the_url_of_the_document_lent_to_it() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/a/b.html?q=1#top".parse().ok();
+
+            assert_eq!(
+                host.execute_with(
+                    "[location.href, location.hostname, location.pathname, location.search, \
+                      location.hash, document.location === location].join(' ')",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("https://example.org/a/b.html?q=1#top example.org /a/b.html ?q=1 #top true")
+            );
+        }
+
+        #[test]
+        fn url_and_url_search_params_are_on_the_global() {
+            let mut host = host();
+
+            assert_eq!(
+                host.execute(
+                    "new URL('../c?x=1', 'https://example.com/a/b').href + ' ' + \
+                     new URLSearchParams('a=1&a=2').getAll('a').join(',')",
+                    &origin()
+                ),
+                Ok(ScriptValue::String("https://example.com/c?x=1 1,2".to_owned()))
             );
         }
 

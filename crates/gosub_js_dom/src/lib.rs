@@ -132,6 +132,23 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }
 
+/// Gives the realm `location` for the URL of its document, `about:blank` when it has none.
+/// `navigate` gets each navigation a script asks for, as [`gosub_js_api::location::install`]
+/// says. Once per realm, after [`install`] or [`install_lent`].
+pub fn install_location<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    navigate: impl Fn(gosub_js_api::location::Navigation) + 'static,
+) -> JsResult<()> {
+    let href = realm::read::<R, _>(s, |doc| doc.url())?;
+    let url = href
+        .and_then(|href| gosub_js_api::url::Url::parse(&href, None).ok())
+        .or_else(|| gosub_js_api::url::Url::parse("about:blank", None).ok());
+    match url {
+        Some(url) => gosub_js_api::location::install::<R>(s, url, navigate),
+        None => Err(s.throw_error(ErrorKind::TypeError, "the document has no URL")),
+    }
+}
+
 /// Puts the interface object of `C` on `global`, under its name.
 fn interface<'s, R: Runtime, C: Class<R>>(s: &mut R::Scope<'s>, global: R::Object<'s>) -> JsResult<()> {
     let constructor = s.constructor::<C>()?;
