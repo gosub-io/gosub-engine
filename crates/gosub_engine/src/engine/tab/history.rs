@@ -153,6 +153,11 @@ impl History {
         self.entries.is_empty()
     }
 
+    /// How many entries `document` holds (see [`HistoryEntry::document`]), on every branch.
+    pub fn entries_of(&self, document: u64) -> usize {
+        self.entries.iter().filter(|e| e.document == Some(document)).count()
+    }
+
     /// Update the current entry's title (once the document's `<title>` is known).
     pub fn set_current_title(&mut self, title: Option<String>) {
         if let Some(cur) = self.current {

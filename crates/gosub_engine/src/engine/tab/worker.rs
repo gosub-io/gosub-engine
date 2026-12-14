@@ -55,6 +55,11 @@ const MAX_FAVICON_BYTES: usize = 512 * 1024;
 /// fingers stop.
 const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// The most entries one document holds in the tab's history (Chrome and Firefox keep 50 a
+/// tab). A `pushState` past it replaces the current entry instead, so a page cannot grow the
+/// history, and the snapshot every change sends, without end.
+const MAX_DOCUMENT_ENTRIES: usize = 50;
+
 /// Move an accepted offer's spooled body to `target_path`, returning the bytes written.
 /// Blocking; callers run it on the blocking pool.
 ///
@@ -2936,7 +2941,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// `history.pushState` / `replaceState` (HTML 7.4.3, "URL and history update steps"): an
-    /// entry of the shown document, without a load or an event, and the address shows it.
+    /// entry of the shown document, without a load or an event, and the address shows it. A
+    /// push past [`MAX_DOCUMENT_ENTRIES`] replaces the current entry.
     /// `history.go`: a traversal as the back and forward buttons make, or a reload for 0.
     fn script_navigate(&mut self, navigation: ScriptNavigation) {
         let (url, state, push) = match navigation {
@@ -2962,7 +2968,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         if self.is_loading || self.stand_in {
             return;
         }
-        if push {
+        if push && self.history.entries_of(self.script_page) < MAX_DOCUMENT_ENTRIES {
             self.save_scroll();
             let post = self.history.entry(entry).is_some_and(|e| e.post);
             let new = self.history.push(url.clone(), Some(self.title.clone()));

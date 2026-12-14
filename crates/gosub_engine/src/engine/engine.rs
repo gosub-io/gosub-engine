@@ -10155,6 +10155,29 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A document's scripts make at most 50 entries in the tab's history: a push past them
+    /// replaces the current one, so a page that pushes in a loop cannot grow the history.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn pushes_past_the_cap_replace_the_current_entry() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body></body></html>").await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "for (let i = 1; i <= 500; i++) history.pushState(null, '', '?' + i); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(entry_url_becomes(&tab, "?500").await, "https://example.test/?500");
+        // the page's own entry and 49 pushes; ?50 to ?499 were replaced on the way
+        assert_eq!(tab.history().len(), 50);
+        tab.send(crate::events::TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "?48").await, "https://example.test/?48");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A `file:` document may push entries that change its query and fragment: the tab makes
     /// them as the realm does, though the two URLs are not of one origin.
     #[cfg(feature = "js")]
