@@ -1875,7 +1875,8 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
 /// it again asks the broker for nothing, while the tab's next document at the same URL, and
 /// another tab's, ask for them again. What a document the tab has left loaded is let go of, and
 /// so is what a closed tab's document loaded, failed loads included; the site's other tabs keep
-/// theirs and the same renderer.
+/// theirs and the same renderer. A tab that leaves while the renderer is busy with another tab is
+/// told so before its next request: if it came back meanwhile, it keeps its new page.
 fn renderer_document_media<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
@@ -1923,29 +1924,73 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
             Close(TabId),
             // placed in the site's renderer without rendering anything
             Open(TabId),
+            // the tab moves to the other site while the second tab holds the site's renderer
+            AwayWhileBusy(TabId, TabId),
+            // as AwayWhileBusy, then back and rendered before anything else reaches the renderer
+            AwayAndBackWhileBusy(TabId, TabId, &'static str, u64),
+            // an error if the renderer no longer holds the tab's page
+            Scroll(TabId),
         }
-        use Step::{Close, Open, Render};
+        use Step::{AwayAndBackWhileBusy, AwayWhileBusy, Close, Open, Render, Scroll};
+
+        let navigate = |renderer: &mut gosub_engine::fork_server::client::ResidentRenderer,
+                        tab: TabId,
+                        at: &str,
+                        page: &str,
+                        document: u64|
+         -> Result<(), String> {
+            renderer
+                .navigate_with(
+                    page,
+                    &format!("{at}/index.html"),
+                    &tab.to_string(),
+                    document,
+                    (800.0, 600.0),
+                    (0.0, 0.0),
+                    &loader,
+                    &memory,
+                    None,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
 
         let run = |step: &Step| -> Result<(), String> {
             match *step {
                 Render(tab, at, page, document) => {
                     let renderer = pool.renderer_for(zone, at, tab).map_err(|e| e.to_string())?;
                     let mut renderer = renderer.lock();
-                    renderer
-                        .navigate_with(
-                            page,
-                            &format!("{at}/index.html"),
-                            &tab.to_string(),
-                            document,
-                            (800.0, 600.0),
-                            (0.0, 0.0),
-                            &loader,
-                            &memory,
-                            None,
-                            None,
-                        )
+                    navigate(&mut renderer, tab, at, page, document)
+                }
+                // the site's renderer is held the way `busy`'s own exchange would hold it
+                AwayWhileBusy(tab, busy) => {
+                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
+                    let _busy = held.lock();
+                    pool.renderer_for(zone, other_site, tab)
                         .map(|_| ())
                         .map_err(|e| e.to_string())
+                }
+                AwayAndBackWhileBusy(tab, busy, page, document) => {
+                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
+                    let back = {
+                        let _busy = held.lock();
+                        pool.renderer_for(zone, other_site, tab).map_err(|e| e.to_string())?;
+                        pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?
+                    };
+                    let mut renderer = back.lock();
+                    navigate(&mut renderer, tab, site, page, document)
+                }
+                Scroll(tab) => {
+                    let renderer = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
+                    let page = renderer
+                        .lock()
+                        .scroll(&tab.to_string(), (0.0, 10.0), &loader, &memory)
+                        .map_err(|e| e.to_string())?;
+                    if page.summary.no_page {
+                        return Err("the renderer no longer holds the tab's page".into());
+                    }
+                    Ok(())
                 }
                 Close(tab) => {
                     pool.release(tab);
@@ -1991,6 +2036,20 @@ fn renderer_document_media<F: FontSystem + Default>() -> i32 {
                 (6, 2),
             ),
             ("the tab back at the first site", Render(tab_a, site, html, 1), (7, 2)),
+            (
+                "a tab leaves and comes back while the renderer is busy",
+                AwayAndBackWhileBusy(tab_a, tab_b, html, 3),
+                (8, 2),
+            ),
+            ("its page after that", Scroll(tab_a), (8, 2)),
+            ("its document again", Render(tab_a, site, html, 3), (8, 2)),
+            (
+                "a tab leaves while the renderer is busy",
+                AwayWhileBusy(tab_a, tab_b),
+                (8, 2),
+            ),
+            ("the other tab after the move", Render(tab_b, site, html, 2), (8, 2)),
+            ("the tab back later", Render(tab_a, site, html, 3), (9, 2)),
         ];
         let mut first_pid = None;
         for (what, step, want) in &steps {
