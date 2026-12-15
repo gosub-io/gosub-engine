@@ -326,6 +326,7 @@ fn space_of(addrs: impl Iterator<Item = IpAddr>) -> AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::fake_dns::FakeDns;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -536,40 +537,7 @@ mod tests {
         );
     }
 
-    /// A resolver that answers every name with `ip`, as `source` would, and counts what it
-    /// was asked.
-    struct Fixed {
-        ip: IpAddr,
-        source: gosub_dns::Source,
-        asked: parking_lot::Mutex<Vec<String>>,
-    }
-
-    impl Fixed {
-        fn new(ip: &str, source: gosub_dns::Source) -> Arc<Fixed> {
-            Arc::new(Fixed {
-                ip: ip.parse().unwrap(),
-                source,
-                asked: Default::default(),
-            })
-        }
-    }
-
-    impl gosub_dns::Resolver for Fixed {
-        fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            self.asked.lock().push(name.to_string());
-            let answer = gosub_dns::Answer {
-                addrs: vec![SocketAddr::new(self.ip, 0)],
-                valid_until: None,
-                source: self.source,
-                cached: false,
-            };
-            Box::pin(async move { Ok(answer) })
-        }
-
-        fn flush(&self) {}
-    }
-
-    fn policy(inner: &Arc<Fixed>, reach: AddressSpace) -> ReachPolicy {
+    fn policy(inner: &Arc<FakeDns>, reach: AddressSpace) -> ReachPolicy {
         ReachPolicy::new(inner.clone(), reach)
     }
 
@@ -598,22 +566,39 @@ mod tests {
     async fn every_source_is_judged_alike() {
         use gosub_dns::Source;
         for source in [Source::Override, Source::Doh, Source::Nameserver, Source::System] {
-            let inner = Fixed::new("127.0.0.1", source);
+            let inner = FakeDns::ips(&["127.0.0.1"], source);
             for reach in [AddressSpace::Public, AddressSpace::Local] {
                 let err = policy(&inner, reach).resolve("a.test").await.unwrap_err();
                 assert!(err.to_string().contains("private network policy"), "{source:?}: {err}");
             }
             let addrs = policy(&inner, AddressSpace::Loopback).resolve("a.test").await.unwrap();
             assert_eq!(addrs, [SocketAddr::new(ip("127.0.0.1"), 0)], "{source:?}");
-            assert_eq!(inner.asked.lock().len(), 3, "{source:?}");
+            assert_eq!(inner.asked().len(), 3, "{source:?}");
         }
+    }
+
+    /// A name with one answer beyond the reach is refused whole: which answer is connected to
+    /// is not the policy's choice.
+    #[tokio::test]
+    async fn a_mixed_answer_is_refused_whole() {
+        let inner = FakeDns::ips(&["93.184.216.34", "127.0.0.1"], gosub_dns::Source::System);
+        let refused = policy(&inner, AddressSpace::Public).lookup("a.test").await.unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Beyond {
+                ip: ip("127.0.0.1"),
+                category: "loopback (127.0.0.0/8)"
+            }
+        );
+        let answer = policy(&inner, AddressSpace::Loopback).lookup("a.test").await.unwrap();
+        assert_eq!(answer.addrs.len(), 2);
     }
 
     /// gosub-sonar asks about IP literals and the `localhost` addresses as a policy question.
     /// They are answered without the resolver, in every spelling.
     #[tokio::test]
     async fn a_literal_is_judged_without_the_resolver() {
-        let inner = Fixed::new("93.184.216.34", gosub_dns::Source::System);
+        let inner = FakeDns::ips(&["93.184.216.34"], gosub_dns::Source::System);
         for host in ["127.0.0.1", "::1", "2130706433", "127.1", "10.0.0.5"] {
             let err = policy(&inner, AddressSpace::Public).resolve(host).await.unwrap_err();
             assert!(err.to_string().contains("private network policy"), "{host}: {err}");
@@ -623,13 +608,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(addrs, [SocketAddr::new(ip("93.184.216.34"), 0)]);
-        assert!(inner.asked.lock().is_empty(), "{:?}", inner.asked.lock());
+        assert!(inner.asked().is_empty(), "{:?}", inner.asked());
     }
 
     /// A refusal names the address and its range; a name that does not resolve says so.
     #[tokio::test]
     async fn a_refusal_says_why() {
-        let inner = Fixed::new("10.0.0.5", gosub_dns::Source::System);
+        let inner = FakeDns::ips(&["10.0.0.5"], gosub_dns::Source::System);
         let refused = policy(&inner, AddressSpace::Public)
             .lookup("A.Test.")
             .await
@@ -646,6 +631,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("did not resolve"), "{err}");
-        assert_eq!(*inner.asked.lock(), ["a.test"]);
+        assert_eq!(inner.asked(), ["a.test"]);
     }
 }

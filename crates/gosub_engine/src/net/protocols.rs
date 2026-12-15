@@ -885,36 +885,8 @@ mod tests {
 #[cfg(test)]
 mod resolver_tests {
     use super::*;
+    use crate::net::fake_dns::FakeDns;
     use gosub_dns::Source;
-
-    /// Answers every name with 127.0.0.1, as `source` would, and records what it was asked.
-    struct Loopback {
-        source: Source,
-        asked: parking_lot::Mutex<Vec<String>>,
-    }
-
-    impl gosub_dns::Resolver for Loopback {
-        fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            self.asked.lock().push(name.to_string());
-            let answer = gosub_dns::Answer {
-                addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
-                valid_until: None,
-                source: self.source,
-                cached: false,
-            };
-            Box::pin(async move { Ok(answer) })
-        }
-
-        fn flush(&self) {}
-    }
-
-    fn loopback(source: Source) -> (Arc<Loopback>, Arc<dyn gosub_dns::Resolver>) {
-        let fake = Arc::new(Loopback {
-            source,
-            asked: Default::default(),
-        });
-        (fake.clone(), fake)
-    }
 
     /// A loopback port nothing listens on any more.
     fn closed_port() -> u16 {
@@ -925,10 +897,10 @@ mod resolver_tests {
             .port()
     }
 
-    async fn fetch(url: &str, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> Result<(), NetError> {
+    async fn fetch(url: &str, reach: AddressSpace, dns: Arc<FakeDns>) -> Result<(), NetError> {
         let url = Url::parse(url).unwrap();
         let protocol = lookup(url.scheme()).unwrap();
-        let policy = crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach);
+        let policy = crate::net::ssrf::ReachPolicy::new(dns, reach);
         let request = ProtocolRequest {
             url: &url,
             policy: &policy,
@@ -959,11 +931,11 @@ mod resolver_tests {
     #[tokio::test]
     async fn every_protocol_asks_the_resolver() {
         for scheme in ["gopher", "gemini", "finger"] {
-            let (fake, dns) = loopback(Source::System);
+            let fake = FakeDns::loopback(Source::System);
             let url = format!("{scheme}://A.Test.:{}/", closed_port());
-            let result = fetch(&url, AddressSpace::Loopback, &dns).await;
+            let result = fetch(&url, AddressSpace::Loopback, fake.clone()).await;
             assert!(!refused_by_policy(&result), "{url}: {result:?}");
-            assert_eq!(*fake.asked.lock(), ["a.test"], "{url}");
+            assert_eq!(fake.asked(), ["a.test"], "{url}");
         }
     }
 
@@ -974,11 +946,11 @@ mod resolver_tests {
         for scheme in ["gopher", "gemini", "finger"] {
             for source in [Source::Override, Source::Doh, Source::System] {
                 for reach in [AddressSpace::Public, AddressSpace::Local] {
-                    let (fake, dns) = loopback(source);
+                    let fake = FakeDns::loopback(source);
                     let url = format!("{scheme}://a.test:{}/", closed_port());
-                    let result = fetch(&url, reach, &dns).await;
+                    let result = fetch(&url, reach, fake.clone()).await;
                     assert!(refused_by_policy(&result), "{url} {source:?} {reach:?}: {result:?}");
-                    assert_eq!(*fake.asked.lock(), ["a.test"], "{url}");
+                    assert_eq!(fake.asked(), ["a.test"], "{url}");
                 }
             }
         }
@@ -990,11 +962,11 @@ mod resolver_tests {
     async fn a_literal_in_any_spelling_is_judged_without_the_resolver() {
         for host in ["2130706433", "0x7f000001", "127.1", "[::1]"] {
             for scheme in ["gopher", "gemini", "finger"] {
-                let (fake, dns) = loopback(Source::System);
+                let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
-                let result = fetch(&url, AddressSpace::Public, &dns).await;
+                let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
                 assert!(refused_by_policy(&result), "{url}: {result:?}");
-                assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+                assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
             }
         }
     }
@@ -1005,15 +977,15 @@ mod resolver_tests {
     async fn localhost_is_loopback_without_the_resolver() {
         for host in ["LOCALHOST.", "localhost", "app.localhost"] {
             for scheme in ["gopher", "gemini", "finger"] {
-                let (fake, dns) = loopback(Source::System);
+                let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
-                let result = fetch(&url, AddressSpace::Public, &dns).await;
+                let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
                 assert!(refused_by_policy(&result), "{url}: {result:?}");
-                assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+                assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
             }
         }
-        let (fake, dns) = loopback(Source::System);
-        let policy = crate::net::ssrf::ReachPolicy::new(dns, AddressSpace::Loopback);
+        let fake = FakeDns::loopback(Source::System);
+        let policy = crate::net::ssrf::ReachPolicy::new(fake.clone(), AddressSpace::Loopback);
         let gemini = lookup("gemini").unwrap();
         let url = Url::parse("gemini://LOCALHOST./").unwrap();
         let destination = socket::resolve(gemini, &url, "LOCALHOST.", 1965, &policy)
@@ -1029,17 +1001,17 @@ mod resolver_tests {
                 std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1965)),
             ]
         );
-        assert!(fake.asked.lock().is_empty(), "{:?}", fake.asked.lock());
+        assert!(fake.asked().is_empty(), "{:?}", fake.asked());
     }
 
     /// A host that is not ASCII or holds a `%` goes to no resolver.
     #[tokio::test]
     async fn an_undecoded_host_goes_to_no_resolver() {
         for url in ["gopher://a%2eb.test/", "finger://b\u{fc}cher.test/"] {
-            let (fake, dns) = loopback(Source::System);
-            let result = fetch(url, AddressSpace::Loopback, &dns).await;
+            let fake = FakeDns::loopback(Source::System);
+            let result = fetch(url, AddressSpace::Loopback, fake.clone()).await;
             assert!(result.is_err(), "{url}");
-            assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+            assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
         }
     }
 }

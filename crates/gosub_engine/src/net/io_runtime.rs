@@ -1616,31 +1616,11 @@ mod tests {
         router.shutdown_all().await;
     }
 
-    /// Answers every name with 127.0.0.1 and counts the lookups.
-    #[derive(Default)]
-    struct Counting(std::sync::atomic::AtomicUsize);
-
-    impl gosub_dns::Resolver for Counting {
-        fn resolve(&self, _name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async {
-                Ok(gosub_dns::Answer {
-                    addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
-                    valid_until: None,
-                    source: gosub_dns::Source::System,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {}
-    }
-
     /// A zone's loopback and public fetchers resolve through the one resolver of the router:
     /// an override or DoH applies to a navigation and its subresources alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_fetcher_of_a_zone_resolves_through_the_one_resolver() {
-        let dns = Arc::new(Counting::default());
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
         let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
         let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
         // A port nothing listens on any more: whether the connection is made does not matter.
@@ -1651,13 +1631,13 @@ mod tests {
             .port();
         let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
         for reach in [AddressSpace::Loopback, AddressSpace::Public] {
-            let before = dns.0.load(std::sync::atomic::Ordering::SeqCst);
+            let before = dns.asked().len();
             let req = crate::net::types::FetchRequest::builder(http::Method::GET, url.clone()).build();
             let _ = timeout(Duration::from_secs(10), fetchers.for_reach(reach).fetch(req))
                 .await
                 .expect("the fetch ends");
             assert!(
-                dns.0.load(std::sync::atomic::Ordering::SeqCst) > before,
+                dns.asked().len() > before,
                 "the {reach:?} fetcher did not ask the router's resolver"
             );
         }

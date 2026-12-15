@@ -66,6 +66,9 @@ pub(crate) mod emitter;
 pub use data_url::decode as decode_data_url;
 pub mod brokered_loader;
 pub mod events;
+/// A resolver for tests that says what it was asked.
+#[cfg(test)]
+pub(crate) mod fake_dns;
 mod fetcher;
 mod file_loader;
 #[cfg(feature = "finger")]

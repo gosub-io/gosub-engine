@@ -463,6 +463,7 @@ pub fn invalid(message: impl Into<String>) -> NetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::fake_dns::FakeDns;
     use crate::net::protocols::{ProtocolError, ProtocolRequest, ProtocolResponse};
     use async_trait::async_trait;
 
@@ -644,26 +645,6 @@ mod tests {
         assert_eq!((asked.kind, asked.host.as_str(), asked.port), (3, "gopher.invalid", 70));
     }
 
-    /// Answers every name with 127.0.0.1 and records each name with why it was asked.
-    #[derive(Default)]
-    struct Recording(parking_lot::Mutex<Vec<(String, gosub_dns::Purpose)>>);
-
-    impl gosub_dns::Resolver for Recording {
-        fn resolve(&self, name: &gosub_dns::Name, purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            self.0.lock().push((name.to_string(), purpose));
-            Box::pin(async {
-                Ok(gosub_dns::Answer {
-                    addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
-                    valid_until: None,
-                    source: gosub_dns::Source::System,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {}
-    }
-
     /// A proxy given by name is looked up through the engine's resolver, marked as the proxy's
     /// own lookup, and never refused: here it is on loopback and the reach is public. The
     /// page's name goes to the proxy; a name in `NO_PROXY` is the page's own lookup.
@@ -677,7 +658,7 @@ mod tests {
             ("NO_PROXY", "direct.test".to_string()),
         ];
         let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()));
-        let dns = Arc::new(Recording::default());
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
         let policy = ReachPolicy::new(dns.clone(), AddressSpace::Public);
 
         let url = Url::parse("on70://gopher.invalid/").unwrap();
@@ -690,44 +671,61 @@ mod tests {
         assert_eq!((body.as_slice(), peer), (&b"through"[..], None));
         let asked = asked.await.unwrap().unwrap();
         assert_eq!(asked.host, "gopher.invalid");
-        assert_eq!(*dns.0.lock(), [("proxy.test".to_string(), Purpose::Proxy)]);
+        assert_eq!(dns.asked_for(), [("proxy.test".to_string(), Purpose::Proxy)]);
 
         let url = Url::parse("on70://direct.test/").unwrap();
         let err = resolve_with(&On70, &url, "direct.test", 70, &policy, &proxies)
             .await
             .unwrap_err();
         assert!(refused_by_policy(&err), "{err:?}");
-        assert_eq!(dns.0.lock()[1..], [("direct.test".to_string(), Purpose::Page)]);
+        assert_eq!(dns.asked_for()[1..], [("direct.test".to_string(), Purpose::Page)]);
     }
 
-    /// Answers every name with a link-local IPv6 address on interface 7, as nss-mdns does.
-    struct Scoped;
+    /// A lookup that times out ends as a timeout, not as a host that does not exist.
+    #[tokio::test]
+    async fn a_lookup_that_times_out_is_a_timeout() {
+        let policy = ReachPolicy::new(
+            FakeDns::failing(gosub_dns::ResolveError::Timeout),
+            AddressSpace::Loopback,
+        );
+        let url = Url::parse("on70://slow.test/").unwrap();
+        let err = resolve_with(&On70, &url, "slow.test", 70, &policy, &through(9, "*"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+    }
 
-    impl gosub_dns::Resolver for Scoped {
-        fn resolve(&self, _name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            Box::pin(async {
-                Ok(gosub_dns::Answer {
-                    addrs: vec![SocketAddr::V6(std::net::SocketAddrV6::new(
-                        "fe80::1".parse().unwrap(),
-                        0,
-                        0,
-                        7,
-                    ))],
-                    valid_until: None,
-                    source: gosub_dns::Source::System,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {}
+    /// A proxy whose name does not resolve fails the fetch, naming the proxy.
+    #[tokio::test]
+    async fn a_proxy_whose_name_does_not_resolve_fails_the_fetch() {
+        let dns = FakeDns::failing(gosub_dns::ResolveError::NotFound);
+        let policy = ReachPolicy::new(dns.clone(), AddressSpace::Public);
+        let vars = [("ALL_PROXY", "socks5h://gone.test:1080")];
+        let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        let url = Url::parse("on70://gopher.invalid/").unwrap();
+        let err = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
+            .await
+            .unwrap_err();
+        let NetError::Io(e) = err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            e.to_string().contains("the proxy gone.test:1080 did not resolve"),
+            "{e}"
+        );
+        assert_eq!(dns.asked_for(), [("gone.test".to_string(), gosub_dns::Purpose::Proxy)]);
     }
 
     /// A link-local answer keeps its scope id on the way to the connection: without it the
     /// address cannot be connected to (EINVAL).
     #[tokio::test]
     async fn a_link_local_answer_keeps_its_scope_id() {
-        let policy = ReachPolicy::new(Arc::new(Scoped), AddressSpace::Local);
+        // A link-local IPv6 address on interface 7, as nss-mdns answers.
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 0, 0, 7));
+        let policy = ReachPolicy::new(
+            FakeDns::answering(vec![scoped], gosub_dns::Source::System),
+            AddressSpace::Local,
+        );
         let url = Url::parse("on70://printer.local/").unwrap();
         let destination = resolve_with(&On70, &url, "printer.local", 70, &policy, &through(9, "*"))
             .await

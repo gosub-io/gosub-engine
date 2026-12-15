@@ -418,22 +418,6 @@ mod dns_resolver_tests {
     use super::*;
     use crate::engine::settings_store::default_config;
 
-    /// `net.dns` timings only exist when resolution goes through a `DnsResolver`; the HTTP
-    /// client's built-in lookup is below sonar's level and emits nothing. Dropping it from
-    /// the config would silence that namespace without breaking anything else, which is a
-    /// hard failure to notice - hence this test.
-    #[test]
-    fn a_resolver_is_installed_for_every_reach_so_dns_timings_exist() {
-        let dns: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
-        let cfg = fetcher_config_from(&default_config());
-        for reach in [AddressSpace::Loopback, AddressSpace::Local, AddressSpace::Public] {
-            assert!(
-                reach_config(&cfg, reach, &dns).dns_resolver.is_some(),
-                "no DnsResolver configured for {reach:?} - net.dns will be silent in the running engine"
-            );
-        }
-    }
-
     /// The installed resolver has to actually resolve: sonar asks it about the two
     /// `localhost` addresses and about every name.
     #[tokio::test(flavor = "current_thread")]
@@ -1001,37 +985,10 @@ mod fetcher_context_tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use crate::net::fake_dns::FakeDns;
     use crate::net::types::{FetchRequest, FetchResult};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
-
-    /// Answers every name with 127.0.0.1, as `source` would, and records what it was asked.
-    struct Loopback {
-        source: gosub_dns::Source,
-        asked: parking_lot::Mutex<Vec<String>>,
-    }
-
-    impl gosub_dns::Resolver for Loopback {
-        fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
-            self.asked.lock().push(name.to_string());
-            let answer = gosub_dns::Answer {
-                addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
-                valid_until: None,
-                source: self.source,
-                cached: false,
-            };
-            Box::pin(async move { Ok(answer) })
-        }
-
-        fn flush(&self) {}
-    }
-
-    fn loopback(source: gosub_dns::Source) -> Arc<Loopback> {
-        Arc::new(Loopback {
-            source,
-            asked: Default::default(),
-        })
-    }
 
     /// A server on 127.0.0.1 that redirects `/start` to `b.test` and answers anything else with
     /// 200; its port and the number of requests it served.
@@ -1072,14 +1029,75 @@ mod policy_tests {
         FetchRequest::builder(http::Method::GET, Url::parse(url).unwrap()).build()
     }
 
+    /// Records every event of every request.
+    #[derive(Default)]
+    struct Events(parking_lot::Mutex<Vec<gosub_sonar::net::events::NetEvent>>);
+
+    impl gosub_sonar::net::observer::NetObserver for Events {
+        fn on_event(&self, ev: gosub_sonar::net::events::NetEvent) {
+            self.0.lock().push(ev);
+        }
+    }
+
+    struct Recorded(Arc<Events>);
+
+    impl FetcherContext for Recorded {
+        fn observer_for(
+            &self,
+            _reference: gosub_sonar::RequestReference,
+            _req_id: RequestId,
+            _kind: ResourceKind,
+            _initiator: Initiator,
+        ) -> Arc<dyn NetObserver + Send + Sync> {
+            self.0.clone()
+        }
+
+        fn on_ref_active(&self, _reference: gosub_sonar::RequestReference) {}
+
+        fn on_ref_done(&self, _reference: gosub_sonar::RequestReference) {}
+    }
+
+    /// `net.dns` timings are made of the `DnsResolved` events sonar emits once the resolver
+    /// answers: a lookup through the policy is reported, for every reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_through_the_policy_is_reported_for_net_dns_timings() {
+        use gosub_sonar::net::events::NetEvent;
+        let (port, _) = redirecting_server().await;
+        for reach in [AddressSpace::Loopback, AddressSpace::Local, AddressSpace::Public] {
+            let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::ips(&["93.184.216.34"], gosub_dns::Source::System);
+            let events = Arc::new(Events::default());
+            let cfg = FetcherConfig {
+                proxy: gosub_sonar::ProxyConfig::Disabled,
+                // A public address that will not answer: only the lookup matters.
+                connect_timeout: std::time::Duration::from_millis(100),
+                retry: None,
+                ..FetcherConfig::default()
+            };
+            let fetcher =
+                Arc::new(Fetcher::new(reach_config(&cfg, reach, &dns), Arc::new(Recorded(events.clone()))).unwrap());
+            tokio::spawn(fetcher.clone().run(tokio_util::sync::CancellationToken::new()));
+            let _ = fetcher.fetch(get(&format!("http://a.test:{port}/end"))).await;
+            let resolved: Vec<(String, usize)> = events
+                .0
+                .lock()
+                .iter()
+                .filter_map(|ev| match ev {
+                    NetEvent::DnsResolved { host, addr_count, .. } => Some((host.clone(), *addr_count)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(resolved, [("a.test".to_string(), 1)], "{reach:?}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_request_and_its_redirect_hop_ask_the_resolver() {
         let (port, hits) = redirecting_server().await;
-        let dns = loopback(gosub_dns::Source::System);
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
         let fetcher = fetcher(AddressSpace::Loopback, dns.clone());
         let result = fetcher.fetch(get(&format!("http://A.Test:{port}/start"))).await;
         assert!(matches!(result, FetchResult::Buffered { .. }), "{result:?}");
-        assert_eq!(*dns.asked.lock(), ["a.test", "b.test"]);
+        assert_eq!(dns.asked(), ["a.test", "b.test"]);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -1090,7 +1108,7 @@ mod policy_tests {
         use gosub_dns::Source;
         let (port, hits) = redirecting_server().await;
         for source in [Source::Override, Source::Doh, Source::System] {
-            let dns = loopback(source);
+            let dns = FakeDns::loopback(source);
             let fetcher = fetcher(AddressSpace::Public, dns.clone());
             let result = fetcher.fetch(get(&format!("http://a.test:{port}/end"))).await;
             let FetchResult::Error(err) = result else {
@@ -1102,7 +1120,7 @@ mod policy_tests {
             );
             // Sonar retries a GET that failed to connect, and a refusal is a connect failure
             // to it until GOS-322: each retry is judged again.
-            let asked = dns.asked.lock().clone();
+            let asked = dns.asked();
             assert!(
                 !asked.is_empty() && asked.iter().all(|name| name == "a.test"),
                 "{source:?}: {asked:?}"
@@ -1119,11 +1137,11 @@ mod policy_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_loopback_fetcher_resolves_through_the_policy_too() {
         let (port, _) = redirecting_server().await;
-        let dns = loopback(gosub_dns::Source::Override);
+        let dns = FakeDns::loopback(gosub_dns::Source::Override);
         let result = fetcher(AddressSpace::Loopback, dns.clone())
             .fetch(get(&format!("http://a.test:{port}/end")))
             .await;
         assert!(matches!(result, FetchResult::Buffered { .. }), "{result:?}");
-        assert_eq!(*dns.asked.lock(), ["a.test"]);
+        assert_eq!(dns.asked(), ["a.test"]);
     }
 }

@@ -785,6 +785,27 @@ mod tests {
         assert!(!bypassed("", "example.org", 70));
     }
 
+    /// The proxy's addresses are tried in order: a proxy named `localhost` that listens on
+    /// 127.0.0.1 only is reached after `::1` refuses.
+    #[tokio::test]
+    async fn the_next_address_of_the_proxy_is_tried_when_one_refuses() {
+        let server = echo_server(b"second").await;
+        let (port, _) = proxy(Behaviour::Open, Some(server)).await;
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut stream = connect(&socks(port), &[closed, at(&socks(port))[0]], "gopher.invalid", 70)
+            .await
+            .unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"second");
+        let err = connect(&socks(port), &[], "gopher.invalid", 70).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
     #[tokio::test]
     async fn socks5_without_credentials_connects_and_relays() {
         let server = echo_server(b"hello").await;
