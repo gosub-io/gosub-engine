@@ -11241,10 +11241,18 @@ fn engine_net_settings() -> i32 {
         "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
         "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
         "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        "dns-override" => (None, gosub_engine::net::default_user_agent(None), false),
         other => {
-            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout, dns-override");
             return 2;
         }
+    };
+    // Only dns.local.table knows this name, so the request only arrives if the network
+    // process got the table.
+    let host = if variant == "dns-override" {
+        "harness.test"
+    } else {
+        "127.0.0.1"
     };
 
     // Records the `User-Agent` of each request; answers it, or with `hold`
@@ -11317,6 +11325,9 @@ fn engine_net_settings() -> i32 {
         if hold {
             settings.push(("net.timeout.request_secs", Setting::UInt(1)));
         }
+        if host != "127.0.0.1" {
+            settings.push(("dns.local.table", Setting::Map(vec![format!("{host}=127.0.0.1")])));
+        }
         for (key, value) in settings {
             if let Err(e) = engine.settings().set(key, value) {
                 eprintln!("could not set {key}: {e}");
@@ -11352,7 +11363,7 @@ fn engine_net_settings() -> i32 {
             eprintln!("could not create a tab");
             return 1;
         };
-        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+        if tab.navigate(format!("http://{host}:{port}/")).await.is_err() {
             eprintln!("navigate failed");
             return 1;
         }

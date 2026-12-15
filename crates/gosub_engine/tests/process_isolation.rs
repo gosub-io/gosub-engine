@@ -105,6 +105,13 @@ fn the_network_process_sends_the_compat_user_agent() {
     expect_net_settings("default");
 }
 
+/// The network process resolves names from dns.local.table.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_network_process_answers_from_the_override_table() {
+    expect_net_settings("dns-override");
+}
+
 /// `net.user_agent` set to "" is the same as unset.
 #[cfg(target_os = "linux")]
 #[test]
