@@ -17,6 +17,34 @@ use gosub_shared::node::NodeId;
 /// one that cannot be had. Called on a thread of the host's own, never the script thread.
 pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// A request a page's script makes (`fetch`, `XMLHttpRequest`), as data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageRequest {
+    pub method: String,
+    /// Absolute.
+    pub url: String,
+    /// As the script set them; what a script may not set is the fetcher's to drop.
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// The answer to a [`PageRequest`]: any status, also an error one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageResponse {
+    /// After redirects.
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    /// The headers a script may read: no `Set-Cookie`.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Makes a page's request, blocking until the response is complete; `None` for a network
+/// error, which includes a request the page may not make. Called on a thread of the host's
+/// own, never the script thread.
+pub type PageFetch = Arc<dyn Fn(&PageRequest) -> Option<PageResponse> + Send + Sync>;
+
 /// Where a script came from, for error messages and stack traces.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptOrigin {
@@ -314,6 +342,10 @@ pub trait ScriptHost {
     /// What fetches the scripts a script inserts (`<script src>`) from now on. Without it,
     /// they fail to load.
     fn fetch_scripts_with(&mut self, _fetch: ScriptFetch) {}
+
+    /// What makes the requests of the page's scripts (`fetch`, `XMLHttpRequest`) from now on.
+    /// Without it, each one is a network error.
+    fn fetch_requests_with(&mut self, _fetch: PageFetch) {}
 
     /// A handle that ends the running script with [`ScriptErrorKind::Terminated`].
     fn terminator(&self) -> ScriptTerminator;

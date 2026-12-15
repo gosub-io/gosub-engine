@@ -2,13 +2,13 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost,
-    ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, PageFetch, PageRequest, PageResponse, ScriptError,
+    ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -22,45 +22,136 @@ use crate::thread::unavailable;
 /// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
 const TIMERS_PER_TURN: usize = 64;
 
-/// How often the thread looks for an inserted script that came, while one is on its way.
+/// How often the thread looks for an inserted script or a response that came, while one is on
+/// its way.
 const LOAD_POLL: Duration = Duration::from_millis(10);
 
-/// The most inserted scripts fetched at once; the rest wait for one of those threads.
+/// The most inserted scripts and page requests fetched at once; the rest wait for one of
+/// those threads.
 const FETCHES_AT_ONCE: usize = 6;
 
-/// The scripts the page inserts with a `src`: fetched on at most [`FETCHES_AT_ONCE`] threads
-/// of their own, and run on the script thread when they came ([`ScriptHost::run_timers_with`]).
+/// The most page requests that wait for a thread; one more is a network error at once.
+const REQUESTS_WAITING: usize = 256;
+
+/// The most bytes of request bodies that wait for a thread; a request whose body does not fit
+/// is a network error at once. The bodies are out of the script heap, under no other limit.
+const BODY_BYTES_WAITING: usize = 16 * 1024 * 1024;
+
+/// What a fetch thread does.
+enum Job {
+    /// The script the page inserted as `element`, at `url`.
+    Script {
+        element: NodeId,
+        url: String,
+        fetch: ScriptFetch,
+    },
+    /// A request of the page's scripts (`fetch`, `XMLHttpRequest`), by its id.
+    Request {
+        id: u64,
+        request: PageRequest,
+        fetch: PageFetch,
+    },
+}
+
+impl Job {
+    fn fetch(self) -> Came {
+        match self {
+            Job::Script { element, url, fetch } => {
+                let text = fetch(&url);
+                Came::Script(element, url, text)
+            }
+            Job::Request { id, request, fetch } => Came::Request(id, fetch(&request)),
+        }
+    }
+
+    /// What came of a job that cannot be done.
+    fn failed(self) -> Came {
+        match self {
+            Job::Script { element, url, .. } => Came::Script(element, url, None),
+            Job::Request { id, .. } => Came::Request(id, None),
+        }
+    }
+}
+
+/// What a fetch thread brought back, for the script thread.
+enum Came {
+    /// The element, its script's URL, and the text, or `None` when it could not be had.
+    Script(NodeId, String, Option<String>),
+    /// A request's id and its response, or `None` for a network error.
+    Request(u64, Option<PageResponse>),
+}
+
+/// The scripts the page inserts with a `src`, and the requests of its scripts: fetched on at
+/// most [`FETCHES_AT_ONCE`] threads of their own, and handed to the realm on the script thread
+/// when they came ([`ScriptHost::run_timers_with`]).
 #[derive(Default)]
 struct Loads {
     fetch: parking_lot::Mutex<Option<ScriptFetch>>,
-    /// Fetches waiting or running.
+    requests: parking_lot::Mutex<Option<PageFetch>>,
+    /// The id of the last request.
+    last_request: AtomicU64,
+    /// Jobs waiting or running.
     pending: AtomicUsize,
     waiting: parking_lot::Mutex<Waiting>,
-    /// The element, its script's URL, and the text, or `None` when it could not be had.
-    came: parking_lot::Mutex<VecDeque<(NodeId, String, Option<String>)>>,
+    came: parking_lot::Mutex<VecDeque<Came>>,
 }
 
-/// The scripts no fetch thread took yet, each with what fetches it, and how many of those
-/// threads run.
+/// The jobs no fetch thread took yet, how many of those are requests and how many bytes their
+/// bodies have, and how many of those threads run.
 #[derive(Default)]
 struct Waiting {
-    scripts: VecDeque<(NodeId, String, ScriptFetch)>,
+    jobs: VecDeque<Job>,
+    requests: usize,
+    body_bytes: usize,
     threads: usize,
 }
 
+/// The bytes of a request's body; none for another job.
+fn body_bytes(job: &Job) -> usize {
+    match job {
+        Job::Request { request, .. } => request.body.as_ref().map_or(0, Vec::len),
+        Job::Script { .. } => 0,
+    }
+}
+
 impl Loads {
-    /// Starts the fetch of the script for `element` at `url`, or queues it while
-    /// [`FETCHES_AT_ONCE`] run: a page that inserts scripts without end must not start a
-    /// thread for each.
+    /// Starts the fetch of the script for `element` at `url`.
     fn start(self: &Arc<Self>, element: NodeId, url: Option<String>) {
         let fetch = self.fetch.lock().clone();
         let (Some(url), Some(fetch)) = (url, fetch) else {
-            self.came.lock().push_back((element, String::new(), None));
+            self.came.lock().push_back(Came::Script(element, String::new(), None));
             return;
         };
+        self.queue(Job::Script { element, url, fetch });
+    }
+
+    /// Starts `request` and gives the id its response comes back under.
+    fn request(self: &Arc<Self>, request: PageRequest) -> u64 {
+        let id = self.last_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let fetch = self.requests.lock().clone();
+        // a page that makes requests without end must not queue them without end
+        let full = {
+            let waiting = self.waiting.lock();
+            let body = request.body.as_ref().map_or(0, Vec::len);
+            waiting.requests >= REQUESTS_WAITING || waiting.body_bytes + body > BODY_BYTES_WAITING
+        };
+        match fetch {
+            Some(fetch) if !full => self.queue(Job::Request { id, request, fetch }),
+            _ => self.came.lock().push_back(Came::Request(id, None)),
+        }
+        id
+    }
+
+    /// Runs `job` on a fetch thread, or queues it while [`FETCHES_AT_ONCE`] run: a page that
+    /// inserts scripts or makes requests without end must not start a thread for each.
+    fn queue(self: &Arc<Self>, job: Job) {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let mut waiting = self.waiting.lock();
-        waiting.scripts.push_back((element, url, fetch));
+        if matches!(job, Job::Request { .. }) {
+            waiting.requests += 1;
+            waiting.body_bytes += body_bytes(&job);
+        }
+        waiting.jobs.push_back(job);
         if waiting.threads >= FETCHES_AT_ONCE {
             return;
         }
@@ -76,42 +167,50 @@ impl Loads {
             waiting.threads -= 1;
             // the threads still running take what waits; without one it cannot be had
             if waiting.threads == 0 {
-                let failed: Vec<_> = waiting.scripts.drain(..).collect();
+                let failed: Vec<_> = waiting.jobs.drain(..).collect();
+                waiting.requests = 0;
+                waiting.body_bytes = 0;
                 drop(waiting);
-                for (element, url, _) in failed {
-                    self.came.lock().push_back((element, url, None));
+                for job in failed {
+                    self.came.lock().push_back(job.failed());
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
         }
     }
 
-    /// A fetch thread: fetches what waits until nothing does.
+    /// A fetch thread: does what waits until nothing does.
     fn fetch_waiting(&self) {
         loop {
             let next = {
                 let mut waiting = self.waiting.lock();
-                let next = waiting.scripts.pop_front();
-                // under the same lock as the push in `start`, so a script queued just now
-                // is taken here or gets a thread there
-                if next.is_none() {
-                    waiting.threads -= 1;
+                let next = waiting.jobs.pop_front();
+                match &next {
+                    Some(job @ Job::Request { .. }) => {
+                        waiting.requests -= 1;
+                        waiting.body_bytes -= body_bytes(job);
+                    }
+                    Some(Job::Script { .. }) => {}
+                    // under the same lock as the push in `queue`, so a job queued just now
+                    // is taken here or gets a thread there
+                    None => waiting.threads -= 1,
                 }
                 next
             };
-            let Some((element, url, fetch)) = next else {
+            let Some(job) = next else {
                 return;
             };
-            let text = fetch(&url);
+            let came = job.fetch();
             // in `came` before it leaves `pending`, so the thread never sees neither
-            self.came.lock().push_back((element, url, text));
+            self.came.lock().push_back(came);
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    /// When the thread should look again: now when a script came, soon while one is on its way.
+    /// When the thread should look again: now when something came, soon while something is
+    /// on its way.
     fn next(&self) -> Option<Duration> {
-        // `pending` first: a fetch is in `came` before it leaves `pending`, so one that ends
+        // `pending` first: a job is in `came` before it leaves `pending`, so one that ends
         // between the two reads is seen in `came`
         let pending = self.pending.load(Ordering::SeqCst);
         if !self.came.lock().is_empty() {
@@ -150,6 +249,9 @@ pub struct JsHost<R: Runtime> {
     /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
     storage: Option<gosub_js_api::storage::Opener>,
     loads: Arc<Loads>,
+    /// What the realm's replies to its requests go to (`gosub_js_api::fetch::deliver`), once it
+    /// has `fetch`.
+    replies: Option<Root<R>>,
     /// Where the history entries and traversals the page's scripts ask for go.
     navigate: Option<Rc<dyn Fn(ScriptNavigation)>>,
 }
@@ -230,6 +332,7 @@ impl<R: Runtime> JsHost<R> {
             readiness: DocumentReadiness::Loading,
             storage: None,
             loads: Arc::default(),
+            replies: None,
             navigate: None,
         })
     }
@@ -307,6 +410,13 @@ impl<R: Runtime> JsHost<R> {
                     }
                 });
                 let loads = Arc::clone(&self.loads);
+                let send: gosub_js_api::fetch::Sender = Box::new(move |request| loads.request(page_request(request)));
+                self.replies = self.realm.enter(|s| {
+                    s.try_catch(|s| gosub_js_api::fetch::install::<R>(s, send))
+                        .map_err(|e| log::warn!("the page's scripts run without fetch: {}", caught_text::<R>(e)))
+                        .ok()
+                });
+                let loads = Arc::clone(&self.loads);
                 let loader: Rc<gosub_js_dom::Loader> = Rc::new(move |element, url| loads.start(element, url));
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_script_loader::<R>(s, loader));
@@ -340,21 +450,40 @@ impl<R: Runtime> JsHost<R> {
         result
     }
 
-    /// Runs the inserted scripts that came, each followed by its checkpoint. Only an ending is
-    /// an error.
+    /// Runs the inserted scripts that came and hands the realm the responses that came, each
+    /// followed by its checkpoint. Only an ending is an error. What comes during the turn waits
+    /// for the next one: a request that fails at once and is made again from its own handler
+    /// must not keep the turn going.
     fn run_loaded(&mut self) -> Result<(), ScriptError> {
         if self.dom != Dom::Installed {
             return Ok(());
         }
-        loop {
-            let Some((element, url, text)) = self.loads.came.lock().pop_front() else {
+        let turn = self.loads.came.lock().len();
+        for _ in 0..turn {
+            let Some(came) = self.loads.came.lock().pop_front() else {
                 return Ok(());
             };
+            let replies = &self.replies;
             let result = self.realm.enter(|s| {
-                match s.try_catch(|s| gosub_js_dom::run_loaded_script::<R>(s, element, &url, text.as_deref())) {
+                let run = match &came {
+                    Came::Script(element, url, text) => {
+                        s.try_catch(|s| gosub_js_dom::run_loaded_script::<R>(s, *element, url, text.as_deref()))
+                    }
+                    Came::Request(id, response) => {
+                        let Some(replies) = replies else {
+                            return Ok(());
+                        };
+                        let reply = response.as_ref().map(reply);
+                        s.try_catch(|s| gosub_js_api::fetch::deliver::<R>(s, replies, *id, reply.as_ref()))
+                    }
+                };
+                match run {
                     Ok(()) => {}
                     Err(Caught::Terminated(by)) => return Err(ended(by)),
-                    Err(e) => log::debug!("{url} did not run: {}", caught_text::<R>(e)),
+                    Err(e) => match &came {
+                        Came::Script(_, url, _) => log::debug!("{url} did not run: {}", caught_text::<R>(e)),
+                        Came::Request(id, _) => log::debug!("request {id} was not delivered: {}", caught_text::<R>(e)),
+                    },
                 }
                 s.run_jobs().map_err(ended)
             });
@@ -363,6 +492,7 @@ impl<R: Runtime> JsHost<R> {
                 return result;
             }
         }
+        Ok(())
     }
 
     fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
@@ -548,6 +678,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         *self.loads.fetch.lock() = Some(fetch);
     }
 
+    fn fetch_requests_with(&mut self, fetch: PageFetch) {
+        *self.loads.requests.lock() = Some(fetch);
+    }
+
     fn terminator(&self) -> ScriptTerminator {
         let terminator = self.realm.terminator();
         ScriptTerminator::new(move || {
@@ -557,6 +691,29 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
 
     fn forget_termination(&mut self) {
         self.realm.forget_termination();
+    }
+}
+
+/// A request of the realm's as the host's fetcher takes it.
+fn page_request(request: gosub_js_api::fetch::Request) -> PageRequest {
+    PageRequest {
+        method: request.method,
+        url: request.url,
+        headers: request.headers,
+        body: request.body.map(String::into_bytes),
+    }
+}
+
+/// A response as the realm takes it: the body as UTF-8, whatever its charset.
+fn reply(response: &PageResponse) -> gosub_js_api::fetch::Reply {
+    gosub_js_api::fetch::Reply {
+        url: response.url.clone(),
+        status: response.status,
+        status_text: response.status_text.clone(),
+        headers: response.headers.clone(),
+        // UTF-8 decode, which drops a byte order mark (Fetch 5.3, XHR "text response")
+        body: String::from_utf8_lossy(response.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&response.body))
+            .into_owned(),
     }
 }
 
@@ -767,11 +924,135 @@ pub(crate) mod tests {
         }
         let came = loads.came.lock();
         assert_eq!(came.len(), scripts + 1, "every script came");
-        for (element, url, text) in came.iter() {
+        for came in came.iter() {
+            let Came::Script(element, url, text) = came else {
+                panic!("only scripts were fetched");
+            };
             let fetched_by_new = usize::from(*element) == scripts;
             let expected = if fetched_by_new { "new" } else { url.as_str() };
             assert_eq!(text.as_deref(), Some(expected), "{url}");
         }
+    }
+
+    #[test]
+    fn requests_share_the_fetch_threads_and_wait_in_a_bounded_queue() {
+        use std::sync::atomic::AtomicBool;
+
+        let go = Arc::new(AtomicBool::new(false));
+        let at_once = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let loads = Arc::new(Loads::default());
+        *loads.requests.lock() = Some({
+            let (go, at_once, most) = (Arc::clone(&go), Arc::clone(&at_once), Arc::clone(&most));
+            Arc::new(move |request: &PageRequest| {
+                let now = at_once.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at_once.fetch_sub(1, Ordering::SeqCst);
+                Some(PageResponse {
+                    url: request.url.clone(),
+                    status: 200,
+                    ..Default::default()
+                })
+            })
+        });
+        let request = |n: usize| PageRequest {
+            method: "GET".to_owned(),
+            url: format!("https://example.org/{n}"),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let mut ids = Vec::new();
+        for n in 0..FETCHES_AT_ONCE {
+            ids.push(loads.request(request(n)));
+        }
+        while most.load(Ordering::SeqCst) < FETCHES_AT_ONCE {
+            assert!(start.elapsed() < Duration::from_secs(5), "the requests did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for n in 0..REQUESTS_WAITING {
+            ids.push(loads.request(request(FETCHES_AT_ONCE + n)));
+        }
+        // the queue is full: the next one fails at once
+        let refused = loads.request(request(0));
+        assert!(
+            matches!(loads.came.lock().front(), Some(Came::Request(id, None)) if *id == refused),
+            "the request past the bound is a network error"
+        );
+        loads.came.lock().clear();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(most.load(Ordering::SeqCst), FETCHES_AT_ONCE);
+
+        go.store(true, Ordering::SeqCst);
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the requests did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let came = loads.came.lock();
+        assert_eq!(came.len(), ids.len(), "every request came");
+        assert!(came
+            .iter()
+            .all(|came| matches!(came, Came::Request(id, Some(r)) if ids.contains(id) && r.status == 200)));
+        assert_eq!(loads.waiting.lock().requests, 0);
+    }
+
+    #[test]
+    fn request_bodies_that_wait_are_bounded_in_bytes() {
+        use std::sync::atomic::AtomicBool;
+
+        let go = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicUsize::new(0));
+        let loads = Arc::new(Loads::default());
+        *loads.requests.lock() = Some({
+            let (go, running) = (Arc::clone(&go), Arc::clone(&running));
+            Arc::new(move |_: &PageRequest| {
+                running.fetch_add(1, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                None
+            })
+        });
+        let request = |body: usize| PageRequest {
+            method: "POST".to_owned(),
+            url: "https://example.org/".to_owned(),
+            body: Some(vec![b'x'; body]),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        for _ in 0..FETCHES_AT_ONCE {
+            loads.request(request(0));
+        }
+        while running.load(Ordering::SeqCst) < FETCHES_AT_ONCE {
+            assert!(start.elapsed() < Duration::from_secs(5), "the requests did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let fits = loads.request(request(BODY_BYTES_WAITING - 1));
+        let refused = loads.request(request(2));
+        let small = loads.request(request(1));
+        assert_eq!(loads.waiting.lock().body_bytes, BODY_BYTES_WAITING);
+        let came: Vec<u64> = loads
+            .came
+            .lock()
+            .iter()
+            .filter_map(|came| match came {
+                Came::Request(id, None) => Some(*id),
+                Came::Script(..) | Came::Request(..) => None,
+            })
+            .collect();
+        assert_eq!(came, [refused], "only the body that does not fit is refused at once");
+        assert!(fits != refused && small != refused);
+
+        go.store(true, Ordering::SeqCst);
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the requests did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(loads.waiting.lock().body_bytes, 0);
     }
 
     #[test]
@@ -1961,6 +2242,297 @@ pub(crate) mod tests {
                 assert!(start.elapsed() < std::time::Duration::from_secs(5), "still waiting");
                 std::thread::sleep(LOAD_POLL);
             }
+        }
+
+        type Asked = Arc<Mutex<Vec<PageRequest>>>;
+
+        /// A host whose requests go to a server with `data.json`, `missing.json` (404) and
+        /// nothing else (a network error), on the document `https://example.org/dir/page`.
+        fn serving() -> (JsHost<V8>, Doc, Asked) {
+            let mut host = lending_host();
+            let asked = Asked::default();
+            let seen = Arc::clone(&asked);
+            host.fetch_requests_with(Arc::new(move |request: &PageRequest| {
+                seen.lock().push(request.clone());
+                let (status, status_text, body) = match request.url.as_str() {
+                    "https://example.org/dir/data.json" => (200, "OK", r#"{"name":"gosub","items":[1,2,3]}"#),
+                    "https://example.org/dir/missing.json" => (404, "Not Found", "gone"),
+                    "https://example.org/dir/bom.json" => (200, "OK", "\u{feff}{\"a\":1}"),
+                    _ => return None,
+                };
+                Some(PageResponse {
+                    url: request.url.clone(),
+                    status,
+                    status_text: status_text.to_owned(),
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("x-b".to_owned(), "2".to_owned()),
+                    ],
+                    body: body.as_bytes().to_vec(),
+                })
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/dir/page".parse().ok();
+            // the realm gets its document, and `fetch`, at the first loan to change
+            host.execute_with("1", &origin(), to_change(&mut doc)).unwrap();
+            (host, doc, asked)
+        }
+
+        /// Runs `source`, then the host's tasks until `done` is no longer `''`; gives `done`.
+        fn settled(host: &mut JsHost<V8>, doc: &mut Doc, source: &str) -> Result<ScriptValue, ScriptError> {
+            host.execute_with(&format!("globalThis.done = ''; {source}"), &origin(), to_change(doc))
+                .unwrap();
+            host.microtask_checkpoint_with(to_change(doc)).unwrap();
+            let done = |host: &mut JsHost<V8>, doc: &mut Doc| host.execute_with("done", &origin(), to_change(doc));
+            run_due(host, doc, |host, doc| done(host, doc) != text(""));
+            done(host, doc)
+        }
+
+        #[test]
+        fn fetch_resolves_with_the_response_of_any_status() {
+            let (mut host, mut doc, asked) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch('data.json').then(r => r.json().then(d => { \
+                       done = [r.ok, r.status, r.statusText, r.url, r.headers.get('Content-Type'), \
+                               r.bodyUsed, d.name, d.items.length].join() }))"
+                ),
+                text("true,200,OK,https://example.org/dir/data.json,application/json,true,gosub,3")
+            );
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch(new URL('missing.json', location.href)).then(r => r.text().then(t => { \
+                       done = [r.ok, r.status, t, r instanceof Response].join() }))"
+                ),
+                text("false,404,gone,true")
+            );
+            let asked = asked.lock().clone();
+            assert_eq!(asked[0].method, "GET");
+            assert_eq!(asked[0].body, None);
+        }
+
+        #[test]
+        fn a_byte_order_mark_is_not_part_of_the_text() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch('bom.json').then(r => r.json()).then(d => { \
+                       const x = new XMLHttpRequest(); x.open('GET', 'bom.json'); \
+                       x.onload = () => { done = d.a + ' ' + JSON.parse(x.responseText).a }; x.send() })"
+                ),
+                text("1 1")
+            );
+        }
+
+        /// A request that fails at once and is made again from its handler waits for the next
+        /// turn, as a timer that sets itself does.
+        #[test]
+        fn a_turn_delivers_only_what_came_before_it() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/".parse().ok();
+
+            host.execute_with(
+                "globalThis.n = 0; globalThis.done = ''; \
+                 function again() { if (++n < 5) { fetch('/a').catch(again) } else { done = String(n) } } again()",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.run_timers_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                host.execute_with("n", &origin(), to_change(&mut doc)),
+                Ok(ScriptValue::Number(2.0))
+            );
+            run_due(&mut host, &mut doc, |host, doc| {
+                host.execute_with("done", &origin(), to_change(doc)) == text("5")
+            });
+        }
+
+        #[test]
+        fn fetch_rejects_on_a_network_error() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch('https://other.example/x').then(() => { done = 'resolved' }, \
+                       e => { done = e.constructor.name + ': ' + e.message })"
+                ),
+                text("TypeError: Failed to fetch")
+            );
+            // a body is read once
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch('data.json').then(r => r.text().then(() => r.text())) \
+                       .then(() => { done = 'twice' }, e => { done = e.constructor.name })"
+                ),
+                text("TypeError")
+            );
+        }
+
+        #[test]
+        fn fetch_sends_the_method_headers_and_body_it_is_given() {
+            let (mut host, mut doc, asked) = serving();
+
+            settled(
+                &mut host,
+                &mut doc,
+                "fetch('data.json', {method: 'post', headers: {'X-A': '1'}, body: '{}'}) \
+                   .then(() => fetch('data.json', {method: 'PUT', headers: new Headers([['content-type', 'a/b']]), \
+                                                   body: new URLSearchParams('a=1&b=2')})) \
+                   .then(() => { done = 'sent' })",
+            )
+            .unwrap();
+            let asked = asked.lock().clone();
+            let header = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+                pairs.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+            };
+            assert_eq!(asked[0].method, "POST");
+            assert_eq!(
+                asked[0].headers,
+                header(&[("x-a", "1"), ("content-type", "text/plain;charset=UTF-8")])
+            );
+            assert_eq!(asked[0].body.as_deref(), Some(&b"{}"[..]));
+            assert_eq!(asked[1].method, "PUT");
+            assert_eq!(asked[1].headers, header(&[("content-type", "a/b")]));
+            assert_eq!(asked[1].body.as_deref(), Some(&b"a=1&b=2"[..]));
+            // what cannot be sent is a rejection, and nothing is asked
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "Promise.allSettled([fetch('data.json', {body: 'x'}), fetch('data.json', {method: 'TRACE'}), \
+                       fetch('data.json', {method: 'POST', body: new ArrayBuffer(1)})]) \
+                       .then(all => { done = all.map(r => r.status + ' ' + r.reason.constructor.name).join() })"
+                ),
+                text("rejected TypeError,rejected TypeError,rejected TypeError")
+            );
+            assert_eq!(asked.len(), 2);
+        }
+
+        #[test]
+        fn headers_combine_and_iterate_sorted_by_name() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                host.execute_with(
+                    "const h = new Headers({B: '1', a: ' 2 '}); h.append('b', '3'); h.append('C', '4'); \
+                     h.set('c', '5'); h.delete('nope'); \
+                     [h.get('b'), h.get('A'), h.has('c'), h.get('x'), [...h].join(';'), \
+                      new Headers(h).get('c')].join('|')",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("1, 3|2|true||a,2;b,1, 3;c,5|5")
+            );
+            assert_eq!(
+                host.execute_with(
+                    "try { new Headers({'a b': '1'}); 'made' } catch (e) { e.constructor.name }",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("TypeError")
+            );
+        }
+
+        #[test]
+        fn xml_http_request_goes_through_its_states_to_load() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const x = new XMLHttpRequest(); const seen = [x.readyState]; \
+                     x.onreadystatechange = () => seen.push(x.readyState); \
+                     x.open('GET', 'data.json'); x.setRequestHeader('X-A', '1'); x.send(); \
+                     seen.push('sent ' + x.status); \
+                     x.onload = function (e) { seen.push(e.type + ' ' + (this === x) + ' ' + x.status + ' ' + \
+                       x.statusText + ' ' + JSON.parse(x.responseText).name + ' ' + x.getResponseHeader('X-B') + \
+                       ' ' + x.responseURL) }; \
+                     x.addEventListener('loadend', () => { seen.push('loadend'); \
+                       done = seen.join() + ' | ' + x.getAllResponseHeaders() })"
+                ),
+                Ok(ScriptValue::String(
+                    "0,1,sent 0,2,3,4,load true 200 OK gosub 2 https://example.org/dir/data.json,loadend | \
+                     content-type: application/json\r\nx-b: 2\r\n"
+                        .to_owned()
+                ))
+            );
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const y = new XMLHttpRequest(); y.responseType = 'json'; y.open('GET', 'data.json'); \
+                     y.onload = () => { done = y.response.items.join() }; y.send()"
+                ),
+                text("1,2,3")
+            );
+        }
+
+        #[test]
+        fn xml_http_request_fails_and_aborts_without_a_load() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const x = new XMLHttpRequest(); const seen = []; x.open('GET', '/nothing'); \
+                     x.onload = () => seen.push('load'); x.onerror = () => seen.push('error ' + x.readyState + ' ' + x.status); \
+                     x.onloadend = () => { done = seen.join() }; x.send()"
+                ),
+                text("error 4 0")
+            );
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const a = new XMLHttpRequest(); const events = []; a.open('GET', 'data.json'); \
+                     a.onload = () => events.push('load'); a.onabort = () => events.push('abort ' + a.readyState); \
+                     a.send(); a.abort(); events.push(a.readyState); \
+                     const b = new XMLHttpRequest(); b.open('GET', 'data.json'); \
+                     b.onload = () => { done = events.join() }; b.send()"
+                ),
+                text("abort 4,0")
+            );
+            assert_eq!(
+                host.execute_with(
+                    "try { new XMLHttpRequest().open('GET', 'data.json', false); 'opened' } catch (e) { e.name }",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("InvalidAccessError")
+            );
+        }
+
+        #[test]
+        fn a_request_without_a_fetcher_is_a_network_error() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/".parse().ok();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "fetch('/a').catch(e => { const x = new XMLHttpRequest(); x.open('GET', '/a'); \
+                       x.onerror = () => { done = e.message + ', xhr ' + x.status }; x.send() })"
+                ),
+                text("Failed to fetch, xhr 0")
+            );
         }
 
         #[test]

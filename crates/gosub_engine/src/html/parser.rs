@@ -161,6 +161,19 @@ pub struct HtmlParseConfig {
     /// Where the parse gets the text of a `<script src>` from. `None` leaves external
     /// scripts alone.
     pub script_sources: Option<std::sync::Arc<dyn gosub_html5::parser::ScriptSource>>,
+    /// What makes the requests of the page's scripts (`fetch`, `XMLHttpRequest`). `None` fails
+    /// each one.
+    pub page_fetch: Option<PageFetcher>,
+}
+
+/// A [`PageFetch`](gosub_interface::script::PageFetch) in a config that is `Debug`.
+#[derive(Clone)]
+pub struct PageFetcher(pub gosub_interface::script::PageFetch);
+
+impl std::fmt::Debug for PageFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageFetcher")
+    }
 }
 
 impl Default for HtmlParseConfig {
@@ -176,6 +189,7 @@ impl Default for HtmlParseConfig {
             scripting_enabled: true,
             scripts: None,
             script_sources: None,
+            page_fetch: None,
         }
     }
 }
@@ -324,6 +338,7 @@ where
     let scripting_enabled = cfg.scripting_enabled;
     let scripts = cfg.scripts.clone();
     let script_sources = cfg.script_sources.clone();
+    let page_fetch = cfg.page_fetch.clone();
     let script_cancel = cancel.clone();
     let parse = move |host: Option<Box<dyn ScriptHost>>| -> Result<EngineDocument<C>, DocumentError> {
         let _scope = timing_scope.map(gosub_shared::timing::enter_scope);
@@ -344,6 +359,9 @@ where
                 if let Some(sources) = &script_sources {
                     let sources = std::sync::Arc::clone(sources);
                     host.fetch_scripts_with(std::sync::Arc::new(move |url: &str| sources.fetch_blocking(url)));
+                }
+                if let Some(fetch) = &page_fetch {
+                    host.fetch_requests_with(std::sync::Arc::clone(&fetch.0));
                 }
                 Box::new(UntilCancelled {
                     host,
@@ -1106,7 +1124,8 @@ mod tests {
     }
 
     /// The parse of a document and the scripts it runs share one thread: the document's
-    /// script thread, which runs the scripts sent to the page later as well.
+    /// script thread, which runs the scripts sent to the page later as well. The host gets what
+    /// makes the page's requests before the parse starts.
     #[tokio::test(flavor = "current_thread")]
     async fn a_document_is_parsed_on_the_thread_its_scripts_run_on() {
         use crate::engine::script::{DocumentScripts, ScriptThread};
@@ -1131,6 +1150,9 @@ mod tests {
             }
             fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
                 Ok(())
+            }
+            fn fetch_requests_with(&mut self, _fetch: gosub_interface::script::PageFetch) {
+                note(&self.0, "requests");
             }
             fn terminator(&self) -> ScriptTerminator {
                 ScriptTerminator::noop()
@@ -1161,6 +1183,7 @@ mod tests {
                 on_error: Arc::new(|_| {}),
             })),
             script_sources: Some(Arc::new(Sources(Arc::clone(&seen)))),
+            page_fetch: Some(PageFetcher(Arc::new(|_| None))),
             ..HtmlParseConfig::default()
         };
         let html = "<script>1</script><script src=a.js></script>\
@@ -1192,7 +1215,7 @@ mod tests {
         let what: Vec<&str> = seen.iter().map(|(what, _)| *what).collect();
         assert_eq!(
             what,
-            ["script", "parse", "script", "parse", "script", "parse", "script", "script"]
+            ["requests", "script", "parse", "script", "parse", "script", "parse", "script", "script"]
         );
         assert!(seen.iter().all(|(_, on)| *on == later), "{seen:?}");
     }
