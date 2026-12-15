@@ -44,6 +44,7 @@
       "label": "DNS resolver",
       "values": "system",
       "default": "s:system",
+      "restart": true,
       "description": "Where names go that the local DNS table does not answer. Each mode reads only its own settings: system uses the local table and the cache settings, nothing under remote.",
       "choices": {
         "system": {

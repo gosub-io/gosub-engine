@@ -1145,6 +1145,33 @@ impl FetchOutcome {
 mod tests {
     use super::*;
 
+    /// The DNS settings reach the network process as the broker read them, errors included,
+    /// so it fails closed on the same ones.
+    #[test]
+    fn the_dns_settings_cross_the_link_with_their_errors() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doh".into()),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        for settings in [
+            crate::net::FetcherSettings::default(),
+            crate::net::FetcherSettings::from_config(&cfg),
+        ] {
+            let (mut broker, mut child) = gosub_ipc::local_pair();
+            broker.send(&ToNet::Configure(Box::new(settings.clone()))).unwrap();
+            let Ok(ToNet::Configure(received)) = child.recv::<ToNet>() else {
+                panic!("not a Configure");
+            };
+            assert_eq!(*received, settings);
+        }
+        assert_eq!(crate::net::FetcherSettings::from_config(&cfg).dns.errors().len(), 1);
+    }
+
     /// An identity crosses whole: what the network process presents is what the zone holds.
     #[test]
     fn an_identity_crosses_whole() {

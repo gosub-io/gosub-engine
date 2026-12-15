@@ -471,7 +471,8 @@ mod test {
 
     #[test]
     fn only_settings_read_once_need_a_restart() {
-        // `fetcher_config_from` reads the net ones when a zone's fetchers start, `Engine::start`
+        // `fetcher_config_from` reads the net ones when a zone's fetchers start, the I/O router
+        // and the network process `dns.mode` when they build their resolver, `Engine::start`
         // the process ones, and a new zone `security.storage_service`.
         let cfg = default_config();
         let mut restart: Vec<String> = cfg
@@ -483,6 +484,7 @@ mod test {
         assert_eq!(
             restart,
             [
+                "dns.mode",
                 "net.http.global_slots",
                 "net.http.per_origin_h1",
                 "net.http.per_origin_h2",

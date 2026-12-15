@@ -95,20 +95,17 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // ticket, by tag; what the fetcher's cookie hooks answer with instead.
     let attached: Attached = Arc::new(Mutex::new(HashMap::new()));
 
-    // The broker's `net.*` settings come first: without them the fetchers
-    // would go out with sonar's own user agent and limits, not the engine's.
-    let config = match link_rx.recv::<ToNet>() {
-        Ok(ToNet::Configure(settings)) => settings.fetcher_config(),
+    // The broker's `net.*` and `dns.*` settings come first: without them the fetchers
+    // would go out with sonar's own user agent and limits, not the engine's, and resolve
+    // names the way the broker was told not to.
+    let (config, dns) = match link_rx.recv::<ToNet>() {
+        Ok(ToNet::Configure(settings)) => configured(&settings),
         Ok(_) => {
             eprintln!("[net] the broker sent a request before the fetcher settings");
             return 1;
         }
         Err(_) => return 0,
     };
-
-    // One resolver for the process: every fetcher and protocol asks it, each through the
-    // policy for its reach.
-    let dns: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
     // In-process, `EngineNetContext` turns the fetcher's events into engine
     // events and resolves request references against engine state. This
     // process holds no tab map, no jar, no event bus, so its observer sends
@@ -933,6 +930,12 @@ async fn perform_inner(
 /// A response's headers for the reply to the broker. Once the vault has the
 /// cookies, only what it was given leaves: a value it could not be sent stays,
 /// for the broker's jar to judge.
+/// The fetcher configuration and the one resolver of the process: every fetcher and protocol
+/// asks that resolver, each through the policy for its reach.
+fn configured(settings: &crate::net::FetcherSettings) -> (gosub_sonar::FetcherConfig, Arc<dyn gosub_dns::Resolver>) {
+    (settings.fetcher_config(), gosub_dns::build(&settings.dns))
+}
+
 fn reply_headers(headers: &http::HeaderMap, vaulted: bool) -> crate::net::process::protocol::HeaderList {
     let mut list = flatten_headers(headers);
     if vaulted {
@@ -948,6 +951,45 @@ fn reply_headers(headers: &http::HeaderMap, vaulted: bool) -> crate::net::proces
 /// sent to the vault and what leaves the reply, so the two cannot disagree.
 pub(crate) fn set_cookie_text(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value).ok()
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::configured;
+
+    /// The process resolves through what the broker's settings describe, not the system
+    /// resolver regardless: settings it cannot use fail closed here as in the broker.
+    #[tokio::test]
+    async fn the_resolver_is_built_from_the_settings_sent() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doh".into()),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        let settings = crate::net::FetcherSettings::from_config(&cfg);
+
+        let (_, dns) = configured(&settings);
+        let err = gosub_dns::lookup(&*dns, "example.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            gosub_dns::ResolveError::Misconfigured("dns.mode: 'doh' is not a mode this engine has".into())
+        );
+
+        // The default settings give the system resolver, asked here past `lookup`, which
+        // would answer `localhost` itself.
+        let (_, dns) = configured(&crate::net::FetcherSettings::default());
+        let Ok(gosub_dns::Host::Name(name)) = gosub_dns::Host::parse("localhost") else {
+            panic!("localhost is a name");
+        };
+        let answer = dns.resolve(&name, gosub_dns::Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::System);
+    }
 }
 
 #[cfg(test)]
