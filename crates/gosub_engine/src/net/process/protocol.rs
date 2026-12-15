@@ -1158,6 +1158,12 @@ mod tests {
             gosub_config::settings::Setting::String("doh".into()),
         )
         .unwrap();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into(), "*.b.test=".into(), "junk".into()]),
+        )
+        .unwrap();
         cfg.set_storage(Box::new(storage));
         for settings in [
             crate::net::FetcherSettings::default(),
@@ -1171,6 +1177,9 @@ mod tests {
             assert_eq!(*received, settings);
         }
         assert_eq!(crate::net::FetcherSettings::from_config(&cfg).dns.errors().len(), 1);
+        let dns = crate::net::FetcherSettings::from_config(&cfg).dns;
+        assert!(!dns.overrides.is_empty());
+        assert_eq!(dns.warnings().len(), 1);
     }
 
     /// An identity crosses whole: what the network process presents is what the zone holds.

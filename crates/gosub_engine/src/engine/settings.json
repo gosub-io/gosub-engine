@@ -29,14 +29,14 @@
       "type": "b",
       "label": "Local DNS table",
       "default": "b:true",
-      "description": "This setting enables the local DNS override table. When enabled, Gosub will return any IP address that is defined in the local DNS override table."
+      "description": "Answer the names in the local DNS table from the table, before any resolver and in every mode. Off, the table is kept but not used."
     },
     {
       "key": "local.table",
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
-      "description": "This setting defines the local DNS override table."
+      "description": "Names pointed at fixed addresses, one entry per name=address; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= with no address blocks the name. *.example.test covers every name under example.test but not example.test itself: add example.test= or example.test=address for that. An entry replaces the resolver's answer, it is not merged with it. Names are matched as a lookup normalizes them (case, a trailing dot, international names). Entries with localhost, an IP address as name, a port, or 0.0.0.0 or :: as address are left out with a warning. A proxy that resolves names itself does not see this table."
     },
     {
       "key": "mode",
@@ -45,11 +45,11 @@
       "values": "system",
       "default": "s:system",
       "restart": true,
-      "description": "Where host names are looked up. Each mode reads only its own settings: system reads none of the other DNS settings.",
+      "description": "Where host names are looked up that the local DNS table does not answer; the table is asked first in every mode. Each mode reads only its own settings: system reads none of the remote ones.",
       "choices": {
         "system": {
           "label": "System",
-          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The other DNS settings are not used."
+          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The remote settings are not used."
         }
       }
     },

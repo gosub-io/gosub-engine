@@ -645,6 +645,39 @@ mod tests {
         (port, task)
     }
 
+    /// A gopher fetch resolves through the overrides like an http one.
+    #[tokio::test]
+    async fn a_gopher_fetch_reaches_the_overridden_address() {
+        let (port, served) = serve_once(b"iHello\t\terror.host\t1\r\n.\r\n").await;
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "gopher.test=127.0.0.1",
+                _ => "",
+            }
+            .to_string()
+        });
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let url = Url::parse(&format!("gopher://gopher.test:{port}/1/x")).unwrap();
+        let response = Gopher
+            .fetch(ProtocolRequest {
+                url: &url,
+                policy: &policy,
+                pins: None,
+                identity: None,
+                zone: None,
+                from: None,
+                body: None,
+                declare: None,
+            })
+            .await
+            .map_err(|e| e.error)
+            .expect("served");
+        drop(response);
+        assert_eq!(served.await.unwrap(), b"/x\r\n");
+    }
+
     async fn fetch(url: &str, reach: AddressSpace) -> Result<ProtocolResponse, NetError> {
         post(url, reach, None).await
     }

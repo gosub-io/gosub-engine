@@ -993,6 +993,36 @@ mod configure_tests {
 }
 
 #[cfg(test)]
+mod overrides_tests {
+    use super::configured;
+
+    /// The network process answers from the override table the broker sent, as the broker's
+    /// own resolver does.
+    #[tokio::test]
+    async fn the_overrides_sent_are_answered() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into(), "b.test=".into()]),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        let (_, dns) = configured(&crate::net::FetcherSettings::from_config(&cfg));
+        let answer = gosub_dns::lookup(&*dns, "a.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::Override);
+        assert_eq!(answer.addrs, ["127.0.0.1:0".parse().unwrap()]);
+        let blocked = gosub_dns::lookup(&*dns, "b.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap_err();
+        assert_eq!(blocked, gosub_dns::ResolveError::Blocked);
+    }
+}
+
+#[cfg(test)]
 mod reply_tests {
     use super::reply_headers;
 

@@ -578,6 +578,38 @@ mod tests {
         }
     }
 
+    /// A name the user pointed at loopback is still held to the private-network policy: a
+    /// public page's subresource to it is refused, a navigation (which reaches loopback) is not.
+    #[tokio::test]
+    async fn an_overridden_name_is_judged_after_the_override() {
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "a.test=127.0.0.1",
+                _ => "",
+            }
+            .to_string()
+        });
+        let dns = gosub_dns::build(&config);
+        let refused = ReachPolicy::new(dns.clone(), AddressSpace::Public)
+            .lookup("a.test")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Beyond {
+                ip: ip("127.0.0.1"),
+                category: "loopback (127.0.0.0/8)"
+            }
+        );
+        let answer = ReachPolicy::new(dns, AddressSpace::Loopback)
+            .lookup("a.test")
+            .await
+            .unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::Override);
+    }
+
     /// A name with one answer beyond the reach is refused whole: which answer is connected to
     /// is not the policy's choice.
     #[tokio::test]
