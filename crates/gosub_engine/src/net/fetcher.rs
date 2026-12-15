@@ -1144,4 +1144,20 @@ mod policy_tests {
         assert!(matches!(result, FetchResult::Buffered { .. }), "{result:?}");
         assert_eq!(dns.asked(), ["a.test"]);
     }
+
+    /// The URL standard makes these hosts names, and so does getaddrinfo: they reach no
+    /// address, even the loopback one a lenient reading would give them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_only_a_lenient_parser_reads_as_an_address_reaches_nothing() {
+        let (port, hits) = redirecting_server().await;
+        for host in ["+2130706433", "0x+7f000001", "127.0.0.1.."] {
+            let dns = FakeDns::failing(gosub_dns::ResolveError::NotFound);
+            let result = fetcher(AddressSpace::Loopback, dns.clone())
+                .fetch(get(&format!("http://{host}:{port}/end")))
+                .await;
+            assert!(matches!(result, FetchResult::Error(_)), "{host}: {result:?}");
+            assert!(dns.asked().is_empty(), "{host}: {:?}", dns.asked());
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }

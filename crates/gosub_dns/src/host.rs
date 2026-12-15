@@ -40,8 +40,15 @@ impl Host {
     /// schemes as written, and decoding those is not this crate's job. A second dot would
     /// make a name that getaddrinfo reads as the one without it, but that compares unequal
     /// to it, and so would miss an override for it.
+    ///
+    /// A host [`parse_ip_literal`] reads only because it is lenient (`+2130706433`,
+    /// `127.0.0.1..`, `127.0.0.1%x`) is [`ResolveError::InvalidName`] too: the URL standard
+    /// calls it a name, and it is not one either.
     pub fn parse(host: &str) -> Result<Host, ResolveError> {
         if let Some(ip) = parse_ip_literal(host) {
+            if !spelled_as_literal(host) {
+                return Err(ResolveError::InvalidName);
+            }
             return Ok(Host::Ip(ip));
         }
         let name = host.strip_suffix('.').unwrap_or(host);
@@ -65,6 +72,18 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
         return Some(ip);
     }
     parse_ipv4_inet_aton(host).map(IpAddr::V4)
+}
+
+/// Whether `host`, which [`parse_ip_literal`] reads as an address, is spelled as one: a zone
+/// id only after an IPv6 address, at most one trailing dot, and no sign, which Rust's integer
+/// parsing takes and `inet_aton(3)` and the URL standard do not.
+fn spelled_as_literal(host: &str) -> bool {
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Some((addr, _zone)) = host.split_once('%') {
+        return addr.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.ends_with('.') && !host.contains('+')
 }
 
 fn parse_ipv4_inet_aton(host: &str) -> Option<Ipv4Addr> {
@@ -143,6 +162,23 @@ mod tests {
             ("[fe80::1%25eth0]", "fe80::1".parse().unwrap()),
         ] {
             assert_eq!(Host::parse(host), Ok(Host::Ip(ip)), "{host}");
+        }
+    }
+
+    /// Spellings only a lenient parser reads as an address are no host at all: the URL
+    /// standard makes them names, which getaddrinfo then does not find.
+    #[test]
+    fn a_literal_spelled_loosely_is_invalid() {
+        for host in [
+            "+2130706433",
+            "0x+7f000001",
+            "1.2.3.+4",
+            "127.0.0.1..",
+            "127.0.0.1%.x",
+            "[127.0.0.1%25x]",
+        ] {
+            assert!(parse_ip_literal(host).is_some(), "{host}");
+            assert_eq!(Host::parse(host), Err(ResolveError::InvalidName), "{host:?}");
         }
     }
 
