@@ -9919,6 +9919,11 @@ mod tests {
         let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
         let (message, ..) = script_error(script_answer(&tab, &mut events, hoard).await);
         assert_eq!(message, "script reached the heap limit");
+        // what the page's scripts kept stays in the heap, so none of them runs again
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "1 + 1").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
+        // the next page has scripts again
+        load_html(&tab, &mut events, "<html><body><p>next</p></body></html>").await;
         assert_eq!(
             script_value(script_answer(&tab, &mut events, "1 + 1").await),
             serde_json::json!(2.0)
@@ -10597,10 +10602,9 @@ mod tests {
         })
         .await;
         assert!(finished, "the page did not load");
-        assert_eq!(
-            script_value(script_answer(&tab, &mut events, "after").await),
-            serde_json::json!(1.0)
-        );
+        // the scripts after it are not run
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "after").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
 
         engine.shutdown().await.expect("shutdown");
     }
