@@ -11,9 +11,11 @@
 //!
 //! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
+mod config;
 mod host;
 mod system;
 
+pub use config::{build, DnsConfig, Mode, SettingError};
 pub use host::{parse_ip_literal, Host, Name};
 pub use system::System;
 

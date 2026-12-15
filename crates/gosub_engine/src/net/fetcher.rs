@@ -11,11 +11,11 @@ pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
     FetcherSettings::from_config(cfg).fetcher_config()
 }
 
-/// What the `net.*` settings set on a fetcher, read once from the settings store.
+/// What the `net.*` and `dns.*` settings set on a fetcher, read once from the settings store.
 ///
 /// Plain values, so the network process can be handed them over its link: it has no settings
-/// store of its own, and its fetchers have to send the same `User-Agent` and keep the same
-/// limits as the in-process ones.
+/// store of its own, and its fetchers have to send the same `User-Agent`, keep the same
+/// limits and resolve names the same way as the in-process ones.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FetcherSettings {
     pub user_agent: String,
@@ -26,6 +26,9 @@ pub struct FetcherSettings {
     pub req_timeout: std::time::Duration,
     pub read_idle_timeout: std::time::Duration,
     pub total_body_timeout: Option<std::time::Duration>,
+    /// What the resolver is built from ([`gosub_dns::build`]), errors included: the network
+    /// process has to fail closed on the same settings the broker does.
+    pub dns: gosub_dns::DnsConfig,
 }
 
 impl FetcherSettings {
@@ -50,6 +53,7 @@ impl FetcherSettings {
             req_timeout: Duration::from_secs(cfg.get_uint("net.timeout.request_secs") as u64),
             read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
             total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
+            dns: gosub_dns::DnsConfig::from_settings(|key| cfg.get_string(key)),
         }
     }
 
@@ -463,6 +467,20 @@ mod settings_tests {
         assert_eq!(fetcher.req_timeout, Duration::from_secs(5));
         assert_eq!(fetcher.read_idle_timeout, Duration::from_secs(6));
         assert_eq!(fetcher.total_body_timeout, None);
+    }
+
+    /// The `dns.*` settings ride along: the default is the system resolver, and a mode this
+    /// engine does not have is an error naming the setting.
+    #[test]
+    fn the_settings_carry_the_dns_config() {
+        assert_eq!(FetcherSettings::default().dns, gosub_dns::DnsConfig::default());
+        let cfg = default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(&storage, "dns.mode", Setting::String("doh".into())).unwrap();
+        cfg.set_storage(Box::new(storage));
+        let dns = FetcherSettings::from_config(&cfg).dns;
+        let errors: Vec<String> = dns.errors().iter().map(ToString::to_string).collect();
+        assert_eq!(errors, ["dns.mode: 'doh' is not a mode this engine has"]);
     }
 
     /// Unset and empty are the same: the compat UA, never sonar's own.

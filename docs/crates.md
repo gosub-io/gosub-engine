@@ -82,7 +82,7 @@ The async networking stack: streaming HTTP fetcher with priority queues, infligh
 
 ### gosub_dns
 
-Name resolution for the engine: the `Resolver` trait, `lookup` (the one entry point, which answers IP literals and `localhost` itself) and `System`, the operating system's resolver. `gosub_engine` holds one resolver per process and asks it only through `net::ssrf::ReachPolicy`, which refuses a name with any answer beyond the document's address space; it is also the only resolver sonar gets. clippy bans name lookups outside this crate (`clippy.toml`).
+Name resolution for the engine: the `Resolver` trait, `lookup` (the one entry point, which answers IP literals and `localhost` itself) `System`, the operating system's resolver, and `DnsConfig` with `build`, which turn the `dns.*` settings into the resolver (one that refuses every name when the settings are wrong). `gosub_engine` holds one resolver per process and asks it only through `net::ssrf::ReachPolicy`, which refuses a name with any answer beyond the document's address space; it is also the only resolver sonar gets. clippy bans name lookups outside this crate (`clippy.toml`).
 
 ------------------------------------------------------------------------
 

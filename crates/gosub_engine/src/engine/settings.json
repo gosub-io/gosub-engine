@@ -39,18 +39,19 @@
       "description": "This setting defines the local DNS override table."
     },
     {
-      "key": "remote.doh.enabled",
-      "type": "b",
-      "label": "DNS over HTTPS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over HTTPS. A secure way of communicating with DNS servers."
-    },
-    {
-      "key": "remote.dot.enabled",
-      "type": "b",
-      "label": "DNS over TLS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over TLS. A secure way of communicating with DNS servers."
+      "key": "mode",
+      "type": "s",
+      "label": "DNS resolver",
+      "values": "system",
+      "default": "s:system",
+      "restart": true,
+      "description": "Where host names are looked up. Each mode reads only its own settings: system reads none of the other DNS settings.",
+      "choices": {
+        "system": {
+          "label": "System",
+          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The other DNS settings are not used."
+        }
+      }
     },
     {
       "key": "remote.nameservers",
@@ -65,7 +66,7 @@
       "label": "DNS retries",
       "values": "0-10",
       "default": "u:3",
-      "description": "How many times to retry a DNS lookup before giving up."
+      "description": "How many times to retry a DNS lookup before giving up. Not used in system mode: the operating system decides."
     },
     {
       "key": "remote.timeout",
@@ -74,14 +75,14 @@
       "unit": "s",
       "values": "1-60",
       "default": "u:5",
-      "description": "How many seconds to wait for a DNS lookup to complete before giving up."
+      "description": "How many seconds to wait for a DNS lookup to complete before giving up. Not used in system mode: the operating system decides."
     },
     {
       "key": "remote.use_hosts_file",
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well."
+      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Not used in system mode: the operating system reads the hosts file itself."
     }
   ],
   "net": [

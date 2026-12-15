@@ -151,7 +151,8 @@ pub struct IoRouter {
 
 impl IoRouter {
     pub fn new(engine_ctx: Arc<EngineContext>) -> Self {
-        Self::with_resolver(engine_ctx, Arc::new(gosub_dns::System))
+        let dns = crate::net::FetcherSettings::from_config(&engine_ctx.config_store).dns;
+        Self::with_resolver(engine_ctx, gosub_dns::build(&dns))
     }
 
     /// A router whose fetchers resolve through `dns`.
@@ -1641,6 +1642,39 @@ mod tests {
                 "the {reach:?} fetcher did not ask the router's resolver"
             );
         }
+        router.shutdown_all().await;
+    }
+
+    /// The router resolves through what the `dns.*` settings describe: settings it cannot use
+    /// fail every page name with the reason, never the system resolver instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_router_resolves_through_the_dns_settings() {
+        let ctx = test_engine_ctx();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doh".into()),
+        )
+        .unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        let router = IoRouter::new(ctx);
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        let url = url::Url::parse("http://a.test/").unwrap();
+        let req = crate::net::types::FetchRequest::builder(http::Method::GET, url).build();
+        let result = timeout(
+            Duration::from_secs(10),
+            fetchers.for_reach(AddressSpace::Loopback).fetch(req),
+        )
+        .await
+        .expect("the fetch ends");
+        let crate::net::types::FetchResult::Error(err) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            format!("{err:?}").contains("the DNS settings are invalid: dns.mode: 'doh' is not a mode this engine has"),
+            "{err:?}"
+        );
         router.shutdown_all().await;
     }
 

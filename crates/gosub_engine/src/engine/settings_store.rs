@@ -348,6 +348,36 @@ mod test {
         assert_eq!(cfg.get_uint("scripting.heap_limit_bytes"), 64 * 1024 * 1024);
     }
 
+    /// The two DNS switches `dns.mode` replaced are gone from the schema. A store that still
+    /// holds them loads as before: nothing reads them, and the mode is the default.
+    #[test]
+    fn a_stored_value_for_a_removed_dns_switch_does_not_fail_the_load() {
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        for key in ["dns.remote.doh.enabled", "dns.remote.dot.enabled"] {
+            gosub_config::StorageAdapter::set(&storage, key, Setting::Bool(true)).unwrap();
+        }
+        gosub_config::StorageAdapter::set(&storage, "dns.remote.retries", Setting::UInt(7)).unwrap();
+        let cfg = default_config();
+        cfg.set_storage(Box::new(storage));
+        // The rest of the store came in with them.
+        assert_eq!(cfg.get_uint("dns.remote.retries"), 7);
+        assert!(cfg.get_info("dns.remote.doh.enabled").is_none());
+        assert!(cfg.get_info("dns.remote.dot.enabled").is_none());
+        assert_eq!(cfg.get_string("dns.mode"), "system");
+    }
+
+    /// `system` is the only mode until the others are built.
+    #[test]
+    fn dns_mode_takes_only_the_modes_there_are() {
+        let cfg = default_config();
+        assert_eq!(cfg.get_string("dns.mode"), "system");
+        assert!(cfg.set("dns.mode", Setting::String("doh".into())).is_err());
+        assert!(cfg.set("dns.mode", Setting::Bool(true)).is_err());
+        let info = cfg.get_info("dns.mode").unwrap();
+        let values: Vec<&str> = info.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["system"]);
+    }
+
     #[test]
     fn choices_follow_the_order_of_the_values() {
         let info = default_config().get_info("useragent.colorpicker.details").unwrap();
@@ -444,7 +474,8 @@ mod test {
 
     #[test]
     fn only_settings_read_once_need_a_restart() {
-        // `fetcher_config_from` reads the net ones when a zone's fetchers start, `Engine::start`
+        // `fetcher_config_from` reads the net ones when a zone's fetchers start, the I/O router
+        // and the network process `dns.mode` when they build their resolver, `Engine::start`
         // the process ones, and a new zone `security.storage_service`.
         let cfg = default_config();
         let mut restart: Vec<String> = cfg
@@ -456,6 +487,7 @@ mod test {
         assert_eq!(
             restart,
             [
+                "dns.mode",
                 "net.http.global_slots",
                 "net.http.per_origin_h1",
                 "net.http.per_origin_h2",
