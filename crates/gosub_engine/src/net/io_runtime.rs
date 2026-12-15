@@ -479,6 +479,7 @@ fn dispatch_to_net_process(
             from: linked.and_then(|(_, from)| from).map(String::from),
             cache_mode,
             max_bytes,
+            req_id: Some(req_id),
         };
         // A process that died is respawned before the request goes out;
         // blocking, so off the runtime's workers.

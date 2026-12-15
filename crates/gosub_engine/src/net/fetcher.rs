@@ -773,7 +773,8 @@ mod fetcher_context_tests {
     }
 
     /// Two identical requests in flight at once share one fetch. The one that joined the other's
-    /// says so on its own row, and sent nothing; the one that started the fetch did not join.
+    /// says so on its own row, names the other, and sent nothing; the one that started the fetch
+    /// did not join.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_that_shares_a_fetch_is_reported_as_joined() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -813,8 +814,12 @@ mod fetcher_context_tests {
         });
         let (fetcher, reference) =
             navigating_tab_on(&url, &url, &[], resource_tx, tokio::sync::broadcast::channel(16).0);
+        // Registered, as the engine registers every request it makes.
         let request = || {
+            let req_id = RequestId::new();
+            REF_REGISTRY.register_request(req_id, EngineResourceKind::Stylesheet, EngineInitiator::Parser);
             crate::net::types::FetchRequest::builder(http::Method::GET, url.clone())
+                .with_req_id(req_id)
                 .with_reference(reference)
                 .with_kind(ResourceKind::Asset)
                 .build()
@@ -830,6 +835,7 @@ mod fetcher_context_tests {
 
         // Per request: whether it said it joined, and whether it sent a request line.
         let mut rows: HashMap<crate::engine::types::RequestId, (bool, bool)> = HashMap::new();
+        let mut leaders = Vec::new();
         let mut finished = 0;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while finished < 2 {
@@ -838,7 +844,10 @@ mod fetcher_context_tests {
                 other => panic!("both requests never finished: {other:?}"),
             };
             match update.event {
-                ResourceEvent::Joined { request_id, .. } => rows.entry(request_id).or_default().0 = true,
+                ResourceEvent::Joined { request_id, leader, .. } => {
+                    rows.entry(request_id).or_default().0 = true;
+                    leaders.push(leader);
+                }
                 ResourceEvent::RequestSent { request_id, .. } => rows.entry(request_id).or_default().1 = true,
                 ResourceEvent::Finished { request_id, .. } => {
                     rows.entry(request_id).or_default();
@@ -847,12 +856,18 @@ mod fetcher_context_tests {
                 _ => {}
             }
         }
+        let sender = rows.iter().find(|(_, row)| row.1).map(|(id, _)| *id);
         let mut seen: Vec<(bool, bool)> = rows.into_values().collect();
         seen.sort();
         assert_eq!(
             seen,
             [(false, true), (true, false)],
             "one request started the fetch and sent it, the other joined it and sent nothing"
+        );
+        assert_eq!(
+            leaders,
+            [sender],
+            "the joined request names the one that sent the fetch"
         );
     }
 

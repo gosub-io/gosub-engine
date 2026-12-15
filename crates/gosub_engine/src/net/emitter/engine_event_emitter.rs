@@ -205,10 +205,15 @@ impl NetObserver for EngineEventEmitter {
             // The request's row opens on the first of these; see `open`.
             NetEvent::Accepted { url, joined } => {
                 self.open(&url);
-                if joined {
+                if let Some(leader) = joined {
+                    // Sonar's id is the engine's for every request the engine made, in the
+                    // network process too. An id the engine has forgotten (the request ended)
+                    // or never registered (sonar's own revalidations) is not passed on.
+                    let leader = REF_REGISTRY.request_meta(leader).map(|_| leader);
                     self.emit(ResourceEvent::Joined {
                         request_id: self.req_id,
                         reference: self.reference,
+                        leader,
                     });
                 }
             }
@@ -467,6 +472,16 @@ mod tests {
         assert!(matches!(classify(&err), LoadError::Transfer { .. }));
     }
 
+    /// A body over its cap fails the transfer, as a broken body does, with sonar's text.
+    #[test]
+    fn a_body_over_its_cap_is_a_transfer_failure() {
+        let err = anyhow::Error::from(NetError::BodyTooLarge { max: 1024 });
+        match classify(&err) {
+            LoadError::Transfer { message } => assert_eq!(message, "body exceeded maximum size of 1024 bytes"),
+            other => panic!("expected a transfer failure, got {other:?}"),
+        }
+    }
+
     /// Build an emitter wired to a channel the test can read back.
     fn emitter() -> (EngineEventEmitter, tokio::sync::broadcast::Receiver<ResourceUpdate>) {
         let (resource_tx, rx) = tokio::sync::broadcast::channel(16);
@@ -569,7 +584,7 @@ mod tests {
         let target = url("https://does-not-resolve.test/");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         for attempt in 1..=2 {
             emitter.on_event(NetEvent::Started { url: target.clone() });
@@ -596,7 +611,7 @@ mod tests {
         let target = url("http://insecure.test/a.css");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         emitter.on_event(NetEvent::Blocked {
             url: target.clone(),
@@ -632,7 +647,7 @@ mod tests {
         let (joined, mut rx) = emitter();
         joined.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         joined.on_event(NetEvent::Finished {
             url: target.clone(),
@@ -653,21 +668,58 @@ mod tests {
 
     /// A request that joined another's fetch says so on its own row, after its `Started` and
     /// under its own id: it is the only thing that tells it apart from a request that went out
-    /// and reported nothing.
+    /// and reported nothing. It names the request whose fetch it joined.
     #[test]
     fn a_joined_request_says_it_joined() {
+        let leader = RequestId::new();
+        REF_REGISTRY.register_request(leader, ResourceKind::Stylesheet, Initiator::Parser);
         let (emitter, mut rx) = emitter();
         emitter.on_event(NetEvent::Accepted {
             url: url("https://example.test/a.css"),
-            joined: true,
+            joined: Some(leader),
         });
+        REF_REGISTRY.forget_request(leader);
         let events = drain(&mut rx);
         assert_eq!(events.len(), 2, "{events:?}");
-        let ResourceEvent::Joined { request_id, reference } = events[1] else {
+        let ResourceEvent::Joined {
+            request_id,
+            reference,
+            leader: named,
+        } = events[1]
+        else {
             panic!("expected Joined after Started, got {events:?}");
         };
         assert_eq!(request_id, emitter.req_id);
         assert_eq!(reference, RequestReference::Document(1));
+        assert_eq!(named, Some(leader));
+    }
+
+    /// The request whose fetch was joined may be no engine request in flight: cancelled while
+    /// the fetch went on, or one the network stack made itself. The joined request names none
+    /// rather than an id no row has.
+    #[test]
+    fn a_joined_request_names_no_request_the_engine_does_not_have() {
+        let ended = RequestId::new();
+        REF_REGISTRY.register_request(ended, ResourceKind::Stylesheet, Initiator::Parser);
+        REF_REGISTRY.forget_request(ended);
+        for leader in [ended, RequestId::new()] {
+            let (emitter, mut rx) = emitter();
+            emitter.on_event(NetEvent::Accepted {
+                url: url("https://example.test/a.css"),
+                joined: Some(leader),
+            });
+            let events = drain(&mut rx);
+            assert!(
+                matches!(
+                    events[..],
+                    [
+                        ResourceEvent::Started { .. },
+                        ResourceEvent::Joined { leader: None, .. }
+                    ]
+                ),
+                "{events:?}"
+            );
+        }
     }
 
     /// A joined request that fails or is cancelled still said it joined: the end is the
@@ -678,7 +730,7 @@ mod tests {
         let (failed, mut rx) = emitter();
         failed.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         failed.on_event(NetEvent::Failed {
             url: target.clone(),
@@ -689,7 +741,7 @@ mod tests {
         let (cancelled, mut rx) = emitter();
         cancelled.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         cancelled.on_event(NetEvent::Cancelled {
             url: target,
@@ -705,7 +757,7 @@ mod tests {
         let emitter = emitter.in_background();
         emitter.on_event(NetEvent::Accepted {
             url: url("https://example.test/a.css"),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         assert_eq!(names(&mut rx), ["started", "joined"]);
     }

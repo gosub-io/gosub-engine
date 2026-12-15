@@ -646,7 +646,7 @@ mod tests {
     fn accepted(s: &str) -> NetEvent {
         NetEvent::Accepted {
             url: url(s),
-            joined: false,
+            joined: None,
         }
     }
 

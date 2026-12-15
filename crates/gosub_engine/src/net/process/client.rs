@@ -55,6 +55,8 @@ pub struct Outbound {
     pub cache_mode: Option<crate::net::process::protocol::CacheModeWire>,
     /// The most body the requester takes; see `NetFetch::max_bytes`.
     pub max_bytes: Option<usize>,
+    /// The engine's id of the request; see `NetFetch::req_id`.
+    pub req_id: Option<gosub_sonar::types::RequestId>,
 }
 
 impl Outbound {
@@ -78,6 +80,7 @@ impl Outbound {
             from: None,
             cache_mode: None,
             max_bytes: None,
+            req_id: None,
         }
     }
 }
@@ -1177,6 +1180,7 @@ impl NetProcess {
             from,
             cache_mode,
             max_bytes,
+            req_id,
         } = out;
         let permit = tokio::select! {
             _ = cancel.cancelled() => return NetReply::error("cancelled"),
@@ -1230,6 +1234,7 @@ impl NetProcess {
             from,
             cache_mode,
             max_bytes,
+            req_id: req_id.map(|id| id.0),
         }));
         // The link write can block on a full pipe (bodies can be large), so it
         // runs on a blocking thread rather than a runtime worker.
@@ -1630,6 +1635,8 @@ fn drain_ring(ring: RingFd, stream_end: Option<StreamEnd>) -> Arc<gosub_sonar::n
             total_timeout: None,
             // No cap: nothing here holds the body, and the in-process path has none.
             max_size: None,
+            // Only counts towards `max_size`.
+            already_read: 0,
             // What the in-process fetcher keeps for a subscriber that attaches late.
             replay_limit: gosub_sonar::net::shared_body::DEFAULT_REPLAY_LIMIT,
         },

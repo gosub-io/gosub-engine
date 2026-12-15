@@ -186,6 +186,11 @@ pub struct NetFetch {
     /// fetcher's own limit.
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    /// The engine's id of the request (`FetchRequest::req_id`), so the fetcher here reports
+    /// it as the request a later one joined (`NetEventWire::Accepted::joined`). `None`
+    /// gives the request an id of its own.
+    #[serde(default)]
+    pub req_id: Option<uuid::Uuid>,
 }
 
 /// A client identity as it travels: its scope, name, certificate and PKCS#8 key, in DER.
@@ -584,10 +589,10 @@ pub enum NetEventWire {
         truncated: bool,
     },
     /// The fetcher took the request; `joined` when it shares another
-    /// request's fetch.
+    /// request's fetch: the request id of the one that started it.
     Accepted {
         url: String,
-        joined: bool,
+        joined: Option<uuid::Uuid>,
     },
     Started {
         url: String,
@@ -702,7 +707,7 @@ impl NetEventWire {
             },
             NetEvent::Accepted { url, joined } => Self::Accepted {
                 url: url.to_string(),
-                joined: *joined,
+                joined: joined.map(|id| id.0),
             },
             NetEvent::Started { url } => Self::Started { url: url.to_string() },
             NetEvent::Redirected { from, to, status } => Self::Redirected {
@@ -864,7 +869,10 @@ impl NetEventWire {
                     truncated: truncated || clipped,
                 }
             }
-            Self::Accepted { url: u, joined } => NetEvent::Accepted { url: url(u)?, joined },
+            Self::Accepted { url: u, joined } => NetEvent::Accepted {
+                url: url(u)?,
+                joined: joined.map(gosub_sonar::types::RequestId),
+            },
             Self::Started { url: u } => NetEvent::Started { url: url(u)? },
             Self::Redirected { from, to, status } => NetEvent::Redirected {
                 from: url(from)?,
@@ -1373,12 +1381,12 @@ mod tests {
     }
 
     /// `Accepted` opens a request in the broker as it does in process, and says
-    /// whether it joined another's fetch.
+    /// whose fetch it joined, if any.
     #[test]
     fn accepted_crosses_the_link() {
         use crate::net::events::NetEvent;
         let site = url::Url::parse("https://site.test/a.css").unwrap();
-        for joined in [false, true] {
+        for joined in [None, Some(gosub_sonar::types::RequestId::new())] {
             match across(&NetEvent::Accepted {
                 url: site.clone(),
                 joined,

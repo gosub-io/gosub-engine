@@ -317,6 +317,8 @@ impl From<&NetError> for LoadError {
             NetError::Read(err) => LoadError::Transfer {
                 message: format!("{err:#}"),
             },
+            // A body cut off at its cap did not arrive whole, like a `Read`.
+            NetError::BodyTooLarge { .. } => LoadError::Transfer { message: e.to_string() },
             NetError::Other(err) => match crate::net::protocols::identities::IdentityAsked::of(e) {
                 Some(asked) => LoadError::ClientCertificate {
                     url: asked.url.to_string(),

@@ -55,7 +55,7 @@ pub async fn serve(req: &FetchRequest, observer: Arc<dyn NetObserver + Send + Sy
     let url = req.url.clone();
     observer.on_event(NetEvent::Accepted {
         url: url.clone(),
-        joined: false,
+        joined: None,
     });
     observer.on_event(NetEvent::Started { url: url.clone() });
     let started = std::time::Instant::now();
