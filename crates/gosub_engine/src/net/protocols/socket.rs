@@ -140,7 +140,7 @@ pub async fn resolve_with(
         .map_err(|_| NetError::Timeout(format!("resolving {host}")))?;
     match answer {
         Ok(answer) => Ok(Destination::Direct(
-            answer.addrs.into_iter().map(|ip| SocketAddr::new(ip, port)).collect(),
+            answer.addrs.into_iter().map(|addr| with_port(addr, port)).collect(),
         )),
         Err(Refused::Beyond { ip, category }) => {
             log::warn!("refusing {url}: {host} is at {ip}, which is {category} (private network policy)");
@@ -168,7 +168,7 @@ async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, 
         Ok(answer) => Ok(answer
             .addrs
             .into_iter()
-            .map(|ip| SocketAddr::new(ip, proxy.port))
+            .map(|addr| with_port(addr, proxy.port))
             .collect()),
         Err(Refused::Unresolved(e)) => Err(invalid(format!("the proxy {proxy} did not resolve: {e}"))),
         // Loopback refuses nothing; kept apart from a lookup that failed all the same.
@@ -176,6 +176,13 @@ async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, 
             Err(invalid(format!("the proxy {proxy} is at {ip}, which is {category}")))
         }
     }
+}
+
+/// `addr` on `port`. Not `SocketAddr::new(addr.ip(), port)`: that drops the scope id a
+/// link-local IPv6 answer needs to be connected to.
+fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
+    addr.set_port(port);
+    addr
 }
 
 /// The most public address of `destination`: what a page served without a connection is
@@ -659,7 +666,7 @@ mod tests {
             self.0.lock().push((name.to_string(), purpose));
             Box::pin(async {
                 Ok(gosub_dns::Answer {
-                    addrs: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
                     valid_until: None,
                     source: gosub_dns::Source::System,
                     cached: false,
@@ -707,6 +714,58 @@ mod tests {
             .unwrap_err();
         assert!(refused_by_policy(&err), "{err:?}");
         assert_eq!(dns.0.lock()[1..], [("direct.test".to_string(), Purpose::Page)]);
+    }
+
+    /// Answers every name with a link-local IPv6 address on interface 7, as nss-mdns does.
+    struct Scoped;
+
+    impl gosub_dns::Resolver for Scoped {
+        fn resolve(&self, _name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            Box::pin(async {
+                Ok(gosub_dns::Answer {
+                    addrs: vec![SocketAddr::V6(std::net::SocketAddrV6::new(
+                        "fe80::1".parse().unwrap(),
+                        0,
+                        0,
+                        7,
+                    ))],
+                    valid_until: None,
+                    source: gosub_dns::Source::System,
+                    cached: false,
+                })
+            })
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A link-local answer keeps its scope id on the way to the connection: without it the
+    /// address cannot be connected to (EINVAL).
+    #[tokio::test]
+    async fn a_link_local_answer_keeps_its_scope_id() {
+        let policy = ReachPolicy {
+            inner: Arc::new(Scoped),
+            reach: AddressSpace::Local,
+        };
+        let url = Url::parse("on70://printer.local/").unwrap();
+        let destination = resolve_with(&On70, &url, "printer.local", 70, &policy, &through(9, "*"))
+            .await
+            .unwrap();
+        let Destination::Direct(addrs) = destination else {
+            panic!("{destination:?}");
+        };
+        let [SocketAddr::V6(addr)] = addrs[..] else {
+            panic!("{addrs:?}");
+        };
+        assert_eq!((addr.port(), addr.scope_id()), (70, 7));
+
+        let addrs = gosub_sonar::DnsResolver::resolve(&policy, "printer.local")
+            .await
+            .unwrap();
+        let [SocketAddr::V6(addr)] = addrs[..] else {
+            panic!("{addrs:?}");
+        };
+        assert_eq!(addr.scope_id(), 7);
     }
 
     #[tokio::test]

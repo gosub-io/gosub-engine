@@ -1626,7 +1626,7 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {
                 Ok(gosub_dns::Answer {
-                    addrs: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
                     valid_until: None,
                     source: gosub_dns::Source::System,
                     cached: false,

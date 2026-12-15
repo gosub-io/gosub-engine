@@ -18,7 +18,7 @@ pub use host::{parse_ip_literal, Host, Name};
 pub use system::System;
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::time::Instant;
 
@@ -48,8 +48,10 @@ pub enum Purpose {
 /// The addresses a host stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
-    /// In the order the source gave them, which is the order to connect in.
-    pub addrs: Vec<IpAddr>,
+    /// In the order the source gave them, which is the order to connect in. The port is 0;
+    /// a socket address, not an IP address, so a link-local IPv6 answer keeps its scope id
+    /// (`fe80::1%eth0`), without which it cannot be connected to.
+    pub addrs: Vec<SocketAddr>,
     /// When the answer expires. `None` when the source gives no TTL (getaddrinfo, an
     /// override, a literal).
     pub valid_until: Option<Instant>,
@@ -130,7 +132,7 @@ pub async fn lookup(resolver: &dyn Resolver, host: &str, purpose: Purpose) -> Re
 
 fn fixed(addrs: Vec<IpAddr>, source: Source) -> Answer {
     Answer {
-        addrs,
+        addrs: addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect(),
         valid_until: None,
         source,
         cached: false,
@@ -190,7 +192,8 @@ mod tests {
         ] {
             let answer = lookup(&fake, host, Purpose::Page).await.unwrap();
             assert_eq!(answer.source, Source::Literal, "{host}");
-            let ip = match answer.addrs[..] {
+            let ips: Vec<IpAddr> = answer.addrs.iter().map(|addr| addr.ip()).collect();
+            let ip = match ips[..] {
                 [IpAddr::V6(v6)] => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
                 [ip] => ip,
                 _ => panic!("{host}: {answer:?}"),
@@ -198,7 +201,7 @@ mod tests {
             assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST), "{host}");
         }
         let answer = lookup(&fake, "::1", Purpose::Page).await.unwrap();
-        assert_eq!(answer.addrs, [IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        assert_eq!(answer.addrs, [SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]);
         assert!(fake.asked().is_empty(), "{:?}", fake.asked());
     }
 
@@ -210,7 +213,10 @@ mod tests {
             assert_eq!(answer.source, Source::Localhost, "{host}");
             assert_eq!(
                 answer.addrs,
-                [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                [
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+                ],
                 "{host}"
             );
         }

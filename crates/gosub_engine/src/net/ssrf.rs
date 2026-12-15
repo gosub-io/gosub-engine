@@ -204,9 +204,12 @@ impl ReachPolicy {
         let answer = gosub_dns::lookup(&*self.inner, host, purpose)
             .await
             .map_err(Refused::Unresolved)?;
-        for ip in &answer.addrs {
-            if let Some(category) = beyond(*ip, self.reach) {
-                return Err(Refused::Beyond { ip: *ip, category });
+        for addr in &answer.addrs {
+            if let Some(category) = beyond(addr.ip(), self.reach) {
+                return Err(Refused::Beyond {
+                    ip: addr.ip(),
+                    category,
+                });
             }
         }
         Ok(answer)
@@ -219,7 +222,7 @@ impl DnsResolver for ReachPolicy {
         let policy = self.clone();
         Box::pin(async move {
             match policy.lookup(&host, gosub_dns::Purpose::Page).await {
-                Ok(answer) => Ok(answer.addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()),
+                Ok(answer) => Ok(answer.addrs),
                 Err(Refused::Beyond { ip, category }) => Err(DnsError::from(format!(
                     "host {host} resolves to {ip}, which is {category} (private network policy)"
                 ))),
@@ -516,7 +519,7 @@ mod tests {
         fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
             self.asked.lock().push(name.to_string());
             let answer = gosub_dns::Answer {
-                addrs: vec![self.ip],
+                addrs: vec![SocketAddr::new(self.ip, 0)],
                 valid_until: None,
                 source: self.source,
                 cached: false,

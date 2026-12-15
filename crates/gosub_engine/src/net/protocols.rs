@@ -907,7 +907,7 @@ mod resolver_tests {
         fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
             self.asked.lock().push(name.to_string());
             let answer = gosub_dns::Answer {
-                addrs: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                addrs: vec![(std::net::Ipv4Addr::LOCALHOST, 0).into()],
                 valid_until: None,
                 source: self.source,
                 cached: false,
