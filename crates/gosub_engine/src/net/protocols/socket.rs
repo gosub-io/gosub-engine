@@ -160,7 +160,10 @@ async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, 
     let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup_proxy(&proxy.host))
         .await
         .map_err(|_| NetError::Timeout(format!("resolving the proxy {proxy}")))?
-        .map_err(|e| invalid(format!("the proxy {proxy} did not resolve: {e}")))?;
+        .map_err(|e| match e {
+            gosub_dns::ResolveError::Timeout => NetError::Timeout(format!("resolving the proxy {proxy}")),
+            e => invalid(format!("the proxy {proxy} did not resolve: {e}")),
+        })?;
     Ok(answer
         .addrs
         .into_iter()
@@ -690,6 +693,19 @@ mod tests {
         );
         let url = Url::parse("on70://slow.test/").unwrap();
         let err = resolve_with(&On70, &url, "slow.test", 70, &policy, &through(9, "*"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+    }
+
+    /// A proxy lookup that times out ends as a timeout, as a direct one does.
+    #[tokio::test]
+    async fn a_proxy_lookup_that_times_out_is_a_timeout() {
+        let policy = ReachPolicy::new(FakeDns::failing(gosub_dns::ResolveError::Timeout), AddressSpace::Public);
+        let vars = [("ALL_PROXY", "socks5h://slow.test:1080")];
+        let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        let url = Url::parse("on70://gopher.invalid/").unwrap();
+        let err = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
             .await
             .unwrap_err();
         assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
