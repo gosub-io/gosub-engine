@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use gosub_html5::document::mutation::MutationError;
 use gosub_interface::interaction::InteractionState;
 use gosub_interface::node::NodeType;
 use gosub_interface::script::DocumentReadiness;
-use gosub_js::{Class, ErrorKind, JsResult, Runtime, Scope, Thrown, TracedMap, Weak};
+use gosub_js::{Class, ErrorKind, JsResult, Runtime, Scope, Thrown, Traced, TracedMap, Weak};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{namespace, Trace};
 use gosub_shared::node::NodeId;
@@ -78,6 +79,9 @@ pub struct DomData<R: Runtime> {
     pub(crate) clicking: RefCell<Vec<NodeId>>,
     /// The window's listeners: the global is not an `EventTarget` instance yet.
     pub(crate) window: EventTargetData<R>,
+    /// What tells the event handlers that a content attribute holds one; see
+    /// [`crate::event::install_handlers`].
+    pub(crate) attribute_set: Pin<Box<Traced<R>>>,
     /// What an event's `timeStamp` counts from.
     #[trace(skip)]
     time_origin: Instant,
@@ -111,6 +115,7 @@ impl<R: Runtime> DomData<R> {
             datasets: TracedMap::new(),
             clicking: RefCell::default(),
             window: EventTargetData::new(),
+            attribute_set: Traced::boxed(),
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),
             unstarted_scripts: RefCell::default(),

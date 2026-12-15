@@ -2879,6 +2879,100 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn an_onclick_attribute_in_the_markup_runs_before_the_listeners_with_event_and_this() {
+            let mut host = lending_host();
+            let mut doc = parse(
+                "<title>T</title><form><button id=b onclick=\"seen.push(event.type, this === b, id, title, typeof element); \
+                 return false\">b</button></form>",
+            );
+
+            assert_eq!(
+                host.execute_with(
+                    "globalThis.seen = []; const b = document.getElementById('b'); \
+                     b.addEventListener('click', (e) => seen.push('listener ' + e.defaultPrevented)); \
+                     b.click(); seen.push(typeof b.onclick); seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("click,true,b,T,undefined,listener true,function")
+            );
+        }
+
+        #[test]
+        fn an_onclick_attribute_set_by_a_script_runs_after_the_listeners_before_it() {
+            let mut host = lending_host();
+            let mut doc = parse(CLICKS);
+
+            assert_eq!(
+                host.execute_with(
+                    "globalThis.seen = []; const b = document.getElementById('b'); \
+                     b.addEventListener('click', () => seen.push('listener')); \
+                     b.setAttribute('onclick', \"seen.push('attribute')\"); b.click(); \
+                     b.onclick = () => seen.push('property'); b.click(); \
+                     b.setAttribute('onclick', \"seen.push('again')\"); b.click(); \
+                     b.removeAttribute('onclick'); seen.push(b.onclick); b.click(); \
+                     seen.join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("listener,attribute,listener,property,listener,again,,listener")
+            );
+        }
+
+        #[test]
+        fn a_cloned_onclick_attribute_runs() {
+            let mut host = lending_host();
+            let mut doc =
+                parse("<div id=d><button onclick=\"globalThis.count = (globalThis.count || 0) + 1\">b</button></div>");
+
+            assert_eq!(
+                host.execute_with(
+                    "const d = document.getElementById('d'); d.cloneNode(true).firstChild.click(); \
+                     d.firstChild.click(); count",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                Ok(ScriptValue::Number(2.0))
+            );
+        }
+
+        #[test]
+        fn a_body_attribute_the_window_does_not_take_stays_the_bodys() {
+            let mut host = lending_host();
+            let mut doc = parse("<body onclick=\"globalThis.clicks = (globalThis.clicks || 0) + 1\">");
+
+            assert_eq!(
+                host.execute_with(
+                    "document.body.click(); [window.onclick, typeof document.body.onclick, clicks].join()",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text(",function,1")
+            );
+        }
+
+        #[test]
+        fn the_body_onload_attribute_is_the_window_load_handler() {
+            let mut host = lending_host();
+            let mut doc = parse("<body onload=\"globalThis.loaded = event.type + (this === window)\">");
+
+            assert_eq!(
+                host.execute_with(
+                    "typeof window.onload + (document.body.onload === window.onload)",
+                    &origin(),
+                    to_change(&mut doc),
+                ),
+                text("functiontrue")
+            );
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with("loaded", &origin(), to_change(&mut doc)),
+                text("loadtrue")
+            );
+        }
+
+        #[test]
         fn a_mouse_event_from_the_engine_is_trusted_and_says_when_it_was_canceled() {
             let mut host = lending_host();
             let mut doc = parse(CLICKS);

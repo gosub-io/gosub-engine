@@ -119,7 +119,8 @@ impl Element {
         qualified_name: DomString,
         value: DomString,
     ) -> JsResult<()> {
-        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))
+        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))?;
+        crate::event::handler_attribute_set::<R>(s, this.id(), &qualified_name)
     }
 
     #[operation]
