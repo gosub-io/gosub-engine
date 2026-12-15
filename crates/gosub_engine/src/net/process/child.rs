@@ -927,15 +927,15 @@ async fn perform_inner(
     }
 }
 
-/// A response's headers for the reply to the broker. Once the vault has the
-/// cookies, only what it was given leaves: a value it could not be sent stays,
-/// for the broker's jar to judge.
 /// The fetcher configuration and the one resolver of the process: every fetcher and protocol
 /// asks that resolver, each through the policy for its reach.
 fn configured(settings: &crate::net::FetcherSettings) -> (gosub_sonar::FetcherConfig, Arc<dyn gosub_dns::Resolver>) {
     (settings.fetcher_config(), gosub_dns::build(&settings.dns))
 }
 
+/// A response's headers for the reply to the broker. Once the vault has the
+/// cookies, only what it was given leaves: a value it could not be sent stays,
+/// for the broker's jar to judge.
 fn reply_headers(headers: &http::HeaderMap, vaulted: bool) -> crate::net::process::protocol::HeaderList {
     let mut list = flatten_headers(headers);
     if vaulted {

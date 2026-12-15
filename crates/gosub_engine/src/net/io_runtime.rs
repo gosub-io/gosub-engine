@@ -1649,14 +1649,7 @@ mod tests {
     /// fail every page name with the reason, never the system resolver instead.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_router_resolves_through_the_dns_settings() {
-        let (tx, _rx) = tokio::sync::broadcast::channel(16);
-        let ctx = EngineContext {
-            event_tx: tx,
-            ..Default::default()
-        };
-        let _ = ctx
-            .config_store
-            .set_transient("security.network_process", gosub_config::settings::Setting::Bool(false));
+        let ctx = test_engine_ctx();
         let storage = gosub_config::storage::MemoryStorageAdapter::new();
         gosub_config::StorageAdapter::set(
             &storage,
@@ -1665,7 +1658,7 @@ mod tests {
         )
         .unwrap();
         ctx.config_store.set_storage(Box::new(storage));
-        let router = IoRouter::new(Arc::new(ctx));
+        let router = IoRouter::new(ctx);
         let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
         let url = url::Url::parse("http://a.test/").unwrap();
         let req = crate::net::types::FetchRequest::builder(http::Method::GET, url).build();
