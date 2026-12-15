@@ -39,18 +39,18 @@
       "description": "This setting defines the local DNS override table."
     },
     {
-      "key": "remote.doh.enabled",
-      "type": "b",
-      "label": "DNS over HTTPS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over HTTPS. A secure way of communicating with DNS servers."
-    },
-    {
-      "key": "remote.dot.enabled",
-      "type": "b",
-      "label": "DNS over TLS",
-      "default": "b:false",
-      "description": "This setting enabled DNS over TLS. A secure way of communicating with DNS servers."
+      "key": "mode",
+      "type": "s",
+      "label": "DNS resolver",
+      "values": "system",
+      "default": "s:system",
+      "description": "Where names go that the local DNS table does not answer. Each mode reads only its own settings: system uses the local table and the cache settings, nothing under remote.",
+      "choices": {
+        "system": {
+          "label": "System",
+          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The remote settings are not used."
+        }
+      }
     },
     {
       "key": "remote.nameservers",
