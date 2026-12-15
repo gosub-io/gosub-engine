@@ -1021,6 +1021,26 @@ mod resolver_tests {
         assert!(fake.asked().is_empty(), "{:?}", fake.asked());
     }
 
+    /// An address spelled in a way only a lenient parser reads is no host, at every reach:
+    /// nothing is connected to and no resolver is asked.
+    #[tokio::test]
+    async fn a_literal_spelled_loosely_is_no_host() {
+        for host in ["+2130706433", "127.0.0.1.."] {
+            for scheme in schemes() {
+                for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+                    let fake = FakeDns::loopback(Source::System);
+                    let url = format!("{scheme}://{host}/");
+                    let result = fetch(&url, reach, fake.clone()).await;
+                    let Err(NetError::Io(e)) = &result else {
+                        panic!("{url} {reach:?}: {result:?}");
+                    };
+                    assert!(e.to_string().contains("not a valid host name"), "{url} {reach:?}: {e}");
+                    assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
+                }
+            }
+        }
+    }
+
     /// A host that is not ASCII or holds a `%` goes to no resolver.
     #[tokio::test]
     async fn an_undecoded_host_goes_to_no_resolver() {

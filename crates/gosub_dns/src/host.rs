@@ -69,8 +69,9 @@ impl Host {
     /// to it, and so would miss an override for it.
     ///
     /// A host [`parse_ip_literal`] reads only because it is lenient (`+2130706433`,
-    /// `127.0.0.1..`, `127.0.0.1%x`) is [`ResolveError::InvalidName`] too: the URL standard
-    /// calls it a name, and it is not one either.
+    /// `127.0.0.1..`, `[127.0.0.1]`) is [`ResolveError::InvalidName`] too: it is no address
+    /// to the URL standard, so answering it as one would send a request where no other
+    /// client would, and no lookup finds it as a name either.
     pub fn parse(host: &str) -> Result<Host, ResolveError> {
         if let Some(ip) = parse_ip_literal(host) {
             if !spelled_as_literal(host) {
@@ -107,13 +108,20 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     parse_ipv4_inet_aton(host).map(IpAddr::V4)
 }
 
-/// Whether `host`, which [`parse_ip_literal`] reads as an address, is spelled as one: a zone
-/// id only after an IPv6 address, at most one trailing dot, and no sign, which Rust's integer
-/// parsing takes and `inet_aton(3)` and the URL standard do not.
+/// Whether `host`, which [`parse_ip_literal`] reads as an address, is spelled as one: brackets
+/// and a zone id only around and after an IPv6 address, which takes no trailing dot; at most
+/// one trailing dot after an IPv4 one, and no sign, which Rust's integer parsing takes and
+/// `inet_aton(3)` and the URL standard do not.
 fn spelled_as_literal(host: &str) -> bool {
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let is_v6 = |addr: &str| addr.parse::<std::net::Ipv6Addr>().is_ok();
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return is_v6(inner.split_once('%').map_or(inner, |(addr, _zone)| addr));
+    }
     if let Some((addr, _zone)) = host.split_once('%') {
-        return addr.parse::<std::net::Ipv6Addr>().is_ok();
+        return is_v6(addr);
+    }
+    if host.contains(':') {
+        return is_v6(host);
     }
     let host = host.strip_suffix('.').unwrap_or(host);
     !host.ends_with('.') && !host.contains('+')
@@ -225,6 +233,11 @@ mod tests {
             "127.0.0.1..",
             "127.0.0.1%.x",
             "[127.0.0.1%25x]",
+            "[127.0.0.1]",
+            "[2130706433]",
+            "[127.1.]",
+            "::1.",
+            "[::1.]",
         ] {
             assert!(parse_ip_literal(host).is_some(), "{host}");
             assert_eq!(Host::parse(host), Err(ResolveError::InvalidName), "{host:?}");

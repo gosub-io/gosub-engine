@@ -81,7 +81,8 @@ pub enum Source {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
-    /// Not a host this crate looks up: empty, not ASCII, or holding a `%`.
+    /// Not a host this crate looks up: empty, not ASCII, holding a `%`, still ending in a dot
+    /// after one came off, or an address spelled in a way only a lenient parser reads.
     InvalidName,
     /// The name does not exist.
     NotFound,

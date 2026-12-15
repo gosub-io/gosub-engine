@@ -50,7 +50,8 @@
 //! miss.
 
 // The literal parser is the one every lookup goes through (`gosub_dns::Host::parse`), so a
-// spelling this module classifies is one the resolver answers as the same address.
+// spelling this module classifies is one the resolver answers as the same address, or, when
+// only its leniency reads it, refuses.
 pub use gosub_dns::parse_ip_literal;
 use gosub_sonar::{DnsError, DnsResolver, Resolving};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
