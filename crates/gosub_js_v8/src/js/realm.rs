@@ -7,10 +7,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use gosub_js::{InitError, Realm, RealmOptions};
+use gosub_js::{InitError, Position, Realm, RealmOptions};
 
 use crate::js::class::ClassEntry;
-use crate::js::scope::V8Scope;
+use crate::js::scope::{message_text, V8Scope};
 use crate::js::V8;
 use crate::v8::{buffer_allocator, HeapLimit};
 use crate::{V8Engine, V8Terminator};
@@ -70,6 +70,22 @@ pub(crate) struct RealmState {
     pub(crate) error_prototype: v8::Global<v8::Value>,
     /// The `valueOf` of each boxed primitive's prototype, as the realm started with it.
     pub(crate) value_of: ValueOf,
+    /// What no script caught, until the host takes it (`Scope::take_uncaught`). Pushed by the
+    /// isolate's message listener and promise reject callback, which run no JS.
+    pub(crate) uncaught: RefCell<Vec<Pending>>,
+}
+
+/// One entry of [`RealmState::uncaught`].
+pub(crate) enum Pending {
+    Exception {
+        value: v8::Global<v8::Value>,
+        message: String,
+        position: Position,
+    },
+    Rejection {
+        promise: v8::Global<v8::Promise>,
+        reason: v8::Global<v8::Value>,
+    },
 }
 
 /// The built-in `valueOf` of `Number.prototype`, `String.prototype`, ... Each gives the
@@ -240,7 +256,10 @@ impl V8Realm {
             object_prototype,
             error_prototype,
             value_of,
+            uncaught: RefCell::new(Vec::new()),
         }));
+        isolate.add_message_listener(on_message);
+        isolate.set_promise_reject_callback(on_reject);
         // V8 enters an isolate when it is made. Left here, and entered for each use:
         // another realm on this thread may be used in between.
         // SAFETY: it is the current isolate, having just been made
@@ -252,6 +271,47 @@ impl V8Realm {
             isolate,
             id,
         })
+    }
+}
+
+/// An exception nobody caught reached V8's top level: one a job threw. Kept for the host.
+/// Exceptions in the host's own calls are caught by its `TryCatch`, which reports none here.
+unsafe extern "C" fn on_message(message: v8::Local<v8::Message>, exception: v8::Local<v8::Value>) {
+    v8::callback_scope!(unsafe scope, message);
+    let (text, position) = message_text(scope, message);
+    let Some(state) = scope.get_slot::<Rc<RealmState>>() else {
+        return;
+    };
+    state.uncaught.borrow_mut().push(Pending::Exception {
+        value: v8::Global::new(scope, exception),
+        message: text,
+        position,
+    });
+}
+
+/// A promise was rejected without a handler, or got its first handler after that (HTML
+/// 8.1.7.3, the "about-to-be-notified rejected promises list").
+unsafe extern "C" fn on_reject(message: v8::PromiseRejectMessage) {
+    v8::callback_scope!(unsafe scope, &message);
+    let promise = message.get_promise();
+    let Some(state) = scope.get_slot::<Rc<RealmState>>() else {
+        return;
+    };
+    match message.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let reason = message.get_value().unwrap_or_else(|| v8::undefined(scope).into());
+            state.uncaught.borrow_mut().push(Pending::Rejection {
+                promise: v8::Global::new(scope, promise),
+                reason: v8::Global::new(scope, reason),
+            });
+        }
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            state.uncaught.borrow_mut().retain(|pending| match pending {
+                Pending::Rejection { promise: kept, .. } => v8::Local::new(scope, kept) != promise,
+                Pending::Exception { .. } => true,
+            });
+        }
+        _ => {}
     }
 }
 

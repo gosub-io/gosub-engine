@@ -15,7 +15,11 @@ use crate::event::{dispatch, event_init, member, now, Event, EventData, Init};
 use crate::realm::{read, wrap};
 
 /// A `DOMString` dictionary member: `None` when it is `undefined`.
-fn string_member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<Option<String>> {
+pub(crate) fn string_member<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    object: R::Object<'s>,
+    key: &str,
+) -> JsResult<Option<String>> {
     let value = s.get(object, key)?;
     if matches!(s.kind(value), ValueKind::Undefined) {
         return Ok(None);
@@ -24,7 +28,7 @@ fn string_member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, ke
 }
 
 /// An `unsigned long` dictionary member, 0 when it is `undefined` (WebIDL's ToUint32).
-fn number_member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<u32> {
+pub(crate) fn number_member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, key: &str) -> JsResult<u32> {
     let value = s.get(object, key)?;
     if matches!(s.kind(value), ValueKind::Undefined) {
         return Ok(0);
@@ -38,7 +42,7 @@ fn number_member<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, ke
 
 /// The dictionary a constructor got, if it is an object; `event_init` has checked it is one
 /// when it is not `undefined` or `null`.
-fn init_object<'s, R: Runtime>(s: &mut R::Scope<'s>, value: Option<R::Value<'s>>) -> Option<R::Object<'s>> {
+pub(crate) fn init_object<'s, R: Runtime>(s: &mut R::Scope<'s>, value: Option<R::Value<'s>>) -> Option<R::Object<'s>> {
     value.and_then(|value| s.as_object(value))
 }
 

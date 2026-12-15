@@ -357,10 +357,11 @@ fn report<'s, R: Runtime>(
 ) -> Result<(), Ended> {
     match s.try_catch(f) {
         Ok(()) => Ok(()),
-        Err(Caught::Exception { message, .. }) => {
-            console::report::<R>(s, &message);
-            Ok(())
-        }
+        Err(Caught::Exception {
+            value,
+            message,
+            position,
+        }) => console::report_exception::<R>(s, value, &message, &position),
         Err(Caught::Terminated(ended)) => Err(ended),
     }
 }

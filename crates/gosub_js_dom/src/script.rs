@@ -53,10 +53,11 @@ pub fn run_loaded_script<'s, R: Runtime>(
 fn run<'s, R: Runtime>(s: &mut R::Scope<'s>, source: &str, origin: &ScriptOrigin) -> JsResult<()> {
     match s.try_catch(|s| s.evaluate(source, origin).map(drop)) {
         Ok(()) => Ok(()),
-        Err(Caught::Exception { message, .. }) => {
-            console::report::<R>(s, &message);
-            Ok(())
-        }
+        Err(Caught::Exception {
+            value,
+            message,
+            position,
+        }) => console::report_exception::<R>(s, value, &message, &position).map_err(Into::into),
         Err(Caught::Terminated(ended)) => Err(ended.into()),
     }
 }

@@ -23,6 +23,7 @@ mod node;
 mod node_list;
 mod parent_node;
 mod realm;
+mod report;
 mod script;
 mod selection;
 mod style;
@@ -47,6 +48,7 @@ pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use selection::Selection;
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
@@ -115,6 +117,8 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, FocusEvent>(s, global)?;
     interface::<R, HashChangeEvent>(s, global)?;
     interface::<R, PopStateEvent>(s, global)?;
+    interface::<R, ErrorEvent>(s, global)?;
+    interface::<R, PromiseRejectionEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -150,6 +154,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     event::install_window::<R>(s, global)?;
     selection::install_window::<R>(s, global)?;
     event::install_handlers::<R>(s)?;
+    report::install::<R>(s, global)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }

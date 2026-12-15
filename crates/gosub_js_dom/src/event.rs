@@ -2,8 +2,8 @@
 //!
 //! The window's listeners are the realm's ([`DomData`](crate::DomData)): `addEventListener`,
 //! `removeEventListener` and `dispatchEvent` are functions on the global, which is not an
-//! `EventTarget` instance yet. An exception a listener throws is reported on the console
-//! and the dispatch goes on; no `error` event is fired.
+//! `EventTarget` instance yet. An exception a listener throws is reported (an `error` event
+//! at the window, see [`crate::report`]) and the dispatch goes on.
 //!
 //! Not here yet: `window.event` and the current event of 2.3, `document.createEvent` (and
 //! with it an event that is not initialized), `AbortSignal` for a listener's `signal`.
@@ -959,7 +959,11 @@ fn invoke<'s, R: Runtime>(
         data.in_passive_listener.set(false);
         match result {
             Ok(()) => {}
-            Err(Caught::Exception { message, .. }) => console::report::<R>(s, &message),
+            Err(Caught::Exception {
+                value,
+                message,
+                position,
+            }) => console::report_exception::<R>(s, value, &message, &position)?,
             Err(Caught::Terminated(ended)) => return Err(ended.into()),
         }
         if data.stop_immediate_propagation.get() {
@@ -1054,6 +1058,7 @@ pub(crate) fn install_handlers<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult
         const kept = new WeakMap();
         const compileFunction = Function;
         const getAttribute = Element.prototype.getAttribute;
+        const ErrorEventInterface = ErrorEvent;
         const closest = Element.prototype.closest;
         const common = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error',
             'focus', 'input', 'keydown', 'keypress', 'keyup', 'load', 'mousedown', 'mouseenter',
@@ -1106,6 +1111,12 @@ pub(crate) fn install_handlers<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult
             return function (event) {
                 const call = current(target, type, entry);
                 if (typeof call !== 'function') { return; }
+                // the window's onerror gets the error's parts, and true from it cancels
+                if (target === globalThis && type === 'error' && event instanceof ErrorEventInterface) {
+                    const result = call.call(this, event.message, event.filename, event.lineno, event.colno, event.error);
+                    if (result === true) { event.preventDefault(); }
+                    return;
+                }
                 if (call.call(this, event) === false) { event.preventDefault(); }
             };
         }

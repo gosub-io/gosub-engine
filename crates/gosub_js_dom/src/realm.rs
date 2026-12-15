@@ -82,6 +82,9 @@ pub struct DomData<R: Runtime> {
     /// What tells the event handlers that a content attribute holds one; see
     /// [`crate::event::install_handlers`].
     pub(crate) attribute_set: Pin<Box<Traced<R>>>,
+    /// An `error` event is being fired for an exception (HTML's "in error reporting mode").
+    #[trace(skip)]
+    pub(crate) reporting: Cell<bool>,
     /// What an event's `timeStamp` counts from.
     #[trace(skip)]
     time_origin: Instant,
@@ -116,6 +119,7 @@ impl<R: Runtime> DomData<R> {
             clicking: RefCell::default(),
             window: EventTargetData::new(),
             attribute_set: Traced::boxed(),
+            reporting: Cell::new(false),
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),
             unstarted_scripts: RefCell::default(),

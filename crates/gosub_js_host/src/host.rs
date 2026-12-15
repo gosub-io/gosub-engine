@@ -508,7 +508,7 @@ impl<R: Runtime> JsHost<R> {
                 Ok(()) | Err(Caught::Exception { .. }) => {}
                 Err(Caught::Terminated(by)) => return Err(ended(by)),
             }
-            s.run_jobs().map_err(ended)
+            checkpoint::<R>(s).map_err(ended)
         });
         if result.is_err() {
             self.realm.drop_jobs();
@@ -556,7 +556,7 @@ impl<R: Runtime> JsHost<R> {
                         Came::Refused => log::debug!("refused requests were not delivered: {}", caught_text::<R>(e)),
                     },
                 }
-                s.run_jobs().map_err(ended)
+                checkpoint::<R>(s).map_err(ended)
             });
             // a script that reached the heap limit is caught as it ends, inside the load it
             // came with, so the realm says it, not `result`
@@ -579,6 +579,8 @@ impl<R: Runtime> JsHost<R> {
             ..Default::default()
         };
         let stringify = &self.stringify;
+        // a page's script gives what it throws to the page too; whoever gets the error prints it
+        let page = self.dom == Dom::Installed;
 
         let result = self.realm.enter(|s| {
             let caught = s.try_catch(|s| {
@@ -591,7 +593,16 @@ impl<R: Runtime> JsHost<R> {
                     value,
                     message,
                     position,
-                }) => Err(exception::<R>(s, value, message, &position)),
+                }) => {
+                    let error = exception::<R>(s, value, message.clone(), &position);
+                    if !page {
+                        return Err(error);
+                    }
+                    match gosub_js_api::console::exception_to_page::<R>(s, value, &message, &position) {
+                        Ok(_) => Err(error),
+                        Err(by) => Err(ended(by)),
+                    }
+                }
                 Err(Caught::Terminated(by)) => Err(ended(by)),
             }
         });
@@ -621,7 +632,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     }
 
     fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
-        self.with_lent(lent, |host| host.realm.enter(|s| s.run_jobs()).map_err(ended))
+        self.with_lent(lent, |host| host.realm.enter(|s| checkpoint::<R>(s)).map_err(ended))
     }
 
     /// HTML 13.2.7, "the end": `readystatechange` at each step, and at `Complete`
@@ -685,7 +696,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                         Err(Caught::Exception { .. }) => true,
                         Err(Caught::Terminated(by)) => return Err(ended(by)),
                     };
-                s.run_jobs().map_err(ended)?;
+                checkpoint::<R>(s).map_err(ended)?;
                 Ok(fired)
             });
             if result.is_err() {
@@ -711,7 +722,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
             for _ in 0..TIMERS_PER_TURN {
                 let ran = host
                     .realm
-                    .enter(|s| gosub_js_api::timers::run_due::<R>(s, |s| s.run_jobs()));
+                    .enter(|s| gosub_js_api::timers::run_due::<R>(s, |s| checkpoint::<R>(s)));
                 match ran {
                     Ok(true) => {}
                     Ok(false) => break,
@@ -741,7 +752,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                         true
                     }
                 };
-                s.run_jobs().map_err(ended)?;
+                checkpoint::<R>(s).map_err(ended)?;
                 Ok(fired)
             });
             if result.is_err() {
@@ -773,6 +784,25 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     fn out_of_memory(&self) -> bool {
         self.realm.reached_heap_limit()
     }
+}
+
+/// The most rounds of a [`checkpoint`]: listeners for what was reported may queue jobs that
+/// throw or reject again.
+const REPORT_ROUNDS: usize = 8;
+
+/// A microtask checkpoint, and after it what no script caught reported to the page (HTML
+/// 8.1.7.3): an exception a job threw, a promise rejected without a handler. The jobs the
+/// listeners for those queue run in it too.
+fn checkpoint<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Result<(), Ended> {
+    for _ in 0..REPORT_ROUNDS {
+        s.run_jobs()?;
+        match s.try_catch(|s| gosub_js_dom::report_uncaught::<R>(s)) {
+            Ok(false) | Err(Caught::Exception { .. }) => return Ok(()),
+            Ok(true) => {}
+            Err(Caught::Terminated(by)) => return Err(by),
+        }
+    }
+    s.run_jobs()
 }
 
 /// A request of the realm's as the host's fetcher takes it.
@@ -2969,6 +2999,211 @@ pub(crate) mod tests {
             assert_eq!(
                 host.execute_with("loaded", &origin(), to_change(&mut doc)),
                 text("loadtrue")
+            );
+        }
+
+        /// A host lent `doc` whose page keeps what reaches `onerror`, the `error` listeners and
+        /// `unhandledrejection` in `seen`, and what is printed in the returned lines.
+        fn reporting(doc: &mut Doc) -> (JsHost<V8>, Lines) {
+            let (host, lines) = host_and_console();
+            let mut host = host.lends(lending());
+            host.execute_with(
+                "globalThis.seen = []; \
+                 window.onerror = function (message, source, line, column, error) { \
+                     seen.push(['onerror', message, source, line, column, error && error.message].join(' ')); \
+                     return error && error.message === 'handled' }; \
+                 window.addEventListener('error', (e) => seen.push('listener ' + e.isTrusted + ' ' + e.cancelable)); \
+                 window.addEventListener('unhandledrejection', (e) => { \
+                     seen.push('rejection ' + e.reason + ' ' + (e.promise instanceof Promise)); \
+                     if (e.reason === 'quiet') { e.preventDefault() } })",
+                &origin(),
+                to_change(doc),
+            )
+            .unwrap();
+            (host, lines)
+        }
+
+        fn seen(host: &mut JsHost<V8>, doc: &mut Doc) -> Result<ScriptValue, ScriptError> {
+            host.execute_with("seen.join('|')", &origin(), to_change(doc))
+        }
+
+        #[test]
+        fn a_script_that_throws_reaches_onerror_and_the_error_listeners() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+
+            let thrown = host.execute_with("\n  throw new Error('inline')", &origin(), to_change(&mut doc));
+            assert_eq!(thrown.unwrap_err().message, "Error: inline");
+            assert_eq!(
+                seen(&mut host, &mut doc),
+                text("onerror Uncaught Error: inline https://example.org/ 2 3 inline|listener true true")
+            );
+            // the error is printed by whoever gets it back, once
+            assert!(lines.lock().is_empty());
+        }
+
+        /// With no document lent there is no window to fire `error` at: a timer's exception is
+        /// only printed, not followed by one about the document.
+        #[test]
+        fn an_error_without_a_document_lent_is_only_printed() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+            host.execute_with(
+                "setTimeout(() => { throw new Error('later') })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let _ = host.run_timers_with(Lent {
+                document: None,
+                interaction: None,
+            });
+            assert_eq!(
+                lines.lock().clone(),
+                vec![line(ConsoleLevel::Error, "Uncaught Error: later")]
+            );
+        }
+
+        #[test]
+        fn true_from_onerror_cancels_the_report() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+
+            let _ = host.execute_with("throw new Error('handled')", &origin(), to_change(&mut doc));
+            assert!(lines.lock().is_empty());
+            assert_eq!(
+                host.execute_with("seen.length + ' ' + seen[1]", &origin(), to_change(&mut doc)),
+                text("2 listener true true")
+            );
+        }
+
+        #[test]
+        fn a_syntax_error_is_reported() {
+            let mut doc = parse(PAGE);
+            let (mut host, _) = reporting(&mut doc);
+
+            let _ = host.execute_with("var x = = 1", &origin(), to_change(&mut doc));
+            assert_eq!(
+                host.execute_with(
+                    "seen.length + ' ' + seen[0].split(' ')[2]",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("2 SyntaxError:")
+            );
+        }
+
+        #[test]
+        fn a_throwing_listener_is_reported_and_the_next_one_runs() {
+            let mut doc = parse(CLICKS);
+            let (mut host, _) = reporting(&mut doc);
+
+            host.execute_with(
+                "const b = document.getElementById('b'); \
+                 b.addEventListener('click', () => { throw new Error('listener') }); \
+                 b.addEventListener('click', () => seen.push('next')); b.click()",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            assert_eq!(
+                seen(&mut host, &mut doc),
+                text("onerror Uncaught Error: listener https://example.org/ 1 77 listener|listener true true|next")
+            );
+        }
+
+        #[test]
+        fn throws_in_timers_frames_and_jobs_are_reported() {
+            let mut doc = parse(PAGE);
+            let (mut host, _) = reporting(&mut doc);
+
+            host.execute_with(
+                "setTimeout(() => { throw new Error('timer') }); \
+                 requestAnimationFrame(() => { throw new Error('frame') }); \
+                 queueMicrotask(() => { throw new Error('job') })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            while let Some(wait) = host.next_timer() {
+                std::thread::sleep(wait);
+                host.run_timers_with(to_change(&mut doc)).unwrap();
+            }
+            assert_eq!(
+                host.execute_with(
+                    "seen.filter((s) => s.startsWith('onerror')).map((s) => s.split(' ').pop()).join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("job,timer,frame")
+            );
+        }
+
+        #[test]
+        fn a_rejection_without_a_handler_fires_unhandledrejection() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+
+            host.execute_with(
+                "Promise.reject('lost'); Promise.reject('quiet'); Promise.reject('caught').catch(() => {}); \
+                 const late = Promise.reject('late'); Promise.resolve().then(() => late.catch(() => {}))",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                seen(&mut host, &mut doc),
+                text("rejection lost true|rejection quiet true")
+            );
+            assert_eq!(
+                lines.lock().clone(),
+                vec![line(ConsoleLevel::Error, "Uncaught (in promise) lost")]
+            );
+        }
+
+        #[test]
+        fn an_error_event_made_by_a_script_reaches_onerror_and_report_error_reports() {
+            let mut doc = parse(PAGE);
+            let (mut host, _) = reporting(&mut doc);
+
+            host.execute_with(
+                "window.dispatchEvent(new ErrorEvent('error', { message: 'm', error: new Error('by hand'), lineno: 3 })); \
+                 reportError(new Error('reported'))",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            assert_eq!(
+                seen(&mut host, &mut doc),
+                text(
+                    "onerror m  3 0 by hand|listener false false|\
+                     onerror Uncaught Error: reported  0 0 reported|listener true true"
+                )
+            );
+        }
+
+        #[test]
+        fn an_onerror_that_throws_is_not_called_for_its_own_error() {
+            let mut doc = parse(PAGE);
+            let (host, lines) = host_and_console();
+            let mut host = host.lends(lending());
+
+            host.execute_with(
+                "globalThis.calls = 0; window.onerror = () => { calls++; throw new Error('again') }",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let _ = host.execute_with("throw new Error('first')", &origin(), to_change(&mut doc));
+            assert_eq!(
+                host.execute_with("calls", &origin(), to_change(&mut doc)),
+                Ok(ScriptValue::Number(1.0))
+            );
+            assert_eq!(
+                lines.lock().clone(),
+                vec![line(ConsoleLevel::Error, "Uncaught Error: again")]
             );
         }
 
