@@ -127,7 +127,12 @@ pub async fn lookup(resolver: &dyn Resolver, host: &str, purpose: Purpose) -> Re
             Source::Localhost,
         ));
     }
-    resolver.resolve(&name, purpose).await
+    let answer = resolver.resolve(&name, purpose).await?;
+    // Checked here, the one entry point, so no layer can hand on an answer with nothing in it.
+    if answer.addrs.is_empty() {
+        return Err(ResolveError::NoAddresses);
+    }
+    Ok(answer)
 }
 
 fn fixed(addrs: Vec<IpAddr>, source: Source) -> Answer {
@@ -232,10 +237,37 @@ mod tests {
         );
     }
 
+    /// Answers every name with no addresses at all.
+    struct Empty;
+
+    impl Resolver for Empty {
+        fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+            Box::pin(async { Ok(fixed(Vec::new(), Source::Override)) })
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_addresses_is_an_error() {
+        assert_eq!(
+            lookup(&Empty, "a.test", Purpose::Page).await,
+            Err(ResolveError::NoAddresses)
+        );
+    }
+
     #[tokio::test]
     async fn an_invalid_host_goes_to_no_resolver() {
         let fake = Recording::default();
-        for host in ["", ".", "b\u{fc}cher.test", "a%2eb.test", "a%b"] {
+        for host in [
+            "",
+            ".",
+            "localhost..",
+            "a.test..",
+            "b\u{fc}cher.test",
+            "a%2eb.test",
+            "a%b",
+        ] {
             assert_eq!(
                 lookup(&fake, host, Purpose::Page).await,
                 Err(ResolveError::InvalidName),

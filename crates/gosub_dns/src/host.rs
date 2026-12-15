@@ -35,15 +35,17 @@ impl std::fmt::Display for Name {
 
 impl Host {
     /// `host` as an IP literal in any spelling [`parse_ip_literal`] reads, or else as a name:
-    /// lowercased, one trailing dot off. A name that is empty, not ASCII or holds a `%` is
-    /// [`ResolveError::InvalidName`]: the URL parser leaves the host of some schemes as
-    /// written, and decoding those is not this crate's job.
+    /// lowercased, one trailing dot off. A name that is empty, not ASCII, holds a `%` or still
+    /// ends in a dot is [`ResolveError::InvalidName`]: the URL parser leaves the host of some
+    /// schemes as written, and decoding those is not this crate's job. A second dot would
+    /// make a name that getaddrinfo reads as the one without it, but that compares unequal
+    /// to it, and so would miss an override for it.
     pub fn parse(host: &str) -> Result<Host, ResolveError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(Host::Ip(ip));
         }
         let name = host.strip_suffix('.').unwrap_or(host);
-        if name.is_empty() || !name.is_ascii() || name.contains('%') {
+        if name.is_empty() || !name.is_ascii() || name.contains('%') || name.ends_with('.') {
             return Err(ResolveError::InvalidName);
         }
         Ok(Host::Name(Name(name.cow_to_ascii_lowercase().into_owned())))
@@ -104,13 +106,22 @@ mod tests {
     fn a_name_is_lowercased_and_loses_one_trailing_dot() {
         assert_eq!(name("Example.COM"), "example.com");
         assert_eq!(name("example.com."), "example.com");
-        assert_eq!(name("example.com.."), "example.com.");
         assert_eq!(name("xn--bcher-kva.test"), "xn--bcher-kva.test");
     }
 
     #[test]
-    fn a_name_that_is_not_ascii_or_holds_a_percent_is_invalid() {
-        for host in ["", ".", "b\u{fc}cher.test", "\u{410}.test", "a%2eb.test", "%"] {
+    fn a_name_that_is_not_ascii_holds_a_percent_or_keeps_a_dot_is_invalid() {
+        for host in [
+            "",
+            ".",
+            "..",
+            "example.com..",
+            "localhost..",
+            "b\u{fc}cher.test",
+            "\u{410}.test",
+            "a%2eb.test",
+            "%",
+        ] {
             assert_eq!(Host::parse(host), Err(ResolveError::InvalidName), "{host:?}");
         }
     }
