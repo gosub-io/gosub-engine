@@ -888,6 +888,17 @@ mod resolver_tests {
     use crate::net::fake_dns::FakeDns;
     use gosub_dns::Source;
 
+    /// The schemes of this module this build has.
+    fn schemes() -> impl Iterator<Item = &'static str> {
+        [
+            ("gopher", cfg!(feature = "gopher")),
+            ("gemini", cfg!(feature = "gemini")),
+            ("finger", cfg!(feature = "finger")),
+        ]
+        .into_iter()
+        .filter_map(|(scheme, built)| built.then_some(scheme))
+    }
+
     /// A loopback port nothing listens on any more.
     fn closed_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -930,7 +941,7 @@ mod resolver_tests {
 
     #[tokio::test]
     async fn every_protocol_asks_the_resolver() {
-        for scheme in ["gopher", "gemini", "finger"] {
+        for scheme in schemes() {
             let fake = FakeDns::loopback(Source::System);
             let url = format!("{scheme}://A.Test.:{}/", closed_port());
             let result = fetch(&url, AddressSpace::Loopback, fake.clone()).await;
@@ -943,7 +954,7 @@ mod resolver_tests {
     /// are refused alike for a public reach, and for a local one.
     #[tokio::test]
     async fn loopback_from_every_source_is_refused() {
-        for scheme in ["gopher", "gemini", "finger"] {
+        for scheme in schemes() {
             for source in [Source::Override, Source::Doh, Source::System] {
                 for reach in [AddressSpace::Public, AddressSpace::Local] {
                     let fake = FakeDns::loopback(source);
@@ -961,7 +972,7 @@ mod resolver_tests {
     #[tokio::test]
     async fn a_literal_in_any_spelling_is_judged_without_the_resolver() {
         for host in ["2130706433", "0x7f000001", "127.1", "[::1]"] {
-            for scheme in ["gopher", "gemini", "finger"] {
+            for scheme in schemes() {
                 let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
                 let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
@@ -976,7 +987,7 @@ mod resolver_tests {
     #[tokio::test]
     async fn localhost_is_loopback_without_the_resolver() {
         for host in ["LOCALHOST.", "localhost", "app.localhost"] {
-            for scheme in ["gopher", "gemini", "finger"] {
+            for scheme in schemes() {
                 let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
                 let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
@@ -984,9 +995,15 @@ mod resolver_tests {
                 assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
             }
         }
+    }
+
+    /// `LOCALHOST.` is both loopback addresses, `::1` first.
+    #[cfg(feature = "gemini")]
+    #[tokio::test]
+    async fn localhost_is_both_loopback_addresses() {
         let fake = FakeDns::loopback(Source::System);
         let policy = crate::net::ssrf::ReachPolicy::new(fake.clone(), AddressSpace::Loopback);
-        let gemini = lookup("gemini").unwrap();
+        let gemini = lookup("gemini").expect("gemini compiled in");
         let url = Url::parse("gemini://LOCALHOST./").unwrap();
         let destination = socket::resolve(gemini, &url, "LOCALHOST.", 1965, &policy)
             .await
@@ -1007,7 +1024,11 @@ mod resolver_tests {
     /// A host that is not ASCII or holds a `%` goes to no resolver.
     #[tokio::test]
     async fn an_undecoded_host_goes_to_no_resolver() {
-        for url in ["gopher://a%2eb.test/", "finger://b\u{fc}cher.test/"] {
+        let urls = ["gopher://a%2eb.test/", "finger://b\u{fc}cher.test/"];
+        for url in urls
+            .into_iter()
+            .filter(|url| schemes().any(|scheme| url.starts_with(scheme)))
+        {
             let fake = FakeDns::loopback(Source::System);
             let result = fetch(url, AddressSpace::Loopback, fake.clone()).await;
             assert!(result.is_err(), "{url}");

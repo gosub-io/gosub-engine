@@ -1062,13 +1062,13 @@ mod policy_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lookup_through_the_policy_is_reported_for_net_dns_timings() {
         use gosub_sonar::net::events::NetEvent;
-        let (port, _) = redirecting_server().await;
         for reach in [AddressSpace::Loopback, AddressSpace::Local, AddressSpace::Public] {
-            let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::ips(&["93.184.216.34"], gosub_dns::Source::System);
+            // A documentation address (RFC 3849): public to the policy, and nobody's.
+            let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::ips(&["2001:db8::1"], gosub_dns::Source::System);
             let events = Arc::new(Events::default());
             let cfg = FetcherConfig {
                 proxy: gosub_sonar::ProxyConfig::Disabled,
-                // A public address that will not answer: only the lookup matters.
+                // Only the lookup matters.
                 connect_timeout: std::time::Duration::from_millis(100),
                 retry: None,
                 ..FetcherConfig::default()
@@ -1076,7 +1076,7 @@ mod policy_tests {
             let fetcher =
                 Arc::new(Fetcher::new(reach_config(&cfg, reach, &dns), Arc::new(Recorded(events.clone()))).unwrap());
             tokio::spawn(fetcher.clone().run(tokio_util::sync::CancellationToken::new()));
-            let _ = fetcher.fetch(get(&format!("http://a.test:{port}/end"))).await;
+            let _ = fetcher.fetch(get("http://a.test/")).await;
             let resolved: Vec<(String, usize)> = events
                 .0
                 .lock()
