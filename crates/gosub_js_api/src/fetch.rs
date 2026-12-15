@@ -3,7 +3,9 @@
 //!
 //! The realm does not fetch. Each request goes to the host through [`Sender`], which answers
 //! with an id; the host makes the request off the script thread and hands the reply to
-//! [`deliver`] later, from a task of its own. A reply of `None` is a network error.
+//! [`deliver`] later, from a task of its own. A reply of `None` is a network error. A request
+//! the host refuses at once gets id 0; the realm keeps it, and fails it when [`deliver`] is
+//! called with id 0.
 //!
 //! Not done: `Request`, `AbortController`, a body other than a string or `URLSearchParams`,
 //! `arrayBuffer()`/`blob()`, a synchronous `XMLHttpRequest`, the response's charset (bodies
@@ -32,8 +34,9 @@ pub struct Reply {
     pub body: String,
 }
 
-/// Hands a request to the host and answers with the id its reply comes back under. Called on
-/// the realm's thread, inside the script's call: it must not block.
+/// Hands a request to the host and answers with the id its reply comes back under, or 0 when
+/// the host refuses it at once. Called on the realm's thread, inside the script's call: it
+/// must not block.
 pub type Sender = Box<dyn Fn(Request) -> u64>;
 
 /// What the realm hands requests to; not on the global.
@@ -69,7 +72,20 @@ impl Net {
 const NET: &str = r#"(function (net) {
     'use strict';
     const waiting = new Map();
+    // what the host refused at once, by ids of the realm's own (below 0), until it says so
+    let refused = [];
+    let lastRefused = 0;
     const STATE = Symbol('state');
+
+    // the id `done` waits under
+    function sent(id, done) {
+        if (id === 0) {
+            id = --lastRefused;
+            refused.push(id);
+        }
+        waiting.set(id, done);
+        return id;
+    }
 
     function base() {
         try { return location.href; } catch (e) { return undefined; }
@@ -269,8 +285,7 @@ const NET: &str = r#"(function (net) {
             }
             if (init.method !== undefined) { name = init.method; }
             const made = request(name, String(url), new Headers(headers), init.body);
-            const id = net.send(made[0], made[1], made[2], made[3]);
-            waiting.set(id, function (reply) {
+            sent(net.send(made[0], made[1], made[2], made[3]), function (reply) {
                 if (reply === null) {
                     reject(new TypeError('Failed to fetch'));
                 } else {
@@ -394,9 +409,7 @@ const NET: &str = r#"(function (net) {
             state.sent = true;
             fire(this, 'loadstart');
             const xhr = this;
-            const id = net.send(made[0], made[1], made[2], made[3]);
-            state.id = id;
-            waiting.set(id, function (reply) {
+            state.id = sent(net.send(made[0], made[1], made[2], made[3]), function (reply) {
                 state.id = null;
                 state.sent = false;
                 if (reply === null) {
@@ -472,6 +485,12 @@ const NET: &str = r#"(function (net) {
         });
 
     return function deliver(id, reply) {
+        if (id === 0) {
+            const failed = refused;
+            refused = [];
+            for (const each of failed) { deliver(each, null); }
+            return;
+        }
         const done = waiting.get(id);
         if (done === undefined) { return; }
         waiting.delete(id);
@@ -502,7 +521,8 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, send: Sender) -> JsResult<R
 
 /// Hands the reply to the request `id` to the realm, which settles its promise or fires its
 /// events: `None` is a network error. An id the realm no longer waits for (an aborted
-/// `XMLHttpRequest`) is let go. What a listener throws is reported, not returned.
+/// `XMLHttpRequest`) is let go. Id 0 fails every request refused at once until now. What a
+/// listener throws is reported, not returned.
 pub fn deliver<'s, R: Runtime>(s: &mut R::Scope<'s>, to: &Root<R>, id: u64, reply: Option<&Reply>) -> JsResult<()> {
     let Some(function) = s.rooted(to).and_then(|value| s.as_function(value)) else {
         return Ok(());

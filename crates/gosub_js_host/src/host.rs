@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +30,13 @@ const LOAD_POLL: Duration = Duration::from_millis(10);
 /// those threads.
 const FETCHES_AT_ONCE: usize = 6;
 
-/// The most page requests that wait for a thread; one more is a network error at once.
-const REQUESTS_WAITING: usize = 256;
+/// The most page requests whose reply the realm has not taken: waiting for a thread, on one,
+/// or come back. One more is a network error at once.
+const REQUESTS_OPEN: usize = 256;
+
+/// The most bytes of responses that came and wait for the realm; a response that does not fit
+/// is a network error, its body let go. Like request bodies they are out of the script heap.
+const REPLY_BYTES_WAITING: usize = 64 * 1024 * 1024;
 
 /// The most bytes of request bodies that wait for a thread; a request whose body does not fit
 /// is a network error at once. The bodies are out of the script heap, under no other limit.
@@ -79,6 +84,19 @@ enum Came {
     Script(NodeId, String, Option<String>),
     /// A request's id and its response, or `None` for a network error.
     Request(u64, Option<PageResponse>),
+    /// Requests were refused at once (id 0): the realm fails every one refused before it. In
+    /// `came` once at most, so a page that makes requests without end grows only its heap.
+    Refused,
+}
+
+/// The bytes of a response held for the realm.
+fn reply_bytes(response: &PageResponse) -> usize {
+    let headers: usize = response
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum();
+    response.body.len() + headers + response.url.len() + response.status_text.len()
 }
 
 /// The scripts the page inserts with a `src`, and the requests of its scripts: fetched on at
@@ -94,10 +112,14 @@ struct Loads {
     pending: AtomicUsize,
     waiting: parking_lot::Mutex<Waiting>,
     came: parking_lot::Mutex<VecDeque<Came>>,
+    /// The bytes of the responses in `came`; changed under its lock.
+    reply_bytes: AtomicUsize,
+    /// Whether `came` holds [`Came::Refused`].
+    refused: AtomicBool,
 }
 
-/// The jobs no fetch thread took yet, how many of those are requests and how many bytes their
-/// bodies have, and how many of those threads run.
+/// The jobs no fetch thread took yet, how many requests are open ([`REQUESTS_OPEN`]), how many
+/// bytes the bodies of the waiting ones have, and how many of those threads run.
 #[derive(Default)]
 struct Waiting {
     jobs: VecDeque<Job>,
@@ -125,21 +147,69 @@ impl Loads {
         self.queue(Job::Script { element, url, fetch });
     }
 
-    /// Starts `request` and gives the id its response comes back under.
+    /// Starts `request` and gives the id its response comes back under, or 0 when it is
+    /// refused at once ([`Came::Refused`]).
     fn request(self: &Arc<Self>, request: PageRequest) -> u64 {
-        let id = self.last_request.fetch_add(1, Ordering::Relaxed) + 1;
         let fetch = self.requests.lock().clone();
         // a page that makes requests without end must not queue them without end
         let full = {
             let waiting = self.waiting.lock();
             let body = request.body.as_ref().map_or(0, Vec::len);
-            waiting.requests >= REQUESTS_WAITING || waiting.body_bytes + body > BODY_BYTES_WAITING
+            waiting.requests >= REQUESTS_OPEN || waiting.body_bytes + body > BODY_BYTES_WAITING
         };
         match fetch {
-            Some(fetch) if !full => self.queue(Job::Request { id, request, fetch }),
-            _ => self.came.lock().push_back(Came::Request(id, None)),
+            Some(fetch) if !full => {
+                let id = self.last_request.fetch_add(1, Ordering::Relaxed) + 1;
+                self.queue(Job::Request { id, request, fetch });
+                id
+            }
+            _ => {
+                if !self.refused.swap(true, Ordering::SeqCst) {
+                    self.came.lock().push_back(Came::Refused);
+                }
+                0
+            }
         }
-        id
+    }
+
+    /// Puts what a fetch thread brought back in `came`; a response that does not fit
+    /// [`REPLY_BYTES_WAITING`] becomes a network error.
+    fn arrive(&self, came: Came) {
+        let mut queue = self.came.lock();
+        let came = match came {
+            Came::Request(id, Some(response)) => {
+                let bytes = reply_bytes(&response);
+                let held = self.reply_bytes.load(Ordering::SeqCst);
+                if held + bytes > REPLY_BYTES_WAITING {
+                    log::debug!("request {id}: {bytes} bytes do not fit next to the {held} waiting for the realm");
+                    Came::Request(id, None)
+                } else {
+                    self.reply_bytes.store(held + bytes, Ordering::SeqCst);
+                    Came::Request(id, Some(response))
+                }
+            }
+            came => came,
+        };
+        queue.push_back(came);
+    }
+
+    /// The next thing that came, for the realm: what it holds is no longer counted.
+    fn take(&self) -> Option<Came> {
+        let came = {
+            let mut queue = self.came.lock();
+            let came = queue.pop_front()?;
+            if let Came::Request(_, Some(response)) = &came {
+                self.reply_bytes.fetch_sub(reply_bytes(response), Ordering::SeqCst);
+            }
+            came
+        };
+        match &came {
+            Came::Request(..) => self.waiting.lock().requests -= 1,
+            // before the realm fails those refused so far: one refused after it gets a new one
+            Came::Refused => self.refused.store(false, Ordering::SeqCst),
+            Came::Script(..) => {}
+        }
+        Some(came)
     }
 
     /// Runs `job` on a fetch thread, or queues it while [`FETCHES_AT_ONCE`] run: a page that
@@ -167,8 +237,8 @@ impl Loads {
             waiting.threads -= 1;
             // the threads still running take what waits; without one it cannot be had
             if waiting.threads == 0 {
+                // still open: they leave `requests` when the realm takes their failure
                 let failed: Vec<_> = waiting.jobs.drain(..).collect();
-                waiting.requests = 0;
                 waiting.body_bytes = 0;
                 drop(waiting);
                 for job in failed {
@@ -186,10 +256,7 @@ impl Loads {
                 let mut waiting = self.waiting.lock();
                 let next = waiting.jobs.pop_front();
                 match &next {
-                    Some(job @ Job::Request { .. }) => {
-                        waiting.requests -= 1;
-                        waiting.body_bytes -= body_bytes(job);
-                    }
+                    Some(job @ Job::Request { .. }) => waiting.body_bytes -= body_bytes(job),
                     Some(Job::Script { .. }) => {}
                     // under the same lock as the push in `queue`, so a job queued just now
                     // is taken here or gets a thread there
@@ -200,9 +267,8 @@ impl Loads {
             let Some(job) = next else {
                 return;
             };
-            let came = job.fetch();
             // in `came` before it leaves `pending`, so the thread never sees neither
-            self.came.lock().push_back(came);
+            self.arrive(job.fetch());
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -460,7 +526,7 @@ impl<R: Runtime> JsHost<R> {
         }
         let turn = self.loads.came.lock().len();
         for _ in 0..turn {
-            let Some(came) = self.loads.came.lock().pop_front() else {
+            let Some(came) = self.loads.take() else {
                 return Ok(());
             };
             let replies = &self.replies;
@@ -476,6 +542,10 @@ impl<R: Runtime> JsHost<R> {
                         let reply = response.as_ref().map(reply);
                         s.try_catch(|s| gosub_js_api::fetch::deliver::<R>(s, replies, *id, reply.as_ref()))
                     }
+                    Came::Refused => match replies {
+                        Some(replies) => s.try_catch(|s| gosub_js_api::fetch::deliver::<R>(s, replies, 0, None)),
+                        None => return Ok(()),
+                    },
                 };
                 match run {
                     Ok(()) => {}
@@ -483,6 +553,7 @@ impl<R: Runtime> JsHost<R> {
                     Err(e) => match &came {
                         Came::Script(_, url, _) => log::debug!("{url} did not run: {}", caught_text::<R>(e)),
                         Came::Request(id, _) => log::debug!("request {id} was not delivered: {}", caught_text::<R>(e)),
+                        Came::Refused => log::debug!("refused requests were not delivered: {}", caught_text::<R>(e)),
                     },
                 }
                 s.run_jobs().map_err(ended)
@@ -973,16 +1044,15 @@ pub(crate) mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "the requests did not start");
             std::thread::sleep(Duration::from_millis(1));
         }
-        for n in 0..REQUESTS_WAITING {
-            ids.push(loads.request(request(FETCHES_AT_ONCE + n)));
+        for n in FETCHES_AT_ONCE..REQUESTS_OPEN {
+            ids.push(loads.request(request(n)));
         }
         // the queue is full: the next one fails at once
-        let refused = loads.request(request(0));
+        assert_eq!(loads.request(request(0)), 0, "the request past the bound is refused");
         assert!(
-            matches!(loads.came.lock().front(), Some(Came::Request(id, None)) if *id == refused),
+            matches!(loads.take(), Some(Came::Refused)),
             "the request past the bound is a network error"
         );
-        loads.came.lock().clear();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(most.load(Ordering::SeqCst), FETCHES_AT_ONCE);
 
@@ -991,12 +1061,116 @@ pub(crate) mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "the requests did not end");
             std::thread::sleep(Duration::from_millis(1));
         }
-        let came = loads.came.lock();
-        assert_eq!(came.len(), ids.len(), "every request came");
-        assert!(came
-            .iter()
-            .all(|came| matches!(came, Came::Request(id, Some(r)) if ids.contains(id) && r.status == 200)));
+        assert_eq!(loads.came.lock().len(), ids.len(), "every request came");
+        assert_eq!(
+            loads.waiting.lock().requests,
+            ids.len(),
+            "open until the realm takes them"
+        );
+        while let Some(came) = loads.take() {
+            assert!(matches!(came, Came::Request(id, Some(r)) if ids.contains(&id) && r.status == 200));
+        }
         assert_eq!(loads.waiting.lock().requests, 0);
+        assert_eq!(loads.reply_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    /// Waits until every job of `loads` came.
+    fn all_came(loads: &Loads) {
+        let start = std::time::Instant::now();
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the requests did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn requests_stay_open_until_the_realm_takes_them_and_refusals_take_one_entry() {
+        let loads = Arc::new(Loads::default());
+        *loads.requests.lock() = Some(Arc::new(|request: &PageRequest| {
+            Some(PageResponse {
+                url: request.url.clone(),
+                status: 204,
+                ..Default::default()
+            })
+        }));
+        let request = || PageRequest {
+            method: "GET".to_owned(),
+            url: "https://example.org/".to_owned(),
+            ..Default::default()
+        };
+
+        for _ in 0..REQUESTS_OPEN {
+            assert_ne!(loads.request(request()), 0);
+        }
+        all_came(&loads);
+        assert_eq!(loads.waiting.lock().jobs.len(), 0, "nothing waits for a thread");
+        // the replies wait for a realm that is busy: no more requests until it takes one
+        for _ in 0..1000 {
+            assert_eq!(loads.request(request()), 0);
+        }
+        assert_eq!(loads.came.lock().len(), REQUESTS_OPEN + 1, "a refusal is one entry");
+        assert!(matches!(loads.take(), Some(Came::Request(_, Some(_)))));
+        assert_ne!(loads.request(request()), 0, "a reply taken makes room");
+        all_came(&loads);
+        let mut refusals = 0;
+        while let Some(came) = loads.take() {
+            refusals += usize::from(matches!(came, Came::Refused));
+        }
+        assert_eq!(refusals, 1);
+        // a refusal after the realm took the last one is a new entry
+        *loads.requests.lock() = None;
+        assert_eq!(loads.request(request()), 0);
+        assert!(matches!(loads.take(), Some(Came::Refused)));
+        assert!(loads.take().is_none());
+    }
+
+    #[test]
+    fn replies_that_wait_for_the_realm_are_bounded_in_bytes() {
+        let loads = Arc::new(Loads::default());
+        let half = REPLY_BYTES_WAITING / 2;
+        *loads.requests.lock() = Some(Arc::new(move |_: &PageRequest| {
+            Some(PageResponse {
+                status: 200,
+                body: vec![b'x'; half],
+                ..Default::default()
+            })
+        }));
+        let request = || PageRequest {
+            method: "GET".to_owned(),
+            url: "https://example.org/".to_owned(),
+            ..Default::default()
+        };
+
+        // one at a time, so the order they come in is known
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(loads.request(request()));
+            all_came(&loads);
+        }
+        assert_eq!(loads.reply_bytes.load(Ordering::SeqCst), REPLY_BYTES_WAITING);
+        let came: Vec<(u64, bool)> = loads
+            .came
+            .lock()
+            .iter()
+            .map(|came| match came {
+                Came::Request(id, response) => (*id, response.is_some()),
+                Came::Script(..) | Came::Refused => panic!("only requests were made"),
+            })
+            .collect();
+        assert_eq!(
+            came,
+            [(ids[0], true), (ids[1], true), (ids[2], false)],
+            "the third is a network error"
+        );
+
+        assert!(matches!(loads.take(), Some(Came::Request(_, Some(_)))));
+        assert_eq!(loads.reply_bytes.load(Ordering::SeqCst), half);
+        let id = loads.request(request());
+        all_came(&loads);
+        assert!(
+            matches!(loads.came.lock().back(), Some(Came::Request(i, Some(_))) if *i == id),
+            "a reply taken makes room"
+        );
     }
 
     #[test]
@@ -1035,17 +1209,12 @@ pub(crate) mod tests {
         let refused = loads.request(request(2));
         let small = loads.request(request(1));
         assert_eq!(loads.waiting.lock().body_bytes, BODY_BYTES_WAITING);
-        let came: Vec<u64> = loads
-            .came
-            .lock()
-            .iter()
-            .filter_map(|came| match came {
-                Came::Request(id, None) => Some(*id),
-                Came::Script(..) | Came::Request(..) => None,
-            })
-            .collect();
-        assert_eq!(came, [refused], "only the body that does not fit is refused at once");
-        assert!(fits != refused && small != refused);
+        assert!(
+            matches!(loads.came.lock().iter().collect::<Vec<_>>()[..], [Came::Refused]),
+            "only the body that does not fit is refused at once"
+        );
+        assert_eq!(refused, 0);
+        assert!(fits != 0 && small != 0);
 
         go.store(true, Ordering::SeqCst);
         while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
@@ -2533,6 +2702,36 @@ pub(crate) mod tests {
                 ),
                 text("Failed to fetch, xhr 0")
             );
+        }
+
+        /// A request refused at once is kept in the realm, not by the host: a page that sends
+        /// and aborts in a loop grows only its own heap.
+        #[test]
+        fn requests_refused_at_once_wait_in_the_realm() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/".parse().ok();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const seen = []; const x = new XMLHttpRequest(); \
+                     x.onerror = () => seen.push('error'); x.onabort = () => seen.push('abort'); \
+                     for (let i = 0; i < 10000; i++) { x.open('GET', '/a'); x.send(); x.abort(); } \
+                     fetch('/b').catch(e => { done = seen.length + ' ' + seen[0] + ' ' + e.message })"
+                ),
+                text("10000 abort Failed to fetch")
+            );
+            assert_eq!(
+                host.execute_with(
+                    "for (let i = 0; i < 10000; i++) { fetch('/c').catch(() => {}) } undefined",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                Ok(ScriptValue::Undefined)
+            );
+            assert_eq!(host.loads.came.lock().len(), 1, "the host holds one entry for them all");
         }
 
         #[test]
