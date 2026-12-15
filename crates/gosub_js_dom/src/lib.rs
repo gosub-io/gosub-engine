@@ -44,7 +44,9 @@ pub use event::{
     MouseEventData, MouseInit,
 };
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
-pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
+pub use html_element::{
+    HTMLAnchorElement, HTMLInputElement, HTMLScriptElement, HTMLSelectElement, HTMLTextAreaElement,
+};
 pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
@@ -132,6 +134,8 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, HTMLIFrameElement>(s, global)?;
     interface::<R, HTMLAnchorElement>(s, global)?;
     interface::<R, HTMLInputElement>(s, global)?;
+    interface::<R, HTMLSelectElement>(s, global)?;
+    interface::<R, HTMLTextAreaElement>(s, global)?;
     interface::<R, HTMLScriptElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;

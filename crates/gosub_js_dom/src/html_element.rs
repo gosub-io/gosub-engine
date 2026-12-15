@@ -1,5 +1,6 @@
 //! The HTML element interfaces with members of their own: `HTMLAnchorElement` (HTML 4.5.1),
-//! `HTMLInputElement` (HTML 4.10.5) and `HTMLScriptElement` (HTML 4.12.1).
+//! `HTMLInputElement` (HTML 4.10.5), `HTMLSelectElement` (4.10.7), `HTMLTextAreaElement`
+//! (4.10.11) and `HTMLScriptElement` (HTML 4.12.1).
 
 use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_api::dom_exception::{self, ErrorName};
@@ -11,7 +12,7 @@ use gosub_interface::document::ControlEditState;
 use gosub_interface::interaction::InteractionState;
 use gosub_shared::node::NodeId;
 
-use crate::realm::{change, change_interaction, read, write};
+use crate::realm::{change, change_interaction, read, settle, write};
 use crate::tree::DomTree;
 
 pub struct HTMLAnchorElement;
@@ -271,6 +272,115 @@ fn set_caret<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, units: u3
             edit.anchor = None;
         }
     })
+}
+
+pub struct HTMLTextAreaElement;
+
+// interface HTMLTextAreaElement : HTMLElement, its value members only
+#[interface(name = "HTMLTextAreaElement", extends = HTMLElement)]
+impl HTMLTextAreaElement {
+    /// The raw value: what the user or a script made it, else the default value.
+    #[attribute]
+    fn value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        let id = this.id();
+        if let Some(value) = change_interaction::<R, _>(s, |state| state.edits.get(&id).map(|e| e.value.clone()))? {
+            return Ok(DomString::from(value));
+        }
+        read::<R, _>(s, |doc| child_text(doc, id))
+    }
+
+    /// Sets the raw value; the default value, the element's text, stays. `null` is the empty
+    /// string.
+    fn set_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: Option<DomString>) -> JsResult<()> {
+        let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = this.id();
+        change_interaction::<R, _>(s, |state| set_edit_value(state, id, value))
+    }
+
+    /// The element's child text content (HTML 4.10.11).
+    #[attribute]
+    fn default_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        read::<R, _>(s, |doc| child_text(doc, this.id()))
+    }
+
+    /// Replaces the children with the text, as `textContent` does.
+    fn set_default_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        let former = write::<R, _>(s, |doc| {
+            let former = doc.children(this.id()).to_vec();
+            doc.replace_all_with_text(this.id(), value);
+            former
+        })?;
+        settle::<R>(s, &former)
+    }
+}
+
+pub struct HTMLSelectElement;
+
+// interface HTMLSelectElement : HTMLElement, its value only
+#[interface(name = "HTMLSelectElement", extends = HTMLElement)]
+impl HTMLSelectElement {
+    /// The value of the selected option: the one the user picked, else the one the markup
+    /// and the scripts selected; `""` for none.
+    #[attribute]
+    fn value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        let id = this.id();
+        let picked = change_interaction::<R, _>(s, |state| state.selected.get(&id).copied())?;
+        read::<R, _>(s, |doc| {
+            let option = picked
+                .filter(|&option| doc.has_node(option))
+                .or_else(|| doc.selected_option(id));
+            option.map(|option| option_value(doc, option)).unwrap_or_default()
+        })
+    }
+
+    /// Selects the first of its options with the value `value`. HTML selects none when no
+    /// option has it; here the selection stays, a bug: the interaction state has no "none"
+    /// for a select.
+    fn set_value<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        let id = this.id();
+        let found = read::<R, _>(s, |doc| {
+            let mut stack: Vec<NodeId> = doc.children(id).iter().rev().copied().collect();
+            while let Some(node) = stack.pop() {
+                if doc.is_html_named(node, "option") {
+                    if option_value(doc, node) == value {
+                        return Some(node);
+                    }
+                } else if doc.is_html_named(node, "optgroup") {
+                    stack.extend(doc.children(node).iter().rev());
+                }
+            }
+            None
+        })?;
+        match found {
+            Some(option) => change_interaction::<R, _>(s, |state| state.set_selected(id, Some(option))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The concatenated data of `id`'s text children (HTML's "child text content").
+fn child_text(doc: &dyn DomTree, id: NodeId) -> DomString {
+    let text: String = doc
+        .children(id)
+        .iter()
+        .filter_map(|&child| doc.text(child))
+        .map(|text| text.to_string_lossy().into_owned())
+        .collect();
+    DomString::from(text)
+}
+
+/// An option's value: its `value` attribute, else its text with white space stripped and
+/// collapsed (HTML 4.10.10).
+fn option_value(doc: &dyn DomTree, option: NodeId) -> DomString {
+    if let Some(value) = doc.get_attribute(option, &DomString::from("value")) {
+        return value.clone();
+    }
+    let text = doc
+        .text_content(option)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    DomString::from(text.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 pub struct HTMLScriptElement;

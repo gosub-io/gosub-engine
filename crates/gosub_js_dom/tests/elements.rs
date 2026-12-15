@@ -500,3 +500,37 @@ fn a_link_click_follows_the_link_unless_canceled() {
         "{asked:?}"
     );
 }
+
+#[test]
+fn a_textarea_value_is_its_text_until_a_script_sets_it() {
+    check(
+        "<body><textarea id=t>from markup</textarea><div id=d></div></body>",
+        &[
+            "const t = document.getElementById('t'); t instanceof HTMLTextAreaElement",
+            "t.value === 'from markup' && t.defaultValue === 'from markup'",
+            "t.value = 'typed'; t.value === 'typed' && t.textContent === 'from markup'",
+            "t.defaultValue = 'new default'; t.value === 'typed' && t.textContent === 'new default'",
+            "t.cloneNode(true).value === 'typed'",
+            "const d = document.getElementById('d'); d.innerHTML = '<textarea>\\nfirst line</textarea>'; \
+             d.firstChild.value === 'first line'",
+            "t.value = null; t.value === ''",
+        ],
+    );
+}
+
+#[test]
+fn a_select_value_is_its_selected_option() {
+    check(
+        "<body><select id=s><option value=a>A<option selected>  B  text </option><optgroup><option value=c>C</optgroup>\
+         </select><select id=e></select><div id=d></div></body>",
+        &[
+            "const s = document.getElementById('s'); s instanceof HTMLSelectElement && s.value === 'B text'",
+            "s.value = 'c'; s.value === 'c'",
+            "s.value = 'nope'; s.value === 'c'",
+            "s.value = 'a'; s.value === 'a'",
+            "document.getElementById('e').value === ''",
+            "const d = document.getElementById('d'); \
+             d.innerHTML = '<select><option value=a>A<option value=b selected>B</select>'; d.firstChild.value === 'b'",
+        ],
+    );
+}

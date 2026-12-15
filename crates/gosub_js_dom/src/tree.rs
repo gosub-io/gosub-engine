@@ -163,6 +163,9 @@ pub trait DomTree {
     fn supported_names(&self, elements: &[NodeId]) -> Vec<(String, NodeId)>;
     /// The ordered token set of element `id`'s attribute `attribute` (DOM 7.1).
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString>;
+    /// The option of `select` the markup and the scripts selected, as the document keeps its
+    /// selectedness (HTML 4.10.7); what the user picked is in the interaction state instead.
+    fn selected_option(&self, select: NodeId) -> Option<NodeId>;
     /// The document's change count: while it stays the same, so does every token list.
     fn changes(&self) -> u64;
     /// The counts of the changes `collection` can see: while they stay the same, so does what
@@ -536,6 +539,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
         token_list::tokens::<C>(self, id, attribute)
+    }
+
+    fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        self.first_selected_option(select)
     }
 
     fn changes(&self) -> u64 {

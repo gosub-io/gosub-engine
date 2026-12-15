@@ -29,7 +29,9 @@ use crate::document::{Document, DocumentFragment};
 use crate::element::{Element, HTMLElement, HTMLIFrameElement, HTMLTemplateElement};
 use crate::event::EventTargetData;
 use crate::html_collection::{HTMLCollection, HTMLCollectionData};
-use crate::html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
+use crate::html_element::{
+    HTMLAnchorElement, HTMLInputElement, HTMLScriptElement, HTMLSelectElement, HTMLTextAreaElement,
+};
 use crate::lend::DocSource;
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
@@ -361,7 +363,9 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
                 Some("iframe") => Html::IFrame,
                 Some("input") => Html::Input,
                 Some("script") => Html::Script,
+                Some("select") => Html::Select,
                 Some("template") => Html::Template,
+                Some("textarea") => Html::TextArea,
                 _ => Html::Other,
             });
             (doc.node_type(id), html)
@@ -381,7 +385,9 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
             Some(Html::IFrame) => s.new_instance::<HTMLIFrameElement>(data),
             Some(Html::Input) => s.new_instance::<HTMLInputElement>(data),
             Some(Html::Script) => s.new_instance::<HTMLScriptElement>(data),
+            Some(Html::Select) => s.new_instance::<HTMLSelectElement>(data),
             Some(Html::Template) => s.new_instance::<HTMLTemplateElement>(data),
+            Some(Html::TextArea) => s.new_instance::<HTMLTextAreaElement>(data),
             Some(Html::Other) => s.new_instance::<HTMLElement>(data),
             None => s.new_instance::<Element>(data),
         },
@@ -406,7 +412,9 @@ enum Html {
     IFrame,
     Input,
     Script,
+    Select,
     Template,
+    TextArea,
     Other,
 }
 
