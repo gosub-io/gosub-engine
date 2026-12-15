@@ -45,11 +45,11 @@
       "values": "system",
       "default": "s:system",
       "restart": true,
-      "description": "Where names go that the local DNS table does not answer. Each mode reads only its own settings: system uses the local table and the cache settings, nothing under remote.",
+      "description": "Where host names are looked up. Each mode reads only its own settings: system reads none of the other DNS settings.",
       "choices": {
         "system": {
           "label": "System",
-          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The remote settings are not used."
+          "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The other DNS settings are not used."
         }
       }
     },
