@@ -3387,10 +3387,12 @@ name = "gosub_dns"
 version = "0.1.0"
 dependencies = [
  "cow-utils",
+ "idna",
  "log",
  "parking_lot",
  "serde",
  "tokio",
+ "url",
 ]
 
 [[package]]

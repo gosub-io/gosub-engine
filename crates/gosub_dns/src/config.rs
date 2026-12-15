@@ -1,7 +1,7 @@
 //! What the resolver is built from: plain data read from the `dns.*` settings, the same on
 //! both sides of the network process link.
 
-use crate::{Name, Purpose, ResolveError, Resolver, Resolving, System};
+use crate::{Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, System};
 use std::sync::Arc;
 
 /// How names are looked up, and what is wrong with the settings it was read from. Plain
@@ -12,7 +12,11 @@ pub struct DnsConfig {
     /// Where names go that nothing on this side answers. With errors it is the default and
     /// means nothing: [`build`] gives a resolver that refuses them all.
     pub mode: Mode,
+    /// Asked before the mode's upstream, in every mode; empty when `dns.local.enabled` is off.
+    pub overrides: OverrideTable,
     errors: Vec<SettingError>,
+    /// Entries left out of the table. They do not stop the rest from working.
+    warnings: Vec<SettingError>,
 }
 
 /// Where names go that the engine does not answer itself (`dns.mode`).
@@ -58,6 +62,12 @@ impl DnsConfig {
                 problem: format!("'{other}' is not a mode this engine has"),
             }),
         }
+        // Every mode answers from the table first.
+        if get("dns.local.enabled") == "true" {
+            let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
+            config.overrides = table;
+            config.warnings = warnings;
+        }
         config
     }
 
@@ -65,13 +75,32 @@ impl DnsConfig {
     pub fn errors(&self) -> &[SettingError] {
         &self.errors
     }
+
+    /// What was left out and why; the configuration works without it.
+    pub fn warnings(&self) -> &[SettingError] {
+        &self.warnings
+    }
 }
 
 /// The resolver `config` describes. With errors it is one that refuses every name it is asked
 /// with [`ResolveError::Misconfigured`]: never [`System`] instead, or a user who chose an
 /// encrypted upstream and mistyped it would resolve in plaintext without knowing. IP literals
-/// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them.
+/// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them,
+/// and so do the overrides, which need no upstream either.
 pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
+    // Here, where the resolver is built, so once and not for every name.
+    for warning in &config.warnings {
+        log::warn!("dns: {warning}");
+    }
+    let upstream = upstream(config);
+    if config.overrides.is_empty() {
+        return upstream;
+    }
+    Arc::new(Overrides::new(config.overrides.clone(), upstream))
+}
+
+/// What the names no override answers go to.
+fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
     if config.errors.is_empty() {
         return match config.mode {
             Mode::System => Arc::new(System),
@@ -83,7 +112,6 @@ pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
         .map(SettingError::to_string)
         .collect::<Vec<_>>()
         .join("; ");
-    // Here, where the resolver is built, so once and not for every name.
     log::error!("dns: the settings cannot be used, names will not resolve: {reason}");
     Arc::new(Misconfigured(reason))
 }
@@ -116,7 +144,11 @@ mod tests {
 
     impl Settings {
         fn new(values: &[(&'static str, &'static str)]) -> Settings {
-            let mut all = HashMap::from([("dns.mode", "system")]);
+            let mut all = HashMap::from([
+                ("dns.mode", "system"),
+                ("dns.local.enabled", "true"),
+                ("dns.local.table", ""),
+            ]);
             all.extend(values.iter().copied());
             Settings {
                 values: all,
@@ -147,7 +179,10 @@ mod tests {
         let settings = Settings::new(&[("dns.remote.doh.url", "htps:/not a url")]);
         let config = settings.config();
         assert!(config.errors().is_empty(), "{:?}", config.errors());
-        assert_eq!(*settings.read.lock(), ["dns.mode"]);
+        assert_eq!(
+            *settings.read.lock(),
+            ["dns.mode", "dns.local.enabled", "dns.local.table"]
+        );
         // Asked past `lookup`, which answers `localhost` without a resolver.
         let Ok(crate::Host::Name(name)) = crate::Host::parse("localhost") else {
             panic!("localhost is a name");
@@ -185,6 +220,50 @@ mod tests {
             let localhost = lookup(&*resolver, "localhost", Purpose::Page).await.unwrap();
             assert_eq!(localhost.source, Source::Localhost);
         }
+    }
+
+    /// The table is read in every mode and answers before the upstream. With errors in the
+    /// settings it still answers: it needs no upstream, so local development keeps working.
+    #[tokio::test]
+    async fn the_overrides_answer_whatever_the_mode() {
+        for mode in ["system", "doh"] {
+            let config = Settings::new(&[
+                ("dns.mode", mode),
+                ("dns.local.table", "a.test=127.0.0.1,b.test=,c.test=1.2.3"),
+            ])
+            .config();
+            let warnings: Vec<String> = config.warnings().iter().map(ToString::to_string).collect();
+            assert_eq!(
+                warnings,
+                ["dns.local.table: 'c.test=1.2.3' is left out: not an IP address"],
+                "{mode}"
+            );
+            let resolver = build(&config);
+            let answer = lookup(&*resolver, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, Source::Override, "{mode}");
+            let blocked = lookup(&*resolver, "b.test", Purpose::Page).await.unwrap_err();
+            assert_eq!(blocked, ResolveError::Blocked, "{mode}");
+        }
+        let config = Settings::new(&[("dns.mode", "doh"), ("dns.local.table", "a.test=127.0.0.1")]).config();
+        let err = lookup(&*build(&config), "other.test", Purpose::Page).await.unwrap_err();
+        assert!(matches!(err, ResolveError::Misconfigured(_)), "{err:?}");
+        // A bad entry is no error: the configuration is still built as asked.
+        assert!(Settings::new(&[("dns.local.table", "junk")])
+            .config()
+            .errors()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_table_is_off_with_dns_local_enabled_off() {
+        let settings = Settings::new(&[
+            ("dns.local.enabled", "false"),
+            ("dns.local.table", "a.test=127.0.0.1,junk"),
+        ]);
+        let config = settings.config();
+        assert!(config.overrides.is_empty());
+        assert!(config.warnings().is_empty());
+        assert_eq!(*settings.read.lock(), ["dns.mode", "dns.local.enabled"]);
     }
 
     #[test]
