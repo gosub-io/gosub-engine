@@ -161,6 +161,34 @@ fn without_areas_storage_throws_security_error() {
 }
 
 #[test]
+fn keys_are_named_properties() {
+    let (local, session) = (Shared::default(), Shared::default());
+    check(
+        Some(areas(&local, &session)),
+        &[
+            "localStorage.prop = 5; localStorage['with space'] = 'x'; true",
+            "localStorage.getItem('prop') === '5' && localStorage.prop === '5' && 'prop' in localStorage",
+            "Object.keys(localStorage).sort().join() === 'prop,with space' && localStorage.length === 2",
+            "delete localStorage.prop && localStorage.getItem('prop') === null && !('prop' in localStorage)",
+            "sessionStorage.s = 1; sessionStorage.getItem('s') === '1' && localStorage.s === undefined",
+        ],
+    );
+    assert_eq!(StorageArea::get_item(&*local.0, "with space"), Some("x".to_owned()));
+}
+
+#[test]
+fn a_key_named_like_a_member_does_not_hide_it() {
+    check(
+        Some(areas(&Shared::default(), &Shared::default())),
+        &[
+            "localStorage.setItem('getItem', 'a'); localStorage.setItem('length', 'b'); true",
+            "typeof localStorage.getItem === 'function' && localStorage.length === 2",
+            "localStorage.getItem('length') === 'b'",
+        ],
+    );
+}
+
+#[test]
 fn storage_is_not_a_constructor() {
     check(
         Some(areas(&Shared::default(), &Shared::default())),

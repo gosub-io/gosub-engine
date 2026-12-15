@@ -330,15 +330,16 @@ impl Node {
     }
 }
 
-/// The cloning steps of `input` (HTML 4.10.5): a copy takes the value and checkedness of its
-/// original, which live in the interaction state, not in the attributes `clone_node` copies.
+/// The cloning steps of `input` and `textarea` (HTML 4.10.5, 4.10.11): a copy takes the value
+/// and checkedness of its original, which live in the interaction state, not in the attributes
+/// `clone_node` copies.
 /// `copy` is a clone of `original`, so their trees have the same shape.
 fn copy_control_state<'s, R: Runtime>(s: &mut R::Scope<'s>, original: NodeId, copy: NodeId) -> JsResult<()> {
     let pairs = read::<R, _>(s, |doc| {
         let mut pairs = Vec::new();
         let mut stack = vec![(original, copy)];
         while let Some((from, to)) = stack.pop() {
-            if doc.is_html_named(from, "input") {
+            if doc.is_html_named(from, "input") || doc.is_html_named(from, "textarea") {
                 pairs.push((from, to));
             }
             stack.extend(doc.children(from).iter().copied().zip(doc.children(to).iter().copied()));

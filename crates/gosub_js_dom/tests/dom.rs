@@ -567,6 +567,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn root(&self) -> NodeId {
         self.inner().root()
     }
+    fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        self.inner().selected_option(select)
+    }
     fn owner_document(&self, id: NodeId) -> NodeId {
         self.inner().owner_document(id)
     }

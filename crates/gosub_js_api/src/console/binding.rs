@@ -16,13 +16,13 @@
 //! [`Inspected`], under the same rule that a part that throws is empty text. `table`'s
 //! `properties` is a `sequence<DOMString>` and throws as WebIDL says.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::fmt;
 
 use gosub_js::{
-    convert, Accessor, Caught, DomString, JsResult, ObjectClass, Root, Runtime, Scope, Thrown, ValueKind,
-    WellKnownSymbol,
+    convert, Accessor, Caught, DomString, Ended, JsResult, ObjectClass, Position, Root, Runtime, Scope, Thrown,
+    ValueKind, WellKnownSymbol,
 };
 use gosub_js_macros::{namespace, Trace};
 
@@ -73,6 +73,70 @@ impl ConsoleObject {
 pub fn report<'s, R: Runtime>(s: &mut R::Scope<'s>, message: &str) {
     if let Some(console) = s.namespace::<ConsoleObject>() {
         console.with(|c| c.error(&[&message], false));
+    }
+}
+
+/// Where [`report_exception`] hands an exception to the page: true when the page handled it
+/// (a listener canceled its `error` event), and nothing is to be printed.
+pub type ReportHook<R> =
+    for<'s> fn(&mut <R as Runtime>::Scope<'s>, <R as Runtime>::Value<'s>, &str, &Position) -> JsResult<bool>;
+
+/// The realm's [`ReportHook`]. Namespace data, never on the global.
+#[derive(Trace)]
+pub struct ReportData<R: Runtime> {
+    #[trace(skip)]
+    hook: Cell<Option<ReportHook<R>>>,
+}
+
+pub struct Reporting;
+
+#[namespace(name = "GosubReporting", data = ReportData<R>)]
+impl Reporting {}
+
+/// From now on [`report_exception`] hands exceptions to `hook`.
+pub fn set_report_hook<'s, R: Runtime>(s: &mut R::Scope<'s>, hook: ReportHook<R>) -> JsResult<()> {
+    if s.namespace::<Reporting>().is_none() {
+        s.new_namespace::<Reporting>(ReportData { hook: Cell::new(None) })?;
+    }
+    if let Some(data) = s.namespace::<Reporting>() {
+        data.hook.set(Some(hook));
+    }
+    Ok(())
+}
+
+/// HTML 8.1.4.6, "report an exception": `value`, thrown where `position` says and shown as
+/// `message`, goes to the page (its `error` event, once a DOM set a [`ReportHook`]), and is
+/// printed as [`report`] does unless the page handled it. Only a termination is an error.
+pub fn report_exception<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    message: &str,
+    position: &Position,
+) -> Result<(), Ended> {
+    if !exception_to_page::<R>(s, value, message, position)? {
+        report::<R>(s, message);
+    }
+    Ok(())
+}
+
+/// The page's half of [`report_exception`], for a caller that prints the exception itself:
+/// true when the page handled it. What the hook throws is printed.
+pub fn exception_to_page<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    value: R::Value<'s>,
+    message: &str,
+    position: &Position,
+) -> Result<bool, Ended> {
+    let Some(hook) = s.namespace::<Reporting>().and_then(|data| data.hook.get()) else {
+        return Ok(false);
+    };
+    match s.try_catch(|s| hook(s, value, message, position)) {
+        Ok(handled) => Ok(handled),
+        Err(Caught::Terminated(ended)) => Err(ended),
+        Err(Caught::Exception { message, .. }) => {
+            report::<R>(s, &message);
+            Ok(false)
+        }
     }
 }
 

@@ -11,6 +11,7 @@
 //! as long as any node of its tree can be reached: in the document, for the realm's life. A
 //! detached tree nothing reaches any more is freed from the document.
 
+mod activation;
 mod dataset;
 mod document;
 mod element;
@@ -23,6 +24,7 @@ mod node;
 mod node_list;
 mod parent_node;
 mod realm;
+mod report;
 mod script;
 mod selection;
 mod style;
@@ -42,11 +44,14 @@ pub use event::{
     MouseEventData, MouseInit,
 };
 pub use html_collection::{HTMLCollection, HTMLCollectionData};
-pub use html_element::{HTMLAnchorElement, HTMLInputElement, HTMLScriptElement};
+pub use html_element::{
+    HTMLAnchorElement, HTMLInputElement, HTMLScriptElement, HTMLSelectElement, HTMLTextAreaElement,
+};
 pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
 pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use selection::Selection;
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
@@ -54,7 +59,7 @@ pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 pub use ui_event::{
     fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
-    PopStateEvent, PopStateEventData,
+    PopStateEvent, PopStateEventData, SubmitEvent, SubmitEventData,
 };
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
@@ -115,6 +120,9 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, FocusEvent>(s, global)?;
     interface::<R, HashChangeEvent>(s, global)?;
     interface::<R, PopStateEvent>(s, global)?;
+    interface::<R, SubmitEvent>(s, global)?;
+    interface::<R, ErrorEvent>(s, global)?;
+    interface::<R, PromiseRejectionEvent>(s, global)?;
     interface::<R, Node>(s, global)?;
     interface::<R, CharacterData>(s, global)?;
     interface::<R, Text>(s, global)?;
@@ -126,6 +134,8 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, HTMLIFrameElement>(s, global)?;
     interface::<R, HTMLAnchorElement>(s, global)?;
     interface::<R, HTMLInputElement>(s, global)?;
+    interface::<R, HTMLSelectElement>(s, global)?;
+    interface::<R, HTMLTextAreaElement>(s, global)?;
     interface::<R, HTMLScriptElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
@@ -150,6 +160,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     event::install_window::<R>(s, global)?;
     selection::install_window::<R>(s, global)?;
     event::install_handlers::<R>(s)?;
+    report::install::<R>(s, global)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }

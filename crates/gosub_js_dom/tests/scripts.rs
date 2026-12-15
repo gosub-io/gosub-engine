@@ -185,6 +185,25 @@ fn a_script_of_another_type_does_not_run() {
     );
 }
 
+/// `type` reflects its attribute, so a script that sets it is not run as JavaScript; a
+/// `nomodule` script runs, as modules do not; `async` is true for a script a script made
+/// until set.
+#[test]
+fn type_nomodule_and_async_of_a_script_made_by_script() {
+    check(
+        PAGE,
+        &[
+            MAKE,
+            "globalThis.ran = 0; const t = make('ran++'); t.type = 'text/template'; \
+             document.body.appendChild(t); ran === 0 && t.getAttribute('type') === 'text/template'",
+            "const n = make('ran++'); n.setAttribute('nomodule', ''); document.body.appendChild(n); ran === 1",
+            "const a = document.createElement('script'); a.async === true && a.type === ''",
+            "a.async = false; a.async === false && !a.hasAttribute('async')",
+            "a.async = true; a.async && a.getAttribute('async') === ''",
+        ],
+    );
+}
+
 #[test]
 fn an_empty_script_starts_when_it_is_inserted_with_text() {
     check(

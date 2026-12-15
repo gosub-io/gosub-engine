@@ -3,6 +3,7 @@ mod parser;
 pub use parser::read_document_source;
 
 pub use parser::parse_main_document_stream;
+pub(crate) use parser::policy_token;
 pub use parser::{
     document_referrer_policy, header_referrer_policy, DocumentError, DocumentParse, HtmlParseConfig, PageFetcher,
     ResourceHint, ScriptHostSource,

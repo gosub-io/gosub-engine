@@ -5,13 +5,13 @@ use std::rc::Rc;
 
 use gosub_js::{
     Accessor, Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position,
-    PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, ValueKind, Weak,
+    PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, Uncaught, ValueKind, Weak,
     WellKnownSymbol,
 };
 use v8::Local;
 
 use crate::js::gc::{V8RootSlot, V8WeakSlot};
-use crate::js::realm::{broken, RealmState};
+use crate::js::realm::{broken, Pending, RealmState};
 use crate::js::{class, native, V8};
 
 /// The code units of `string`.
@@ -938,6 +938,28 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         }
     }
 
+    fn take_uncaught(&mut self) -> Vec<Uncaught<'s, V8>> {
+        let pending = std::mem::take(&mut *self.state().uncaught.borrow_mut());
+        pending
+            .into_iter()
+            .map(|pending| match pending {
+                Pending::Exception {
+                    value,
+                    message,
+                    position,
+                } => Uncaught::Exception {
+                    value: Local::new(&self.0, value),
+                    message,
+                    position,
+                },
+                Pending::Rejection { promise, reason } => Uncaught::Rejection {
+                    promise: Local::new(&self.0, promise),
+                    reason: Local::new(&self.0, reason),
+                },
+            })
+            .collect()
+    }
+
     fn new_promise(&mut self) -> JsResult<Local<'s, v8::PromiseResolver>> {
         self.settle();
         let resolver = v8::PromiseResolver::new(&self.0);
@@ -964,17 +986,22 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
 /// The message and position of what `tc` caught. Runs no JS: V8 made the message when the
 /// exception was thrown.
 fn caught(tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> (String, Position) {
-    let Some(message) = tc.message() else {
-        return ("Uncaught exception".to_owned(), Position::default());
-    };
-    let text = message.get(tc).to_rust_string_lossy(tc);
+    match tc.message() {
+        Some(message) => message_text(tc, message),
+        None => ("Uncaught exception".to_owned(), Position::default()),
+    }
+}
+
+/// The text of `message` and where it was thrown. Runs no JS.
+pub(crate) fn message_text(scope: &v8::PinScope<'_, '_>, message: Local<'_, v8::Message>) -> (String, Position) {
+    let text = message.get(scope).to_rust_string_lossy(scope);
     let url = message
-        .get_script_resource_name(tc)
+        .get_script_resource_name(scope)
         .filter(|name| name.is_string())
-        .map(|name| name.to_rust_string_lossy(tc));
+        .map(|name| name.to_rust_string_lossy(scope));
     // an exception thrown outside any script has no line
     let line = message
-        .get_line_number(tc)
+        .get_line_number(scope)
         .and_then(|line| u32::try_from(line).ok())
         .filter(|&line| line > 0);
     // V8 counts columns from 0

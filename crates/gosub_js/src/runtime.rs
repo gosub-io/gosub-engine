@@ -32,7 +32,7 @@ use std::pin::Pin;
 
 use crate::class::Class;
 use crate::control::{ProcessOptions, RealmOptions, ScriptOrigin, Terminator};
-use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown};
+use crate::error::{Caught, Ended, ErrorKind, InitError, JsResult, Thrown, Uncaught};
 use crate::gc::{ResolverRoot, Root, Traced, Tracer, Weak};
 use crate::namespace::Namespace;
 use crate::native::{NativeFn, RawArgs};
@@ -519,6 +519,15 @@ pub trait Scope<'s, R: Runtime> {
     /// microtask checkpoint. An exception in a job does not stop the others; termination
     /// does, and is returned.
     fn run_jobs(&mut self) -> Result<(), Ended>;
+    /// What no script caught since the last call: exceptions jobs threw, and promises that
+    /// were rejected without a handler and have none yet, oldest first. A promise that got
+    /// a handler before this call is not in it.
+    ///
+    /// Engines: V8 a message listener and the promise reject callback. One that keeps none
+    /// gives nothing, and the host reports nothing.
+    fn take_uncaught(&mut self) -> Vec<Uncaught<'s, R>> {
+        Vec::new()
+    }
     /// A new pending promise and what settles it.
     fn new_promise(&mut self) -> JsResult<R::Resolver<'s>>;
     fn promise(&mut self, resolver: R::Resolver<'s>) -> R::Promise<'s>;

@@ -284,6 +284,13 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn stylesheets(&self) -> &[<C::CssSystem as CssSystem>::Stylesheet];
     fn add_stylesheet(&mut self, sheet: <C::CssSystem as CssSystem>::Stylesheet);
 
+    /// Adds the sheet of `<style>` element `element`, so that a script that changes or
+    /// removes the element later changes the sheet with it.
+    fn add_style_element_stylesheet(&mut self, element: NodeId, sheet: <C::CssSystem as CssSystem>::Stylesheet) {
+        let _ = element;
+        self.add_stylesheet(sheet);
+    }
+
     /// Note that the document links a stylesheet it does not have the bytes for.
     ///
     /// The parser records the link and moves on; whoever drives the parse fetches the sheet

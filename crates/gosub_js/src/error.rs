@@ -52,6 +52,24 @@ pub enum Caught<'s, R: Runtime> {
     Terminated(Ended),
 }
 
+/// What no script caught, kept by the engine until the host asks
+/// ([`Scope::take_uncaught`](crate::Scope::take_uncaught)): the host reports it to the page
+/// (HTML 8.1.4.6, "report an exception", and 8.1.7.3, "notify about rejected promises").
+pub enum Uncaught<'s, R: Runtime> {
+    /// A job threw (`queueMicrotask`).
+    Exception {
+        value: R::Value<'s>,
+        /// As in [`Caught::Exception`].
+        message: String,
+        position: Position,
+    },
+    /// A promise was rejected and still had no handler when the host asked.
+    Rejection {
+        promise: R::Promise<'s>,
+        reason: R::Value<'s>,
+    },
+}
+
 /// A caught termination passed on: the engine still has it pending, so the `Thrown` carries
 /// nothing, as for an exception.
 impl From<Ended> for Thrown {

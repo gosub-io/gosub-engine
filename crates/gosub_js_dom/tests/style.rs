@@ -211,3 +211,93 @@ fn an_important_declaration_wins_over_a_later_plain_one() {
         ],
     );
 }
+
+/// The rule count of each of the document's sheets, in cascade order, after each script.
+fn sheets_after(html: &str, scripts: &[&str]) -> Vec<Vec<usize>> {
+    V8::init(&ProcessOptions {
+        jitless: true,
+        single_threaded: true,
+        flags: Vec::new(),
+    });
+    let mut realm = match <V8 as Runtime>::Realm::new(&RealmOptions::default()) {
+        Ok(realm) => realm,
+        Err(err) => panic!("no realm: {err}"),
+    };
+    let mut stream = ByteStream::from_str(html, Encoding::UTF8);
+    let mut parsed = DocumentBuilderImpl::new_document::<Config>(None);
+    if let Err(e) = Html5Parser::<Config>::parse_document(&mut stream, &mut parsed, None) {
+        panic!("parse failed: {e}");
+    }
+    let doc = Rc::new(RefCell::new(parsed));
+    let origin = ScriptOrigin {
+        url: "test.js".to_owned(),
+        ..Default::default()
+    };
+    let counts = |doc: &Rc<RefCell<DocumentImpl<Config>>>| -> Vec<usize> {
+        doc.borrow().stylesheets.iter().map(|sheet| sheet.rules.len()).collect()
+    };
+    let mut seen = vec![counts(&doc)];
+    let handle: DocHandle = Rc::clone(&doc) as DocHandle;
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        for script in scripts {
+            match s.try_catch(|s| s.evaluate(script, &origin)) {
+                Ok(value) => assert!(s.to_boolean(value), "{script}"),
+                Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+                Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+            }
+            seen.push(counts(&doc));
+        }
+    });
+    seen
+}
+
+/// HTML 4.2.6: a `<style>` a script adds, changes or removes changes the document's sheets,
+/// in the tree order of their elements.
+#[test]
+fn a_style_element_a_script_changes_changes_the_sheets() {
+    let seen = sheets_after(
+        "<head><style id=a>a{}</style><style id=c>a{} b{} c{}</style></head><body></body>",
+        &[
+            // between the two: its sheet goes between theirs
+            "const b = document.createElement('style'); b.textContent = 'a{} b{}'; \
+             document.head.insertBefore(b, document.getElementById('c')); true",
+            "b.textContent = 'a{} b{} c{} d{}'; true",
+            "b.firstChild.data = 'x{}'; true",
+            "b.appendChild(document.createTextNode('y{}')); true",
+            "document.getElementById('a').remove(); true",
+            "document.body.innerHTML = '<p>x</p><style>q{} r{} s{} t{} u{}</style>'; true",
+            "document.body.textContent = ''; true",
+            // a style made but not inserted styles nothing
+            "const d = document.createElement('style'); d.textContent = 'z{}'; true",
+        ],
+    );
+    assert_eq!(
+        seen,
+        [
+            vec![1, 3],
+            vec![1, 2, 3],
+            vec![1, 4, 3],
+            vec![1, 1, 3],
+            vec![1, 2, 3],
+            vec![2, 3],
+            vec![2, 3, 5],
+            vec![2, 3],
+            vec![2, 3],
+        ]
+    );
+}
+
+#[test]
+fn the_hidden_attribute_reflects() {
+    check(
+        "<body><p id=p hidden>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.hidden === true",
+            "p.hidden = false; !p.hasAttribute('hidden') && p.hidden === false",
+            "p.hidden = true; p.getAttribute('hidden') === ''",
+        ],
+    );
+}

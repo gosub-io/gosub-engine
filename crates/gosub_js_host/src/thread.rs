@@ -682,6 +682,28 @@ impl ScriptHost for ParseHost {
         }
     }
 
+    /// Runs the listeners as a script of the parse, as [`Self::document_readiness`] does.
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        let mut kept = self.host.borrow_mut();
+        let Ok(host) = kept.get(&self.shared) else {
+            return Ok(true);
+        };
+        let running = Running {
+            id: self.shared.next_id(),
+            since: Instant::now(),
+            by_parse: true,
+            by_task: false,
+        };
+        let result = self
+            .shared
+            .running(host.as_mut(), running, |host| host.dispatch_event(event, lent));
+        kept.end_if_out_of_memory();
+        if let Err(e) = &result {
+            (self.on_error)(e);
+        }
+        result
+    }
+
     fn fetch_scripts_with(&mut self, fetch: gosub_interface::script::ScriptFetch) {
         if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
             host.fetch_scripts_with(fetch);
@@ -1244,6 +1266,22 @@ mod tests {
             host.document_readiness(DocumentReadiness::Complete, Lent::default());
         })
         .await;
+        ended_for_good(&source.thread, &dropped).await;
+    }
+
+    /// A script's `load` or `error` listener, which the parse fires.
+    #[tokio::test]
+    async fn a_listener_of_the_parse_that_reaches_the_heap_limit_ends_the_pages_scripts_for_good() {
+        use gosub_interface::script::{EventDetail, EventTarget};
+
+        let (thread, dropped) = hog_thread();
+        let (source, _) = document_scripts(thread, LONG);
+        let fired = parse_with(&source, |host| {
+            let event = DomEvent::new(EventTarget::Window, "load", false, false, EventDetail::Plain);
+            host.dispatch_event(&event, Lent::default())
+        })
+        .await;
+        assert_eq!(fired.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
         ended_for_good(&source.thread, &dropped).await;
     }
 

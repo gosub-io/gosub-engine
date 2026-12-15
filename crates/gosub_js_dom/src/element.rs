@@ -7,8 +7,7 @@ use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
-use crate::event::{fire, fire_mouse, FireAt, MouseInit};
-use crate::html_element::{checkedness, radio_group, set_checkedness};
+use crate::event::{fire_mouse, MouseInit};
 use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::parent_node;
 use crate::realm::{self, change, class_list, read, read_matching, throw_dom_error, wrap, wrap_opt, write};
@@ -119,7 +118,8 @@ impl Element {
         qualified_name: DomString,
         value: DomString,
     ) -> JsResult<()> {
-        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))
+        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))?;
+        crate::event::handler_attribute_set::<R>(s, this.id(), &qualified_name)
     }
 
     #[operation]
@@ -399,21 +399,25 @@ impl HTMLElement {
         realm::dataset::<R>(s, this.id())
     }
 
+    /// Reflects the `hidden` attribute, as a boolean: `until-found` is not told apart.
+    #[attribute]
+    fn hidden<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        read::<R, _>(s, |doc| {
+            doc.get_attribute(this.id(), &DomString::from("hidden")).is_some()
+        })
+    }
+
+    fn set_hidden<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
+        let name = DomString::from("hidden");
+        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &name, Some(value)).map(|_| ()))
+    }
+
     /// HTML 6.4.4, `click()`: a `click` that is not trusted, unless one of this element's is
-    /// running or it is a disabled form control. A checkbox is toggled and a radio button
-    /// checked before it, and set back when the click is canceled; when it is not, `input` and
-    /// `change` follow for a connected one. Following a link is not done yet.
+    /// running or it is a disabled form control; what it activates is
+    /// [`crate::activation`]'s.
     #[operation]
     fn click<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
-        let id = this.id();
-        let dom = realm::dom::<R>(s)?;
-        if dom.clicking.borrow().contains(&id) || read::<R, _>(s, |doc| disabled_control(doc, id))? {
-            return Ok(());
-        }
-        dom.clicking.borrow_mut().push(id);
-        let result = click_now::<R>(s, id);
-        dom.clicking.borrow_mut().retain(|clicking| *clicking != id);
-        result
+        click_element::<R>(s, this.id())
     }
 
     /// HTMLOrSVGElement's `focus(options)`; `preventScroll` changes nothing, as focus does not
@@ -442,66 +446,19 @@ fn disabled_control(doc: &dyn DomTree, id: NodeId) -> bool {
         && doc.get_attribute(id, &DomString::from("disabled")).is_some()
 }
 
-/// Whether `id` is an `input` of type `checkbox` (`Some(false)`) or `radio` (`Some(true)`).
-fn checkable(doc: &dyn DomTree, id: NodeId) -> Option<bool> {
-    if !doc.is_html_named(id, "input") {
-        return None;
+/// HTML's `click()` steps (6.4.4): a click fired at `id` as a script fires it, with what it
+/// activates (see [`crate::activation`]). Not for a disabled control, nor for one whose
+/// click is running already.
+pub(crate) fn click_element<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
+    let dom = realm::dom::<R>(s)?;
+    if dom.clicking.borrow().contains(&id) || read::<R, _>(s, |doc| disabled_control(doc, id))? {
+        return Ok(());
     }
-    let kind = doc
-        .get_attribute(id, &DomString::from("type"))
-        .and_then(DomString::as_str)?;
-    if kind.eq_ignore_ascii_case("checkbox") {
-        Some(false)
-    } else if kind.eq_ignore_ascii_case("radio") {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-fn click_now<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
-    let (radio, group) = read::<R, _>(s, |doc| {
-        let radio = checkable(doc, id);
-        let group = match radio {
-            Some(true) => radio_group(doc, id),
-            _ => Vec::new(),
-        };
-        (radio, group)
-    })?;
-    // what a canceled click sets back: the checkedness of the control and of its group
-    let mut before = Vec::new();
-    let was = match radio {
-        Some(radio) => {
-            let was = checkedness::<R>(s, id)?;
-            before = realm::change_interaction::<R, _>(s, |state| {
-                std::iter::once(id)
-                    .chain(group)
-                    .map(|node| (node, state.checked.get(&node).copied()))
-                    .collect::<Vec<_>>()
-            })?;
-            set_checkedness::<R>(s, id, radio || !was)?;
-            Some(was)
-        }
-        None => None,
-    };
-    let init = MouseInit {
-        detail: 1,
-        ..MouseInit::default()
-    };
-    let not_canceled = fire_mouse::<R>(s, id, "click", init, false)?;
-    if let Some(was) = was {
-        if !not_canceled {
-            realm::change_interaction::<R, _>(s, |state| {
-                for (node, checked) in before {
-                    state.set_checked(node, checked);
-                }
-            })?;
-        } else if checkedness::<R>(s, id)? != was && read::<R, _>(s, |doc| doc.is_connected(id))? {
-            fire::<R>(s, FireAt::Node(id), "input", true)?;
-            fire::<R>(s, FireAt::Node(id), "change", true)?;
-        }
-    }
-    Ok(())
+    dom.clicking.borrow_mut().push(id);
+    // HTML's synthetic pointer event leaves `detail` 0, as Chrome does
+    let result = fire_mouse::<R>(s, id, "click", MouseInit::default(), false);
+    dom.clicking.borrow_mut().retain(|clicking| *clicking != id);
+    result.map(|_| ())
 }
 
 pub struct HTMLIFrameElement;

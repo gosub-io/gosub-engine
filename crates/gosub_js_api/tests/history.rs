@@ -35,7 +35,9 @@ fn origin() -> ScriptOrigin {
 /// What a navigation asks for, as text.
 fn said(navigation: &Navigation) -> String {
     match navigation {
-        Navigation::Fragment(url) => format!("fragment {}", url.href()),
+        Navigation::Fragment { url, push } => format!("fragment {} {push:?}", url.href()),
+        Navigation::Navigate { url, replace, .. } => format!("navigate {} {replace}", url.href()),
+        Navigation::Submit { form, submitter } => format!("submit {form:?} {submitter:?}"),
         Navigation::Push { url, state } => format!("push {} {state}", url.href()),
         Navigation::Replace { url, state } => format!("replace {} {state}", url.href()),
         Navigation::Traverse(delta) => format!("traverse {delta}"),
@@ -222,4 +224,134 @@ fn a_null_or_missing_url_keeps_the_documents_url() {
             format!("replace {page} 3"),
         ]
     );
+}
+
+/// HTML 2.7.5: the state is a structured clone, taken when it is pushed.
+#[test]
+fn a_state_is_a_structured_clone() {
+    check(
+        PAGE,
+        &[
+            "globalThis.given = { list: [1, { deep: true }], when: new Date(5), map: new Map([['k', 1]]) }; \
+             given.self = given; history.pushState(given, ''); true",
+            "history.state !== given && history.state === history.state",
+            "given.list.push(2); history.state.list.length === 2 && history.state.list[1].deep",
+            "history.state.self === history.state && history.state.when instanceof Date",
+            "history.state.when.getTime() === 5 && history.state.map.get('k') === 1",
+            "history.replaceState('text', ''); history.state === 'text'",
+        ],
+    );
+}
+
+#[test]
+fn a_state_that_cannot_be_cloned_throws_data_clone_error() {
+    let throws = |state: &str| {
+        format!(
+            "(() => {{ try {{ history.pushState({state}, ''); return false; }} \
+             catch (e) {{ return e instanceof DOMException && e.name === 'DataCloneError'; }} }})()"
+        )
+    };
+    let asked = check(
+        PAGE,
+        &[
+            &throws("() => 1"),
+            &throws("{ f: function () {} }"),
+            &throws("Symbol('s')"),
+            &throws("[location]"),
+            &throws("{ w: globalThis }"),
+            "history.length === 1 && history.state === null",
+        ],
+    );
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// The realm counts the document's entries as the host keeps them: a push after going back
+/// drops the entries after the current one, and past 50 the oldest goes.
+#[test]
+fn the_length_follows_traversals_and_the_cap() {
+    check_then(
+        PAGE,
+        &["history.pushState({ n: 1 }, '', '?1'); history.pushState({ n: 2 }, '', '?2'); history.length === 3"],
+        |s| {
+            let run = |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s
+                .try_catch(|s| s.evaluate(script, &origin()))
+            {
+                Ok(value) => s.to_string(value).unwrap_or_default(),
+                Err(_) => panic!("{script} threw"),
+            };
+            // back to ?1, as the host does it
+            if s.try_catch(|s| history::restore::<V8>(s, Some(0))).is_err() {
+                panic!("restore threw");
+            }
+            assert_eq!(run(s, "history.length + ' ' + history.state.n"), "3 1");
+            assert_eq!(run(s, "history.pushState({ n: 3 }, ''); history.length"), "3");
+            assert_eq!(
+                run(
+                    s,
+                    "for (let i = 0; i < 80; i++) history.pushState({ i }, ''); history.length + ' ' + history.state.i"
+                ),
+                "50 79"
+            );
+            // the oldest kept is the 50th last push
+            if s.try_catch(|s| history::restore::<V8>(s, Some(3 + 30))).is_err() {
+                panic!("restore threw");
+            }
+            assert_eq!(run(s, "history.length + ' ' + history.state.i"), "50 30");
+        },
+    );
+}
+
+/// `href`, `assign`, `replace` and `reload` ask the host to navigate; to a fragment of the
+/// document the realm moves itself, with a new entry.
+#[test]
+fn location_navigates_through_the_host() {
+    let asked = check(
+        PAGE,
+        &[
+            "location.href = 'other.html'; location.href === 'https://example.com/dir/page.html?a=1#top'",
+            "location.assign('/root?x'); location.replace('https://other.example/'); location.reload(); true",
+            "(() => { try { location.assign('http://['); return false } \
+             catch (e) { return e instanceof DOMException && e.name === 'SyntaxError' } })()",
+            "location.href = 'javascript:void 0'; true",
+            // the page's own URL replaces
+            "location.href = location.href; true",
+            "location.href = '#next'; location.hash === '#next' && history.length === 2",
+            "location.hash = 'last'; location.replace('#quiet'); history.length === 3 && location.hash === '#quiet'",
+            "location.href = '?a=1#top'; true",
+        ],
+    );
+    assert_eq!(
+        asked,
+        [
+            "navigate https://example.com/dir/other.html false",
+            "navigate https://example.com/root?x false",
+            "navigate https://other.example/ true",
+            "traverse 0",
+            "fragment https://example.com/dir/page.html?a=1#top None",
+            "fragment https://example.com/dir/page.html?a=1#next Some(0)",
+            "fragment https://example.com/dir/page.html?a=1#last Some(1)",
+            "fragment https://example.com/dir/page.html?a=1#quiet None",
+            "fragment https://example.com/dir/page.html?a=1#top Some(2)",
+        ]
+    );
+}
+
+/// An entry the host made after the current one (a fragment the user followed) comes with a
+/// key the realm does not know: it counts it, and finds it again on the way back.
+#[test]
+fn an_entry_the_host_made_is_counted() {
+    check_then(PAGE, &["history.length === 1"], |s| {
+        let length = |s: &mut <V8 as Runtime>::Scope<'_>, key| {
+            if s.try_catch(|s| history::restore::<V8>(s, key)).is_err() {
+                panic!("restore threw");
+            }
+            match s.try_catch(|s| s.evaluate("history.length + ' ' + history.state", &origin())) {
+                Ok(value) => s.to_string(value).unwrap_or_default(),
+                Err(_) => panic!("read threw"),
+            }
+        };
+        assert_eq!(length(s, Some(1 << 63)), "2 null");
+        assert_eq!(length(s, None), "2 null");
+        assert_eq!(length(s, Some(1 << 63)), "2 null");
+    });
 }

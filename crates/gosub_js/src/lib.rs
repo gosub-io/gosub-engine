@@ -39,7 +39,7 @@ pub use class::{
 };
 pub use control::{ProcessOptions, RealmOptions, ScriptKind, ScriptOrigin, Terminator};
 pub use convert::{FromJs, IntoJs};
-pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown};
+pub use error::{Caught, Ended, ErrorKind, InitError, JsResult, Position, Thrown, Uncaught};
 pub use fast::{FastPath, FastType};
 pub use gc::{ResolverRoot, Root, Trace, Traced, TracedList, TracedMap, Tracer, Weak};
 pub use gosub_shared::dom_string::DomString;

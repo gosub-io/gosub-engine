@@ -2,8 +2,8 @@
 //!
 //! The window's listeners are the realm's ([`DomData`](crate::DomData)): `addEventListener`,
 //! `removeEventListener` and `dispatchEvent` are functions on the global, which is not an
-//! `EventTarget` instance yet. An exception a listener throws is reported on the console
-//! and the dispatch goes on; no `error` event is fired.
+//! `EventTarget` instance yet. An exception a listener throws is reported (an `error` event
+//! at the window, see [`crate::report`]) and the dispatch goes on.
 //!
 //! Not here yet: `window.event` and the current event of 2.3, `document.createEvent` (and
 //! with it an event that is not initialized), `AbortSignal` for a listener's `signal`.
@@ -23,6 +23,7 @@ use gosub_js_macros::{interface, Trace};
 
 use gosub_shared::node::NodeId;
 
+use crate::activation;
 use crate::node::Node;
 use crate::realm::{dom, read, wrap};
 
@@ -96,6 +97,29 @@ impl<R: Runtime> EventTargetData<R> {
             passive: options.passive.unwrap_or(false),
             removed: Cell::new(false),
         }));
+    }
+
+    /// The listener of an event handler (HTML 8.1.8.1), at the end of the list, or at the
+    /// front for one the markup set: its content attribute was there before any script could
+    /// add a listener.
+    fn add_handler<'s>(&self, s: &mut R::Scope<'s>, kind: DomString, callback: R::Object<'s>, first: bool) {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.callbacks.insert(s, id, callback.into());
+        let listener = Rc::new(Listener {
+            id,
+            kind,
+            capture: false,
+            once: false,
+            passive: false,
+            removed: Cell::new(false),
+        });
+        let mut listeners = self.listeners.borrow_mut();
+        if first {
+            listeners.insert(0, listener);
+        } else {
+            listeners.push(listener);
+        }
     }
 
     /// DOM's "remove an event listener".
@@ -847,6 +871,17 @@ pub(crate) fn dispatch<'s, R: Runtime>(
         return Err(dom_exception::throw::<R>(s, ErrorName::InvalidStateError, &message));
     }
 
+    // a click a script fires activates what it reaches; the engine carries out the user's
+    let activation = match s.unwrap::<Node>(target).map(|node| node.id()) {
+        Some(id)
+            if !data.trusted.get()
+                && data.kind.borrow().as_str() == Some("click")
+                && s.unwrap::<MouseEvent>(event).is_some() =>
+        {
+            activation::before::<R>(s, id, data.bubbles.get())?
+        }
+        _ => None,
+    };
     data.dispatching.set(true);
     let result = run::<R>(s, target, event, data);
     data.phase.set(Event::NONE);
@@ -857,7 +892,11 @@ pub(crate) fn dispatch<'s, R: Runtime>(
     data.dispatching.set(false);
     data.stop_propagation.set(false);
     data.stop_immediate_propagation.set(false);
-    result.map(|()| !data.canceled.get())
+    result?;
+    if let Some(activation) = activation {
+        activation::after::<R>(s, activation, data.canceled.get())?;
+    }
+    Ok(!data.canceled.get())
 }
 
 fn run<'s, R: Runtime>(
@@ -871,6 +910,9 @@ fn run<'s, R: Runtime>(
     s.store(data.target.as_ref(), Some(target.into()));
     for stop in &path {
         data.path.push(s, stop.object.into());
+    }
+    for stop in &path {
+        markup_handler::<R>(s, stop.object, &kind)?;
     }
 
     for (index, stop) in path.iter().enumerate().rev() {
@@ -933,7 +975,11 @@ fn invoke<'s, R: Runtime>(
         data.in_passive_listener.set(false);
         match result {
             Ok(()) => {}
-            Err(Caught::Exception { message, .. }) => console::report::<R>(s, &message),
+            Err(Caught::Exception {
+                value,
+                message,
+                position,
+            }) => console::report_exception::<R>(s, value, &message, &position)?,
             Err(Caught::Terminated(ended)) => return Err(ended.into()),
         }
         if data.stop_immediate_propagation.get() {
@@ -1014,47 +1060,128 @@ pub(crate) fn install_window<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Ob
     Ok(())
 }
 
-/// Puts the event handler IDL attributes (HTML 8.1.8.1) on `HTMLElement` and `Document`
-/// instances and on the window: `onclick` and the like. A handler is a listener added at its
-/// first set, which calls what the attribute holds then; one that returns false cancels the
-/// event. Defined by a script: an attribute per event and target is a lot of members for what
-/// is one accessor pair. The `onclick="..."` content attributes are not compiled.
+/// Puts the event handlers (HTML 8.1.8) on `HTMLElement` and `Document` instances and on the
+/// window: the IDL attributes (`onclick` and the like) and their content attributes
+/// (`<button onclick="...">`). A handler is a listener added the first time it is set, which
+/// calls what it holds then; one that returns false cancels the event. A content attribute's
+/// handler is compiled when it is first called or read, with the document, the form and the
+/// element in its scope; one the markup set is added before every listener, the first time an
+/// event for it is dispatched ([`markup_handler`]), and one `setAttribute` sets when it is set.
+/// The `body` element's handlers for the window's events are the window's. Defined by a
+/// script: an attribute per event and target is a lot of members for what is one accessor pair.
 pub(crate) fn install_handlers<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
-    const HANDLERS: &str = "(function (targets, windowOnly) {
+    const HANDLERS: &str = "(function (targets, windowOnly, addHandler) {
         const kept = new WeakMap();
+        const compileFunction = Function;
+        const getAttribute = Element.prototype.getAttribute;
+        const ErrorEventInterface = ErrorEvent;
+        const closest = Element.prototype.closest;
         const common = ['abort', 'blur', 'change', 'click', 'contextmenu', 'dblclick', 'error',
             'focus', 'input', 'keydown', 'keypress', 'keyup', 'load', 'mousedown', 'mouseenter',
             'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'reset', 'resize',
             'scroll', 'select', 'submit', 'wheel'];
+        const known = new Set(common.concat(windowOnly));
+        const bodyToWindow = new Set(['blur', 'error', 'focus', 'load', 'resize', 'scroll'].concat(windowOnly));
+        function isBody(target) {
+            return target !== globalThis && target.ownerDocument && target === target.ownerDocument.body;
+        }
+        // where a handler set on `target` lives: the body's window handlers are the window's
+        function owner(target, type) {
+            return isBody(target) && bodyToWindow.has(type) ? globalThis : target;
+        }
+        // the element whose content attribute holds `target`'s handler: the window's are the
+        // body's, for the types the body gives the window
+        function holder(target, type) {
+            if (target !== globalThis) { return target.nodeType === 1 ? target : null; }
+            if (!bodyToWindow.has(type)) { return null; }
+            return typeof document === 'object' && document.body ? document.body : null;
+        }
+        function handlers(target) {
+            let found = kept.get(target);
+            if (!found) { found = Object.create(null); kept.set(target, found); }
+            return found;
+        }
+        // HTML 8.1.8.1, 'getting the current value of the event handler' for a content attribute
+        function compiled(target, type, entry) {
+            const element = holder(target, type);
+            const source = element ? getAttribute.call(element, 'on' + type) : null;
+            if (source === null) { return null; }
+            if (entry.compiled && entry.compiled.source === source) { return entry.compiled.handler; }
+            const form = closest.call(element, 'form');
+            const params = target === globalThis && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
+            let handler = null;
+            try {
+                handler = compileFunction('gosubDocument', 'gosubForm', 'gosubElement',
+                    'with (gosubDocument) with (gosubForm || {}) with (gosubElement) return function on' + type
+                    + '(' + params + ') {\\n'
+                    + source + '\\n};')(element.ownerDocument, form, element);
+            } finally {
+                entry.compiled = { source: source, handler: handler };
+            }
+            return handler;
+        }
+        function current(target, type, entry) {
+            return entry.fromAttribute ? compiled(target, type, entry) : entry.handler;
+        }
+        function listener(target, type, entry) {
+            return function (event) {
+                const call = current(target, type, entry);
+                if (typeof call !== 'function') { return; }
+                // the window's onerror gets the error's parts, and true from it cancels
+                if (target === globalThis && type === 'error' && event instanceof ErrorEventInterface) {
+                    const result = call.call(this, event.message, event.filename, event.lineno, event.colno, event.error);
+                    if (result === true) { event.preventDefault(); }
+                    return;
+                }
+                if (call.call(this, event) === false) { event.preventDefault(); }
+            };
+        }
+        function add(target, type, entry, first) {
+            handlers(target)[type] = entry;
+            addHandler(target, type, listener(target, type, entry), first);
+        }
+        // a content attribute holds the handler: the markup's comes first among the listeners
+        function attributeSet(element, type, byScript) {
+            if (!known.has(type) || (element === globalThis && !bodyToWindow.has(type))) { return; }
+            const target = element === globalThis ? globalThis : owner(element, type);
+            const entry = handlers(target)[type];
+            if (entry) {
+                if (byScript) { entry.fromAttribute = true; }
+                return;
+            }
+            add(target, type, { handler: null, fromAttribute: true, compiled: null }, !byScript);
+        }
         function define(target, type) {
             Object.defineProperty(target, 'on' + type, {
                 get: function () {
-                    const handlers = kept.get(this);
-                    return (handlers && handlers[type] && handlers[type].handler) || null;
+                    const at = owner(this, type);
+                    let entry = handlers(at)[type];
+                    if (!entry) {
+                        const element = holder(at, type);
+                        if (!element || getAttribute.call(element, 'on' + type) === null) { return null; }
+                        attributeSet(at, type, false);
+                        entry = handlers(at)[type];
+                    }
+                    return current(at, type, entry);
                 },
                 set: function (value) {
+                    const at = owner(this, type);
                     const handler = (typeof value === 'function' || (typeof value === 'object' && value !== null))
                         ? value : null;
-                    let handlers = kept.get(this);
-                    if (!handlers) { handlers = Object.create(null); kept.set(this, handlers); }
-                    const entry = handlers[type];
-                    if (entry) { entry.handler = handler; return; }
-                    if (handler === null) { return; }
-                    const added = { handler: handler };
-                    handlers[type] = added;
-                    this.addEventListener(type, function (event) {
-                        const call = added.handler;
-                        if (typeof call !== 'function') { return; }
-                        if (call.call(this, event) === false) { event.preventDefault(); }
-                    });
+                    const entry = handlers(at)[type];
+                    if (entry) { entry.handler = handler; entry.fromAttribute = false; return; }
+                    const element = holder(at, type);
+                    if (handler === null && (!element || getAttribute.call(element, 'on' + type) === null)) { return; }
+                    add(at, type, { handler: handler, fromAttribute: false, compiled: null }, false);
                 },
                 enumerable: true,
                 configurable: true
             });
         }
         targets.forEach(function (target) { common.forEach(function (type) { define(target, type); }); });
-        windowOnly.forEach(function (type) { define(globalThis, type); });
+        windowOnly.forEach(function (type) { define(targets[0], type); define(globalThis, type); });
         common.forEach(function (type) { define(globalThis, type); });
+        return attributeSet;
     })";
     let origin = gosub_js::ScriptOrigin {
         url: "gosub:event-handlers".to_owned(),
@@ -1075,13 +1202,100 @@ pub(crate) fn install_handlers<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult
     }
     let targets = s.new_array(&prototypes)?;
     let mut window_only = Vec::new();
-    for kind in ["hashchange", "message", "popstate", "beforeunload", "unload"] {
+    for kind in [
+        "hashchange",
+        "message",
+        "popstate",
+        "beforeunload",
+        "unload",
+        "pagehide",
+        "pageshow",
+    ] {
         window_only.push(s.string(kind)?.into());
     }
     let window_only = s.new_array(&window_only)?;
+    let add = s.new_function("addHandler", 4, add_handler::<R>)?;
     let undefined = s.undefined();
-    s.call(define, undefined, &[targets.into(), window_only.into()])?;
+    let attribute_set = s.call(define, undefined, &[targets.into(), window_only.into(), add.into()])?;
+    let dom = dom::<R>(s)?;
+    s.store(dom.attribute_set.as_ref(), Some(attribute_set));
     Ok(())
+}
+
+/// What the handlers' script adds its listeners with: `(target, type, listener, first)`.
+fn add_handler<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let (Some(target), Some(callback)) = (s.as_object(args.get(0)), s.as_object(args.get(2))) else {
+        return Err(s.throw_error(ErrorKind::TypeError, "addHandler: not an object"));
+    };
+    let kind = s.to_dom_string(args.get(1))?;
+    let first = s.to_boolean(args.get(3));
+    let global = s.global();
+    let listeners = if s.strict_equals(target.into(), global.into()) {
+        &dom::<R>(s)?.window
+    } else {
+        match s.unwrap::<EventTarget>(target) {
+            Some(listeners) => listeners,
+            None => return Err(s.throw_error(ErrorKind::TypeError, "addHandler: not an EventTarget")),
+        }
+    };
+    listeners.add_handler(s, kind, callback, first);
+    Ok(s.undefined())
+}
+
+/// Tells the handlers' script that the content attribute of `type`'s handler is set on
+/// `target`, an element or the window: `by_script` for `setAttribute`, which adds its listener
+/// after the others, else for the markup's, which goes first.
+fn attribute_set<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    kind: &str,
+    by_script: bool,
+) -> JsResult<()> {
+    let dom = dom::<R>(s)?;
+    let Some(set) = s.load(dom.attribute_set.as_ref()).and_then(|f| s.as_function(f)) else {
+        return Ok(());
+    };
+    let kind = s.string(kind)?;
+    let by_script = s.boolean(by_script);
+    let undefined = s.undefined();
+    s.call(set, undefined, &[target.into(), kind.into(), by_script])?;
+    Ok(())
+}
+
+/// The event handler of `kind` on `target` that a content attribute in the markup holds,
+/// added before it hears its first event: on an element, or on the window from the `body`.
+fn markup_handler<'s, R: Runtime>(s: &mut R::Scope<'s>, target: R::Object<'s>, kind: &DomString) -> JsResult<()> {
+    let Some(kind) = kind.as_str() else {
+        return Ok(());
+    };
+    let name = DomString::from(format!("on{kind}"));
+    let global = s.global();
+    let element = if s.strict_equals(target.into(), global.into()) {
+        read::<R, _>(s, |doc| doc.body(doc.root()))?
+    } else {
+        s.unwrap::<Node>(target).map(|node| node.id())
+    };
+    let Some(element) = element else {
+        return Ok(());
+    };
+    if read::<R, _>(s, |doc| doc.get_attribute(element, &name).is_some())? {
+        attribute_set::<R>(s, target, kind, false)?;
+    }
+    Ok(())
+}
+
+/// `setAttribute` set `name` on element `id`: an event handler's content attribute adds its
+/// handler now, after the listeners there are.
+pub(crate) fn handler_attribute_set<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    id: NodeId,
+    name: &DomString,
+) -> JsResult<()> {
+    let Some(kind) = name.as_str().and_then(|name| name.strip_prefix("on")) else {
+        return Ok(());
+    };
+    let target = wrap::<R>(s, id)?;
+    attribute_set::<R>(s, target, kind, true)
 }
 
 /// The window's listeners, when the call is on the global: `this` is the global, or was

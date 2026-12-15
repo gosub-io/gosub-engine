@@ -53,10 +53,11 @@ pub fn run_loaded_script<'s, R: Runtime>(
 fn run<'s, R: Runtime>(s: &mut R::Scope<'s>, source: &str, origin: &ScriptOrigin) -> JsResult<()> {
     match s.try_catch(|s| s.evaluate(source, origin).map(drop)) {
         Ok(()) => Ok(()),
-        Err(Caught::Exception { message, .. }) => {
-            console::report::<R>(s, &message);
-            Ok(())
-        }
+        Err(Caught::Exception {
+            value,
+            message,
+            position,
+        }) => console::report_exception::<R>(s, value, &message, &position).map_err(Into::into),
         Err(Caught::Terminated(ended)) => Err(ended.into()),
     }
 }
@@ -69,7 +70,9 @@ fn is_script(doc: &dyn DomTree, id: NodeId) -> bool {
 /// `id` was made by the bindings: a script element among them has not started.
 pub(crate) fn created<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
     if read::<R, _>(s, |doc| is_script(doc, id))? {
-        dom::<R>(s)?.unstarted_scripts.borrow_mut().insert(id);
+        let dom = dom::<R>(s)?;
+        dom.unstarted_scripts.borrow_mut().insert(id);
+        dom.forced_async.borrow_mut().insert(id);
     }
     Ok(())
 }

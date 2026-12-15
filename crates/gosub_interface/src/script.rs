@@ -244,7 +244,8 @@ pub enum EventDetail {
     },
     /// `popstate`: the document is at `url` now, at a history entry of its own. `state` is the
     /// key its scripts keep the entry's state under ([`ScriptNavigation::Push`]); `None` for an
-    /// entry without one.
+    /// entry without one; `gosub_js_api::history::NOT_THIS_DOCUMENTS` for an entry another
+    /// document made.
     PopState {
         url: String,
         state: Option<u64>,
@@ -262,6 +263,21 @@ pub enum ScriptNavigation {
     Replace { url: String, state: u64 },
     /// `go(delta)`: that many entries back (negative) or forward; 0 reloads.
     Traverse(i32),
+    /// `location.hash` and the like: the same document at `url`, another fragment of it. `push`
+    /// is the key of the new entry's state; `None` keeps the current entry.
+    Fragment { url: String, push: Option<u64> },
+    /// `location.href` and the like: a navigation to `url`, as a link starts it; `replace`
+    /// takes the current entry's place. `referrer_policy` is the one a clicked link asks
+    /// for, as markup writes it (`no-referrer` for `rel="noreferrer"`); `None` leaves the
+    /// document's.
+    Navigate {
+        url: String,
+        replace: bool,
+        referrer_policy: Option<String>,
+    },
+    /// A submit button's `click()`: `form` is submitted by `submitter`, its `submit` event
+    /// fired and not canceled. The tab makes the request from the form's controls.
+    Submit { form: NodeId, submitter: Option<NodeId> },
 }
 
 /// An event the engine fires at a page's listeners: the user typed, focus moved, the URL's

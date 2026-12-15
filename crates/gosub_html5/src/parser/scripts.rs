@@ -1,11 +1,14 @@
 //! Running the document's classic scripts during the parse: inline and blocking ones where
-//! they stand, `defer` and `async` ones when the document has been parsed.
+//! they stand, `defer` and `async` ones when the document has been parsed. An external one
+//! gets its `load` or `error` event.
 
 use crate::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::parser::Html5Parser;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
-use gosub_interface::script::{DocumentReadiness, Lent, LentDocument, ScriptOrigin};
+use gosub_interface::script::{
+    DocumentReadiness, DomEvent, EventDetail, EventTarget, Lent, LentDocument, ScriptOrigin,
+};
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::Timer;
 use log::warn;
@@ -125,23 +128,25 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             Some(Script::External {
                 url,
                 when: ScriptTiming::Blocking,
-            }) => self.run_external_script(&url),
+            }) => self.run_external_script(script, &url),
             Some(Script::External { url, when }) => {
-                self.deferred_scripts.push((url, when));
+                self.deferred_scripts.push((script, url, when));
                 false
             }
             None => false,
         }
     }
 
-    /// Fetches and runs an external script. One that cannot be loaded is skipped.
-    fn run_external_script(&mut self, url: &str) -> bool {
+    /// Fetches and runs external script `script`, then fires `load` at it. One that cannot be
+    /// loaded is skipped, with an `error` event (HTML 4.12.1.1, "execute the script element").
+    fn run_external_script(&mut self, script: NodeId, url: &str) -> bool {
         let Some(source) = self
             .script_source
             .as_ref()
             .and_then(|source| source.fetch_blocking(url))
         else {
             warn!("Could not load script from {url}");
+            self.fire_at_script(script, "error");
             return false;
         };
 
@@ -149,7 +154,26 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             url: url.to_owned(),
             line: 0,
         };
-        self.execute_script(&source, &origin)
+        let ran = self.execute_script(&source, &origin);
+        // its promise jobs come first: the script's run ends with a checkpoint
+        self.script_checkpoint();
+        self.fire_at_script(script, "load");
+        ran
+    }
+
+    /// Fires `load` or `error`, a plain event that does not bubble, at script element `script`.
+    fn fire_at_script(&mut self, script: NodeId, kind: &str) {
+        if self.script_host.is_none() {
+            return;
+        }
+        let event = DomEvent::new(EventTarget::Node(script), kind, false, false, EventDetail::Plain);
+        let held = self.pin_held_nodes();
+        if let Some(host) = self.script_host.as_mut() {
+            if let Err(e) = host.dispatch_event(&event, lend(&mut *self.document)) {
+                log::debug!("a {kind} listener of a script failed: {e}");
+            }
+        }
+        self.unpin(&held);
     }
 
     fn execute_script(&mut self, source: &str, origin: &ScriptOrigin) -> bool {
@@ -207,14 +231,14 @@ impl<C: HasDocument> Html5Parser<'_, C> {
     /// been parsed. `async` scripts do not run earlier than this yet.
     pub(crate) fn run_deferred_scripts(&mut self) {
         let mut settled = false;
-        for (url, when) in std::mem::take(&mut self.deferred_scripts) {
+        for (script, url, when) in std::mem::take(&mut self.deferred_scripts) {
             // a `defer` script waits for the stylesheets of the document, as a blocking
             // script does; an `async` one does not
             if when == ScriptTiming::Defer && !settled {
                 self.settle_stylesheets();
                 settled = true;
             }
-            if self.run_external_script(&url) {
+            if self.run_external_script(script, &url) {
                 self.script_checkpoint();
             }
         }
@@ -350,6 +374,8 @@ mod script_tests {
         Checkpoint,
         /// The stylesheets the parser asked for.
         Sheets(Vec<String>),
+        /// An event fired at a script element.
+        Event(String),
     }
 
     /// Records what the parser asks of it. A source that starts with `throw` fails.
@@ -376,6 +402,12 @@ mod script_tests {
         fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> std::result::Result<(), ScriptError> {
             self.0.lock().push(Call::Checkpoint);
             Ok(())
+        }
+
+        fn dispatch_event(&mut self, event: &DomEvent, _lent: Lent<'_>) -> std::result::Result<bool, ScriptError> {
+            assert!(matches!(event.target, EventTarget::Node(_)) && !event.bubbles && !event.cancelable);
+            self.0.lock().push(Call::Event(event.kind.clone()));
+            Ok(true)
         }
 
         fn terminator(&self) -> ScriptTerminator {
@@ -679,8 +711,50 @@ mod script_tests {
         let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
         let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
 
-        let kinds: Vec<bool> = calls.lock().iter().map(|call| *call == Call::Checkpoint).collect();
-        assert_eq!(kinds, [false, true, false, true]);
+        let kinds: Vec<&str> = calls
+            .lock()
+            .iter()
+            .map(|call| match call {
+                Call::Checkpoint => "checkpoint",
+                Call::Event(_) => "event",
+                _ => "other",
+            })
+            .collect();
+        // the checkpoint of the script's run, then its load event's
+        let one = ["other", "checkpoint", "event", "checkpoint"];
+        assert_eq!(kinds, [one, one].concat());
+    }
+
+    /// HTML 4.12.1.1: an external script fires `load` after it ran, `error` when it could
+    /// not be had.
+    #[test]
+    fn an_external_script_fires_load_or_error() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let options = Html5ParserOptions {
+            scripting_enabled: true,
+            stylesheets: None,
+            scripts: Some(Box::new(Recorder(Arc::clone(&calls)))),
+            script_sources: Some(Arc::new(Files::default())),
+        };
+        let mut stream = ByteStream::from_str(
+            "<script src=\"/a.js\"></script><script src=\"/missing.js\"></script>\
+             <script defer src=\"/missing.js\"></script>",
+            Encoding::UTF8,
+        );
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let seen: Vec<String> = calls
+            .lock()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Execute { url, .. } => Some(url.clone()),
+                Call::Event(kind) => Some(kind.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, ["https://example.test/a.js", "load", "error", "error"]);
     }
 
     #[test]
@@ -787,6 +861,8 @@ mod script_tests {
                     line: 0
                 },
                 Call::Checkpoint,
+                Call::Event("load".to_owned()),
+                Call::Checkpoint,
             ]
         );
     }
@@ -811,7 +887,7 @@ mod script_tests {
             .filter_map(|call| match call {
                 Call::Sheets(_) => Some("sheets".to_owned()),
                 Call::Execute { source, .. } => Some(source.clone()),
-                Call::Checkpoint => None,
+                Call::Checkpoint | Call::Event(_) => None,
             })
             .collect()
     }

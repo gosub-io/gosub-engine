@@ -10,7 +10,8 @@ use gosub_interface::css3::CssSystem;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::QuirksMode;
 use gosub_interface::script::{
-    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
+    ScriptValue,
 };
 use gosub_shared::byte_stream::{ByteStream, Confidence, Encoding};
 use gosub_sonar::ReferrerPolicy;
@@ -112,6 +113,13 @@ impl ScriptHost for UntilCancelled {
         if !self.cancel.is_cancelled() {
             self.host.document_readiness(readiness, lent);
         }
+    }
+
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        if self.cancel.is_cancelled() {
+            return Ok(true);
+        }
+        self.host.dispatch_event(event, lent)
     }
 
     fn terminator(&self) -> ScriptTerminator {

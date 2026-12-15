@@ -5,7 +5,10 @@ mod formatter;
 mod inspect;
 mod writable_printer;
 
-pub use crate::console::binding::{report, ConsoleObject, CUT, MAX_CALL_TEXT};
+pub use crate::console::binding::{
+    exception_to_page, report, report_exception, set_report_hook, ConsoleObject, ReportHook, Reporting, CUT,
+    MAX_CALL_TEXT,
+};
 use crate::console::formatter::Formatter;
 pub use crate::console::inspect::Inspected;
 pub(crate) use crate::console::inspect::{DEPTH, MAX_ENTRIES};
