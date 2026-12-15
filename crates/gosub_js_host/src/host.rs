@@ -558,6 +558,12 @@ impl<R: Runtime> JsHost<R> {
                 }
                 s.run_jobs().map_err(ended)
             });
+            // a script that reached the heap limit is caught as it ends, inside the load it
+            // came with, so the realm says it, not `result`
+            let result = match result {
+                Ok(()) if self.realm.reached_heap_limit() => Err(ended(Ended::OutOfMemory)),
+                result => result,
+            };
             if result.is_err() {
                 self.realm.drop_jobs();
                 return result;
@@ -2955,6 +2961,50 @@ pub(crate) mod tests {
             let timers = host.run_timers_with(to_change(&mut doc));
             assert_eq!(timers.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
             assert!(host.out_of_memory(), "a timer");
+        }
+
+        /// A fetched script that reaches the heap limit ends the turn: the one fetched after it
+        /// does not run in it, and the turn answers with the heap limit.
+        #[test]
+        fn a_fetched_script_that_reaches_the_heap_limit_ends_the_turn() {
+            let mut host = lending_host();
+            host.fetch_scripts_with(std::sync::Arc::new(|url: &str| match url {
+                "https://example.org/a.js" => {
+                    Some("globalThis.kept = []; for (;;) kept.push(new Array(1000).fill(0));".to_owned())
+                }
+                "https://example.org/b.js" => Some("window.ranB = 1".to_owned()),
+                _ => None,
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/page".parse().ok();
+            host.execute_with(
+                "for (const src of ['a.js', 'b.js']) { \
+                   const s = document.createElement('script'); s.src = src; s.async = false; \
+                   document.head.appendChild(s); \
+                 }",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+
+            let start = std::time::Instant::now();
+            let ended = loop {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "the turn was not ended"
+                );
+                match host.next_timer() {
+                    Some(wait) if wait.is_zero() => {
+                        if let Err(e) = host.run_timers_with(to_change(&mut doc)) {
+                            break e;
+                        }
+                    }
+                    Some(wait) => std::thread::sleep(wait),
+                    None => panic!("the host is waiting for nothing"),
+                }
+            };
+            assert_eq!(ended.kind, ScriptErrorKind::OutOfMemory);
+            assert!(host.out_of_memory());
         }
 
         #[test]
