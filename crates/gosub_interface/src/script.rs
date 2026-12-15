@@ -267,8 +267,14 @@ pub enum ScriptNavigation {
     /// is the key of the new entry's state; `None` keeps the current entry.
     Fragment { url: String, push: Option<u64> },
     /// `location.href` and the like: a navigation to `url`, as a link starts it; `replace`
-    /// takes the current entry's place.
-    Navigate { url: String, replace: bool },
+    /// takes the current entry's place. `referrer_policy` is the one a clicked link asks
+    /// for, as markup writes it (`no-referrer` for `rel="noreferrer"`); `None` leaves the
+    /// document's.
+    Navigate {
+        url: String,
+        replace: bool,
+        referrer_policy: Option<String>,
+    },
     /// A submit button's `click()`: `form` is submitted by `submitter`, its `submit` event
     /// fired and not canceled. The tab makes the request from the form's controls.
     Submit { form: NodeId, submitter: Option<NodeId> },

@@ -10317,6 +10317,81 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A link a script clicks sends the `Referer` the link asks for, as a pointer click on it
+    /// does: none for `rel="noreferrer"`, the document's otherwise.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_link_a_script_clicks_keeps_its_referrer_policy() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let link = match path.as_str() {
+                    "/private" => Some(r#"<a id=a rel="nofollow noreferrer" href="/private-next">a</a>"#),
+                    "/plain" => Some(r#"<a id=a href="/plain-next">a</a>"#),
+                    _ => None,
+                };
+                let body = match link {
+                    Some(link) => {
+                        format!("{link}<script>setTimeout(() => document.getElementById('a').click(), 0)</script>")
+                    }
+                    None => {
+                        captured.lock().entry(path).or_insert(request);
+                        String::new()
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let (mut engine, _events, tab) = script_tab(true).await;
+        let referer = |path: &'static str| {
+            let seen = seen.clone();
+            async move {
+                for _ in 0..200 {
+                    if let Some(request) = seen.lock().get(path) {
+                        use cow_utils::CowUtils;
+                        return request
+                            .cow_to_ascii_lowercase()
+                            .lines()
+                            .find_map(|line| line.strip_prefix("referer: ").map(str::to_string));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("{path} was never requested");
+            }
+        };
+        tab.navigate(format!("http://127.0.0.1:{port}/plain"))
+            .await
+            .expect("navigation");
+        assert_eq!(
+            referer("/plain-next").await,
+            Some(format!("http://127.0.0.1:{port}/plain"))
+        );
+        tab.navigate(format!("http://127.0.0.1:{port}/private"))
+            .await
+            .expect("navigation");
+        assert_eq!(referer("/private-next").await, None);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A script of a file page may take the tab to another file.
     #[cfg(feature = "js")]
     #[tokio::test]

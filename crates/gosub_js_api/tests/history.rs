@@ -36,7 +36,7 @@ fn origin() -> ScriptOrigin {
 fn said(navigation: &Navigation) -> String {
     match navigation {
         Navigation::Fragment { url, push } => format!("fragment {} {push:?}", url.href()),
-        Navigation::Navigate { url, replace } => format!("navigate {} {replace}", url.href()),
+        Navigation::Navigate { url, replace, .. } => format!("navigate {} {replace}", url.href()),
         Navigation::Submit { form, submitter } => format!("submit {form:?} {submitter:?}"),
         Navigation::Push { url, state } => format!("push {} {state}", url.href()),
         Navigation::Replace { url, state } => format!("replace {} {state}", url.href()),

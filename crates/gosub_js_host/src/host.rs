@@ -846,9 +846,14 @@ fn asked(sink: Option<&dyn Fn(ScriptNavigation)>, navigation: gosub_js_api::loca
             url: url.href().to_owned(),
             push,
         },
-        Navigation::Navigate { url, replace } => ScriptNavigation::Navigate {
+        Navigation::Navigate {
+            url,
+            replace,
+            referrer_policy,
+        } => ScriptNavigation::Navigate {
             url: url.href().to_owned(),
             replace,
+            referrer_policy,
         },
         Navigation::Submit { form, submitter } => ScriptNavigation::Submit { form, submitter },
     };

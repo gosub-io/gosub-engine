@@ -3005,7 +3005,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.apply_input_effects();
                 return;
             }
-            ScriptNavigation::Navigate { url, replace } => {
+            ScriptNavigation::Navigate {
+                url,
+                replace,
+                referrer_policy,
+            } => {
                 if !self.page_may_navigate_to(&url) {
                     return;
                 }
@@ -3015,13 +3019,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     HistoryIntent::Push
                 };
                 let initiator = self.current_url.clone();
+                // the clicked link's policy, as a pointer click on it has
+                let referrer_policy = referrer_policy.as_deref().and_then(crate::html::policy_token);
                 self.navigate_request(
                     url,
                     Method::GET,
                     None,
                     intent,
                     initiator.as_ref(),
-                    None,
+                    referrer_policy,
                     CacheMode::Default,
                 );
                 return;

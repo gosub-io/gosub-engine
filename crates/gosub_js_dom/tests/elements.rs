@@ -501,6 +501,26 @@ fn a_link_click_follows_the_link_unless_canceled() {
     );
 }
 
+/// A link a script clicks asks for its own referrer policy: `rel="noreferrer"` wins over
+/// `referrerpolicy`, which goes to the host as written.
+#[test]
+fn a_link_click_asks_for_the_links_referrer_policy() {
+    let asked = check_asking(
+        "<body><a id=r rel='nofollow NoReferrer' referrerpolicy=origin href='r.html'>r</a>\
+         <a id=p referrerpolicy=origin href='p.html'>p</a><area id=e referrerpolicy=origin href='e.html'>\
+         <a id=d href='d.html'>d</a></body>",
+        &["['r', 'p', 'e', 'd'].forEach((id) => document.getElementById(id).click()); true"],
+    );
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(
+        asked[0].contains(r#"referrer_policy: Some("no-referrer")"#),
+        "{asked:?}"
+    );
+    assert!(asked[1].contains(r#"referrer_policy: Some("origin")"#), "{asked:?}");
+    assert!(asked[2].contains(r#"referrer_policy: Some("origin")"#), "{asked:?}");
+    assert!(asked[3].contains("referrer_policy: None"), "{asked:?}");
+}
+
 #[test]
 fn a_textarea_value_is_its_text_until_a_script_sets_it() {
     check(

@@ -25,7 +25,13 @@ pub enum Navigation {
     Fragment { url: Url, push: Option<u64> },
     /// Another document at `url` (or the same one again), as a link or the address bar would
     /// load it; `replace` takes the current entry's place instead of making a new one.
-    Navigate { url: Url, replace: bool },
+    /// `referrer_policy` is the one the link a script clicked asks for, as written in markup
+    /// (`no-referrer` for `rel="noreferrer"`); `None` leaves the document's.
+    Navigate {
+        url: Url,
+        replace: bool,
+        referrer_policy: Option<String>,
+    },
     /// `form` submitted, by `submitter` (a submit button) or by none: the host makes the
     /// request from its controls, as for the user's click (HTML 4.10.21.3, from step 7 on).
     Submit { form: NodeId, submitter: Option<NodeId> },
@@ -60,21 +66,21 @@ impl Location {
 
     fn set_href<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, value: String) -> JsResult<()> {
         let url = this.parse::<R>(s, &value)?;
-        this.navigate::<R>(s, url, false)
+        this.navigate::<R>(s, url, false, None)
     }
 
     #[operation]
     #[legacy_unforgeable]
     fn assign<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, url: String) -> JsResult<()> {
         let url = this.parse::<R>(s, &url)?;
-        this.navigate::<R>(s, url, false)
+        this.navigate::<R>(s, url, false, None)
     }
 
     #[operation]
     #[legacy_unforgeable]
     fn replace<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, url: String) -> JsResult<()> {
         let url = this.parse::<R>(s, &url)?;
-        this.navigate::<R>(s, url, true)
+        this.navigate::<R>(s, url, true, None)
     }
 
     /// The document again, as the reload button loads it.
@@ -144,7 +150,7 @@ impl Location {
         if url.fragment().unwrap_or("") == this.url.borrow().fragment().unwrap_or("") {
             return Ok(());
         }
-        this.navigate::<R>(s, url, false)
+        this.navigate::<R>(s, url, false, None)
     }
 
     /// The stringifier, which is `href`.
@@ -164,8 +170,15 @@ impl LocationData {
 
     /// "Location-object navigate" (HTML 7.2.4) and the start of "navigate" (7.4.2.2): to the
     /// page's own URL it replaces; to a fragment of the document it stays in it, with a new
-    /// entry unless `replace`; anything else goes to the host. A `javascript:` URL is not run.
-    fn navigate<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, url: Url, replace: bool) -> JsResult<()> {
+    /// entry unless `replace`; anything else goes to the host, with `referrer_policy` (see
+    /// [`Navigation::Navigate`]). A `javascript:` URL is not run.
+    fn navigate<'s, R: Runtime>(
+        &self,
+        s: &mut R::Scope<'s>,
+        url: Url,
+        replace: bool,
+        referrer_policy: Option<String>,
+    ) -> JsResult<()> {
         if url.protocol() == "javascript:" {
             return Ok(());
         }
@@ -178,7 +191,11 @@ impl LocationData {
             a == b
         };
         if !same_document {
-            (self.navigate)(Navigation::Navigate { url, replace });
+            (self.navigate)(Navigation::Navigate {
+                url,
+                replace,
+                referrer_policy,
+            });
             return Ok(());
         }
         *self.url.borrow_mut() = url.clone();
@@ -209,7 +226,8 @@ pub fn navigated<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<(
 
 /// Follows a hyperlink to `href`, resolved against the page's URL, as `location.assign`
 /// does but without an exception: a `href` that does not parse goes nowhere (HTML 4.6.4).
-pub fn follow<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<()> {
+/// `referrer_policy` is the link's (see [`Navigation::Navigate`]).
+pub fn follow<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str, referrer_policy: Option<String>) -> JsResult<()> {
     let global = s.global();
     let value = s.get(global, "location")?;
     let Some(location) = s.as_object(value).and_then(|object| s.unwrap::<Location>(object)) else {
@@ -217,7 +235,7 @@ pub fn follow<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<()> 
     };
     let parsed = Url::parse(href, Some(location.url.borrow().href()));
     match parsed {
-        Ok(url) => location.navigate::<R>(s, url, false),
+        Ok(url) => location.navigate::<R>(s, url, false, referrer_policy),
         Err(_) => Ok(()),
     }
 }

@@ -92,11 +92,11 @@ pub(crate) fn after<'s, R: Runtime>(s: &mut R::Scope<'s>, activation: Activation
                 if !here.iter().any(|name| target.eq_ignore_ascii_case(name)) {
                     return None;
                 }
-                doc.get_attribute(id, &DomString::from("href"))
-                    .map(|href| href.to_string_lossy().into_owned())
+                let href = doc.get_attribute(id, &DomString::from("href"))?;
+                Some((href.to_string_lossy().into_owned(), referrer_policy(doc, id)))
             })?;
             match href {
-                Some(href) => location::follow::<R>(s, &href),
+                Some((href, policy)) => location::follow::<R>(s, &href, policy),
                 None => Ok(()),
             }
         }
@@ -159,6 +159,20 @@ impl Kind {
 fn attribute(doc: &dyn DomTree, id: NodeId, name: &str) -> Option<String> {
     doc.get_attribute(id, &DomString::from(name))
         .map(|value| value.to_string_lossy().into_owned())
+}
+
+/// The referrer policy link `id` asks for (HTML 4.6.4, "follow the hyperlink"):
+/// `no-referrer` when its `rel` has `noreferrer`, which wins, else its `referrerpolicy`
+/// attribute as written, for the host to parse.
+fn referrer_policy(doc: &dyn DomTree, id: NodeId) -> Option<String> {
+    let noreferrer = attribute(doc, id, "rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("noreferrer"))
+    });
+    if noreferrer {
+        return Some("no-referrer".to_owned());
+    }
+    attribute(doc, id, "referrerpolicy")
 }
 
 /// What activation behavior `id` has, if any. A disabled input has none; a button always has
