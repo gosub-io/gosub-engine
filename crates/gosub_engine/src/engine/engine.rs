@@ -10161,10 +10161,11 @@ mod tests {
     }
 
     /// A document's scripts make at most 50 entries in the tab's history: a push past them
-    /// replaces the current one, so a page that pushes in a loop cannot grow the history.
+    /// drops the oldest, so a page that pushes in a loop cannot grow the history and back
+    /// still goes to the entry before.
     #[cfg(feature = "js")]
     #[tokio::test]
-    async fn pushes_past_the_cap_replace_the_current_entry() {
+    async fn pushes_past_the_cap_drop_the_oldest_entry() {
         let (mut engine, mut events, tab) = script_tab(true).await;
         load_html(&tab, &mut events, "<html><body></body></html>").await;
         let answer = script_answer(
@@ -10175,10 +10176,38 @@ mod tests {
         .await;
         assert_eq!(script_value(answer), serde_json::json!(1.0));
         assert_eq!(entry_url_becomes(&tab, "?500").await, "https://example.test/?500");
-        // the page's own entry and 49 pushes; ?50 to ?499 were replaced on the way
+        // the last 50 pushes; the page's own entry and ?1 to ?450 were dropped on the way
         assert_eq!(tab.history().len(), 50);
+        let answer = script_answer(&tab, &mut events, "history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
         tab.send(crate::events::TabCommand::GoBack).await.expect("back");
-        assert_eq!(entry_url_becomes(&tab, "?48").await, "https://example.test/?48");
+        assert_eq!(entry_url_becomes(&tab, "?499").await, "https://example.test/?499");
+        let first = tab.history().snapshot().entries[0].url.to_string();
+        assert_eq!(first, "https://example.test/?451");
+
+        // a push after going back drops the entry forward of it, as below the cap
+        let answer = script_answer(&tab, &mut events, "history.pushState(null, '', '?c'); history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
+        assert_eq!(entry_url_becomes(&tab, "?c").await, "https://example.test/?c");
+        assert!(tab.history().snapshot().forward.is_empty());
+
+        // location.hash keeps to the same cap
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "for (let i = 1; i <= 100; i++) location.hash = 'h' + i; history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(50.0));
+        assert_eq!(entry_url_becomes(&tab, "#h100").await, "https://example.test/?c#h100");
+        let reachable = tab.history().snapshot();
+        let mut back = 0;
+        let mut entry = reachable.current;
+        while let Some(parent) = entry.and_then(|id| reachable.entries[id.0].parent) {
+            back += 1;
+            entry = Some(parent);
+        }
+        assert_eq!(back, 49);
 
         engine.shutdown().await.expect("shutdown");
     }

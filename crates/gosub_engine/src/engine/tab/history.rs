@@ -110,6 +110,37 @@ impl History {
         id
     }
 
+    /// A new entry of `document` after the current one, when the document holds as many as it
+    /// may: the entries of `document` up to the current one each take the next one's place and
+    /// the oldest goes, so the current entry is free for `url`. The tree does not grow, and
+    /// back still leads through the entries in the order they were made. Returns the current
+    /// entry.
+    pub fn shift_in(&mut self, document: u64, url: Url, title: Option<String>) -> Option<HistoryEntryId> {
+        let current = self.current?;
+        let mut path = vec![current];
+        while let Some(parent) = self.entries[path[path.len() - 1].0].parent {
+            if self.entries[parent.0].document != Some(document) {
+                break;
+            }
+            path.push(parent);
+        }
+        path.reverse();
+        for pair in path.windows(2) {
+            let next = self.entries[pair[1].0].clone();
+            let entry = &mut self.entries[pair[0].0];
+            entry.url = next.url;
+            entry.title = next.title;
+            entry.scroll = next.scroll;
+            entry.state = next.state;
+        }
+        let entry = &mut self.entries[current.0];
+        entry.url = url;
+        entry.title = title;
+        entry.scroll = (0, 0);
+        entry.state = None;
+        Some(current)
+    }
+
     /// Record whether `id`'s document was the answer to a POST.
     pub fn set_post(&mut self, id: HistoryEntryId, post: bool) {
         if let Some(entry) = self.entries.get_mut(id.0) {
@@ -156,6 +187,40 @@ impl History {
     /// How many entries `document` holds (see [`HistoryEntry::document`]), on every branch.
     pub fn entries_of(&self, document: u64) -> usize {
         self.entries.iter().filter(|e| e.document == Some(document)).count()
+    }
+
+    /// A new entry of `document` for `url` after the current one, where the document may hold
+    /// `cap` entries. Past that no entry is made: the current entry's forward one of the same
+    /// document takes `url`, and what came after it is cut off, or without one the oldest goes
+    /// ([`Self::shift_in`]). So the tree stays bounded however often the page goes back and
+    /// pushes.
+    pub fn push_within(
+        &mut self,
+        document: u64,
+        cap: usize,
+        url: Url,
+        title: Option<String>,
+    ) -> Option<HistoryEntryId> {
+        if self.entries_of(document) < cap {
+            return Some(self.push(url, title));
+        }
+        let current = self.current?;
+        let forward = self.entries[current.0]
+            .preferred_child
+            .filter(|next| self.entries[next.0].document == Some(document));
+        let Some(next) = forward else {
+            return self.shift_in(document, url, title);
+        };
+        let entry = &mut self.entries[next.0];
+        entry.url = url;
+        entry.title = title;
+        entry.scroll = (0, 0);
+        entry.state = None;
+        entry.post = false;
+        entry.children.clear();
+        entry.preferred_child = None;
+        self.current = Some(next);
+        Some(next)
     }
 
     /// Update the current entry's title (once the document's `<title>` is known).
@@ -504,6 +569,59 @@ mod tests {
         assert_eq!(h.entry(a).unwrap().scroll, (0, 500));
         assert_eq!(h.entry(b).unwrap().scroll, (0, 0));
         assert_eq!(h.entry(b).unwrap().title.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn going_back_and_pushing_at_the_cap_makes_no_entry() {
+        let mut h = History::default();
+        let first = h.push(u("https://b/"), None);
+        h.set_document(first, Some(7), None);
+        let mut last = first;
+        for i in 1..3 {
+            last = h.push_within(7, 3, u(&format!("https://b/#{i}")), None).unwrap();
+            h.set_document(last, Some(7), None);
+        }
+        let tail = h.push(u("https://c/"), None);
+        h.go_to(last);
+        h.go_back();
+
+        for i in 3..10 {
+            let entry = h.push_within(7, 3, u(&format!("https://b/#{i}")), None).unwrap();
+            h.set_document(entry, Some(7), None);
+            assert_eq!(entry, last);
+            h.go_back();
+        }
+        assert_eq!(h.len(), 4);
+        h.go_forward(None);
+        assert_eq!(h.current_entry().unwrap().url.as_str(), "https://b/#9");
+        assert!(h.forward_targets().is_empty());
+        assert!(h.entry(tail).is_some());
+    }
+
+    #[test]
+    fn shifting_in_drops_the_documents_oldest_entry() {
+        let mut h = History::default();
+        let other = h.push(u("https://a/"), None);
+        let first = h.push(u("https://b/"), None);
+        h.set_document(first, Some(7), None);
+        let second = h.push(u("https://b/?1"), None);
+        h.set_document(second, Some(7), Some(1));
+        let third = h.push(u("https://b/?2"), None);
+        h.set_document(third, Some(7), Some(2));
+
+        assert_eq!(h.shift_in(7, u("https://b/?3"), None), Some(third));
+        assert_eq!(h.len(), 4);
+        let urls: Vec<String> = [other, first, second, third]
+            .iter()
+            .map(|&id| h.entry(id).unwrap().url.to_string())
+            .collect();
+        assert_eq!(urls, ["https://a/", "https://b/?1", "https://b/?2", "https://b/?3"]);
+        assert_eq!(h.entry(first).unwrap().state, Some(1));
+        assert_eq!(h.entry(third).unwrap().state, None);
+        assert_eq!(h.go_back(), Some(second));
+        assert_eq!(h.go_back(), Some(first));
+        // the other document's entry stays
+        assert_eq!(h.go_back(), Some(other));
     }
 
     #[test]

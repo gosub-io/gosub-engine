@@ -223,3 +223,78 @@ fn a_null_or_missing_url_keeps_the_documents_url() {
         ]
     );
 }
+
+/// HTML 2.7.5: the state is a structured clone, taken when it is pushed.
+#[test]
+fn a_state_is_a_structured_clone() {
+    check(
+        PAGE,
+        &[
+            "globalThis.given = { list: [1, { deep: true }], when: new Date(5), map: new Map([['k', 1]]) }; \
+             given.self = given; history.pushState(given, ''); true",
+            "history.state !== given && history.state === history.state",
+            "given.list.push(2); history.state.list.length === 2 && history.state.list[1].deep",
+            "history.state.self === history.state && history.state.when instanceof Date",
+            "history.state.when.getTime() === 5 && history.state.map.get('k') === 1",
+            "history.replaceState('text', ''); history.state === 'text'",
+        ],
+    );
+}
+
+#[test]
+fn a_state_that_cannot_be_cloned_throws_data_clone_error() {
+    let throws = |state: &str| {
+        format!(
+            "(() => {{ try {{ history.pushState({state}, ''); return false; }} \
+             catch (e) {{ return e instanceof DOMException && e.name === 'DataCloneError'; }} }})()"
+        )
+    };
+    let asked = check(
+        PAGE,
+        &[
+            &throws("() => 1"),
+            &throws("{ f: function () {} }"),
+            &throws("Symbol('s')"),
+            &throws("[location]"),
+            &throws("{ w: globalThis }"),
+            "history.length === 1 && history.state === null",
+        ],
+    );
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// The realm counts the document's entries as the host keeps them: a push after going back
+/// drops the entries after the current one, and past 50 the oldest goes.
+#[test]
+fn the_length_follows_traversals_and_the_cap() {
+    check_then(
+        PAGE,
+        &["history.pushState({ n: 1 }, '', '?1'); history.pushState({ n: 2 }, '', '?2'); history.length === 3"],
+        |s| {
+            let run = |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s
+                .try_catch(|s| s.evaluate(script, &origin()))
+            {
+                Ok(value) => s.to_string(value).unwrap_or_default(),
+                Err(_) => panic!("{script} threw"),
+            };
+            // back to ?1, as the host does it
+            if s.try_catch(|s| history::restore::<V8>(s, Some(0))).is_err() {
+                panic!("restore threw");
+            }
+            assert_eq!(run(s, "history.length + ' ' + history.state.n"), "3 1");
+            assert_eq!(run(s, "history.pushState({ n: 3 }, ''); history.length"), "3");
+            assert_eq!(
+                run(
+                    s,
+                    "for (let i = 0; i < 80; i++) history.pushState({ i }, ''); history.length + ' ' + history.state.i"
+                ),
+                "50 79"
+            );
+            // the oldest kept is the 50th last push
+            if s.try_catch(|s| history::restore::<V8>(s, Some(3 + 30))).is_err() {
+                panic!("restore threw");
+            }
+            assert_eq!(run(s, "history.length + ' ' + history.state.i"), "50 30");
+        },
+    );
+}

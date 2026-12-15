@@ -56,8 +56,9 @@ const MAX_FAVICON_BYTES: usize = 512 * 1024;
 const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// The most entries one document holds in the tab's history (Chrome and Firefox keep 50 a
-/// tab). A `pushState` past it replaces the current entry instead, so a page cannot grow the
-/// history, and the snapshot every change sends, without end.
+/// tab). A `pushState` past it drops the document's oldest entry, as Chrome drops the tab's,
+/// so a page cannot grow the history, and the snapshot every change sends, without end. The
+/// realm keeps the same count (`gosub_js_api::history::MAX_ENTRIES`).
 const MAX_DOCUMENT_ENTRIES: usize = 50;
 
 /// Move an accepted offer's spooled body to `target_path`, returning the bytes written.
@@ -2942,7 +2943,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// `history.pushState` / `replaceState` (HTML 7.4.3, "URL and history update steps"): an
     /// entry of the shown document, without a load or an event, and the address shows it. A
-    /// push past [`MAX_DOCUMENT_ENTRIES`] replaces the current entry.
+    /// push past [`MAX_DOCUMENT_ENTRIES`] drops the document's oldest entry.
     /// `history.go`: a traversal as the back and forward buttons make, or a reload for 0.
     fn script_navigate(&mut self, navigation: ScriptNavigation) {
         let (url, state, push) = match navigation {
@@ -2975,6 +2976,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.history.set_post(new, post);
             self.history.set_document(new, Some(self.script_page), Some(state));
             self.document_entry = Some(new);
+        } else if push {
+            self.save_scroll();
+            if let Some(current) = self
+                .history
+                .shift_in(self.script_page, url.clone(), Some(self.title.clone()))
+            {
+                self.history.set_document(current, Some(self.script_page), Some(state));
+            }
         } else {
             self.history.replace_current_url(url.clone());
             self.history.set_document(entry, Some(self.script_page), Some(state));
