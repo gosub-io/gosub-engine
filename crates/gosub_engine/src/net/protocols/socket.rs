@@ -3,9 +3,9 @@
 //!
 //! What a protocol may reach is the caller's `reach`. [`resolve`] asks the engine's resolver
 //! through `ssrf::ReachPolicy`, as http does, so a name with any answer beyond the reach is
-//! refused whole, and [`connect`] judges again
-//! each address it is handed, so a connection to an address a server named (a second
-//! connection, a redirect of the protocol's own) is held to the same reach as the first.
+//! refused whole, and [`connect`] judges again each address it is handed, so a connection to
+//! an address a server named (a second connection, a redirect of the protocol's own) is held
+//! to the same reach as the first.
 //! Ports the Fetch standard blocks are refused whatever the reach, except the protocol's own
 //! port ([`port_refused`]).
 //!

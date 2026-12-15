@@ -9,7 +9,7 @@
 //! never sees a literal, `localhost` or a name that was not normalized: only `Host::parse`
 //! makes a `Name`.
 //!
-//! Design: `gosub-docs/design/dns-resolver-2026-12-14.md`.
+//! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
 mod host;
 mod system;

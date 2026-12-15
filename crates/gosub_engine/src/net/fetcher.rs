@@ -144,9 +144,9 @@ pub struct EngineNetContext {
     pub tab_identities: Arc<crate::net::tab_identity::TabIdentityRegistry>,
     /// The address space of the documents this fetcher serves subresources
     /// for: anything more private is refused at every hop (see
-    /// [`crate::net::ssrf`]). Hostnames are refused by the strict resolver;
-    /// this covers the IP literals it never sees. `Loopback`, which also serves
-    /// navigations, refuses nothing.
+    /// [`crate::net::ssrf`]). A name is judged by the policy its lookup goes
+    /// through ([`reach_config`]); this judges the IP literals, which are looked
+    /// up by no one. `Loopback`, which also serves navigations, refuses nothing.
     pub reach: AddressSpace,
 }
 
@@ -156,8 +156,8 @@ pub struct EngineNetContext {
 /// rebound around. Nothing is beyond `Loopback`, but it resolves through the same
 /// `dns`, so a navigation and its subresources look names up alike.
 ///
-/// Resolution through a `DnsResolver` is also what makes `net.dns` timings: the
-/// HTTP client's own lookup happens below sonar's level and emits no event.
+/// Sonar reports each lookup through the policy (`DnsResolved`), and the
+/// `net.dns` timings are made of those reports.
 pub fn reach_config(cfg: &FetcherConfig, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> FetcherConfig {
     FetcherConfig {
         dns_resolver: Some(Arc::new(crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach))),
@@ -1118,8 +1118,8 @@ mod policy_tests {
                 format!("{err:?}").contains("private network policy"),
                 "{source:?}: {err:?}"
             );
-            // Sonar retries a GET that failed to connect, and a refusal is a connect failure
-            // to it until GOS-322: each retry is judged again.
+            // Sonar retries a GET that failed to connect, and a refusal reaches it as a
+            // connect failure: each retry is judged again.
             let asked = dns.asked();
             assert!(
                 !asked.is_empty() && asked.iter().all(|name| name == "a.test"),
