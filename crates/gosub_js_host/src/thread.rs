@@ -682,6 +682,27 @@ impl ScriptHost for ParseHost {
         }
     }
 
+    /// Runs the listeners as a script of the parse, as [`Self::document_readiness`] does.
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        let mut host = self.host.borrow_mut();
+        let Ok(host) = host.get(&self.shared) else {
+            return Ok(true);
+        };
+        let running = Running {
+            id: self.shared.next_id(),
+            since: Instant::now(),
+            by_parse: true,
+            by_task: false,
+        };
+        let result = self
+            .shared
+            .running(host.as_mut(), running, |host| host.dispatch_event(event, lent));
+        if let Err(e) = &result {
+            (self.on_error)(e);
+        }
+        result
+    }
+
     fn fetch_scripts_with(&mut self, fetch: gosub_interface::script::ScriptFetch) {
         if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
             host.fetch_scripts_with(fetch);

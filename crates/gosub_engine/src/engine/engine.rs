@@ -10962,10 +10962,11 @@ mod tests {
             loop {
                 match events.recv().await {
                     Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
-                        // a line is from the script that wrote it
+                        // a line is from the script that wrote it; a listener's ("page ...")
+                        // carries the URL of the script that ran last
                         let file = origin.rsplit('/').next().unwrap_or_default();
                         assert!(
-                            file.is_empty() || file == format!("{text}.js"),
+                            file.is_empty() || file == format!("{text}.js") || text.starts_with("page "),
                             "{text} logged from {origin}"
                         );
                         output.push(text);
@@ -11018,6 +11019,22 @@ mod tests {
         ] {
             assert_eq!(requests.get(path), Some(&1), "{path}: {requests:?}");
         }
+    }
+
+    /// A parser-inserted external script fires `load` after it ran, and `error` when it
+    /// could not be fetched, deferred or not.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_external_script_fires_load_or_error_at_its_element() {
+        let page = "<script>globalThis.seen = []; \
+            document.addEventListener('DOMContentLoaded', () => console.log('page ' + seen.join()))</script>\
+            <script src=\"/block1.js\" onload=\"seen.push('load')\"></script>\
+            <script defer src=\"/missing.js\" onerror=\"seen.push('deferred ' + event.type)\"></script>\
+            <script src=\"/missing.js\" onerror=\"seen.push(event.type)\"></script>";
+
+        let (output, _) = served_page_output(page).await;
+
+        assert_eq!(output, ["block1", "page load,error,deferred error"]);
     }
 
     /// Two elements with the same `src` each run what the scan had fetched for them, which

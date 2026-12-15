@@ -14,7 +14,8 @@ use crate::net::resource_loader::ResourceLoader;
 use crate::net::types::ResourceKind;
 use gosub_html5::parser::ScriptSource;
 use gosub_interface::script::{
-    DocumentReadiness, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
+    ScriptValue,
 };
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -286,6 +287,17 @@ impl ScriptHost for Parsing {
 
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
         self.inner.borrow_mut().host.document_readiness(readiness, lent);
+    }
+
+    /// The listeners run on a script's time, as one of the parse's scripts.
+    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
+        let mut inner = self.inner.borrow_mut();
+        let limit = inner.limit;
+        let result = inner.bounded(limit, |host| host.dispatch_event(event, lent));
+        if let Err(e) = &result {
+            self.reports.lock().error(e);
+        }
+        result
     }
 
     fn terminator(&self) -> ScriptTerminator {

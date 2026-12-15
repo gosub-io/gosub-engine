@@ -192,7 +192,7 @@ pub struct Html5Parser<'tokens, C: HasDocument> {
     script_source: Option<Arc<dyn ScriptSource>>,
     /// URLs of the `defer` and `async` scripts seen so far, in document order. They run
     /// when the document has been parsed.
-    deferred_scripts: Vec<(String, ScriptTiming)>,
+    deferred_scripts: Vec<(NodeId, String, ScriptTiming)>,
     /// Time spent running scripts and waiting for external ones, in microseconds: not part
     /// of the time the parse itself took.
     script_us: u64,

@@ -70,7 +70,9 @@ fn is_script(doc: &dyn DomTree, id: NodeId) -> bool {
 /// `id` was made by the bindings: a script element among them has not started.
 pub(crate) fn created<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
     if read::<R, _>(s, |doc| is_script(doc, id))? {
-        dom::<R>(s)?.unstarted_scripts.borrow_mut().insert(id);
+        let dom = dom::<R>(s)?;
+        dom.unstarted_scripts.borrow_mut().insert(id);
+        dom.forced_async.borrow_mut().insert(id);
     }
     Ok(())
 }

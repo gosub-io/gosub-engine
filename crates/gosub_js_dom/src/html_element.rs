@@ -410,6 +410,38 @@ impl HTMLScriptElement {
     fn set_text<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
         write::<R, _>(s, |doc| doc.replace_all_with_text(this.id(), value))
     }
+
+    /// Reflects the `type` attribute.
+    #[attribute]
+    fn r#type<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        read::<R, _>(s, |doc| {
+            doc.get_attribute(this.id(), &DomString::from("type"))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    fn set_type<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set::<R>(s, this, "type", &value)
+    }
+
+    /// True for a script a script made, until `async` is set (the "force async" flag), and
+    /// for one with an `async` attribute.
+    #[attribute]
+    fn r#async<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        if crate::realm::dom::<R>(s)?.forced_async.borrow().contains(&this.id()) {
+            return Ok(true);
+        }
+        read::<R, _>(s, |doc| {
+            doc.get_attribute(this.id(), &DomString::from("async")).is_some()
+        })
+    }
+
+    fn set_async<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
+        crate::realm::dom::<R>(s)?.forced_async.borrow_mut().remove(&this.id());
+        let name = DomString::from("async");
+        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &name, Some(value)).map(|_| ()))
+    }
 }
 
 /// A URL-reflecting attribute (HTML 2.6.1): resolved against the document's URL.

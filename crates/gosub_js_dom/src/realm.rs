@@ -100,6 +100,10 @@ pub struct DomData<R: Runtime> {
     /// [`crate::script`].
     #[trace(skip)]
     pub(crate) unstarted_scripts: RefCell<HashSet<NodeId>>,
+    /// The script elements the bindings made whose `async` was not set: HTML's
+    /// "force async" flag.
+    #[trace(skip)]
+    pub(crate) forced_async: RefCell<HashSet<NodeId>>,
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
@@ -129,6 +133,7 @@ impl<R: Runtime> DomData<R> {
             time_origin: Instant::now(),
             readiness: Cell::new(DocumentReadiness::Loading),
             unstarted_scripts: RefCell::default(),
+            forced_async: RefCell::default(),
             script_loader: RefCell::default(),
         }
     }
