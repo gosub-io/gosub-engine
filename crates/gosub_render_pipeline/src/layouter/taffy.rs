@@ -5482,33 +5482,32 @@ fn option_of(doc: &dyn PipelineDocument, option: &Node) -> Option<MarkupOption> 
 
 /// A `<select>`'s options in order, through `<optgroup>`s.
 fn collect_options(doc: &dyn PipelineDocument, select: &Node) -> Vec<MarkupOption> {
-    fn walk(doc: &dyn PipelineDocument, node: &Node, out: &mut Vec<MarkupOption>) {
-        for child_id in &node.children {
-            let Some(child) = doc.get_node_by_id(*child_id) else {
-                continue;
-            };
-            let NodeType::Element(data) = &child.node_type else {
-                continue;
-            };
-            if data.tag_name.eq_ignore_ascii_case("optgroup") {
-                walk(doc, &child, out);
-            } else if data.tag_name.eq_ignore_ascii_case("option") {
-                let label = data
-                    .get_attribute("label")
-                    .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| text_content(doc, &child));
-                out.push(MarkupOption {
-                    node_id: child.node_id,
-                    label,
-                    selected: data.get_attribute("selected").is_some(),
-                    disabled: data.get_attribute("disabled").is_some(),
-                });
-            }
+    let mut out = Vec::new();
+    // a stack, not recursion: a script can nest `<optgroup>`s deeper than the stack allows
+    let mut stack: Vec<DomNodeId> = select.children.iter().rev().copied().collect();
+    while let Some(child_id) = stack.pop() {
+        let Some(child) = doc.get_node_by_id(child_id) else {
+            continue;
+        };
+        let NodeType::Element(data) = &child.node_type else {
+            continue;
+        };
+        if data.tag_name.eq_ignore_ascii_case("optgroup") {
+            stack.extend(child.children.iter().rev().copied());
+        } else if data.tag_name.eq_ignore_ascii_case("option") {
+            let label = data
+                .get_attribute("label")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| text_content(doc, &child));
+            out.push(MarkupOption {
+                node_id: child.node_id,
+                label,
+                selected: data.get_attribute("selected").is_some(),
+                disabled: data.get_attribute("disabled").is_some(),
+            });
         }
     }
-    let mut out = Vec::new();
-    walk(doc, select, &mut out);
     out
 }
 

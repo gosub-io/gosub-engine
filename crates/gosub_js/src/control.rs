@@ -28,6 +28,11 @@ pub struct RealmOptions {
     /// Engines: V8 per isolate, through the near-heap-limit callback; a limit of a few MiB or
     /// less, or a single allocation larger than the limit, can abort the process. SpiderMonkey
     /// per context, a soft cap (`JSGC_MAX_BYTES`).
+    ///
+    /// The memory of array buffers is limited to as many bytes again, apart from the heap: an
+    /// `ArrayBuffer` that would go past it is a `RangeError`. A resizable or growable buffer
+    /// is limited on its own, by its `maxByteLength`, and not counted with the others.
+    /// Engines: V8 through its array buffer allocator, and a check of `maxByteLength`.
     pub heap_limit: Option<usize>,
 }
 

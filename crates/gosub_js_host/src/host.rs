@@ -558,6 +558,12 @@ impl<R: Runtime> JsHost<R> {
                 }
                 s.run_jobs().map_err(ended)
             });
+            // a script that reached the heap limit is caught as it ends, inside the load it
+            // came with, so the realm says it, not `result`
+            let result = match result {
+                Ok(()) if self.realm.reached_heap_limit() => Err(ended(Ended::OutOfMemory)),
+                result => result,
+            };
             if result.is_err() {
                 self.realm.drop_jobs();
                 return result;
@@ -762,6 +768,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
 
     fn forget_termination(&mut self) {
         self.realm.forget_termination();
+    }
+
+    fn out_of_memory(&self) -> bool {
+        self.realm.reached_heap_limit()
     }
 }
 
@@ -2897,6 +2907,104 @@ pub(crate) mod tests {
                 host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
                 text("click true 7 1 b,job,click true 7 1 b,job")
             );
+        }
+
+        /// A script that reaches the heap limit is known to have, however it was run: a listener's
+        /// error is reported, not returned. The owner drops the host for it
+        /// ([`ScriptHost::out_of_memory`]).
+        #[test]
+        fn a_listener_job_or_timer_that_reaches_the_heap_limit_is_known() {
+            const HOARD: &str = "() => { const a = []; for (;;) a.push(new Array(1000).fill(0)); }";
+            let set_up = |code: &str| {
+                let mut host = lending_host();
+                let mut doc = parse(CLICKS);
+                host.execute_with(code, &origin(), to_change(&mut doc)).unwrap();
+                assert!(!host.out_of_memory());
+                (host, doc)
+            };
+
+            let (mut host, mut doc) = set_up(&format!("Promise.resolve().then({HOARD})"));
+            let checkpoint = host.microtask_checkpoint_with(to_change(&mut doc));
+            assert_eq!(checkpoint.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
+            assert!(host.out_of_memory(), "a promise job");
+
+            let (mut host, mut doc) = set_up(&format!("document.addEventListener('DOMContentLoaded', {HOARD})"));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert!(host.out_of_memory(), "a readiness listener");
+
+            let (mut host, mut doc) = set_up(&format!("document.addEventListener('click', {HOARD})"));
+            let b = doc.node_by_dom_id_in(NodeId::root(), &"b".into()).unwrap();
+            let click = MouseInput {
+                kind: "click",
+                target: b,
+                button: 0,
+                client_x: 1.0,
+                client_y: 1.0,
+                detail: 1,
+            };
+            let _ = host.dispatch_mouse_with(&click, to_change(&mut doc));
+            assert!(host.out_of_memory(), "a mouse listener");
+
+            let (mut host, mut doc) = set_up(&format!("addEventListener('focus', {HOARD})"));
+            let focus = DomEvent::new(
+                gosub_interface::script::EventTarget::Window,
+                "focus",
+                false,
+                false,
+                gosub_interface::script::EventDetail::Plain,
+            );
+            let _ = host.dispatch_event(&focus, to_change(&mut doc));
+            assert!(host.out_of_memory(), "an event listener");
+
+            let (mut host, mut doc) = set_up(&format!("setTimeout({HOARD}, 0)"));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let timers = host.run_timers_with(to_change(&mut doc));
+            assert_eq!(timers.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
+            assert!(host.out_of_memory(), "a timer");
+        }
+
+        /// A fetched script that reaches the heap limit ends the turn: the one fetched after it
+        /// does not run in it, and the turn answers with the heap limit.
+        #[test]
+        fn a_fetched_script_that_reaches_the_heap_limit_ends_the_turn() {
+            let mut host = lending_host();
+            host.fetch_scripts_with(std::sync::Arc::new(|url: &str| match url {
+                "https://example.org/a.js" => {
+                    Some("globalThis.kept = []; for (;;) kept.push(new Array(1000).fill(0));".to_owned())
+                }
+                "https://example.org/b.js" => Some("window.ranB = 1".to_owned()),
+                _ => None,
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/page".parse().ok();
+            host.execute_with(
+                "for (const src of ['a.js', 'b.js']) { \
+                   const s = document.createElement('script'); s.src = src; s.async = false; \
+                   document.head.appendChild(s); \
+                 }",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+
+            let start = std::time::Instant::now();
+            let ended = loop {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "the turn was not ended"
+                );
+                match host.next_timer() {
+                    Some(wait) if wait.is_zero() => {
+                        if let Err(e) = host.run_timers_with(to_change(&mut doc)) {
+                            break e;
+                        }
+                    }
+                    Some(wait) => std::thread::sleep(wait),
+                    None => panic!("the host is waiting for nothing"),
+                }
+            };
+            assert_eq!(ended.kind, ScriptErrorKind::OutOfMemory);
+            assert!(host.out_of_memory());
         }
 
         #[test]

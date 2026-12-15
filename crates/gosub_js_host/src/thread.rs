@@ -105,10 +105,10 @@ impl Scripts<'_> {
         &mut self,
         fire: impl FnOnce(&mut dyn ScriptHost) -> Result<bool, ScriptError>,
     ) -> Result<bool, ScriptError> {
-        let Ok(mut host) = self.host.try_borrow_mut() else {
+        let Ok(mut kept) = self.host.try_borrow_mut() else {
             return Ok(true);
         };
-        let Some(Ok(host)) = host.made.as_mut() else {
+        let Some(Ok(host)) = kept.made.as_mut() else {
             return Ok(true);
         };
         let running = Running {
@@ -117,7 +117,9 @@ impl Scripts<'_> {
             by_parse: false,
             by_task: true,
         };
-        self.shared.running(host.as_mut(), running, fire)
+        let fired = self.shared.running(host.as_mut(), running, fire);
+        kept.end_if_out_of_memory();
+        fired
     }
 }
 
@@ -391,6 +393,18 @@ impl Host {
             host
         })
     }
+
+    /// Drops the host once one of its scripts reached the heap limit
+    /// ([`ScriptHost::out_of_memory`]): the page's scripts are ended for good, and what they
+    /// kept is freed. Every script after that fails, and no timer, listener or job runs.
+    fn end_if_out_of_memory(&mut self) {
+        if matches!(&self.made, Some(Ok(host)) if host.out_of_memory()) {
+            log::warn!("the page's scripts reached the heap limit; none of them runs again");
+            self.made = Some(Err(unavailable(
+                "the page's scripts were ended: they reached the heap limit",
+            )));
+        }
+    }
 }
 
 /// Ends a timer callback that is still running `limit` after it started, until the thread
@@ -528,8 +542,8 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &m
         *lender = Some(newer);
     }
     let lender = lender.as_ref()?;
-    let mut host = host.borrow_mut();
-    let host = host.made.as_mut()?.as_mut().ok()?;
+    let mut kept = host.borrow_mut();
+    let host = kept.made.as_mut()?.as_mut().ok()?;
     if host.next_timer()?.is_zero() {
         let running = Running {
             id: shared.next_id(),
@@ -544,7 +558,9 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &m
                 }
             });
         });
+        kept.end_if_out_of_memory();
     }
+    let host = kept.made.as_mut()?.as_mut().ok()?;
     host.next_timer().map(|wait| Instant::now() + wait)
 }
 
@@ -562,8 +578,8 @@ fn run_script(
     report: &dyn Fn(&ScriptError),
     lent: Lent<'_>,
 ) -> ScriptResult {
-    let mut host = host.borrow_mut();
-    let host = host.get(shared);
+    let mut kept = host.borrow_mut();
+    let host = kept.get(shared);
     // A request to stop that came too late for the previous script is not for this one: its
     // watch only asks while `running` names it. Dropped before this script is named, so that
     // one made after that is kept.
@@ -585,6 +601,7 @@ fn run_script(
         }
     };
     *shared.running.lock() = None;
+    kept.end_if_out_of_memory();
 
     result
 }
@@ -651,7 +668,8 @@ impl ScriptHost for ParseHost {
 
     /// Runs the listeners it fires as a script of the parse, which the parse's watch ends.
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
-        if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
+        let mut kept = self.host.borrow_mut();
+        if let Ok(host) = kept.get(&self.shared) {
             let running = Running {
                 id: self.shared.next_id(),
                 since: Instant::now(),
@@ -660,6 +678,7 @@ impl ScriptHost for ParseHost {
             };
             self.shared
                 .running(host.as_mut(), running, |host| host.document_readiness(readiness, lent));
+            kept.end_if_out_of_memory();
         }
     }
 
@@ -1046,16 +1065,41 @@ mod tests {
         assert_eq!(value, Ok(ScriptValue::Number(2.0)));
     }
 
+    /// The page's realm goes with the script that ran out of memory, its promise jobs with it:
+    /// what the page keeps would have it reach the limit again.
     #[tokio::test]
-    async fn on_v8_the_promise_jobs_of_a_script_that_ran_out_of_memory_never_run() {
+    async fn on_v8_a_script_that_ran_out_of_memory_ends_the_pages_scripts_for_good() {
         let thread = v8_thread();
         let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
 
         let hoard = "globalThis.ran = []; Promise.resolve().then(() => ran.push('job')); \
                      (function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
         assert_eq!(run(hoard).await.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
-        assert_eq!(run("1 + 1").await, Ok(ScriptValue::Number(2.0)));
-        assert_eq!(run("ran.join()").await, Ok(ScriptValue::String(String::new())));
+        assert_eq!(
+            run("1 + 1").await.map_err(|e| e.kind),
+            Err(ScriptErrorKind::Unavailable)
+        );
+        assert_eq!(
+            run("ran.join()").await.map_err(|e| e.kind),
+            Err(ScriptErrorKind::Unavailable)
+        );
+    }
+
+    /// A timer that keeps what it allocates reaches the limit each time it runs. V8 aborts the
+    /// process after a few of those, so the first one ends the page's scripts.
+    #[tokio::test]
+    async fn on_v8_a_page_that_keeps_reaching_the_heap_limit_is_ended_for_good() {
+        let thread = v8_page_thread(LONG).await;
+        let run = |source: &str| thread.execute(source.to_owned(), ScriptOrigin::default(), LONG);
+
+        let hog = "globalThis.hog = []; \
+                   setInterval(() => { for (;;) hog.push(new Array(100000).fill(0.5)); }, 20); 1";
+        assert_eq!(run(hog).await, Ok(ScriptValue::Number(1.0)));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            run("hog.length").await.map_err(|e| e.kind),
+            Err(ScriptErrorKind::Unavailable)
+        );
     }
 
     #[tokio::test]
@@ -1095,6 +1139,123 @@ mod tests {
             run("ran.join()").await,
             Ok(ScriptValue::String("returned,threw".to_owned()))
         );
+    }
+
+    /// Runs scripts; a listener, a readiness step or a timer reaches the heap limit. Says
+    /// when it is dropped.
+    struct HogHost {
+        hit: bool,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl HogHost {
+        fn hit<T>(&mut self) -> Result<T, ScriptError> {
+            self.hit = true;
+            Err(ScriptError::new(ScriptErrorKind::OutOfMemory, "out of memory"))
+        }
+    }
+
+    impl Drop for HogHost {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ScriptHost for HogHost {
+        fn execute_with(&mut self, _source: &str, _origin: &ScriptOrigin, _lent: Lent<'_>) -> ScriptResult {
+            Ok(ScriptValue::Number(1.0))
+        }
+
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
+            Ok(())
+        }
+
+        fn document_readiness(&mut self, _readiness: DocumentReadiness, _lent: Lent<'_>) {
+            let _ = self.hit::<()>();
+        }
+
+        fn next_timer(&mut self) -> Option<Duration> {
+            Some(Duration::ZERO)
+        }
+
+        fn run_timers_with(&mut self, _lent: Lent<'_>) -> Result<(), ScriptError> {
+            self.hit()
+        }
+
+        fn dispatch_event(&mut self, _event: &DomEvent, _lent: Lent<'_>) -> Result<bool, ScriptError> {
+            self.hit()
+        }
+
+        fn terminator(&self) -> ScriptTerminator {
+            ScriptTerminator::noop()
+        }
+
+        fn out_of_memory(&self) -> bool {
+            self.hit
+        }
+    }
+
+    fn hog_thread() -> (ScriptThread, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dropped);
+        let thread = ScriptThread::new(
+            Box::new(move || {
+                Ok(Box::new(HogHost {
+                    hit: false,
+                    dropped: flag,
+                }) as Box<dyn ScriptHost>)
+            }),
+            Arc::default(),
+        );
+        (thread, dropped)
+    }
+
+    async fn ended_for_good(thread: &ScriptThread, dropped: &AtomicBool) {
+        let next = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert_eq!(next.map_err(|e| e.kind), Err(ScriptErrorKind::Unavailable));
+        assert!(dropped.load(Ordering::SeqCst), "the host is dropped");
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_reaches_the_heap_limit_ends_the_pages_scripts_for_good() {
+        let (thread, dropped) = hog_thread();
+        let first = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert_eq!(first, Ok(ScriptValue::Number(1.0)));
+
+        let (seen, active) = oneshot::channel();
+        thread
+            .run_task_with_scripts(Box::new(move |_, scripts| {
+                use gosub_interface::script::{EventDetail, EventTarget};
+                let event = DomEvent::new(EventTarget::Window, "click", false, false, EventDetail::Plain);
+                let fired = scripts.dispatch_event(&event, Lent::default());
+                assert_eq!(fired.map_err(|e| e.kind), Err(ScriptErrorKind::OutOfMemory));
+                let _ = seen.send(scripts.active());
+            }))
+            .unwrap();
+        assert!(!active.await.unwrap(), "no scripts are left to fire at");
+        ended_for_good(&thread, &dropped).await;
+    }
+
+    #[tokio::test]
+    async fn a_readiness_listener_that_reaches_the_heap_limit_ends_the_pages_scripts_for_good() {
+        let (thread, dropped) = hog_thread();
+        let (source, _) = document_scripts(thread, LONG);
+        parse_with(&source, |host| {
+            host.document_readiness(DocumentReadiness::Complete, Lent::default());
+        })
+        .await;
+        ended_for_good(&source.thread, &dropped).await;
+    }
+
+    #[tokio::test]
+    async fn a_timer_that_reaches_the_heap_limit_ends_the_pages_scripts_for_good() {
+        let (thread, dropped) = hog_thread();
+        thread.lend_with(Box::new(|_, run| run(Lent::default())));
+        thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
+        // makes the host; its timer is due at once
+        let first = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
+        assert_eq!(first, Ok(ScriptValue::Number(1.0)));
+        ended_for_good(&thread, &dropped).await;
     }
 
     /// A thread with a page kept on it (an empty one) and a lender that lends nothing, after a

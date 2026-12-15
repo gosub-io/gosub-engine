@@ -140,23 +140,18 @@ pub fn document_title<C: RenderConfiguration>(doc: &EngineDocument<C>) -> Option
 /// `content`, wherever it sits, as Blink and WebKit take it (css-viewport-1 does not say which
 /// one counts when there are several).
 pub fn viewport_meta_content<C: RenderConfiguration>(doc: &EngineDocument<C>) -> Option<String> {
-    fn walk<C: RenderConfiguration>(doc: &EngineDocument<C>, node: NodeId, found: &mut Option<String>) {
-        for &child in doc.children(node) {
-            if doc.tag_name(child).is_some_and(|t| t.eq_ignore_ascii_case("meta"))
-                && doc
-                    .attribute(child, "name")
-                    .is_some_and(|n| n.eq_ignore_ascii_case("viewport"))
-            {
-                if let Some(content) = doc.attribute(child, "content") {
-                    *found = Some(content.to_string());
-                }
+    let mut found = None;
+    for node in tree_order(doc, doc.root()) {
+        if doc.tag_name(node).is_some_and(|t| t.eq_ignore_ascii_case("meta"))
+            && doc
+                .attribute(node, "name")
+                .is_some_and(|n| n.eq_ignore_ascii_case("viewport"))
+        {
+            if let Some(content) = doc.attribute(node, "content") {
+                found = Some(content.to_string());
             }
-            walk::<C>(doc, child, found);
         }
     }
-
-    let mut found = None;
-    walk::<C>(doc, doc.root(), &mut found);
     found
 }
 
@@ -243,50 +238,52 @@ pub fn link_referrer_policy<C: RenderConfiguration>(
 /// `apple-touch-icon*`) resolved against `base_url`, else `/favicon.ico` for
 /// http(s) documents.
 pub fn favicon_url<C: RenderConfiguration>(doc: &EngineDocument<C>, base_url: &url::Url) -> Option<url::Url> {
-    fn walk<C: RenderConfiguration>(doc: &EngineDocument<C>, node: NodeId, base: &url::Url) -> Option<url::Url> {
-        for &child in doc.children(node) {
-            if doc.tag_name(child).is_some_and(|t| t.eq_ignore_ascii_case("link")) {
-                let is_icon = doc.attribute(child, "rel").is_some_and(|rel| {
-                    rel.split_ascii_whitespace().any(|t| {
-                        // Compared as bytes: slicing the `str` at 16 panics when a
-                        // page puts a multi-byte character across that offset.
-                        t.eq_ignore_ascii_case("icon")
-                            || t.as_bytes()
-                                .get(..16)
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"apple-touch-icon"))
-                    })
-                });
-                if is_icon {
-                    if let Some(url) = doc.attribute(child, "href").and_then(|h| base.join(h).ok()) {
-                        return Some(url);
-                    }
-                }
-            }
-            if let Some(found) = walk::<C>(doc, child, base) {
-                return Some(found);
-            }
-        }
-        None
-    }
+    let is_icon = |node: NodeId| {
+        doc.tag_name(node).is_some_and(|t| t.eq_ignore_ascii_case("link"))
+            && doc.attribute(node, "rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|t| {
+                    // Compared as bytes: slicing the `str` at 16 panics when a
+                    // page puts a multi-byte character across that offset.
+                    t.eq_ignore_ascii_case("icon")
+                        || t.as_bytes()
+                            .get(..16)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"apple-touch-icon"))
+                })
+            })
+    };
 
-    walk::<C>(doc, doc.root(), base_url).or_else(|| {
-        matches!(base_url.scheme(), "http" | "https")
-            .then(|| base_url.join("/favicon.ico").ok())
-            .flatten()
+    tree_order(doc, doc.root())
+        .filter(|&node| is_icon(node))
+        .find_map(|node| doc.attribute(node, "href").and_then(|h| base_url.join(h).ok()))
+        .or_else(|| {
+            matches!(base_url.scheme(), "http" | "https")
+                .then(|| base_url.join("/favicon.ico").ok())
+                .flatten()
+        })
+}
+
+/// The nodes below `root`, in tree order. With a stack, not by recursion: a script can nest
+/// elements deeper than the thread's stack allows.
+fn tree_order<C: RenderConfiguration>(doc: &EngineDocument<C>, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut stack: Vec<NodeId> = doc.children(root).iter().rev().copied().collect();
+    std::iter::from_fn(move || {
+        let node = stack.pop()?;
+        stack.extend(doc.children(node).iter().rev());
+        Some(node)
     })
 }
 
 fn find_title<C: RenderConfiguration>(doc: &EngineDocument<C>, node_id: NodeId) -> Option<String> {
-    for &child in doc.children(node_id) {
+    // a stack, not recursion, as in `tree_order`; no <title> is looked for inside another
+    let mut stack: Vec<NodeId> = doc.children(node_id).iter().rev().copied().collect();
+    while let Some(child) = stack.pop() {
         if doc.node_type(child) != NodeType::ElementNode {
             continue;
         }
 
         let is_title = doc.tag_name(child).is_some_and(|t| t.eq_ignore_ascii_case("title"));
         if !is_title {
-            if let Some(found) = find_title(doc, child) {
-                return Some(found);
-            }
+            stack.extend(doc.children(child).iter().rev());
             continue;
         }
 
@@ -339,5 +336,49 @@ mod tests {
         assert_eq!(form(r#"rel="noreferrer""#), Some(ReferrerPolicy::NoReferrer));
         assert_eq!(form(r#"referrerpolicy="origin""#), None);
         assert_eq!(policy_of(r#"<img id="x" src="/i.png" referrerpolicy="origin">"#), None);
+    }
+
+    /// A script can nest elements as deep as it likes. The document's title, viewport and icon
+    /// are still found, without running out of stack, below 100 000 levels.
+    #[test]
+    fn a_deep_tree_is_searched_without_running_out_of_stack() {
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>("<!doctype html><body id=b>");
+        let element = |doc: &mut EngineDocument<DefaultRenderConfig>, name: &str, attrs: &[(&str, &str)]| {
+            let mut attributes = Attributes::new();
+            for (name, value) in attrs {
+                attributes.insert((*name).to_string(), (*value).to_string());
+            }
+            doc.create_element(
+                name,
+                Some(gosub_html5::node::HTML_NAMESPACE),
+                attributes,
+                Location::default(),
+            )
+        };
+        let mut parent = doc.node_by_named_id("b").expect("a body");
+        for _ in 0..100_000 {
+            let div = element(&mut doc, "div", &[]);
+            doc.attach_node(div, parent, None).expect("attached");
+            parent = div;
+        }
+        let title = element(&mut doc, "title", &[]);
+        let text = doc.create_text("deep", Location::default());
+        let meta = element(&mut doc, "meta", &[("name", "viewport"), ("content", "width=1")]);
+        let link = element(&mut doc, "link", &[("rel", "icon"), ("href", "/deep.png")]);
+        for node in [title, meta, link] {
+            doc.attach_node(node, parent, None).expect("attached");
+        }
+        doc.attach_node(text, title, None).expect("attached");
+
+        let base = url::Url::parse("https://example.com/").expect("a url");
+        assert_eq!(document_title(&doc).as_deref(), Some("deep"));
+        assert_eq!(viewport_meta_content(&doc).as_deref(), Some("width=1"));
+        assert_eq!(
+            favicon_url(&doc, &base).map(String::from).as_deref(),
+            Some("https://example.com/deep.png")
+        );
     }
 }
