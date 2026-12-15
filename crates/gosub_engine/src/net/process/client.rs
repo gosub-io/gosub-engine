@@ -1630,6 +1630,8 @@ fn drain_ring(ring: RingFd, stream_end: Option<StreamEnd>) -> Arc<gosub_sonar::n
             total_timeout: None,
             // No cap: nothing here holds the body, and the in-process path has none.
             max_size: None,
+            // Only counts towards `max_size`.
+            already_read: 0,
             // What the in-process fetcher keeps for a subscriber that attaches late.
             replay_limit: gosub_sonar::net::shared_body::DEFAULT_REPLAY_LIMIT,
         },

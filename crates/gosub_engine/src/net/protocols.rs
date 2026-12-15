@@ -273,7 +273,7 @@ pub fn refuse(
     log::warn!("refusing {} request for {url} (kind {:?})", protocol.scheme(), req.kind);
     observer.on_event(NetEvent::Accepted {
         url: url.clone(),
-        joined: false,
+        joined: None,
     });
     observer.on_event(NetEvent::Blocked {
         url: url.clone(),
@@ -302,7 +302,7 @@ pub async fn run(
     let url = request.url.clone();
     observer.on_event(NetEvent::Accepted {
         url: url.clone(),
-        joined: false,
+        joined: None,
     });
     observer.on_event(NetEvent::Started { url: url.clone() });
     let started = std::time::Instant::now();

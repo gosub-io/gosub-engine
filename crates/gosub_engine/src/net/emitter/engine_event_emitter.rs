@@ -205,7 +205,7 @@ impl NetObserver for EngineEventEmitter {
             // The request's row opens on the first of these; see `open`.
             NetEvent::Accepted { url, joined } => {
                 self.open(&url);
-                if joined {
+                if joined.is_some() {
                     self.emit(ResourceEvent::Joined {
                         request_id: self.req_id,
                         reference: self.reference,
@@ -467,6 +467,16 @@ mod tests {
         assert!(matches!(classify(&err), LoadError::Transfer { .. }));
     }
 
+    /// A body over its cap fails the transfer, as a broken body does, with sonar's text.
+    #[test]
+    fn a_body_over_its_cap_is_a_transfer_failure() {
+        let err = anyhow::Error::from(NetError::BodyTooLarge { max: 1024 });
+        match classify(&err) {
+            LoadError::Transfer { message } => assert_eq!(message, "body exceeded maximum size of 1024 bytes"),
+            other => panic!("expected a transfer failure, got {other:?}"),
+        }
+    }
+
     /// Build an emitter wired to a channel the test can read back.
     fn emitter() -> (EngineEventEmitter, tokio::sync::broadcast::Receiver<ResourceUpdate>) {
         let (resource_tx, rx) = tokio::sync::broadcast::channel(16);
@@ -569,7 +579,7 @@ mod tests {
         let target = url("https://does-not-resolve.test/");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         for attempt in 1..=2 {
             emitter.on_event(NetEvent::Started { url: target.clone() });
@@ -596,7 +606,7 @@ mod tests {
         let target = url("http://insecure.test/a.css");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         emitter.on_event(NetEvent::Blocked {
             url: target.clone(),
@@ -632,7 +642,7 @@ mod tests {
         let (joined, mut rx) = emitter();
         joined.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         joined.on_event(NetEvent::Finished {
             url: target.clone(),
@@ -659,7 +669,7 @@ mod tests {
         let (emitter, mut rx) = emitter();
         emitter.on_event(NetEvent::Accepted {
             url: url("https://example.test/a.css"),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         let events = drain(&mut rx);
         assert_eq!(events.len(), 2, "{events:?}");
@@ -678,7 +688,7 @@ mod tests {
         let (failed, mut rx) = emitter();
         failed.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         failed.on_event(NetEvent::Failed {
             url: target.clone(),
@@ -689,7 +699,7 @@ mod tests {
         let (cancelled, mut rx) = emitter();
         cancelled.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         cancelled.on_event(NetEvent::Cancelled {
             url: target,
@@ -705,7 +715,7 @@ mod tests {
         let emitter = emitter.in_background();
         emitter.on_event(NetEvent::Accepted {
             url: url("https://example.test/a.css"),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         assert_eq!(names(&mut rx), ["started", "joined"]);
     }
