@@ -3,15 +3,18 @@
 //! `localStorage`/`sessionStorage`.
 //!
 //! The realm reads and writes a [`StorageArea`] its host hands it; [`Storage`] is one kept in
-//! memory. Named properties (`localStorage.key = value`) are not supported: a page uses
-//! `getItem` and `setItem`.
+//! memory. Its keys are named properties too: `localStorage.key = value` stores, `delete`
+//! removes.
 
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
 
-use gosub_js::{JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
-use gosub_js_macros::{interface, Trace};
+use gosub_js::{
+    Args, Class, DomString, ErrorKind, FromJs, JsResult, Member, NamedProps, PropertyFlags, Runtime, Scope,
+    ScriptOrigin,
+};
+use gosub_js_macros::Trace;
 
 use crate::dom_exception::{self, ErrorName};
 
@@ -178,45 +181,149 @@ pub struct StorageData {
 
 pub struct WebStorage;
 
-// [Exposed=Window] interface Storage, without the named property getter, setter and deleter
-#[interface(name = "Storage", data = StorageData)]
-impl WebStorage {
-    #[attribute(readonly)]
-    fn length(this: &StorageData) -> u32 {
-        u32::try_from(this.area.len()).unwrap_or(u32::MAX)
-    }
+// [Exposed=Window] interface Storage. Written without `#[interface]`, which has no named
+// properties: `localStorage.key = value` is the named property setter, `getItem`'s twin.
+impl<R: Runtime> Class<R> for WebStorage {
+    type Data = StorageData;
+    const NAME: &'static str = "Storage";
+    const MEMBERS: &'static [Member<R>] = &[
+        Member::readonly_attribute("length", length::<R>),
+        Member::operation("key", 1, key::<R>),
+        Member::operation("getItem", 1, get_item::<R>),
+        Member::operation("setItem", 2, set_item::<R>),
+        Member::operation("removeItem", 1, remove_item::<R>),
+        Member::operation("clear", 0, clear::<R>),
+    ];
+    const NAMED: Option<NamedProps<R>> = Some(NamedProps {
+        names: named_names::<R>,
+        supports: Some(named_supports::<R>),
+        get: named_get::<R>,
+        set: Some(named_set::<R>),
+        delete: Some(named_delete::<R>),
+        override_builtins: false,
+        unenumerable: false,
+    });
+}
 
-    #[operation]
-    fn key(this: &StorageData, index: u32) -> Option<String> {
-        this.area.key(index as usize)
+fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'s StorageData> {
+    let this = args.this();
+    match s.as_object(this).and_then(|o| s.unwrap::<WebStorage>(o)) {
+        Some(data) => Ok(data),
+        None => Err(s.throw_error(ErrorKind::TypeError, "Illegal invocation")),
     }
+}
 
-    #[operation]
-    fn get_item(this: &StorageData, key: String) -> Option<String> {
-        this.area.get_item(&key)
+/// The `DOMString` arguments of an operation, `count` of them.
+fn strings<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    args: &Args<'s, R>,
+    count: usize,
+    label: &str,
+) -> JsResult<Vec<String>> {
+    if args.len() < count {
+        let plural = if count == 1 { "" } else { "s" };
+        let message = format!("Storage.{label}: {count} argument{plural} required");
+        return Err(s.throw_error(ErrorKind::TypeError, &message));
     }
+    (0..count)
+        .map(|index| Ok(s.to_dom_string(args.get(index))?.to_string_lossy().into_owned()))
+        .collect()
+}
 
-    #[operation]
-    fn set_item<'s, R: Runtime>(this: &StorageData, s: &mut R::Scope<'s>, key: String, value: String) -> JsResult<()> {
-        match this.area.set_item(&key, &value) {
-            Ok(()) => Ok(()),
-            Err(StorageError::QuotaExceeded) => Err(dom_exception::throw::<R>(
-                s,
-                ErrorName::QuotaExceededError,
-                "Storage.setItem: the storage quota has been exceeded",
-            )),
-        }
+fn optional_string<'s, R: Runtime>(s: &mut R::Scope<'s>, value: Option<String>) -> JsResult<R::Value<'s>> {
+    match value {
+        Some(value) => Ok(s.string(&value)?.into()),
+        None => Ok(s.null()),
     }
+}
 
-    #[operation]
-    fn remove_item(this: &StorageData, key: String) {
-        this.area.remove_item(&key);
-    }
+fn length<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this::<R>(s, args)?;
+    Ok(s.number(data.area.len() as f64))
+}
 
-    #[operation]
-    fn clear(this: &StorageData) {
-        this.area.clear();
+fn key<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this::<R>(s, args)?;
+    if args.is_empty() {
+        return Err(s.throw_error(ErrorKind::TypeError, "Storage.key: 1 argument required"));
     }
+    let index = <u32 as FromJs<R>>::from_js(s, args.get(0))?;
+    let key = data.area.key(index as usize);
+    optional_string::<R>(s, key)
+}
+
+fn get_item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this::<R>(s, args)?;
+    let [key] = <[String; 1]>::try_from(strings::<R>(s, args, 1, "getItem")?).unwrap_or_default();
+    let value = data.area.get_item(&key);
+    optional_string::<R>(s, value)
+}
+
+fn store<'s, R: Runtime>(s: &mut R::Scope<'s>, data: &StorageData, key: &str, value: &str) -> JsResult<()> {
+    match data.area.set_item(key, value) {
+        Ok(()) => Ok(()),
+        Err(StorageError::QuotaExceeded) => Err(dom_exception::throw::<R>(
+            s,
+            ErrorName::QuotaExceededError,
+            "Storage.setItem: the storage quota has been exceeded",
+        )),
+    }
+}
+
+fn set_item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this::<R>(s, args)?;
+    let [key, value] = <[String; 2]>::try_from(strings::<R>(s, args, 2, "setItem")?).unwrap_or_default();
+    store::<R>(s, data, &key, &value)?;
+    Ok(s.undefined())
+}
+
+fn remove_item<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let data = this::<R>(s, args)?;
+    let [key] = <[String; 1]>::try_from(strings::<R>(s, args, 1, "removeItem")?).unwrap_or_default();
+    data.area.remove_item(&key);
+    Ok(s.undefined())
+}
+
+fn clear<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    this::<R>(s, args)?.area.clear();
+    Ok(s.undefined())
+}
+
+/// The keys, in order: the supported property names.
+fn named_names<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<Vec<DomString>> {
+    let data = this::<R>(s, args)?;
+    Ok((0..data.area.len())
+        .filter_map(|index| data.area.key(index))
+        .map(DomString::from)
+        .collect())
+}
+
+fn named_supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<bool> {
+    let data = this::<R>(s, args)?;
+    Ok(data.area.get_item(&name.to_string_lossy()).is_some())
+}
+
+fn named_get<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    args: &Args<'s, R>,
+    name: &DomString,
+) -> JsResult<Option<R::Value<'s>>> {
+    let data = this::<R>(s, args)?;
+    match data.area.get_item(&name.to_string_lossy()) {
+        Some(value) => Ok(Some(s.string(&value)?.into())),
+        None => Ok(None),
+    }
+}
+
+fn named_set<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<()> {
+    let data = this::<R>(s, args)?;
+    let value = s.to_dom_string(args.get(0))?.to_string_lossy().into_owned();
+    store::<R>(s, data, &name.to_string_lossy(), &value)
+}
+
+fn named_delete<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>, name: &DomString) -> JsResult<bool> {
+    this::<R>(s, args)?.area.remove_item(&name.to_string_lossy());
+    Ok(true)
 }
 
 /// The page's `localStorage` and `sessionStorage` areas.
