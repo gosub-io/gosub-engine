@@ -23,6 +23,7 @@ use gosub_js_macros::{interface, Trace};
 
 use gosub_shared::node::NodeId;
 
+use crate::activation;
 use crate::node::Node;
 use crate::realm::{dom, read, wrap};
 
@@ -870,6 +871,17 @@ pub(crate) fn dispatch<'s, R: Runtime>(
         return Err(dom_exception::throw::<R>(s, ErrorName::InvalidStateError, &message));
     }
 
+    // a click a script fires activates what it reaches; the engine carries out the user's
+    let activation = match s.unwrap::<Node>(target).map(|node| node.id()) {
+        Some(id)
+            if !data.trusted.get()
+                && data.kind.borrow().as_str() == Some("click")
+                && s.unwrap::<MouseEvent>(event).is_some() =>
+        {
+            activation::before::<R>(s, id, data.bubbles.get())?
+        }
+        _ => None,
+    };
     data.dispatching.set(true);
     let result = run::<R>(s, target, event, data);
     data.phase.set(Event::NONE);
@@ -880,7 +892,11 @@ pub(crate) fn dispatch<'s, R: Runtime>(
     data.dispatching.set(false);
     data.stop_propagation.set(false);
     data.stop_immediate_propagation.set(false);
-    result.map(|()| !data.canceled.get())
+    result?;
+    if let Some(activation) = activation {
+        activation::after::<R>(s, activation, data.canceled.get())?;
+    }
+    Ok(!data.canceled.get())
 }
 
 fn run<'s, R: Runtime>(

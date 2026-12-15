@@ -11,6 +11,7 @@
 //! as long as any node of its tree can be reached: in the document, for the realm's life. A
 //! detached tree nothing reaches any more is freed from the document.
 
+mod activation;
 mod dataset;
 mod document;
 mod element;
@@ -56,7 +57,7 @@ pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
 pub use ui_event::{
     fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
-    PopStateEvent, PopStateEventData,
+    PopStateEvent, PopStateEventData, SubmitEvent, SubmitEventData,
 };
 
 /// How WebIDL defines an interface object on the global: writable, not enumerable,
@@ -117,6 +118,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, FocusEvent>(s, global)?;
     interface::<R, HashChangeEvent>(s, global)?;
     interface::<R, PopStateEvent>(s, global)?;
+    interface::<R, SubmitEvent>(s, global)?;
     interface::<R, ErrorEvent>(s, global)?;
     interface::<R, PromiseRejectionEvent>(s, global)?;
     interface::<R, Node>(s, global)?;

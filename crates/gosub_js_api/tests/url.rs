@@ -219,7 +219,7 @@ fn location_hash_asks_the_host_for_a_fragment_navigation() {
     let hrefs: Vec<&str> = asked
         .iter()
         .map(|nav| match nav {
-            Navigation::Fragment(url) => url.href(),
+            Navigation::Fragment { url, push: None } => url.href(),
             other => panic!("not a fragment navigation: {other:?}"),
         })
         .collect();

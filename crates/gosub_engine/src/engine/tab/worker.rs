@@ -61,6 +61,10 @@ const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 /// realm keeps the same count (`gosub_js_api::history::MAX_ENTRIES`).
 const MAX_DOCUMENT_ENTRIES: usize = 50;
 
+/// The bit of the state keys the tab makes for entries of a document's own that its scripts
+/// did not make (a fragment the user followed); the realm's keys count up from 0.
+const TAB_STATE_KEYS: u64 = 1 << 63;
+
 /// Move an accepted offer's spooled body to `target_path`, returning the bytes written.
 /// Blocking; callers run it on the blocking pool.
 ///
@@ -2846,7 +2850,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// history like a real navigation would (fresh navigations push, traversals just moved
     /// the cursor), scrolls to the indicated part, and reports the navigation as finished so
     /// the shell updates its address bar.
-    fn navigate_same_document(&mut self, url: Url, history: HistoryIntent) {
+    ///
+    /// `key` is the state key the page's realm gave a new entry (`location.hash`); one the tab
+    /// makes, for a fragment the user followed, has [`TAB_STATE_KEYS`] set.
+    fn navigate_same_document(&mut self, url: Url, history: HistoryIntent, key: Option<u64>) {
         let nav_id = NavigationId::new();
         self.send_event(EngineEvent::Navigation {
             tab_id: self.tab_id,
@@ -2871,11 +2878,20 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     .document_entry
                     .and_then(|e| self.history.entry(e))
                     .is_some_and(|e| e.post);
-                let entry = self.history.push(url.clone(), Some(self.title.clone()));
-                self.history.set_post(entry, post);
-                self.history.set_document(entry, Some(self.script_page), None);
+                let entry = self.history.push_within(
+                    self.script_page,
+                    MAX_DOCUMENT_ENTRIES,
+                    url.clone(),
+                    Some(self.title.clone()),
+                );
+                if let Some(entry) = entry {
+                    self.history.set_post(entry, post);
+                    let key = key.unwrap_or(TAB_STATE_KEYS | entry.0 as u64);
+                    self.history.set_document(entry, Some(self.script_page), Some(key));
+                }
             }
-            HistoryIntent::Reload | HistoryIntent::Replace | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
+            HistoryIntent::Replace => self.history.replace_current_url(url.clone()),
+            HistoryIntent::Reload | HistoryIntent::Traverse(_) | HistoryIntent::StandIn => {}
         }
         self.document_entry = self.history.current();
         self.scroll_reset = false;
@@ -2884,11 +2900,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             let state = match history {
                 // a key of the shown document's realm only: one made by an earlier document of
                 // the entry names another state here
-                HistoryIntent::Traverse(entry) => self
-                    .history
-                    .entry(entry)
-                    .filter(|e| e.document == Some(self.script_page))
-                    .and_then(|e| e.state),
+                HistoryIntent::Traverse(entry) => match self.history.entry(entry) {
+                    Some(e) if e.document == Some(self.script_page) => e.state,
+                    _ => Some(gosub_js_api::history::NOT_THIS_DOCUMENTS),
+                },
+                // the new entry's, which the realm counts; the replaced one keeps its own, so
+                // the realm stays where it is
+                HistoryIntent::Push | HistoryIntent::Replace => self.history.current_entry().and_then(|e| e.state),
                 _ => None,
             };
             self.context
@@ -2957,6 +2975,57 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.traverse_by(delta);
                 return;
             }
+            ScriptNavigation::Fragment { url, push } => {
+                let intent = if push.is_some() {
+                    HistoryIntent::Push
+                } else {
+                    HistoryIntent::Replace
+                };
+                match Url::parse(&url) {
+                    // the realm made its entry already: it does not wait behind the others
+                    Ok(url) if self.is_same_document(&url) => self.navigate_same_document(url, intent, push),
+                    _ if !self.page_may_navigate_to(&url) => {}
+                    _ => {
+                        let initiator = self.current_url.clone();
+                        self.navigate_request(
+                            url,
+                            Method::GET,
+                            None,
+                            intent,
+                            initiator.as_ref(),
+                            None,
+                            CacheMode::Default,
+                        );
+                    }
+                }
+                return;
+            }
+            ScriptNavigation::Submit { form, submitter } => {
+                self.context.submit_form(form, submitter);
+                self.apply_input_effects();
+                return;
+            }
+            ScriptNavigation::Navigate { url, replace } => {
+                if !self.page_may_navigate_to(&url) {
+                    return;
+                }
+                let intent = if replace {
+                    HistoryIntent::Replace
+                } else {
+                    HistoryIntent::Push
+                };
+                let initiator = self.current_url.clone();
+                self.navigate_request(
+                    url,
+                    Method::GET,
+                    None,
+                    intent,
+                    initiator.as_ref(),
+                    None,
+                    CacheMode::Default,
+                );
+                return;
+            }
         };
         // The realm checked the URL may be rewritten to ("can have its URL rewritten"); the
         // entry must still be the shown document's, which a traversal on its way has left.
@@ -2969,20 +3038,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
         if self.is_loading || self.stand_in {
             return;
         }
-        if push && self.history.entries_of(self.script_page) < MAX_DOCUMENT_ENTRIES {
+        if push {
             self.save_scroll();
             let post = self.history.entry(entry).is_some_and(|e| e.post);
-            let new = self.history.push(url.clone(), Some(self.title.clone()));
-            self.history.set_post(new, post);
-            self.history.set_document(new, Some(self.script_page), Some(state));
-            self.document_entry = Some(new);
-        } else if push {
-            self.save_scroll();
-            if let Some(current) = self
-                .history
-                .shift_in(self.script_page, url.clone(), Some(self.title.clone()))
-            {
-                self.history.set_document(current, Some(self.script_page), Some(state));
+            if let Some(new) = self.history.push_within(
+                self.script_page,
+                MAX_DOCUMENT_ENTRIES,
+                url.clone(),
+                Some(self.title.clone()),
+            ) {
+                self.history.set_post(new, post);
+                self.history.set_document(new, Some(self.script_page), Some(state));
+                self.document_entry = Some(new);
             }
         } else {
             self.history.replace_current_url(url.clone());
@@ -2990,6 +3057,19 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
         self.current_url = Some(url);
         self.emit_history_changed();
+    }
+
+    /// Whether a script of the shown page may take the tab to `url`: as a link may (see
+    /// [`crate::engine::tab::page_may_navigate`]).
+    fn page_may_navigate_to(&self, url: &str) -> bool {
+        let allowed = match (self.current_url.as_ref(), Url::parse(url)) {
+            (Some(current), Ok(to)) => crate::engine::tab::page_may_navigate(current, &to),
+            _ => false,
+        };
+        if !allowed {
+            log::debug!("script navigation to {url} not followed: scheme not allowed from a page");
+        }
+        allowed
     }
 
     /// `delta` entries back (negative) or forward, as that many presses of the buttons; nothing
@@ -3133,7 +3213,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
                 return;
             }
-            self.navigate_same_document(url, history);
+            self.navigate_same_document(url, history, None);
             return;
         }
         if self.acting_on_replies {

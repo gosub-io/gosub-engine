@@ -2480,6 +2480,40 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         Some(InputTaken::Document { changed })
     }
 
+    /// A form a page's script submitted (a submit button's `click()`, its `submit` event not
+    /// canceled): the request the user's click would make goes out with the input effects
+    /// ([`Self::take_input_effects`]). The form's constraints are not checked for it.
+    pub(crate) fn submit_form(
+        &mut self,
+        form: gosub_shared::node::NodeId,
+        submitter: Option<gosub_shared::node::NodeId>,
+    ) {
+        let request = move |page: &mut DocumentState<C>| {
+            let doc = page.document()?.clone();
+            let base = doc.url()?;
+            crate::engine::form::submission(&doc, &page.interaction_snapshot(), form, submitter, &base)
+        };
+        self.page_task_then(request, |ctx, submission| {
+            let Some(submission) = submission else {
+                return;
+            };
+            let asked = InputProvenance {
+                pointer: false,
+                chord: ClipboardChord::None,
+                scroll_key: None,
+            };
+            ctx.input_effects.push((
+                asked,
+                crate::fork_server::protocol::Effect::Navigate {
+                    url: submission.url.to_string(),
+                    post: submission.post,
+                    body: submission.body,
+                    referrer_policy: submission.referrer_policy.map(Into::into),
+                },
+            ));
+        });
+    }
+
     /// The document moved from `old_url` to another entry of its own, at `new_url`, without a
     /// load: a fragment, or a traversal to an entry it made. `state` is the key its scripts keep
     /// the entry's state under. Its `popstate` listeners hear of it, then its `hashchange` ones

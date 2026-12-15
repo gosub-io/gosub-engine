@@ -828,8 +828,7 @@ fn reply(response: &PageResponse) -> gosub_js_api::fetch::Reply {
     }
 }
 
-/// Hands what a script asked for to `sink`. A new fragment through `location.hash` is not
-/// carried out yet.
+/// Hands what a script asked for to `sink`.
 fn asked(sink: Option<&dyn Fn(ScriptNavigation)>, navigation: gosub_js_api::location::Navigation) {
     use gosub_js_api::location::Navigation;
 
@@ -843,10 +842,15 @@ fn asked(sink: Option<&dyn Fn(ScriptNavigation)>, navigation: gosub_js_api::loca
             state,
         },
         Navigation::Traverse(delta) => ScriptNavigation::Traverse(delta),
-        Navigation::Fragment(_) => {
-            log::debug!("a script asked for {navigation:?}, which is not carried out yet");
-            return;
-        }
+        Navigation::Fragment { url, push } => ScriptNavigation::Fragment {
+            url: url.href().to_owned(),
+            push,
+        },
+        Navigation::Navigate { url, replace } => ScriptNavigation::Navigate {
+            url: url.href().to_owned(),
+            replace,
+        },
+        Navigation::Submit { form, submitter } => ScriptNavigation::Submit { form, submitter },
     };
     match sink {
         Some(sink) => sink(navigation),
@@ -2806,7 +2810,7 @@ pub(crate) mod tests {
                     &origin(),
                     to_change(&mut doc),
                 ),
-                text("MouseEvent true false true true 1 true true")
+                text("MouseEvent true false true true 0 true true")
             );
         }
 

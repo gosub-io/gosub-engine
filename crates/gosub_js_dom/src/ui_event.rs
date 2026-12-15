@@ -13,6 +13,7 @@ use gosub_js_macros::{interface, Trace};
 
 use crate::event::{dispatch, event_init, member, now, Event, EventData, Init};
 use crate::realm::{read, wrap};
+use gosub_shared::node::NodeId;
 
 /// A `DOMString` dictionary member: `None` when it is `undefined`.
 pub(crate) fn string_member<'s, R: Runtime>(
@@ -376,6 +377,88 @@ impl PopStateEvent {
             _ => s.null(),
         }
     }
+}
+
+#[derive(Trace)]
+pub struct SubmitEventData<R: Runtime> {
+    event: EventData<R>,
+    submitter: Pin<Box<Traced<R>>>,
+}
+
+impl<R: Runtime> Embeds<EventData<R>> for SubmitEventData<R> {
+    fn parent_data(&self) -> &EventData<R> {
+        &self.event
+    }
+}
+
+pub struct SubmitEvent;
+
+// interface SubmitEvent : Event (HTML 4.10.21.1)
+#[interface(extends = Event, data = SubmitEventData<R>)]
+impl SubmitEvent {
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        kind: DomString,
+        #[optional] init: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let (event, _) = event_init::<R>(s, init, false, "SubmitEvent constructor")?;
+        let submitter = match init_object::<R>(s, init) {
+            Some(object) => Some(s.get(object, "submitter")?),
+            None => None,
+        };
+        let submitter = submitter.filter(|value| !matches!(s.kind(*value), ValueKind::Undefined | ValueKind::Null));
+        if let Some(value) = submitter {
+            if s.as_object(value)
+                .and_then(|object| s.unwrap::<crate::HTMLElement>(object))
+                .is_none()
+            {
+                let message = "SubmitEvent constructor: submitter is not an HTMLElement";
+                return Err(s.throw_error(gosub_js::ErrorKind::TypeError, message));
+            }
+        }
+        let data = SubmitEventData {
+            event: EventData::new(kind, &event, now::<R>(s)?),
+            submitter: Traced::boxed(),
+        };
+        let object = s.new_instance::<Self>(data)?;
+        if let (Some(submitter), Some(data)) = (submitter, s.unwrap::<Self>(object)) {
+            s.store(data.submitter.as_ref(), Some(submitter));
+        }
+        Ok(object)
+    }
+
+    /// The button that submitted the form, `null` for none.
+    #[attribute(readonly)]
+    fn submitter<'s, R: Runtime>(this: &SubmitEventData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.load(this.submitter.as_ref()).unwrap_or_else(|| s.null())
+    }
+}
+
+/// Fires `submit` at `form` (HTML 4.10.21.3 "submit", step 6.6): trusted, bubbling and
+/// cancelable, with `submitter`. False when a listener canceled it.
+pub(crate) fn fire_submit<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> JsResult<bool> {
+    let target = wrap::<R>(s, form)?;
+    let init = Init {
+        bubbles: true,
+        cancelable: true,
+        composed: false,
+    };
+    let data = SubmitEventData {
+        event: EventData::new(DomString::from("submit"), &init, now::<R>(s)?),
+        submitter: Traced::boxed(),
+    };
+    data.event.trusted.set(true);
+    let event = s.new_instance::<SubmitEvent>(data)?;
+    if let (Some(submitter), Some(data)) = (submitter, s.unwrap::<SubmitEvent>(event)) {
+        let submitter = wrap::<R>(s, submitter)?;
+        s.store(data.submitter.as_ref(), Some(submitter.into()));
+    }
+    dispatch::<R>(s, target, event, "submit")
 }
 
 /// Makes the event the engine describes and dispatches it at its target, as one the user

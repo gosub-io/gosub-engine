@@ -77,6 +77,9 @@ pub struct DomData<R: Runtime> {
     /// The elements whose `click()` is running (HTML's "click in progress flag").
     #[trace(skip)]
     pub(crate) clicking: RefCell<Vec<NodeId>>,
+    /// The forms whose `submit` is being fired (HTML's "firing submission events" flag).
+    #[trace(skip)]
+    pub(crate) submitting: RefCell<Vec<NodeId>>,
     /// The window's listeners: the global is not an `EventTarget` instance yet.
     pub(crate) window: EventTargetData<R>,
     /// What tells the event handlers that a content attribute holds one; see
@@ -117,6 +120,7 @@ impl<R: Runtime> DomData<R> {
             styles: TracedMap::new(),
             datasets: TracedMap::new(),
             clicking: RefCell::default(),
+            submitting: RefCell::default(),
             window: EventTargetData::new(),
             attribute_set: Traced::boxed(),
             reporting: Cell::new(false),

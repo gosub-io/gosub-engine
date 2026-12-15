@@ -10160,6 +10160,34 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// `location.replace` to a fragment replaces the current entry: the realm stays at it, so
+    /// a push after it counts the entries before.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_replaced_fragment_keeps_the_realm_at_its_entry() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<p>page</p>").await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState({ a: 1 }, '', '?1'); location.replace('#x'); history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(2.0));
+        assert_eq!(entry_url_becomes(&tab, "#x").await, "https://example.test/?1#x");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "history.pushState({ b: 2 }, '', '?2'); history.length",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(3.0));
+        assert_eq!(entry_url_becomes(&tab, "?2").await, "https://example.test/?2");
+        assert_eq!(tab.history().len(), 3);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A document's scripts make at most 50 entries in the tab's history: a push past them
     /// drops the oldest, so a page that pushes in a loop cannot grow the history and back
     /// still goes to the entry before.
@@ -10208,6 +10236,144 @@ mod tests {
             entry = Some(parent);
         }
         assert_eq!(back, 49);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// `location.hash` makes an entry of the document: the page hears `hashchange`, its
+    /// `history.length` counts the entry, and back returns to the entry before without a load.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn location_hash_makes_an_entry_and_fires_hashchange() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<script>
+                window.log = [];
+                addEventListener('hashchange', e => log.push(e.newURL.split('#')[1] + ' ' + history.length));
+            </script>",
+        )
+        .await;
+        let answer = script_answer(&tab, &mut events, "location.hash = 'a'; history.length").await;
+        assert_eq!(script_value(answer), serde_json::json!(2.0));
+        assert_eq!(entry_url_becomes(&tab, "#a").await, "https://example.test/#a");
+        assert_eq!(tab.history().len(), 2);
+
+        tab.send(TabCommand::GoBack).await.expect("back");
+        assert_eq!(entry_url_becomes(&tab, "test/").await, "https://example.test/");
+        let answer = script_answer(&tab, &mut events, "log.join() + ' / ' + history.length + location.hash").await;
+        assert_eq!(script_value(answer), serde_json::json!("a 2,undefined 2 / 2"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The URL of the next navigation the tab starts.
+    #[cfg(feature = "js")]
+    async fn started_url(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> String {
+        use crate::events::NavigationEvent;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return url.to_string();
+                }
+            }
+        })
+        .await
+        .expect("no navigation started")
+    }
+
+    /// `location.href` set to another document navigates the tab; a script may take
+    /// the tab where a link may, so not from the web to a file, `data:` or an internal page.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn location_href_navigates_the_tab() {
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(
+            &tab,
+            &mut events,
+            "<p>first</p><a id=a href='file:///etc/hostname'>a</a>",
+        )
+        .await;
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "setTimeout(() => { location.href = 'file:///etc/hostname'; location.replace('data:text/html,x'); \
+             location.assign('about:blank'); document.getElementById('a').click(); \
+             location.href = '?next'; }, 50); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        // the first navigation the tab starts; the timer's comes after the answer, which
+        // `script_answer` waits for
+        assert_eq!(started_url(&mut events).await, "https://example.test/?next");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A script of a file page may take the tab to another file.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_file_page_navigates_to_another_file() {
+        use crate::events::TabCommand;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<p>file</p>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(
+            &tab,
+            &mut events,
+            "setTimeout(() => location.href = 'other.html', 50); 1",
+        )
+        .await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        assert_eq!(started_url(&mut events).await, "file:///pages/other.html");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A submit button a script clicks submits its form: the tab starts the request the user's
+    /// click would make, from the form's controls.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_submit_button_clicked_by_a_script_submits_the_form() {
+        use crate::events::{NavigationEvent, TabCommand};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.send(TabCommand::LoadHtml {
+            html: "<form action='sent.html'><input name=q value=x><button id=b>go</button></form>".to_owned(),
+            base_url: "file:///pages/page.html".into(),
+        })
+        .await
+        .expect("load");
+        assert_eq!(finished_url(&mut events).await, "file:///pages/page.html");
+        let answer = script_answer(&tab, &mut events, "document.getElementById('b').click(); 1").await;
+        assert_eq!(script_value(answer), serde_json::json!(1.0));
+        let url = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::Navigation {
+                    event: NavigationEvent::Started { url, .. },
+                    ..
+                }) = events.recv().await
+                {
+                    return url;
+                }
+            }
+        })
+        .await
+        .expect("no navigation started");
+        assert_eq!(url.to_string(), "file:///pages/sent.html?q=x");
 
         engine.shutdown().await.expect("shutdown");
     }

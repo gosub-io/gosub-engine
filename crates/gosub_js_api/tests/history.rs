@@ -35,7 +35,9 @@ fn origin() -> ScriptOrigin {
 /// What a navigation asks for, as text.
 fn said(navigation: &Navigation) -> String {
     match navigation {
-        Navigation::Fragment(url) => format!("fragment {}", url.href()),
+        Navigation::Fragment { url, push } => format!("fragment {} {push:?}", url.href()),
+        Navigation::Navigate { url, replace } => format!("navigate {} {replace}", url.href()),
+        Navigation::Submit { form, submitter } => format!("submit {form:?} {submitter:?}"),
         Navigation::Push { url, state } => format!("push {} {state}", url.href()),
         Navigation::Replace { url, state } => format!("replace {} {state}", url.href()),
         Navigation::Traverse(delta) => format!("traverse {delta}"),
@@ -297,4 +299,59 @@ fn the_length_follows_traversals_and_the_cap() {
             assert_eq!(run(s, "history.length + ' ' + history.state.i"), "50 30");
         },
     );
+}
+
+/// `href`, `assign`, `replace` and `reload` ask the host to navigate; to a fragment of the
+/// document the realm moves itself, with a new entry.
+#[test]
+fn location_navigates_through_the_host() {
+    let asked = check(
+        PAGE,
+        &[
+            "location.href = 'other.html'; location.href === 'https://example.com/dir/page.html?a=1#top'",
+            "location.assign('/root?x'); location.replace('https://other.example/'); location.reload(); true",
+            "(() => { try { location.assign('http://['); return false } \
+             catch (e) { return e instanceof DOMException && e.name === 'SyntaxError' } })()",
+            "location.href = 'javascript:void 0'; true",
+            // the page's own URL replaces
+            "location.href = location.href; true",
+            "location.href = '#next'; location.hash === '#next' && history.length === 2",
+            "location.hash = 'last'; location.replace('#quiet'); history.length === 3 && location.hash === '#quiet'",
+            "location.href = '?a=1#top'; true",
+        ],
+    );
+    assert_eq!(
+        asked,
+        [
+            "navigate https://example.com/dir/other.html false",
+            "navigate https://example.com/root?x false",
+            "navigate https://other.example/ true",
+            "traverse 0",
+            "fragment https://example.com/dir/page.html?a=1#top None",
+            "fragment https://example.com/dir/page.html?a=1#next Some(0)",
+            "fragment https://example.com/dir/page.html?a=1#last Some(1)",
+            "fragment https://example.com/dir/page.html?a=1#quiet None",
+            "fragment https://example.com/dir/page.html?a=1#top Some(2)",
+        ]
+    );
+}
+
+/// An entry the host made after the current one (a fragment the user followed) comes with a
+/// key the realm does not know: it counts it, and finds it again on the way back.
+#[test]
+fn an_entry_the_host_made_is_counted() {
+    check_then(PAGE, &["history.length === 1"], |s| {
+        let length = |s: &mut <V8 as Runtime>::Scope<'_>, key| {
+            if s.try_catch(|s| history::restore::<V8>(s, key)).is_err() {
+                panic!("restore threw");
+            }
+            match s.try_catch(|s| s.evaluate("history.length + ' ' + history.state", &origin())) {
+                Ok(value) => s.to_string(value).unwrap_or_default(),
+                Err(_) => panic!("read threw"),
+            }
+        };
+        assert_eq!(length(s, Some(1 << 63)), "2 null");
+        assert_eq!(length(s, None), "2 null");
+        assert_eq!(length(s, Some(1 << 63)), "2 null");
+    });
 }

@@ -25,6 +25,10 @@ use crate::url::Url;
 /// past it drops the oldest (`gosub_engine`'s `MAX_DOCUMENT_ENTRIES`).
 pub const MAX_ENTRIES: usize = 50;
 
+/// The state key the host gives [`restore`] for an entry another document made: the realm
+/// keeps no state for it. No key the realm makes reaches it.
+pub const NOT_THIS_DOCUMENTS: u64 = u64::MAX;
+
 /// What the realm's one `History` carries.
 #[derive(Trace)]
 pub struct HistoryData<R: Runtime> {
@@ -37,6 +41,9 @@ pub struct HistoryData<R: Runtime> {
     /// Where the page is in `entries`.
     #[trace(skip)]
     index: Cell<usize>,
+    /// The page is at an entry another document made, which has no state here.
+    #[trace(skip)]
+    elsewhere: Cell<bool>,
     #[trace(skip)]
     next: Cell<u64>,
     /// The realm's structured clone: a function of one argument.
@@ -107,6 +114,7 @@ impl History {
         let data = this.cloned(s, data)?;
         let url = new_url::<R>(s, url.flatten())?;
         let key = this.keep(s, Some(data));
+        this.elsewhere.set(false);
         if let Some(old) = this
             .entries
             .borrow_mut()
@@ -124,6 +132,9 @@ impl History {
 impl<R: Runtime> HistoryData<R> {
     /// The key of the current entry's state.
     fn current(&self) -> Option<u64> {
+        if self.elsewhere.get() {
+            return None;
+        }
         self.entries.borrow().get(self.index.get()).copied().flatten()
     }
 
@@ -141,10 +152,17 @@ impl<R: Runtime> HistoryData<R> {
     /// current one go, and past [`MAX_ENTRIES`] the oldest. Gives its key.
     fn push<'s>(&self, s: &mut R::Scope<'s>, data: Option<R::Value<'s>>) -> u64 {
         let key = self.keep(s, data);
+        self.push_key(key);
+        key
+    }
+
+    /// A new entry after the current one, under `key`: the entries after the current one go,
+    /// and past [`MAX_ENTRIES`] the oldest.
+    fn push_key(&self, key: u64) {
+        self.elsewhere.set(false);
         let mut entries = self.entries.borrow_mut();
-        let dropped: Vec<Option<u64>> = entries.drain(self.index.get() + 1..).collect();
+        let mut gone: Vec<Option<u64>> = entries.drain(self.index.get() + 1..).collect();
         entries.push(Some(key));
-        let mut gone = dropped;
         if entries.len() > MAX_ENTRIES {
             gone.push(entries.remove(0));
         }
@@ -152,7 +170,6 @@ impl<R: Runtime> HistoryData<R> {
         for old in gone.into_iter().flatten() {
             self.states.remove(&old);
         }
-        key
     }
 
     /// `data` as the realm's structured clone gives it.
@@ -224,24 +241,25 @@ fn can_rewrite(document: &Url, target: &Url) -> bool {
 
 /// The page is at an entry whose state the realm keeps under `state` (`None`: one without),
 /// as the host says before a `popstate`: `history.state` gives it from here on, and so does
-/// the return value. Nothing happens in a realm without `history`.
+/// the return value. A key the realm does not know is of an entry the host made after the
+/// current one (a fragment the user followed): it counts as pushed, without a state.
+/// [`NOT_THIS_DOCUMENTS`] is an entry another document made: no state, and the realm's own
+/// entries stay as they are. Nothing happens in a realm without `history`.
 pub fn restore<'s, R: Runtime>(s: &mut R::Scope<'s>, state: Option<u64>) -> JsResult<R::Value<'s>> {
     let global = s.global();
     let value = s.get(global, "history")?;
     let Some(history) = s.as_object(value).and_then(|object| s.unwrap::<History>(object)) else {
         return Ok(s.null());
     };
+    history.elsewhere.set(state == Some(NOT_THIS_DOCUMENTS));
+    if history.elsewhere.get() {
+        return Ok(s.null());
+    }
     let found = history.entries.borrow().iter().position(|entry| *entry == state);
-    match found {
-        Some(index) => history.index.set(index),
-        // an entry the realm let go of: the page is on it all the same
-        None => {
-            let mut entries = history.entries.borrow_mut();
-            let index = history.index.get();
-            if let Some(entry) = entries.get_mut(index) {
-                *entry = state;
-            }
-        }
+    match (found, state) {
+        (Some(index), _) => history.index.set(index),
+        (None, Some(key)) => history.push_key(key),
+        (None, None) => {}
     }
     Ok(state
         .and_then(|key| history.states.load(s, &key))
@@ -336,6 +354,7 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, navigate: Rc<dyn Fn(Navigat
         states: TracedMap::new(),
         entries: RefCell::new(vec![None]),
         index: Cell::new(0),
+        elsewhere: Cell::new(false),
         next: Cell::new(0),
         clone: Traced::boxed(),
         navigate,

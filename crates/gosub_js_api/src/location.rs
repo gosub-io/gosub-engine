@@ -1,22 +1,34 @@
 //! `Location` as described by <https://html.spec.whatwg.org/#the-location-interface>
-//! (HTML 7.2.4): the page's URL, as the host gave it, and the one navigation a script can ask
-//! for so far, a new fragment through `location.hash`.
+//! (HTML 7.2.4): the page's URL, as the host gave it, and the navigations a script asks for
+//! through it: `href`, `assign`, `replace`, `reload` and `hash`.
 //!
-//! The realm does not navigate: it hands the request to the host, which owns the page.
+//! The realm does not navigate: it hands the request to the host, which owns the page. A
+//! navigation to a fragment of the document is the realm's to start: `location` says the new
+//! URL at once, and `history` counts the new entry (HTML 7.4.2.3.3).
 
 use std::cell::RefCell;
 
 use gosub_js::{JsResult, PropertyFlags, Runtime, Scope};
 use gosub_js_macros::{interface, Trace};
 
+use gosub_shared::node::NodeId;
+
+use crate::dom_exception::{throw, ErrorName};
 use crate::url::Url;
 
 /// A navigation a script asked for, for the host to carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Navigation {
     /// The same document at `url`, which differs from the page's URL in its fragment only
-    /// (HTML 7.4.2.3.3, "navigate to a fragment").
-    Fragment(Url),
+    /// (HTML 7.4.2.3.3, "navigate to a fragment"). `push` is the key of the new entry's state
+    /// (it has none, see [`crate::history`]); `None` keeps the current entry.
+    Fragment { url: Url, push: Option<u64> },
+    /// Another document at `url` (or the same one again), as a link or the address bar would
+    /// load it; `replace` takes the current entry's place instead of making a new one.
+    Navigate { url: Url, replace: bool },
+    /// `form` submitted, by `submitter` (a submit button) or by none: the host makes the
+    /// request from its controls, as for the user's click (HTML 4.10.21.3, from step 7 on).
+    Submit { form: NodeId, submitter: Option<NodeId> },
     /// `history.pushState`: a new entry of the same document at `url`, with the state the
     /// realm keeps under `state` (see [`crate::history`]).
     Push { url: Url, state: u64 },
@@ -37,13 +49,39 @@ pub struct LocationData {
 
 pub struct Location;
 
-// [Exposed=Window] interface Location; only the members a page reads, and the hash setter
+// [Exposed=Window] interface Location; the setters of href and hash, not of the other parts
 #[interface(data = LocationData)]
 impl Location {
-    #[attribute(readonly)]
+    #[attribute]
     #[legacy_unforgeable]
     fn href(this: &LocationData) -> String {
         this.url.borrow().href().to_owned()
+    }
+
+    fn set_href<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, value: String) -> JsResult<()> {
+        let url = this.parse::<R>(s, &value)?;
+        this.navigate::<R>(s, url, false)
+    }
+
+    #[operation]
+    #[legacy_unforgeable]
+    fn assign<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, url: String) -> JsResult<()> {
+        let url = this.parse::<R>(s, &url)?;
+        this.navigate::<R>(s, url, false)
+    }
+
+    #[operation]
+    #[legacy_unforgeable]
+    fn replace<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, url: String) -> JsResult<()> {
+        let url = this.parse::<R>(s, &url)?;
+        this.navigate::<R>(s, url, true)
+    }
+
+    /// The document again, as the reload button loads it.
+    #[operation]
+    #[legacy_unforgeable]
+    fn reload(this: &LocationData) {
+        (this.navigate)(Navigation::Traverse(0));
     }
 
     #[attribute(readonly)]
@@ -96,19 +134,17 @@ impl Location {
     }
 
     /// The hash setter steps: one leading `#` dropped, the rest parsed as a fragment. The
-    /// same fragment asks for nothing; another one moves this location to the new URL and
-    /// asks the host to navigate to it. No fragment counts as an empty one, so an empty
-    /// value on a URL without a fragment asks for nothing; on a URL with one it keeps an
-    /// empty fragment, and the URL ends in `#`.
-    fn set_hash(this: &LocationData, value: String) {
+    /// same fragment asks for nothing; another one navigates to it, with a new entry. No
+    /// fragment counts as an empty one, so an empty value on a URL without a fragment asks
+    /// for nothing; on a URL with one it keeps an empty fragment, and the URL ends in `#`.
+    fn set_hash<'s, R: Runtime>(this: &LocationData, s: &mut R::Scope<'s>, value: String) -> JsResult<()> {
         let input = value.strip_prefix('#').unwrap_or(&value);
         let mut url = this.url.borrow().clone();
         url.set_fragment(Some(input));
         if url.fragment().unwrap_or("") == this.url.borrow().fragment().unwrap_or("") {
-            return;
+            return Ok(());
         }
-        *this.url.borrow_mut() = url.clone();
-        (this.navigate)(Navigation::Fragment(url));
+        this.navigate::<R>(s, url, false)
     }
 
     /// The stringifier, which is `href`.
@@ -116,6 +152,43 @@ impl Location {
     #[legacy_unforgeable]
     fn stringify(this: &LocationData) -> String {
         this.url.borrow().href().to_owned()
+    }
+}
+
+impl LocationData {
+    /// `url` resolved against the page's URL, or a `SyntaxError`.
+    fn parse<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, url: &str) -> JsResult<Url> {
+        let parsed = Url::parse(url, Some(self.url.borrow().href()));
+        parsed.map_err(|_| throw::<R>(s, ErrorName::SyntaxError, &format!("{url} is not a valid URL")))
+    }
+
+    /// "Location-object navigate" (HTML 7.2.4) and the start of "navigate" (7.4.2.2): to the
+    /// page's own URL it replaces; to a fragment of the document it stays in it, with a new
+    /// entry unless `replace`; anything else goes to the host. A `javascript:` URL is not run.
+    fn navigate<'s, R: Runtime>(&self, s: &mut R::Scope<'s>, url: Url, replace: bool) -> JsResult<()> {
+        if url.protocol() == "javascript:" {
+            return Ok(());
+        }
+        let current = self.url.borrow().clone();
+        let replace = replace || url == current;
+        let same_document = url.fragment().is_some() && {
+            let (mut a, mut b) = (url.clone(), current);
+            a.set_fragment(None);
+            b.set_fragment(None);
+            a == b
+        };
+        if !same_document {
+            (self.navigate)(Navigation::Navigate { url, replace });
+            return Ok(());
+        }
+        *self.url.borrow_mut() = url.clone();
+        let push = if replace {
+            None
+        } else {
+            crate::history::push_fragment::<R>(s)?
+        };
+        (self.navigate)(Navigation::Fragment { url, push });
+        Ok(())
     }
 }
 
@@ -130,6 +203,32 @@ pub fn navigated<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<(
     };
     if let Ok(url) = Url::parse(href, None) {
         *location.url.borrow_mut() = url;
+    }
+    Ok(())
+}
+
+/// Follows a hyperlink to `href`, resolved against the page's URL, as `location.assign`
+/// does but without an exception: a `href` that does not parse goes nowhere (HTML 4.6.4).
+pub fn follow<'s, R: Runtime>(s: &mut R::Scope<'s>, href: &str) -> JsResult<()> {
+    let global = s.global();
+    let value = s.get(global, "location")?;
+    let Some(location) = s.as_object(value).and_then(|object| s.unwrap::<Location>(object)) else {
+        return Ok(());
+    };
+    let parsed = Url::parse(href, Some(location.url.borrow().href()));
+    match parsed {
+        Ok(url) => location.navigate::<R>(s, url, false),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Hands `navigation` to the host, as `location` does its own. Nothing happens in a realm
+/// without `location`.
+pub fn ask<'s, R: Runtime>(s: &mut R::Scope<'s>, navigation: Navigation) -> JsResult<()> {
+    let global = s.global();
+    let value = s.get(global, "location")?;
+    if let Some(location) = s.as_object(value).and_then(|object| s.unwrap::<Location>(object)) {
+        (location.navigate)(navigation);
     }
     Ok(())
 }
