@@ -356,8 +356,11 @@ mod test {
         for key in ["dns.remote.doh.enabled", "dns.remote.dot.enabled"] {
             gosub_config::StorageAdapter::set(&storage, key, Setting::Bool(true)).unwrap();
         }
+        gosub_config::StorageAdapter::set(&storage, "dns.remote.retries", Setting::UInt(7)).unwrap();
         let cfg = default_config();
         cfg.set_storage(Box::new(storage));
+        // The rest of the store came in with them.
+        assert_eq!(cfg.get_uint("dns.remote.retries"), 7);
         assert!(cfg.get_info("dns.remote.doh.enabled").is_none());
         assert!(cfg.get_info("dns.remote.dot.enabled").is_none());
         assert_eq!(cfg.get_string("dns.mode"), "system");

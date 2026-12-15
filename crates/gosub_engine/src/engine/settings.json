@@ -66,7 +66,7 @@
       "label": "DNS retries",
       "values": "0-10",
       "default": "u:3",
-      "description": "How many times to retry a DNS lookup before giving up."
+      "description": "How many times to retry a DNS lookup before giving up. Not used in system mode: the operating system decides."
     },
     {
       "key": "remote.timeout",
@@ -75,14 +75,14 @@
       "unit": "s",
       "values": "1-60",
       "default": "u:5",
-      "description": "How many seconds to wait for a DNS lookup to complete before giving up."
+      "description": "How many seconds to wait for a DNS lookup to complete before giving up. Not used in system mode: the operating system decides."
     },
     {
       "key": "remote.use_hosts_file",
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well."
+      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Not used in system mode: the operating system reads the hosts file itself."
     }
   ],
   "net": [
