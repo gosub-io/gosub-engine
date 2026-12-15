@@ -96,6 +96,7 @@ async fn fetch(url: &str) -> anyhow::Result<String> {
 async fn post_reset(host: &str, port: u16) -> anyhow::Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[allow(clippy::disallowed_methods)] // a dev tool outside the engine: the metrics endpoint the user names
     let mut stream = tokio::net::TcpStream::connect((host, port)).await?;
     let request =
         format!("POST /metrics/reset HTTP/1.1\r\nHost: {host}:{port}\r\nX-Gosub-Reset: 1\r\nContent-Length: 0\r\n\r\n");

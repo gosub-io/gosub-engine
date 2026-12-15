@@ -236,6 +236,7 @@ async fn connect_within(
     let connect = async {
         let mut last_error = None;
         for addr in addrs {
+            #[allow(clippy::disallowed_methods)] // an address, resolved through the policy or held to the reach above
             match TcpStream::connect(addr).await {
                 Ok(s) => {
                     let peer = s.peer_addr().ok();

@@ -54,6 +54,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // the renderer: do the thing that needs the privilege before dropping it.
     {
         use std::net::ToSocketAddrs;
+        #[allow(clippy::disallowed_methods)] // the warm-up: loads the NSS modules before the sandbox, the answer unused
         let _ = "gosub-resolver-warmup.invalid:80".to_socket_addrs();
     }
 

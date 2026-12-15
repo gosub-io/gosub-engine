@@ -537,6 +537,7 @@ pub(crate) mod testing {
                 _ => return None,
             };
             if let Some(relay) = relay_to {
+                #[allow(clippy::disallowed_methods)] // the test relay connects to an address
                 let mut upstream = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
