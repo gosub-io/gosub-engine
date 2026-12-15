@@ -376,6 +376,11 @@ impl Realm<V8> for V8Realm {
         V8Terminator::new(&self.isolate)
     }
 
+    fn reached_heap_limit(&self) -> bool {
+        let state = RealmState::of(&self.isolate);
+        state.heap.as_ref().is_some_and(|heap| heap.reached())
+    }
+
     fn forget_termination(&mut self) {
         // a heap limit that was hit is put back when `enter` ends, so only the request is left
         self.isolate.cancel_terminate_execution();
@@ -793,6 +798,8 @@ mod tests {
                 new ArrayBuffer(8); return names.join() + ' ' + typeof unwrapped; })()";
             assert_eq!(evaluate_to_string::<V8>(s, swapped), "RangeError,RangeError undefined");
         });
+        // refused buffers are not the heap's limit
+        assert!(!realm.reached_heap_limit());
     }
 
     #[test]

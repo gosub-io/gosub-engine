@@ -46,6 +46,8 @@ pub(crate) struct HeapLimit {
     /// limit: V8 gives part of that to the young generation, and rounds a small one up.
     applied: AtomicUsize,
     hit: AtomicBool,
+    /// `hit` was set once, and is not put back (`HeapLimit::reached`).
+    reached: AtomicBool,
     /// The termination V8 holds was asked for by `near_heap_limit`. Cleared when V8 drops it,
     /// while the limit can stay raised (`hit`).
     ending: AtomicBool,
@@ -77,6 +79,7 @@ impl HeapLimit {
         Self {
             applied: AtomicUsize::new(0),
             hit: AtomicBool::new(false),
+            reached: AtomicBool::new(false),
             ending: AtomicBool::new(false),
             restoring: AtomicBool::new(false),
             buffer_refused,
@@ -90,6 +93,11 @@ impl HeapLimit {
 
     fn data(&self) -> *mut c_void {
         self as *const Self as *mut c_void
+    }
+
+    /// Whether a script of the realm was ever ended for reaching the limit.
+    pub(crate) fn reached(&self) -> bool {
+        self.reached.load(Ordering::SeqCst)
     }
 
     /// Whether the running script was ended for reaching the limit.
@@ -155,6 +163,7 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     // a request made while `restore` collects would end the next script instead
     if !heap.restoring.load(Ordering::SeqCst) {
         heap.hit.store(true, Ordering::SeqCst);
+        heap.reached.store(true, Ordering::SeqCst);
         heap.ending.store(true, Ordering::SeqCst);
         heap.isolate.terminate_execution();
     }

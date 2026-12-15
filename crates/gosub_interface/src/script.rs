@@ -354,6 +354,14 @@ pub trait ScriptHost {
     /// for, so it does not end the next one. For whoever times the scripts, before the
     /// time of the next one starts: a request made after this call counts.
     fn forget_termination(&mut self) {}
+
+    /// A script of this host was ended for reaching the heap limit. What the page keeps alive
+    /// stays in the heap, so its next script may reach the limit again, and an engine may take
+    /// the process down for that (V8 does, after a few times). The owner then drops the host
+    /// and runs none of the page's scripts again.
+    fn out_of_memory(&self) -> bool {
+        false
+    }
 }
 
 /// Runs nothing: every script evaluates to undefined. For where scripting is off or no

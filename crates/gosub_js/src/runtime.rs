@@ -140,6 +140,14 @@ pub trait Realm<R: Runtime>: Sized {
     /// termination request pending does not drop them: V8 sees the request only once a job
     /// enters JS, and a native job (a host function as a `then` handler) runs first.
     fn drop_jobs(&mut self);
+
+    /// Whether a script of this realm reached [`RealmOptions::heap_limit`], at any time. What
+    /// the realm keeps stays in its heap, so it may reach the limit again.
+    ///
+    /// On V8: set when its near-heap-limit callback ends a script.
+    fn reached_heap_limit(&self) -> bool {
+        false
+    }
 }
 
 /// What kind of value a handle holds, without converting it.
