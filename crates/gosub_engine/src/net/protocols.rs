@@ -55,6 +55,9 @@ pub struct ProtocolRequest<'a> {
     pub url: &'a Url,
     /// The most private address space the fetch may reach.
     pub reach: AddressSpace,
+    /// The engine's resolver. A protocol asks it through the policy for `reach` (`policy`),
+    /// never directly.
+    pub dns: &'a Arc<dyn gosub_dns::Resolver>,
     /// Where the certificates the zone has seen are learned, for each server the fetch
     /// reaches. `None` for a protocol that pins nothing; every visit is a first one then.
     pub pins: Option<&'a dyn Pins>,
@@ -73,6 +76,24 @@ pub struct ProtocolRequest<'a> {
     /// Where the page served tells the broker the mirrors it names for its items, when the
     /// network process serves it ([`DeclareMirrors`]). `None` in process.
     pub declare: Option<&'a Arc<dyn DeclareMirrors>>,
+}
+
+impl ProtocolRequest<'_> {
+    /// The engine's resolver, judged for this request's reach.
+    pub fn policy(&self) -> crate::net::ssrf::ReachPolicy {
+        crate::net::ssrf::ReachPolicy {
+            inner: Arc::clone(self.dns),
+            reach: self.reach,
+        }
+    }
+}
+
+/// The system resolver, for tests that build a [`ProtocolRequest`] themselves.
+#[cfg(test)]
+pub(crate) fn system_dns() -> &'static Arc<dyn gosub_dns::Resolver> {
+    static DNS: std::sync::LazyLock<Arc<dyn gosub_dns::Resolver>> =
+        std::sync::LazyLock::new(|| Arc::new(gosub_dns::System));
+    &DNS
 }
 
 /// Where a protocol declares the mirrors a page it serves names for its items, for the broker
@@ -643,6 +664,7 @@ mod tests {
         let request = ProtocolRequest {
             url: &req.url,
             reach: AddressSpace::Loopback,
+            dns: crate::net::protocols::system_dns(),
             pins: None,
             identity: None,
             zone: None,
@@ -736,6 +758,7 @@ mod tests {
         let request = ProtocolRequest {
             url: &url,
             reach: AddressSpace::Loopback,
+            dns: crate::net::protocols::system_dns(),
             pins: None,
             identity: None,
             zone: None,
@@ -768,6 +791,7 @@ mod tests {
         let request = ProtocolRequest {
             url: &url,
             reach: AddressSpace::Loopback,
+            dns: crate::net::protocols::system_dns(),
             pins: None,
             identity: None,
             zone: None,
@@ -787,6 +811,7 @@ mod tests {
         let request = ProtocolRequest {
             url: &url,
             reach: AddressSpace::Loopback,
+            dns: crate::net::protocols::system_dns(),
             pins: None,
             identity: None,
             zone: None,
@@ -862,5 +887,172 @@ mod tests {
         assert!(synthesized_headers("text/plain", None, None)
             .get(http::header::CONTENT_DISPOSITION)
             .is_none());
+    }
+}
+
+/// gopher, gemini and finger resolve through the engine's resolver behind the policy, as http
+/// does.
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use gosub_dns::Source;
+
+    /// Answers every name with 127.0.0.1, as `source` would, and records what it was asked.
+    struct Loopback {
+        source: Source,
+        asked: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl gosub_dns::Resolver for Loopback {
+        fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            self.asked.lock().push(name.to_string());
+            let answer = gosub_dns::Answer {
+                addrs: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                valid_until: None,
+                source: self.source,
+                cached: false,
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn loopback(source: Source) -> (Arc<Loopback>, Arc<dyn gosub_dns::Resolver>) {
+        let fake = Arc::new(Loopback {
+            source,
+            asked: Default::default(),
+        });
+        (fake.clone(), fake)
+    }
+
+    /// A loopback port nothing listens on any more.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn fetch(url: &str, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> Result<(), NetError> {
+        let url = Url::parse(url).unwrap();
+        let protocol = lookup(url.scheme()).unwrap();
+        let request = ProtocolRequest {
+            url: &url,
+            reach,
+            dns,
+            pins: None,
+            identity: None,
+            zone: None,
+            from: None,
+            body: None,
+            declare: None,
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), protocol.fetch(request)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.error),
+            Err(_) => panic!("{url} did not end"),
+        }
+    }
+
+    fn refused_by_policy(result: &Result<(), NetError>) -> bool {
+        matches!(
+            result,
+            Err(NetError::Blocked {
+                reason: BlockReason::UrlPolicy,
+                ..
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn every_protocol_asks_the_resolver() {
+        for scheme in ["gopher", "gemini", "finger"] {
+            let (fake, dns) = loopback(Source::System);
+            let url = format!("{scheme}://A.Test.:{}/", closed_port());
+            let result = fetch(&url, AddressSpace::Loopback, &dns).await;
+            assert!(!refused_by_policy(&result), "{url}: {result:?}");
+            assert_eq!(*fake.asked.lock(), ["a.test"], "{url}");
+        }
+    }
+
+    /// An override, the upstream and the fallback to the system resolver answering 127.0.0.1
+    /// are refused alike for a public reach, and for a local one.
+    #[tokio::test]
+    async fn loopback_from_every_source_is_refused() {
+        for scheme in ["gopher", "gemini", "finger"] {
+            for source in [Source::Override, Source::Doh, Source::System] {
+                for reach in [AddressSpace::Public, AddressSpace::Local] {
+                    let (fake, dns) = loopback(source);
+                    let url = format!("{scheme}://a.test:{}/", closed_port());
+                    let result = fetch(&url, reach, &dns).await;
+                    assert!(refused_by_policy(&result), "{url} {source:?} {reach:?}: {result:?}");
+                    assert_eq!(*fake.asked.lock(), ["a.test"], "{url}");
+                }
+            }
+        }
+    }
+
+    /// These schemes keep the host as written, so a literal in another spelling reaches the
+    /// resolver as a string: it is read as the address it is, and no upstream is asked.
+    #[tokio::test]
+    async fn a_literal_in_any_spelling_is_judged_without_the_resolver() {
+        for host in ["2130706433", "0x7f000001", "127.1", "[::1]"] {
+            for scheme in ["gopher", "gemini", "finger"] {
+                let (fake, dns) = loopback(Source::System);
+                let url = format!("{scheme}://{host}/");
+                let result = fetch(&url, AddressSpace::Public, &dns).await;
+                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+            }
+        }
+    }
+
+    /// `localhost` and the names under it are loopback without a lookup (RFC 6761), in any case
+    /// and with a trailing dot.
+    #[tokio::test]
+    async fn localhost_is_loopback_without_the_resolver() {
+        for host in ["LOCALHOST.", "localhost", "app.localhost"] {
+            for scheme in ["gopher", "gemini", "finger"] {
+                let (fake, dns) = loopback(Source::System);
+                let url = format!("{scheme}://{host}/");
+                let result = fetch(&url, AddressSpace::Public, &dns).await;
+                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+            }
+        }
+        let (fake, dns) = loopback(Source::System);
+        let policy = crate::net::ssrf::ReachPolicy {
+            inner: dns,
+            reach: AddressSpace::Loopback,
+        };
+        let gemini = lookup("gemini").unwrap();
+        let url = Url::parse("gemini://LOCALHOST./").unwrap();
+        let destination = socket::resolve(gemini, &url, "LOCALHOST.", 1965, &policy)
+            .await
+            .unwrap();
+        let socket::Destination::Direct(addrs) = destination else {
+            panic!("{destination:?}");
+        };
+        assert_eq!(
+            addrs,
+            [
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1965)),
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1965)),
+            ]
+        );
+        assert!(fake.asked.lock().is_empty(), "{:?}", fake.asked.lock());
+    }
+
+    /// A host that is not ASCII or holds a `%` goes to no resolver.
+    #[tokio::test]
+    async fn an_undecoded_host_goes_to_no_resolver() {
+        for url in ["gopher://a%2eb.test/", "finger://b\u{fc}cher.test/"] {
+            let (fake, dns) = loopback(Source::System);
+            let result = fetch(url, AddressSpace::Loopback, &dns).await;
+            assert!(result.is_err(), "{url}");
+            assert!(fake.asked.lock().is_empty(), "{url}: {:?}", fake.asked.lock());
+        }
     }
 }

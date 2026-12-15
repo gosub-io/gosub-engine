@@ -44,7 +44,7 @@ mod stream;
 
 use crate::net::protocols::socket::{self, invalid, Close, Limits, Opened};
 use crate::net::protocols::{BodyStream, Protocol, ProtocolError, ProtocolRequest, ProtocolResponse};
-use crate::net::ssrf::AddressSpace;
+use crate::net::ssrf::ReachPolicy;
 use crate::net::types::NetError;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -95,7 +95,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     if request.needs_search_terms() {
         // The prompt needs no server, but it is placed by where its server is: the form
         // submits from it, and that search may reach only as far as the prompt's space.
-        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, asked.reach).await?;
+        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, &asked.policy()).await?;
         return Ok(html(render::search_page(asked.url), socket::most_public(&addrs)));
     }
     // Only a plain request falls back on mirrors: a Gopher+ one asks the server it names what
@@ -109,14 +109,14 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     let mut line = request.gopher_plus.is_some().then(|| request.wire_line());
     match request.command() {
         Some(Command::Ask) => {
-            let server = connect(asked.url, request.clone(), asked.reach, &[]).await?;
+            let server = connect(asked.url, request.clone(), &asked.policy(), &[]).await?;
             match ask(server, line.as_deref().unwrap_or_default(), limits, asked.body).await? {
                 Ok(answers) => line = Some(answers),
                 Err(page) => return Ok(page),
             }
         }
         Some(Command::Attributes(_) | Command::Directory(_)) => {
-            let server = connect(asked.url, request.clone(), asked.reach, &[]).await?;
+            let server = connect(asked.url, request.clone(), &asked.policy(), &[]).await?;
             return Ok(
                 match attributes(server, line.as_deref().unwrap_or_default(), limits).await? {
                     Ok((body, peer)) => html(plus::attributes_page(asked.url, &request, &body), peer),
@@ -130,7 +130,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
         }
         Some(Command::Item) | None => {}
     }
-    let server = connect(asked.url, request, asked.reach, &mirrors).await?;
+    let server = connect(asked.url, request, &asked.policy(), &mirrors).await?;
     let mirrored = (server.url != *asked.url).then(|| server.url.clone());
     let keeper = asked.zone.map(|zone| Keeper {
         zone: zone.to_string(),
@@ -161,8 +161,8 @@ struct Connected {
 /// to the first of its `mirrors` that does. Only a connection that failed falls back: a
 /// server refused by policy is refused, and a mirror refused by policy is skipped. Each
 /// mirror is held to the reach and the blocked ports as its own URL.
-async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Url]) -> Result<Connected, NetError> {
-    let failed = match connect_to(url, &request, reach).await {
+async fn connect(url: &Url, request: Request, policy: &ReachPolicy, mirrors: &[Url]) -> Result<Connected, NetError> {
+    let failed = match connect_to(url, &request, policy).await {
         Ok((stream, peer)) => {
             return Ok(Connected {
                 url: url.clone(),
@@ -182,7 +182,7 @@ async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Ur
         if alternate.item_type != request.item_type {
             continue;
         }
-        match tokio::time::timeout_at(deadline, connect_to(mirror, &alternate, reach)).await {
+        match tokio::time::timeout_at(deadline, connect_to(mirror, &alternate, policy)).await {
             Ok(Ok((stream, peer))) => {
                 log::info!("{url} did not answer ({failed}); serving it from its mirror {mirror}");
                 return Ok(Connected {
@@ -203,10 +203,10 @@ async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Ur
 async fn connect_to(
     url: &Url,
     request: &Request,
-    reach: AddressSpace,
+    policy: &ReachPolicy,
 ) -> Result<(TcpStream, Option<SocketAddr>), NetError> {
-    let to = socket::resolve(&Gopher, url, &request.host, request.port, reach).await?;
-    socket::connect(url, &request.host, &to, reach).await
+    let to = socket::resolve(&Gopher, url, &request.host, request.port, policy).await?;
+    socket::connect(url, &request.host, &to, policy.reach).await
 }
 
 /// The response to a request on the connection made for it, its menus' mirrors kept by
@@ -614,6 +614,7 @@ fn html(page: String, peer: Option<SocketAddr>) -> ProtocolResponse {
 mod tests {
     use super::*;
     use crate::net::protocols::{self, socket::MAX_RESPONSE_BYTES};
+    use crate::net::ssrf::AddressSpace;
     use crate::net::types::NetError;
     use gosub_sonar::net::types::BlockReason;
     use gosub_sonar::types::PeekBuf;
@@ -655,6 +656,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &url,
                 reach,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: None,
                 zone: None,
@@ -703,6 +705,7 @@ mod tests {
         let request = ProtocolRequest {
             url: &url,
             reach: AddressSpace::Loopback,
+            dns: crate::net::protocols::system_dns(),
             pins: None,
             identity: None,
             zone: None,
@@ -761,6 +764,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &url,
                 reach: AddressSpace::Loopback,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: None,
                 zone: Some(zone),
@@ -818,6 +822,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &menu,
                 reach: AddressSpace::Loopback,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: None,
                 zone: Some("zone-declares"),

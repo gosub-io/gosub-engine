@@ -989,6 +989,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 },
                             };
                             let tab_identities = Arc::clone(&router.engine_ctx.tab_identities);
+                            let dns = Arc::clone(&router.dns);
                             let reference = REF_REGISTRY.from_net(req.reference);
                             // The network process has no fetcher of ours to ask for an
                             // observer: built here, as the in-process fetcher would.
@@ -1132,6 +1133,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                             let request = crate::net::protocols::ProtocolRequest {
                                                 url: &req.url,
                                                 reach,
+                                                dns: &dns,
                                                 pins: pins
                                                     .as_deref()
                                                     .map(|pins| pins as &dyn crate::net::protocols::known_hosts::Pins),

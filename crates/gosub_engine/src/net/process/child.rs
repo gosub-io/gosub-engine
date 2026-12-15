@@ -216,6 +216,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let tickets = tickets.clone();
                 let attached = attached.clone();
                 let pin_answers = pin_answers.clone();
+                let dns = Arc::clone(&dns);
                 // A scheme the engine speaks itself goes to its own client, not the fetcher.
                 let protocol = fetch
                     .url
@@ -223,7 +224,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                     .and_then(|(scheme, _)| crate::net::protocols::lookup(scheme));
                 let handle = runtime.spawn(async move {
                     let performed = match protocol {
-                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers).await,
+                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers, &dns).await,
                         None => perform(&fetcher, fetch, token, &tickets, &attached, &previews).await,
                     };
                     cancels.lock().remove(&tag);
@@ -671,6 +672,7 @@ async fn perform_protocol(
     cancel: CancellationToken,
     link_tx: &Arc<Mutex<gosub_ipc::EndpointTx>>,
     answers: &PinAnswers,
+    dns: &Arc<dyn gosub_dns::Resolver>,
 ) -> Performed {
     let done = Performed::Done;
     let streaming = fetch.streaming && platform::STREAMING;
@@ -710,6 +712,7 @@ async fn perform_protocol(
     let request = crate::net::protocols::ProtocolRequest {
         url: &url,
         reach: fetch.reach,
+        dns,
         pins: protocol
             .pins_certificates()
             .then_some(&pins as &dyn crate::net::protocols::known_hosts::Pins),

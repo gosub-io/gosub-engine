@@ -52,9 +52,9 @@ impl Protocol for Finger {
     }
 
     async fn fetch(&self, request: ProtocolRequest<'_>) -> Result<ProtocolResponse, ProtocolError> {
-        let (url, reach) = (request.url, request.reach);
+        let (url, reach, policy) = (request.url, request.reach, request.policy());
         let request = Request::from_url(url).map_err(invalid)?;
-        let addrs = socket::resolve(self, url, &request.host, request.port, reach).await?;
+        let addrs = socket::resolve(self, url, &request.host, request.port, &policy).await?;
         let (body, peer) = socket::exchange(url, &request.host, &addrs, reach, &request.wire_line()).await?;
         Ok(ProtocolResponse {
             content_type: "text/html; charset=utf-8".into(),
@@ -203,6 +203,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &url,
                 reach,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: None,
                 zone: None,

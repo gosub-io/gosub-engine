@@ -163,7 +163,7 @@ impl Gemini {
                 .identity
                 .filter(|identity| identity.scope.covers(&url, DEFAULT_PORT));
             let exchanged = self
-                .exchange(&url, request.reach, pin.as_ref().map(|(pin, _)| pin), identity)
+                .exchange(&url, &request.policy(), pin.as_ref().map(|(pin, _)| pin), identity)
                 .await;
             let (response, peer, certificate) = match exchanged {
                 // Only the zone's pin for the server the page was asked for is the user's to
@@ -253,13 +253,13 @@ pinned for it; visit it to decide about it",
     async fn exchange(
         &self,
         url: &Url,
-        reach: crate::net::ssrf::AddressSpace,
+        policy: &crate::net::ssrf::ReachPolicy,
         pin: Option<&CertPin>,
         identity: Option<&ClientIdentity>,
     ) -> Result<(Vec<u8>, Option<std::net::SocketAddr>, CertPin), NetError> {
         let gemini = Request::from_url(url).map_err(invalid)?;
-        let addrs = socket::resolve(self, url, &gemini.host, gemini.port, reach).await?;
-        let (tcp, peer) = socket::connect(url, &gemini.host, &addrs, reach).await?;
+        let addrs = socket::resolve(self, url, &gemini.host, gemini.port, policy).await?;
+        let (tcp, peer) = socket::connect(url, &gemini.host, &addrs, policy.reach).await?;
         let (mut stream, certificate) = tls::handshake(&gemini.host, gemini.port, tcp, pin, identity).await?;
         let response = socket::talk(&mut stream, &gemini.host, &gemini.line, Close::Unclean).await?;
         Ok((response, peer, certificate))
@@ -570,6 +570,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url,
                 reach: AddressSpace::Loopback,
+                dns: crate::net::protocols::system_dns(),
                 pins: Some(pins),
                 identity: None,
                 zone: None,
@@ -588,6 +589,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url,
                 reach: AddressSpace::Loopback,
+                dns: crate::net::protocols::system_dns(),
                 pins: Some(pins),
                 identity: None,
                 zone: None,
@@ -1025,6 +1027,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &url(at),
                 reach: AddressSpace::Loopback,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: Some(identity),
                 zone: None,
@@ -1132,6 +1135,7 @@ mod tests {
             .fetch(ProtocolRequest {
                 url: &url,
                 reach: AddressSpace::Public,
+                dns: crate::net::protocols::system_dns(),
                 pins: None,
                 identity: None,
                 zone: None,
@@ -1161,9 +1165,19 @@ mod tests {
         let proxies = Proxies::from_env(|name| (name == "ALL_PROXY").then(|| format!("socks5h://127.0.0.1:{proxy}")));
         let url = url("gemini://gemini.invalid/");
         let reach = AddressSpace::Public;
-        let destination = socket::resolve_with(&Gemini, &url, "gemini.invalid", DEFAULT_PORT, reach, &proxies)
-            .await
-            .unwrap();
+        let destination = socket::resolve_with(
+            &Gemini,
+            &url,
+            "gemini.invalid",
+            DEFAULT_PORT,
+            &crate::net::ssrf::ReachPolicy {
+                inner: crate::net::protocols::system_dns().clone(),
+                reach,
+            },
+            &proxies,
+        )
+        .await
+        .unwrap();
         let (tcp, peer) = socket::connect(&url, "gemini.invalid", &destination, reach)
             .await
             .unwrap();
