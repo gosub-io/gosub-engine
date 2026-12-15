@@ -47,7 +47,8 @@ fn a_request_completes_through_the_network_process() {
 
 /// A request through the network process reports the events an in-process
 /// fetch would - start, request, headers, connection, end - in order, and ends
-/// exactly once however it ends.
+/// exactly once however it ends. One that joins another's fetch names it by
+/// the engine's id.
 #[test]
 fn a_request_through_the_network_process_reports_its_events() {
     let out = run("net-events");

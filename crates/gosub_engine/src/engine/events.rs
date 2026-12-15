@@ -664,14 +664,21 @@ pub enum ResourceEvent {
         initiator: Initiator,
     },
     /// The request shares a fetch another request for the same resource already started, and
-    /// sends nothing of its own. Comes right after its `Started`. Of the fetch it gets only
-    /// `Progress` and the end; everything else the fetch reports (`RequestSent`, `Headers`,
-    /// `Cache`, connection timings, redirects) goes to the request that started it.
+    /// sends nothing of its own. Comes right after its `Started`. Of the fetch it gets
+    /// `Progress`, `SecurityUpgraded`, the end, and a refusal or TLS failure as its `Failed`;
+    /// everything else the fetch reports (`RequestSent`, `Headers`, `Cache`, connection
+    /// timings, redirects) goes to the request that started it.
     Joined {
         /// Request this belongs to
         request_id: RequestId,
         /// What initiated it
         reference: RequestReference,
+        /// The request that started the fetch, whose row has its `RequestSent` and `Headers`.
+        /// It may be another tab's: identical requests from tabs can share a fetch. `None`
+        /// when that is no engine request still in flight: one that has already ended
+        /// (cancelled while the fetch went on), or a background revalidation, which only ever
+        /// joins another one.
+        leader: Option<RequestId>,
     },
     /// Resource responded by a redirection to another resource (will trigger a new "Started")
     Redirected {

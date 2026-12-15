@@ -186,6 +186,11 @@ pub struct NetFetch {
     /// fetcher's own limit.
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    /// The engine's id of the request (`FetchRequest::req_id`), so the fetcher here reports
+    /// it as the request a later one joined (`NetEventWire::Accepted::joined`). `None`
+    /// gives the request an id of its own.
+    #[serde(default)]
+    pub req_id: Option<uuid::Uuid>,
 }
 
 /// A client identity as it travels: its scope, name, certificate and PKCS#8 key, in DER.

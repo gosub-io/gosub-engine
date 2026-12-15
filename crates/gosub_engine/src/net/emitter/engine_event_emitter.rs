@@ -205,10 +205,15 @@ impl NetObserver for EngineEventEmitter {
             // The request's row opens on the first of these; see `open`.
             NetEvent::Accepted { url, joined } => {
                 self.open(&url);
-                if joined.is_some() {
+                if let Some(leader) = joined {
+                    // Sonar's id is the engine's for every request the engine made, in the
+                    // network process too. An id the engine has forgotten (the request ended)
+                    // or never registered (sonar's own revalidations) is not passed on.
+                    let leader = REF_REGISTRY.request_meta(leader).map(|_| leader);
                     self.emit(ResourceEvent::Joined {
                         request_id: self.req_id,
                         reference: self.reference,
+                        leader,
                     });
                 }
             }
@@ -663,21 +668,58 @@ mod tests {
 
     /// A request that joined another's fetch says so on its own row, after its `Started` and
     /// under its own id: it is the only thing that tells it apart from a request that went out
-    /// and reported nothing.
+    /// and reported nothing. It names the request whose fetch it joined.
     #[test]
     fn a_joined_request_says_it_joined() {
+        let leader = RequestId::new();
+        REF_REGISTRY.register_request(leader, ResourceKind::Stylesheet, Initiator::Parser);
         let (emitter, mut rx) = emitter();
         emitter.on_event(NetEvent::Accepted {
             url: url("https://example.test/a.css"),
-            joined: Some(RequestId::new()),
+            joined: Some(leader),
         });
+        REF_REGISTRY.forget_request(leader);
         let events = drain(&mut rx);
         assert_eq!(events.len(), 2, "{events:?}");
-        let ResourceEvent::Joined { request_id, reference } = events[1] else {
+        let ResourceEvent::Joined {
+            request_id,
+            reference,
+            leader: named,
+        } = events[1]
+        else {
             panic!("expected Joined after Started, got {events:?}");
         };
         assert_eq!(request_id, emitter.req_id);
         assert_eq!(reference, RequestReference::Document(1));
+        assert_eq!(named, Some(leader));
+    }
+
+    /// The request whose fetch was joined may be no engine request in flight: cancelled while
+    /// the fetch went on, or one the network stack made itself. The joined request names none
+    /// rather than an id no row has.
+    #[test]
+    fn a_joined_request_names_no_request_the_engine_does_not_have() {
+        let ended = RequestId::new();
+        REF_REGISTRY.register_request(ended, ResourceKind::Stylesheet, Initiator::Parser);
+        REF_REGISTRY.forget_request(ended);
+        for leader in [ended, RequestId::new()] {
+            let (emitter, mut rx) = emitter();
+            emitter.on_event(NetEvent::Accepted {
+                url: url("https://example.test/a.css"),
+                joined: Some(leader),
+            });
+            let events = drain(&mut rx);
+            assert!(
+                matches!(
+                    events[..],
+                    [
+                        ResourceEvent::Started { .. },
+                        ResourceEvent::Joined { leader: None, .. }
+                    ]
+                ),
+                "{events:?}"
+            );
+        }
     }
 
     /// A joined request that fails or is cancelled still said it joined: the end is the

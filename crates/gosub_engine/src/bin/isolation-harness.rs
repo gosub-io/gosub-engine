@@ -10336,6 +10336,83 @@ fn net_events() -> i32 {
         }
     }
 
+    // 5. Two identical requests at once share one fetch in the child, and the one that
+    // joined names the other by the id the engine gave it, not one the child made up.
+    struct Joins(
+        parking_lot::Mutex<Vec<Option<gosub_sonar::types::RequestId>>>,
+        std::sync::mpsc::Sender<()>,
+    );
+    impl NetObserver for Joins {
+        fn on_event(&self, ev: NetEvent) {
+            if let NetEvent::Accepted { joined, .. } = ev {
+                self.0.lock().push(joined);
+                let _ = self.1.send(());
+            }
+        }
+    }
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not bind a slow server");
+        net.shutdown();
+        return 1;
+    };
+    let slow_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let (accepted_tx, accepted) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        // Answer once both requests were taken, so the second finds the first still in
+        // flight; a request that never comes is waited for a few seconds only.
+        if let Ok((mut socket, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            for _ in 0..2 {
+                let _ = accepted.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let ids = [
+        gosub_sonar::types::RequestId::new(),
+        gosub_sonar::types::RequestId::new(),
+    ];
+    let joins = [
+        Arc::new(Joins(Default::default(), accepted_tx.clone())),
+        Arc::new(Joins(Default::default(), accepted_tx)),
+    ];
+    let request = |i: usize| Outbound {
+        req_id: Some(ids[i]),
+        ..Outbound::get(format!("http://127.0.0.1:{slow_port}/same"))
+    };
+    let cancel5 = tokio_util::sync::CancellationToken::new();
+    let (first, second) = runtime.block_on(async {
+        tokio::join!(
+            net.fetch(request(0), &cancel5, Some(joins[0].clone())),
+            net.fetch(request(1), &cancel5, Some(joins[1].clone())),
+        )
+    });
+    // Only a server that answered has ended; one nothing reached is left behind.
+    if !matches!(first.outcome, FetchOutcome::Ok { status: 200, .. })
+        || !matches!(second.outcome, FetchOutcome::Ok { status: 200, .. })
+    {
+        eprintln!(
+            "two identical requests did not both succeed: {:?} {:?}",
+            first.outcome, second.outcome
+        );
+        net.shutdown();
+        return 1;
+    }
+    let _ = slow.join();
+    let seen: Vec<Vec<_>> = joins.iter().map(|j| j.0.lock().clone()).collect();
+    println!("joined: {seen:?}");
+    let named = match (&seen[0][..], &seen[1][..]) {
+        ([None], [Some(leader)]) => *leader == ids[0],
+        ([Some(leader)], [None]) => *leader == ids[1],
+        _ => false,
+    };
+    if !named {
+        eprintln!("expected one request to join the other's fetch and name it ({ids:?}), got {seen:?}");
+        net.shutdown();
+        return 1;
+    }
+
     net.shutdown();
     0
 }

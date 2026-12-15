@@ -855,6 +855,9 @@ async fn perform_inner(
     if let Some(max_bytes) = fetch.max_bytes {
         builder = builder.with_max_bytes(max_bytes);
     }
+    if let Some(id) = fetch.req_id {
+        builder = builder.with_req_id(gosub_sonar::types::RequestId(id));
+    }
     if let Some(body) = fetch.body {
         // Plain bytes: the Content-Type already travelled in the headers.
         builder = builder.with_body(RequestBody::bytes(body));
