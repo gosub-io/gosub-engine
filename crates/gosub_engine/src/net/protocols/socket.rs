@@ -89,8 +89,13 @@ pub fn port_refused(protocol: &dyn Protocol, port: u16) -> bool {
 pub enum Destination {
     /// Straight to the host, at these addresses.
     Direct(Vec<SocketAddr>),
-    /// Through a SOCKS proxy, which resolves `host`.
-    Proxied { proxy: Proxy, host: String, port: u16 },
+    /// Through a SOCKS proxy, which resolves `host`. `at` is where the proxy is.
+    Proxied {
+        proxy: Proxy,
+        at: Vec<SocketAddr>,
+        host: String,
+        port: u16,
+    },
 }
 
 /// Where a connection to `host` on `port` goes, or a refusal when the port is refused to
@@ -122,6 +127,7 @@ pub async fn resolve_with(
     if let Some(proxy) = proxies.for_target(host, port).map_err(invalid)? {
         check_proxied(host, policy.reach, url)?;
         return Ok(Destination::Proxied {
+            at: locate(proxy, policy).await?,
             proxy: proxy.clone(),
             host: host.to_string(),
             port,
@@ -144,6 +150,31 @@ pub async fn resolve_with(
             Err(NetError::Timeout(format!("resolving {host}")))
         }
         Err(Refused::Unresolved(e)) => Err(invalid(format!("host {host} did not resolve: {e}"))),
+    }
+}
+
+/// Where `proxy` is: its host looked up through the engine's resolver, marked as the proxy's
+/// own lookup, so a resolver that goes through the proxy connects directly for it. The user's
+/// own proxy is never refused, whatever the reach: it is typically loopback.
+async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, NetError> {
+    let own = ReachPolicy {
+        inner: Arc::clone(&policy.inner),
+        reach: AddressSpace::Loopback,
+    };
+    let answer = tokio::time::timeout(CONNECT_TIMEOUT, own.lookup(&proxy.host, gosub_dns::Purpose::Proxy))
+        .await
+        .map_err(|_| NetError::Timeout(format!("resolving the proxy {proxy}")))?;
+    match answer {
+        Ok(answer) => Ok(answer
+            .addrs
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, proxy.port))
+            .collect()),
+        Err(Refused::Unresolved(e)) => Err(invalid(format!("the proxy {proxy} did not resolve: {e}"))),
+        // Loopback refuses nothing; kept apart from a lookup that failed all the same.
+        Err(Refused::Beyond { ip, category }) => {
+            Err(invalid(format!("the proxy {proxy} is at {ip}, which is {category}")))
+        }
     }
 }
 
@@ -187,11 +218,12 @@ async fn connect_within(
         Destination::Direct(addrs) => addrs,
         Destination::Proxied {
             proxy,
+            at,
             host: target,
             port,
         } => {
             check_proxied(target, reach, url)?;
-            let stream = tokio::time::timeout(timeout, socks::connect(proxy, target, *port))
+            let stream = tokio::time::timeout(timeout, socks::connect(proxy, at, target, *port))
                 .await
                 .map_err(|_| NetError::Timeout(format!("connecting to {host} through the proxy {proxy}")))?
                 .map_err(io)?;
@@ -617,6 +649,65 @@ mod tests {
         assert_eq!((asked.kind, asked.host.as_str(), asked.port), (3, "gopher.invalid", 70));
     }
 
+    /// Answers every name with 127.0.0.1 and records each name with why it was asked.
+    #[derive(Default)]
+    struct Recording(parking_lot::Mutex<Vec<(String, gosub_dns::Purpose)>>);
+
+    impl gosub_dns::Resolver for Recording {
+        fn resolve(&self, name: &gosub_dns::Name, purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            self.0.lock().push((name.to_string(), purpose));
+            Box::pin(async {
+                Ok(gosub_dns::Answer {
+                    addrs: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    valid_until: None,
+                    source: gosub_dns::Source::System,
+                    cached: false,
+                })
+            })
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// A proxy given by name is looked up through the engine's resolver, marked as the proxy's
+    /// own lookup, and never refused: here it is on loopback and the reach is public. The
+    /// page's name goes to the proxy; a name in `NO_PROXY` is the page's own lookup.
+    #[tokio::test]
+    async fn the_proxy_s_name_is_its_own_lookup_through_the_resolver() {
+        use gosub_dns::Purpose;
+        let origin = server(b"through").await;
+        let (proxy, asked) = socks::testing::proxy(socks::testing::Behaviour::Open, Some(origin)).await;
+        let vars = [
+            ("ALL_PROXY", format!("socks5h://Proxy.Test:{proxy}")),
+            ("NO_PROXY", "direct.test".to_string()),
+        ];
+        let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()));
+        let dns = Arc::new(Recording::default());
+        let policy = ReachPolicy {
+            inner: dns.clone(),
+            reach: AddressSpace::Public,
+        };
+
+        let url = Url::parse("on70://gopher.invalid/").unwrap();
+        let destination = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
+            .await
+            .unwrap();
+        let (body, peer) = exchange(&url, "gopher.invalid", &destination, AddressSpace::Public, b"\r\n")
+            .await
+            .unwrap();
+        assert_eq!((body.as_slice(), peer), (&b"through"[..], None));
+        let asked = asked.await.unwrap().unwrap();
+        assert_eq!(asked.host, "gopher.invalid");
+        assert_eq!(*dns.0.lock(), [("proxy.test".to_string(), Purpose::Proxy)]);
+
+        let url = Url::parse("on70://direct.test/").unwrap();
+        let err = resolve_with(&On70, &url, "direct.test", 70, &policy, &proxies)
+            .await
+            .unwrap_err();
+        assert!(refused_by_policy(&err), "{err:?}");
+        assert_eq!(dns.0.lock()[1..], [("direct.test".to_string(), Purpose::Page)]);
+    }
+
     #[tokio::test]
     async fn a_streamed_response_through_the_proxy_has_no_peer() {
         let origin = server(b"streamed").await;
@@ -667,6 +758,7 @@ mod tests {
             // A destination built elsewhere is held to the reach as well.
             let destination = Destination::Proxied {
                 proxy: proxies.for_target(host, 70).unwrap().unwrap().clone(),
+                at: vec![SocketAddr::from(([127, 0, 0, 1], proxy))],
                 host: host.to_string(),
                 port: 70,
             };
