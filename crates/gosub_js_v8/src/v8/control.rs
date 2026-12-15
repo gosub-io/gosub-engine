@@ -1,6 +1,8 @@
+use std::alloc::Layout;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use v8::IsolateHandle;
 
@@ -49,6 +51,9 @@ pub(crate) struct HeapLimit {
     ending: AtomicBool,
     /// `restore` is collecting. No script runs that a call to `near_heap_limit` could end.
     restoring: AtomicBool,
+    /// The realm's array buffer allocator refused a buffer since the last collection started
+    /// (`buffer_allocator`).
+    buffer_refused: Arc<AtomicBool>,
     isolate: IsolateHandle,
     #[cfg(test)]
     thread: std::thread::ThreadId,
@@ -58,20 +63,23 @@ pub(crate) struct HeapLimit {
 
 impl HeapLimit {
     /// Installs the limit's callback on `isolate`, for a realm, whose scopes reach it
-    /// through the isolate.
-    pub(crate) fn install(isolate: &mut v8::Isolate) -> Rc<Self> {
-        let heap = Rc::new(Self::new(isolate));
+    /// through the isolate. `buffer_refused` is the one its array buffer allocator was made
+    /// with.
+    pub(crate) fn install(isolate: &mut v8::Isolate, buffer_refused: Arc<AtomicBool>) -> Rc<Self> {
+        let heap = Rc::new(Self::new(isolate, buffer_refused));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap.data());
+        isolate.add_gc_prologue_callback(collecting, heap.data(), v8::GCType::kGCTypeAll);
 
         heap
     }
 
-    fn new(isolate: &v8::Isolate) -> Self {
+    fn new(isolate: &v8::Isolate, buffer_refused: Arc<AtomicBool>) -> Self {
         Self {
             applied: AtomicUsize::new(0),
             hit: AtomicBool::new(false),
             ending: AtomicBool::new(false),
             restoring: AtomicBool::new(false),
+            buffer_refused,
             isolate: isolate.thread_safe_handle(),
             #[cfg(test)]
             thread: std::thread::current().id(),
@@ -120,6 +128,7 @@ impl HeapLimit {
     /// Stops V8 from calling back into this before it goes.
     pub(crate) fn uninstall(&self, isolate: &mut v8::Isolate) {
         isolate.remove_near_heap_limit_callback(near_heap_limit, 0);
+        isolate.remove_gc_prologue_callback(collecting, self.data());
     }
 }
 
@@ -137,6 +146,12 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
     if std::thread::current().id() != heap.thread {
         heap.off_thread.fetch_add(1, Ordering::SeqCst);
     }
+    // V8 asks this before its last-resort collection for an array buffer it could not
+    // allocate, too. The heap is not at its limit then: the buffer was over its own, and is
+    // a `RangeError` if that collection frees too little.
+    if heap.buffer_refused.swap(false, Ordering::SeqCst) {
+        return current_limit;
+    }
     // a request made while `restore` collects would end the next script instead
     if !heap.restoring.load(Ordering::SeqCst) {
         heap.hit.store(true, Ordering::SeqCst);
@@ -151,6 +166,103 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
         .saturating_add(initial_limit / 2)
         .min(ceiling)
         .max(current_limit)
+}
+
+/// The alignment of an array buffer's memory: what `malloc` gives, which V8's own allocator
+/// uses.
+const BUFFER_ALIGN: usize = 16;
+
+/// Allocates the memory of a realm's array buffers, at most `cap` bytes of it at a time. V8
+/// takes a failed allocation as a `RangeError`, after a collection to free buffers that are
+/// no longer reachable. Without it, V8 allocates whatever a script asks for, and aborts the
+/// process for a buffer of 32 GiB or more.
+/// `refused` is set for each buffer it refuses, for the realm's `HeapLimit`.
+pub(crate) fn buffer_allocator(cap: usize, refused: Arc<AtomicBool>) -> v8::UniqueRef<v8::Allocator> {
+    let budget = Arc::new(Buffers {
+        used: AtomicUsize::new(0),
+        cap,
+        refused,
+    });
+    // SAFETY: the handle is an `Arc` of the type the vtable takes, given back in `drop_buffers`
+    unsafe { v8::new_rust_allocator(Arc::into_raw(budget), &BUFFERS) }
+}
+
+/// What the array buffers of a realm use. Shared with V8's sweeper threads, which free them.
+struct Buffers {
+    used: AtomicUsize,
+    cap: usize,
+    refused: Arc<AtomicBool>,
+}
+
+impl Buffers {
+    fn allocate(&self, len: usize, zeroed: bool) -> *mut c_void {
+        let Ok(layout) = Layout::from_size_align(len.max(1), BUFFER_ALIGN) else {
+            return std::ptr::null_mut();
+        };
+        // `len` fits a `Layout` (at most `isize::MAX`) and what is in use stays near `cap`: no overflow
+        let used = self.used.fetch_add(len, Ordering::SeqCst) + len;
+        if used > self.cap {
+            self.used.fetch_sub(len, Ordering::SeqCst);
+            self.refused.store(true, Ordering::SeqCst);
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `layout` has a size of at least 1
+        let data = unsafe {
+            if zeroed {
+                std::alloc::alloc_zeroed(layout)
+            } else {
+                std::alloc::alloc(layout)
+            }
+        };
+        if data.is_null() {
+            self.used.fetch_sub(len, Ordering::SeqCst);
+        }
+        data.cast()
+    }
+}
+
+static BUFFERS: v8::RustAllocatorVtable<Buffers> = v8::RustAllocatorVtable {
+    allocate: allocate_buffer,
+    allocate_uninitialized: allocate_uninitialized_buffer,
+    free: free_buffer,
+    drop: drop_buffers,
+};
+
+unsafe extern "C" fn allocate_buffer(buffers: &Buffers, len: usize) -> *mut c_void {
+    buffers.allocate(len, true)
+}
+
+unsafe extern "C" fn allocate_uninitialized_buffer(buffers: &Buffers, len: usize) -> *mut c_void {
+    buffers.allocate(len, false)
+}
+
+unsafe extern "C" fn free_buffer(buffers: &Buffers, data: *mut c_void, len: usize) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: allocated by `Buffers::allocate` with this length (V8 frees a buffer with the
+    // length it asked for), so the layout was valid then
+    unsafe { std::alloc::dealloc(data.cast(), Layout::from_size_align_unchecked(len.max(1), BUFFER_ALIGN)) };
+    buffers.used.fetch_sub(len, Ordering::SeqCst);
+}
+
+unsafe extern "C" fn drop_buffers(buffers: *const Buffers) {
+    // SAFETY: the `Arc` that `buffer_allocator` gave V8; V8 drops the allocator once
+    drop(unsafe { Arc::from_raw(buffers) });
+}
+
+/// A collection starts. A buffer refused before it is not what a call to `near_heap_limit` after
+/// it is about: V8 makes that call for the heap after a collection, and for a buffer between
+/// the refusal and the next collection.
+unsafe extern "C" fn collecting(
+    _isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    _flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
+    let heap = unsafe { &*(data as *const HeapLimit) };
+    heap.buffer_refused.store(false, Ordering::SeqCst);
 }
 
 #[cfg(test)]

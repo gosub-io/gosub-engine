@@ -3,7 +3,7 @@ use std::sync::{Once, OnceLock};
 
 use v8::SharedRef;
 
-pub(crate) use control::HeapLimit;
+pub(crate) use control::{buffer_allocator, HeapLimit};
 pub use control::{V8Options, V8Terminator};
 use implied::{flag, Flag, Kind};
 
@@ -36,6 +36,10 @@ const OFF_FLAGS: &[&str] = &[
     "turboshaft-loop-unrolling",
 ];
 
+/// Set to 0 by `initialize_with`: V8 then has no size past which it aborts for memory outside
+/// its heap.
+const MAX_REASONABLE_FLAG: &str = "external-memory-max-reasonable-size";
+
 /// Whether `flags`, joined with spaces, ask for `gc()`: one element may hold several flags,
 /// and the last of `--expose-gc`, `--expose-gc-as` and `--no-expose-gc` wins.
 ///
@@ -54,10 +58,14 @@ fn exposes_gc(flags: &[String]) -> bool {
         })
 }
 
-/// The flags `initialize_with` sets after the host's flags: `OFF_FLAGS`, and `jitless` and
+/// The flags `initialize_with` sets after the host's flags: `OFF_FLAGS`, `MAX_REASONABLE_FLAG`, and `jitless` and
 /// `single-threaded` when `options` ask for them, with the flags those two imply.
 fn flags_set_after_the_host(options: &V8Options) -> Vec<Flag> {
     let mut flags: Vec<Flag> = OFF_FLAGS.iter().copied().map(flag).collect();
+    flags.push(Flag {
+        name: MAX_REASONABLE_FLAG,
+        kind: Kind::Int,
+    });
     if options.jitless {
         flags.push(flag("jitless"));
         flags.extend_from_slice(implied::JITLESS);
@@ -202,6 +210,10 @@ impl V8Engine {
             // after the host's flags, which do not set them (`without_flags`)
             let off = OFF_FLAGS.iter().map(|flag| format!("--no-{flag}")).collect::<Vec<_>>();
             v8::V8::set_flags_from_string(&off.join(" "));
+            // V8 aborts for an array buffer of 32 GiB or more that it allocates itself, which a
+            // realm with a heap limit refuses (`limit_resizable_buffers`): this is in case one
+            // gets past that. A realm without a limit is not limited here either.
+            v8::V8::set_flags_from_string(&format!("--{MAX_REASONABLE_FLAG}=0"));
 
             // V8 otherwise opens /dev/urandom for every isolate and context
             v8::V8::set_entropy_source(|buf| getrandom::fill(buf).is_ok());

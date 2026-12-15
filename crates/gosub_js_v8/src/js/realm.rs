@@ -4,14 +4,15 @@ use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use gosub_js::{InitError, Realm, RealmOptions};
 
 use crate::js::class::ClassEntry;
 use crate::js::scope::V8Scope;
 use crate::js::V8;
-use crate::v8::HeapLimit;
+use crate::v8::{buffer_allocator, HeapLimit};
 use crate::{V8Engine, V8Terminator};
 
 static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
@@ -166,14 +167,19 @@ impl V8Realm {
             },
         );
         let mut params = v8::CreateParams::default().cpp_heap(heap);
+        let buffer_refused = Arc::new(AtomicBool::new(false));
         if let Some(limit) = options.heap_limit {
-            params = params.heap_limits(0, limit);
+            // array buffers live outside the heap: they get a limit of the same size
+            params = params
+                .heap_limits(0, limit)
+                .array_buffer_allocator(buffer_allocator(limit, Arc::clone(&buffer_refused)));
         }
         let mut isolate = v8::Isolate::new(params);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         // jobs run when the host checkpoints (`Scope::run_jobs`), not when a script returns
         let jobs = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
 
+        let heap_limit = options.heap_limit;
         let made = {
             v8::scope!(let scope, &mut isolate);
             let options = v8::ContextOptions {
@@ -187,7 +193,12 @@ impl V8Realm {
             let set = reflect(scope, "set");
             let set_prototype_of = reflect(scope, "setPrototypeOf");
             let value_of = value_of(scope);
+            let guarded = match heap_limit {
+                Some(limit) => limit_resizable_buffers(scope, limit),
+                None => Some(()),
+            };
             set.zip(set_prototype_of)
+                .filter(|_| guarded.is_some())
                 .zip(object_prototype)
                 .zip(error_prototype)
                 .zip(value_of)
@@ -210,7 +221,9 @@ impl V8Realm {
         };
 
         // installed once nothing can fail, so the state that owns it outlives the callback
-        let heap = options.heap_limit.map(|_| HeapLimit::install(&mut isolate));
+        let heap = options
+            .heap_limit
+            .map(|_| HeapLimit::install(&mut isolate, buffer_refused));
         let id = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
         isolate.set_slot(Rc::new(RealmState {
             id,
@@ -249,6 +262,61 @@ fn error_prototype<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8:
     v8::Exception::error(scope, message)
         .to_object(scope)?
         .get_prototype(scope)
+}
+
+/// Makes a resizable or growable buffer whose `maxByteLength` is past `limit` a `RangeError`.
+/// V8 reserves such a buffer's memory itself, outside the realm's array buffer allocator
+/// (`buffer_allocator`), and aborts for one of 32 GiB or more unless told otherwise
+/// (`V8Engine::initialize_with`). So the limit holds per buffer here, not for all of them.
+///
+/// The constructors are wrapped where they are reachable: on the global and as their
+/// prototype's `constructor`, so that `instanceof`, subclasses and `slice` go through the
+/// wrapper too. What the wrapper uses is taken before any script runs, so a page cannot swap
+/// it out. The length is converted first and the option read once (ECMA-262 25.1.4.1), and
+/// both are handed on as numbers. `Function.prototype.toString` of a wrapper has no name:
+/// `function () { [native code] }`.
+fn limit_resizable_buffers(scope: &mut v8::PinScope<'_, '_>, limit: usize) -> Option<()> {
+    const LIMIT: &str = r#"(limit) => {
+        const construct = Reflect.construct;
+        const trunc = Math.trunc;
+        const Range = RangeError;
+        for (const name of ["ArrayBuffer", "SharedArrayBuffer"]) {
+            const Buffer = globalThis[name];
+            if (typeof Buffer !== "function") continue;
+            const limited = new Proxy(Buffer, {
+                construct(target, args, newTarget) {
+                    const length = +(args.length > 0 ? args[0] : undefined);
+                    const index = trunc(length) || 0;
+                    // not an index: the constructor throws before it reads the option
+                    if (args.length < 2 || !(index >= 0 && index <= 2 ** 53 - 1)) {
+                        return construct(target, [length], newTarget);
+                    }
+                    const options = args[1];
+                    if (options === null || (typeof options !== "object" && typeof options !== "function")) {
+                        return construct(target, [length], newTarget);
+                    }
+                    const option = options.maxByteLength;
+                    if (option === undefined) {
+                        return construct(target, [length], newTarget);
+                    }
+                    const max = +option;
+                    if (trunc(max) > limit) {
+                        throw new Range(`${name}: maxByteLength is past the page's limit`);
+                    }
+                    return construct(target, [length, { maxByteLength: max }], newTarget);
+                },
+            });
+            // same attributes: only the value changes
+            Object.defineProperty(globalThis, name, { value: limited });
+            Object.defineProperty(Buffer.prototype, "constructor", { value: limited });
+        }
+    }"#;
+    let code = v8::String::new(scope, LIMIT)?;
+    let install: v8::Local<v8::Function> = v8::Script::compile(scope, code, None)?.run(scope)?.try_into().ok()?;
+    let limit = v8::Number::new(scope, limit as f64);
+    let receiver = v8::undefined(scope);
+    install.call(scope, receiver.into(), &[limit.into()])?;
+    Some(())
 }
 
 /// `Reflect[name]` of a new context, before any script ran in it.
@@ -586,5 +654,156 @@ mod tests {
             assert!(s.evaluate(FILL, &origin).is_err());
             (outermost, in_native, ended::<R>(s, FILL))
         })
+    }
+
+    fn evaluate_to_string<R: Runtime>(s: &mut R::Scope<'_>, code: &str) -> String {
+        match s.try_catch(|s| {
+            let value = s.evaluate(code, &ScriptOrigin::default())?;
+            s.to_string(value)
+        }) {
+            Ok(text) => text,
+            Err(Caught::Exception { message, .. }) => panic!("{code}: {message}"),
+            Err(Caught::Terminated(ended)) => panic!("{code}: {ended}"),
+        }
+    }
+
+    /// Array buffers are limited to as many bytes as the heap. One past that is a `RangeError`,
+    /// also one V8 would abort the process for (32 GiB or more).
+    #[test]
+    fn an_array_buffer_past_the_limit_is_a_range_error() {
+        const MIB: usize = 1024 * 1024;
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(16 * MIB),
+        })
+        .unwrap();
+        let made = |code: &str| {
+            format!("(function () {{ try {{ {code}; return 'made'; }} catch (e) {{ return e.name; }} }})()")
+        };
+
+        realm.enter(|s| {
+            for code in [
+                "new ArrayBuffer(64 * 1024 ** 3)",
+                "new Uint8Array(2 ** 35)",
+                "new Float64Array(4 * 1024 ** 2)",
+                "new ArrayBuffer(16 * 1024 ** 2 + 1)",
+            ] {
+                assert_eq!(evaluate_to_string::<V8>(s, &made(code)), "RangeError", "{code}");
+            }
+            assert_eq!(
+                evaluate_to_string::<V8>(s, &made("new ArrayBuffer(16 * 1024 ** 2)")),
+                "made"
+            );
+            // held: the limit is reached; let go: collected to make room
+            let held = "(function () { const kept = []; \
+                try { for (let i = 0; i < 10; i++) kept.push(new ArrayBuffer(4 * 1024 ** 2)); } \
+                catch (e) { return e.name + ' ' + kept.length; } return 'none'; })()";
+            assert_eq!(evaluate_to_string::<V8>(s, held), "RangeError 4");
+            let dropped = "(function () { for (let i = 0; i < 64; i++) new Uint8Array(4 * 1024 ** 2)[0] = i; \
+                return 'made'; })()";
+            assert_eq!(evaluate_to_string::<V8>(s, dropped), "made");
+            // a refused buffer leaves the heap's own limit as it was
+            assert_eq!(
+                evaluate_to_string::<V8>(s, &made("new ArrayBuffer(64 * 1024 ** 3)")),
+                "RangeError"
+            );
+            assert_eq!(ended::<V8>(s, FILL), Some(Ended::OutOfMemory));
+        });
+    }
+
+    #[test]
+    fn a_resizable_buffer_past_the_limit_is_a_range_error() {
+        const MIB: usize = 1024 * 1024;
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions {
+            heap_limit: Some(16 * MIB),
+        })
+        .unwrap();
+        let made = |code: &str| {
+            format!("(function () {{ try {{ {code}; return 'made'; }} catch (e) {{ return e.name; }} }})()")
+        };
+
+        realm.enter(|s| {
+            for code in [
+                "new ArrayBuffer(2 ** 35, { maxByteLength: 2 ** 35 })",
+                "new ArrayBuffer(8, { maxByteLength: 2 ** 48 })",
+                "new ArrayBuffer(8, { maxByteLength: 16 * 1024 ** 2 + 1 })",
+                "new ArrayBuffer(8, { maxByteLength: { valueOf: () => 2 ** 35 } })",
+                "new SharedArrayBuffer(8, { maxByteLength: 2 ** 35 })",
+                "new ArrayBuffer(8, { maxByteLength: 16 * 1024 ** 2 }).resize(16 * 1024 ** 2 + 1)",
+                "new SharedArrayBuffer(8, { maxByteLength: 16 * 1024 ** 2 }).grow(2 ** 35)",
+                "new ArrayBuffer(8).transfer(2 ** 35)",
+                "new ArrayBuffer(8, { maxByteLength: 64 }).transferToFixedLength(2 ** 35)",
+                "class Big extends ArrayBuffer {}; new Big(8, { maxByteLength: 2 ** 35 })",
+                // read once: a second read could give a larger one
+                "let n = 0; new ArrayBuffer(8, { get maxByteLength() { return n++ ? 2 ** 35 : 64; } }).resize(2 ** 30)",
+                "new ArrayBuffer(undefined, { maxByteLength: 2 ** 35 })",
+                "new ArrayBuffer(NaN, { maxByteLength: 2 ** 35 })",
+                // the length is converted first, and its error comes first
+                "new ArrayBuffer(-1, { get maxByteLength() { throw new TypeError(); } })",
+            ] {
+                assert_eq!(evaluate_to_string::<V8>(s, &made(code)), "RangeError", "{code}");
+            }
+            for code in [
+                "new ArrayBuffer(8, { maxByteLength: 16 * 1024 ** 2 }).resize(16 * 1024 ** 2)",
+                "new SharedArrayBuffer(8, { maxByteLength: 16 * 1024 ** 2 }).grow(1024)",
+                "new ArrayBuffer(8, { maxByteLength: undefined })",
+                "new ArrayBuffer(8, null)",
+            ] {
+                assert_eq!(evaluate_to_string::<V8>(s, &made(code)), "made", "{code}");
+            }
+            // the same constructors otherwise
+            let same = "(function () { const b = new ArrayBuffer(8, { maxByteLength: 64 }); \
+                class Sub extends ArrayBuffer {} \
+                return [b instanceof ArrayBuffer, b.constructor === ArrayBuffer, b.resizable, b.maxByteLength, \
+                    b.slice(0, 4) instanceof ArrayBuffer, new Sub(4) instanceof Sub, \
+                    ArrayBuffer[Symbol.species] === ArrayBuffer, ArrayBuffer.name, ArrayBuffer.length, \
+                    Object.keys(globalThis).includes('ArrayBuffer'), \
+                    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'constructor').enumerable, \
+                    new SharedArrayBuffer(4) instanceof SharedArrayBuffer].join(); })()";
+            assert_eq!(
+                evaluate_to_string::<V8>(s, same),
+                "true,true,true,64,true,true,true,ArrayBuffer,1,false,false,true"
+            );
+            assert_eq!(evaluate_to_string::<V8>(s, &made("ArrayBuffer(8)")), "TypeError");
+            for code in [
+                "new ArrayBuffer(8, { maxByteLength: 8n })",
+                "new ArrayBuffer({ valueOf() { throw new TypeError(); } }, { maxByteLength: 2 ** 40 })",
+            ] {
+                assert_eq!(evaluate_to_string::<V8>(s, &made(code)), "TypeError", "{code}");
+            }
+            let order = "(function () { const log = []; \
+                new ArrayBuffer({ valueOf() { log.push('length'); return 8; } }, \
+                    { get maxByteLength() { log.push('max'); return 64; } }); \
+                return log.join(); })()";
+            assert_eq!(evaluate_to_string::<V8>(s, order), "length,max");
+            // an option that is not there is not looked up on Array.prototype
+            let inherited = "(function () { Array.prototype[1] = { maxByteLength: 2 ** 35 }; \
+                try { return new ArrayBuffer(8).resizable ? 'resizable' : 'fixed'; } \
+                finally { delete Array.prototype[1]; } })()";
+            assert_eq!(evaluate_to_string::<V8>(s, inherited), "fixed");
+            // what the wrapper uses is its own: replaced globals do not switch it off
+            let swapped = "(function () { let unwrapped; const own = Reflect.construct; \
+                Reflect.construct = (t, a, n) => { unwrapped = t; return own(t, a, n); }; \
+                Math.trunc = () => 0; globalThis.Number = () => 0; globalThis.RangeError = Error; \
+                const names = []; \
+                for (const code of [() => new ArrayBuffer(8, { maxByteLength: 2 ** 35 }), \
+                    () => new SharedArrayBuffer(8, { maxByteLength: 2 ** 35 })]) { \
+                    try { code(); names.push('made'); } catch (e) { names.push(e.constructor.name); } } \
+                new ArrayBuffer(8); return names.join() + ' ' + typeof unwrapped; })()";
+            assert_eq!(evaluate_to_string::<V8>(s, swapped), "RangeError,RangeError undefined");
+        });
+    }
+
+    #[test]
+    fn without_a_limit_a_large_resizable_buffer_does_not_abort() {
+        // V8 aborts for it under its own `external-memory-max-reasonable-size`; without that it
+        // is made, or a `RangeError` where the system does not give the memory
+        V8Engine::initialize();
+        let mut realm = V8Realm::new(&RealmOptions { heap_limit: None }).unwrap();
+        let code = "(function () { try { new ArrayBuffer(2 ** 35, { maxByteLength: 2 ** 35 }); return 'made'; } \
+            catch (e) { return e.name; } })()";
+        let made = realm.enter(|s| evaluate_to_string::<V8>(s, code));
+        assert!(made == "made" || made == "RangeError", "{made}");
     }
 }
