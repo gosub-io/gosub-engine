@@ -399,10 +399,22 @@ impl HTMLElement {
         realm::dataset::<R>(s, this.id())
     }
 
+    /// Reflects the `hidden` attribute, as a boolean: `until-found` is not told apart.
+    #[attribute]
+    fn hidden<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        read::<R, _>(s, |doc| {
+            doc.get_attribute(this.id(), &DomString::from("hidden")).is_some()
+        })
+    }
+
+    fn set_hidden<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
+        let name = DomString::from("hidden");
+        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &name, Some(value)).map(|_| ()))
+    }
+
     /// HTML 6.4.4, `click()`: a `click` that is not trusted, unless one of this element's is
-    /// running or it is a disabled form control. A checkbox is toggled and a radio button
-    /// checked before it, and set back when the click is canceled; when it is not, `input` and
-    /// `change` follow for a connected one. Following a link is not done yet.
+    /// running or it is a disabled form control; what it activates is
+    /// [`crate::activation`]'s.
     #[operation]
     fn click<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         click_element::<R>(s, this.id())

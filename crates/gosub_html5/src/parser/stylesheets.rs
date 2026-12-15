@@ -61,7 +61,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let scope = (self.document.node_type(root) == NodeType::ShadowRootNode).then_some(root);
 
         C::CssSystem::set_stylesheet_scope(&mut stylesheet, scope);
-        self.document.add_stylesheet(stylesheet);
+        self.document.add_style_element_stylesheet(owner, stylesheet);
     }
 
     /// Whether `id` is in the contents of an ordinary `<template>`, which belong to a document

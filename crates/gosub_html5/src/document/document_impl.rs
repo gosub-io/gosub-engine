@@ -13,6 +13,7 @@ use url::Url;
 use crate::document::node_id_hash::{NodeIdMap, NodeIdSet};
 use crate::document::presentation_hints;
 use crate::document::selectedness::{self, Selectedness};
+use crate::document::style_elements::StyleSource;
 use crate::node::arena::NodeArena;
 use crate::node::data::comment::CommentData;
 use crate::node::data::doctype::DocTypeData;
@@ -50,6 +51,9 @@ pub struct DocumentImpl<C: HasDocument> {
     /// The parser's scripting flag determines whether `noscript` text is serialized literally.
     scripting_enabled: bool,
     pub stylesheets: Vec<<C::CssSystem as CssSystem>::Stylesheet>,
+    /// The `<style>` element each of `stylesheets` is of, index for index, with what it was
+    /// made from; `None` (or past the end) for another sheet. See [`super::style_elements`].
+    pub(crate) style_sources: Vec<Option<StyleSource>>,
     /// Links whose bytes have not arrived. Filled in after the parse; see
     /// [`Document::add_pending_stylesheet`].
     pending_stylesheets: Vec<PendingStylesheet>,
@@ -111,6 +115,7 @@ impl<C: HasDocument> Clone for DocumentImpl<C> {
             quirks_mode: self.quirks_mode,
             scripting_enabled: self.scripting_enabled,
             stylesheets: self.stylesheets.clone(),
+            style_sources: self.style_sources.clone(),
             pending_stylesheets: self.pending_stylesheets.clone(),
             parse_errors: self.parse_errors.clone(),
             changes: self.changes,
@@ -160,6 +165,7 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
             quirks_mode: QuirksMode::NoQuirks,
             scripting_enabled: true,
             stylesheets: Vec::new(),
+            style_sources: Vec::new(),
             pending_stylesheets: Vec::new(),
             parse_errors: Vec::new(),
             changes: 0,
@@ -760,6 +766,10 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         self.stylesheets.push(sheet);
     }
 
+    fn add_style_element_stylesheet(&mut self, element: NodeId, sheet: <C::CssSystem as CssSystem>::Stylesheet) {
+        self.add_style_element_sheet(element, sheet);
+    }
+
     fn add_pending_stylesheet(&mut self, url: &str, media: Option<&str>) {
         // Where it would have gone had the bytes been here. Inline `<style>` blocks keep
         // landing in `stylesheets` while this one is in flight, so the position is recorded
@@ -778,6 +788,9 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
     fn insert_stylesheet(&mut self, position: usize, sheet: <C::CssSystem as CssSystem>::Stylesheet) {
         let position = position.min(self.stylesheets.len());
         self.stylesheets.insert(position, sheet);
+        if position < self.style_sources.len() {
+            self.style_sources.insert(position, None);
+        }
     }
 
     // serialisation

@@ -4927,6 +4927,29 @@ mod rendertree_from_engine {
         assert_eq!(noscript_display(hidden, false), Display::None);
     }
 
+    /// HTML 15.3.1: an element with `hidden` is not rendered, unless it is `until-found` or an
+    /// `embed`; a page's own `display` wins over it.
+    #[test]
+    fn the_hidden_attribute_hides() {
+        use crate::common::document::pipeline_doc::PipelineDocument;
+        use gosub_interface::style::Display;
+
+        let html = r#"<html><head><style>#shown { display: flex }</style></head><body>
+            <p id="plain" hidden>a</p><p id="found" hidden="until-found">b</p>
+            <div id="shown" hidden>c</div><p id="visible">d</p></body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+        let display = |id: &str| {
+            let node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), id).expect(id);
+            adapter.computed_style(node).box_group.display
+        };
+        assert_eq!(display("plain"), Display::None);
+        assert_ne!(display("found"), Display::None);
+        assert_eq!(display("shown"), Display::Flex);
+        assert_ne!(display("visible"), Display::None);
+    }
+
     /// `@supports` gates a block on what the engine can actually do. The condition is settled
     /// when the stylesheet is built, so nothing about it reaches the cascade.
     #[test]

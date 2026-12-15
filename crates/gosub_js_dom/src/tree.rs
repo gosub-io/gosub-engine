@@ -312,6 +312,14 @@ pub trait DomTree {
     }
 }
 
+/// After a change that touched a `<style>` element: the sheets of the `<style>` elements
+/// follow it (HTML 4.2.6, "update a style block").
+fn styles_changed<C: HasDocument<Document = DocumentImpl<C>>>(doc: &mut DocumentImpl<C>, styled: bool) {
+    if styled {
+        doc.update_style_sheets();
+    }
+}
+
 /// Makes `node`, which the store created in the page's document, a node of `document`. Skipped
 /// for the page's own: adopt counts as a change, and creating a node does not.
 fn give_to<C: HasDocument<Document = DocumentImpl<C>>>(
@@ -428,23 +436,37 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     }
 
     fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, MutationError> {
-        mutation::pre_insert::<C>(self, node, parent, child)
+        let styled = self.holds_style(node) || self.is_style(parent);
+        let inserted = mutation::pre_insert::<C>(self, node, parent, child);
+        styles_changed(self, styled);
+        inserted
     }
 
     fn replace_child(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
-        mutation::replace::<C>(self, child, node, parent)
+        let styled = self.holds_style(child) || self.holds_style(node) || self.is_style(parent);
+        let replaced = mutation::replace::<C>(self, child, node, parent);
+        styles_changed(self, styled);
+        replaced
     }
 
     fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, MutationError> {
-        mutation::pre_remove::<C>(self, child, parent)
+        let styled = self.holds_style(child) || self.is_style(parent);
+        let removed = mutation::pre_remove::<C>(self, child, parent);
+        styles_changed(self, styled);
+        removed
     }
 
     fn replace_all_with_text(&mut self, parent: NodeId, data: DomString) {
+        let styled = self.is_style(parent) || self.holds_style(parent);
         mutation::replace_all_with_text::<C>(self, parent, data);
+        styles_changed(self, styled);
     }
 
     fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]) {
+        let styled =
+            self.is_style(parent) || self.holds_style(parent) || nodes.iter().any(|&node| self.holds_style(node));
         mutation::replace_all::<C>(self, parent, nodes);
+        styles_changed(self, styled);
     }
 
     fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {
@@ -511,6 +533,8 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
             NodeType::CommentNode => self.set_comment_value(id, data),
             _ => {}
         }
+        let styled = Document::parent(self, id).is_some_and(|parent| self.is_style(parent));
+        styles_changed(self, styled);
     }
 
     fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString> {
@@ -526,15 +550,20 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     }
 
     fn set_attribute(&mut self, id: NodeId, name: &DomString, value: DomString) -> Result<(), MutationError> {
-        attributes::set_attribute::<C>(self, id, name, value)
+        let set = attributes::set_attribute::<C>(self, id, name, value);
+        styles_changed(self, self.is_style(id));
+        set
     }
 
     fn remove_attribute(&mut self, id: NodeId, name: &DomString) {
         attributes::remove_attribute::<C>(self, id, name);
+        styles_changed(self, self.is_style(id));
     }
 
     fn toggle_attribute(&mut self, id: NodeId, name: &DomString, force: Option<bool>) -> Result<bool, MutationError> {
-        attributes::toggle_attribute::<C>(self, id, name, force)
+        let toggled = attributes::toggle_attribute::<C>(self, id, name, force);
+        styles_changed(self, self.is_style(id));
+        toggled
     }
 
     fn tokens(&self, id: NodeId, attribute: &str) -> Vec<DomString> {
