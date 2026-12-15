@@ -6298,6 +6298,83 @@ mod rendertree_from_engine {
         assert_eq!(column.width, 800.0, "a column flex container still stretches it");
     }
 
+    /// A script can nest `<optgroup>`s as deep as it likes. The select still finds its options
+    /// when it is laid out, without running out of stack.
+    #[test]
+    fn a_select_with_deeply_nested_optgroups_is_laid_out() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = html_compile::<Config>(r#"<body><select id="s"><option>top</option></select></body>"#);
+        let mut parent = doc.node_by_named_id("s").expect("the select");
+        let html = Some(gosub_html5::node::HTML_NAMESPACE);
+        for _ in 0..5_000 {
+            let group = doc.create_element("optgroup", html, Attributes::new(), Location::default());
+            doc.attach_node(group, parent, None).expect("attached");
+            parent = group;
+        }
+        let option = doc.create_element("option", html, Attributes::new(), Location::default());
+        let text = doc.create_text("deep", Location::default());
+        doc.attach_node(option, parent, None).expect("attached");
+        doc.attach_node(text, option, None).expect("attached");
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+
+        // A small stack stands for a deeper tree: the depth a page can reach is not bounded.
+        let laid_out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut rt = RenderTree::new(Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc))));
+                rt.parse().expect("a render tree");
+                let viewport = crate::common::geo::Dimension::new(800.0, 600.0);
+                !TaffyLayouter::new().layout(rt, Some(viewport), 1.0).arena.is_empty()
+            })
+            .expect("a thread")
+            .join();
+        assert!(matches!(laid_out, Ok(true)));
+    }
+
+    /// The same for `display: contents` elements, which the box tree and the counter walk
+    /// splice away level by level.
+    #[test]
+    fn deeply_nested_display_contents_is_laid_out() {
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+        use gosub_shared::attributes::Attributes;
+        use gosub_shared::byte_stream::Location;
+
+        let mut doc = html_compile::<Config>(
+            r#"<style>.c { display: contents; counter-increment: n } li::before { content: counter(n) }</style>
+            <body><ol id="o"></ol></body>"#,
+        );
+        let mut parent = doc.node_by_named_id("o").expect("the list");
+        let html = Some(gosub_html5::node::HTML_NAMESPACE);
+        for _ in 0..5_000 {
+            let mut attributes = Attributes::new();
+            attributes.insert("class".to_string(), "c".to_string());
+            let div = doc.create_element("div", html, attributes, Location::default());
+            doc.attach_node(div, parent, None).expect("attached");
+            parent = div;
+        }
+        let item = doc.create_element("li", html, Attributes::new(), Location::default());
+        doc.attach_node(item, parent, None).expect("attached");
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+
+        // as above: a small stack for a deeper tree
+        let laid_out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut rt = RenderTree::new(Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc))));
+                rt.parse().expect("a render tree");
+                let viewport = crate::common::geo::Dimension::new(800.0, 600.0);
+                !TaffyLayouter::new().layout(rt, Some(viewport), 1.0).arena.is_empty()
+            })
+            .expect("a thread")
+            .join();
+        assert!(matches!(laid_out, Ok(true)));
+    }
+
     /// An inline box is broken around a block inside it (CSS 2.1 §9.2.1.1): the block starts on a
     /// line of its own at the containing block's left edge, and what follows it goes below. It
     /// was laid out as a flex item of the inline box, beside the text before it, so an input

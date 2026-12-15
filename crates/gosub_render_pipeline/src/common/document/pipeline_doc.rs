@@ -1117,22 +1117,33 @@ where
     /// css-lists/counter-order-display-contents). Unlike [`Self::push_flattened`] it builds no
     /// pseudo-box.
     fn push_counted(&self, node: NodeId, out: &mut Vec<Item>) {
-        if self.doc.node_type(node) != GosubNodeType::ElementNode {
-            return;
-        }
-        if !self.is_spliced_away(node) {
-            out.push(Item::Element(node));
-            return;
-        }
-        let contents = self.is_spliced_contents(node);
-        if contents {
-            out.push(Item::Pseudo(node, PseudoKind::Before));
-        }
-        for &child in self.element_tree_children(node) {
-            self.push_counted(child, out);
-        }
-        if contents {
-            out.push(Item::Pseudo(node, PseudoKind::After));
+        // A stack, not recursion: a script can nest `display: contents` elements deeper than the
+        // thread's stack allows. `None` stands for a node to expand, `Some` for an item whose
+        // turn has come.
+        let mut work = vec![(node, None)];
+        while let Some((node, item)) = work.pop() {
+            if let Some(item) = item {
+                out.push(item);
+                continue;
+            }
+            if self.doc.node_type(node) != GosubNodeType::ElementNode {
+                continue;
+            }
+            if !self.is_spliced_away(node) {
+                out.push(Item::Element(node));
+                continue;
+            }
+            let contents = self.is_spliced_contents(node);
+            if contents {
+                out.push(Item::Pseudo(node, PseudoKind::Before));
+                work.push((node, Some(Item::Pseudo(node, PseudoKind::After))));
+            }
+            work.extend(
+                self.element_tree_children(node)
+                    .iter()
+                    .rev()
+                    .map(|&child| (child, None)),
+            );
         }
     }
 
@@ -1209,37 +1220,56 @@ where
     /// Appends `node` to `out`, or - when it is a slot that generates no box, or a
     /// `display: contents` element - whatever stands in its place.
     ///
-    /// The expansion recurses because what a slot projects can be another slot: a `<slot>` in
+    /// The expansion goes on through what a slot projects, which can be another slot: a `<slot>` in
     /// the light DOM of a nested host is a slottable of the inner tree *and* a slot of the
     /// outer one, so content flows through both. It always terminates - projection steps move
     /// strictly outwards through the host nesting, fallback steps strictly down the tree.
     fn push_flattened(&self, node: NodeId, out: &mut Vec<NodeId>) {
-        if self.is_spliced_contents(node) {
-            // Its children were flattened already, so a `contents` among them is spliced too.
-            out.extend(self.box_children(node));
-            return;
+        // A stack, not recursion: a script can nest `display: contents` elements and slots
+        // deeper than the thread's stack allows. `None` stands for a node to expand, `Some` for
+        // a box whose turn has come.
+        let mut work = vec![(node, None)];
+        while let Some((node, boxed)) = work.pop() {
+            if let Some(boxed) = boxed {
+                out.push(boxed);
+                continue;
+            }
+            if self.is_spliced_contents(node) {
+                // Its box children, as `box_children` has them, a `contents` among them spliced
+                // in turn. It is no slot, so `flat_children` would take its children as they are.
+                for kind in [PseudoKind::Marker, PseudoKind::Before] {
+                    if self.pseudo_box(node, kind).is_some() {
+                        out.push(encode_pseudo(node, kind.element_role()));
+                    }
+                }
+                if self.pseudo_box(node, PseudoKind::After).is_some() {
+                    work.push((node, Some(encode_pseudo(node, ROLE_AFTER_ELEM))));
+                }
+                let source = self.doc.shadow_root(node).unwrap_or(node);
+                work.extend(self.doc.children(source).iter().rev().map(|&child| (child, None)));
+                continue;
+            }
+            if !self.is_slot(node) || self.slot_generates_a_box(node) {
+                out.push(node);
+                continue;
+            }
+            work.extend(self.slot_content(node).iter().rev().map(|&n| (n, None)));
         }
-        if !self.is_slot(node) || self.slot_generates_a_box(node) {
-            out.push(node);
-            return;
-        }
-        self.push_slot_content(node, out);
     }
 
     /// Appends what a slot projects: the nodes assigned to it, or - when nothing was assigned -
     /// its own children, which are the slot's fallback content.
     fn push_slot_content(&self, slot: NodeId, out: &mut Vec<NodeId>) {
+        for &n in self.slot_content(slot) {
+            self.push_flattened(n, out);
+        }
+    }
+
+    /// What a slot projects, before any of it is flattened.
+    fn slot_content(&self, slot: NodeId) -> &[NodeId] {
         match self.slots.assigned.get(&slot) {
-            Some(assigned) if !assigned.is_empty() => {
-                for &n in assigned {
-                    self.push_flattened(n, out);
-                }
-            }
-            _ => {
-                for &n in self.doc.children(slot) {
-                    self.push_flattened(n, out);
-                }
-            }
+            Some(assigned) if !assigned.is_empty() => assigned,
+            _ => self.doc.children(slot),
         }
     }
 
