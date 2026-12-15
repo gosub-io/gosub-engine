@@ -996,8 +996,6 @@ mod configure_tests {
 mod overrides_tests {
     use super::configured;
 
-    /// The network process answers from the override table the broker sent, as the broker's
-    /// own resolver does.
     #[tokio::test]
     async fn the_overrides_sent_are_answered() {
         let cfg = crate::engine::settings_store::default_config();

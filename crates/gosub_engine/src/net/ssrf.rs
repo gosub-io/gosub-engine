@@ -578,8 +578,8 @@ mod tests {
         }
     }
 
-    /// A name the user pointed at loopback is still held to the private-network policy: a
-    /// public page's subresource to it is refused, a navigation (which reaches loopback) is not.
+    /// The private-network check still applies after an override: a public page can't load a
+    /// subresource from a name mapped to 127.0.0.1, but a navigation can.
     #[tokio::test]
     async fn an_overridden_name_is_judged_after_the_override() {
         let config = gosub_dns::DnsConfig::from_settings(|key| {

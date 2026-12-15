@@ -12,10 +12,10 @@ pub struct DnsConfig {
     /// Where names go that nothing on this side answers. With errors it is the default and
     /// means nothing: [`build`] gives a resolver that refuses them all.
     pub mode: Mode,
-    /// Asked before the mode's upstream, in every mode; empty when `dns.local.enabled` is off.
+    /// Checked before the upstream, in every mode. Empty when `dns.local.enabled` is off.
     pub overrides: OverrideTable,
     errors: Vec<SettingError>,
-    /// Entries left out of the table. They do not stop the rest from working.
+    /// Table entries that were skipped.
     warnings: Vec<SettingError>,
 }
 
@@ -62,7 +62,6 @@ impl DnsConfig {
                 problem: format!("'{other}' is not a mode this engine has"),
             }),
         }
-        // Every mode answers from the table first.
         if get("dns.local.enabled") == "true" {
             let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
             config.overrides = table;
@@ -76,7 +75,7 @@ impl DnsConfig {
         &self.errors
     }
 
-    /// What was left out and why; the configuration works without it.
+    /// Table entries that were skipped, and why.
     pub fn warnings(&self) -> &[SettingError] {
         &self.warnings
     }
@@ -85,10 +84,10 @@ impl DnsConfig {
 /// The resolver `config` describes. With errors it is one that refuses every name it is asked
 /// with [`ResolveError::Misconfigured`]: never [`System`] instead, or a user who chose an
 /// encrypted upstream and mistyped it would resolve in plaintext without knowing. IP literals
-/// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them,
-/// and so do the overrides, which need no upstream either.
+/// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them.
+/// So do the overrides.
 pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
-    // Here, where the resolver is built, so once and not for every name.
+    // Logged here so it happens once, not on every lookup.
     for warning in &config.warnings {
         log::warn!("dns: {warning}");
     }
@@ -99,7 +98,7 @@ pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
     Arc::new(Overrides::new(config.overrides.clone(), upstream))
 }
 
-/// What the names no override answers go to.
+/// The resolver for names the overrides don't answer.
 fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
     if config.errors.is_empty() {
         return match config.mode {
@@ -222,8 +221,7 @@ mod tests {
         }
     }
 
-    /// The table is read in every mode and answers before the upstream. With errors in the
-    /// settings it still answers: it needs no upstream, so local development keeps working.
+    /// Overrides work in every mode, and still answer when the settings have errors.
     #[tokio::test]
     async fn the_overrides_answer_whatever_the_mode() {
         for mode in ["system", "doh"] {
@@ -247,7 +245,7 @@ mod tests {
         let config = Settings::new(&[("dns.mode", "doh"), ("dns.local.table", "a.test=127.0.0.1")]).config();
         let err = lookup(&*build(&config), "other.test", Purpose::Page).await.unwrap_err();
         assert!(matches!(err, ResolveError::Misconfigured(_)), "{err:?}");
-        // A bad entry is no error: the configuration is still built as asked.
+        // A bad table entry is a warning, not an error.
         assert!(Settings::new(&[("dns.local.table", "junk")])
             .config()
             .errors()

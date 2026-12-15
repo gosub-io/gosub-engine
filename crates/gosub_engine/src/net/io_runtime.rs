@@ -1678,7 +1678,6 @@ mod tests {
         router.shutdown_all().await;
     }
 
-    /// A name in `dns.local.table` is fetched from the address the table gives it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_http_fetch_reaches_the_overridden_address() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

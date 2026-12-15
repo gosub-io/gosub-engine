@@ -1,35 +1,33 @@
-//! The user's own answers: names and whole domains pointed at fixed addresses, or blocked,
-//! asked before any upstream.
+//! The override table (`dns.local.table`): names and wildcards mapped to fixed addresses,
+//! or blocked.
 
 use crate::{Answer, Host, Name, Purpose, ResolveError, Resolver, Resolving, SettingError, Source};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-/// The setting the table is read from, named in every warning about it.
 const SETTING: &str = "dns.local.table";
 
-/// What a name in the table answers.
+/// What a table entry resolves to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
-    /// These addresses, in the order they were written, and nothing else.
+    /// Fixed addresses, in the order they were written.
     Addrs(Vec<IpAddr>),
-    /// [`ResolveError::Blocked`].
+    /// Lookups fail with [`ResolveError::Blocked`].
     Blocked,
 }
 
-/// The override table, its names normalized as a lookup normalizes them.
+/// Names are stored normalized, the same way a lookup normalizes them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OverrideTable {
     exact: HashMap<String, Target>,
-    /// By the domain under the `*.`: `*.dev.test` is held as `dev.test`.
+    /// Keyed by the part after `*.`, so `*.dev.test` is stored as `dev.test`.
     wildcard: HashMap<String, Target>,
 }
 
 impl OverrideTable {
-    /// The table `text` describes, as `dns.local.table` reads: entries `name=address`, split on
-    /// commas. An entry that cannot be used is left out with a warning naming it; the others
-    /// still apply.
+    /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries are
+    /// skipped and reported as warnings.
     pub fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
         let mut warnings = Vec::new();
         let mut warn = |entry: &str, problem: &str| {
@@ -38,7 +36,7 @@ impl OverrideTable {
                 problem: format!("'{entry}' is left out: {problem}"),
             });
         };
-        // Per name, in the order written: whether it was blocked, and its addresses.
+        // Per name: blocked or not, and its addresses, in input order.
         let mut names: Vec<(Key, (bool, Vec<IpAddr>))> = Vec::new();
         for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let Some((name, addr)) = entry.split_once('=') else {
@@ -106,8 +104,7 @@ impl OverrideTable {
         self.exact.is_empty() && self.wildcard.is_empty()
     }
 
-    /// What the table says for `name`: the exact name first, then the wildcards from the
-    /// longest domain down.
+    /// Exact match first, then wildcards from the longest suffix down.
     pub fn get(&self, name: &Name) -> Option<&Target> {
         let name = name.as_str();
         if let Some(target) = self.exact.get(name) {
@@ -124,7 +121,7 @@ impl OverrideTable {
     }
 }
 
-/// A name as the table holds it: whether it is a wildcard, and the normalized name.
+/// (is wildcard, normalized name)
 type Key = (bool, String);
 
 fn parse_name(name: &str) -> Result<Key, &'static str> {
@@ -141,10 +138,10 @@ fn parse_name(name: &str) -> Result<Key, &'static str> {
     if crate::parse_ip_literal(name).is_some() {
         return Err("an IP address is no name");
     }
-    // The mapping the URL parser gives a host, so `例え.jp` matches `http://例え.jp/`.
+    // Same IDN mapping the URL parser uses, so `例え.jp` matches `http://例え.jp/`.
     let ascii = idna::domain_to_ascii(name).map_err(|_| "not a host name")?;
-    // The mapping lets through what a URL host cannot hold (a space, `/`, `@`): such an entry
-    // could never match.
+    // domain_to_ascii accepts characters a URL host can't contain; such an entry would
+    // never match.
     if !ascii.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         return Err("not a host name");
     }
@@ -158,7 +155,7 @@ fn parse_name(name: &str) -> Result<Key, &'static str> {
 
 fn parse_addr(addr: &str) -> Result<IpAddr, &'static str> {
     match addr.parse::<IpAddr>() {
-        // Connecting to these reaches this machine's own services; `name=` blocks.
+        // 0.0.0.0 and :: connect to this machine. Use `name=` to block.
         Ok(ip) if ip.is_unspecified() => Err("0.0.0.0 and :: reach this machine; use 'name=' to block"),
         Ok(ip) => Ok(ip),
         Err(_) if addr.parse::<SocketAddr>().is_ok() => Err("an override has no port"),
@@ -166,7 +163,7 @@ fn parse_addr(addr: &str) -> Result<IpAddr, &'static str> {
     }
 }
 
-/// Answers the names in the table, and asks `next` for the rest.
+/// Answers from the override table and passes other names to `next`.
 pub struct Overrides {
     table: OverrideTable,
     next: Arc<dyn Resolver>,
@@ -181,7 +178,7 @@ impl Overrides {
 impl Resolver for Overrides {
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
         match self.table.get(name) {
-            // The table's addresses only: an override replaces the upstream's answer.
+            // Overrides replace the upstream answer; they are never merged.
             Some(Target::Addrs(addrs)) => {
                 let answer = Answer {
                     addrs: addrs.iter().map(|ip| SocketAddr::new(*ip, 0)).collect(),
@@ -208,7 +205,7 @@ mod tests {
     use parking_lot::Mutex;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    /// Answers every name with 192.0.2.1 and 2001:db8::1, and records the names it was asked.
+    /// Fake upstream: answers 192.0.2.1 and 2001:db8::1, records the names asked.
     #[derive(Default)]
     struct Upstream {
         asked: Mutex<Vec<String>>,
@@ -246,7 +243,7 @@ mod tests {
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    /// Only the table's address, none of the upstream's: no IPv6 for an IPv4 override.
+    /// The upstream's IPv6 address is not added to an IPv4 override.
     #[tokio::test]
     async fn an_override_replaces_the_upstream_answer() {
         let (dns, upstream) = resolver("a.test=127.0.0.1");
@@ -256,7 +253,7 @@ mod tests {
         assert_eq!(answer.valid_until, None);
         assert!(!answer.cached);
         assert!(upstream.asked.lock().is_empty());
-        // The proxy's own name too.
+        // Also for the proxy's own name.
         assert_eq!(ips(&lookup(&dns, "a.test", Purpose::Proxy).await.unwrap()), [LOCAL]);
     }
 
@@ -275,13 +272,11 @@ mod tests {
         assert_eq!(ips(&answer), [LOCAL, IpAddr::V6(Ipv6Addr::LOCALHOST)]);
     }
 
-    /// Normalized as a lookup is, or the entry would never match and the name would go
-    /// upstream.
     #[tokio::test]
     async fn entries_are_normalized_as_a_lookup_is() {
         let (dns, upstream) = resolver("A.Test.=127.0.0.1,例え.jp=127.0.0.2,*.B.Test=127.0.0.3");
         assert_eq!(ips(&lookup(&dns, "a.test", Purpose::Page).await.unwrap()), [LOCAL]);
-        // What the URL parser makes of `http://例え.jp/`.
+        // The URL parser turns this into punycode.
         let host = url::Url::parse("http://例え.jp/")
             .unwrap()
             .host_str()
@@ -351,7 +346,6 @@ mod tests {
         assert_eq!(answer("x.c.b.test").await.unwrap_err(), ResolveError::Blocked);
     }
 
-    /// Each refused entry is named in a warning, and the good entry next to it still applies.
     #[tokio::test]
     async fn an_entry_that_cannot_be_used_is_left_out_with_a_warning() {
         let refused = [

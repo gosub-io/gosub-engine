@@ -645,7 +645,6 @@ mod tests {
         (port, task)
     }
 
-    /// A gopher fetch resolves through the overrides like an http one.
     #[tokio::test]
     async fn a_gopher_fetch_reaches_the_overridden_address() {
         let (port, served) = serve_once(b"iHello\t\terror.host\t1\r\n.\r\n").await;
