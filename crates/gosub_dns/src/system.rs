@@ -11,7 +11,7 @@ pub struct System;
 
 impl Resolver for System {
     fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
-        let name = name.as_str().to_string();
+        let name = query(name);
         Box::pin(async move {
             // getaddrinfo does not say whether a name does not exist or the lookup failed
             // (std gives both as one io::Error), so every failure is `Upstream`.
@@ -32,6 +32,16 @@ impl Resolver for System {
     }
 
     fn flush(&self) {}
+}
+
+/// What getaddrinfo is asked for `name`: a rooted name keeps its dot, so the search list in
+/// resolv.conf is not tried for it.
+fn query(name: &Name) -> String {
+    if name.is_rooted() {
+        format!("{name}.")
+    } else {
+        name.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +66,12 @@ mod tests {
         assert_eq!(answer.source, Source::System);
         assert_eq!(answer.valid_until, None);
         assert!(!answer.cached);
+    }
+
+    #[test]
+    fn a_rooted_name_is_asked_with_its_dot() {
+        assert_eq!(query(&name("Intranet.")), "intranet.");
+        assert_eq!(query(&name("intranet")), "intranet");
     }
 
     /// `.invalid` never resolves (RFC 6761 6.4).

@@ -13,23 +13,50 @@ pub enum Host {
 
 /// A host name that is not an IP literal: ASCII, lowercase, without its trailing dot. Only
 /// [`Host::parse`] makes one, so a resolver can compare names without normalizing them again.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Name(String);
+///
+/// `a.test.` and `a.test` are the same name: equal, and one key for an override or a cache.
+/// That it was written with the dot is kept apart ([`Name::is_rooted`]), for a resolver that
+/// hands the name to a lookup with a search list.
+#[derive(Debug, Clone)]
+pub struct Name {
+    name: String,
+    rooted: bool,
+}
 
 impl Name {
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
+    }
+
+    /// Whether the host was written with its trailing dot: this exact name, never one a
+    /// search list makes of it (RFC 1034 3.1).
+    pub fn is_rooted(&self) -> bool {
+        self.rooted
     }
 
     /// `localhost` or a name under it.
     pub fn is_localhost(&self) -> bool {
-        self.0 == "localhost" || self.0.ends_with(".localhost")
+        self.name == "localhost" || self.name.ends_with(".localhost")
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Name {}
+
+impl std::hash::Hash for Name {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
     }
 }
 
 impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.name)
     }
 }
 
@@ -51,11 +78,17 @@ impl Host {
             }
             return Ok(Host::Ip(ip));
         }
-        let name = host.strip_suffix('.').unwrap_or(host);
+        let (name, rooted) = match host.strip_suffix('.') {
+            Some(name) => (name, true),
+            None => (host, false),
+        };
         if name.is_empty() || !name.is_ascii() || name.contains('%') || name.ends_with('.') {
             return Err(ResolveError::InvalidName);
         }
-        Ok(Host::Name(Name(name.cow_to_ascii_lowercase().into_owned())))
+        Ok(Host::Name(Name {
+            name: name.cow_to_ascii_lowercase().into_owned(),
+            rooted,
+        }))
     }
 }
 
@@ -126,6 +159,22 @@ mod tests {
         assert_eq!(name("Example.COM"), "example.com");
         assert_eq!(name("example.com."), "example.com");
         assert_eq!(name("xn--bcher-kva.test"), "xn--bcher-kva.test");
+    }
+
+    /// The dot does not make another name, but it is not forgotten.
+    #[test]
+    fn a_rooted_name_is_the_same_name_and_says_so() {
+        let parsed = |host: &str| match Host::parse(host) {
+            Ok(Host::Name(name)) => name,
+            other => panic!("{host}: {other:?}"),
+        };
+        let (rooted, plain) = (parsed("A.Test."), parsed("a.test"));
+        assert!(rooted.is_rooted());
+        assert!(!plain.is_rooted());
+        assert_eq!(rooted, plain);
+        use std::hash::BuildHasher;
+        let state = std::hash::RandomState::new();
+        assert_eq!(state.hash_one(&rooted), state.hash_one(&plain));
     }
 
     #[test]
