@@ -283,7 +283,10 @@ fn limit_resizable_buffers(scope: &mut v8::PinScope<'_, '_>, limit: usize) -> Op
         for (const name of ["ArrayBuffer", "SharedArrayBuffer"]) {
             const Buffer = globalThis[name];
             if (typeof Buffer !== "function") continue;
+            // no prototype: a trap a page puts on Object.prototype would be the handler's,
+            // and a `get` trap is handed the constructor itself
             const limited = new Proxy(Buffer, {
+                __proto__: null,
                 construct(target, args, newTarget) {
                     const length = +(args.length > 0 ? args[0] : undefined);
                     const index = trunc(length) || 0;
@@ -746,6 +749,9 @@ mod tests {
                 "new ArrayBuffer(NaN, { maxByteLength: 2 ** 35 })",
                 // the length is converted first, and its error comes first
                 "new ArrayBuffer(-1, { get maxByteLength() { throw new TypeError(); } })",
+                // a trap on Object.prototype is not the handler's
+                "let raw; Object.prototype.get = (t) => (raw = t); ArrayBuffer.name; delete Object.prototype.get; \
+                 new (raw || ArrayBuffer)(8, { maxByteLength: 2 ** 30 })",
             ] {
                 assert_eq!(evaluate_to_string::<V8>(s, &made(code)), "RangeError", "{code}");
             }
