@@ -1132,8 +1132,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                         Some((protocol, observer)) => {
                                             let request = crate::net::protocols::ProtocolRequest {
                                                 url: &req.url,
-                                                reach,
-                                                dns: &dns,
+                                                policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(&dns), reach),
                                                 pins: pins
                                                     .as_deref()
                                                     .map(|pins| pins as &dyn crate::net::protocols::known_hosts::Pins),

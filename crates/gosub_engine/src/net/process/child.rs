@@ -712,8 +712,7 @@ async fn perform_protocol(
     });
     let request = crate::net::protocols::ProtocolRequest {
         url: &url,
-        reach: fetch.reach,
-        dns,
+        policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), fetch.reach),
         pins: protocol
             .pins_certificates()
             .then_some(&pins as &dyn crate::net::protocols::known_hosts::Pins),

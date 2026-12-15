@@ -125,7 +125,7 @@ pub async fn resolve_with(
         return Err(blocked(BlockReason::BadPort, url));
     }
     if let Some(proxy) = proxies.for_target(host, port).map_err(invalid)? {
-        check_proxied(host, policy.reach, url)?;
+        check_proxied(host, policy.reach(), url)?;
         return Ok(Destination::Proxied {
             at: locate(proxy, policy).await?,
             proxy: proxy.clone(),
@@ -135,7 +135,7 @@ pub async fn resolve_with(
     }
     // An address in any of its spellings (`2130706433`, `0x7f000001`, `127.1`) and
     // `localhost` are answered by `gosub_dns::lookup` itself, never by an upstream.
-    let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup(host, gosub_dns::Purpose::Page))
+    let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup(host))
         .await
         .map_err(|_| NetError::Timeout(format!("resolving {host}")))?;
     match answer {
@@ -157,25 +157,15 @@ pub async fn resolve_with(
 /// own lookup, so a resolver that goes through the proxy connects directly for it. The user's
 /// own proxy is never refused, whatever the reach: it is typically loopback.
 async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, NetError> {
-    let own = ReachPolicy {
-        inner: Arc::clone(&policy.inner),
-        reach: AddressSpace::Loopback,
-    };
-    let answer = tokio::time::timeout(CONNECT_TIMEOUT, own.lookup(&proxy.host, gosub_dns::Purpose::Proxy))
+    let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup_proxy(&proxy.host))
         .await
-        .map_err(|_| NetError::Timeout(format!("resolving the proxy {proxy}")))?;
-    match answer {
-        Ok(answer) => Ok(answer
-            .addrs
-            .into_iter()
-            .map(|addr| with_port(addr, proxy.port))
-            .collect()),
-        Err(Refused::Unresolved(e)) => Err(invalid(format!("the proxy {proxy} did not resolve: {e}"))),
-        // Loopback refuses nothing; kept apart from a lookup that failed all the same.
-        Err(Refused::Beyond { ip, category }) => {
-            Err(invalid(format!("the proxy {proxy} is at {ip}, which is {category}")))
-        }
-    }
+        .map_err(|_| NetError::Timeout(format!("resolving the proxy {proxy}")))?
+        .map_err(|e| invalid(format!("the proxy {proxy} did not resolve: {e}")))?;
+    Ok(answer
+        .addrs
+        .into_iter()
+        .map(|addr| with_port(addr, proxy.port))
+        .collect())
 }
 
 /// `addr` on `port`. Not `SocketAddr::new(addr.ip(), port)`: that drops the scope id a
@@ -478,10 +468,7 @@ mod tests {
 
     /// The system resolver behind the policy for `reach`.
     fn system(reach: AddressSpace) -> ReachPolicy {
-        ReachPolicy {
-            inner: crate::net::protocols::system_dns().clone(),
-            reach,
-        }
+        crate::net::protocols::system_policy(reach)
     }
 
     /// A protocol whose own port is 79, which the Fetch standard blocks.
@@ -691,10 +678,7 @@ mod tests {
         ];
         let proxies = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()));
         let dns = Arc::new(Recording::default());
-        let policy = ReachPolicy {
-            inner: dns.clone(),
-            reach: AddressSpace::Public,
-        };
+        let policy = ReachPolicy::new(dns.clone(), AddressSpace::Public);
 
         let url = Url::parse("on70://gopher.invalid/").unwrap();
         let destination = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
@@ -743,10 +727,7 @@ mod tests {
     /// address cannot be connected to (EINVAL).
     #[tokio::test]
     async fn a_link_local_answer_keeps_its_scope_id() {
-        let policy = ReachPolicy {
-            inner: Arc::new(Scoped),
-            reach: AddressSpace::Local,
-        };
+        let policy = ReachPolicy::new(Arc::new(Scoped), AddressSpace::Local);
         let url = Url::parse("on70://printer.local/").unwrap();
         let destination = resolve_with(&On70, &url, "printer.local", 70, &policy, &through(9, "*"))
             .await

@@ -175,10 +175,13 @@ fn beyond(ip: IpAddr, reach: AddressSpace) -> Option<&'static str> {
 ///
 /// No retry and no fallback here: a refusal is final, and a fallback belongs
 /// inside the resolver.
+///
+/// The resolver is private: whoever holds a policy can only ask it through the
+/// policy.
 #[derive(Clone)]
 pub struct ReachPolicy {
-    pub inner: Arc<dyn gosub_dns::Resolver>,
-    pub reach: AddressSpace,
+    inner: Arc<dyn gosub_dns::Resolver>,
+    reach: AddressSpace,
 }
 
 impl std::fmt::Debug for ReachPolicy {
@@ -199,13 +202,49 @@ pub enum Refused {
 }
 
 impl ReachPolicy {
+    pub fn new(inner: Arc<dyn gosub_dns::Resolver>, reach: AddressSpace) -> Self {
+        Self { inner, reach }
+    }
+
+    /// The most private address space this policy lets a connection reach.
+    pub fn reach(&self) -> AddressSpace {
+        self.reach
+    }
+
     /// What `host` resolves to, when every address is within the reach.
-    pub async fn lookup(&self, host: &str, purpose: gosub_dns::Purpose) -> Result<gosub_dns::Answer, Refused> {
+    pub async fn lookup(&self, host: &str) -> Result<gosub_dns::Answer, Refused> {
+        self.judged(host, gosub_dns::Purpose::Page, self.reach).await
+    }
+
+    /// Where the proxy at `host` is. Never refused, whatever the reach: the proxy is the
+    /// user's own, and typically loopback (a local Tor on 127.0.0.1:9050). The lookup is
+    /// marked as the proxy's, so a resolver that goes through the proxy connects directly
+    /// for it.
+    pub async fn lookup_proxy(&self, host: &str) -> Result<gosub_dns::Answer, gosub_dns::ResolveError> {
+        match self
+            .judged(host, gosub_dns::Purpose::Proxy, AddressSpace::Loopback)
+            .await
+        {
+            Ok(answer) => Ok(answer),
+            Err(Refused::Unresolved(e)) => Err(e),
+            // Loopback reaches every space.
+            Err(Refused::Beyond { ip, category }) => {
+                Err(gosub_dns::ResolveError::Upstream(format!("{ip} is {category}")))
+            }
+        }
+    }
+
+    async fn judged(
+        &self,
+        host: &str,
+        purpose: gosub_dns::Purpose,
+        reach: AddressSpace,
+    ) -> Result<gosub_dns::Answer, Refused> {
         let answer = gosub_dns::lookup(&*self.inner, host, purpose)
             .await
             .map_err(Refused::Unresolved)?;
         for addr in &answer.addrs {
-            if let Some(category) = beyond(addr.ip(), self.reach) {
+            if let Some(category) = beyond(addr.ip(), reach) {
                 return Err(Refused::Beyond {
                     ip: addr.ip(),
                     category,
@@ -221,7 +260,7 @@ impl DnsResolver for ReachPolicy {
         let host = host.to_string();
         let policy = self.clone();
         Box::pin(async move {
-            match policy.lookup(&host, gosub_dns::Purpose::Page).await {
+            match policy.lookup(&host).await {
                 Ok(answer) => Ok(answer.addrs),
                 Err(Refused::Beyond { ip, category }) => Err(DnsError::from(format!(
                     "host {host} resolves to {ip}, which is {category} (private network policy)"
@@ -531,23 +570,17 @@ mod tests {
     }
 
     fn policy(inner: &Arc<Fixed>, reach: AddressSpace) -> ReachPolicy {
-        ReachPolicy {
-            inner: inner.clone(),
-            reach,
-        }
+        ReachPolicy::new(inner.clone(), reach)
     }
 
     #[tokio::test]
     async fn loopback_names_are_strictly_refused() {
         let inner: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
         for reach in [AddressSpace::Public, AddressSpace::Local] {
-            let err = ReachPolicy {
-                inner: inner.clone(),
-                reach,
-            }
-            .resolve("localhost")
-            .await
-            .expect_err("loopback must be refused");
+            let err = ReachPolicy::new(inner.clone(), reach)
+                .resolve("localhost")
+                .await
+                .expect_err("loopback must be refused");
             assert!(err.to_string().contains("private network policy"), "{err}");
         }
         let served = ReachPolicy {
@@ -598,7 +631,7 @@ mod tests {
     async fn a_refusal_says_why() {
         let inner = Fixed::new("10.0.0.5", gosub_dns::Source::System);
         let refused = policy(&inner, AddressSpace::Public)
-            .lookup("A.Test.", gosub_dns::Purpose::Page)
+            .lookup("A.Test.")
             .await
             .unwrap_err();
         assert_eq!(

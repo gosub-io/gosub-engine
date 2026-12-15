@@ -160,10 +160,7 @@ pub struct EngineNetContext {
 /// HTTP client's own lookup happens below sonar's level and emits no event.
 pub fn reach_config(cfg: &FetcherConfig, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> FetcherConfig {
     FetcherConfig {
-        dns_resolver: Some(Arc::new(crate::net::ssrf::ReachPolicy {
-            inner: Arc::clone(dns),
-            reach,
-        })),
+        dns_resolver: Some(Arc::new(crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach))),
         ..cfg.clone()
     }
 }

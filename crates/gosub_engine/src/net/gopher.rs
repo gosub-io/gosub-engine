@@ -95,7 +95,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     if request.needs_search_terms() {
         // The prompt needs no server, but it is placed by where its server is: the form
         // submits from it, and that search may reach only as far as the prompt's space.
-        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, &asked.policy()).await?;
+        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, asked.policy).await?;
         return Ok(html(render::search_page(asked.url), socket::most_public(&addrs)));
     }
     // Only a plain request falls back on mirrors: a Gopher+ one asks the server it names what
@@ -109,14 +109,14 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     let mut line = request.gopher_plus.is_some().then(|| request.wire_line());
     match request.command() {
         Some(Command::Ask) => {
-            let server = connect(asked.url, request.clone(), &asked.policy(), &[]).await?;
+            let server = connect(asked.url, request.clone(), asked.policy, &[]).await?;
             match ask(server, line.as_deref().unwrap_or_default(), limits, asked.body).await? {
                 Ok(answers) => line = Some(answers),
                 Err(page) => return Ok(page),
             }
         }
         Some(Command::Attributes(_) | Command::Directory(_)) => {
-            let server = connect(asked.url, request.clone(), &asked.policy(), &[]).await?;
+            let server = connect(asked.url, request.clone(), asked.policy, &[]).await?;
             return Ok(
                 match attributes(server, line.as_deref().unwrap_or_default(), limits).await? {
                     Ok((body, peer)) => html(plus::attributes_page(asked.url, &request, &body), peer),
@@ -130,7 +130,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
         }
         Some(Command::Item) | None => {}
     }
-    let server = connect(asked.url, request, &asked.policy(), &mirrors).await?;
+    let server = connect(asked.url, request, asked.policy, &mirrors).await?;
     let mirrored = (server.url != *asked.url).then(|| server.url.clone());
     let keeper = asked.zone.map(|zone| Keeper {
         zone: zone.to_string(),
@@ -206,7 +206,7 @@ async fn connect_to(
     policy: &ReachPolicy,
 ) -> Result<(TcpStream, Option<SocketAddr>), NetError> {
     let to = socket::resolve(&Gopher, url, &request.host, request.port, policy).await?;
-    socket::connect(url, &request.host, &to, policy.reach).await
+    socket::connect(url, &request.host, &to, policy.reach()).await
 }
 
 /// The response to a request on the connection made for it, its menus' mirrors kept by
@@ -655,8 +655,7 @@ mod tests {
         Gopher
             .fetch(ProtocolRequest {
                 url: &url,
-                reach,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(reach),
                 pins: None,
                 identity: None,
                 zone: None,
@@ -704,8 +703,7 @@ mod tests {
         let url = Url::parse(url).unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
-            dns: crate::net::protocols::system_dns(),
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -763,8 +761,7 @@ mod tests {
         Gopher
             .fetch(ProtocolRequest {
                 url: &url,
-                reach: AddressSpace::Loopback,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: None,
                 identity: None,
                 zone: Some(zone),
@@ -821,8 +818,7 @@ mod tests {
         let response = Gopher
             .fetch(ProtocolRequest {
                 url: &menu,
-                reach: AddressSpace::Loopback,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: None,
                 identity: None,
                 zone: Some("zone-declares"),

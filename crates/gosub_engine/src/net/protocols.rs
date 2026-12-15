@@ -53,11 +53,9 @@ use url::Url;
 #[derive(Clone, Copy)]
 pub struct ProtocolRequest<'a> {
     pub url: &'a Url,
-    /// The most private address space the fetch may reach.
-    pub reach: AddressSpace,
-    /// The engine's resolver. A protocol asks it through the policy for `reach` (`policy`),
-    /// never directly.
-    pub dns: &'a Arc<dyn gosub_dns::Resolver>,
+    /// The engine's resolver behind the policy for the most private address space the
+    /// fetch may reach. A protocol never gets the resolver itself.
+    pub policy: &'a crate::net::ssrf::ReachPolicy,
     /// Where the certificates the zone has seen are learned, for each server the fetch
     /// reaches. `None` for a protocol that pins nothing; every visit is a first one then.
     pub pins: Option<&'a dyn Pins>,
@@ -79,21 +77,17 @@ pub struct ProtocolRequest<'a> {
 }
 
 impl ProtocolRequest<'_> {
-    /// The engine's resolver, judged for this request's reach.
-    pub fn policy(&self) -> crate::net::ssrf::ReachPolicy {
-        crate::net::ssrf::ReachPolicy {
-            inner: Arc::clone(self.dns),
-            reach: self.reach,
-        }
+    /// The most private address space the fetch may reach.
+    pub fn reach(&self) -> AddressSpace {
+        self.policy.reach()
     }
 }
 
-/// The system resolver, for tests that build a [`ProtocolRequest`] themselves.
+/// The system resolver behind the policy for `reach`, for tests that build a
+/// [`ProtocolRequest`] themselves.
 #[cfg(test)]
-pub(crate) fn system_dns() -> &'static Arc<dyn gosub_dns::Resolver> {
-    static DNS: std::sync::LazyLock<Arc<dyn gosub_dns::Resolver>> =
-        std::sync::LazyLock::new(|| Arc::new(gosub_dns::System));
-    &DNS
+pub(crate) fn system_policy(reach: AddressSpace) -> crate::net::ssrf::ReachPolicy {
+    crate::net::ssrf::ReachPolicy::new(Arc::new(gosub_dns::System), reach)
 }
 
 /// Where a protocol declares the mirrors a page it serves names for its items, for the broker
@@ -107,7 +101,7 @@ impl std::fmt::Debug for ProtocolRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtocolRequest")
             .field("url", &self.url.as_str())
-            .field("reach", &self.reach)
+            .field("reach", &self.reach())
             .field("pins", &self.pins.is_some())
             .field("identity", &self.identity.map(|identity| &identity.scope))
             .field("zone", &self.zone)
@@ -218,7 +212,7 @@ pub trait Protocol: Send + Sync {
         None
     }
 
-    /// Fetch `request.url`, reaching no address space more private than `request.reach`.
+    /// Fetch `request.url`, reaching no address space more private than `request.reach()`.
     /// Resolves when the whole body is in, or its first bytes for a body that streams
     /// ([`ProtocolResponse::rest`]); dropping the future abandons the fetch.
     async fn fetch(&self, request: ProtocolRequest<'_>) -> Result<ProtocolResponse, ProtocolError>;
@@ -663,8 +657,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let request = ProtocolRequest {
             url: &req.url,
-            reach: AddressSpace::Loopback,
-            dns: crate::net::protocols::system_dns(),
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -757,8 +750,7 @@ mod tests {
         let url = Url::parse("trickle://host/").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
-            dns: crate::net::protocols::system_dns(),
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -790,8 +782,7 @@ mod tests {
         let url = Url::parse("echo://host/hello").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
-            dns: crate::net::protocols::system_dns(),
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -810,8 +801,7 @@ mod tests {
         let url = Url::parse("echo://host/fail").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
-            dns: crate::net::protocols::system_dns(),
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -938,10 +928,10 @@ mod resolver_tests {
     async fn fetch(url: &str, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> Result<(), NetError> {
         let url = Url::parse(url).unwrap();
         let protocol = lookup(url.scheme()).unwrap();
+        let policy = crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach);
         let request = ProtocolRequest {
             url: &url,
-            reach,
-            dns,
+            policy: &policy,
             pins: None,
             identity: None,
             zone: None,
@@ -1023,10 +1013,7 @@ mod resolver_tests {
             }
         }
         let (fake, dns) = loopback(Source::System);
-        let policy = crate::net::ssrf::ReachPolicy {
-            inner: dns,
-            reach: AddressSpace::Loopback,
-        };
+        let policy = crate::net::ssrf::ReachPolicy::new(dns, AddressSpace::Loopback);
         let gemini = lookup("gemini").unwrap();
         let url = Url::parse("gemini://LOCALHOST./").unwrap();
         let destination = socket::resolve(gemini, &url, "LOCALHOST.", 1965, &policy)

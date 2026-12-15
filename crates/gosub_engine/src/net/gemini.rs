@@ -163,7 +163,7 @@ impl Gemini {
                 .identity
                 .filter(|identity| identity.scope.covers(&url, DEFAULT_PORT));
             let exchanged = self
-                .exchange(&url, &request.policy(), pin.as_ref().map(|(pin, _)| pin), identity)
+                .exchange(&url, request.policy, pin.as_ref().map(|(pin, _)| pin), identity)
                 .await;
             let (response, peer, certificate) = match exchanged {
                 // Only the zone's pin for the server the page was asked for is the user's to
@@ -259,7 +259,7 @@ pinned for it; visit it to decide about it",
     ) -> Result<(Vec<u8>, Option<std::net::SocketAddr>, CertPin), NetError> {
         let gemini = Request::from_url(url).map_err(invalid)?;
         let addrs = socket::resolve(self, url, &gemini.host, gemini.port, policy).await?;
-        let (tcp, peer) = socket::connect(url, &gemini.host, &addrs, policy.reach).await?;
+        let (tcp, peer) = socket::connect(url, &gemini.host, &addrs, policy.reach()).await?;
         let (mut stream, certificate) = tls::handshake(&gemini.host, gemini.port, tcp, pin, identity).await?;
         let response = socket::talk(&mut stream, &gemini.host, &gemini.line, Close::Unclean).await?;
         Ok((response, peer, certificate))
@@ -569,8 +569,7 @@ mod tests {
         Gemini
             .fetch(ProtocolRequest {
                 url,
-                reach: AddressSpace::Loopback,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: Some(pins),
                 identity: None,
                 zone: None,
@@ -588,8 +587,7 @@ mod tests {
         Gemini
             .fetch(ProtocolRequest {
                 url,
-                reach: AddressSpace::Loopback,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: Some(pins),
                 identity: None,
                 zone: None,
@@ -1026,8 +1024,7 @@ mod tests {
         Gemini
             .fetch(ProtocolRequest {
                 url: &url(at),
-                reach: AddressSpace::Loopback,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: None,
                 identity: Some(identity),
                 zone: None,
@@ -1134,8 +1131,7 @@ mod tests {
         let err = Gemini
             .fetch(ProtocolRequest {
                 url: &url,
-                reach: AddressSpace::Public,
-                dns: crate::net::protocols::system_dns(),
+                policy: &crate::net::protocols::system_policy(AddressSpace::Public),
                 pins: None,
                 identity: None,
                 zone: None,
@@ -1170,10 +1166,7 @@ mod tests {
             &url,
             "gemini.invalid",
             DEFAULT_PORT,
-            &crate::net::ssrf::ReachPolicy {
-                inner: crate::net::protocols::system_dns().clone(),
-                reach,
-            },
+            &crate::net::protocols::system_policy(reach),
             &proxies,
         )
         .await
