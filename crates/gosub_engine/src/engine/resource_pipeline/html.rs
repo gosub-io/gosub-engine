@@ -11,6 +11,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
+use gosub_interface::script::PageResponse;
 use gosub_shared::timing_guard;
 use gosub_sonar::ReferrerPolicy;
 use http::Method;
@@ -267,6 +268,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             scripting_enabled: self.scripting,
             scripts: self.scripts.clone(),
             script_sources: None,
+            page_fetch: None,
         };
 
         let io_tx = self.io_tx.clone();
@@ -432,6 +434,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
         });
         if scripts_run {
             cfg.script_sources = Some(gate.clone());
+            cfg.page_fetch = Some(crate::html::PageFetcher(gate.page_fetch()));
         }
         cfg.stylesheets = Some(gate);
 
@@ -634,6 +637,107 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
         ))?;
 
         Some(script_text(&fetched.bytes))
+    }
+}
+
+/// The most bytes of a response a page's script gets; a longer one is a network error.
+const PAGE_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+impl ParseSheetGate {
+    /// Makes a request of the page's scripts with the document's cookies and referrer,
+    /// blocking. Only to the document's own origin over http(s), redirects included: no CORS
+    /// yet, so anything else is a network error and is not sent. A method a script may not
+    /// use refuses the request; a header it may not set is dropped.
+    fn request_blocking(&self, request: &gosub_interface::script::PageRequest) -> Option<PageResponse> {
+        use gosub_sonar::net::cors::{is_forbidden_method, is_forbidden_request_header_value};
+
+        let url = url::Url::parse(&request.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.origin() != self.referrer.origin() {
+            log::info!(
+                "refusing a script's request for {url} from {}: not same-origin",
+                self.referrer
+            );
+            return None;
+        }
+        let method = Method::from_bytes(request.method.as_bytes()).ok()?;
+        if is_forbidden_method(&method) {
+            return None;
+        }
+        let mut headers = self.headers.clone();
+        for (name, value) in &request.headers {
+            let (Ok(name), Ok(value)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(value),
+            ) else {
+                return None;
+            };
+            if !is_forbidden_request_header_value(&name, &value) {
+                headers.append(name, value);
+            }
+        }
+
+        let kind = crate::net::types::ResourceKind::Fetch;
+        let req_id = RequestId::new();
+        REF_REGISTRY.register_request(req_id, kind, Initiator::Script);
+        let mut req = FetchRequest::builder(method, url)
+            .with_req_id(req_id)
+            .with_reference(self.parent_ref)
+            .with_priority(crate::net::types::Priority::High)
+            .with_initiator(Initiator::Script.to_net())
+            .with_kind(kind.to_net())
+            .with_headers(headers)
+            .subresource_of(
+                &self.referrer,
+                self.referrer_policy.get().copied().unwrap_or(self.header_policy),
+                kind,
+            )
+            // sonar refuses a hop off the origin, a redirect too
+            .with_mode(gosub_sonar::RequestMode::SameOrigin)
+            .with_max_bytes(PAGE_RESPONSE_MAX_BYTES)
+            .with_streaming(false)
+            .with_auto_decode(true);
+        if let Some(body) = &request.body {
+            req = req.with_body(crate::net::types::RequestBody::bytes(body.clone()));
+        }
+        let req = req.build();
+
+        // on a fetch thread of the script host, which is no runtime worker
+        let started = std::time::Instant::now();
+        let result = self.runtime.block_on(async {
+            match submit_to_io(
+                self.zone_id,
+                Some(self.tab_id),
+                req,
+                self.io_tx.clone(),
+                Some(self.parent_cancel.clone()),
+            )
+            .await
+            {
+                Ok((_handle, rx)) => rx.await.ok(),
+                Err(_) => None,
+            }
+        });
+        crate::telemetry::net_load(&request.url, Some(self.tab_id), started, result.as_ref());
+        match result {
+            Some(FetchResult::Buffered { meta, body }) => Some(PageResponse {
+                url: meta.final_url.to_string(),
+                status: meta.status,
+                status_text: meta.status_text.clone(),
+                headers: meta
+                    .readable_headers(false)
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
+                    .collect(),
+                body: body.to_vec(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// [`Self::request_blocking`] for the page's script host.
+    pub(crate) fn page_fetch(self: &Arc<Self>) -> gosub_interface::script::PageFetch {
+        let gate = Arc::clone(self);
+        Arc::new(move |request| gate.request_blocking(request))
     }
 }
 
@@ -1063,6 +1167,155 @@ mod tests {
         });
 
         (tx, asked)
+    }
+
+    /// A gate for `https://example.com/dir/page` whose IO answers every request with a 404 and
+    /// `Set-Cookie`, on a runtime of its own; the requests that reach the IO are kept.
+    fn page_gate() -> (
+        tokio::runtime::Runtime,
+        Arc<ParseSheetGate>,
+        Arc<Mutex<Vec<FetchRequest>>>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<IoCommand>();
+        let asked: Arc<Mutex<Vec<FetchRequest>>> = Arc::default();
+        let recorded = Arc::clone(&asked);
+        runtime.spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let IoCommand::Fetch { req, reply_tx, .. } = cmd {
+                    let mut meta = test_meta(req.url.as_str());
+                    meta.status = 404;
+                    meta.status_text = "Not Found".into();
+                    meta.headers.insert("x-a", http::HeaderValue::from_static("1"));
+                    meta.headers.insert("set-cookie", http::HeaderValue::from_static("s=1"));
+                    recorded.lock().push(req);
+                    let _ = reply_tx.send(FetchResult::Buffered {
+                        meta,
+                        body: Bytes::from_static(b"gone"),
+                    });
+                }
+            }
+        });
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::ACCEPT_LANGUAGE, http::HeaderValue::from_static("nl"));
+        let gate = Arc::new(ParseSheetGate {
+            bodies: Arc::default(),
+            scripts: Arc::default(),
+            runtime: runtime.handle().clone(),
+            zone_id: ZoneId::new(),
+            tab_id: TabId::new(),
+            io_tx: tx,
+            parent_ref: REF_REGISTRY.to_net(RequestReference::Navigation(NavigationId::new())),
+            parent_cancel: tokio_util::sync::CancellationToken::new(),
+            headers,
+            referrer: Url::parse("https://example.com/dir/page").unwrap(),
+            referrer_policy: Arc::new(std::sync::OnceLock::new()),
+            header_policy: ReferrerPolicy::NoReferrer,
+        });
+        (runtime, gate, asked)
+    }
+
+    fn page_request(method: &str, url: &str, headers: &[(&str, &str)]) -> gosub_interface::script::PageRequest {
+        gosub_interface::script::PageRequest {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: headers
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+            body: None,
+        }
+    }
+
+    /// A script's request goes out as the page's: its referrer, policy and reference (for the
+    /// cookies), same-origin mode so no redirect leaves the origin, and a cap on the body. The
+    /// answer has any status and no `Set-Cookie`.
+    #[test]
+    fn a_page_request_goes_out_as_the_documents_and_comes_back_with_its_status() {
+        let (_runtime, gate, asked) = page_gate();
+        let mut request = page_request(
+            "POST",
+            "https://example.com/vote?id=1",
+            &[("X-B", "2"), ("content-type", "a/b")],
+        );
+        request.body = Some(b"how=up".to_vec());
+
+        let response = gate.page_fetch()(&request).expect("an answer");
+        assert_eq!(response.status, 404);
+        assert_eq!(response.status_text, "Not Found");
+        assert_eq!(response.url, "https://example.com/vote?id=1");
+        assert_eq!(response.body, b"gone");
+        assert_eq!(response.headers, [("x-a".to_owned(), "1".to_owned())]);
+
+        let asked = asked.lock();
+        let req = &asked[0];
+        assert_eq!(req.method, Method::POST);
+        assert_eq!(
+            req.referrer.as_ref().map(Url::as_str),
+            Some("https://example.com/dir/page")
+        );
+        assert_eq!(req.referrer_policy, ReferrerPolicy::NoReferrer);
+        assert_eq!(req.reference, gate.parent_ref);
+        assert_eq!(req.mode, gosub_sonar::RequestMode::SameOrigin);
+        assert_eq!(req.max_bytes, Some(PAGE_RESPONSE_MAX_BYTES));
+        assert_eq!(req.headers.get("x-b").unwrap(), "2");
+        assert_eq!(req.headers.get("content-type").unwrap(), "a/b");
+        assert_eq!(req.headers.get("accept-language").unwrap(), "nl");
+        assert_eq!(
+            req.body.as_ref().and_then(|b| b.as_bytes()).map(|b| &b[..]),
+            Some(&b"how=up"[..])
+        );
+    }
+
+    /// What a script may not ask for is not sent: another origin, another scheme, a forbidden
+    /// method. A header it may not set is dropped from a request that is sent.
+    #[test]
+    fn a_page_request_stays_on_the_documents_origin() {
+        let (_runtime, gate, asked) = page_gate();
+        let fetch = gate.page_fetch();
+
+        for url in [
+            "https://other.example/x",
+            "http://example.com/x",
+            "https://example.com:8443/x",
+            "file:///etc/passwd",
+            "data:text/plain,x",
+            "about:blank",
+            "not a url",
+        ] {
+            assert_eq!(fetch(&page_request("GET", url, &[])), None, "{url}");
+        }
+        for method in ["CONNECT", "trace", "TRACK", "not a method"] {
+            assert_eq!(
+                fetch(&page_request(method, "https://example.com/x", &[])),
+                None,
+                "{method}"
+            );
+        }
+        assert!(asked.lock().is_empty(), "nothing was sent");
+
+        let sent = fetch(&page_request(
+            "GET",
+            "https://example.com/x",
+            &[
+                ("Cookie", "a=1"),
+                ("Host", "evil"),
+                ("Referer", "https://evil/"),
+                ("Sec-X", "1"),
+                ("X-Ok", "1"),
+            ],
+        ));
+        assert!(sent.is_some());
+        let asked = asked.lock();
+        let headers = &asked[0].headers;
+        assert_eq!(headers.get("x-ok").unwrap(), "1");
+        for name in ["cookie", "host", "referer", "sec-x"] {
+            assert!(headers.get(name).is_none(), "{name} was sent");
+        }
     }
 
     /// A redirected stylesheet is the stylesheet at the URL it was redirected to: its relative

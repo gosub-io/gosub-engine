@@ -7,6 +7,7 @@ pub mod base64;
 pub mod console;
 pub mod dom_exception;
 pub mod events;
+pub mod fetch;
 pub mod headers;
 pub mod history;
 pub mod location;
