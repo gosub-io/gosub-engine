@@ -3426,6 +3426,7 @@ dependencies = [
  "gosub-sonar",
  "gosub_config",
  "gosub_css3",
+ "gosub_dns",
  "gosub_fontmanager",
  "gosub_html5",
  "gosub_interface",

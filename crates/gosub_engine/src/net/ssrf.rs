@@ -44,6 +44,9 @@
 //! `127.1`) and IPv6 embeddings (NAT64, 6to4, IPv4-mapped) that naive filters
 //! miss.
 
+// The literal parser is the one every lookup goes through (`gosub_dns::Host::parse`), so a
+// spelling this module classifies is one the resolver answers as the same address.
+pub use gosub_dns::parse_ip_literal;
 use gosub_sonar::{DnsError, DnsResolver, Resolving};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use url::Url;
@@ -135,45 +138,6 @@ fn blocked_v4(v4: Ipv4Addr) -> Option<(AddressSpace, &'static str)> {
     // Deliberately NOT blocked: subnet-directed broadcast (x.y.z.255) - which
     // addresses are broadcasts depends on the local netmask, and refusing
     // every .255 would break legitimate public hosts.
-}
-
-/// Parse a host as an IP literal, accepting the alternate IPv4 encodings that
-/// `inet_aton(3)` and browsers accept (a single decimal/octal/hex number, or
-/// fewer than four dotted parts) - the encodings SSRF filters classically miss.
-pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    // Strip an IPv6 zone id (`fe80::1%eth0`, or percent-encoded `%25eth0`) so a
-    // scoped link-local literal is classified numerically.
-    let host = host.split('%').next().unwrap_or(host);
-    let host = host.trim_end_matches('.');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    parse_ipv4_inet_aton(host).map(IpAddr::V4)
-}
-
-fn parse_ipv4_inet_aton(host: &str) -> Option<Ipv4Addr> {
-    let parts: Vec<u32> = host.split('.').map(parse_c_integer).collect::<Option<_>>()?;
-    // 1-4 parts; the final part fills all remaining low-order bytes.
-    let value: u32 = match parts.as_slice() {
-        [a] => *a,
-        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
-        [a, b, c, d] if [a, b, c, d].iter().all(|&&x| x <= 0xff) => (a << 24) | (b << 16) | (c << 8) | d,
-        _ => return None,
-    };
-    Some(Ipv4Addr::from(value))
-}
-
-/// A C-style integer: `0x`/`0X` hex, a leading `0` octal, otherwise decimal.
-fn parse_c_integer(s: &str) -> Option<u32> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else if s.len() > 1 && s.starts_with('0') {
-        u32::from_str_radix(&s[1..], 8).ok()
-    } else {
-        s.parse::<u32>().ok()
-    }
 }
 
 /// Why a URL with an IP-literal host may not be fetched by a strict fetcher
@@ -511,30 +475,5 @@ mod tests {
         .resolve("localhost")
         .await;
         assert!(served.is_ok(), "a loopback document reaches loopback: {served:?}");
-    }
-
-    /// Deterministic stand-in for a fuzz target: the literal parser must classify
-    /// or reject any string without panicking - a parser panic in the one
-    /// process allowed to open sockets is itself a bug.
-    #[test]
-    fn literal_parsing_never_panics_on_arbitrary_hosts() {
-        let alpha = b"[]%:.0123456789abcdefABCDEFxX-";
-        let mut s = 0xdead_beef_cafe_babeu64;
-        for _ in 0..50_000 {
-            let len = (xorshift(&mut s) % 40) as usize;
-            let host: String = (0..len)
-                .map(|_| alpha[(xorshift(&mut s) as usize) % alpha.len()] as char)
-                .collect();
-            let _ = parse_ip_literal(&host);
-        }
-    }
-
-    fn xorshift(s: &mut u64) -> u64 {
-        let mut x = *s;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *s = x;
-        x
     }
 }
