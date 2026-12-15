@@ -728,6 +728,25 @@ impl Printer for StderrPrinter {
     fn end_group(&mut self) {}
 }
 
+/// Each subtest's name as the baseline writes it, and whether it counts as passing. A suite
+/// may give two subtests the same name, and the baseline knows a subtest by its name only, so
+/// a name passes when every subtest of that name does.
+fn passing_by_name(tests: &[SubtestResult]) -> Vec<(String, bool)> {
+    let failing: std::collections::HashSet<String> = tests
+        .iter()
+        .filter(|test| test.status != 0)
+        .map(|test| escape(&test.name))
+        .collect();
+    tests
+        .iter()
+        .map(|test| {
+            let name = escape(&test.name);
+            let passed = test.status == 0 && !failing.contains(&name);
+            (name, passed)
+        })
+        .collect()
+}
+
 fn run_test(
     wpt_root: &Path,
     test_path: &Path,
@@ -764,14 +783,16 @@ fn run_test(
     };
 
     let key = expectation_key(wpt_root, test_path);
+    let passes = passing_by_name(&results.tests);
     if mode.is_record() {
         println!("FILE {key}");
         if results.status != 0 {
             println!("HARNESS {key}");
         }
-        for test in &results.tests {
-            if test.status == 0 {
-                println!("PASS {key} :: {}", escape(&test.name));
+        let mut written = std::collections::HashSet::new();
+        for (name, passed) in &passes {
+            if *passed && written.insert(name) {
+                println!("PASS {key} :: {name}");
             }
         }
         return Ok(Outcome {
@@ -790,15 +811,15 @@ fn run_test(
     // Which of this suite's records the run actually saw. What is left over at the end is a
     // subtest the baseline expects to pass that the suite no longer reports at all.
     let mut unseen: std::collections::HashSet<&str> = recorded_here.iter().map(String::as_str).collect();
-    for test in &results.tests {
-        let escaped = escape(&test.name);
-        let recorded = recorded_here.contains(&escaped);
+    for (test, (escaped, passes_now)) in results.tests.iter().zip(&passes) {
+        let recorded = recorded_here.contains(escaped);
         unseen.remove(escaped.as_str());
         let detail = || match test.message.as_deref().unwrap_or("") {
+            "" if test.status == 0 => " - another subtest of that name fails".to_string(),
             "" => String::new(),
             message => format!(" - {message}"),
         };
-        match (test.status == 0, recorded) {
+        match (*passes_now, recorded) {
             (true, true) => passed += 1,
             (true, false) => {
                 unexpected_pass += 1;
@@ -823,7 +844,7 @@ fn run_test(
                 }
             }
         }
-        if mode.is_verbose() && test.status == 0 && !(expect.loaded && recorded) {
+        if mode.is_verbose() && *passes_now && !(expect.loaded && recorded) {
             println!("  PASS {}", test.name);
         }
     }
@@ -1491,6 +1512,25 @@ mod tests {
         assert_eq!(results.status, 0);
         let names: Vec<(&str, u32)> = results.tests.iter().map(|t| (t.name.as_str(), t.status)).collect();
         assert_eq!(names, [("document", 0), ("after a throw", 0)]);
+    }
+
+    #[test]
+    fn a_name_passes_only_when_every_subtest_of_that_name_does() {
+        let results = run(&[
+            "test(function () {}, 'twice'); test(function () { throw 'no' }, 'twice')",
+            "test(function () {}, 'once'); test(function () {}, 'both'); test(function () {}, 'both')",
+            "done()",
+        ]);
+        assert_eq!(
+            passing_by_name(&results.tests),
+            [
+                ("twice".to_string(), false),
+                ("twice".to_string(), false),
+                ("once".to_string(), true),
+                ("both".to_string(), true),
+                ("both".to_string(), true),
+            ]
+        );
     }
 
     #[test]
