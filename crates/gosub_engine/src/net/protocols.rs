@@ -53,8 +53,9 @@ use url::Url;
 #[derive(Clone, Copy)]
 pub struct ProtocolRequest<'a> {
     pub url: &'a Url,
-    /// The most private address space the fetch may reach.
-    pub reach: AddressSpace,
+    /// The engine's resolver behind the policy for the most private address space the
+    /// fetch may reach. A protocol never gets the resolver itself.
+    pub policy: &'a crate::net::ssrf::ReachPolicy,
     /// Where the certificates the zone has seen are learned, for each server the fetch
     /// reaches. `None` for a protocol that pins nothing; every visit is a first one then.
     pub pins: Option<&'a dyn Pins>,
@@ -75,6 +76,20 @@ pub struct ProtocolRequest<'a> {
     pub declare: Option<&'a Arc<dyn DeclareMirrors>>,
 }
 
+impl ProtocolRequest<'_> {
+    /// The most private address space the fetch may reach.
+    pub fn reach(&self) -> AddressSpace {
+        self.policy.reach()
+    }
+}
+
+/// The system resolver behind the policy for `reach`, for tests that build a
+/// [`ProtocolRequest`] themselves.
+#[cfg(test)]
+pub(crate) fn system_policy(reach: AddressSpace) -> crate::net::ssrf::ReachPolicy {
+    crate::net::ssrf::ReachPolicy::new(Arc::new(gosub_dns::System), reach)
+}
+
 /// Where a protocol declares the mirrors a page it serves names for its items, for the broker
 /// to hold a later navigation from that page to them (`NetProcess::plausible_reply`).
 pub trait DeclareMirrors: Send + Sync {
@@ -86,7 +101,7 @@ impl std::fmt::Debug for ProtocolRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProtocolRequest")
             .field("url", &self.url.as_str())
-            .field("reach", &self.reach)
+            .field("reach", &self.reach())
             .field("pins", &self.pins.is_some())
             .field("identity", &self.identity.map(|identity| &identity.scope))
             .field("zone", &self.zone)
@@ -197,7 +212,7 @@ pub trait Protocol: Send + Sync {
         None
     }
 
-    /// Fetch `request.url`, reaching no address space more private than `request.reach`.
+    /// Fetch `request.url`, reaching no address space more private than `request.reach()`.
     /// Resolves when the whole body is in, or its first bytes for a body that streams
     /// ([`ProtocolResponse::rest`]); dropping the future abandons the fetch.
     async fn fetch(&self, request: ProtocolRequest<'_>) -> Result<ProtocolResponse, ProtocolError>;
@@ -642,7 +657,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let request = ProtocolRequest {
             url: &req.url,
-            reach: AddressSpace::Loopback,
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -735,7 +750,7 @@ mod tests {
         let url = Url::parse("trickle://host/").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -767,7 +782,7 @@ mod tests {
         let url = Url::parse("echo://host/hello").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -786,7 +801,7 @@ mod tests {
         let url = Url::parse("echo://host/fail").unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -862,5 +877,182 @@ mod tests {
         assert!(synthesized_headers("text/plain", None, None)
             .get(http::header::CONTENT_DISPOSITION)
             .is_none());
+    }
+}
+
+/// gopher, gemini and finger resolve through the engine's resolver behind the policy, as http
+/// does.
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use crate::net::fake_dns::FakeDns;
+    use gosub_dns::Source;
+
+    /// The schemes of this module this build has.
+    fn schemes() -> impl Iterator<Item = &'static str> {
+        [
+            ("gopher", cfg!(feature = "gopher")),
+            ("gemini", cfg!(feature = "gemini")),
+            ("finger", cfg!(feature = "finger")),
+        ]
+        .into_iter()
+        .filter_map(|(scheme, built)| built.then_some(scheme))
+    }
+
+    /// A loopback port nothing listens on any more.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn fetch(url: &str, reach: AddressSpace, dns: Arc<FakeDns>) -> Result<(), NetError> {
+        let url = Url::parse(url).unwrap();
+        let protocol = lookup(url.scheme()).unwrap();
+        let policy = crate::net::ssrf::ReachPolicy::new(dns, reach);
+        let request = ProtocolRequest {
+            url: &url,
+            policy: &policy,
+            pins: None,
+            identity: None,
+            zone: None,
+            from: None,
+            body: None,
+            declare: None,
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), protocol.fetch(request)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.error),
+            Err(_) => panic!("{url} did not end"),
+        }
+    }
+
+    fn refused_by_policy(result: &Result<(), NetError>) -> bool {
+        matches!(
+            result,
+            Err(NetError::Blocked {
+                reason: BlockReason::UrlPolicy,
+                ..
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn every_protocol_asks_the_resolver() {
+        for scheme in schemes() {
+            let fake = FakeDns::loopback(Source::System);
+            let url = format!("{scheme}://A.Test.:{}/", closed_port());
+            let result = fetch(&url, AddressSpace::Loopback, fake.clone()).await;
+            assert!(!refused_by_policy(&result), "{url}: {result:?}");
+            assert_eq!(fake.asked(), ["a.test"], "{url}");
+        }
+    }
+
+    /// An override, the upstream and the fallback to the system resolver answering 127.0.0.1
+    /// are refused alike for a public reach, and for a local one.
+    #[tokio::test]
+    async fn loopback_from_every_source_is_refused() {
+        for scheme in schemes() {
+            for source in [Source::Override, Source::Doh, Source::System] {
+                for reach in [AddressSpace::Public, AddressSpace::Local] {
+                    let fake = FakeDns::loopback(source);
+                    let url = format!("{scheme}://a.test:{}/", closed_port());
+                    let result = fetch(&url, reach, fake.clone()).await;
+                    assert!(refused_by_policy(&result), "{url} {source:?} {reach:?}: {result:?}");
+                    assert_eq!(fake.asked(), ["a.test"], "{url}");
+                }
+            }
+        }
+    }
+
+    /// These schemes keep the host as written, so a literal in another spelling reaches the
+    /// resolver as a string: it is read as the address it is, and no upstream is asked.
+    #[tokio::test]
+    async fn a_literal_in_any_spelling_is_judged_without_the_resolver() {
+        for host in ["2130706433", "0x7f000001", "127.1", "[::1]"] {
+            for scheme in schemes() {
+                let fake = FakeDns::loopback(Source::System);
+                let url = format!("{scheme}://{host}/");
+                let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
+                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
+            }
+        }
+    }
+
+    /// `localhost` and the names under it are loopback without a lookup (RFC 6761), in any case
+    /// and with a trailing dot.
+    #[tokio::test]
+    async fn localhost_is_loopback_without_the_resolver() {
+        for host in ["LOCALHOST.", "localhost", "app.localhost"] {
+            for scheme in schemes() {
+                let fake = FakeDns::loopback(Source::System);
+                let url = format!("{scheme}://{host}/");
+                let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
+                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
+            }
+        }
+    }
+
+    /// `LOCALHOST.` is both loopback addresses, `::1` first.
+    #[cfg(feature = "gemini")]
+    #[tokio::test]
+    async fn localhost_is_both_loopback_addresses() {
+        let fake = FakeDns::loopback(Source::System);
+        let policy = crate::net::ssrf::ReachPolicy::new(fake.clone(), AddressSpace::Loopback);
+        let gemini = lookup("gemini").expect("gemini compiled in");
+        let url = Url::parse("gemini://LOCALHOST./").unwrap();
+        let destination = socket::resolve(gemini, &url, "LOCALHOST.", 1965, &policy)
+            .await
+            .unwrap();
+        let socket::Destination::Direct(addrs) = destination else {
+            panic!("{destination:?}");
+        };
+        assert_eq!(
+            addrs,
+            [
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1965)),
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 1965)),
+            ]
+        );
+        assert!(fake.asked().is_empty(), "{:?}", fake.asked());
+    }
+
+    /// An address spelled in a way only a lenient parser reads is no host, at every reach:
+    /// nothing is connected to and no resolver is asked.
+    #[tokio::test]
+    async fn a_literal_spelled_loosely_is_no_host() {
+        for host in ["+2130706433", "127.0.0.1.."] {
+            for scheme in schemes() {
+                for reach in [AddressSpace::Public, AddressSpace::Local, AddressSpace::Loopback] {
+                    let fake = FakeDns::loopback(Source::System);
+                    let url = format!("{scheme}://{host}/");
+                    let result = fetch(&url, reach, fake.clone()).await;
+                    let Err(NetError::Io(e)) = &result else {
+                        panic!("{url} {reach:?}: {result:?}");
+                    };
+                    assert!(e.to_string().contains("not a valid host name"), "{url} {reach:?}: {e}");
+                    assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
+                }
+            }
+        }
+    }
+
+    /// A host that is not ASCII or holds a `%` goes to no resolver.
+    #[tokio::test]
+    async fn an_undecoded_host_goes_to_no_resolver() {
+        let urls = ["gopher://a%2eb.test/", "finger://b\u{fc}cher.test/"];
+        for url in urls
+            .into_iter()
+            .filter(|url| schemes().any(|scheme| url.starts_with(scheme)))
+        {
+            let fake = FakeDns::loopback(Source::System);
+            let result = fetch(url, AddressSpace::Loopback, fake.clone()).await;
+            assert!(result.is_err(), "{url}");
+            assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
+        }
     }
 }

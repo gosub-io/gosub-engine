@@ -13,4 +13,4 @@ reviews:
       instructions: *preexisting
   auto_review:
     # The default branch is always reviewed; these are the extra PR bases.
-    base_branches: ["^javascript-v8$"]
+    base_branches: ["^javascript-v8$", "^dns$"]

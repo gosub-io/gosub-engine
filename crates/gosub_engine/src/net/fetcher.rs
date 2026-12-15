@@ -64,16 +64,8 @@ impl FetcherSettings {
             req_timeout: self.req_timeout,
             read_idle_timeout: self.read_idle_timeout,
             total_body_timeout: self.total_body_timeout,
-            // Resolution has to go through a `DnsResolver` to be visible: the HTTP client's own
-            // lookup happens below sonar's level and emits no event, so `net.dns` stays silent
-            // without one. `SystemResolver` is `getaddrinfo` with no policy attached - the same
-            // resolution the client would do by itself - so this buys the timing and changes
-            // nothing else.
-            //
-            // It applies no SSRF or DNS-rebinding protection. Neither does the default it
-            // replaces, so this is not a regression, but a resolver that classifies addresses
-            // is what should eventually sit here. See `gosub_sonar::net::dns`.
-            dns_resolver: Some(std::sync::Arc::new(gosub_sonar::net::dns::SystemResolver)),
+            // Set by `reach_config`, which puts the policy in front of the engine's resolver.
+            dns_resolver: None,
             ..FetcherConfig::default()
         }
     }
@@ -152,22 +144,23 @@ pub struct EngineNetContext {
     pub tab_identities: Arc<crate::net::tab_identity::TabIdentityRegistry>,
     /// The address space of the documents this fetcher serves subresources
     /// for: anything more private is refused at every hop (see
-    /// [`crate::net::ssrf`]). Hostnames are refused by the strict resolver;
-    /// this covers the IP literals it never sees. `Loopback`, which also serves
-    /// navigations, refuses nothing.
+    /// [`crate::net::ssrf`]). A name is judged by the policy its lookup goes
+    /// through ([`reach_config`]); this judges the IP literals, which are looked
+    /// up by no one. `Loopback`, which also serves navigations, refuses nothing.
     pub reach: AddressSpace,
 }
 
 /// The configuration of a fetcher that serves documents in `reach`: `cfg`
-/// with the strict resolver, which fails closed on any answer beyond `reach`
-/// and, being the only resolver the client has, cannot be rebound around.
-/// Nothing is beyond `Loopback`, so that one is `cfg` as it is.
-pub fn reach_config(cfg: &FetcherConfig, reach: AddressSpace) -> FetcherConfig {
-    if reach == AddressSpace::Loopback {
-        return cfg.clone();
-    }
+/// resolving through `dns` behind the policy for `reach`, which fails closed on
+/// any answer beyond it and, being the only resolver the client has, cannot be
+/// rebound around. Nothing is beyond `Loopback`, but it resolves through the same
+/// `dns`, so a navigation and its subresources look names up alike.
+///
+/// Sonar reports each lookup through the policy (`DnsResolved`), and the
+/// `net.dns` timings are made of those reports.
+pub fn reach_config(cfg: &FetcherConfig, reach: AddressSpace, dns: &Arc<dyn gosub_dns::Resolver>) -> FetcherConfig {
     FetcherConfig {
-        dns_resolver: Some(Arc::new(crate::net::ssrf::StrictResolver { reach })),
+        dns_resolver: Some(Arc::new(crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), reach))),
         ..cfg.clone()
     }
 }
@@ -425,29 +418,18 @@ mod dns_resolver_tests {
     use super::*;
     use crate::engine::settings_store::default_config;
 
-    /// `net.dns` timings only exist when resolution goes through a `DnsResolver`; the HTTP
-    /// client's built-in lookup is below sonar's level and emits nothing. Dropping it from
-    /// the config would silence that namespace without breaking anything else, which is a
-    /// hard failure to notice - hence this test.
-    #[test]
-    fn a_resolver_is_installed_so_dns_timings_exist() {
-        let cfg = fetcher_config_from(&default_config());
-        assert!(
-            cfg.dns_resolver.is_some(),
-            "no DnsResolver configured - net.dns will be silent in the running engine"
-        );
-    }
-
-    /// The installed resolver has to actually resolve. It hands sonar `host:0` and lets the
-    /// fetcher substitute the scheme's default port, so a mistake there yields zero
-    /// addresses and every connection fails - worth pinning rather than assuming.
+    /// The installed resolver has to actually resolve: sonar asks it about the two
+    /// `localhost` addresses and about every name.
     #[tokio::test(flavor = "current_thread")]
-    async fn the_installed_resolver_resolves_localhost() {
-        let cfg = fetcher_config_from(&default_config());
+    async fn the_installed_resolver_resolves() {
+        let dns: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
+        let cfg = reach_config(&fetcher_config_from(&default_config()), AddressSpace::Loopback, &dns);
         let resolver = cfg.dns_resolver.expect("resolver installed");
 
-        let addrs = resolver.resolve("localhost").await.expect("localhost resolves");
-        assert!(!addrs.is_empty(), "resolver returned no addresses for localhost");
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            let addrs = resolver.resolve(host).await.expect("resolves");
+            assert!(!addrs.is_empty(), "resolver returned no addresses for {host}");
+        }
     }
 }
 
@@ -481,7 +463,6 @@ mod settings_tests {
         assert_eq!(fetcher.req_timeout, Duration::from_secs(5));
         assert_eq!(fetcher.read_idle_timeout, Duration::from_secs(6));
         assert_eq!(fetcher.total_body_timeout, None);
-        assert!(fetcher.dns_resolver.is_some());
     }
 
     /// Unset and empty are the same: the compat UA, never sonar's own.
@@ -997,5 +978,186 @@ mod fetcher_context_tests {
         load(b, "https://cdn.test/b.png");
         assert_eq!(slot.get().unwrap().subresources.over_tls, 1);
         SECURITY.remove(tab);
+    }
+}
+
+/// Fetchers resolve every name, at every hop, through the engine's resolver behind the policy.
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::net::fake_dns::FakeDns;
+    use crate::net::types::{FetchRequest, FetchResult};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use url::Url;
+
+    /// A server on 127.0.0.1 that redirects `/start` to `b.test` and answers anything else with
+    /// 200; its port and the number of requests it served.
+    async fn redirecting_server() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let head = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /start ") {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://b.test:{port}/end\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\n".to_string()
+                };
+                let response = format!("{head}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (port, hits)
+    }
+
+    fn fetcher(reach: AddressSpace, dns: Arc<dyn gosub_dns::Resolver>) -> Arc<Fetcher> {
+        let cfg = FetcherConfig {
+            proxy: gosub_sonar::ProxyConfig::Disabled,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(reach_config(&cfg, reach, &dns), Arc::new(gosub_sonar::NullContext)).unwrap());
+        tokio::spawn(fetcher.clone().run(tokio_util::sync::CancellationToken::new()));
+        fetcher
+    }
+
+    fn get(url: &str) -> FetchRequest {
+        FetchRequest::builder(http::Method::GET, Url::parse(url).unwrap()).build()
+    }
+
+    /// Records every event of every request.
+    #[derive(Default)]
+    struct Events(parking_lot::Mutex<Vec<gosub_sonar::net::events::NetEvent>>);
+
+    impl gosub_sonar::net::observer::NetObserver for Events {
+        fn on_event(&self, ev: gosub_sonar::net::events::NetEvent) {
+            self.0.lock().push(ev);
+        }
+    }
+
+    struct Recorded(Arc<Events>);
+
+    impl FetcherContext for Recorded {
+        fn observer_for(
+            &self,
+            _reference: gosub_sonar::RequestReference,
+            _req_id: RequestId,
+            _kind: ResourceKind,
+            _initiator: Initiator,
+        ) -> Arc<dyn NetObserver + Send + Sync> {
+            self.0.clone()
+        }
+
+        fn on_ref_active(&self, _reference: gosub_sonar::RequestReference) {}
+
+        fn on_ref_done(&self, _reference: gosub_sonar::RequestReference) {}
+    }
+
+    /// `net.dns` timings are made of the `DnsResolved` events sonar emits once the resolver
+    /// answers: a lookup through the policy is reported, for every reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_through_the_policy_is_reported_for_net_dns_timings() {
+        use gosub_sonar::net::events::NetEvent;
+        for reach in [AddressSpace::Loopback, AddressSpace::Local, AddressSpace::Public] {
+            // A documentation address (RFC 3849): public to the policy, and nobody's.
+            let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::ips(&["2001:db8::1"], gosub_dns::Source::System);
+            let events = Arc::new(Events::default());
+            let cfg = FetcherConfig {
+                proxy: gosub_sonar::ProxyConfig::Disabled,
+                // Only the lookup matters.
+                connect_timeout: std::time::Duration::from_millis(100),
+                retry: None,
+                ..FetcherConfig::default()
+            };
+            let fetcher =
+                Arc::new(Fetcher::new(reach_config(&cfg, reach, &dns), Arc::new(Recorded(events.clone()))).unwrap());
+            tokio::spawn(fetcher.clone().run(tokio_util::sync::CancellationToken::new()));
+            let _ = fetcher.fetch(get("http://a.test/")).await;
+            let resolved: Vec<(String, usize)> = events
+                .0
+                .lock()
+                .iter()
+                .filter_map(|ev| match ev {
+                    NetEvent::DnsResolved { host, addr_count, .. } => Some((host.clone(), *addr_count)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(resolved, [("a.test".to_string(), 1)], "{reach:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_request_and_its_redirect_hop_ask_the_resolver() {
+        let (port, hits) = redirecting_server().await;
+        let dns = FakeDns::loopback(gosub_dns::Source::System);
+        let fetcher = fetcher(AddressSpace::Loopback, dns.clone());
+        let result = fetcher.fetch(get(&format!("http://A.Test:{port}/start"))).await;
+        assert!(matches!(result, FetchResult::Buffered { .. }), "{result:?}");
+        assert_eq!(dns.asked(), ["a.test", "b.test"]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// An override, the upstream and the fallback to the system resolver answering 127.0.0.1
+    /// are refused alike for a public document's subresource, before anything is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_public_fetcher_refuses_loopback_from_every_source() {
+        use gosub_dns::Source;
+        let (port, hits) = redirecting_server().await;
+        for source in [Source::Override, Source::Doh, Source::System] {
+            let dns = FakeDns::loopback(source);
+            let fetcher = fetcher(AddressSpace::Public, dns.clone());
+            let result = fetcher.fetch(get(&format!("http://a.test:{port}/end"))).await;
+            let FetchResult::Error(err) = result else {
+                panic!("{source:?}: {result:?}");
+            };
+            assert!(
+                format!("{err:?}").contains("private network policy"),
+                "{source:?}: {err:?}"
+            );
+            // Sonar retries a GET that failed to connect, and a refusal reaches it as a
+            // connect failure: each retry is judged again.
+            let asked = dns.asked();
+            assert!(
+                !asked.is_empty() && asked.iter().all(|name| name == "a.test"),
+                "{source:?}: {asked:?}"
+            );
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the server was reached"
+        );
+    }
+
+    /// The loopback fetcher refuses nothing, but resolves through the same resolver.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_loopback_fetcher_resolves_through_the_policy_too() {
+        let (port, _) = redirecting_server().await;
+        let dns = FakeDns::loopback(gosub_dns::Source::Override);
+        let result = fetcher(AddressSpace::Loopback, dns.clone())
+            .fetch(get(&format!("http://a.test:{port}/end")))
+            .await;
+        assert!(matches!(result, FetchResult::Buffered { .. }), "{result:?}");
+        assert_eq!(dns.asked(), ["a.test"]);
+    }
+
+    /// The URL standard makes these hosts names, and so does getaddrinfo: they reach no
+    /// address, even the loopback one a lenient reading would give them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_only_a_lenient_parser_reads_as_an_address_reaches_nothing() {
+        let (port, hits) = redirecting_server().await;
+        for host in ["+2130706433", "0x+7f000001", "127.0.0.1.."] {
+            let dns = FakeDns::failing(gosub_dns::ResolveError::NotFound);
+            let result = fetcher(AddressSpace::Loopback, dns.clone())
+                .fetch(get(&format!("http://{host}:{port}/end")))
+                .await;
+            assert!(matches!(result, FetchResult::Error(_)), "{host}: {result:?}");
+            assert!(dns.asked().is_empty(), "{host}: {:?}", dns.asked());
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

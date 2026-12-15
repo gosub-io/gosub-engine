@@ -54,6 +54,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // the renderer: do the thing that needs the privilege before dropping it.
     {
         use std::net::ToSocketAddrs;
+        #[allow(clippy::disallowed_methods)] // the warm-up: loads the NSS modules before the sandbox, the answer unused
         let _ = "gosub-resolver-warmup.invalid:80".to_socket_addrs();
     }
 
@@ -105,6 +106,9 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
         Err(_) => return 0,
     };
 
+    // One resolver for the process: every fetcher and protocol asks it, each through the
+    // policy for its reach.
+    let dns: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
     // In-process, `EngineNetContext` turns the fetcher's events into engine
     // events and resolves request references against engine state. This
     // process holds no tab map, no jar, no event bus, so its observer sends
@@ -113,7 +117,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // keep no jar either: they ask the vault, under the request's ticket.
     let build = |reach: AddressSpace| {
         Fetcher::new(
-            crate::net::fetcher::reach_config(&config, reach),
+            crate::net::fetcher::reach_config(&config, reach, &dns),
             Arc::new(NetProcessContext {
                 reach,
                 link_tx: Arc::clone(&link_tx),
@@ -213,6 +217,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let tickets = tickets.clone();
                 let attached = attached.clone();
                 let pin_answers = pin_answers.clone();
+                let dns = Arc::clone(&dns);
                 // A scheme the engine speaks itself goes to its own client, not the fetcher.
                 let protocol = fetch
                     .url
@@ -220,7 +225,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                     .and_then(|(scheme, _)| crate::net::protocols::lookup(scheme));
                 let handle = runtime.spawn(async move {
                     let performed = match protocol {
-                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers).await,
+                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers, &dns).await,
                         None => perform(&fetcher, fetch, token, &tickets, &attached, &previews).await,
                     };
                     cancels.lock().remove(&tag);
@@ -668,6 +673,7 @@ async fn perform_protocol(
     cancel: CancellationToken,
     link_tx: &Arc<Mutex<gosub_ipc::EndpointTx>>,
     answers: &PinAnswers,
+    dns: &Arc<dyn gosub_dns::Resolver>,
 ) -> Performed {
     let done = Performed::Done;
     let streaming = fetch.streaming && platform::STREAMING;
@@ -706,7 +712,7 @@ async fn perform_protocol(
     });
     let request = crate::net::protocols::ProtocolRequest {
         url: &url,
-        reach: fetch.reach,
+        policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), fetch.reach),
         pins: protocol
             .pins_certificates()
             .then_some(&pins as &dyn crate::net::protocols::known_hosts::Pins),

@@ -135,6 +135,10 @@ pub struct IoRouter {
     zones: DashMap<ZoneId, ZoneEntry>,
     /// Shared engine context for event broadcasting and request tracking
     engine_ctx: Arc<EngineContext>,
+    /// The engine's resolver: one for every zone and every reach, so a navigation and its
+    /// subresources look names up alike. Each fetcher reaches it through the policy for its
+    /// reach (`reach_config`).
+    dns: Arc<dyn gosub_dns::Resolver>,
     /// Observer factory for requests the engine serves itself (the `file://` scheme),
     /// so they emit the same resource events a gosub-sonar fetch would.
     local_ctx: EngineNetContext,
@@ -147,6 +151,11 @@ pub struct IoRouter {
 
 impl IoRouter {
     pub fn new(engine_ctx: Arc<EngineContext>) -> Self {
+        Self::with_resolver(engine_ctx, Arc::new(gosub_dns::System))
+    }
+
+    /// A router whose fetchers resolve through `dns`.
+    pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
             event_tx: engine_ctx.event_tx.clone(),
@@ -161,6 +170,7 @@ impl IoRouter {
         Self {
             zones: DashMap::new(),
             engine_ctx,
+            dns,
             local_ctx,
             #[cfg(feature = "process-isolation")]
             net_process,
@@ -243,7 +253,7 @@ impl IoRouter {
                 tab_identities: Arc::clone(&self.engine_ctx.tab_identities),
                 reach,
             });
-            Fetcher::new(reach_config(&cfg, reach), context)
+            Fetcher::new(reach_config(&cfg, reach, &self.dns), context)
                 .map(Arc::new)
                 .map_err(|e| EngineError::NetworkError(e.to_string()))
         };
@@ -979,6 +989,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 },
                             };
                             let tab_identities = Arc::clone(&router.engine_ctx.tab_identities);
+                            let dns = Arc::clone(&router.dns);
                             let reference = REF_REGISTRY.from_net(req.reference);
                             // The network process has no fetcher of ours to ask for an
                             // observer: built here, as the in-process fetcher would.
@@ -1121,7 +1132,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                         Some((protocol, observer)) => {
                                             let request = crate::net::protocols::ProtocolRequest {
                                                 url: &req.url,
-                                                reach,
+                                                policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(&dns), reach),
                                                 pins: pins
                                                     .as_deref()
                                                     .map(|pins| pins as &dyn crate::net::protocols::known_hosts::Pins),
@@ -1602,6 +1613,34 @@ mod tests {
         assert!(Arc::ptr_eq(&f2, &f2_again), "z2 fetcher must remain the same instance");
 
         // Clean up remaining zones to avoid leaking tasks in test
+        router.shutdown_all().await;
+    }
+
+    /// A zone's loopback and public fetchers resolve through the one resolver of the router:
+    /// an override or DoH applies to a navigation and its subresources alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_fetcher_of_a_zone_resolves_through_the_one_resolver() {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        // A port nothing listens on any more: whether the connection is made does not matter.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
+        for reach in [AddressSpace::Loopback, AddressSpace::Public] {
+            let before = dns.asked().len();
+            let req = crate::net::types::FetchRequest::builder(http::Method::GET, url.clone()).build();
+            let _ = timeout(Duration::from_secs(10), fetchers.for_reach(reach).fetch(req))
+                .await
+                .expect("the fetch ends");
+            assert!(
+                dns.asked().len() > before,
+                "the {reach:?} fetcher did not ask the router's resolver"
+            );
+        }
         router.shutdown_all().await;
     }
 

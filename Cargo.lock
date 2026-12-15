@@ -3383,6 +3383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosub_dns"
+version = "0.1.0"
+dependencies = [
+ "cow-utils",
+ "parking_lot",
+ "tokio",
+]
+
+[[package]]
 name = "gosub_domjs"
 version = "0.1.0"
 dependencies = [
@@ -3417,6 +3426,7 @@ dependencies = [
  "gosub-sonar",
  "gosub_config",
  "gosub_css3",
+ "gosub_dns",
  "gosub_fontmanager",
  "gosub_html5",
  "gosub_interface",
