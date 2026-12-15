@@ -111,9 +111,12 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // each event back over the link tagged for its request, and the broker's
     // own observer for that request takes it from there. Its cookie hooks
     // keep no jar either: they ask the vault, under the request's ticket.
+    // One resolver for the process: every fetcher and protocol asks it, each through the
+    // policy for its reach.
+    let dns: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
     let build = |reach: AddressSpace| {
         Fetcher::new(
-            crate::net::fetcher::reach_config(&config, reach),
+            crate::net::fetcher::reach_config(&config, reach, &dns),
             Arc::new(NetProcessContext {
                 reach,
                 link_tx: Arc::clone(&link_tx),

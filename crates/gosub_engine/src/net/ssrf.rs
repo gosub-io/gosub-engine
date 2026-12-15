@@ -22,12 +22,17 @@
 //! "Is this URL allowed?" cannot be made safe for hostnames on its own: the
 //! caller still connects, connecting resolves the name again, and the attacker
 //! controls the second answer (DNS rebinding). So the decision is not a
-//! pre-check but a property of the *connection*: a strict fetcher resolves
-//! through [`StrictResolver`], which classifies every answer and refuses the
+//! pre-check but a property of the *connection*: every fetcher resolves
+//! through [`ReachPolicy`], which classifies every answer and refuses the
 //! name if any is beyond its reach, and gosub-sonar looks names up per connection and
 //! per redirect hop through that resolver alone. There is no second lookup to
-//! poison. IP literals never reach a resolver; [`literal_verdict`] classifies
-//! them per hop through the fetcher's URL policy.
+//! poison. [`literal_verdict`] also classifies IP literals per hop through the
+//! fetcher's URL policy.
+//!
+//! `ReachPolicy` is the only way to the engine's resolver (`gosub_dns`): it holds
+//! the resolver and looks nothing up itself, so every answer passes it, whichever
+//! layer of the resolver gave it. The resolver does not implement gosub-sonar's
+//! `DnsResolver`, so it cannot be handed to a fetcher without the policy.
 //!
 //! The other half is which space a document is in, and there the same rule
 //! holds: a document is judged by the address its response actually came from
@@ -49,6 +54,7 @@
 pub use gosub_dns::parse_ip_literal;
 use gosub_sonar::{DnsError, DnsResolver, Resolving};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use url::Url;
 
 /// Classify an IP against the ranges that must never be reachable from a
@@ -161,38 +167,66 @@ fn beyond(ip: IpAddr, reach: AddressSpace) -> Option<&'static str> {
         .map(|(_, category)| category)
 }
 
-/// Resolves through the system resolver and refuses any name with an answer
-/// beyond `reach` - the whole name, not just the offending address: which
-/// answer the OS would connect to is not this code's choice, so a name
+/// The engine's resolver, judged for a document in `reach`: any name with an
+/// answer beyond `reach` is refused - the whole name, not just the offending
+/// address: which answer is connected to is not this code's choice, so a name
 /// answering `[1.2.3.4, 127.0.0.1]` is one round-robin away from loopback.
-#[derive(Debug)]
-pub struct StrictResolver {
+/// `Loopback`, which serves navigations, refuses nothing.
+///
+/// No retry and no fallback here: a refusal is final, and a fallback belongs
+/// inside the resolver.
+#[derive(Clone)]
+pub struct ReachPolicy {
+    pub inner: Arc<dyn gosub_dns::Resolver>,
     pub reach: AddressSpace,
 }
 
-impl DnsResolver for StrictResolver {
-    fn resolve(&self, host: &str) -> Resolving {
-        let host = host.to_string();
-        let reach = self.reach;
-        Box::pin(async move {
-            let addrs = lookup(&host).await.map_err(|e| -> DnsError { e.into() })?;
-            if addrs.is_empty() {
-                return Err(format!("host {host} did not resolve").into());
-            }
-            for ip in &addrs {
-                if let Some(category) = beyond(*ip, reach) {
-                    return Err(
-                        format!("host {host} resolves to {ip}, which is {category} (private network policy)").into(),
-                    );
-                }
-            }
-            Ok(addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
-        })
+impl std::fmt::Debug for ReachPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReachPolicy")
+            .field("reach", &self.reach)
+            .finish_non_exhaustive()
     }
 }
 
-async fn lookup(host: &str) -> std::io::Result<Vec<IpAddr>> {
-    Ok(tokio::net::lookup_host((host, 0u16)).await?.map(|sa| sa.ip()).collect())
+/// Why [`ReachPolicy`] gives no addresses for a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The host resolves to `ip`, which is beyond the reach.
+    Beyond { ip: IpAddr, category: &'static str },
+    /// The host did not resolve.
+    Unresolved(gosub_dns::ResolveError),
+}
+
+impl ReachPolicy {
+    /// What `host` resolves to, when every address is within the reach.
+    pub async fn lookup(&self, host: &str, purpose: gosub_dns::Purpose) -> Result<gosub_dns::Answer, Refused> {
+        let answer = gosub_dns::lookup(&*self.inner, host, purpose)
+            .await
+            .map_err(Refused::Unresolved)?;
+        for ip in &answer.addrs {
+            if let Some(category) = beyond(*ip, self.reach) {
+                return Err(Refused::Beyond { ip: *ip, category });
+            }
+        }
+        Ok(answer)
+    }
+}
+
+impl DnsResolver for ReachPolicy {
+    fn resolve(&self, host: &str) -> Resolving {
+        let host = host.to_string();
+        let policy = self.clone();
+        Box::pin(async move {
+            match policy.lookup(&host, gosub_dns::Purpose::Page).await {
+                Ok(answer) => Ok(answer.addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()),
+                Err(Refused::Beyond { ip, category }) => Err(DnsError::from(format!(
+                    "host {host} resolves to {ip}, which is {category} (private network policy)"
+                ))),
+                Err(Refused::Unresolved(e)) => Err(DnsError::from(format!("host {host} did not resolve: {e}"))),
+            }
+        })
+    }
 }
 
 /// Where a URL's host lives, as the private-network policy sees it: the
@@ -460,20 +494,122 @@ mod tests {
         );
     }
 
+    /// A resolver that answers every name with `ip`, as `source` would, and counts what it
+    /// was asked.
+    struct Fixed {
+        ip: IpAddr,
+        source: gosub_dns::Source,
+        asked: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl Fixed {
+        fn new(ip: &str, source: gosub_dns::Source) -> Arc<Fixed> {
+            Arc::new(Fixed {
+                ip: ip.parse().unwrap(),
+                source,
+                asked: Default::default(),
+            })
+        }
+    }
+
+    impl gosub_dns::Resolver for Fixed {
+        fn resolve(&self, name: &gosub_dns::Name, _purpose: gosub_dns::Purpose) -> gosub_dns::Resolving {
+            self.asked.lock().push(name.to_string());
+            let answer = gosub_dns::Answer {
+                addrs: vec![self.ip],
+                valid_until: None,
+                source: self.source,
+                cached: false,
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn policy(inner: &Arc<Fixed>, reach: AddressSpace) -> ReachPolicy {
+        ReachPolicy {
+            inner: inner.clone(),
+            reach,
+        }
+    }
+
     #[tokio::test]
     async fn loopback_names_are_strictly_refused() {
+        let inner: Arc<dyn gosub_dns::Resolver> = Arc::new(gosub_dns::System);
         for reach in [AddressSpace::Public, AddressSpace::Local] {
-            let err = StrictResolver { reach }
-                .resolve("localhost")
-                .await
-                .expect_err("loopback must be refused");
+            let err = ReachPolicy {
+                inner: inner.clone(),
+                reach,
+            }
+            .resolve("localhost")
+            .await
+            .expect_err("loopback must be refused");
             assert!(err.to_string().contains("private network policy"), "{err}");
         }
-        let served = StrictResolver {
+        let served = ReachPolicy {
+            inner,
             reach: AddressSpace::Loopback,
         }
         .resolve("localhost")
         .await;
         assert!(served.is_ok(), "a loopback document reaches loopback: {served:?}");
+    }
+
+    /// The policy judges the answer, not where it came from: an override, the upstream and
+    /// the fallback to the system resolver are refused alike.
+    #[tokio::test]
+    async fn every_source_is_judged_alike() {
+        use gosub_dns::Source;
+        for source in [Source::Override, Source::Doh, Source::Nameserver, Source::System] {
+            let inner = Fixed::new("127.0.0.1", source);
+            for reach in [AddressSpace::Public, AddressSpace::Local] {
+                let err = policy(&inner, reach).resolve("a.test").await.unwrap_err();
+                assert!(err.to_string().contains("private network policy"), "{source:?}: {err}");
+            }
+            let addrs = policy(&inner, AddressSpace::Loopback).resolve("a.test").await.unwrap();
+            assert_eq!(addrs, [SocketAddr::new(ip("127.0.0.1"), 0)], "{source:?}");
+            assert_eq!(inner.asked.lock().len(), 3, "{source:?}");
+        }
+    }
+
+    /// gosub-sonar asks about IP literals and the `localhost` addresses as a policy question.
+    /// They are answered without the resolver, in every spelling.
+    #[tokio::test]
+    async fn a_literal_is_judged_without_the_resolver() {
+        let inner = Fixed::new("93.184.216.34", gosub_dns::Source::System);
+        for host in ["127.0.0.1", "::1", "2130706433", "127.1", "10.0.0.5"] {
+            let err = policy(&inner, AddressSpace::Public).resolve(host).await.unwrap_err();
+            assert!(err.to_string().contains("private network policy"), "{host}: {err}");
+        }
+        let addrs = policy(&inner, AddressSpace::Public)
+            .resolve("93.184.216.34")
+            .await
+            .unwrap();
+        assert_eq!(addrs, [SocketAddr::new(ip("93.184.216.34"), 0)]);
+        assert!(inner.asked.lock().is_empty(), "{:?}", inner.asked.lock());
+    }
+
+    /// A refusal names the address and its range; a name that does not resolve says so.
+    #[tokio::test]
+    async fn a_refusal_says_why() {
+        let inner = Fixed::new("10.0.0.5", gosub_dns::Source::System);
+        let refused = policy(&inner, AddressSpace::Public)
+            .lookup("A.Test.", gosub_dns::Purpose::Page)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Beyond {
+                ip: ip("10.0.0.5"),
+                category: "private (10/8, 172.16/12, 192.168/16)"
+            }
+        );
+        let err = policy(&inner, AddressSpace::Public)
+            .resolve("b\u{fc}cher.test")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not resolve"), "{err}");
+        assert_eq!(*inner.asked.lock(), ["a.test"]);
     }
 }
