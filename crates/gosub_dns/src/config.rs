@@ -148,8 +148,12 @@ mod tests {
         let config = settings.config();
         assert!(config.errors().is_empty(), "{:?}", config.errors());
         assert_eq!(*settings.read.lock(), ["dns.mode"]);
-        let answer = lookup(&*build(&config), "localhost", Purpose::Page).await.unwrap();
-        assert_eq!(answer.source, Source::Localhost);
+        // Asked past `lookup`, which answers `localhost` without a resolver.
+        let Ok(crate::Host::Name(name)) = crate::Host::parse("localhost") else {
+            panic!("localhost is a name");
+        };
+        let answer = build(&config).resolve(&name, Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, Source::System);
     }
 
     /// A mode this engine does not have, as a newer one could have stored, or a store edited
