@@ -12,11 +12,13 @@
 //! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
 mod config;
+mod hickory;
 mod host;
 mod overrides;
 mod system;
 
 pub use config::{build, DnsConfig, Mode, SettingError};
+pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::{OverrideTable, Overrides};
 pub use system::System;

@@ -1,8 +1,18 @@
 //! What the resolver is built from: plain data read from the `dns.*` settings, the same on
 //! both sides of the network process link.
 
-use crate::{Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, System};
+use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, System};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Read by the broker, never by the network process: its sandbox may not be able to.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// The hosts file goes to the network process in the same message as the override table,
+/// capped at 16 MiB. Blocklist hosts files run to a few MiB. A full hosts file next to a
+/// table of very long names can still go over.
+const MAX_HOSTS_LEN: usize = 8 * 1024 * 1024;
 
 /// How names are looked up, and what is wrong with the settings it was read from. Plain
 /// data, so the network process gets the same one: it has no settings store, and a resolver
@@ -14,8 +24,10 @@ pub struct DnsConfig {
     pub mode: Mode,
     /// Checked before the upstream, in every mode. Empty when `dns.local.enabled` is off.
     pub overrides: OverrideTable,
+    /// What `nameservers` mode uses; the default in `system` mode.
+    pub(crate) remote: Remote,
     errors: Vec<SettingError>,
-    /// Table entries that were skipped.
+    /// What was left out: table entries, a hosts file that could not be read or is too big.
     warnings: Vec<SettingError>,
 }
 
@@ -26,6 +38,31 @@ pub enum Mode {
     /// The operating system's resolver ([`System`]).
     #[default]
     System,
+    /// The user's nameservers, or those of `/etc/resolv.conf`, asked directly ([`Hickory`]).
+    Nameservers,
+}
+
+/// The `dns.remote.*` settings, and the system files they need, read by the broker.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Remote {
+    /// Never empty once read: an empty setting means the servers of `/etc/resolv.conf`.
+    pub(crate) nameservers: Vec<SocketAddr>,
+    /// The contents of the hosts file; `None` when it is not used.
+    pub(crate) hosts: Option<Vec<u8>>,
+    pub(crate) timeout: Duration,
+    /// Tries after the first.
+    pub(crate) retries: usize,
+}
+
+impl Default for Remote {
+    fn default() -> Remote {
+        Remote {
+            nameservers: Vec::new(),
+            hosts: None,
+            timeout: Duration::from_secs(2),
+            retries: 1,
+        }
+    }
 }
 
 /// A setting the configuration cannot be built from.
@@ -52,12 +89,25 @@ impl DnsConfig {
     /// Only the settings the mode uses are read and checked: a half-typed value for another
     /// mode must not make this one fail.
     pub fn from_settings(get: impl Fn(&str) -> String) -> DnsConfig {
+        DnsConfig::from_settings_and_files(get, |path| std::fs::read(path))
+    }
+
+    /// [`DnsConfig::from_settings`], with `read` in place of reading `/etc/resolv.conf` and
+    /// the hosts file from disk.
+    pub fn from_settings_and_files(
+        get: impl Fn(&str) -> String,
+        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> DnsConfig {
         let mut config = DnsConfig::default();
         // An unset key gives the schema's default, so the store never hands out "" for one;
         // anything but a known mode is a value this engine cannot honour, from a newer one or
         // typed into the store by hand.
         match get("dns.mode").as_str() {
             "system" => config.mode = Mode::System,
+            "nameservers" => {
+                config.mode = Mode::Nameservers;
+                config.remote = config.read_remote(&get, &read);
+            }
             other => config.errors.push(SettingError {
                 setting: "dns.mode".to_string(),
                 problem: format!("'{other}' is not a mode this engine has"),
@@ -66,9 +116,113 @@ impl DnsConfig {
         if get("dns.local.enabled") == "true" {
             let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
             config.overrides = table;
-            config.warnings = warnings;
+            config.warnings.extend(warnings);
         }
         config
+    }
+
+    fn read_remote(
+        &mut self,
+        get: &impl Fn(&str) -> String,
+        read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Remote {
+        let mut remote = Remote::default();
+        let mut skipped = Vec::new();
+        let mut error = |setting: &str, problem: String| {
+            self.errors.push(SettingError {
+                setting: setting.to_string(),
+                problem,
+            })
+        };
+        let list = get("dns.remote.nameservers");
+        let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+        for entry in &entries {
+            match parse_nameserver(entry) {
+                Some(addr) => remote.nameservers.push(addr),
+                None if matches!(entry.parse(), Ok(SocketAddr::V6(v6)) if v6.scope_id() != 0) => error(
+                    "dns.remote.nameservers",
+                    format!("'{entry}' has a scope, which a nameserver address cannot keep"),
+                ),
+                None => error(
+                    "dns.remote.nameservers",
+                    format!("'{entry}' is not an IP address with an optional port"),
+                ),
+            }
+        }
+        if entries.is_empty() {
+            match read(Path::new(RESOLV_CONF)) {
+                Err(e) => error(
+                    "dns.remote.nameservers",
+                    format!("empty, and {RESOLV_CONF} could not be read: {e}"),
+                ),
+                Ok(contents) => {
+                    let (parsed, _) = resolv_conf::Config::parse_with_errors(&contents);
+                    for ip in parsed.nameservers {
+                        match ip {
+                            // Unreachable without its zone, and a nameserver is an IpAddr.
+                            resolv_conf::ScopedIp::V6(ip, Some(zone)) => skipped.push(format!("{ip}%{zone}")),
+                            ip => remote.nameservers.push(SocketAddr::new(IpAddr::from(ip), 53)),
+                        }
+                    }
+                    if remote.nameservers.is_empty() {
+                        error(
+                            "dns.remote.nameservers",
+                            format!("empty, and {RESOLV_CONF} names no nameserver"),
+                        );
+                    }
+                }
+            }
+        }
+        // The schema's ranges: a value typed into the store by hand can be anything, and a
+        // huge timeout overflows hickory's deadline.
+        match get("dns.remote.timeout").parse::<u64>() {
+            Ok(secs @ 1..=60) => remote.timeout = Duration::from_secs(secs),
+            _ => error(
+                "dns.remote.timeout",
+                format!(
+                    "'{}' is not a whole number of seconds from 1 to 60",
+                    get("dns.remote.timeout")
+                ),
+            ),
+        }
+        match get("dns.remote.retries").parse::<usize>() {
+            Ok(retries @ 0..=10) => remote.retries = retries,
+            _ => error(
+                "dns.remote.retries",
+                format!("'{}' is not a number from 0 to 10", get("dns.remote.retries")),
+            ),
+        }
+        for entry in skipped {
+            self.warnings.push(SettingError {
+                setting: "dns.remote.nameservers".to_string(),
+                problem: format!("{RESOLV_CONF} names {entry}, a scoped address that cannot be used, so it is skipped"),
+            });
+        }
+        let hosts = hosts_path();
+        if get("dns.remote.use_hosts_file") == "true" {
+            match read(Path::new(&hosts)) {
+                Ok(mut contents) => {
+                    if contents.len() > MAX_HOSTS_LEN {
+                        // Up to the last whole line that fits.
+                        let end = contents[..MAX_HOSTS_LEN]
+                            .iter()
+                            .rposition(|&b| b == b'\n')
+                            .map_or(0, |i| i + 1);
+                        contents.truncate(end);
+                        self.warnings.push(SettingError {
+                            setting: "dns.remote.use_hosts_file".to_string(),
+                            problem: format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
+                        });
+                    }
+                    remote.hosts = Some(contents);
+                }
+                Err(e) => self.warnings.push(SettingError {
+                    setting: "dns.remote.use_hosts_file".to_string(),
+                    problem: format!("{hosts} could not be read, so it is not used: {e}"),
+                }),
+            }
+        }
+        remote
     }
 
     /// What is wrong with the settings; empty when the configuration can be built.
@@ -76,9 +230,22 @@ impl DnsConfig {
         &self.errors
     }
 
-    /// Table entries that were skipped, and why.
+    /// What was left out, and why: table entries, or (part of) the hosts file.
     pub fn warnings(&self) -> &[SettingError] {
         &self.warnings
+    }
+}
+
+/// The hosts file, where hickory and the system look for it.
+fn hosts_path() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!(r"{root}\System32\drivers\etc\hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        "/etc/hosts".to_string()
     }
 }
 
@@ -103,6 +270,13 @@ fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
     if config.errors.is_empty() {
         return match config.mode {
             Mode::System => Arc::new(System),
+            Mode::Nameservers => match Hickory::new(&config.remote) {
+                Ok(hickory) => Arc::new(hickory),
+                Err(reason) => {
+                    log::error!("dns: the nameservers cannot be used, names will not resolve: {reason}");
+                    Arc::new(Misconfigured(reason))
+                }
+            },
         };
     }
     let reason = config
@@ -114,6 +288,18 @@ fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
     // Here, where the resolver is built, so once and not for every name.
     log::error!("dns: the settings cannot be used, names will not resolve: {reason}");
     Arc::new(Misconfigured(reason))
+}
+
+/// `1.2.3.4`, `1.2.3.4:5353`, `::1` or `[::1]:5353`; port 53 when none is given. Not port 0,
+/// and no scope (`[fe80::1%3]:53`): a nameserver is an IP address, so the scope would be lost.
+fn parse_nameserver(entry: &str) -> Option<SocketAddr> {
+    if let Ok(ip) = entry.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 53));
+    }
+    entry.parse::<SocketAddr>().ok().filter(|addr| {
+        let scoped = matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0);
+        addr.port() != 0 && !scoped
+    })
 }
 
 /// Refuses every name: the settings it was to be built from are wrong.
@@ -148,6 +334,10 @@ mod tests {
                 ("dns.mode", "system"),
                 ("dns.local.enabled", "true"),
                 ("dns.local.table", ""),
+                ("dns.remote.nameservers", ""),
+                ("dns.remote.timeout", "2"),
+                ("dns.remote.retries", "1"),
+                ("dns.remote.use_hosts_file", "true"),
             ]);
             all.extend(values.iter().copied());
             Settings {
@@ -162,6 +352,274 @@ mod tests {
                 self.values.get(key).copied().unwrap_or_default().to_string()
             })
         }
+
+        /// [`Settings::config`] with these files in place of the real ones; a file not given
+        /// cannot be read. Records the paths read.
+        fn config_with(&self, files: &[(&str, &str)], opened: &Mutex<Vec<String>>) -> DnsConfig {
+            DnsConfig::from_settings_and_files(
+                |key| self.values.get(key).copied().unwrap_or_default().to_string(),
+                |path| {
+                    let path = path.to_string_lossy().into_owned();
+                    opened.lock().push(path.clone());
+                    files
+                        .iter()
+                        .find(|(name, _)| *name == path)
+                        .map(|(_, contents)| contents.as_bytes().to_vec())
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                },
+            )
+        }
+    }
+
+    fn errors(config: &DnsConfig) -> Vec<String> {
+        config.errors().iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn nameservers_are_addresses_with_an_optional_port() {
+        let settings = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            (
+                "dns.remote.nameservers",
+                "192.0.2.1, 192.0.2.2:5353,::1,[2001:db8::1]:5353",
+            ),
+            ("dns.remote.use_hosts_file", "false"),
+        ]);
+        let opened = Mutex::default();
+        let config = settings.config_with(&[], &opened);
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(config.mode, Mode::Nameservers);
+        let want: Vec<SocketAddr> = ["192.0.2.1:53", "192.0.2.2:5353", "[::1]:53", "[2001:db8::1]:5353"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert_eq!(config.remote.nameservers, want);
+        assert_eq!(config.remote.timeout, Duration::from_secs(2));
+        assert_eq!(config.remote.retries, 1);
+        assert!(opened.lock().is_empty(), "{:?}", opened.lock());
+    }
+
+    #[test]
+    fn a_nameserver_that_is_no_address_is_named() {
+        for entry in [
+            "dns.example",
+            "192.0.2.1:dns",
+            "[::1]",
+            "192.0.2.1:99999",
+            "192.0.2.1:0",
+        ] {
+            let settings = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", entry)]);
+            let config = settings.config_with(&[], &Mutex::default());
+            assert_eq!(
+                errors(&config),
+                [format!(
+                    "dns.remote.nameservers: '{entry}' is not an IP address with an optional port"
+                )],
+                "{entry}"
+            );
+            let err = futures_util::FutureExt::now_or_never(lookup(&*build(&config), "a.test", Purpose::Page));
+            assert!(
+                matches!(err, Some(Err(ResolveError::Misconfigured(_)))),
+                "{entry}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nameserver_with_a_scope_is_named() {
+        let settings = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "[fe80::1%3]:53"),
+        ]);
+        let config = settings.config_with(&[], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            ["dns.remote.nameservers: '[fe80::1%3]:53' has a scope, which a nameserver address cannot keep"]
+        );
+    }
+
+    /// An empty list means the servers of /etc/resolv.conf, as the broker read it.
+    #[test]
+    fn an_empty_list_takes_the_servers_of_resolv_conf() {
+        let settings = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.use_hosts_file", "false")]);
+        let resolv = "# generated\nsearch corp.test\nnameserver 192.0.2.53\nnameserver fe80::1%eth0\nnameserver 2001:db8::53\noptions ndots:2\n";
+        let opened = Mutex::default();
+        let config = settings.config_with(&[(RESOLV_CONF, resolv)], &opened);
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        let want: Vec<SocketAddr> = ["192.0.2.53:53", "[2001:db8::53]:53"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert_eq!(config.remote.nameservers, want);
+        assert_eq!(*opened.lock(), [RESOLV_CONF]);
+        // The scoped one is skipped, and said so.
+        let warnings: Vec<String> = config.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            [format!(
+                "dns.remote.nameservers: {RESOLV_CONF} names fe80::1%eth0, a scoped address that cannot be used, so it is skipped"
+            )]
+        );
+
+        // Only scoped ones: none left.
+        let config = settings.config_with(&[(RESOLV_CONF, "nameserver fe80::1%eth0\n")], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [format!(
+                "dns.remote.nameservers: empty, and {RESOLV_CONF} names no nameserver"
+            )]
+        );
+    }
+
+    #[test]
+    fn an_empty_list_without_resolv_conf_servers_is_an_error() {
+        let settings = Settings::new(&[("dns.mode", "nameservers")]);
+        let config = settings.config_with(&[], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [format!(
+                "dns.remote.nameservers: empty, and {RESOLV_CONF} could not be read: permission denied"
+            )]
+        );
+        let config = settings.config_with(&[(RESOLV_CONF, "search corp.test\n")], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [format!(
+                "dns.remote.nameservers: empty, and {RESOLV_CONF} names no nameserver"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_hosts_file_is_read_only_when_it_is_used() {
+        let hosts = hosts_path();
+        let opened = Mutex::default();
+        let on = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")])
+            .config_with(&[(hosts.as_str(), "192.0.2.9 h.test\n")], &opened);
+        assert_eq!(on.remote.hosts.as_deref(), Some(&b"192.0.2.9 h.test\n"[..]));
+        assert_eq!(*opened.lock(), std::slice::from_ref(&hosts));
+
+        let opened = Mutex::default();
+        let off = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.use_hosts_file", "false"),
+        ])
+        .config_with(&[(hosts.as_str(), "192.0.2.9 h.test\n")], &opened);
+        assert_eq!(off.remote.hosts, None);
+        assert!(opened.lock().is_empty());
+
+        // Unreadable: a warning, and the nameservers still work.
+        let unreadable = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")])
+            .config_with(&[], &Mutex::default());
+        assert!(unreadable.errors().is_empty());
+        assert_eq!(unreadable.remote.hosts, None);
+        let warnings: Vec<String> = unreadable.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            [format!(
+                "dns.remote.use_hosts_file: {hosts} could not be read, so it is not used: permission denied"
+            )]
+        );
+    }
+
+    /// Over the limit only the first whole lines go to the network process.
+    #[test]
+    fn a_hosts_file_over_the_limit_is_cut_at_a_line() {
+        let hosts = hosts_path();
+        let line = "192.0.2.9 h.test\n";
+        let big = line.repeat(MAX_HOSTS_LEN / line.len() + 10);
+        let config = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")])
+            .config_with(&[(hosts.as_str(), big.as_str())], &Mutex::default());
+        let kept_hosts = config.remote.hosts.as_deref().unwrap();
+        let kept = MAX_HOSTS_LEN / line.len() * line.len();
+        assert_eq!(kept_hosts.len(), kept);
+        assert!(kept_hosts.ends_with(b"\n"));
+        let warnings: Vec<String> = config.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            [format!(
+                "dns.remote.use_hosts_file: {hosts} is over 8 MiB; only its first {kept} bytes are used"
+            )]
+        );
+
+        // At the limit it is all kept.
+        let exact = "#".repeat(MAX_HOSTS_LEN);
+        let config = Settings::new(&[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")])
+            .config_with(&[(hosts.as_str(), exact.as_str())], &Mutex::default());
+        assert_eq!(config.remote.hosts.as_deref().map(<[u8]>::len), Some(MAX_HOSTS_LEN));
+        assert!(config.warnings().is_empty());
+    }
+
+    #[test]
+    fn a_timeout_or_retry_count_that_is_no_number_is_named() {
+        let hosts = hosts_path();
+        let config = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.timeout", "0"),
+            ("dns.remote.retries", "many"),
+            ("dns.remote.use_hosts_file", "false"),
+        ])
+        .config_with(&[], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [
+                "dns.remote.timeout: '0' is not a whole number of seconds from 1 to 60",
+                "dns.remote.retries: 'many' is not a number from 0 to 10"
+            ]
+        );
+        // Above the range too: a huge timeout would overflow hickory's deadline.
+        let config = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.timeout", "18446744073709551615"),
+            ("dns.remote.retries", "11"),
+            ("dns.remote.use_hosts_file", "false"),
+        ])
+        .config_with(&[], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [
+                "dns.remote.timeout: '18446744073709551615' is not a whole number of seconds from 1 to 60",
+                "dns.remote.retries: '11' is not a number from 0 to 10"
+            ]
+        );
+        let config = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.timeout", "9"),
+            ("dns.remote.retries", "0"),
+        ])
+        .config_with(&[(hosts.as_str(), "")], &Mutex::default());
+        assert_eq!(config.remote.timeout, Duration::from_secs(9));
+        assert_eq!(config.remote.retries, 0);
+    }
+
+    /// `system` mode reads no file and none of the remote settings, so junk there is harmless.
+    #[test]
+    fn system_mode_reads_no_remote_setting_and_no_file() {
+        let settings = Settings::new(&[("dns.remote.nameservers", "junk"), ("dns.remote.timeout", "junk")]);
+        let opened = Mutex::default();
+        let config = settings.config_with(&[], &opened);
+        assert!(config.errors().is_empty());
+        assert!(opened.lock().is_empty());
+        assert_eq!(config, DnsConfig::default());
+    }
+
+    /// The overrides answer before the nameservers.
+    #[tokio::test]
+    async fn the_overrides_answer_before_the_nameservers() {
+        let config = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            // Nothing listens there: the lookup would fail if it were asked.
+            ("dns.remote.nameservers", "127.0.0.1:9"),
+            ("dns.remote.use_hosts_file", "false"),
+            ("dns.local.table", "a.test=192.0.2.7"),
+        ])
+        .config_with(&[], &Mutex::default());
+        let answer = lookup(&*build(&config), "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, Source::Override);
     }
 
     #[test]

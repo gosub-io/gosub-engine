@@ -8,10 +8,13 @@ description = "Gosub name resolution: where a host name points, behind a Resolve
 
 [dependencies]
 cow-utils = { workspace = true }
+futures-util = { workspace = true }
+hickory-resolver = { workspace = true }
 idna = { workspace = true }
 log = { workspace = true }
+resolv-conf = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "rt"] }
 
 [dev-dependencies]
 parking_lot = { workspace = true }

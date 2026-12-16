@@ -430,6 +430,35 @@ fn the_network_process_survives_hostname_resolution() {
     );
 }
 
+fn expect_nameservers(variant: &str) {
+    let out = run_with_backend("nameservers", variant);
+    assert!(
+        out.status.success(),
+        "nameservers scenario ({variant}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The sandboxed network process asks a nameserver itself, over UDP.
+#[test]
+fn the_network_process_asks_a_nameserver_over_udp() {
+    expect_nameservers("udp");
+}
+
+/// A truncated answer is asked again over TCP, from inside the sandbox.
+#[test]
+fn the_network_process_asks_a_nameserver_over_tcp_after_a_truncated_answer() {
+    expect_nameservers("tcp");
+}
+
+/// The hosts file comes from the broker: the child answers from contents it could not have
+/// read itself, and the nameserver is not asked.
+#[test]
+fn the_network_process_answers_from_the_hosts_file_the_broker_sent() {
+    expect_nameservers("hosts");
+}
+
 /// A *spawned* child must run under the restricted token, not fall back to
 /// the inherited one: `gosub_sandbox::spawn` reports the fallback on stderr,
 /// which the harness (spawning the network process) inherits.

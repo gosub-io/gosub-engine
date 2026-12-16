@@ -451,6 +451,56 @@ mod dns_resolver_tests {
             assert!(!addrs.is_empty(), "resolver returned no addresses for {host}");
         }
     }
+
+    /// A nameserver that never answers, at the default settings: the lookup gives up before
+    /// sonar's connect timeout, so the error says DNS, not connect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_nameserver_is_a_dns_timeout_not_a_connect_timeout() {
+        use gosub_config::settings::Setting;
+        use gosub_sonar::Fetcher;
+
+        // Bound and never read: queries go nowhere.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = default_config();
+        cfg.set("dns.mode", Setting::String("nameservers".into())).unwrap();
+        let server = silent.local_addr().unwrap().to_string();
+        cfg.set("dns.remote.nameservers", Setting::Map(vec![server])).unwrap();
+        cfg.set("dns.remote.use_hosts_file", Setting::Bool(false)).unwrap();
+        let settings = FetcherSettings::from_config(&cfg);
+        assert!(settings.dns.errors().is_empty(), "{:?}", settings.dns.errors());
+
+        let dns = gosub_dns::build(&settings.dns);
+        // Without sonar's retries, which would ask again after the first lookup fails.
+        let config = FetcherConfig {
+            proxy: gosub_sonar::ProxyConfig::Disabled,
+            retry: None,
+            ..settings.fetcher_config()
+        };
+        let fetcher = Arc::new(
+            Fetcher::new(
+                reach_config(&config, AddressSpace::Loopback, &dns),
+                Arc::new(gosub_sonar::NullContext),
+            )
+            .unwrap(),
+        );
+        tokio::spawn(fetcher.clone().run(tokio_util::sync::CancellationToken::new()));
+        let url = url::Url::parse("http://silent.test/").unwrap();
+        let started = std::time::Instant::now();
+        let result = fetcher
+            .fetch(crate::net::types::FetchRequest::builder(http::Method::GET, url).build())
+            .await;
+        let crate::net::types::FetchResult::Error(error) = result else {
+            panic!("{result:?}");
+        };
+        let error = error.to_string();
+        assert!(error.contains("the lookup timed out"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(silent);
+    }
 }
 
 #[cfg(test)]

@@ -176,6 +176,7 @@ fn main() {
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        "nameservers" => nameservers(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
         "decode-many" => decode_many(),
@@ -391,6 +392,199 @@ fn resolve() -> i32 {
             1
         }
     }
+}
+
+/// A DNS server on loopback, UDP and TCP on one port, answering `dns.test` with 127.0.0.1
+/// and every other name with NXDOMAIN. With `truncate_udp` an answer over UDP is truncated and
+/// empty, so the client has to ask again over TCP. Records the names asked, with "udp" or "tcp".
+fn dns_server(truncate_udp: bool) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    // UDP and TCP on the same free port: try again when the TCP one is taken.
+    let (udp, tcp) = loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        if let Ok(tcp) = TcpListener::bind(udp.local_addr()?) {
+            break (udp, tcp);
+        }
+    };
+    let port = udp.local_addr()?.port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((len, from)) = udp.recv_from(&mut buf) {
+            if let Some(reply) = dns_reply(&buf[..len], truncate_udp, "udp", &seen) {
+                let _ = udp.send_to(&reply, from);
+            }
+        }
+    });
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in tcp.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || loop {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                if stream.read_exact(&mut query).is_err() {
+                    return;
+                }
+                let Some(reply) = dns_reply(&query, false, "tcp", &seen) else {
+                    return;
+                };
+                let Ok(len) = u16::try_from(reply.len()) else {
+                    return;
+                };
+                if stream.write_all(&len.to_be_bytes()).is_err() || stream.write_all(&reply).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    Ok((port, asked))
+}
+
+/// The answer to one DNS query, built by hand: the header, the question copied, and an A
+/// record for `dns.test`.
+fn dns_reply(
+    query: &[u8],
+    truncate: bool,
+    transport: &str,
+    asked: &parking_lot::Mutex<Vec<String>>,
+) -> Option<Vec<u8>> {
+    // The question: labels up to the root, then type and class.
+    let mut at = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).into_owned());
+        at += len;
+    }
+    let kind = u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]);
+    let question = query.get(12..at + 4)?;
+    let name = labels.join(".");
+    asked.lock().push(format!("{name} {transport}"));
+
+    let known = name == "dns.test";
+    let answer = known && kind == 1 && !truncate;
+    let mut reply = Vec::new();
+    reply.extend_from_slice(query.get(0..2)?); // id
+    let mut flags: u16 = 0x8180; // a response, recursion desired and available
+    if truncate {
+        flags |= 0x0200;
+    }
+    if !known {
+        flags |= 3; // NXDOMAIN
+    }
+    reply.extend_from_slice(&flags.to_be_bytes());
+    reply.extend_from_slice(&[0, 1, 0, u8::from(answer), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if answer {
+        // The name as a pointer to the question, A, IN, a TTL of 60, four bytes of address.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    }
+    Some(reply)
+}
+
+/// `nameservers` mode inside the sandboxed network process: the child asks a nameserver
+/// itself, over UDP (`udp`) or over TCP after a truncated answer (`tcp`), and answers from the
+/// hosts file the broker read (`hosts`). The hosts file is one the child cannot open: it only
+/// has the contents in its settings.
+fn nameservers() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let (host, truncate, hosts_file) = match variant.as_str() {
+        "udp" => ("dns.test", false, false),
+        "tcp" => ("dns.test", true, false),
+        "hosts" => ("hosts.test", false, true),
+        other => {
+            eprintln!("unknown variant {other:?}; one of udp, tcp, hosts");
+            return 2;
+        }
+    };
+    let Ok((dns_port, asked)) = dns_server(truncate) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let nameserver = format!("127.0.0.1:{dns_port}");
+    let dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "nameservers",
+                "dns.remote.nameservers" => nameserver.as_str(),
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" if hosts_file => "true",
+                _ => "",
+            }
+            .to_string()
+        },
+        // No real file is read: only what the broker gives the child. With nameservers given
+        // the hosts file is the only file asked for, at whatever path the platform has.
+        |_| Ok(b"127.0.0.1 hosts.test\n".to_vec()),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://{host}:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    let asked = asked.lock().clone();
+    println!("the DNS server was asked: {asked:?}");
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {}
+        other => {
+            eprintln!("{host} did not load through the network process: {other:?}");
+            return 1;
+        }
+    }
+    let ok = match variant.as_str() {
+        "udp" => asked.iter().any(|a| a == "dns.test udp") && !asked.iter().any(|a| a.ends_with(" tcp")),
+        "tcp" => asked.iter().any(|a| a == "dns.test tcp"),
+        _ => asked.is_empty(),
+    };
+    if !ok {
+        eprintln!("the DNS server was not asked as expected for {variant}");
+        return 1;
+    }
+    println!("{host} resolved in the network process ({variant})");
+    0
 }
 
 /// A 2x2 RGBA PNG: red, green, blue, white.
