@@ -86,6 +86,9 @@ pub trait DomTree {
     fn replace_all_with_text(&mut self, parent: NodeId, data: DomString);
     /// "Replace all" (DOM 4.2.3) with `nodes`: new nodes from [`DomTree::parse_fragment`].
     fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]);
+    /// `replaceChildren` (DOM 4.2.6): `node`, or a fragment's children, in place of
+    /// `parent`'s children, once "ensure pre-insert validity" passed.
+    fn replace_children(&mut self, parent: NodeId, node: NodeId) -> Result<(), MutationError>;
     /// The HTML fragment parsing algorithm (HTML 13.4) on `markup` with `context` as the
     /// context element, or a `body` element when `None`: the top-level nodes, not in the tree.
     fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId>;
@@ -467,6 +470,13 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
             self.is_style(parent) || self.holds_style(parent) || nodes.iter().any(|&node| self.holds_style(node));
         mutation::replace_all::<C>(self, parent, nodes);
         styles_changed(self, styled);
+    }
+
+    fn replace_children(&mut self, parent: NodeId, node: NodeId) -> Result<(), MutationError> {
+        let styled = self.is_style(parent) || self.holds_style(parent) || self.holds_style(node);
+        let replaced = mutation::replace_children::<C>(self, parent, node);
+        styles_changed(self, styled);
+        replaced
     }
 
     fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {

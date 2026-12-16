@@ -7,6 +7,7 @@ use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
+use crate::child_node;
 use crate::event::{fire_mouse, MouseInit};
 use crate::node::{remove_node, tag_name, Node, NodeData};
 use crate::parent_node;
@@ -21,6 +22,33 @@ impl Element {
     #[operation]
     fn remove<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         remove_node::<R>(s, this.id())
+    }
+
+    #[operation]
+    fn before<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::before::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn after<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::after::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn replace_with<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_with::<R>(s, this.id(), nodes)
     }
 
     #[attribute(readonly, name = "namespaceURI")]
@@ -183,6 +211,33 @@ impl Element {
     #[attribute(readonly)]
     fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
         realm::children::<R>(s, this)
+    }
+
+    #[operation]
+    fn prepend<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::prepend::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn append<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::append::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn replace_children<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_children::<R>(s, this.id(), nodes)
     }
 
     #[operation]
@@ -367,6 +422,44 @@ impl Element {
             }
             Ok(())
         })
+    }
+
+    /// Inserts `element` before this element, as its first or last child, or after it (DOM
+    /// 4.9). `null` when the place needs a parent and there is none.
+    #[operation]
+    fn insert_adjacent_element<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        position: DomString,
+        element: R::Object<'s>,
+    ) -> JsResult<Option<R::Object<'s>>> {
+        let Some(node) = s.unwrap::<Element>(element).map(|data| data.id()) else {
+            return Err(s.throw_error(
+                ErrorKind::TypeError,
+                "Element.insertAdjacentElement: the element is not an Element",
+            ));
+        };
+        let position = child_node::adjacent_position::<R>(s, &position)?;
+        let inserted = child_node::insert_adjacent::<R>(s, this.id(), position, node)?;
+        wrap_opt::<R>(s, inserted)
+    }
+
+    /// Inserts a new text node with `data` where `insertAdjacentElement` would (DOM 4.9).
+    #[operation]
+    fn insert_adjacent_text<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        position: DomString,
+        data: DomString,
+    ) -> JsResult<()> {
+        let id = this.id();
+        let position = child_node::adjacent_position::<R>(s, &position)?;
+        realm::held::<R>(s, id)?;
+        let text = write::<R, _>(s, |doc| {
+            let document = doc.owner_document(id);
+            doc.create_text(document, data)
+        })?;
+        child_node::insert_adjacent::<R>(s, id, position, text).map(|_| ())
     }
 }
 

@@ -61,8 +61,18 @@ PASS dom/events/Event-dispatch-click.html :: disabled checkbox should fire oncli
 PASS dom/events/Event-dispatch-click.html :: disabled radio should fire onclick
 PASS dom/events/Event-dispatch-click.html :: disabled checkbox should get legacy-canceled-activation behavior 2
 PASS dom/events/Event-dispatch-click.html :: disabled radio should get legacy-canceled-activation behavior 2
+PASS dom/events/Event-dispatch-click.html :: disabling checkbox in onclick listener shouldn't suppress oninput
+PASS dom/events/Event-dispatch-click.html :: disabling checkbox in onclick listener shouldn't suppress onchange
+PASS dom/events/Event-dispatch-click.html :: disabling radio in onclick listener shouldn't suppress oninput
+PASS dom/events/Event-dispatch-click.html :: disabling radio in onclick listener shouldn't suppress onchange
 PASS dom/events/Event-dispatch-click.html :: disconnected form should not submit
+PASS dom/events/Event-dispatch-click.html :: disabled submit button should not activate
+PASS dom/events/Event-dispatch-click.html :: submit button that morphed from checkbox should not activate
 FILE dom/events/Event-dispatch-click.tentative.html
+PASS dom/events/Event-dispatch-click.tentative.html :: disabled checkbox should not be checked from label click
+PASS dom/events/Event-dispatch-click.tentative.html :: disabled radio should not be checked from label click
+PASS dom/events/Event-dispatch-click.tentative.html :: disabled checkbox should not be checked from label click by dispatchEvent
+PASS dom/events/Event-dispatch-click.tentative.html :: disabled radio should not be checked from label click by dispatchEvent
 PASS dom/events/Event-dispatch-click.tentative.html :: checkbox morphed into another type should not mutate checked state
 PASS dom/events/Event-dispatch-click.tentative.html :: radio morphed into another type should not steal the existing checked state
 FILE dom/events/Event-dispatch-detached-click.html
@@ -233,6 +243,7 @@ PASS dom/events/EventTarget-dispatchEvent.html :: Capturing event listeners shou
 FILE dom/events/EventTarget-dispatchEvent-returnvalue.html
 FILE dom/events/EventTarget-this-of-listener.html
 FILE dom/events/Event-timestamp-cross-realm-getter.html
+HARNESS dom/events/Event-timestamp-cross-realm-getter.html
 FILE dom/events/Event-timestamp-high-resolution.html
 FILE dom/events/Event-timestamp-high-resolution.https.html
 FILE dom/events/Event-timestamp-safe-resolution.html
@@ -251,6 +262,7 @@ PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.prototype.initKeyEve
 FILE dom/events/keypress-dispatch-crash.html
 HARNESS dom/events/keypress-dispatch-crash.html
 FILE dom/events/label-default-action.html
+PASS dom/events/label-default-action.html :: Label default action should not trigger when clicked button removes itself
 FILE dom/events/mouse-event-retarget.html
 FILE dom/events/no-focus-events-at-clicking-editable-content-in-link.html
 FILE dom/events/non-cancelable-when-passive/generic-events-stay-cancelable.html
@@ -343,7 +355,6 @@ PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: 
 PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchend event with interface Event is not cancelable
 PASS dom/events/non-cancelable-when-passive/synthetic-events-cancelable.html :: Synthetic touchcancel event with interface Event is not cancelable
 FILE dom/events/pointer-event-document-move.html
-HARNESS dom/events/pointer-event-document-move.html
 FILE dom/events/preventDefault-during-activation-behavior.html
 PASS dom/events/preventDefault-during-activation-behavior.html :: behavior of preventDefault during activation behavior
 FILE dom/events/remove-all-listeners.html
@@ -639,6 +650,7 @@ FILE html/dom/documents/dom-tree-accessors/nameditem-names.html
 HARNESS html/dom/documents/dom-tree-accessors/nameditem-names.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html
 PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.firstChild is not shadowed
+PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.isSameNode() is not shadowed
 FILE html/dom/documents/dom-tree-accessors/nameditem-tree-order.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-01.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-02.html
