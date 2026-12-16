@@ -8,6 +8,11 @@ use std::sync::Arc;
 
 const SETTING: &str = "dns.local.table";
 
+/// Entries after this many are left out. The table goes to the network process in one
+/// message, capped at 16 MiB; 100000 entries of normal names take 3 to 5 MiB. Very long names
+/// can still go over.
+const MAX_ENTRIES: usize = 100_000;
+
 /// What a table entry resolves to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
@@ -26,8 +31,8 @@ pub struct OverrideTable {
 }
 
 impl OverrideTable {
-    /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries are
-    /// skipped and reported as warnings.
+    /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries, and
+    /// entries after the first [`MAX_ENTRIES`], are skipped and reported as warnings.
     pub fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
         let mut warnings = Vec::new();
         let mut warn = |entry: &str, problem: &str| {
@@ -41,7 +46,8 @@ impl OverrideTable {
         let mut names: Vec<(Key, (bool, Vec<IpAddr>))> = Vec::new();
         let mut index: HashMap<Key, usize> = HashMap::new();
         let mut seen: HashSet<(usize, IpAddr)> = HashSet::new();
-        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let mut entries = text.split(',').map(str::trim).filter(|e| !e.is_empty());
+        for entry in entries.by_ref().take(MAX_ENTRIES) {
             let Some((name, addr)) = entry.split_once('=') else {
                 warn(entry, "not name=address");
                 continue;
@@ -78,6 +84,13 @@ impl OverrideTable {
                     }
                 }
             }
+        }
+        let skipped = entries.count();
+        if skipped > 0 {
+            warnings.push(SettingError {
+                setting: SETTING.to_string(),
+                problem: format!("only the first {MAX_ENTRIES} entries are used; {skipped} more are left out"),
+            });
         }
 
         let mut table = OverrideTable::default();
@@ -468,6 +481,26 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn entries_past_the_limit_are_left_out() {
+        let entries: Vec<String> = (0..MAX_ENTRIES + 2).map(|i| format!("n{i}.test=127.0.0.1")).collect();
+        let (table, warnings) = OverrideTable::parse(&entries.join(","));
+        assert_eq!(
+            warnings,
+            [SettingError {
+                setting: "dns.local.table".into(),
+                problem: format!("only the first {MAX_ENTRIES} entries are used; 2 more are left out"),
+            }]
+        );
+        let upstream = Arc::new(Upstream::default());
+        let dns = Overrides::new(table, upstream.clone());
+        let last = format!("n{}.test", MAX_ENTRIES - 1);
+        assert_eq!(ips(&lookup(&dns, &last, Purpose::Page).await.unwrap()), [LOCAL]);
+        let past = format!("n{MAX_ENTRIES}.test");
+        lookup(&dns, &past, Purpose::Page).await.unwrap();
+        assert_eq!(*upstream.asked.lock(), [past]);
     }
 
     #[tokio::test]
