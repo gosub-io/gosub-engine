@@ -1678,6 +1678,44 @@ mod tests {
         router.shutdown_all().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_fetch_reaches_the_overridden_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\noverride");
+        });
+        let ctx = test_engine_ctx();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into()]),
+        )
+        .unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        let router = IoRouter::new(ctx);
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
+        let req = crate::net::types::FetchRequest::builder(http::Method::GET, url).build();
+        let result = timeout(
+            Duration::from_secs(10),
+            fetchers.for_reach(AddressSpace::Loopback).fetch(req),
+        )
+        .await
+        .expect("the fetch ends");
+        let crate::net::types::FetchResult::Buffered { meta, body } = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(meta.status, 200);
+        assert_eq!(&body[..], b"override");
+        router.shutdown_all().await;
+    }
+
     /// Shutting down an unknown zone is a no-op (returns false).
     #[tokio::test(flavor = "current_thread")]
     async fn router_shutdown_unknown_zone_is_noop() {

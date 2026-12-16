@@ -146,6 +146,8 @@ pub async fn resolve_with(
             log::warn!("refusing {url}: {host} is at {ip}, which is {category} (private network policy)");
             Err(blocked(BlockReason::UrlPolicy, url))
         }
+        // Blocked in the override table: a refusal, so a gopher item is not fetched from a mirror.
+        Err(Refused::Unresolved(gosub_dns::ResolveError::Blocked)) => Err(blocked(BlockReason::UrlPolicy, url)),
         Err(Refused::Unresolved(gosub_dns::ResolveError::Timeout)) => {
             Err(NetError::Timeout(format!("resolving {host}")))
         }

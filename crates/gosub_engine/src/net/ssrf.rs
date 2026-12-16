@@ -578,6 +578,38 @@ mod tests {
         }
     }
 
+    /// The private-network check still applies after an override: a public page can't load a
+    /// subresource from a name mapped to 127.0.0.1, but a navigation can.
+    #[tokio::test]
+    async fn an_overridden_name_is_judged_after_the_override() {
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "a.test=127.0.0.1",
+                _ => "",
+            }
+            .to_string()
+        });
+        let dns = gosub_dns::build(&config);
+        let refused = ReachPolicy::new(dns.clone(), AddressSpace::Public)
+            .lookup("a.test")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Beyond {
+                ip: ip("127.0.0.1"),
+                category: "loopback (127.0.0.0/8)"
+            }
+        );
+        let answer = ReachPolicy::new(dns, AddressSpace::Loopback)
+            .lookup("a.test")
+            .await
+            .unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::Override);
+    }
+
     /// A name with one answer beyond the reach is refused whole: which answer is connected to
     /// is not the policy's choice.
     #[tokio::test]

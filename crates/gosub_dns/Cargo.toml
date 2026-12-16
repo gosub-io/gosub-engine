@@ -8,12 +8,14 @@ description = "Gosub name resolution: where a host name points, behind a Resolve
 
 [dependencies]
 cow-utils = { workspace = true }
+idna = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 parking_lot = { workspace = true }
+url = { workspace = true }
 tokio = { workspace = true, features = ["net", "macros", "rt"] }
 
 [lints]

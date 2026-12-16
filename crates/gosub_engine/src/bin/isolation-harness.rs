@@ -171,6 +171,7 @@ fn main() {
         "engine-net-events" => engine_net_events(),
         "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
+        "engine-gopher-override" => engine_gopher_override(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
@@ -11213,7 +11214,8 @@ fn engine_net_events() -> i32 {
 /// leaves it with the `User-Agent` the settings name, and a request timeout set
 /// there ends a request the server never answers. argv[2] picks the variant:
 /// `default` (nothing set: the compat UA), `empty` (`net.user_agent` set to ""),
-/// `custom` (a UA of its own) or `timeout` (`net.timeout.request_secs` of 1).
+/// `custom` (a UA of its own), `timeout` (`net.timeout.request_secs` of 1) or
+/// `dns-override` (the host is only in `dns.local.table`).
 fn engine_net_settings() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
@@ -11241,10 +11243,18 @@ fn engine_net_settings() -> i32 {
         "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
         "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
         "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        "dns-override" => (None, gosub_engine::net::default_user_agent(None), false),
         other => {
-            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout, dns-override");
             return 2;
         }
+    };
+    // Only dns.local.table knows this name, so the request only arrives if the network
+    // process got the table.
+    let host = if variant == "dns-override" {
+        "harness.test"
+    } else {
+        "127.0.0.1"
     };
 
     // Records the `User-Agent` of each request; answers it, or with `hold`
@@ -11317,6 +11327,9 @@ fn engine_net_settings() -> i32 {
         if hold {
             settings.push(("net.timeout.request_secs", Setting::UInt(1)));
         }
+        if host != "127.0.0.1" {
+            settings.push(("dns.local.table", Setting::Map(vec![format!("{host}=127.0.0.1")])));
+        }
         for (key, value) in settings {
             if let Err(e) = engine.settings().set(key, value) {
                 eprintln!("could not set {key}: {e}");
@@ -11352,7 +11365,7 @@ fn engine_net_settings() -> i32 {
             eprintln!("could not create a tab");
             return 1;
         };
-        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+        if tab.navigate(format!("http://{host}:{port}/")).await.is_err() {
             eprintln!("navigate failed");
             return 1;
         }
@@ -11737,6 +11750,137 @@ fn engine_gopher() -> i32 {
 
 #[cfg(not(feature = "gopher"))]
 fn engine_gopher() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
+/// A gopher navigation to a name only `dns.local.table` knows, with the network process on.
+/// It loads only if the network process resolves the name from the table.
+#[cfg(feature = "gopher")]
+fn engine_gopher_override() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let requests = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            served.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+        }
+    });
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["gopher.test=127.0.0.1".into()])),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        if tab.navigate(format!("gopher://gopher.test:{port}/1/")).await.is_err() {
+            eprintln!("navigate failed");
+            return 1;
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return Ok(()),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => return Err(error.to_string()),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => return Err(format!("event channel closed: {e}")),
+                }
+            }
+        })
+        .await;
+        let code = match outcome {
+            Ok(Ok(())) if requests.load(Ordering::SeqCst) > 0 => 0,
+            Ok(Ok(())) => {
+                eprintln!("the navigation finished but no request reached the server");
+                1
+            }
+            Ok(Err(error)) => {
+                eprintln!("navigation failed: {error}");
+                1
+            }
+            Err(_) => {
+                eprintln!("the navigation neither finished nor failed");
+                1
+            }
+        };
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        code
+    })
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_gopher_override() -> i32 {
     eprintln!("this harness was built without the gopher feature");
     2
 }
