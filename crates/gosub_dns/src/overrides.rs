@@ -1,8 +1,8 @@
 //! The override table (`dns.local.table`): names and wildcards mapped to fixed addresses,
 //! or blocked.
 
-use crate::{Answer, Host, Name, Purpose, ResolveError, Resolver, Resolving, SettingError, Source};
-use std::collections::HashMap;
+use crate::{Host, Name, Purpose, ResolveError, Resolver, Resolving, SettingError, Source};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -36,8 +36,11 @@ impl OverrideTable {
                 problem: format!("'{entry}' is left out: {problem}"),
             });
         };
-        // Per name: blocked or not, and its addresses, in input order.
+        // Per name: blocked or not, and its addresses, in input order. `index` finds a name's
+        // slot without scanning the list.
         let mut names: Vec<(Key, (bool, Vec<IpAddr>))> = Vec::new();
+        let mut index: HashMap<Key, usize> = HashMap::new();
+        let mut seen: HashSet<(usize, IpAddr)> = HashSet::new();
         for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let Some((name, addr)) = entry.split_once('=') else {
                 warn(entry, "not name=address");
@@ -62,18 +65,18 @@ impl OverrideTable {
                     }
                 }
             };
-            let at = match names.iter().position(|(k, _)| *k == key) {
-                Some(at) => at,
-                None => {
-                    names.push((key, (false, Vec::new())));
-                    names.len() - 1
-                }
-            };
+            let at = *index.entry(key.clone()).or_insert_with(|| {
+                names.push((key, (false, Vec::new())));
+                names.len() - 1
+            });
             let (blocked, addrs) = &mut names[at].1;
             match addr {
                 None => *blocked = true,
-                Some(ip) if !addrs.contains(&ip) => addrs.push(ip),
-                Some(_) => {}
+                Some(ip) => {
+                    if seen.insert((at, ip)) {
+                        addrs.push(ip);
+                    }
+                }
             }
         }
 
@@ -104,20 +107,32 @@ impl OverrideTable {
         self.exact.is_empty() && self.wildcard.is_empty()
     }
 
-    /// Exact match first, then wildcards from the longest suffix down.
-    pub fn get(&self, name: &Name) -> Option<&Target> {
-        let name = name.as_str();
+    /// The most labels in a wildcard's domain: no longer suffix can match.
+    fn longest_wildcard(&self) -> usize {
+        self.wildcard.keys().map(|k| k.split('.').count()).max().unwrap_or(0)
+    }
+
+    /// Exact match first, then wildcards from the longest suffix down. The walk starts at
+    /// `longest` labels, so a long host from a page costs no more than the table needs.
+    fn get(&self, name: &str, longest: usize) -> Option<&Target> {
         if let Some(target) = self.exact.get(name) {
             return Some(target);
         }
+        let labels = name.split('.').count();
+        let take = longest.min(labels - 1);
+        if take == 0 {
+            return None;
+        }
         let mut rest = name;
-        while let Some((_, parent)) = rest.split_once('.') {
-            if let Some(target) = self.wildcard.get(parent) {
+        for _ in 0..labels - take {
+            rest = rest.split_once('.')?.1;
+        }
+        loop {
+            if let Some(target) = self.wildcard.get(rest) {
                 return Some(target);
             }
-            rest = parent;
+            rest = rest.split_once('.')?.1;
         }
-        None
     }
 }
 
@@ -135,19 +150,31 @@ fn parse_name(name: &str) -> Result<Key, &'static str> {
     if name.is_empty() {
         return Err("no name");
     }
-    if crate::parse_ip_literal(name).is_some() {
+    if name
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("an override has no port");
+    }
+    if !wildcard && crate::parse_ip_literal(name).is_some() {
         return Err("an IP address is no name");
     }
-    // Same IDN mapping the URL parser uses, so `例え.jp` matches `http://例え.jp/`.
-    let ascii = idna::domain_to_ascii(name).map_err(|_| "not a host name")?;
-    // domain_to_ascii accepts characters a URL host can't contain; such an entry would
-    // never match.
-    if !ascii.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
-        return Err("not a host name");
-    }
+    // The url crate's mapping, so an IDN entry matches the punycode host the URL parser gives.
+    // A wildcard's domain is normalized as a name under it would be.
+    let name = if wildcard {
+        format!("x.{name}")
+    } else {
+        name.to_string()
+    };
+    let ascii = idna::domain_to_ascii_cow(name.as_bytes(), idna::AsciiDenyList::URL).map_err(|_| "not a host name")?;
     match Host::parse(&ascii) {
         Ok(Host::Name(name)) if name.is_localhost() => Err("localhost always answers loopback"),
-        Ok(Host::Name(name)) => Ok((wildcard, name.as_str().to_string())),
+        // The mapping can drop every character of the domain (`*.\u{ad}`), leaving `x`.
+        Ok(Host::Name(name)) if wildcard => match name.as_str().strip_prefix("x.") {
+            Some(domain) if !domain.is_empty() => Ok((true, domain.to_string())),
+            _ => Err("no name"),
+        },
+        Ok(Host::Name(name)) => Ok((false, name.as_str().to_string())),
         Ok(Host::Ip(_)) => Err("an IP address is no name"),
         Err(_) => Err("not a host name"),
     }
@@ -155,8 +182,7 @@ fn parse_name(name: &str) -> Result<Key, &'static str> {
 
 fn parse_addr(addr: &str) -> Result<IpAddr, &'static str> {
     match addr.parse::<IpAddr>() {
-        // 0.0.0.0 and :: connect to this machine. Use `name=` to block.
-        Ok(ip) if ip.is_unspecified() => Err("0.0.0.0 and :: reach this machine; use 'name=' to block"),
+        Ok(ip) if ip.to_canonical().is_unspecified() => Err("0.0.0.0 and :: reach this machine; use 'name=' to block"),
         Ok(ip) => Ok(ip),
         Err(_) if addr.parse::<SocketAddr>().is_ok() => Err("an override has no port"),
         Err(_) => Err("not an IP address"),
@@ -166,26 +192,23 @@ fn parse_addr(addr: &str) -> Result<IpAddr, &'static str> {
 /// Answers from the override table and passes other names to `next`.
 pub struct Overrides {
     table: OverrideTable,
+    longest: usize,
     next: Arc<dyn Resolver>,
 }
 
 impl Overrides {
     pub fn new(table: OverrideTable, next: Arc<dyn Resolver>) -> Overrides {
-        Overrides { table, next }
+        let longest = table.longest_wildcard();
+        Overrides { table, longest, next }
     }
 }
 
 impl Resolver for Overrides {
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
-        match self.table.get(name) {
+        match self.table.get(name.as_str(), self.longest) {
             // Overrides replace the upstream answer; they are never merged.
             Some(Target::Addrs(addrs)) => {
-                let answer = Answer {
-                    addrs: addrs.iter().map(|ip| SocketAddr::new(*ip, 0)).collect(),
-                    valid_until: None,
-                    source: Source::Override,
-                    cached: false,
-                };
+                let answer = crate::fixed(addrs.clone(), Source::Override);
                 Box::pin(async move { Ok(answer) })
             }
             Some(Target::Blocked) => Box::pin(async { Err(ResolveError::Blocked) }),
@@ -202,6 +225,7 @@ impl Resolver for Overrides {
 mod tests {
     use super::*;
     use crate::lookup;
+    use crate::Answer;
     use parking_lot::Mutex;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -274,10 +298,10 @@ mod tests {
 
     #[tokio::test]
     async fn entries_are_normalized_as_a_lookup_is() {
-        let (dns, upstream) = resolver("A.Test.=127.0.0.1,例え.jp=127.0.0.2,*.B.Test=127.0.0.3");
+        let (dns, upstream) = resolver("A.Test.=127.0.0.1,\u{4f8b}\u{3048}.jp=127.0.0.2,*.B.Test=127.0.0.3");
         assert_eq!(ips(&lookup(&dns, "a.test", Purpose::Page).await.unwrap()), [LOCAL]);
         // The URL parser turns this into punycode.
-        let host = url::Url::parse("http://例え.jp/")
+        let host = url::Url::parse("http://\u{4f8b}\u{3048}.jp/")
             .unwrap()
             .host_str()
             .unwrap()
@@ -287,6 +311,52 @@ mod tests {
         let answer = lookup(&dns, "x.b.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["127.0.0.3".parse::<IpAddr>().unwrap()]);
         assert!(upstream.asked.lock().is_empty());
+    }
+
+    /// The table takes the hosts the URL parser takes, odd ones included, so each can be
+    /// overridden.
+    #[tokio::test]
+    async fn hosts_the_url_parser_accepts_can_be_overridden() {
+        let (dns, upstream) =
+            resolver("a~b.test=127.0.0.1,a..test=127.0.0.1,*.dev.test=127.0.0.1,*.5=127.0.0.1,*.+5=127.0.0.1");
+        for url in [
+            "http://a~b.test/",
+            "http://a..test/",
+            "http://.dev.test/",
+            "http://x..dev.test/",
+            // The URL parser leaves a gopher host as written.
+            "gopher://a.5/",
+            "http://a.+5/",
+        ] {
+            let host = url::Url::parse(url).unwrap().host_str().unwrap().to_string();
+            let answer = lookup(&dns, &host, Purpose::Page).await.unwrap();
+            assert_eq!(ips(&answer), [LOCAL], "{url}");
+        }
+        assert!(upstream.asked.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitespace_around_the_equals_sign_is_trimmed() {
+        let (dns, _) = resolver("a.test = 127.0.0.1 ,  *.b.test =");
+        assert_eq!(ips(&lookup(&dns, "a.test", Purpose::Page).await.unwrap()), [LOCAL]);
+        let blocked = lookup(&dns, "x.b.test", Purpose::Page).await.unwrap_err();
+        assert_eq!(blocked, ResolveError::Blocked);
+    }
+
+    /// A host from a page can be very long. Only suffixes as long as the longest wildcard are
+    /// looked at, so the time does not grow with the square of the host's length.
+    #[tokio::test]
+    async fn a_long_host_is_matched_in_linear_time() {
+        let (dns, _) = resolver("*.dev.test=127.0.0.1");
+        let host = format!("{}dev.test", "a.".repeat(128 * 1024));
+        let started = std::time::Instant::now();
+        let answer = lookup(&dns, &host, Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), [LOCAL]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -355,6 +425,8 @@ mod tests {
             ("[::1]=127.0.0.2", "an IP address is no name"),
             ("p.test=127.0.0.1:8080", "an override has no port"),
             ("p.test=[::1]:8080", "an override has no port"),
+            ("p.test:8080=127.0.0.1", "an override has no port"),
+            ("*.p.test:8080=", "an override has no port"),
             (
                 "z.test=0.0.0.0",
                 "0.0.0.0 and :: reach this machine; use 'name=' to block",
@@ -364,11 +436,20 @@ mod tests {
             ("a.*.test=127.0.0.1", "a '*' only goes in front, as '*.'"),
             ("*a.test=127.0.0.1", "a '*' only goes in front, as '*.'"),
             ("*.=127.0.0.1", "no name"),
+            ("*.\u{ad}=127.0.0.1", "no name"),
+            ("*..=127.0.0.1", "not a host name"),
             ("=127.0.0.1", "no name"),
             ("junk", "not name=address"),
             ("n.test=nonsense", "not an IP address"),
             ("n.test=1.2.3", "not an IP address"),
             ("bad name.test=127.0.0.1", "not a host name"),
+            ("xn--a.test=127.0.0.1", "not a host name"),
+            ("*.localhost=", "localhost always answers loopback"),
+            ("*.a.localhost=127.0.0.2", "localhost always answers loopback"),
+            (
+                "z.test=::ffff:0.0.0.0",
+                "0.0.0.0 and :: reach this machine; use 'name=' to block",
+            ),
         ];
         for (entry, problem) in refused {
             let (table, warnings) = OverrideTable::parse(&format!("{entry},good.test=127.0.0.1"));

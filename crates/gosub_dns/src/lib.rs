@@ -18,7 +18,7 @@ mod system;
 
 pub use config::{build, DnsConfig, Mode, SettingError};
 pub use host::{parse_ip_literal, Host, Name};
-pub use overrides::{OverrideTable, Overrides, Target};
+pub use overrides::{OverrideTable, Overrides};
 pub use system::System;
 
 use std::future::Future;

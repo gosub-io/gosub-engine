@@ -44,9 +44,10 @@ impl std::fmt::Display for SettingError {
 }
 
 impl DnsConfig {
-    /// The configuration the settings give, with every error in them. `get` reads a setting
-    /// as a string, as `gosub_config::Config::get_string` does; this crate does not know the
-    /// settings store.
+    /// The configuration the settings give, with every error in them. `get` returns a
+    /// setting's bare value as `gosub_config`'s `Setting::value_string` gives it: a bool as
+    /// `true` or `false`, a map as its values joined by `,`, and "" for an unknown key. This
+    /// crate does not know the settings store.
     ///
     /// Only the settings the mode uses are read and checked: a half-typed value for another
     /// mode must not make this one fail.
@@ -87,7 +88,6 @@ impl DnsConfig {
 /// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them.
 /// So do the overrides.
 pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
-    // Logged here so it happens once, not on every lookup.
     for warning in &config.warnings {
         log::warn!("dns: {warning}");
     }
@@ -111,6 +111,7 @@ fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
         .map(SettingError::to_string)
         .collect::<Vec<_>>()
         .join("; ");
+    // Here, where the resolver is built, so once and not for every name.
     log::error!("dns: the settings cannot be used, names will not resolve: {reason}");
     Arc::new(Misconfigured(reason))
 }
@@ -252,8 +253,8 @@ mod tests {
             .is_empty());
     }
 
-    #[tokio::test]
-    async fn the_table_is_off_with_dns_local_enabled_off() {
+    #[test]
+    fn the_table_is_off_with_dns_local_enabled_off() {
         let settings = Settings::new(&[
             ("dns.local.enabled", "false"),
             ("dns.local.table", "a.test=127.0.0.1,junk"),
