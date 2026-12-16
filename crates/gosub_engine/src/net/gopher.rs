@@ -1025,6 +1025,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_blocked_in_the_override_table_is_not_left_for_a_mirror() {
+        let (mirror, server) = serve_once(b"from the mirror\r\n.\r\n").await;
+        let menu = menu_listing(
+            "zone-mirror-blocked",
+            "0Doc\t/doc\tblocked.test\t70".to_string(),
+            &[format!("+Doc\t/doc\t127.0.0.1\t{mirror}")],
+        )
+        .await;
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "blocked.test=",
+                _ => "",
+            }
+            .to_string()
+        });
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let url = Url::parse("gopher://blocked.test/0/doc").unwrap();
+        let err = Gopher
+            .fetch(ProtocolRequest {
+                url: &url,
+                policy: &policy,
+                pins: None,
+                identity: None,
+                zone: Some("zone-mirror-blocked"),
+                from: Some(&menu),
+                body: None,
+                declare: None,
+            })
+            .await
+            .map_err(|e| e.error)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NetError::Blocked {
+                    reason: BlockReason::UrlPolicy,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!server.is_finished(), "the mirror was asked");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_server_refused_by_policy_is_not_left_for_a_mirror() {
         let (mirror, _server) = serve_once(b"never\r\n.\r\n").await;
         let menu = menu_listing(
