@@ -3569,6 +3569,7 @@ dependencies = [
  "log",
  "parking_lot",
  "tokio",
+ "url",
 ]
 
 [[package]]

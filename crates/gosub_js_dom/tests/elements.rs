@@ -631,6 +631,33 @@ fn get_elements_by_name_is_a_live_node_list() {
 }
 
 #[test]
+fn the_window_is_its_own_top_and_an_iframe_shows_no_document() {
+    check(
+        "<body><iframe id=f></iframe></body>",
+        &[
+            "window.parent === window && window.top === window && window.opener === null && window.frameElement === null",
+            "window.isSecureContext === true",
+            "typeof window.postMessage === 'function'",
+            "const f = document.getElementById('f'); f.contentWindow === null && f.contentDocument === null",
+        ],
+    );
+}
+
+#[test]
+fn window_open_navigates_this_window_and_opens_no_other() {
+    let asked = check_asking(
+        "<body></body>",
+        &[
+            "window.open('/new') === null && window.open('/new', 'name') === null",
+            "window.open('', '_top') === window",
+            "window.open('/here', '_self') === window",
+        ],
+    );
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("path: \"/here\""), "{asked:?}");
+}
+
+#[test]
 fn the_document_url_follows_push_state_and_fragment_navigations() {
     check_asking(
         "<body></body>",

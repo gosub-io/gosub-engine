@@ -2497,6 +2497,62 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn post_message_fires_message_at_the_window_for_its_own_origin() {
+            let mut host = lending_host();
+            let mut stream = ByteStream::from_str(PAGE, Encoding::UTF8);
+            let url = url::Url::parse("https://example.org/page").ok();
+            let mut doc = DocumentBuilderImpl::new_document::<Config>(url);
+            Html5Parser::<Config>::parse_document(&mut stream, &mut doc, None).unwrap();
+
+            assert_eq!(
+                host.execute_with(
+                    "var got = []; \
+                     window.onmessage = e => got.push(e.data + '@' + e.origin + ':' + (e.source === window)); \
+                     addEventListener('message', e => got.push('l' + e.data)); \
+                     postMessage('a', '*'); postMessage('b', 'https://example.org/other'); \
+                     postMessage('c', 'https://other.example'); postMessage('d', { targetOrigin: '/' }); \
+                     postMessage('e'); postMessage('f', null); String(got.length)",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("0")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            host.run_timers_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                host.execute_with("got.join()", &origin(), to_change(&mut doc)),
+                text(
+                    "a@https://example.org:true,la,b@https://example.org:true,lb,\
+                     d@https://example.org:true,ld,e@https://example.org:true,le,f@https://example.org:true,lf"
+                )
+            );
+            let error = host
+                .execute_with("postMessage('x', 'no url')", &origin(), to_change(&mut doc))
+                .unwrap_err();
+            assert_eq!(error.message, "SyntaxError: postMessage: 'no url' is not a valid URL");
+            // cloned when posted: a later change does not reach the listener
+            assert_eq!(
+                host.execute_with(
+                    "var cloned; addEventListener('message', e => { cloned = e.data }); \
+                     const sent = { n: 1 }; postMessage(sent, '*'); sent.n = 2; String(cloned)",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("undefined")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            host.run_timers_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                host.execute_with("cloned !== sent && cloned.n === 1", &origin(), to_change(&mut doc)),
+                Ok(ScriptValue::Bool(true))
+            );
+            let error = host
+                .execute_with("postMessage(() => 1, '*')", &origin(), to_change(&mut doc))
+                .unwrap_err();
+            assert!(error.message.starts_with("DataCloneError"), "{}", error.message);
+        }
+
+        #[test]
         fn performance_timing_says_when_the_document_got_ready() {
             let mut host = lending_host();
             let mut doc = parse(PAGE);
@@ -2523,6 +2579,27 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("true,0,true,0,true,true,true,true,true,true")
+            );
+        }
+
+        #[test]
+        fn a_page_with_an_opaque_origin_gets_messages_only_for_any_origin() {
+            let mut host = lending_host();
+            // no URL: about:blank, whose origin is opaque
+            let mut doc = parse(PAGE);
+            host.execute_with(
+                "var got = []; addEventListener('message', e => got.push(e.data + ':' + e.origin)); \
+                 postMessage('data', 'data:text/plain,other'); postMessage('null', 'null:'); \
+                 postMessage('any', '*'); postMessage('self', '/')",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            host.run_timers_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                host.execute_with("got.join()", &origin(), to_change(&mut doc)),
+                text("any:null,self:null")
             );
         }
 
