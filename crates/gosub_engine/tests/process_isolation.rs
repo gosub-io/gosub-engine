@@ -92,7 +92,7 @@ fn expect_net_settings(variant: &str) {
     let out = run_with_backend("engine-net-settings", variant);
     assert!(
         out.status.success(),
-        "the net.* settings did not reach the network process ({variant}):\n{}",
+        "the settings did not reach the network process ({variant}):\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -143,6 +143,19 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
     assert!(
         out.status.success(),
         "gopher scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The network process resolves a gopher host from dns.local.table.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_gopher_navigation_resolves_from_the_override_table() {
+    let out = run("engine-gopher-override");
+    assert!(
+        out.status.success(),
+        "gopher override scenario failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
