@@ -355,3 +355,17 @@ fn an_entry_the_host_made_is_counted() {
         assert_eq!(length(s, Some(1 << 63)), "2 null");
     });
 }
+
+#[test]
+fn scroll_restoration_keeps_auto_or_manual() {
+    let asked = check(
+        "https://a.test/page",
+        &[
+            "history.scrollRestoration === 'auto'",
+            "history.scrollRestoration = 'manual'; history.scrollRestoration === 'manual'",
+            "history.scrollRestoration = 'smooth'; history.scrollRestoration === 'manual'",
+            "history.scrollRestoration = 'auto'; history.scrollRestoration === 'auto'",
+        ],
+    );
+    assert!(asked.is_empty(), "{asked:?}");
+}

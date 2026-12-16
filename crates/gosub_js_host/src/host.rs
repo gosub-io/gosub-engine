@@ -380,6 +380,8 @@ impl<R: Runtime> JsHost<R> {
                 gosub_js_api::window::install_performance::<R>(s)?;
                 gosub_js_api::window::install_queue_microtask::<R>(s)?;
                 gosub_js_api::url::install::<R>(s)?;
+                gosub_js_api::base64::install::<R>(s)?;
+                gosub_js_api::text_encoding::install::<R>(s)?;
                 gosub_js_api::window::install_message_channel::<R>(s)?;
                 // run by the page's script thread when they are due (`run_timers_with`)
                 gosub_js_api::timers::install_on_clock::<R>(s)?;
@@ -651,6 +653,12 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
                 });
             };
+            // `performance.timing` says when each step happened
+            let stamp = |host: &mut Self, names: &[&str]| {
+                host.realm.enter(|s| {
+                    let _ = s.try_catch(|s| gosub_js_api::window::stamp_timing::<R>(s, names));
+                });
+            };
             let fired = match readiness {
                 DocumentReadiness::Loading => {
                     set(host, readiness);
@@ -658,15 +666,24 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                 }
                 DocumentReadiness::Interactive => {
                     set(host, readiness);
+                    stamp(host, &["domInteractive"]);
                     host.fire(FireAt::Document, "readystatechange", false)
                 }
-                DocumentReadiness::Complete => host
-                    .fire(FireAt::Document, "DOMContentLoaded", true)
-                    .and_then(|()| {
-                        set(host, readiness);
-                        host.fire(FireAt::Document, "readystatechange", false)
-                    })
-                    .and_then(|()| host.fire(FireAt::Window, "load", false)),
+                DocumentReadiness::Complete => {
+                    stamp(host, &["domContentLoadedEventStart"]);
+                    host.fire(FireAt::Document, "DOMContentLoaded", true)
+                        .and_then(|()| {
+                            stamp(host, &["domContentLoadedEventEnd"]);
+                            set(host, readiness);
+                            stamp(host, &["domComplete"]);
+                            host.fire(FireAt::Document, "readystatechange", false)
+                        })
+                        .and_then(|()| {
+                            stamp(host, &["loadEventStart"]);
+                            host.fire(FireAt::Window, "load", false)
+                        })
+                        .map(|()| stamp(host, &["loadEventEnd"]))
+                }
             };
             if let Err(e) = fired {
                 log::debug!("a listener for the document's readiness was ended: {e}");
@@ -2072,6 +2089,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn navigator_says_what_a_page_reads_of_the_browser() {
+        let mut host = host().navigator("Gosub/1", "nl-NL").unwrap();
+
+        assert_eq!(
+            host.execute(
+                "[navigator.platform === '' ? 'none' : typeof navigator.platform, navigator.languages.join(), \
+                 navigator.languages === navigator.languages, Object.isFrozen(navigator.languages), \
+                 navigator.maxTouchPoints, navigator.cookieEnabled, navigator.onLine, \
+                 JSON.stringify(navigator.vendor), navigator.hardwareConcurrency >= 1, navigator.webdriver, \
+                 navigator.userAgentData === navigator.userAgentData, \
+                 JSON.stringify(navigator.userAgentData.brands), navigator.userAgentData.mobile, \
+                 typeof navigator.userAgentData.platform].join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String(
+                "string,nl-NL,true,true,0,true,true,\"\",true,false,true,[],false,string".to_owned()
+            ))
+        );
+        host.execute(
+            "var hints; navigator.userAgentData.getHighEntropyValues(['platform']).then(v => { hints = v })",
+            &origin(),
+        )
+        .unwrap();
+        assert_eq!(host.microtask_checkpoint(), Ok(()));
+        assert_eq!(
+            host.execute("hints.platform === navigator.userAgentData.platform", &origin()),
+            Ok(ScriptValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn performance_keeps_marks_and_measures() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "const a = performance.mark('a', { startTime: 10, detail: 'd' }); \
+                 performance.mark('b', { startTime: 25 }); \
+                 const m = performance.measure('a to b', 'a', 'b'); \
+                 const o = performance.measure('opts', { start: 'a', duration: 5 }); \
+                 [a.entryType, a.startTime, a.detail, m.duration, m.startTime, o.duration, \
+                  performance.getEntries().map(e => e.name).join('|'), \
+                  performance.getEntriesByType('mark').length, \
+                  performance.getEntriesByName('a to b')[0] === m, \
+                  performance.getEntriesByType('navigation').length].join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String(
+                "mark,10,d,15,10,5,a|a to b|opts|b,2,true,0".to_owned()
+            ))
+        );
+        assert_eq!(
+            host.execute(
+                "performance.clearMarks('a'); performance.clearMeasures(); \
+                 performance.getEntries().map(e => e.name).join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String("b".to_owned()))
+        );
+        let error = host.execute("performance.measure('x', 'nope')", &origin()).unwrap_err();
+        assert_eq!(error.message, "SyntaxError: measure: there is no mark named nope");
+    }
+
+    #[test]
+    fn performance_says_its_time_origin_and_timing() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "[Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1000, \
+                  performance.timing.navigationStart === Math.round(performance.timeOrigin), \
+                  performance.timing.fetchStart === performance.timing.navigationStart, \
+                  performance.timing.loadEventEnd, performance.timing === performance.timing].join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String("true,true,true,0,true".to_owned()))
+        );
+    }
+
+    #[test]
+    fn atob_and_btoa_convert_binary_strings() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "[btoa('hello'), atob('aGVsbG8='), atob(' aGVs bG8 '), btoa('\\xff')].join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String("aGVsbG8=,hello,hello,/w==".to_owned()))
+        );
+        for source in ["btoa('\\u0100')", "atob('a')", "atob('!!!!')"] {
+            let error = host.execute(source, &origin()).unwrap_err();
+            assert!(
+                error.message.starts_with("InvalidCharacterError"),
+                "{source}: {}",
+                error.message
+            );
+        }
+        let error = host.execute("atob()", &origin()).unwrap_err();
+        assert_eq!(
+            error.message,
+            "TypeError: atob: 1 argument required, but only 0 present"
+        );
+    }
+
+    #[test]
+    fn text_encoder_and_decoder_convert_utf8_and_other_encodings() {
+        let mut host = host();
+
+        assert_eq!(
+            host.execute(
+                "const bytes = new TextEncoder().encode('a\\u00e9\\u20ac\\ud83d\\ude00\\ud800'); \
+                 [bytes instanceof Uint8Array, Array.from(bytes).join(' '), new TextEncoder().encoding, \
+                  new TextDecoder().decode(bytes) === 'a\\u00e9\\u20ac\\ud83d\\ude00\\ufffd', \
+                  new TextDecoder().decode(bytes.buffer).length, \
+                  new TextDecoder('latin1').decode(new Uint8Array([0xe9])), \
+                  new TextDecoder('latin1').encoding, new TextDecoder().decode(), \
+                  new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x61])), \
+                  new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf])).length, \
+                  new TextEncoder().encode.name, new TextDecoder().decode.name].join()",
+                &origin()
+            ),
+            Ok(ScriptValue::String(
+                "true,97 195 169 226 130 172 240 159 152 128 239 191 189,utf-8,true,6,\u{e9},windows-1252,,a,1,encode,decode"
+                    .to_owned()
+            ))
+        );
+        // a sequence split over two calls
+        assert_eq!(
+            host.execute(
+                "const d = new TextDecoder(); \
+                 d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + '|' + d.decode(new Uint8Array([0xac]))",
+                &origin()
+            ),
+            Ok(ScriptValue::String("|\u{20ac}".to_owned()))
+        );
+        let error = host
+            .execute(
+                "new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xff]))",
+                &origin(),
+            )
+            .unwrap_err();
+        assert!(error.message.starts_with("TypeError"), "{}", error.message);
+        let error = host.execute("new TextDecoder('nope')", &origin()).unwrap_err();
+        assert!(error.message.starts_with("RangeError"), "{}", error.message);
+        let error = host.execute("new TextDecoder().decode('text')", &origin()).unwrap_err();
+        assert!(error.message.starts_with("TypeError"), "{}", error.message);
+    }
+
+    #[test]
     fn performance_now_counts_up_from_the_time_origin() {
         let mut host = host();
 
@@ -2283,6 +2450,36 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("set")
+            );
+        }
+
+        #[test]
+        fn performance_timing_says_when_the_document_got_ready() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            host.execute_with(
+                "var seen = []; document.addEventListener('DOMContentLoaded', () => \
+                 seen.push(performance.timing.domContentLoadedEventStart > 0, performance.timing.domContentLoadedEventEnd)); \
+                 addEventListener('load', () => seen.push(performance.timing.loadEventStart > 0, performance.timing.loadEventEnd)); \
+                 String(performance.timing.domInteractive)",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+
+            assert_eq!(
+                host.execute_with(
+                    "const t = performance.timing; \
+                     [seen.join(), t.navigationStart <= t.domInteractive, \
+                      t.domInteractive <= t.domContentLoadedEventStart, \
+                      t.domContentLoadedEventEnd <= t.domComplete, t.domComplete <= t.loadEventStart, \
+                      t.loadEventStart <= t.loadEventEnd, t.loadEventEnd - t.navigationStart < 60000].join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("true,0,true,0,true,true,true,true,true,true")
             );
         }
 

@@ -2,6 +2,10 @@
 //! <https://html.spec.whatwg.org/multipage/webappapis.html#atob>, built on the
 //! forgiving-base64 algorithms from <https://infra.spec.whatwg.org/#forgiving-base64>
 
+mod binding;
+
+pub use binding::install;
+
 use crate::dom_exception::{DomException, ErrorName};
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

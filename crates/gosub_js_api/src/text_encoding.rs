@@ -2,6 +2,10 @@
 //! on top of `encoding_rs` (which implements the Encoding Standard's label
 //! table and decoders).
 
+mod binding;
+
+pub use binding::{install, TextDecoderData, TextEncoderData};
+
 use cow_utils::CowUtils;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding, REPLACEMENT};
 use std::error::Error;

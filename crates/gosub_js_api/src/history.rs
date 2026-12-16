@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
 
-use gosub_js::{ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin, Traced, TracedMap};
+use gosub_js::{DomString, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin, Traced, TracedMap};
 use gosub_js_macros::{interface, Trace};
 
 use crate::dom_exception::{throw, ErrorName};
@@ -50,13 +50,33 @@ pub struct HistoryData<R: Runtime> {
     clone: Pin<Box<Traced<R>>>,
     #[trace(skip)]
     navigate: Rc<dyn Fn(Navigation)>,
+    /// `scrollRestoration` is "manual".
+    #[trace(skip)]
+    manual_scroll: Cell<bool>,
 }
 
 pub struct History;
 
-// [Exposed=Window] interface History, without scrollRestoration
+// [Exposed=Window] interface History
 #[interface(data = HistoryData<R>)]
 impl History {
+    /// "auto" or "manual" (HTML 7.4.3): what a page asks of the scroll position when it goes
+    /// back to an entry. Kept and read back; the browser does not restore one either way.
+    #[attribute]
+    fn scroll_restoration<R: Runtime>(this: &HistoryData<R>) -> String {
+        if this.manual_scroll.get() { "manual" } else { "auto" }.to_owned()
+    }
+
+    /// A value that is no `ScrollRestoration` is ignored, as WebIDL has an enumeration
+    /// attribute do.
+    fn set_scroll_restoration<R: Runtime>(this: &HistoryData<R>, value: DomString) {
+        match value.as_str() {
+            Some("auto") => this.manual_scroll.set(false),
+            Some("manual") => this.manual_scroll.set(true),
+            _ => {}
+        }
+    }
+
     #[attribute(readonly)]
     fn length<R: Runtime>(this: &HistoryData<R>) -> u32 {
         u32::try_from(this.entries.borrow().len()).unwrap_or(u32::MAX)
@@ -269,8 +289,9 @@ pub fn restore<'s, R: Runtime>(s: &mut R::Scope<'s>, state: Option<u64>) -> JsRe
 /// The realm's structured clone (HTML 2.7.5), for the states it keeps: primitives, the
 /// wrappers of primitives, dates, regular expressions, errors, array buffers and their views,
 /// maps, sets, arrays and other objects, with cycles. A symbol, a function or a platform
-/// object throws a `DataCloneError`, as does anything inside one.
-const STRUCTURED_CLONE: &str = "(function () {
+/// object throws a `DataCloneError`, as does anything inside one. Evaluated, it gives the
+/// function; the platform interfaces it refuses are the ones on the global then.
+pub const STRUCTURED_CLONE: &str = "(function () {
     const platform = ['EventTarget', 'Event', 'Location', 'History', 'Storage', 'NodeList',
         'HTMLCollection', 'DOMTokenList', 'CSSStyleDeclaration', 'DOMStringMap', 'Selection']
         .map(function (name) { return globalThis[name]; })
@@ -358,6 +379,7 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, navigate: Rc<dyn Fn(Navigat
         next: Cell::new(0),
         clone: Traced::boxed(),
         navigate,
+        manual_scroll: Cell::new(false),
     })?;
     if let Some(data) = s.unwrap::<History>(history) {
         s.store(data.clone.as_ref(), Some(clone));
