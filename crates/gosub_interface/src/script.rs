@@ -52,6 +52,9 @@ pub struct ScriptOrigin {
     pub url: String,
     /// Line of the document the source starts on (0-based); 0 for an external script.
     pub line: u32,
+    /// The script element the source is of, `None` for a script that is no element's: it is
+    /// `document.currentScript` while the script runs.
+    pub element: Option<NodeId>,
 }
 
 /// What a script evaluated to, as data.

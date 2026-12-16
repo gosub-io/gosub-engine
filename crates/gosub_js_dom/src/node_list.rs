@@ -1,17 +1,23 @@
-//! `NodeList` (DOM 4.2.10.1): a live list of a node's children (`childNodes`), or a static one
-//! (`querySelectorAll`).
+//! `NodeList` (DOM 4.2.10.1): a live list of a node's children (`childNodes`) or of the
+//! elements of a collection (`getElementsByName`), or a static one (`querySelectorAll`).
 //!
 //! Written without `#[interface]`, which has no indexed properties: `list[0]` is a WebIDL
 //! indexed property getter.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gosub_html5::document::query::Collection;
 use gosub_js::{Args, Class, ErrorKind, FromJs, IndexedProps, JsResult, Member, Runtime, Scope, TracedList};
 use gosub_js_macros::Trace;
 use gosub_shared::node::NodeId;
 
 use crate::realm::{read, wrap, wrap_opt};
+use crate::tree::DomTree;
 
-/// What the list shows: a node's children, read from the document on each access, or the
-/// nodes it was made with.
+/// What the list shows: a node's children, read from the document on each access, the
+/// elements of a collection, kept until the document has a change they can see, or the nodes
+/// it was made with.
 #[derive(Trace)]
 pub struct NodeListData<R: Runtime> {
     #[trace(skip)]
@@ -22,8 +28,18 @@ pub struct NodeListData<R: Runtime> {
     holds: TracedList<R>,
 }
 
+/// The elements an `Elements` list read, as of the document's collection changes.
+type Kept = RefCell<Option<((u64, u64), Rc<[NodeId]>)>>;
+
 enum Nodes {
     ChildrenOf(NodeId),
+    /// The elements of the collection under the root, kept as of the document's
+    /// [`DomTree::collection_changes`](crate::tree::DomTree::collection_changes).
+    Elements {
+        root: NodeId,
+        collection: Collection,
+        cached: Kept,
+    },
     Fixed(Vec<NodeId>),
 }
 
@@ -31,6 +47,18 @@ impl<R: Runtime> NodeListData<R> {
     pub(crate) fn children_of(parent: NodeId) -> Self {
         Self {
             nodes: Nodes::ChildrenOf(parent),
+            holds: TracedList::new(),
+        }
+    }
+
+    /// The elements of `collection` under `root`, live. Hold `root`'s wrapper with it.
+    pub(crate) fn elements(root: NodeId, collection: Collection) -> Self {
+        Self {
+            nodes: Nodes::Elements {
+                root,
+                collection,
+                cached: RefCell::new(None),
+            },
             holds: TracedList::new(),
         }
     }
@@ -71,9 +99,28 @@ fn this<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<&'
     }
 }
 
+/// The elements of an `Elements` list now: the ones kept, while the document has had no
+/// change they can see.
+fn elements(doc: &dyn DomTree, root: NodeId, collection: &Collection, cached: &Kept) -> Rc<[NodeId]> {
+    let changes = doc.collection_changes(collection);
+    if let Some((at, elements)) = &*cached.borrow() {
+        if *at == changes {
+            return Rc::clone(elements);
+        }
+    }
+    let elements: Rc<[NodeId]> = doc.collection(root, collection).into();
+    *cached.borrow_mut() = Some((changes, Rc::clone(&elements)));
+    elements
+}
+
 fn len<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &NodeListData<R>) -> JsResult<u32> {
     let len = match &list.nodes {
         Nodes::ChildrenOf(parent) => read::<R, _>(s, |doc| doc.children(*parent).len())?,
+        Nodes::Elements {
+            root,
+            collection,
+            cached,
+        } => read::<R, _>(s, |doc| elements(doc, *root, collection, cached).len())?,
         Nodes::Fixed(nodes) => nodes.len(),
     };
     Ok(u32::try_from(len).unwrap_or(u32::MAX))
@@ -83,6 +130,11 @@ fn at<'s, R: Runtime>(s: &mut R::Scope<'s>, list: &NodeListData<R>, index: u32) 
     let index = usize::try_from(index).unwrap_or(usize::MAX);
     match &list.nodes {
         Nodes::ChildrenOf(parent) => read::<R, _>(s, |doc| doc.children(*parent).get(index).copied()),
+        Nodes::Elements {
+            root,
+            collection,
+            cached,
+        } => read::<R, _>(s, |doc| elements(doc, *root, collection, cached).get(index).copied()),
         Nodes::Fixed(nodes) => Ok(nodes.get(index).copied()),
     }
 }

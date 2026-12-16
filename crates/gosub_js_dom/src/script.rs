@@ -14,7 +14,7 @@ use gosub_js_api::console;
 use gosub_shared::node::NodeId;
 
 use crate::event::{fire, FireAt};
-use crate::realm::{dom, read, subtree};
+use crate::realm::{dom, read, set_current_script, subtree};
 use crate::tree::DomTree;
 
 /// Starts fetching the script for the element, from the absolute URL; `None` for a `src`
@@ -45,13 +45,17 @@ pub fn run_loaded_script<'s, R: Runtime>(
         url: url.to_owned(),
         ..Default::default()
     };
-    run::<R>(s, source, &origin)?;
+    run::<R>(s, element, source, &origin)?;
     fire::<R>(s, FireAt::Node(element), "load", false)
 }
 
-/// Runs a classic script; what it throws is reported.
-fn run<'s, R: Runtime>(s: &mut R::Scope<'s>, source: &str, origin: &ScriptOrigin) -> JsResult<()> {
-    match s.try_catch(|s| s.evaluate(source, origin).map(drop)) {
+/// Runs the classic script of `element`, which is `document.currentScript` meanwhile; what it
+/// throws is reported.
+fn run<'s, R: Runtime>(s: &mut R::Scope<'s>, element: NodeId, source: &str, origin: &ScriptOrigin) -> JsResult<()> {
+    let before = set_current_script::<R>(s, Some(element))?;
+    let ran = s.try_catch(|s| s.evaluate(source, origin).map(drop));
+    set_current_script::<R>(s, before)?;
+    match ran {
         Ok(()) => Ok(()),
         Err(Caught::Exception {
             value,
@@ -144,7 +148,7 @@ pub(crate) fn inserted<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -
                     url,
                     ..Default::default()
                 };
-                run::<R>(s, &source, &origin)?;
+                run::<R>(s, id, &source, &origin)?;
             }
             Start::Fetch(url) => {
                 // without a loader nothing fetches it, and it never loads

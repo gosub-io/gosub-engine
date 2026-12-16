@@ -565,3 +565,79 @@ fn base_uri_is_the_document_url() {
         ],
     );
 }
+
+#[test]
+fn the_document_says_its_url_mode_encoding_and_visibility() {
+    check(
+        "<!DOCTYPE html><body><p id=p></p></body>",
+        &[
+            "document.URL === 'https://example.com/dir/page.html' && document.documentURI === document.URL",
+            "document.domain === 'example.com'",
+            "document.domain = 'Example.com'; document.domain = 'com'; document.domain === 'example.com'",
+            &throws("document.domain = 'other.example'", "SecurityError"),
+            &throws("document.domain = 'ample.com'", "SecurityError"),
+            &throws("document.domain = ''", "SecurityError"),
+            "document.compatMode === 'CSS1Compat'",
+            "document.scrollingElement === document.documentElement",
+            "document.characterSet === 'UTF-8' && document.charset === 'UTF-8' && document.inputEncoding === 'UTF-8'",
+            "document.visibilityState === 'visible' && document.hidden === false",
+            "document.referrer === ''",
+            "document.hasFocus() === true",
+            "document.execCommand('copy') === false && document.execCommand('bold', false, null) === false",
+            "document.currentScript === null",
+        ],
+    );
+}
+
+#[test]
+fn a_document_in_quirks_mode_says_so_and_scrolls_its_body() {
+    check(
+        "<body><p id=p></p></body>",
+        &[
+            "document.compatMode === 'BackCompat'",
+            "document.scrollingElement === document.body",
+        ],
+    );
+}
+
+#[test]
+fn the_document_lists_its_forms_images_scripts_and_links_live() {
+    check(
+        "<body><form></form><img><img><script></script><a id=a href=x></a><a id=n></a>\
+         <map><area href=y></map><svg><a href=z></a></svg></body>",
+        &[
+            "document.forms.length === 1 && document.images.length === 2 && document.scripts.length === 1",
+            "document.forms instanceof HTMLCollection && document.images[1].localName === 'img'",
+            "document.links.length === 2 && document.links[0].id === 'a' && document.links[1].localName === 'area'",
+            "const links = document.links; document.getElementById('n').setAttribute('href', 'w'); links.length === 3",
+            "document.getElementById('a').removeAttribute('href'); links.length === 2",
+            "const forms = document.forms; document.body.append(document.createElement('form')); forms.length === 2",
+        ],
+    );
+}
+
+#[test]
+fn get_elements_by_name_is_a_live_node_list() {
+    check(
+        "<body><input name=q id=one><p name=q></p><input name=other id=two></body>",
+        &[
+            "const q = document.getElementsByName('q'); q instanceof NodeList && q.length === 2 && q[0].id === 'one'",
+            "document.getElementById('two').setAttribute('name', 'q'); q.length === 3 && q.item(2).id === 'two'",
+            "let seen = []; q.forEach(e => seen.push(e.localName)); seen.join() === 'input,p,input'",
+            "document.getElementById('one').remove(); q.length === 2",
+            "document.getElementsByName('').length === 0 && document.getElementsByName('none').length === 0",
+        ],
+    );
+}
+
+#[test]
+fn the_document_url_follows_push_state_and_fragment_navigations() {
+    check_asking(
+        "<body></body>",
+        &[
+            "history.pushState({}, '', '/pushed'); document.URL === 'https://example.com/pushed'",
+            "location.hash = '#h'; document.URL === location.href && document.documentURI === location.href",
+            "history.replaceState(null, '', 'replaced?q'); document.URL === 'https://example.com/replaced?q'",
+        ],
+    );
+}

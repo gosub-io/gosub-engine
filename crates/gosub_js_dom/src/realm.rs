@@ -107,6 +107,9 @@ pub struct DomData<R: Runtime> {
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
+    /// The script element whose script runs now: `document.currentScript`.
+    #[trace(skip)]
+    pub(crate) current_script: Cell<Option<NodeId>>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -135,6 +138,7 @@ impl<R: Runtime> DomData<R> {
             unstarted_scripts: RefCell::default(),
             forced_async: RefCell::default(),
             script_loader: RefCell::default(),
+            current_script: Cell::new(None),
         }
     }
 
@@ -222,6 +226,12 @@ fn write_now<'s, R: Runtime, T>(s: &mut R::Scope<'s>, f: impl FnOnce(&mut dyn Do
 pub fn set_readiness<'s, R: Runtime>(s: &mut R::Scope<'s>, readiness: DocumentReadiness) -> JsResult<()> {
     dom::<R>(s)?.readiness.set(readiness);
     Ok(())
+}
+
+/// Says which script element's script runs now (`document.currentScript`), `None` for one
+/// that is not an element's. Returns the one before, to put back when the script ends.
+pub fn set_current_script<'s, R: Runtime>(s: &mut R::Scope<'s>, element: Option<NodeId>) -> JsResult<Option<NodeId>> {
+    Ok(dom::<R>(s)?.current_script.replace(element))
 }
 
 pub(crate) fn readiness<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<DocumentReadiness> {

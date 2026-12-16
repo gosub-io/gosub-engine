@@ -1,14 +1,19 @@
 //! `Document` (DOM 4.5, with HTML 3.1's additions) and `DocumentFragment` (DOM 4.7).
 
 use gosub_html5::document::mutation::MutationError;
+use gosub_html5::document::query::Collection;
 use gosub_interface::script::DocumentReadiness;
 use gosub_js::{DomString, JsResult, Runtime, Scope};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_api::location::Location;
+use gosub_js_api::url::Url;
 use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
 use crate::child_node;
+use crate::html_collection::HTMLCollectionData;
 use crate::node::{Node, NodeData};
+use crate::node_list::{NodeList, NodeListData};
 use crate::parent_node;
 use crate::realm::{self, change, held, node_of, read, settle, wrap, wrap_opt, write};
 use crate::tree::DomTree;
@@ -202,6 +207,188 @@ impl Document {
     fn default_view<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let root = read::<R, _>(s, |doc| doc.root())?;
         Ok((this.id() == root).then(|| s.global()))
+    }
+
+    /// "visible" for the realm's document, which is shown; "hidden" for any other, which has
+    /// no browsing context (HTML 6.2).
+    #[attribute(readonly)]
+    fn visibility_state<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let shown = is_realms::<R>(s, this.id())?;
+        Ok(if shown { "visible" } else { "hidden" }.to_owned())
+    }
+
+    #[attribute(readonly)]
+    fn hidden<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        Ok(!is_realms::<R>(s, this.id())?)
+    }
+
+    /// The URL of the document that led here (HTML 3.1.2). The navigation's referrer does not
+    /// reach the document, so this is what a document reached without one gives.
+    #[attribute(readonly)]
+    fn referrer<R: Runtime>(_this: &NodeData<R>) -> String {
+        String::new()
+    }
+
+    /// The script element whose script runs now, null between scripts, in a listener or a
+    /// timer (HTML 3.1.3).
+    #[attribute(readonly)]
+    fn current_script<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        if !is_realms::<R>(s, this.id())? {
+            return Ok(None);
+        }
+        let current = realm::dom::<R>(s)?.current_script.get();
+        let current = match current {
+            Some(id) => read::<R, _>(s, |doc| doc.has_node(id).then_some(id))?,
+            None => None,
+        };
+        wrap_opt::<R>(s, current)
+    }
+
+    /// The document's URL (DOM 4.5), "about:blank" for one without, and for a document a
+    /// script made.
+    #[attribute(readonly, name = "URL")]
+    fn url<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        document_url::<R>(s, this.id())
+    }
+
+    #[attribute(readonly, name = "documentURI")]
+    fn document_uri<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        document_url::<R>(s, this.id())
+    }
+
+    /// The host of the document's URL, without a port; "" for a URL without one (HTML
+    /// 7.1.5.1).
+    #[attribute]
+    fn domain<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let url = document_url::<R>(s, this.id())?;
+        Ok(Url::parse(&url, None)
+            .map(|url| url.hostname().to_owned())
+            .unwrap_or_default())
+    }
+
+    /// HTML 7.1.5.1: a value that is not the domain or a suffix of it after a dot is a
+    /// `SecurityError`, and so is any value for a URL without a host. One that is changes
+    /// nothing: the document's agent cluster is origin-keyed, the step that returns before the
+    /// origin is set. The public suffix list is not checked, so a public suffix (`com`) is let
+    /// through as a suffix.
+    fn set_domain<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        let url = document_url::<R>(s, this.id())?;
+        let domain = Url::parse(&url, None)
+            .map(|url| url.hostname().to_owned())
+            .unwrap_or_default();
+        let value = value.to_ascii_lowercase().to_string_lossy().into_owned();
+        let suffix = !value.is_empty()
+            && domain
+                .strip_suffix(value.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        if domain.is_empty() || !suffix {
+            return Err(dom_exception::throw::<R>(
+                s,
+                ErrorName::SecurityError,
+                &format!("'{value}' is not a suffix of the document's domain"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// "BackCompat" in quirks mode, "CSS1Compat" otherwise (DOM 4.5).
+    #[attribute(readonly)]
+    fn compat_mode<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let quirks = read::<R, _>(s, |doc| doc.quirks())?;
+        Ok(if quirks { "BackCompat" } else { "CSS1Compat" }.to_owned())
+    }
+
+    /// The document's encoding (DOM 4.5). Which one the page was decoded with does not reach
+    /// the document; pages are UTF-8 nearly always, and a document a script made always is.
+    #[attribute(readonly)]
+    fn character_set<R: Runtime>(_this: &NodeData<R>) -> String {
+        "UTF-8".to_owned()
+    }
+
+    #[attribute(readonly)]
+    fn charset<R: Runtime>(_this: &NodeData<R>) -> String {
+        "UTF-8".to_owned()
+    }
+
+    #[attribute(readonly)]
+    fn input_encoding<R: Runtime>(_this: &NodeData<R>) -> String {
+        "UTF-8".to_owned()
+    }
+
+    /// Whether the document is where the user's input goes (HTML 6.6.5): the realm's document,
+    /// the page shown; not a document a script made.
+    #[operation]
+    fn has_focus<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        is_realms::<R>(s, this.id())
+    }
+
+    /// The element that scrolls the viewport (CSSOM View 5): the body in quirks mode, the
+    /// document element otherwise. In quirks mode a body that is potentially scrollable should
+    /// give null; whether it is is not asked.
+    #[attribute(readonly)]
+    fn scrolling_element<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let element = read::<R, _>(s, |doc| {
+            if doc.quirks() {
+                doc.body(this.id()).filter(|&body| doc.is_html_named(body, "body"))
+            } else {
+                doc.document_element(this.id())
+            }
+        })?;
+        wrap_opt::<R>(s, element)
+    }
+
+    /// The document's `form` elements, live (HTML 3.1.4).
+    #[attribute(readonly)]
+    fn forms<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::collection::<R>(s, HTMLCollectionData::of(this.id(), Collection::HtmlNamed(&["form"])))
+    }
+
+    #[attribute(readonly)]
+    fn images<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::collection::<R>(s, HTMLCollectionData::of(this.id(), Collection::HtmlNamed(&["img"])))
+    }
+
+    #[attribute(readonly)]
+    fn scripts<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::collection::<R>(s, HTMLCollectionData::of(this.id(), Collection::HtmlNamed(&["script"])))
+    }
+
+    /// The `a` and `area` elements with an `href`, live.
+    #[attribute(readonly)]
+    fn links<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        realm::collection::<R>(s, HTMLCollectionData::of(this.id(), Collection::Links))
+    }
+
+    /// The HTML elements whose `name` attribute is `element_name`, as a live `NodeList`
+    /// (HTML 3.1.4).
+    #[operation]
+    fn get_elements_by_name<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        element_name: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        // a name that is not valid text is no element's
+        let collection = element_name
+            .as_str()
+            .map_or(Collection::Nothing, |name| Collection::Name(name.to_owned()));
+        let owner = wrap::<R>(s, this.id())?;
+        let list = s.new_instance::<NodeList>(NodeListData::elements(this.id(), collection))?;
+        if let Some(data) = s.unwrap::<NodeList>(list) {
+            data.hold(s, owner);
+        }
+        Ok(list)
+    }
+
+    /// No editing commands are supported, so none is run (HTML's `execCommand`, obsolete):
+    /// false.
+    #[operation]
+    fn exec_command<R: Runtime>(
+        _this: &NodeData<R>,
+        _command_id: DomString,
+        #[optional] _show_ui: Option<bool>,
+        #[optional] _value: Option<DomString>,
+    ) -> bool {
+        false
     }
 
     /// An empty selection (see [`crate::selection`]).
@@ -444,4 +631,23 @@ fn title_element(doc: &dyn DomTree, document: NodeId) -> Option<NodeId> {
         stack.extend(doc.children(node).iter().rev());
     }
     None
+}
+
+/// Whether `document` is the realm's document, the one its window shows.
+fn is_realms<'s, R: Runtime>(s: &mut R::Scope<'s>, document: NodeId) -> JsResult<bool> {
+    Ok(read::<R, _>(s, |doc| doc.root())? == document)
+}
+
+/// The URL of `document`: for the realm's document the window's `location`, which follows
+/// `pushState`, `replaceState` and fragment navigations (HTML 7.4.6.4, "URL and history update
+/// steps"), else the URL it was loaded from; "about:blank" for any other or one without.
+fn document_url<'s, R: Runtime>(s: &mut R::Scope<'s>, document: NodeId) -> JsResult<String> {
+    if !is_realms::<R>(s, document)? {
+        return Ok("about:blank".to_owned());
+    }
+    if let Some(url) = gosub_js_api::location::current::<R>(s)? {
+        return Ok(url.href().to_owned());
+    }
+    let url = read::<R, _>(s, |doc| doc.url())?;
+    Ok(url.unwrap_or_else(|| "about:blank".to_owned()))
 }

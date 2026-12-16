@@ -218,6 +218,7 @@ impl PageScripts {
         let origin = ScriptOrigin {
             url: self.url.clone(),
             line: 0,
+            element: None,
         };
         self.reports.lock().origin = clip_script_text(origin.url.clone());
         let mut inner = self.inner.borrow_mut();

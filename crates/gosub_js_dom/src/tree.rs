@@ -19,7 +19,7 @@ use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::interaction::InteractionState;
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_shared::byte_stream::Location;
 use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
@@ -117,6 +117,10 @@ pub trait DomTree {
     /// The document's URL, serialized; `None` when it has none.
     fn url(&self) -> Option<String> {
         None
+    }
+    /// Whether the document is in quirks mode.
+    fn quirks(&self) -> bool {
+        false
     }
     /// Told each time the realm takes the document to write to it.
     fn note_write(&mut self) {}
@@ -525,6 +529,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::url(self).map(String::from)
     }
 
+    fn quirks(&self) -> bool {
+        Document::quirks_mode(self) == QuirksMode::Quirks
+    }
+
     fn note_write(&mut self) {
         DocumentImpl::note_write(self);
     }
@@ -589,12 +597,15 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
     }
 
     fn collection_changes(&self, collection: &Collection) -> (u64, u64) {
-        let classes = if collection.reads_classes() {
+        let attributes = if collection.reads_attributes() {
+            // every attribute change, `href` and `name` among them
+            DocumentImpl::changes(self)
+        } else if collection.reads_classes() {
             self.class_changes()
         } else {
             0
         };
-        (self.tree_changes(), classes)
+        (self.tree_changes(), attributes)
     }
 
     fn name_changes(&self) -> u64 {

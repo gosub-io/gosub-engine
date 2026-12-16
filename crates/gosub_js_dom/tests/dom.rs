@@ -775,6 +775,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn resolve_url(&self, url: &str) -> Option<String> {
         self.inner().resolve_url(url)
     }
+    fn quirks(&self) -> bool {
+        self.inner().quirks()
+    }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }

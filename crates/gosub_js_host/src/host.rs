@@ -575,6 +575,7 @@ impl<R: Runtime> JsHost<R> {
     }
 
     fn run(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
+        let element = origin.element;
         let origin = gosub_js::ScriptOrigin {
             url: origin.url.clone(),
             line: origin.line,
@@ -585,10 +586,19 @@ impl<R: Runtime> JsHost<R> {
         let page = self.dom == Dom::Installed;
 
         let result = self.realm.enter(|s| {
+            // the element is `document.currentScript` while its script runs
+            let before = if page {
+                gosub_js_dom::set_current_script::<R>(s, element).ok().flatten()
+            } else {
+                None
+            };
             let caught = s.try_catch(|s| {
                 let value = s.evaluate(source, &origin)?;
                 plain::<R>(s, value, stringify)
             });
+            if page {
+                let _ = gosub_js_dom::set_current_script::<R>(s, before);
+            }
             match caught {
                 Ok(value) => Ok(value),
                 Err(Caught::Exception {
@@ -1011,6 +1021,7 @@ pub(crate) mod tests {
         ScriptOrigin {
             url: "https://example.org/".to_owned(),
             line: 0,
+            element: None,
         }
     }
 
@@ -1398,6 +1409,7 @@ pub(crate) mod tests {
         let origin = ScriptOrigin {
             url: "https://example.org/page.html".to_owned(),
             line: 10,
+            element: None,
         };
 
         let error = host.execute("\n\n  missing()", &origin).unwrap_err();
@@ -2450,6 +2462,37 @@ pub(crate) mod tests {
                     to_change(&mut doc)
                 ),
                 text("set")
+            );
+        }
+
+        #[test]
+        fn current_script_is_the_element_whose_script_runs() {
+            let mut host = lending_host();
+            let mut doc = parse("<script id=s></script><p id=a>one</p>");
+            let script = doc.node_by_dom_id_in(NodeId::root(), &"s".into());
+            let of_script = ScriptOrigin {
+                element: script,
+                ..origin()
+            };
+
+            assert_eq!(
+                host.execute_with(
+                    "var later = 'unset'; setTimeout(() => { later = document.currentScript }, 0); \
+                     document.currentScript.id",
+                    &of_script,
+                    to_change(&mut doc)
+                ),
+                text("s")
+            );
+            assert_eq!(
+                host.execute_with("String(document.currentScript)", &origin(), to_change(&mut doc)),
+                text("null")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            host.run_timers_with(to_change(&mut doc)).unwrap();
+            assert_eq!(
+                host.execute_with("String(later)", &origin(), to_change(&mut doc)),
+                text("null")
             );
         }
 

@@ -415,3 +415,35 @@ fn a_document_without_a_url_has_no_storage() {
     );
     assert!(asked.is_empty());
 }
+
+#[test]
+fn current_script_is_the_inserted_script_while_it_runs() {
+    check(
+        PAGE,
+        &[
+            MAKE,
+            "const s = make('window.seen = document.currentScript; \
+                 const inner = make(\"window.inner = document.currentScript\"); \
+                 inner.id = \"inner\"; document.body.appendChild(inner); \
+                 window.back = document.currentScript'); \
+             s.id = 'outer'; document.body.appendChild(s); \
+             seen === s && window.inner === inner && back === s && document.currentScript === null",
+        ],
+    );
+}
+
+#[test]
+fn current_script_is_the_loaded_script_while_it_runs() {
+    check_loads(
+        PAGE,
+        &[
+            MAKE,
+            "const s = make(''); s.src = 'x.js'; s.id = 'x'; document.body.appendChild(s); true",
+        ],
+        &[(
+            "https://a.test/dir/x.js",
+            Some("window.seen = document.currentScript.id"),
+        )],
+        &["seen === 'x' && document.currentScript === null"],
+    );
+}
