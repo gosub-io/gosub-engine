@@ -1157,6 +1157,7 @@ fn a_node_the_host_deleted_makes_no_nodes_to_insert() {
             "p.append('a', 'b')",
             "p.before('a')",
             "p.insertAdjacentText('afterbegin', 'a')",
+            "t.splitText(0)",
         ] {
             let result = run_or_throw(s, script);
             assert!(
@@ -4182,5 +4183,47 @@ fn base_uri_without_a_document_url_is_about_blank() {
     check(
         "<body><p id=p></p></body>",
         &["document.baseURI === 'about:blank' && document.getElementById('p').baseURI === 'about:blank'"],
+    );
+}
+
+#[test]
+fn character_data_methods_count_utf16_code_units() {
+    check(
+        "<body></body>",
+        &[
+            "const t = document.createTextNode('ab\u{1F600}cd'); t.length === 6",
+            "t.substringData(2, 2) === '\u{1F600}' && t.substringData(3, 100) === '\\uDE00cd' && t.substringData(6, 1) === ''",
+            "t.appendData('e'); t.insertData(0, '_'); t.data === '_ab\u{1F600}cde'",
+            "t.deleteData(3, 2); t.data === '_abcde'",
+            "t.deleteData(5, 99); t.data === '_abcd'",
+            "t.replaceData(1, 2, 'XYZ'); t.data === '_XYZcd'",
+            "t.replaceData(0, 0, '!'); t.insertData(t.length, '?'); t.data === '!_XYZcd?'",
+            "const c = document.createComment('xy'); c.appendData('z'); c.data === 'xyz'",
+            "t.insertData(1, '\\uD800'); t.substringData(1, 1) === '\\uD800'",
+            &format!("({THROWN})(() => t.substringData(t.length + 1, 0)) === 'IndexSizeError 1'"),
+            &format!("({THROWN})(() => t.insertData(99, 'x')) === 'IndexSizeError 1'"),
+            &format!("({THROWN})(() => t.deleteData(99, 1)) === 'IndexSizeError 1'"),
+            &format!("({THROWN})(() => t.replaceData(99, 1, '')) === 'IndexSizeError 1'"),
+            // -1 is 2^32 - 1 as an unsigned long
+            &format!("({THROWN})(() => t.insertData(-1, 'x')) === 'IndexSizeError 1'"),
+            &format!("({THROWN})(() => t.deleteData(-1, 0)) === 'IndexSizeError 1'"),
+        ],
+    );
+}
+
+#[test]
+fn split_text_moves_the_rest_into_a_new_node_after_this_one() {
+    check(
+        "<body><p id=p>hello<i id=i></i></p></body>",
+        &[
+            KIDS,
+            "const p = document.getElementById('p'); const t = p.firstChild; const n = t.splitText(2); \
+             t.data === 'he' && n.data === 'llo' && n instanceof Text && kids(p) === '#text:he #text:llo i'",
+            "const e = n.splitText(3); e.data === '' && kids(p) === '#text:he #text:llo #text: i'",
+            "const lone = document.createTextNode('ab'); const rest = lone.splitText(0); \
+             lone.data === '' && rest.data === 'ab' && rest.parentNode === null && rest.ownerDocument === document",
+            &format!("({THROWN})(() => t.splitText(3)) === 'IndexSizeError 1' && t.data === 'he'"),
+            "!('splitText' in Comment.prototype)",
+        ],
     );
 }

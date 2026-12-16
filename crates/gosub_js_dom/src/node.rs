@@ -560,6 +560,51 @@ impl CharacterData {
         Ok(u32::try_from(units).unwrap_or(u32::MAX))
     }
 
+    /// `count` code units from `offset`, fewer at the end of the data.
+    #[operation]
+    fn substring_data<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        offset: u32,
+        count: u32,
+    ) -> JsResult<DomString> {
+        let units = units::<R>(s, this.id)?;
+        let (start, end) = span::<R>(s, units.len(), offset, count)?;
+        Ok(DomString::from_utf16(&units[start..end]))
+    }
+
+    #[operation]
+    fn append_data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, data: DomString) -> JsResult<()> {
+        let length = units::<R>(s, this.id)?.len();
+        replace_data_units::<R>(s, this.id, u32::try_from(length).unwrap_or(u32::MAX), 0, &data)
+    }
+
+    #[operation]
+    fn insert_data<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        offset: u32,
+        data: DomString,
+    ) -> JsResult<()> {
+        replace_data_units::<R>(s, this.id, offset, 0, &data)
+    }
+
+    #[operation]
+    fn delete_data<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, offset: u32, count: u32) -> JsResult<()> {
+        replace_data_units::<R>(s, this.id, offset, count, &DomString::default())
+    }
+
+    #[operation]
+    fn replace_data<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        offset: u32,
+        count: u32,
+        data: DomString,
+    ) -> JsResult<()> {
+        replace_data_units::<R>(s, this.id, offset, count, &data)
+    }
+
     #[attribute(readonly)]
     fn previous_element_sibling<'s, R: Runtime>(
         this: &NodeData<R>,
@@ -613,9 +658,30 @@ impl CharacterData {
 
 pub struct Text;
 
-// interface Text : CharacterData
+// interface Text : CharacterData, without wholeText
 #[interface(extends = CharacterData)]
-impl Text {}
+impl Text {
+    /// Moves the data from `offset` on into a new text node, after this one when it has a
+    /// parent (DOM 4.11). Returns the new node.
+    #[operation]
+    fn split_text<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, offset: u32) -> JsResult<R::Object<'s>> {
+        held::<R>(s, this.id)?;
+        let units = units::<R>(s, this.id)?;
+        let (start, _) = span::<R>(s, units.len(), offset, 0)?;
+        let id = this.id;
+        let new = change::<R, _>(s, |doc| {
+            let document = doc.owner_document(id);
+            let new = doc.create_text(document, DomString::from_utf16(&units[start..]));
+            if let Some(parent) = doc.parent(id) {
+                let next = doc.next_sibling(id);
+                doc.pre_insert(new, parent, next)?;
+            }
+            doc.set_character_data(id, DomString::from_utf16(&units[..start]));
+            Ok(new)
+        })?;
+        wrap::<R>(s, new)
+    }
+}
 
 pub struct Comment;
 
@@ -653,6 +719,42 @@ pub(crate) fn remove_node<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> J
         }
     })?;
     settle::<R>(s, &[id])
+}
+
+/// The data of character data node `id`, in UTF-16 code units.
+fn units<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<Vec<u16>> {
+    read::<R, _>(s, |doc| {
+        doc.character_data(id).map(DomString::to_utf16).unwrap_or_default()
+    })
+}
+
+/// The code units `offset..offset + count` of data `length` long, cut at its end; an
+/// `IndexSizeError` when `offset` is past it.
+fn span<'s, R: Runtime>(s: &mut R::Scope<'s>, length: usize, offset: u32, count: u32) -> JsResult<(usize, usize)> {
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    if offset > length {
+        return Err(dom_exception::throw::<R>(
+            s,
+            ErrorName::IndexSizeError,
+            "the offset is past the end of the data",
+        ));
+    }
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    Ok((offset, offset + count.min(length - offset)))
+}
+
+/// "Replace data" (DOM 4.10): `count` code units from `offset` make way for `data`.
+fn replace_data_units<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    id: NodeId,
+    offset: u32,
+    count: u32,
+    data: &DomString,
+) -> JsResult<()> {
+    let mut units = units::<R>(s, id)?;
+    let (start, end) = span::<R>(s, units.len(), offset, count)?;
+    units.splice(start..end, data.to_utf16());
+    write::<R, _>(s, |doc| doc.set_character_data(id, DomString::from_utf16(&units)))
 }
 
 /// The root of `id`'s tree: up the parents only, so a shadow root or a template's contents is
