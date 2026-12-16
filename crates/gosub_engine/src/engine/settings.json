@@ -29,6 +29,7 @@
       "type": "b",
       "label": "Local DNS table",
       "default": "b:true",
+      "restart": true,
       "description": "Answer the names in the local DNS table from the table, before any resolver and in every mode. Off, the table is kept but not used."
     },
     {
@@ -36,6 +37,7 @@
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
+      "restart": true,
       "description": "Names pointed at fixed addresses, one entry per name=address; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= with no address blocks the name. *.example.test covers every name under example.test but not example.test itself: add example.test= or example.test=address for that. An entry replaces the resolver's answer, it is not merged with it. Names are matched as a lookup normalizes them (case, a trailing dot, international names). Entries with localhost, an IP address as name, a port, or 0.0.0.0 or :: as address are left out with a warning. A proxy that resolves names itself does not see this table."
     },
     {

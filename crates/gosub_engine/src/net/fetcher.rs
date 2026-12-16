@@ -8,7 +8,9 @@ pub use gosub_sonar::net::fetcher_context::FetcherContext;
 /// present falls back to [`FetcherConfig::default`] (the gosub-sonar defaults, including the user
 /// agent).
 pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
-    FetcherSettings::from_config(cfg).fetcher_config()
+    // Runs on each zone's first fetch; the DNS settings are not needed here, and parsing a
+    // large override table every time would be wasted work.
+    FetcherSettings::read(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
 }
 
 /// What the `net.*` and `dns.*` settings set on a fetcher, read once from the settings store.
@@ -33,6 +35,20 @@ pub struct FetcherSettings {
 
 impl FetcherSettings {
     pub fn from_config(cfg: &gosub_config::Config) -> Self {
+        // `value_string` because `get_string` warns on a setting that is not a string, and
+        // dns.local.* are a bool and a map.
+        let dns = gosub_dns::DnsConfig::from_settings(|key| match cfg.get(key) {
+            Ok(Some(value)) => value.value_string(),
+            Ok(None) => String::new(),
+            Err(err) => {
+                log::warn!("config error: {err}");
+                String::new()
+            }
+        });
+        Self::read(cfg, dns)
+    }
+
+    fn read(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         use std::time::Duration;
 
         // A body timeout of 0 means "no limit".
@@ -53,7 +69,7 @@ impl FetcherSettings {
             req_timeout: Duration::from_secs(cfg.get_uint("net.timeout.request_secs") as u64),
             read_idle_timeout: Duration::from_secs(cfg.get_uint("net.timeout.read_idle_secs") as u64),
             total_body_timeout: (body_secs > 0).then(|| Duration::from_secs(body_secs as u64)),
-            dns: gosub_dns::DnsConfig::from_settings(|key| cfg.get_string(key)),
+            dns,
         }
     }
 
@@ -481,6 +497,42 @@ mod settings_tests {
         let dns = FetcherSettings::from_config(&cfg).dns;
         let errors: Vec<String> = dns.errors().iter().map(ToString::to_string).collect();
         assert_eq!(errors, ["dns.mode: 'doh' is not a mode this engine has"]);
+    }
+
+    /// Remembers which keys were asked for.
+    #[derive(Default)]
+    struct Recording(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+    impl gosub_config::StorageAdapter for Recording {
+        fn get(&self, key: &str) -> Result<Option<Setting>, gosub_config::Error> {
+            self.0.lock().push(key.to_string());
+            Ok(None)
+        }
+        fn set(&self, _key: &str, _value: Setting) -> Result<(), gosub_config::Error> {
+            Ok(())
+        }
+        fn remove(&self, _key: &str) -> Result<(), gosub_config::Error> {
+            Ok(())
+        }
+        fn all(&self) -> Result<std::collections::HashMap<String, Setting>, gosub_config::Error> {
+            Ok(std::collections::HashMap::new())
+        }
+    }
+
+    /// A zone's fetchers are built from `fetcher_config_from`, so it must not read (and parse)
+    /// the override table each time.
+    #[test]
+    fn the_zone_fetcher_config_reads_no_dns_settings() {
+        let read = Recording::default();
+        let keys = read.0.clone();
+        // No schema: a schema seeds its defaults, and those are read without asking the storage.
+        let cfg = gosub_config::Config::with_storage(Vec::new(), Box::new(read));
+
+        fetcher_config_from(&cfg);
+        let dns: Vec<String> = keys.lock().iter().filter(|k| k.starts_with("dns.")).cloned().collect();
+        assert!(dns.is_empty(), "{dns:?}");
+
+        FetcherSettings::from_config(&cfg);
+        assert!(keys.lock().iter().any(|k| k.starts_with("dns.")));
     }
 
     /// Unset and empty are the same: the compat UA, never sonar's own.
