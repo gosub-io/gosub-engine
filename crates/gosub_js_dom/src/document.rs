@@ -7,6 +7,7 @@ use gosub_js_api::location::Location;
 use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
+use crate::child_node;
 use crate::node::{Node, NodeData};
 use crate::parent_node;
 use crate::realm::{self, change, held, node_of, read, settle, wrap, wrap_opt, write};
@@ -281,6 +282,33 @@ impl Document {
     }
 
     #[operation]
+    fn prepend<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::prepend::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn append<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::append::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn replace_children<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_children::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
     fn query_selector<'s, R: Runtime>(
         this: &NodeData<R>,
         s: &mut R::Scope<'s>,
@@ -357,6 +385,33 @@ impl DocumentFragment {
     #[attribute(readonly)]
     fn children<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
         realm::children::<R>(s, this)
+    }
+
+    #[operation]
+    fn prepend<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::prepend::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn append<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::append::<R>(s, this.id(), nodes)
+    }
+
+    #[operation]
+    fn replace_children<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_children::<R>(s, this.id(), nodes)
     }
 
     #[operation]

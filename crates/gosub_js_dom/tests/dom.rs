@@ -654,6 +654,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn replace_all(&mut self, parent: NodeId, nodes: &[NodeId]) {
         self.inner_mut().replace_all(parent, nodes);
     }
+    fn replace_children(&mut self, parent: NodeId, node: NodeId) -> Result<(), MutationError> {
+        self.inner_mut().replace_children(parent, node)
+    }
     fn parse_fragment(&mut self, context: Option<NodeId>, markup: &str) -> Vec<NodeId> {
         self.inner_mut().parse_fragment(context, markup)
     }
@@ -1125,6 +1128,36 @@ fn a_node_the_host_deleted_cannot_be_cloned() {
         let id = doc.borrow().node_by_named_id("p").expect("p is in the page");
         doc.borrow_mut().delete_node_by_id(id);
         for script in ["p.cloneNode() === p", "p.cloneNode(true) === p"] {
+            let result = run_or_throw(s, script);
+            assert!(
+                result.contains("TypeError") && result.contains("no longer in the document"),
+                "{script}: {result}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_node_the_host_deleted_makes_no_nodes_to_insert() {
+    let doc = parse_impl("<body><p id=p>x</p></body>");
+    let handle = Rc::clone(&doc) as DocHandle;
+    realm().enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, handle)).is_err() {
+            panic!("install failed");
+        }
+        assert_eq!(
+            run_or_throw(s, "var p = document.getElementById('p'); var t = p.firstChild; t.data"),
+            "x"
+        );
+        let id = doc.borrow().node_by_named_id("p").expect("p is in the page");
+        let text = gosub_js_dom::DomTree::children(&*doc.borrow(), id)[0];
+        doc.borrow_mut().delete_node_by_id(text);
+        doc.borrow_mut().delete_node_by_id(id);
+        for script in [
+            "p.append('a', 'b')",
+            "p.before('a')",
+            "p.insertAdjacentText('afterbegin', 'a')",
+        ] {
             let result = run_or_throw(s, script);
             assert!(
                 result.contains("TypeError") && result.contains("no longer in the document"),
@@ -3811,5 +3844,343 @@ fn the_title_keeps_its_code_units() {
             "const t = document.querySelector('title'); t.textContent = '\\uD83D'; \
              t.appendChild(document.createTextNode('\\uDE00')); document.title === '\\uD83D\\uDE00'",
         ],
+    );
+}
+
+/// The ids, or `#text:data` and `#comment:data`, of node `n`'s children.
+const KIDS: &str = "globalThis.kids = (n) => [...n.childNodes].map((c) => c.nodeType === 1 ? c.id : \
+    c.nodeName + ':' + c.data).join(' '); true";
+
+#[test]
+fn append_and_prepend_take_nodes_and_strings_in_order() {
+    check(
+        "<body><div id=d><i id=x></i></div><p id=a></p><p id=b></p></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); d.append(document.getElementById('a'), 'one', document.getElementById('b')); \
+             kids(d) === 'x a #text:one b'",
+            "d.prepend('zero', 7); kids(d) === '#text:zero #text:7 x a #text:one b'",
+            "(() => { const e = document.createElement('div'); e.prepend('p'); e.append(); e.prepend(); return kids(e) === '#text:p'; })()",
+            "(() => { const e = document.createElement('div'); e.append(null, undefined); return kids(e) === '#text:null #text:undefined'; })()",
+            "Element.prototype.append.length === 0 && Document.prototype.prepend.length === 0",
+        ],
+    );
+}
+
+#[test]
+fn append_moves_a_fragments_children_and_empties_it() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            KIDS,
+            "const f = document.createDocumentFragment(); const p = document.createElement('p'); p.id = 'p'; \
+             f.append(p, 'x'); const d = document.getElementById('d'); d.append(f, 'y'); \
+             kids(d) === 'p #text:x #text:y' && f.childNodes.length === 0 && p.parentNode === d",
+            "f.replaceChildren('a', 'b'); f.childNodes.length === 2 && f.textContent === 'ab'",
+            "f.prepend(document.createElement('i')); f.firstChild.nodeName === 'I'",
+        ],
+    );
+}
+
+#[test]
+fn the_parent_node_inserts_go_through_the_pre_insert_checks() {
+    check(
+        "<!DOCTYPE html><html><body><div id=d><p id=p></p></div></body></html>",
+        &[
+            &format!("({THROWN})(() => document.append(document.createElement('p'))) === 'HierarchyRequestError 3'"),
+            &format!("({THROWN})(() => document.prepend('text')) === 'HierarchyRequestError 3'"),
+            &format!(
+                "({THROWN})(() => document.getElementById('p').append(document.getElementById('d'))) === 'HierarchyRequestError 3'"
+            ),
+            &format!(
+                "({THROWN})(() => document.getElementById('d').append(document)) === 'HierarchyRequestError 3'"
+            ),
+            "document.getElementById('d').firstChild.id === 'p' && document.childNodes.length === 2",
+        ],
+    );
+}
+
+#[test]
+fn replace_children_takes_out_all_children_and_puts_the_nodes_in() {
+    check(
+        "<!DOCTYPE html><html><body><div id=d><p id=a></p>text<p id=b></p></div></body></html>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const a = document.getElementById('a'); \
+             d.replaceChildren('n', a); kids(d) === '#text:n a'",
+            "d.replaceChildren(); d.childNodes.length === 0 && a.parentNode === null",
+            "const o = document.cloneNode(true); d.replaceChildren(o.body); \
+             d.firstChild.ownerDocument === document && o.body === null",
+            "d.replaceChildren(); true",
+            "d.replaceChildren(a); d.replaceChildren(a); kids(d) === 'a'",
+            // the children it replaces do not count, but a second element or text does, and
+            // then nothing is taken out
+            &format!(
+                "({THROWN})(() => document.replaceChildren(document.createElement('a'), document.createElement('b'))) \
+                 === 'HierarchyRequestError 3'"
+            ),
+            &format!("({THROWN})(() => document.replaceChildren('text')) === 'HierarchyRequestError 3'"),
+            "document.documentElement !== null && document.childNodes.length === 2",
+            &format!(
+                "({THROWN})(() => d.replaceChildren(document.body)) === 'HierarchyRequestError 3' && kids(d) === 'a'"
+            ),
+        ],
+    );
+}
+
+#[test]
+fn replace_children_on_a_document_replaces_its_doctype_and_element() {
+    check(
+        "<!DOCTYPE html><html><body></body></html>",
+        &[
+            "const h = document.createElement('html'); h.id = 'new'; document.replaceChildren(h); \
+             document.childNodes.length === 1 && document.documentElement.id === 'new' && document.doctype === null",
+            "const f = document.createDocumentFragment(); const g = document.createElement('html'); g.id = 'g'; \
+             f.append(document.createComment('c'), g); document.replaceChildren(f); \
+             document.childNodes.length === 2 && document.documentElement.id === 'g'",
+            "document.replaceChildren(); document.childNodes.length === 0",
+        ],
+    );
+}
+
+#[test]
+fn before_and_after_put_the_nodes_next_to_this_one() {
+    check(
+        "<body><div id=d><i id=a></i><i id=b></i><i id=c></i></div><p id=p></p></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const [a, b, c] = ['a', 'b', 'c'].map((i) => document.getElementById(i)); \
+             b.before('x', document.getElementById('p')); kids(d) === 'a #text:x p b c'",
+            "b.after('y'); kids(d) === 'a #text:x p b #text:y c'",
+            "c.after('end'); a.before('start'); kids(d) === '#text:start a #text:x p b #text:y c #text:end'",
+        ],
+    );
+}
+
+#[test]
+fn before_and_after_skip_the_siblings_that_are_among_the_arguments() {
+    check(
+        "<body><div id=d><i id=a></i><i id=b></i><i id=c></i><i id=e></i></div></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const [a, b, c, e] = ['a', 'b', 'c', 'e'].map((i) => document.getElementById(i)); \
+             c.before(b, a); kids(d) === 'b a c e'",
+            "b.before(a, b); kids(d) === 'a b c e'",
+            "c.after(e, c); kids(d) === 'a b e c'",
+            "c.after(e, 't'); kids(d) === 'a b c e #text:t'",
+            "a.before(a); a.after(a); kids(d) === 'a b c e #text:t'",
+        ],
+    );
+}
+
+#[test]
+fn replace_with_puts_the_nodes_in_this_ones_place() {
+    check(
+        "<body><div id=d><i id=a></i><i id=b></i><i id=c></i></div></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const [a, b, c] = ['a', 'b', 'c'].map((i) => document.getElementById(i)); \
+             b.replaceWith('x', 'y'); kids(d) === 'a #text:x #text:y c' && b.parentNode === null",
+            "a.replaceWith(a); kids(d) === 'a #text:x #text:y c'",
+            "a.replaceWith(c, a); kids(d) === 'c a #text:x #text:y'",
+            "c.replaceWith(b, c, 'z'); kids(d) === 'b c #text:z a #text:x #text:y'",
+            "d.firstChild.replaceWith(); kids(d) === 'c #text:z a #text:x #text:y'",
+        ],
+    );
+}
+
+#[test]
+fn the_child_node_inserts_do_nothing_without_a_parent() {
+    check(
+        "<body></body>",
+        &[
+            "const e = document.createElement('p'); e.before('x'); e.after('y'); e.replaceWith('z'); \
+             e.parentNode === null && e.previousSibling === null && e.nextSibling === null",
+            // nothing is checked either, as the steps end before the conversion
+            "e.before(document); e.after(document); e.replaceWith(document); true",
+        ],
+    );
+}
+
+#[test]
+fn text_comment_and_doctype_have_before_after_and_replace_with() {
+    check(
+        "<!DOCTYPE html><html><body><div id=d>t<!--c--></div></body></html>",
+        &[
+            KIDS,
+            "['before', 'after', 'replaceWith', 'remove'].every((m) => typeof CharacterData.prototype[m] === 'function' && \
+             typeof DocumentType.prototype[m] === 'function' && typeof Element.prototype[m] === 'function')",
+            "const d = document.getElementById('d'); d.firstChild.before('0'); d.lastChild.after('9'); \
+             kids(d) === '#text:0 #text:t #comment:c #text:9'",
+            "d.childNodes[2].replaceWith('C'); kids(d) === '#text:0 #text:t #text:C #text:9'",
+            "document.doctype.after(document.createComment('x')); document.childNodes[1].nodeType === 8",
+            "document.doctype.replaceWith(); document.doctype === null",
+            "!('prepend' in CharacterData.prototype) && !('before' in Document.prototype) && 'append' in DocumentFragment.prototype",
+        ],
+    );
+}
+
+#[test]
+fn nodes_the_new_inserts_move_keep_their_wrappers() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            "(() => { const f = document.createDocumentFragment(); const p = document.createElement('p'); \
+             p.id = 'q'; p.mark = 7; const r = document.createElement('p'); r.id = 'r'; r.mark = 8; \
+             f.append(p); document.getElementById('d').append(f, r); \
+             const s = document.createElement('p'); s.id = 's'; s.mark = 9; r.replaceWith(s, 'x'); \
+             return r.parentNode === null; })()",
+            GC,
+            CHANGE,
+            "document.getElementById('q').mark === 7 && document.getElementById('s').mark === 9",
+        ],
+    );
+}
+
+#[test]
+fn the_fragment_a_multi_argument_insert_makes_is_freed() {
+    let counts = node_counts(
+        "<body><p id=p></p></body>",
+        &[
+            "true",
+            "const p = document.getElementById('p'); for (let i = 0; i < 200; i++) p.append('a', 'b'); true",
+            "p.replaceChildren(); true",
+        ],
+    );
+    // 400 text nodes in, and no fragment left behind
+    assert_eq!(counts[1], counts[0] + 400, "{counts:?}");
+    assert_eq!(counts[2], counts[0], "{counts:?}");
+}
+
+#[test]
+fn insert_adjacent_element_and_text_go_to_the_four_places() {
+    check(
+        "<body><div id=d><p id=p><i id=i></i></p></div></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const p = document.getElementById('p'); \
+             const mk = (id) => { const e = document.createElement('b'); e.id = id; return e; }; \
+             p.insertAdjacentElement('beforeBegin', mk('bb')) && p.insertAdjacentElement('AFTEREND', mk('ae')) && \
+             p.insertAdjacentElement('afterbegin', mk('ab')).id === 'ab' && p.insertAdjacentElement('beforeend', mk('be')) && \
+             kids(d) === 'bb p ae' && kids(p) === 'ab i be'",
+            "p.insertAdjacentText('beforebegin', '1'); p.insertAdjacentText('afterend', '2'); \
+             p.insertAdjacentText('afterbegin', '3'); p.insertAdjacentText('beforeend', '4'); \
+             kids(d) === 'bb #text:1 p #text:2 ae' && kids(p) === '#text:3 ab i be #text:4'",
+            "const lone = document.createElement('div'); lone.insertAdjacentElement('beforebegin', mk('n')) === null && \
+             lone.insertAdjacentElement('afterend', mk('n')) === null && lone.insertAdjacentText('afterend', 'x') === undefined",
+            &format!("({THROWN})(() => p.insertAdjacentElement('middle', mk('m'))) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p.insertAdjacentText('middle', 'm')) === 'SyntaxError 12'"),
+            &format!("({THROWN})(() => p.insertAdjacentElement('afterbegin', document.createTextNode('t'))).startsWith('not a DOMException: TypeError')"),
+            &format!("({THROWN})(() => p.insertAdjacentElement('afterbegin', d)) === 'HierarchyRequestError 3'"),
+        ],
+    );
+}
+
+#[test]
+fn insert_adjacent_text_that_goes_nowhere_is_freed() {
+    let counts = node_counts(
+        "<body></body>",
+        &[
+            "const lone = document.createElement('div'); true",
+            "for (let i = 0; i < 100; i++) lone.insertAdjacentText('afterend', 'x'); true",
+        ],
+    );
+    assert_eq!(counts[1], counts[0], "{counts:?}");
+}
+
+#[test]
+fn get_root_node_is_the_root_of_the_tree() {
+    check(
+        "<body><div id=d><p id=p></p></div><template id=t><i></i></template></body>",
+        &[
+            "document.getElementById('p').getRootNode() === document && document.getRootNode() === document",
+            "document.getElementById('p').getRootNode({ composed: true }) === document",
+            "const e = document.createElement('div'); const c = document.createElement('span'); e.append(c); \
+             c.getRootNode() === e && e.getRootNode() === e",
+            "const f = document.createDocumentFragment(); f.append(e); c.getRootNode() === f",
+            "const t = document.getElementById('t'); t.content.firstChild.getRootNode() === t.content",
+            "document.body.getRootNode(null) === document && document.body.getRootNode(undefined) === document",
+            &format!("({THROWN})(() => document.body.getRootNode(1)).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
+#[test]
+fn compare_document_position_gives_the_spec_bits() {
+    check(
+        "<body><div id=d><p id=a><i id=i></i></p><p id=b></p></div></body>",
+        &[
+            "const [d, a, b, i] = ['d', 'a', 'b', 'i'].map((x) => document.getElementById(x)); \
+             Node.DOCUMENT_POSITION_DISCONNECTED === 1 && Node.DOCUMENT_POSITION_PRECEDING === 2 && \
+             Node.DOCUMENT_POSITION_FOLLOWING === 4 && Node.DOCUMENT_POSITION_CONTAINS === 8 && \
+             Node.DOCUMENT_POSITION_CONTAINED_BY === 16 && Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC === 32 && \
+             a.DOCUMENT_POSITION_FOLLOWING === 4",
+            "a.compareDocumentPosition(a) === 0",
+            "a.compareDocumentPosition(b) === 4 && b.compareDocumentPosition(a) === 2",
+            "i.compareDocumentPosition(b) === 4 && b.compareDocumentPosition(i) === 2",
+            "i.compareDocumentPosition(d) === 10 && d.compareDocumentPosition(i) === 20",
+            "document.compareDocumentPosition(i) === 20 && i.compareDocumentPosition(document) === 10",
+            "const x = document.createElement('x'); const one = a.compareDocumentPosition(x); const two = x.compareDocumentPosition(a); \
+             (one & 0x21) === 0x21 && (two & 0x21) === 0x21 && (one & 6) !== 0 && (one & 6) + (two & 6) === 6 && \
+             a.compareDocumentPosition(x) === one",
+            &format!("({THROWN})(() => a.compareDocumentPosition(null)).startsWith('not a DOMException: TypeError')"),
+        ],
+    );
+}
+
+#[test]
+fn is_same_node_and_is_equal_node() {
+    check(
+        "<body><div id=one class=c title=t><p>x<!--y--></p></div><div title=t id=one class=c><p>x<!--y--></p></div>\
+         <div id=one class=c title=t><p>x<!--z--></p></div><div id=one class=c><p>x<!--y--></p></div></body>",
+        &[
+            "const [p, q, r, s] = document.body.children; p.isSameNode(p) && !p.isSameNode(q) && !p.isSameNode(null)",
+            "p.isEqualNode(q) && q.isEqualNode(p) && !p.isEqualNode(r) && !p.isEqualNode(s) && !p.isEqualNode(null)",
+            "p.isEqualNode(p.cloneNode(true)) && !p.isEqualNode(p.cloneNode(false))",
+            "!p.firstChild.firstChild.isEqualNode(p.firstChild.lastChild)",
+            "document.createTextNode('a').isEqualNode(document.createTextNode('a')) && \
+             !document.createTextNode('a').isEqualNode(document.createComment('a'))",
+            "document.doctype === null || document.doctype.isEqualNode(document.doctype.cloneNode())",
+            "document.isEqualNode(document.cloneNode(true))",
+        ],
+    );
+}
+
+#[test]
+fn is_equal_node_on_a_deep_tree_does_not_run_out_of_stack() {
+    check(
+        "<body></body>",
+        &[
+            "const deep = () => { const top = document.createElement('div'); let at = top; \
+             for (let i = 0; i < 100000; i++) { const c = document.createElement('div'); at.appendChild(c); at = c; } return top; }; \
+             deep().isEqualNode(deep())",
+        ],
+    );
+}
+
+#[test]
+fn normalize_drops_empty_text_and_joins_adjacent_text() {
+    check(
+        "<body><div id=d></div></body>",
+        &[
+            KIDS,
+            "const d = document.getElementById('d'); const t = document.createTextNode('a'); \
+             const i = document.createElement('i'); i.id = 'i'; \
+             d.append(t, 'b', '', 'c', i, '', document.createComment('k'), 'e', 'f'); \
+             i.append('1', '', '2'); d.normalize(); \
+             kids(d) === '#text:abc i #comment:k #text:ef' && d.firstChild === t && kids(i) === '#text:12'",
+            "(() => { const e = document.createElement('p'); e.append(''); e.normalize(); return e.childNodes.length === 0; })()",
+            "(() => { const x = document.createTextNode(''); x.normalize(); return x.data === ''; })()",
+            "(() => { const f = document.createDocumentFragment(); f.append('a', 'b'); f.normalize(); \
+             return f.childNodes.length === 1 && f.firstChild.data === 'ab'; })()",
+        ],
+    );
+}
+
+#[test]
+fn base_uri_without_a_document_url_is_about_blank() {
+    check(
+        "<body><p id=p></p></body>",
+        &["document.baseURI === 'about:blank' && document.getElementById('p').baseURI === 'about:blank'"],
     );
 }

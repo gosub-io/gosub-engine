@@ -12,6 +12,7 @@
 //! detached tree nothing reaches any more is freed from the document.
 
 mod activation;
+mod child_node;
 mod dataset;
 mod document;
 mod element;

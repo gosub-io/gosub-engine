@@ -163,6 +163,24 @@ fn scripts_in_a_fragment_run_in_tree_order() {
 }
 
 #[test]
+fn scripts_the_parent_and_child_node_inserts_connect_run() {
+    check(
+        PAGE,
+        &[
+            MAKE,
+            "globalThis.order = []; document.body.append(make('order.push(1)'), 'x', make('order.push(2)')); \
+             order.join() === '1,2'",
+            "document.body.prepend(make('order.push(3)')); document.body.firstChild.before(make('order.push(4)')); \
+             document.body.lastChild.after(make('order.push(5)')); order.join() === '1,2,3,4,5'",
+            "document.body.lastChild.replaceWith(make('order.push(6)')); \
+             document.body.lastChild.insertAdjacentElement('afterend', make('order.push(7)')); \
+             document.body.replaceChildren(make('order.push(8)')); order.join() === '1,2,3,4,5,6,7,8'",
+            "const box = document.createElement('div'); box.append(make('order.push(9)')); order.length === 8",
+        ],
+    );
+}
+
+#[test]
 fn a_script_made_by_the_parser_does_not_run_when_moved() {
     check(
         PAGE,

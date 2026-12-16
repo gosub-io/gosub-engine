@@ -554,3 +554,14 @@ fn a_select_value_is_its_selected_option() {
         ],
     );
 }
+
+#[test]
+fn base_uri_is_the_document_url() {
+    check(
+        "<body><p id=p></p></body>",
+        &[
+            "document.baseURI === 'https://example.com/dir/page.html'",
+            "document.getElementById('p').baseURI === document.baseURI && document.createElement('x').baseURI === document.baseURI",
+        ],
+    );
+}

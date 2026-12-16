@@ -347,6 +347,35 @@ pub fn replace_all<C: HasDocument>(doc: &mut C::Document, parent: NodeId, nodes:
     }
 }
 
+/// `replaceChildren` (DOM 4.2.6): "ensure pre-insert validity" of `node` into `parent` with
+/// `parent`'s children excluded, then "replace all" with it. A fragment's children go in, and
+/// the fragment is left empty.
+pub fn replace_children<C: HasDocument>(
+    doc: &mut C::Document,
+    parent: NodeId,
+    node: NodeId,
+) -> Result<(), MutationError> {
+    check_kinds::<C>(doc, node, parent, None)?;
+    // with every child excluded, what is left of the document's checks is the fragment's own
+    // text and element count
+    if doc.node_type(parent) == NodeType::DocumentNode && doc.node_type(node) == NodeType::DocumentFragmentNode {
+        fragment_elements::<C>(doc, node)?;
+    }
+    let nodes = if doc.node_type(node) == NodeType::DocumentFragmentNode {
+        doc.children(node).to_vec()
+    } else {
+        vec![node]
+    };
+    // out of where they are first, as replace_all takes new nodes
+    for &n in nodes.iter().rev() {
+        if doc.parent(n).is_some() {
+            doc.detach(n);
+        }
+    }
+    replace_all::<C>(doc, parent, &nodes);
+    Ok(())
+}
+
 /// "createElement" (DOM 4.5) in an HTML document: an HTML element named `local_name` in ASCII
 /// lower case, not in the tree.
 pub fn create_html_element<C: HasDocument>(doc: &mut C::Document, local_name: &str) -> Result<NodeId, MutationError> {

@@ -5,11 +5,12 @@ use std::pin::Pin;
 
 use gosub_html5::document::mutation::MutationError;
 use gosub_interface::node::NodeType;
-use gosub_js::{DomString, Embeds, JsResult, Runtime, Scope, Traced, ValueKind};
+use gosub_js::{DomString, Embeds, ErrorKind, JsResult, Runtime, Scope, Traced, ValueKind};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
+use crate::child_node;
 use crate::event::{EventTarget, EventTargetData};
 use crate::node_list::{NodeList, NodeListData};
 use crate::realm::{change, change_interaction, held, node_of, read, settle, wrap, wrap_opt, write};
@@ -70,7 +71,6 @@ impl<R: Runtime> Embeds<EventTargetData<R>> for NodeData<R> {
 
 pub struct Node;
 
-// no comparison members yet
 #[interface(extends = EventTarget, data = NodeData<R>)]
 impl Node {
     #[constant]
@@ -97,6 +97,105 @@ impl Node {
     pub const DOCUMENT_FRAGMENT_NODE: u16 = 11;
     #[constant]
     pub const NOTATION_NODE: u16 = 12;
+
+    #[constant]
+    pub const DOCUMENT_POSITION_DISCONNECTED: u16 = 0x01;
+    #[constant]
+    pub const DOCUMENT_POSITION_PRECEDING: u16 = 0x02;
+    #[constant]
+    pub const DOCUMENT_POSITION_FOLLOWING: u16 = 0x04;
+    #[constant]
+    pub const DOCUMENT_POSITION_CONTAINS: u16 = 0x08;
+    #[constant]
+    pub const DOCUMENT_POSITION_CONTAINED_BY: u16 = 0x10;
+    #[constant]
+    pub const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: u16 = 0x20;
+
+    /// The document's URL: there is no `<base>` element support, so it is the URL relative
+    /// URLs resolve against everywhere else too.
+    #[attribute(readonly, name = "baseURI")]
+    fn base_uri<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let url = read::<R, _>(s, |doc| doc.url())?;
+        Ok(url.unwrap_or_else(|| "about:blank".to_owned()))
+    }
+
+    /// The root of this node's tree, or with `composed` its shadow-including root: from a
+    /// shadow root on to its host.
+    #[operation]
+    fn get_root_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[optional] options: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        let composed = match options {
+            None => false,
+            Some(value) => match s.kind(value) {
+                ValueKind::Undefined | ValueKind::Null => false,
+                _ => match s.as_object(value) {
+                    Some(object) => crate::event::member::<R>(s, object, "composed")?.unwrap_or(false),
+                    None => {
+                        return Err(
+                            s.throw_error(ErrorKind::TypeError, "Node.getRootNode: the options are not an object")
+                        )
+                    }
+                },
+            },
+        };
+        let root = read::<R, _>(s, |doc| {
+            let mut root = dom_root(doc, this.id);
+            while let Some(host) = doc.shadow_host(root).filter(|_| composed) {
+                root = dom_root(doc, host);
+            }
+            root
+        })?;
+        wrap::<R>(s, root)
+    }
+
+    #[operation]
+    fn is_same_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        other: Option<R::Object<'s>>,
+    ) -> JsResult<bool> {
+        let Some(other) = other else {
+            return Ok(false);
+        };
+        Ok(node_of::<R>(s, other, "Node.isSameNode: the argument")? == this.id)
+    }
+
+    /// Whether `other` is a node of the same kind, with the same name, attributes or data,
+    /// and equal children (DOM 4.4).
+    #[operation]
+    fn is_equal_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        other: Option<R::Object<'s>>,
+    ) -> JsResult<bool> {
+        let Some(other) = other else {
+            return Ok(false);
+        };
+        let other = node_of::<R>(s, other, "Node.isEqualNode: the argument")?;
+        read::<R, _>(s, |doc| equal_nodes(doc, this.id, other))
+    }
+
+    /// Where `other` is from this node (DOM 4.4): the `DOCUMENT_POSITION_*` bits.
+    #[operation]
+    fn compare_document_position<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        other: R::Object<'s>,
+    ) -> JsResult<u16> {
+        let other = node_of::<R>(s, other, "Node.compareDocumentPosition: the argument")?;
+        read::<R, _>(s, |doc| document_position(doc, this.id, other))
+    }
+
+    /// Takes out the empty text nodes below this node, and joins each run of adjacent text
+    /// nodes into its first.
+    #[operation]
+    fn normalize<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
+        let removed = write::<R, _>(s, |doc| normalize_below(doc, this.id))?;
+        settle::<R>(s, &removed)
+    }
 
     #[attribute(readonly)]
     fn node_type<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u16> {
@@ -381,6 +480,33 @@ impl DocumentType {
         remove_node::<R>(s, this.id)
     }
 
+    #[operation]
+    fn before<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::before::<R>(s, this.id, nodes)
+    }
+
+    #[operation]
+    fn after<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::after::<R>(s, this.id, nodes)
+    }
+
+    #[operation]
+    fn replace_with<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_with::<R>(s, this.id, nodes)
+    }
+
     #[attribute(readonly)]
     fn name<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
         read::<R, _>(s, |doc| {
@@ -456,6 +582,33 @@ impl CharacterData {
     fn remove<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         remove_node::<R>(s, this.id)
     }
+
+    #[operation]
+    fn before<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::before::<R>(s, this.id, nodes)
+    }
+
+    #[operation]
+    fn after<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::after::<R>(s, this.id, nodes)
+    }
+
+    #[operation]
+    fn replace_with<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        #[variadic] nodes: Vec<R::Value<'s>>,
+    ) -> JsResult<()> {
+        child_node::replace_with::<R>(s, this.id, nodes)
+    }
 }
 
 pub struct Text;
@@ -500,4 +653,132 @@ pub(crate) fn remove_node<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> J
         }
     })?;
     settle::<R>(s, &[id])
+}
+
+/// The root of `id`'s tree: up the parents only, so a shadow root or a template's contents is
+/// a root of its own.
+fn dom_root(doc: &dyn DomTree, id: NodeId) -> NodeId {
+    let mut root = id;
+    while let Some(parent) = doc.parent(root) {
+        root = parent;
+    }
+    root
+}
+
+/// `id` and its ancestors, the root first.
+fn ancestors(doc: &dyn DomTree, id: NodeId) -> Vec<NodeId> {
+    let mut chain = vec![id];
+    let mut at = id;
+    while let Some(parent) = doc.parent(at) {
+        chain.push(parent);
+        at = parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// `compareDocumentPosition` (DOM 4.4) without attributes, which are no nodes here.
+fn document_position(doc: &dyn DomTree, this: NodeId, other: NodeId) -> u16 {
+    if this == other {
+        return 0;
+    }
+    let mine = ancestors(doc, this);
+    let theirs = ancestors(doc, other);
+    if mine[0] != theirs[0] {
+        // any order, as long as it is the same each time
+        let order = if other < this {
+            Node::DOCUMENT_POSITION_PRECEDING
+        } else {
+            Node::DOCUMENT_POSITION_FOLLOWING
+        };
+        return Node::DOCUMENT_POSITION_DISCONNECTED | Node::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | order;
+    }
+    let common = mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    if common == theirs.len() {
+        return Node::DOCUMENT_POSITION_CONTAINS | Node::DOCUMENT_POSITION_PRECEDING;
+    }
+    if common == mine.len() {
+        return Node::DOCUMENT_POSITION_CONTAINED_BY | Node::DOCUMENT_POSITION_FOLLOWING;
+    }
+    // the two children of the last common ancestor that lead to each
+    let siblings = doc.children(mine[common - 1]);
+    let index = |id: NodeId| siblings.iter().position(|&c| c == id);
+    if index(theirs[common]) < index(mine[common]) {
+        Node::DOCUMENT_POSITION_PRECEDING
+    } else {
+        Node::DOCUMENT_POSITION_FOLLOWING
+    }
+}
+
+/// "A node equals another" (DOM 4.4), without recursion: a deep tree must not run out of
+/// stack.
+fn equal_nodes(doc: &dyn DomTree, a: NodeId, b: NodeId) -> bool {
+    let mut pairs = vec![(a, b)];
+    while let Some((a, b)) = pairs.pop() {
+        let kind = doc.node_type(a);
+        if kind != doc.node_type(b) {
+            return false;
+        }
+        let same = match kind {
+            NodeType::DocTypeNode => doc.doctype(a) == doc.doctype(b),
+            NodeType::ElementNode => {
+                let names = doc.attribute_names(a);
+                doc.namespace(a) == doc.namespace(b)
+                    && doc.local_name(a) == doc.local_name(b)
+                    && names.len() == doc.attribute_names(b).len()
+                    && names
+                        .iter()
+                        .all(|name| doc.get_attribute(a, name) == doc.get_attribute(b, name))
+            }
+            NodeType::TextNode | NodeType::CommentNode => doc.character_data(a) == doc.character_data(b),
+            NodeType::DocumentNode | NodeType::DocumentFragmentNode | NodeType::ShadowRootNode => true,
+        };
+        let (left, right) = (doc.children(a), doc.children(b));
+        if !same || left.len() != right.len() {
+            return false;
+        }
+        pairs.extend(left.iter().copied().zip(right.iter().copied()));
+    }
+    true
+}
+
+/// `normalize()` below `id` (DOM 4.4). Returns the text nodes it took out.
+fn normalize_below(doc: &mut dyn DomTree, id: NodeId) -> Vec<NodeId> {
+    let mut removed = Vec::new();
+    let mut stack: Vec<NodeId> = doc.children(id).iter().rev().copied().collect();
+    while let Some(node) = stack.pop() {
+        if doc.node_type(node) != NodeType::TextNode {
+            stack.extend(doc.children(node).iter().rev());
+            continue;
+        }
+        // a text node an earlier run took out has no parent
+        let Some(parent) = doc.parent(node) else { continue };
+        if doc.character_data(node).is_none_or(DomString::is_empty) {
+            let _ = doc.pre_remove(node, parent);
+            removed.push(node);
+            continue;
+        }
+        let mut run = Vec::new();
+        let mut next = doc.next_sibling(node);
+        while let Some(sibling) = next.filter(|&n| doc.node_type(n) == NodeType::TextNode) {
+            run.push(sibling);
+            next = doc.next_sibling(sibling);
+        }
+        if run.is_empty() {
+            continue;
+        }
+        let data = {
+            let mut parts = vec![node];
+            parts.extend_from_slice(&run);
+            DomString::concat(parts.iter().filter_map(|&n| doc.character_data(n)))
+        };
+        doc.set_character_data(node, data);
+        // from the last, which a child list gives up without moving the others
+        for sibling in run.into_iter().rev() {
+            // its own parent: nothing to refuse
+            let _ = doc.pre_remove(sibling, parent);
+            removed.push(sibling);
+        }
+    }
+    removed
 }
