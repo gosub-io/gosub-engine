@@ -14,7 +14,7 @@ use gosub_js_api::console;
 use gosub_shared::node::NodeId;
 
 use crate::event::{fire, FireAt};
-use crate::realm::{dom, read, set_current_script, subtree};
+use crate::realm::{dom, enter_script, leave_script, read, subtree};
 use crate::tree::DomTree;
 
 /// Starts fetching the script for the element, from the absolute URL; `None` for a `src`
@@ -52,9 +52,9 @@ pub fn run_loaded_script<'s, R: Runtime>(
 /// Runs the classic script of `element`, which is `document.currentScript` meanwhile; what it
 /// throws is reported.
 fn run<'s, R: Runtime>(s: &mut R::Scope<'s>, element: NodeId, source: &str, origin: &ScriptOrigin) -> JsResult<()> {
-    let before = set_current_script::<R>(s, Some(element))?;
+    enter_script::<R>(s, Some(element))?;
     let ran = s.try_catch(|s| s.evaluate(source, origin).map(drop));
-    set_current_script::<R>(s, before)?;
+    leave_script::<R>(s)?;
     match ran {
         Ok(()) => Ok(()),
         Err(Caught::Exception {

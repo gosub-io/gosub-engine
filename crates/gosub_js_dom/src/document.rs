@@ -236,7 +236,7 @@ impl Document {
         if !is_realms::<R>(s, this.id())? {
             return Ok(None);
         }
-        let current = realm::dom::<R>(s)?.current_script.get();
+        let current = realm::dom::<R>(s)?.current_script();
         let current = match current {
             Some(id) => read::<R, _>(s, |doc| doc.has_node(id).then_some(id))?,
             None => None,

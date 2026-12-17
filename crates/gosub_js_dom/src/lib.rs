@@ -52,7 +52,9 @@ pub use html_element::{
 pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
-pub use realm::{lend_interaction, set_current_script, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use realm::{
+    enter_script, leave_script, lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle,
+};
 pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use selection::Selection;

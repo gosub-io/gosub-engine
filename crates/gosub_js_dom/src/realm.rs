@@ -107,9 +107,10 @@ pub struct DomData<R: Runtime> {
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
-    /// The script element whose script runs now: `document.currentScript`.
+    /// The scripts that run now, the innermost last: `None` for one that is not an element's.
+    /// The last is `document.currentScript`; the elements are not freed while they run.
     #[trace(skip)]
-    pub(crate) current_script: Cell<Option<NodeId>>,
+    running_scripts: RefCell<Vec<Option<NodeId>>>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -138,7 +139,7 @@ impl<R: Runtime> DomData<R> {
             unstarted_scripts: RefCell::default(),
             forced_async: RefCell::default(),
             script_loader: RefCell::default(),
-            current_script: Cell::new(None),
+            running_scripts: RefCell::new(Vec::new()),
         }
     }
 
@@ -228,10 +229,24 @@ pub fn set_readiness<'s, R: Runtime>(s: &mut R::Scope<'s>, readiness: DocumentRe
     Ok(())
 }
 
-/// Says which script element's script runs now (`document.currentScript`), `None` for one
-/// that is not an element's. Returns the one before, to put back when the script ends.
-pub fn set_current_script<'s, R: Runtime>(s: &mut R::Scope<'s>, element: Option<NodeId>) -> JsResult<Option<NodeId>> {
-    Ok(dom::<R>(s)?.current_script.replace(element))
+/// Says that the script of `element` starts (`None` for one that is not an element's): it is
+/// `document.currentScript` until the matching [`leave_script`].
+pub fn enter_script<'s, R: Runtime>(s: &mut R::Scope<'s>, element: Option<NodeId>) -> JsResult<()> {
+    dom::<R>(s)?.running_scripts.borrow_mut().push(element);
+    Ok(())
+}
+
+/// Says that the script of the last [`enter_script`] ended.
+pub fn leave_script<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
+    dom::<R>(s)?.running_scripts.borrow_mut().pop();
+    Ok(())
+}
+
+impl<R: Runtime> DomData<R> {
+    /// The element whose script runs now: `document.currentScript`.
+    pub(crate) fn current_script(&self) -> Option<NodeId> {
+        self.running_scripts.borrow().last().copied().flatten()
+    }
 }
 
 pub(crate) fn readiness<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<DocumentReadiness> {
@@ -700,6 +715,18 @@ fn free<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId) ->
         if wrapper::<R>(s, dom, id).is_some() {
             return Ok(());
         }
+    }
+    // a script that removed its own element still reads it as `document.currentScript`: tried
+    // again at the next change
+    if dom
+        .running_scripts
+        .borrow()
+        .iter()
+        .flatten()
+        .any(|id| nodes.contains(id))
+    {
+        dom.collected.borrow_mut().push(root);
+        return Ok(());
     }
     if !write_now::<R, _>(s, |doc| doc.free_tree(root))? {
         let mut pinned = dom.pinned.borrow_mut();

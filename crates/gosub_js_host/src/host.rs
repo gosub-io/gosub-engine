@@ -587,17 +587,13 @@ impl<R: Runtime> JsHost<R> {
 
         let result = self.realm.enter(|s| {
             // the element is `document.currentScript` while its script runs
-            let before = if page {
-                gosub_js_dom::set_current_script::<R>(s, element).ok().flatten()
-            } else {
-                None
-            };
+            let entered = page && gosub_js_dom::enter_script::<R>(s, element).is_ok();
             let caught = s.try_catch(|s| {
                 let value = s.evaluate(source, &origin)?;
                 plain::<R>(s, value, stringify)
             });
-            if page {
-                let _ = gosub_js_dom::set_current_script::<R>(s, before);
+            if entered {
+                let _ = gosub_js_dom::leave_script::<R>(s);
             }
             match caught {
                 Ok(value) => Ok(value),
@@ -2493,6 +2489,41 @@ pub(crate) mod tests {
             assert_eq!(
                 host.execute_with("String(later)", &origin(), to_change(&mut doc)),
                 text("null")
+            );
+        }
+
+        #[test]
+        fn a_script_that_removes_its_own_element_still_reads_it_as_current_script() {
+            let mut host = lending_host();
+            let mut doc = parse("<body><p>one</p><script id=s></script><p id=o></p></body>");
+            let script = doc.node_by_dom_id_in(NodeId::root(), &"s".into());
+            let of_script = ScriptOrigin {
+                element: script,
+                ..origin()
+            };
+
+            // the script's element has no wrapper when the body is cleared, so nothing but
+            // the running script keeps it
+            assert_eq!(
+                host.execute_with(
+                    "document.body.textContent = ''; \
+                     const inner = document.createElement('script'); \
+                     inner.textContent = 'window.inner = document.currentScript === inner'; \
+                     document.body.append(inner); \
+                     document.body.textContent = ''; \
+                     document.currentScript ? document.currentScript.id : 'null'",
+                    &of_script,
+                    to_change(&mut doc)
+                ),
+                text("s")
+            );
+            assert_eq!(
+                host.execute_with(
+                    "String(window.inner) + ':' + String(document.currentScript)",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("true:null")
             );
         }
 
