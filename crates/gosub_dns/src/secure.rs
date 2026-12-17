@@ -82,8 +82,10 @@ impl Drop for Asking {
     }
 }
 
-/// Ends the outage, if there is one: the server answered.
-fn ended(outage: &Mutex<Option<Outage>>, name: &str) {
+/// The server answered, or showed a certificate: an outage ends, and a try sent before now
+/// that gets no answer does not start one.
+fn heard(answered: &Mutex<Option<Instant>>, outage: &Mutex<Option<Outage>>, name: &str) {
+    *answered.lock() = Some(Instant::now());
     if outage.lock().take().is_some() {
         log::info!("dns: {name} can be reached again");
     }
@@ -215,32 +217,18 @@ impl Inner {
                 let probing = Probing(Arc::clone(self));
                 let query_name = query_name.clone();
                 tokio::spawn(async move {
-                    let inner = &probing.0;
-                    match inner.ask_once(query_name).await {
-                        Ok(_) => inner.ended(),
-                        Err(failure) if failure.answered || failure.rejected => inner.ended(),
-                        Err(_) => {}
-                    }
+                    let _ = probing.0.ask_once(query_name).await;
                 });
             }
             return self.fall_back(error, name, purpose).await;
         }
+        // An outage ends when the reply comes in, not here: this result may be read long after.
         match self.ask_once(query_name).await {
-            Ok(answer) => {
-                self.ended();
-                Ok(answer)
-            }
+            Ok(answer) => Ok(answer),
             Err(Failure {
                 error, outage: true, ..
             }) => self.fall_back(error, name, purpose).await,
-            Err(failure) => {
-                // A rejected certificate ends it too: the lookups after it fail on the
-                // certificate instead of falling back.
-                if failure.answered || failure.rejected {
-                    self.ended();
-                }
-                Err(failure.error)
-            }
+            Err(failure) => Err(failure.error),
         }
     }
 
@@ -291,6 +279,9 @@ impl Inner {
             return Err(failure);
         }
         if self.verifier.rejected.load(Ordering::SeqCst) != rejected {
+            // The server was reached, so this ends an outage as a reply does: the lookups after
+            // it fail on the certificate instead of falling back.
+            heard(&self.answered, &self.outage, &self.server.name);
             let reason = self.verifier.last.lock().clone();
             return Err(Failure {
                 error: ResolveError::Upstream(format!(
@@ -299,7 +290,6 @@ impl Inner {
                 )),
                 outage: false,
                 answered: false,
-                rejected: true,
             });
         }
         if !failure.outage {
@@ -324,7 +314,6 @@ impl Inner {
             error,
             outage: true,
             answered: false,
-            rejected: false,
         };
         // The lookup this one waited for failed: that is the answer for this one too.
         if let Some((at, error)) = building.as_ref() {
@@ -362,10 +351,7 @@ impl Inner {
         // of another address.
         let (answered, outage) = (Arc::clone(&self.answered), Arc::clone(&self.outage));
         let name = self.server.name.clone();
-        let on_reply: OnReply = Arc::new(move || {
-            *answered.lock() = Some(Instant::now());
-            ended(&outage, &name);
-        });
+        let on_reply: OnReply = Arc::new(move || heard(&answered, &outage, &name));
         client(
             servers,
             self.timeout,
@@ -412,10 +398,6 @@ impl Inner {
         if self.server.bootstrap.is_empty() {
             *self.client.lock() = None;
         }
-    }
-
-    fn ended(&self) {
-        ended(&self.outage, &self.server.name);
     }
 
     async fn fall_back(&self, error: ResolveError, name: &Name, purpose: Purpose) -> Result<Answer, ResolveError> {
@@ -1384,6 +1366,87 @@ mod tests {
         }
 
         fn flush(&self) {}
+    }
+
+    /// A lookup that takes the result of a shared try only after a newer outage began does
+    /// not end that outage: the reply ended an outage when it came in, not when it is read.
+    #[tokio::test]
+    async fn an_answer_read_late_does_not_end_a_newer_outage() {
+        let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+        let (dns, _) = secure(
+            &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+            false,
+            PROBE_EVERY,
+        );
+        let crate::Host::Name(name) = crate::Host::parse("a.test").unwrap() else {
+            panic!("a.test is a name")
+        };
+        // Starts the try, and is not polled again until the end.
+        let mut late = Box::pin({
+            let inner = Arc::clone(&dns.inner);
+            let name = name.clone();
+            async move { inner.resolve(&name, Purpose::Page).await }
+        });
+        assert!((&mut late).now_or_never().is_none());
+        // Shares the try and drives it to the answer.
+        let inner = Arc::clone(&dns.inner);
+        let first = tokio::spawn(async move { inner.resolve(&name, Purpose::Page).await });
+        assert_eq!(first.await.unwrap().map(|a| a.source), Ok(Source::Dot));
+
+        server.set(Behaviour::Silent);
+        assert_eq!(lookup(&dns, "b.test", Purpose::Page).await, Err(ResolveError::Timeout));
+        assert!(dns.inner.outage.lock().is_some());
+
+        assert_eq!(late.await.map(|a| a.source), Ok(Source::Dot));
+        assert!(dns.inner.outage.lock().is_some(), "the late reader ended the outage");
+    }
+
+    /// A certificate rejected by the probe ends an outage: the lookups after it fail on the
+    /// certificate instead of going to the system resolver.
+    #[tokio::test]
+    async fn a_rejected_certificate_ends_an_outage() {
+        for doh in [true, false] {
+            // Bound but not listening: connections are refused.
+            let closed = tokio::net::TcpSocket::new_v4().unwrap();
+            closed.set_reuseaddr(true).unwrap();
+            closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let port = closed.local_addr().unwrap().port();
+            let (trusted, _) = certificates(&["dns.test"], doh);
+            let probe_every = Duration::from_millis(200);
+            let (dns, fallback) = secure(
+                &remote(port, &trusted, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                probe_every,
+            );
+            let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, Source::System, "doh {doh}");
+            assert!(dns.inner.outage.lock().is_some());
+
+            // The same port now has a server whose CA is not trusted.
+            drop(closed);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            let _stranger = serve_on(listener, doh, &["dns.test"], Behaviour::Answer);
+            tokio::time::sleep(probe_every).await;
+            // Falls back, and probes the server on the side.
+            assert_eq!(
+                lookup(&dns, "a.test", Purpose::Page).await.unwrap().source,
+                Source::System
+            );
+            for _ in 0..50 {
+                if dns.inner.outage.lock().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(dns.inner.outage.lock().is_none(), "doh {doh}: the outage did not end");
+            let asked = fallback.asked().len();
+            let failed = lookup(&dns, "a.test", Purpose::Page).await;
+            assert!(
+                matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+                "doh {doh}: {failed:?}"
+            );
+            assert_eq!(fallback.asked().len(), asked);
+        }
     }
 
     /// A try that panics costs that lookup, not every later lookup of the name.

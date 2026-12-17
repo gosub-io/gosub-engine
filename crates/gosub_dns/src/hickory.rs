@@ -195,8 +195,6 @@ pub(crate) struct Failure {
     /// The server answered one of the queries: an error code, a DoH error status, or no
     /// records.
     pub(crate) answered: bool,
-    /// A certificate was rejected on the way (DoH and DoT).
-    pub(crate) rejected: bool,
 }
 
 impl Failure {
@@ -205,7 +203,6 @@ impl Failure {
             error,
             outage: false,
             answered: true,
-            rejected: false,
         }
     }
 }
@@ -216,7 +213,6 @@ impl From<ResolveError> for Failure {
             error,
             outage: false,
             answered: false,
-            rejected: false,
         }
     }
 }
@@ -362,7 +358,6 @@ fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), Failure
         error,
         outage,
         answered,
-        rejected: false,
     })
 }
 
