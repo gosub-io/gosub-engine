@@ -89,7 +89,8 @@ impl DnsConfig {
     /// Only the settings the mode uses are read and checked: a half-typed value for another
     /// mode must not make this one fail.
     pub fn from_settings(get: impl Fn(&str) -> String) -> DnsConfig {
-        DnsConfig::from_settings_and_files(get, |path| std::fs::read(path))
+        // One byte past the hosts limit is enough to see a file is over it.
+        DnsConfig::from_settings_and_files(get, |path| read_at_most(path, MAX_HOSTS_LEN + 1))
     }
 
     /// [`DnsConfig::from_settings`], with `read` in place of reading `/etc/resolv.conf` and
@@ -234,6 +235,16 @@ impl DnsConfig {
     pub fn warnings(&self) -> &[SettingError] {
         &self.warnings
     }
+}
+
+/// The first `limit` bytes of the file at `path`, so a huge file is not read whole.
+fn read_at_most(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit as u64)
+        .read_to_end(&mut contents)?;
+    Ok(contents)
 }
 
 /// The hosts file, where hickory and the system look for it.
@@ -549,6 +560,18 @@ mod tests {
             .config_with(&[(hosts.as_str(), exact.as_str())], &Mutex::default());
         assert_eq!(config.remote.hosts.as_deref().map(<[u8]>::len), Some(MAX_HOSTS_LEN));
         assert!(config.warnings().is_empty());
+    }
+
+    /// Files are read up to the limit only.
+    #[test]
+    fn a_file_is_read_up_to_the_limit() {
+        let path = std::env::temp_dir().join(format!("gosub-dns-read-at-most-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let read = read_at_most(&path, 4);
+        let whole = read_at_most(&path, 100);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.unwrap(), b"0123");
+        assert_eq!(whole.unwrap(), b"0123456789");
     }
 
     #[test]
