@@ -4,9 +4,11 @@
 
 use gosub_js::{DomString, JsResult, Runtime};
 use gosub_js_api::dom_exception::{self, ErrorName};
+use gosub_js_api::url::Url;
 use gosub_js_macros::interface;
 
 use crate::element::HTMLElement;
+use crate::form::{options, selected_option};
 use crate::node::NodeData;
 use gosub_interface::document::ControlEditState;
 use gosub_interface::interaction::InteractionState;
@@ -29,6 +31,95 @@ impl HTMLAnchorElement {
 
     fn set_href<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
         set::<R>(s, this, "href", &value)
+    }
+
+    /// The origin of the URL; `""` when `href` is missing or does not parse, as for the parts
+    /// below (HTML 4.6.6, HTMLHyperlinkElementUtils).
+    #[attribute(readonly)]
+    fn origin<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map(|url| url.origin()).unwrap_or_default())
+    }
+
+    /// `":"` without a URL.
+    #[attribute]
+    fn protocol<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(|| ":".to_owned(), |url| url.protocol().to_owned()))
+    }
+
+    fn set_protocol<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_protocol(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn username<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.username().to_owned()))
+    }
+
+    fn set_username<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_username(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn password<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.password().to_owned()))
+    }
+
+    fn set_password<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_password(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn host<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.host().to_owned()))
+    }
+
+    fn set_host<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_host(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn hostname<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.hostname().to_owned()))
+    }
+
+    fn set_hostname<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_hostname(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn port<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.port().to_owned()))
+    }
+
+    fn set_port<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_port(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn pathname<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.pathname().to_owned()))
+    }
+
+    fn set_pathname<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_pathname(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn search<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.search().to_owned()))
+    }
+
+    fn set_search<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_search(&value.to_string_lossy()))
+    }
+
+    #[attribute]
+    fn hash<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        Ok(hyperlink::<R>(s, this)?.map_or_else(String::new, |url| url.hash().to_owned()))
+    }
+
+    fn set_hash<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set_hyperlink::<R>(s, this, |url| url.set_hash(&value.to_string_lossy()))
     }
 }
 
@@ -179,6 +270,57 @@ impl HTMLInputElement {
     /// As the `selectionStart` setter.
     fn set_selection_end<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: u32) -> JsResult<()> {
         set_caret::<R>(s, this, value)
+    }
+
+    /// Selects from `start` to `end`, in code units; a `start` after `end` is `end`, and
+    /// both stop at the end of the value. `backward` puts the caret at the start (HTML
+    /// 4.10.5.2.10).
+    #[operation]
+    fn set_selection_range<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        start: u32,
+        end: u32,
+        #[optional] direction: Option<DomString>,
+    ) -> JsResult<()> {
+        let id = this.id();
+        if !read::<R, _>(s, |doc| has_selection(doc, id))? {
+            let message = "this input has no selection";
+            return Err(dom_exception::throw::<R>(s, ErrorName::InvalidStateError, message));
+        }
+        let backward = direction.is_some_and(|d| d.as_str() == Some("backward"));
+        let value = read::<R, _>(s, |doc| {
+            doc.get_attribute(id, &DomString::from("value"))
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })?;
+        change_interaction::<R, _>(s, |state| {
+            // a value the user or a script did not give yet is the attribute's, as when the
+            // user puts the caret in the field
+            let edit = state
+                .edits
+                .entry(id)
+                .or_insert_with(|| ControlEditState::new(value.clone(), value.chars().count()));
+            let at = |units: u32| {
+                let mut seen = 0;
+                edit.value
+                    .chars()
+                    .take_while(|c| {
+                        seen += c.len_utf16();
+                        seen <= units as usize
+                    })
+                    .count()
+            };
+            let (start, end) = (at(start), at(end));
+            let start = start.min(end);
+            if backward {
+                edit.caret = start;
+                edit.anchor = Some(end);
+            } else {
+                edit.caret = end;
+                edit.anchor = Some(start);
+            }
+        })
     }
 }
 
@@ -356,6 +498,50 @@ impl HTMLSelectElement {
             None => Ok(()),
         }
     }
+
+    /// The `option` elements in the select, live. An `HTMLCollection`, not an
+    /// `HTMLOptionsCollection`: no `add`, `remove` or `length` setter, and also an option
+    /// nested deeper than an `optgroup` is in it.
+    #[attribute(readonly)]
+    fn options<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
+        crate::realm::collection::<R>(
+            s,
+            crate::html_collection::HTMLCollectionData::of(
+                this.id(),
+                gosub_html5::document::query::Collection::HtmlNamed(&["option"]),
+            ),
+        )
+    }
+
+    /// The number of options.
+    #[attribute(readonly)]
+    fn length<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u32> {
+        read::<R, _>(s, |doc| options(doc, this.id()).len() as u32)
+    }
+
+    /// The place of the selected option in the options, -1 for none.
+    #[attribute]
+    fn selected_index<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<i32> {
+        let id = this.id();
+        let selected = selected_option::<R>(s, id)?;
+        read::<R, _>(s, |doc| {
+            selected
+                .and_then(|option| options(doc, id).iter().position(|&o| o == option))
+                .map_or(-1, |index| index as i32)
+        })
+    }
+
+    /// Selects the option at `index`. One that is out of range goes back to the option the
+    /// markup selects: HTML selects none, which the interaction state cannot hold.
+    fn set_selected_index<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, index: i32) -> JsResult<()> {
+        let id = this.id();
+        let option = read::<R, _>(s, |doc| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| options(doc, id).get(index).copied())
+        })?;
+        change_interaction::<R, _>(s, |state| state.set_selected(id, option))
+    }
 }
 
 /// The concatenated data of `id`'s text children (HTML's "child text content").
@@ -371,7 +557,7 @@ fn child_text(doc: &dyn DomTree, id: NodeId) -> DomString {
 
 /// An option's value: its `value` attribute, else its text with white space stripped and
 /// collapsed (HTML 4.10.10).
-fn option_value(doc: &dyn DomTree, option: NodeId) -> DomString {
+pub(crate) fn option_value(doc: &dyn DomTree, option: NodeId) -> DomString {
     if let Some(value) = doc.get_attribute(option, &DomString::from("value")) {
         return value.clone();
     }
@@ -442,6 +628,30 @@ impl HTMLScriptElement {
         let name = DomString::from("async");
         change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &name, Some(value)).map(|_| ()))
     }
+}
+
+/// The URL of hyperlink `this`: its `href` parsed against the document's URL, `None` when it
+/// has none or it does not parse.
+fn hyperlink<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>) -> JsResult<Option<Url>> {
+    let href = read::<R, _>(s, |doc| {
+        doc.get_attribute(this.id(), &DomString::from("href"))
+            .and_then(|value| doc.resolve_url(&value.to_string_lossy()))
+    })?;
+    Ok(href.and_then(|href| Url::parse(&href, None).ok()))
+}
+
+/// Changes the URL of hyperlink `this` with `update` and writes it back to `href`; nothing
+/// happens without a URL.
+fn set_hyperlink<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    this: &NodeData<R>,
+    update: impl FnOnce(&mut Url),
+) -> JsResult<()> {
+    let Some(mut url) = hyperlink::<R>(s, this)? else {
+        return Ok(());
+    };
+    update(&mut url);
+    set::<R>(s, this, "href", &DomString::from(url.href()))
 }
 
 /// A URL-reflecting attribute (HTML 2.6.1): resolved against the document's URL.

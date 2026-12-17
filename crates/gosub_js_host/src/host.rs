@@ -3309,7 +3309,7 @@ pub(crate) mod tests {
         fn an_onclick_attribute_in_the_markup_runs_before_the_listeners_with_event_and_this() {
             let mut host = lending_host();
             let mut doc = parse(
-                "<title>T</title><form><button id=b onclick=\"seen.push(event.type, this === b, id, title, typeof element); \
+                "<title>T</title><form><button id=b onclick=\"seen.push(event.type, this === b, id, title, compatMode, typeof element); \
                  return false\">b</button></form>",
             );
 
@@ -3321,7 +3321,7 @@ pub(crate) mod tests {
                     &origin(),
                     to_change(&mut doc),
                 ),
-                text("click,true,b,T,undefined,listener true,function")
+                text("click,true,b,,BackCompat,undefined,listener true,function")
             );
         }
 

@@ -668,3 +668,359 @@ fn the_document_url_follows_push_state_and_fragment_navigations() {
         ],
     );
 }
+
+#[test]
+fn attributes_is_a_live_map_of_attr_nodes() {
+    check(
+        "<body><div id=d class=x data-k=v></div></body>",
+        &[
+            "const d = document.getElementById('d'), a = d.attributes; \
+             a instanceof NamedNodeMap && a === d.attributes && a.length === 3",
+            "a[0] instanceof Attr && a[0].name === 'id' && a[0].value === 'd' && a.item(1).name === 'class'",
+            "a['data-k'].value === 'v' && a.getNamedItem('CLASS').value === 'x' && a.getNamedItem('nope') === null",
+            "a[0] === a.item(0) && a.getNamedItem('id') === d.getAttributeNode('id')",
+            "a[3] === undefined && a.item(3) === null && !(3 in a) && 2 in a && 'class' in a",
+            "[...a].map(attr => attr.name).join() === 'id,class,data-k' && Object.keys(a).join() === '0,1,2'",
+            "d.setAttribute('title', 't'); a.length === 4 && a[3].name === 'title'",
+            "const attr = d.getAttributeNode('class'); attr.ownerElement === d && attr.nodeType === 2 && \
+             attr.specified && attr.namespaceURI === null && attr.localName === 'class' && attr.prefix === null",
+            "attr.value = 'y'; d.className === 'y'",
+            "d.removeAttribute('title'); a.length === 3 && d.getAttributeNode('title') === null",
+        ],
+    );
+}
+
+#[test]
+fn attr_nodes_move_between_elements() {
+    check(
+        "<body><p id=p class=a></p><span id=s></span></body>",
+        &[
+            "const p = document.getElementById('p'), s = document.getElementById('s'); \
+             const made = document.createAttribute('DATA-New'); \
+             made.name === 'data-new' && made.ownerElement === null && made.value === ''",
+            "made.value = 'one'; s.setAttributeNode(made) === null && s.getAttribute('data-new') === 'one' && \
+             made.ownerElement === s",
+            "s.setAttributeNode(made) === made",
+            // an Attr of another element is in use
+            throws("p.setAttributeNode(made)", "InUseAttributeError").as_str(),
+            // replacing gives the old node back, which keeps its value
+            "const old = p.getAttributeNode('class'); const other = document.createAttribute('class'); \
+             other.value = 'b'; p.setAttributeNode(other) === old && old.ownerElement === null && \
+             old.value === 'a' && p.className === 'b'",
+            "p.removeAttributeNode(other) === other && !p.hasAttribute('class') && other.value === 'b'",
+            // a node whose attribute a script removed by name can be added again
+            "const back = p.getAttributeNode('id'); p.removeAttribute('id'); back.value = 'p'; \
+             p.setAttributeNode(back) === null && p.id === 'p'",
+            "const was = p.getAttributeNode('title') || (p.setAttribute('title', 't'), p.getAttributeNode('title')); \
+             p.removeAttribute('title'); was.ownerElement === null && (p.setAttribute('title', 'u'), \
+             p.getAttributeNode('title') !== was && was.value === '')",
+            throws("p.removeAttributeNode(other)", "NotFoundError").as_str(),
+            "s.attributes.removeNamedItem('data-new') === made && !s.hasAttribute('data-new')",
+            throws("s.attributes.removeNamedItem('data-new')", "NotFoundError").as_str(),
+            throws("document.createAttribute('a b')", "InvalidCharacterError").as_str(),
+        ],
+    );
+}
+
+#[test]
+fn the_namespaced_attribute_methods_take_their_namespace() {
+    check(
+        "<body><div id=d title=t></div><svg><use id=u xlink:href='#a'/></svg></body>",
+        &[
+            "const d = document.getElementById('d'); \
+             d.getAttributeNS(null, 'title') === 't' && d.hasAttributeNS('', 'title') && \
+             d.getAttributeNS('urn:x', 'title') === null",
+            "d.setAttributeNS('urn:x', 'x:lang', 'nl'); d.getAttributeNS('urn:x', 'lang') === 'nl' && \
+             d.getAttributeNS(null, 'lang') === null && d.getAttribute('x:lang') === 'nl'",
+            "const n = d.getAttributeNodeNS('urn:x', 'lang'); \
+             n.namespaceURI === 'urn:x' && n.prefix === 'x' && n.localName === 'lang' && n.name === 'x:lang'",
+            "d.attributes.getNamedItemNS('urn:x', 'lang') === n",
+            "d.removeAttributeNS('urn:x', 'lang'); !d.hasAttribute('x:lang') && n.ownerElement === null",
+            "d.setAttributeNS(null, 'id', 'i'); d.id === 'i'",
+            throws("d.setAttributeNS(null, 'x:y', 'v')", "NamespaceError").as_str(),
+            throws("d.setAttributeNS('urn:x', 'a b', 'v')", "InvalidCharacterError").as_str(),
+            // the parser's xlink attributes are in their namespace
+            "const u = document.getElementById('u'); \
+             u.getAttributeNS('http://www.w3.org/1999/xlink', 'href') === '#a' && \
+             u.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')",
+            "const x = u.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href'); \
+             x.name === 'xlink:href' && x.prefix === 'xlink' && x.localName === 'href' && \
+             x.namespaceURI === 'http://www.w3.org/1999/xlink'",
+            "const ns = document.createAttributeNS('urn:y', 'y:k'); ns.value = '1'; \
+             d.setAttributeNodeNS(ns) === null && d.getAttributeNS('urn:y', 'k') === '1'",
+        ],
+    );
+}
+
+#[test]
+fn inner_text_is_the_text_as_rendered() {
+    check(
+        "<body><div id=d>  one\n  <b>two</b>  <script>x()</script><p>para</p>three<br>four\
+         <span hidden>no</span><span style='display: none'>no</span><div>block</div>\
+         <pre> a\n  b</pre><table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table></div>\
+         <div hidden id=t>in <p>hidden</p></div></body>",
+        &[
+            "const d = document.getElementById('d'); \
+             d.innerText === 'one two\\n\\npara\\n\\nthree\\nfour\\nblock\\n a\\n  b\\n1\\t2\\n3'",
+            "d.outerText === d.innerText",
+            "const t = document.createElement('div'); document.body.appendChild(t); \
+             t.innerHTML = '<table><thead><tr><th>h</th><th>i</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>'; \
+             t.innerText === 'h\\ti\\n1'",
+            // an element that is not rendered gives its text content
+            "document.getElementById('t').innerText === 'in hidden'",
+            "const loose = document.createElement('div'); loose.innerHTML = '<p>a</p>  b'; \
+             loose.innerText === 'a  b'",
+        ],
+    );
+}
+
+#[test]
+fn setting_inner_text_makes_a_line_break_of_each_newline() {
+    check(
+        "<body><div id=d><b>old</b></div><p id=p>x</p><span id=s>s</span></body>",
+        &[
+            "const d = document.getElementById('d'); d.innerText = 'a\\nb\\r\\nc'; \
+             d.innerHTML === 'a<br>b<br>c'",
+            "d.innerText = ''; d.childNodes.length === 0",
+            "d.innerText = null; d.innerHTML === ''",
+            "const p = document.getElementById('p'); p.outerText = 'one\\ntwo'; \
+             document.body.innerHTML.startsWith('<div id=\"d\"></div>one<br>two<span')",
+            "const m = document.createElement('div'); m.innerHTML = 'a<span>x</span>b'; document.body.appendChild(m); \
+             m.firstElementChild.outerText = 'Y'; m.childNodes.length === 1 && m.textContent === 'aYb'",
+            "m.innerHTML = 'a<span>x</span>b'; m.firstElementChild.outerText = 'one\\ntwo'; \
+             m.childNodes.length === 3 && m.innerHTML === 'aone<br>twob'",
+            "const s = document.getElementById('s'); s.outerText = ''; \
+             !document.body.contains(s) && s.parentNode === null",
+            throws(
+                "document.createElement('i').outerText = 'x'",
+                "NoModificationAllowedError",
+            )
+            .as_str(),
+        ],
+    );
+}
+
+#[test]
+fn html_elements_reflect_title_lang_dir_and_draggable() {
+    check(
+        "<body><div id=d title=t lang=nl dir=RTL></div><img id=i><a id=a href=x></a><a id=n></a></body>",
+        &[
+            "const d = document.getElementById('d'); d.title === 't' && d.lang === 'nl' && d.dir === 'rtl'",
+            "d.dir = 'sideways'; d.dir === '' && d.getAttribute('dir') === 'sideways'",
+            "d.title = 'u'; d.lang = 'en'; d.getAttribute('title') === 'u' && d.getAttribute('lang') === 'en'",
+            "document.body.title === '' && document.body.dir === ''",
+            "document.getElementById('i').draggable && document.getElementById('a').draggable && \
+             !document.getElementById('n').draggable && !d.draggable",
+            "d.draggable = true; d.getAttribute('draggable') === 'true' && d.draggable",
+            "const i = document.getElementById('i'); i.setAttribute('draggable', 'FALSE'); !i.draggable",
+        ],
+    );
+}
+
+#[test]
+fn tab_index_reads_the_attribute_or_the_default_of_the_element() {
+    check(
+        "<body><div id=d></div><a id=a href=x></a><a id=n></a><input id=i><button id=b></button>\
+         <span id=s tabindex=' 7x'></span><span id=bad tabindex=x></span></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('d').tabIndex === -1 && $('a').tabIndex === 0 && $('n').tabIndex === 0 && \
+             $('i').tabIndex === 0 && $('b').tabIndex === 0",
+            "$('s').tabIndex === 7 && $('bad').tabIndex === -1",
+            "$('d').tabIndex = 3; $('d').getAttribute('tabindex') === '3' && $('d').tabIndex === 3",
+            "$('i').tabIndex = -1; $('i').tabIndex === -1",
+            "const details = document.createElement('details'); \
+             const first = details.appendChild(document.createElement('summary')); \
+             const second = details.appendChild(document.createElement('summary')); \
+             first.tabIndex === 0 && second.tabIndex === -1 && document.createElement('summary').tabIndex === -1",
+            "document.createElement('area').tabIndex === 0 && document.createElement('frame').tabIndex === 0",
+        ],
+    );
+}
+
+#[test]
+fn content_editable_is_a_state_that_children_inherit() {
+    check(
+        "<body><div id=e contenteditable><p id=p>x<span id=s contenteditable=false>y</span></p></div>\
+         <div id=w contenteditable=bogus></div></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('e').contentEditable === 'true' && $('p').contentEditable === 'inherit' && \
+             $('s').contentEditable === 'false' && $('w').contentEditable === 'inherit'",
+            "$('e').isContentEditable && $('p').isContentEditable && !$('s').isContentEditable && \
+             !$('w').isContentEditable && !document.body.isContentEditable",
+            "$('w').contentEditable = 'PlainText-Only'; $('w').getAttribute('contenteditable') === 'plaintext-only' && \
+             $('w').isContentEditable",
+            "$('e').contentEditable = 'inherit'; !$('e').hasAttribute('contenteditable') && !$('p').isContentEditable",
+            throws("$('e').contentEditable = 'yes'", "SyntaxError").as_str(),
+            // being in the document does not matter
+            "const loose = document.createElement('div'); loose.contentEditable = 'true'; loose.isContentEditable",
+            "const inner = loose.appendChild(document.createElement('b')); inner.isContentEditable",
+        ],
+    );
+}
+
+#[test]
+fn an_anchor_gives_and_sets_the_parts_of_its_url() {
+    check(
+        "<body><a id=a href='/path/x?q=1#top'>a</a><a id=n>n</a><a id=u href='http://u:p@h.test:81/'>u</a></body>",
+        &[
+            "const a = document.getElementById('a'); \
+             a.protocol === 'https:' && a.host === 'example.com' && a.hostname === 'example.com' && \
+             a.port === '' && a.pathname === '/path/x' && a.search === '?q=1' && a.hash === '#top' && \
+             a.origin === 'https://example.com'",
+            "const u = document.getElementById('u'); \
+             u.username === 'u' && u.password === 'p' && u.port === '81' && u.host === 'h.test:81'",
+            "a.pathname = '/other'; a.search = 'b=2'; a.hash = 'end'; \
+             a.getAttribute('href') === 'https://example.com/other?b=2#end'",
+            "a.host = 'other.test:8080'; a.protocol = 'http'; a.href === 'http://other.test:8080/other?b=2#end'",
+            "const n = document.getElementById('n'); \
+             n.protocol === ':' && n.host === '' && n.pathname === '' && n.origin === ''",
+            "n.pathname = '/x'; !n.hasAttribute('href')",
+        ],
+    );
+}
+
+#[test]
+fn a_select_has_its_options_and_the_selected_index() {
+    check(
+        "<body><select id=s><option>a</option><optgroup><option value=bv>b</option></optgroup>\
+         <option selected>  c  d </option></select><select id=e></select><option id=loose selected>l</option></body>",
+        &[
+            "const s = document.getElementById('s'); \
+             s.options instanceof HTMLCollection && s.options.length === 3 && s.length === 3",
+            "s.options[2] instanceof HTMLOptionElement && s.selectedIndex === 2 && s.options[2].selected",
+            "const o = s.options; o[2].text === 'c d' && o[2].value === 'c d' && o[1].value === 'bv' && \
+             o[1].index === 1 && o[0].label === 'a' && o[2].defaultSelected && !o[0].defaultSelected",
+            "s.selectedIndex = 1; s.value === 'bv' && o[1].selected && !o[2].selected",
+            "o[0].selected = true; s.selectedIndex === 0 && s.value === 'a'",
+            // unselecting the selected option selects the first one that is not disabled
+            "o[1].selected = true; o[1].selected = false; s.selectedIndex === 0",
+            "o[2].selected = true; o[0].setAttribute('disabled', ''); \
+             o[2].selected = false; s.selectedIndex === 1",
+            "document.getElementById('e').selectedIndex === -1 && document.getElementById('e').options.length === 0",
+            "const n = document.createElement('option'); n.text = 'new'; s.appendChild(n); \
+             o.length === 4 && n.index === 3 && n.textContent === 'new'",
+            "document.getElementById('loose').selected && document.getElementById('loose').index === 0",
+            "o[1].label = 'L'; o[1].label === 'L' && o[1].text === 'b'",
+        ],
+    );
+}
+
+#[test]
+fn the_option_constructor_makes_an_option() {
+    check(
+        "<body><select id=s></select></body>",
+        &[
+            "const o = new Option('text', 'v', true, false); \
+             o instanceof HTMLOptionElement && o.text === 'text' && o.value === 'v' && o.defaultSelected",
+            "Option.prototype === HTMLOptionElement.prototype && new Option().text === '' && \
+             !new Option().hasAttribute('value')",
+            "const s = document.getElementById('s'); s.appendChild(new Option('a')); \
+             s.appendChild(new Option('b', 'b')); s.value === 'a' && s.length === 2",
+            "(() => { try { Option('x'); return false; } catch (e) { return e instanceof TypeError; } })()",
+        ],
+    );
+}
+
+#[test]
+fn a_form_has_its_controls_and_resets_them() {
+    check(
+        "<body><form id=f><input id=t name=t value=start><fieldset><input id=c type=checkbox checked></fieldset>\
+         <select id=s><option>a</option><option selected>b</option></select><textarea id=a>x</textarea>\
+         <p>no</p><button id=b>b</button></form></body>",
+        &[
+            "const f = document.getElementById('f'); f instanceof HTMLFormElement && \
+             f.elements.length === 6 && f.length === 6 && f.elements[0].id === 't' && f.elements.namedItem('t').id === 't'",
+            "const $ = id => document.getElementById(id); \
+             $('t').value = 'typed'; $('c').checked = false; $('s').selectedIndex = 0; $('a').value = 'y'; true",
+            "globalThis.resets = 0; f.addEventListener('reset', (e) => { resets++; e.preventDefault(); }, { once: true }); \
+             f.reset(); resets === 1 && $('t').value === 'typed'",
+            "f.addEventListener('reset', (e) => { resets += e.bubbles && e.cancelable && e.isTrusted ? 1 : 100; }); \
+             f.reset(); resets === 2 && $('t').value === 'start' && $('c').checked && $('s').value === 'b' && $('a').value === 'x'",
+        ],
+    );
+}
+
+#[test]
+fn submit_skips_the_event_and_request_submit_fires_it() {
+    let asked = check_asking(
+        "<body><form id=f><input name=q required id=q><button id=b>b</button><button id=r type=reset>r</button></form>\
+         <form id=g><button id=gb>gb</button></form><form id=n novalidate><input required></form></body>",
+        &[
+            "globalThis.seen = []; document.addEventListener('submit', (e) => seen.push(e.target.id + ':' + \
+             (e.submitter && e.submitter.id))); document.addEventListener('invalid', (e) => seen.push('invalid:' + e.target.id), true); \
+             const $ = id => document.getElementById(id); true",
+            // submit(): no event, no validation
+            "$('f').submit(); seen.length === 0",
+            // requestSubmit(): an invalid form fires invalid and is not submitted
+            "$('f').requestSubmit(); seen.join() === 'invalid:q'",
+            "$('q').value = 'v'; $('f').requestSubmit($('b')); seen[1] === 'f:b'",
+            "(() => { try { $('f').requestSubmit($('r')); return false; } catch (e) { return e instanceof TypeError; } })()",
+            throws("$('f').requestSubmit($('gb'))", "NotFoundError").as_str(),
+            // the submitter is checked before the constraints
+            "$('q').value = ''; const before = seen.length; \
+             (() => { try { $('f').requestSubmit($('gb')); return false; } catch (e) { return e.name === 'NotFoundError'; } })() \
+             && seen.length === before && ($('q').value = 'v', true)",
+            "HTMLFormElement.prototype.requestSubmit.name === 'requestSubmit' && \
+             HTMLFormElement.prototype.requestSubmit.length === 0",
+            "$('g').addEventListener('submit', (e) => e.preventDefault()); $('g').requestSubmit(); seen[2] === 'g:null'",
+            "$('n').requestSubmit(); seen[3] === 'n:null'",
+            // not connected: nothing
+            "document.createElement('form').submit(); true",
+        ],
+    );
+    // f.submit(), f.requestSubmit(b), n.requestSubmit()
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked.iter().all(|nav| nav.starts_with("Submit { form: NodeId(")),
+        "{asked:?}"
+    );
+    assert!(asked[1].contains("submitter: Some("), "{asked:?}");
+}
+
+#[test]
+fn controls_report_their_validity() {
+    check(
+        "<body><form id=f><input id=r required><input id=e type=email value=bad><input id=p pattern='[a-z]+' value=A1>\
+         <input id=n type=number min=2 max=5 step=1 value=7><input id=l maxlength=2 value=long>\
+         <input id=d disabled required><input id=c type=checkbox required><select id=s required><option value=''>-</option></select>\
+         <textarea id=t required></textarea><input id=ok value=fine></form></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('r').validity.valueMissing && !$('r').validity.valid && $('r').validity === $('r').validity",
+            "$('e').validity.typeMismatch && $('p').validity.patternMismatch && $('n').validity.rangeOverflow",
+            "$('n').value = '2.5'; $('n').validity.stepMismatch && !$('n').validity.rangeOverflow",
+            // the markup's value is not checked against maxlength, a changed one is
+            // tooLong and tooShort are for what the user typed, not a value a script set
+            "!$('l').validity.tooLong && ($('l').value = 'longer', !$('l').validity.tooLong)",
+            "!$('d').willValidate && $('d').validity.valid && $('c').validity.valueMissing && \
+             $('s').validity.valueMissing && $('t').validity.valueMissing",
+            "$('ok').validity.valid && $('ok').checkValidity() && $('ok').validationMessage === ''",
+            "$('ok').setCustomValidity('nope'); $('ok').validity.customError && $('ok').validationMessage === 'nope' && \
+             !$('ok').checkValidity()",
+            "globalThis.invalid = []; document.addEventListener('invalid', (e) => invalid.push(e.target.id), true); \
+             !$('f').checkValidity() && invalid.join() === 'r,e,p,n,c,s,t,ok'",
+            "$('ok').setCustomValidity(''); $('ok').validity.valid && $('r').validationMessage !== ''",
+            "ValidityState.prototype.isPrototypeOf($('r').validity) && typeof $('r').reportValidity === 'function'",
+        ],
+    );
+}
+
+#[test]
+fn a_file_input_has_an_empty_file_list_and_a_text_input_a_selection_range() {
+    check(
+        "<body><input id=f type=file><input id=t value='hello world'><input id=c type=checkbox></body>",
+        &[
+            "const $ = id => document.getElementById(id); const files = $('f').files; \
+             files instanceof FileList && files.length === 0 && files.item(0) === null && files === $('f').files",
+            "$('t').files === null",
+            "$('t').setSelectionRange(2, 5); $('t').selectionStart === 2 && $('t').selectionEnd === 5",
+            "$('t').setSelectionRange(4, 1); $('t').selectionStart === 1 && $('t').selectionEnd === 1",
+            "$('t').setSelectionRange(0, 99, 'backward'); $('t').selectionStart === 0 && $('t').selectionEnd === 11",
+            // the value is still the attribute's
+            "$('t').setAttribute('value', 'x'); $('t').defaultValue === 'x'",
+            throws("$('c').setSelectionRange(0, 1)", "InvalidStateError").as_str(),
+        ],
+    );
+}

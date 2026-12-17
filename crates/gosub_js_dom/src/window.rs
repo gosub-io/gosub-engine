@@ -150,7 +150,11 @@ const OPEN: &str = "(function (window, location) {
 })";
 
 /// Evaluates `source`, a function, and calls it with `args`: what it gives.
-fn shim<'s, R: Runtime>(s: &mut R::Scope<'s>, source: &str, args: &[R::Value<'s>]) -> JsResult<R::Value<'s>> {
+pub(crate) fn shim<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    source: &str,
+    args: &[R::Value<'s>],
+) -> JsResult<R::Value<'s>> {
     let origin = ScriptOrigin {
         url: "gosub:window".to_owned(),
         ..Default::default()

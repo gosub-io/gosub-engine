@@ -1027,6 +1027,26 @@ pub enum FireAt {
 /// Fires a trusted `Event` of `kind` that cannot be canceled, at the realm's document or
 /// window. What a listener throws is reported; only a termination is an error.
 pub fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, at: FireAt, kind: &str, bubbles: bool) -> JsResult<()> {
+    fire_init::<R>(s, at, kind, bubbles, false).map(drop)
+}
+
+/// As [`fire`], with an event that can be canceled: false when a listener canceled it.
+pub(crate) fn fire_cancelable<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    at: FireAt,
+    kind: &str,
+    bubbles: bool,
+) -> JsResult<bool> {
+    fire_init::<R>(s, at, kind, bubbles, true)
+}
+
+fn fire_init<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    at: FireAt,
+    kind: &str,
+    bubbles: bool,
+    cancelable: bool,
+) -> JsResult<bool> {
     let target = match at {
         FireAt::Window => s.global(),
         FireAt::Document => {
@@ -1037,12 +1057,13 @@ pub fn fire<'s, R: Runtime>(s: &mut R::Scope<'s>, at: FireAt, kind: &str, bubble
     };
     let init = Init {
         bubbles,
+        cancelable,
         ..Init::default()
     };
     let data = EventData::new(DomString::from(kind), &init, now::<R>(s)?);
     data.trusted.set(true);
     let event = s.new_instance::<Event>(data)?;
-    dispatch::<R>(s, target, event, "fire").map(drop)
+    dispatch::<R>(s, target, event, "fire")
 }
 
 /// Puts the window's `addEventListener`, `removeEventListener` and `dispatchEvent` on the
