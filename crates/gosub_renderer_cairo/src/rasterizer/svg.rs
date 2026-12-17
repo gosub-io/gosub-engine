@@ -21,23 +21,23 @@ pub(crate) fn do_paint_svg(
     };
 
     let target_dim = rect.rect().dimension();
+    if target_dim.width <= 0.0 || target_dim.height <= 0.0 {
+        return;
+    }
 
-    // Round the placement to integer CSS pixels, then to the device pixel that lands on, which
-    // keeps the icon on the device grid. Without this the surface lands on a fractional device
-    // pixel (very visible at a scale of 2 or more) and looks soft and shifted. At a whole scale
-    // the second rounding changes nothing.
-    let on_device = |v: f64, origin: f64| ((v - origin).round() + origin) * scale;
-    let dest_x = on_device(rect.rect().x, tile.rect.x).round() / scale - tile.rect.x;
-    let dest_y = on_device(rect.rect().y, tile.rect.y).round() / scale - tile.rect.y;
+    // The painter put the box on the device grid already: placed there, the surface lands on
+    // whole device pixels. Rounding it again, to CSS pixels, moves it off its box.
+    let dest_x = rect.rect().x - tile.rect.x;
+    let dest_y = rect.rect().y - tile.rect.y;
 
     // Rasterize at physical resolution (CSS size x scale) so the icon is crisp instead of being
     // upscaled from CSS-pixel resolution by the scaled context. The device scale then maps the
-    // physical surface back to its CSS logical size for placement: `scale` within the pixel
-    // budget, less when `svg_raster_size` had to shrink the raster for a huge box.
+    // physical surface back to the box's CSS size for placement, so it fills the box whatever
+    // size `svg_raster_size` gave it.
     let (phys_w, phys_h) = svg_raster_size(target_dim, scale);
     let device_scale = (
-        f64::from(phys_w) / (target_dim.width.floor() * scale).max(1.0) * scale,
-        f64::from(phys_h) / (target_dim.height.floor() * scale).max(1.0) * scale,
+        f64::from(phys_w) / target_dim.width,
+        f64::from(phys_h) / target_dim.height,
     );
     // The cache stores physical pixels, so key it on the physical dimension (which also
     // encodes the scale) - a scale change re-renders rather than reusing a stale bitmap.

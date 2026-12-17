@@ -494,6 +494,69 @@ mod tests {
         (texture.width, texture.height, pixels)
     }
 
+    /// The red alpha of each device column in the first row of a tile at the page origin holding
+    /// a solid red SVG in the box `(x, 0, width, 8)`, rasterized at `scale`.
+    fn svg_columns(x: f64, width: f64, scale: f64) -> Vec<u8> {
+        use gosub_render_pipeline::common::geo::Rect as R;
+        use gosub_render_pipeline::common::media::MediaType;
+        let media = MediaStore::new();
+        let svg = media
+            .load_media_from_data(
+                MediaType::Svg,
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#,
+            )
+            .expect("svg");
+        let rect = R::new(0.0, 0.0, 256.0, 256.0);
+        let tile = Tile {
+            id: TileId::new(0),
+            layer_id: LayerId::new(1),
+            elements: vec![TiledLayoutElement {
+                id: LayoutElementId::new(1),
+                rect,
+                position: Coordinate::new(0.0, 0.0),
+                paint_commands: vec![PaintCommand::svg(svg, Rectangle::new(R::new(x, 0.0, width, 8.0)))],
+            }],
+            texture_id: None,
+            state: TileState::Dirty,
+            rect,
+            bgcolor: None,
+        };
+        let mut store = TextureStore::new();
+        let id = CairoRasterizer::new()
+            .rasterize(&tile, scale, &mut store, &media)
+            .expect("rasterized");
+        let texture = store.get(id).expect("stored");
+        let data = texture.cpu_data().expect("cpu pixels");
+        data.as_chunks::<4>().0[..texture.width]
+            .iter()
+            .map(|px| px[3])
+            .collect()
+    }
+
+    /// An SVG fills the box the painter snapped to device px, no more and no less. At 1.5 the box
+    /// at 10.667, 20.667 wide, is device px 16..47; at 2 the box at 10.5, 20.5 wide, is 21..62.
+    ///
+    /// A box the painter does not snap (a form control's icon) keeps its size too: at 0.25 a
+    /// 2 px box is half a device px, though its raster is a whole one.
+    #[test]
+    fn an_svg_fills_its_snapped_box() {
+        for (x, width, scale, (first, end)) in [
+            (16.0 / 1.5, 31.0 / 1.5, 1.5, (16, 47)),
+            (10.5, 20.5, 2.0, (21, 62)),
+            (10.0, 20.0, 1.0, (10, 30)),
+        ] {
+            let columns = svg_columns(x, width, scale);
+            let inked: Vec<usize> = (0..columns.len()).filter(|&i| columns[i] > 128).collect();
+            assert_eq!(
+                (inked.first().copied(), inked.last().map(|l| l + 1), inked.len()),
+                (Some(first), Some(end), end - first),
+                "scale {scale}"
+            );
+        }
+        let half = svg_columns(8.0, 2.0, 0.25);
+        assert!((96..=160).contains(&half[2]) && half[3] == 0, "{:?}", &half[..4]);
+    }
+
     /// A tile is drawn at the size it is shown at, which need not be a whole number of times its
     /// CSS size; its device edges are rounded each on its own.
     #[test]
