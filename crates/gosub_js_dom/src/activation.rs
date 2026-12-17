@@ -114,7 +114,7 @@ pub(crate) fn after<'s, R: Runtime>(s: &mut R::Scope<'s>, activation: Activation
 /// HTML 4.10.21.3 "submit", steps 6 to 7.6 for a submission from a button: `submit` fired at
 /// `form`, and unless it was canceled, the host asked to make the request. A form that is
 /// not connected does nothing (step 2).
-fn submit<'s, R: Runtime>(s: &mut R::Scope<'s>, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
+pub(crate) fn submit<'s, R: Runtime>(s: &mut R::Scope<'s>, form: NodeId, submitter: Option<NodeId>) -> JsResult<()> {
     let dom = realm::dom::<R>(s)?;
     if dom.submitting.borrow().contains(&form) || !read::<R, _>(s, |doc| doc.is_connected(form))? {
         return Ok(());
