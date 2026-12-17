@@ -366,17 +366,23 @@ mod test {
         assert_eq!(cfg.get_string("dns.mode"), "system");
     }
 
-    /// Only the modes that are built can be chosen.
+    /// Only the modes, and the fallbacks, that are built can be chosen.
     #[test]
-    fn dns_mode_takes_only_the_modes_there_are() {
+    fn dns_mode_and_fallback_take_only_the_values_there_are() {
         let cfg = default_config();
         assert_eq!(cfg.get_string("dns.mode"), "system");
-        assert!(cfg.set("dns.mode", Setting::String("doh".into())).is_err());
+        assert!(cfg.set("dns.mode", Setting::String("doq".into())).is_err());
         assert!(cfg.set("dns.mode", Setting::Bool(true)).is_err());
         let info = cfg.get_info("dns.mode").unwrap();
         let values: Vec<&str> = info.choices.iter().map(|c| c.value.as_str()).collect();
-        assert_eq!(values, ["system", "nameservers"]);
-        assert!(cfg.set("dns.mode", Setting::String("nameservers".into())).is_ok());
+        assert_eq!(values, ["system", "nameservers", "doh", "dot"]);
+        for mode in ["nameservers", "doh", "dot"] {
+            assert!(cfg.set("dns.mode", Setting::String(mode.into())).is_ok(), "{mode}");
+        }
+        // `ask` comes with the question it asks.
+        assert!(cfg.set("dns.remote.fallback", Setting::String("ask".into())).is_err());
+        assert_eq!(cfg.get_string("dns.remote.fallback"), "off");
+        assert!(cfg.set("dns.remote.fallback", Setting::String("silent".into())).is_ok());
     }
 
     #[test]
@@ -492,6 +498,10 @@ mod test {
                 "dns.local.enabled",
                 "dns.local.table",
                 "dns.mode",
+                "dns.remote.bootstrap",
+                "dns.remote.doh.url",
+                "dns.remote.dot.server",
+                "dns.remote.fallback",
                 "dns.remote.nameservers",
                 "dns.remote.retries",
                 "dns.remote.timeout",
