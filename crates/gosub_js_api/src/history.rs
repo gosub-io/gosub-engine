@@ -290,12 +290,12 @@ pub fn restore<'s, R: Runtime>(s: &mut R::Scope<'s>, state: Option<u64>) -> JsRe
 /// wrappers of primitives, dates, regular expressions, errors, array buffers and their views,
 /// maps, sets, arrays and other objects, with cycles. A symbol, a function or a platform
 /// object throws a `DataCloneError`, as does anything inside one. Evaluated, it gives the
-/// function; the platform interfaces it refuses are the ones on the global then.
+/// function; the platform interfaces it refuses are the ones on the global when it is called.
 pub const STRUCTURED_CLONE: &str = "(function () {
-    const platform = ['EventTarget', 'Event', 'Location', 'History', 'Storage', 'NodeList',
-        'HTMLCollection', 'DOMTokenList', 'CSSStyleDeclaration', 'DOMStringMap', 'Selection']
-        .map(function (name) { return globalThis[name]; })
-        .filter(function (f) { return typeof f === 'function'; });
+    const names = ['EventTarget', 'Event', 'Location', 'History', 'Storage', 'NodeList',
+        'HTMLCollection', 'DOMTokenList', 'CSSStyleDeclaration', 'DOMStringMap', 'Selection'];
+    // read at each call: an interface put on the global after this was made counts too
+    let platform = [];
     const errors = { Error: Error, EvalError: EvalError, RangeError: RangeError,
         ReferenceError: ReferenceError, SyntaxError: SyntaxError, TypeError: TypeError, URIError: URIError };
     const toString = Object.prototype.toString;
@@ -345,7 +345,12 @@ pub const STRUCTURED_CLONE: &str = "(function () {
         Object.keys(value).forEach(function (key) { copy[key] = clone(value[key], memory); });
         return copy;
     }
-    return function structuredClone(value) { return clone(value, new Map()); };
+    return function structuredClone(value) {
+        platform = names
+            .map(function (name) { return globalThis[name]; })
+            .filter(function (f) { return typeof f === 'function'; });
+        return clone(value, new Map());
+    };
 })()";
 
 /// Gives the realm a `History`, as `history` on the global, and the `History` interface.

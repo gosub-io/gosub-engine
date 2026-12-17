@@ -114,15 +114,14 @@ const POST_MESSAGE: &str = "(function (window, origin, structuredClone) {
         } else {
             target = String(options);
         }
-        if (target !== '*' && target !== '/') {
-            const to = originOf(target);
-            if (to === null) {
-                throw new DOMException_(\"postMessage: '\" + target + \"' is not a valid URL\", 'SyntaxError');
-            }
-            // an opaque origin is the same as no other, though each serializes as 'null'
-            if (to !== origin || origin === 'null') { return; }
+        const to = target === '*' || target === '/' ? origin : originOf(target);
+        if (to === null) {
+            throw new DOMException_(\"postMessage: '\" + target + \"' is not a valid URL\", 'SyntaxError');
         }
+        // cloned before the origin is compared, so what cannot be cloned throws for any target
         const data = structuredClone(message);
+        // an opaque origin is the same as no other, though each serializes as 'null'
+        if (target !== '*' && target !== '/' && (to !== origin || origin === 'null')) { return; }
         later(function () {
             const event = new Event_('message');
             Object.defineProperties(event, {

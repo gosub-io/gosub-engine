@@ -2546,10 +2546,18 @@ pub(crate) mod tests {
                 host.execute_with("cloned !== sent && cloned.n === 1", &origin(), to_change(&mut doc)),
                 Ok(ScriptValue::Bool(true))
             );
-            let error = host
-                .execute_with("postMessage(() => 1, '*')", &origin(), to_change(&mut doc))
-                .unwrap_err();
-            assert!(error.message.starts_with("DataCloneError"), "{}", error.message);
+            for source in [
+                "postMessage(() => 1, '*')",
+                "postMessage(() => 1, 'https://other.example')",
+                "postMessage(history, '*')",
+            ] {
+                let error = host.execute_with(source, &origin(), to_change(&mut doc)).unwrap_err();
+                assert!(
+                    error.message.starts_with("DataCloneError"),
+                    "{source}: {}",
+                    error.message
+                );
+            }
         }
 
         #[test]
