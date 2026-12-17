@@ -98,7 +98,7 @@
       "values": "off,silent",
       "default": "s:off",
       "restart": true,
-      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused): off fails the lookup; silent asks the system's resolver instead, unencrypted, and logs it once. A server that answers with an error, or whose certificate is rejected, never falls back. While the server is unreachable lookups do not wait for it; it is tried again every 30 seconds. doh and dot modes only.",
+      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused): off fails the lookup; silent asks the system's resolver instead, unencrypted, and logs it once; someone who can block the connection to the server can bring that about. A server that answers with an error, or whose certificate is rejected, never falls back. While the server is unreachable lookups do not wait for it; it is tried again every 30 seconds. doh and dot modes only.",
       "choices": {
         "off": {
           "label": "Off",
@@ -106,7 +106,7 @@
         },
         "silent": {
           "label": "System resolver",
-          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names."
+          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names, and anyone who can block the connection to the server can make that happen on purpose."
         }
       }
     },
