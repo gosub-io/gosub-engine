@@ -1155,7 +1155,7 @@ mod tests {
         gosub_config::StorageAdapter::set(
             &storage,
             "dns.mode",
-            gosub_config::settings::Setting::String("doh".into()),
+            gosub_config::settings::Setting::String("doq".into()),
         )
         .unwrap();
         gosub_config::StorageAdapter::set(

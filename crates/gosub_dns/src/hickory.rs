@@ -1,20 +1,83 @@
-//! Nameservers asked directly, with hickory: `nameservers` mode.
+//! Nameservers asked directly, with hickory: `nameservers` mode, and the pieces `doh` and
+//! `dot` share with it.
 
 use crate::config::Remote;
 use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
-use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, StreamExt};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::xfer::{DnsHandle, RetryDnsHandle};
+use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, RetryDnsHandle};
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
-use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
+use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Query, ResponseCode};
 use hickory_resolver::proto::rr::{RData, RecordType};
-use hickory_resolver::{Hosts, NameServerPool, PoolContext, TlsConfig};
+use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
+pub(crate) type Client = RetryDnsHandle<NameServerPool<Heard>>;
+
+/// Called for each reply a server sends, before hickory picks the error it returns.
+pub(crate) type OnReply = Arc<dyn Fn() + Send + Sync>;
+
+/// hickory's own connections, with each reply reported to `on_reply`: the pool and the
+/// retries keep one error of several, and rank a timeout above an error answer.
+#[derive(Clone)]
+pub(crate) struct Heard {
+    runtime: TokioRuntimeProvider,
+    on_reply: OnReply,
+}
+
+impl ConnectionProvider for Heard {
+    type Conn = HeardConn;
+    type FutureConn = BoxFuture<'static, Result<HeardConn, NetError>>;
+    type RuntimeProvider = TokioRuntimeProvider;
+
+    fn new_connection(
+        &self,
+        ip: IpAddr,
+        config: &ConnectionConfig,
+        cx: &PoolContext,
+    ) -> Result<Self::FutureConn, NetError> {
+        let connecting = self.runtime.new_connection(ip, config, cx)?;
+        let on_reply = Arc::clone(&self.on_reply);
+        Ok(async move {
+            let conn = connecting.await?;
+            Ok(HeardConn { conn, on_reply })
+        }
+        .boxed())
+    }
+
+    fn runtime_provider(&self) -> &TokioRuntimeProvider {
+        &self.runtime
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HeardConn {
+    conn: DnsExchange<TokioRuntimeProvider>,
+    on_reply: OnReply,
+}
+
+impl DnsHandle for HeardConn {
+    type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
+    type Runtime = TokioRuntimeProvider;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        let on_reply = Arc::clone(&self.on_reply);
+        self.conn
+            .send(request)
+            .inspect(move |result| {
+                if matches!(result, Ok(_) | Err(NetError::Dns(_) | NetError::Http { .. })) {
+                    on_reply();
+                }
+            })
+            .boxed()
+    }
+}
 
 /// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
@@ -29,11 +92,6 @@ pub struct Hickory {
 
 impl Hickory {
     pub(crate) fn new(remote: &Remote) -> Result<Hickory, String> {
-        // The other pool options keep hickory's defaults: two servers asked at once, the
-        // fastest first (so the list's order does not count), random source ports. Retries
-        // are `RetryDnsHandle`'s.
-        let mut options = ResolverOpts::default();
-        options.timeout = remote.timeout;
         let servers = remote.nameservers.iter().map(|addr| {
             let mut udp = ConnectionConfig::udp();
             udp.port = addr.port();
@@ -41,26 +99,57 @@ impl Hickory {
             tcp.port = addr.port();
             NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
         });
-        let tls = TlsConfig::new().map_err(|e| e.to_string())?;
-        let context = Arc::new(PoolContext::new(options, tls));
-        let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
-        let hosts = remote.hosts.as_ref().map(|contents| {
-            let mut hosts = Hosts::default();
-            // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
-            // Lines that do not parse are skipped, as the system's own resolver does.
-            let contents = String::from_utf8_lossy(contents);
-            if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
-                log::warn!("the hosts file was not read to the end: {e}");
-            }
-            Arc::new(hosts)
-        });
+        // No TLS here: an empty root store, so the system's is not read (and not needed).
+        let config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+        let tls = TlsConfig { config };
         Ok(Hickory {
-            client: RetryDnsHandle::new(pool, remote.retries),
-            hosts,
+            client: client(servers, remote.timeout, remote.retries, tls, Arc::new(|| {})),
+            hosts: hosts(remote),
             #[cfg(test)]
             finished: Arc::default(),
         })
     }
+}
+
+/// A client for `servers`; `retries` are the tries after the first.
+pub(crate) fn client(
+    servers: impl IntoIterator<Item = NameServerConfig>,
+    timeout: Duration,
+    retries: usize,
+    tls: TlsConfig,
+    on_reply: OnReply,
+) -> Client {
+    // The other pool options keep hickory's defaults: two servers asked at once, the fastest
+    // first (so the list's order does not count), random source ports. Retries are
+    // `RetryDnsHandle`'s.
+    let mut options = ResolverOpts::default();
+    options.timeout = timeout;
+    let context = Arc::new(PoolContext::new(options, tls));
+    let heard = Heard {
+        runtime: TokioRuntimeProvider::default(),
+        on_reply,
+    };
+    let pool = NameServerPool::from_config(servers, context, heard);
+    RetryDnsHandle::new(pool, retries)
+}
+
+/// The hosts file the broker read, when it is used.
+pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
+    remote.hosts.as_ref().map(|contents| {
+        let mut hosts = Hosts::default();
+        // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
+        // Lines that do not parse are skipped, as the system's own resolver does.
+        let contents = String::from_utf8_lossy(contents);
+        if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
+            log::warn!("the hosts file was not read to the end: {e}");
+        }
+        Arc::new(hosts)
+    })
 }
 
 impl Resolver for Hickory {
@@ -74,7 +163,15 @@ impl Resolver for Hickory {
             // A task of its own: a caller that gives up (sonar's connect timeout) does not
             // cancel the query.
             let query = tokio::spawn(async move {
-                let answer = ask(&client, hosts.as_deref(), &name).await;
+                let answer = match query_name(&name) {
+                    Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
+                        Some(answer) => Ok(answer),
+                        None => ask(&client, query_name, Source::Nameserver)
+                            .await
+                            .map_err(|failure| failure.error),
+                    },
+                    Err(e) => Err(e),
+                };
                 #[cfg(test)]
                 finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 answer
@@ -88,44 +185,88 @@ impl Resolver for Hickory {
     fn flush(&self) {}
 }
 
-async fn ask(client: &Client, hosts: Option<&Hosts>, name: &str) -> Result<Answer, ResolveError> {
-    // From the labels as they are: `from_ascii` is a zone-file parser, with label rules of its
-    // own and backslash escapes, and the name is already normalized. Asked as written, with
-    // no search list.
-    let labels = name.split('.').map(str::as_bytes);
-    let query_name = hickory_resolver::proto::rr::Name::from_labels(labels).map_err(|_| ResolveError::InvalidName)?;
+/// A lookup that got no addresses, and what that says about the server.
+#[derive(Debug, Clone)]
+pub(crate) struct Failure {
+    pub(crate) error: ResolveError,
+    /// The server could not be reached: no answer in time, or no connection. Everything else,
+    /// an answer with an error code included, is not.
+    pub(crate) outage: bool,
+    /// The server answered one of the queries: an error code, a DoH error status, or no
+    /// records.
+    pub(crate) answered: bool,
+}
 
-    if let Some(hosts) = hosts {
-        let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
-            .into_iter()
-            .filter_map(|kind| hosts.lookup_static_host(&Query::query(query_name.clone(), kind)))
-            .flat_map(|lookup| {
-                lookup
-                    .answers()
-                    .iter()
-                    .filter_map(|record| ip(&record.data))
-                    .collect::<Vec<_>>()
-            })
-            .map(|ip| SocketAddr::new(ip, 0))
-            .collect();
-        if !addrs.is_empty() {
-            return Ok(Answer {
-                addrs,
-                valid_until: None,
-                source: Source::Hosts,
-                cached: false,
-            });
+impl Failure {
+    fn answer(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: true,
         }
     }
+}
 
+impl From<ResolveError> for Failure {
+    fn from(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: false,
+        }
+    }
+}
+
+/// `name` as hickory asks it. From the labels as they are: `from_ascii` is a zone-file
+/// parser, with label rules of its own and backslash escapes, and the name is already
+/// normalized. Asked as written, with no search list.
+pub(crate) fn query_name(name: &str) -> Result<hickory_resolver::proto::rr::Name, ResolveError> {
+    let labels = name.split('.').map(str::as_bytes);
+    hickory_resolver::proto::rr::Name::from_labels(labels).map_err(|_| ResolveError::InvalidName)
+}
+
+/// The hosts file's addresses for `name`, if it has any.
+pub(crate) fn from_hosts(hosts: Option<&Hosts>, name: &hickory_resolver::proto::rr::Name) -> Option<Answer> {
+    let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
+        .into_iter()
+        .filter_map(|kind| hosts?.lookup_static_host(&Query::query(name.clone(), kind)))
+        .flat_map(|lookup| {
+            lookup
+                .answers()
+                .iter()
+                .filter_map(|record| ip(&record.data))
+                .collect::<Vec<_>>()
+        })
+        .map(|ip| SocketAddr::new(ip, 0))
+        .collect();
+    (!addrs.is_empty()).then_some(Answer {
+        addrs,
+        valid_until: None,
+        source: Source::Hosts,
+        cached: false,
+    })
+}
+
+/// Asks the servers of `client` for the addresses of `name`.
+pub(crate) async fn ask(
+    client: &Client,
+    name: hickory_resolver::proto::rr::Name,
+    source: Source,
+) -> Result<Answer, Failure> {
     let (v6, v4) = futures_util::join!(
-        addresses(client, query_name.clone(), RecordType::AAAA),
-        addresses(client, query_name, RecordType::A)
+        addresses(client, name.clone(), RecordType::AAAA),
+        addresses(client, name, RecordType::A)
     );
     // IPv6 first, as getaddrinfo orders them (RFC 6724) and Happy Eyeballs starts (RFC 8305).
     let mut addrs = Vec::new();
     let mut valid_until: Option<Instant> = None;
-    let mut failure = None;
+    let mut failure: Option<Failure> = None;
+    // Unreachable only if neither query got an answer: one that did shows the server is there.
+    let unreachable = [&v6, &v4].iter().all(|result| matches!(result, Err(f) if f.outage));
+    let answer = [&v6, &v4].iter().any(|result| match result {
+        Ok(_) => true,
+        Err(f) => f.answered,
+    });
     for result in [v6, v4] {
         match result {
             Ok((found, until)) => {
@@ -135,69 +276,151 @@ async fn ask(client: &Client, hosts: Option<&Hosts>, name: &str) -> Result<Answe
                 }
             }
             // One that does not exist outranks one that failed.
-            Err(ResolveError::NotFound) => failure = Some(ResolveError::NotFound),
+            Err(e) if e.error == ResolveError::NotFound => failure = Some(e),
             Err(e) => {
                 failure.get_or_insert(e);
             }
         }
     }
     if addrs.is_empty() {
-        return Err(failure.unwrap_or(ResolveError::NoAddresses));
+        let mut failure = failure.unwrap_or(Failure::from(ResolveError::NoAddresses));
+        failure.outage = unreachable;
+        failure.answered = answer;
+        return Err(failure);
     }
     Ok(Answer {
         addrs,
         valid_until,
-        source: Source::Nameserver,
+        source,
         cached: false,
     })
 }
 
-/// The addresses of one record type, and until when they are valid: the shortest TTL in the
-/// answer, a CNAME on the way included, from when the answer came in. No records of that type
-/// is an empty list, not an error.
+/// The most aliases followed for one name. A reply that stops at an alias is asked again for
+/// its target, so this also caps the queries per name.
+const MAX_ALIASES: usize = 8;
+
+/// The addresses of one record type, and until when they are valid: the shortest TTL of the
+/// records used, the aliases on the way included, from when they came in. No records of that
+/// type is an empty list, not an error.
 async fn addresses(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     kind: RecordType,
-) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
-    let response = match client
-        .lookup(Query::query(name, kind), DnsRequestOptions::default())
-        .next()
-        .await
-    {
-        Some(Ok(response)) => response,
-        Some(Err(e)) => return no_records(e),
-        None => return Err(ResolveError::Upstream("no answer".to_string())),
-    };
-    let received = Instant::now();
-    let ips: Vec<IpAddr> = response.answers.iter().filter_map(|record| ip(&record.data)).collect();
-    if ips.is_empty() {
-        // hickory only makes an error of an answer section that is empty: a CNAME to a name
-        // that does not exist comes here, with the NXDOMAIN of the end of the chain.
-        return match response.response_code {
-            ResponseCode::NoError => Ok((Vec::new(), None)),
-            ResponseCode::NXDomain => Err(ResolveError::NotFound),
-            code => Err(ResolveError::Upstream(format!("the nameserver answered {code}"))),
+) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
+    let mut asked = name.clone();
+    let mut seen = vec![name.clone()];
+    let mut valid_until: Option<Instant> = None;
+    loop {
+        let response = match client
+            .lookup(Query::query(asked.clone(), kind), DnsRequestOptions::default())
+            .next()
+            .await
+        {
+            Some(Ok(response)) => response,
+            Some(Err(e)) => return no_records(e),
+            None => return Err(ResolveError::Upstream("no answer".to_string()).into()),
         };
+        let received = Instant::now();
+        let until = |ttl: u32| {
+            // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
+            let ttl = if ttl > i32::MAX as u32 { 0 } else { ttl };
+            received + Duration::from_secs(u64::from(ttl))
+        };
+        // Follow the aliases in this reply, from the name asked.
+        let mut target = asked.clone();
+        let mut ttls = Vec::new();
+        while let Some(record) = response
+            .answers
+            .iter()
+            .find(|record| record.name.eq_ignore_root(&target) && matches!(record.data, RData::CNAME(_)))
+        {
+            let RData::CNAME(alias) = &record.data else { break };
+            if seen.iter().any(|name| name.eq_ignore_root(&alias.0)) {
+                return Err(Failure::answer(ResolveError::Upstream(format!(
+                    "the aliases of {name} go round in a circle"
+                ))));
+            }
+            if seen.len() > MAX_ALIASES {
+                return Err(Failure::answer(ResolveError::Upstream(format!(
+                    "{name} has more than {MAX_ALIASES} aliases"
+                ))));
+            }
+            ttls.push(record.ttl);
+            target = alias.0.clone();
+            seen.push(target.clone());
+        }
+        let records: Vec<_> = response
+            .answers
+            .iter()
+            .filter(|record| record.name.eq_ignore_root(&target))
+            .filter_map(|record| ip(&record.data).map(|ip| (ip, record.ttl)))
+            .collect();
+        if records.is_empty() {
+            // hickory only makes an error of an answer section that is empty: an alias to a
+            // name that does not exist comes here, with the NXDOMAIN of the end of the chain.
+            match response.response_code {
+                // The reply stops at an alias: ask for its target.
+                ResponseCode::NoError if !target.eq_ignore_root(&asked) => {
+                    valid_until = ttls.into_iter().map(until).chain(valid_until).min();
+                    asked = target;
+                    continue;
+                }
+                ResponseCode::NoError => return Ok((Vec::new(), None)),
+                ResponseCode::NXDomain => return Err(Failure::answer(ResolveError::NotFound)),
+                code => {
+                    return Err(Failure::answer(ResolveError::Upstream(format!(
+                        "the nameserver answered {code}"
+                    ))))
+                }
+            }
+        }
+        ttls.extend(records.iter().map(|(_, ttl)| *ttl));
+        let valid_until = ttls.into_iter().map(until).chain(valid_until).min();
+        return Ok((records.into_iter().map(|(ip, _)| ip).collect(), valid_until));
     }
-    // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
-    let ttl = response
-        .answers
-        .iter()
-        .map(|record| if record.ttl > i32::MAX as u32 { 0 } else { record.ttl })
-        .min();
-    Ok((ips, ttl.map(|ttl| received + Duration::from_secs(u64::from(ttl)))))
 }
 
-fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
-    match error {
+/// The longest part of a DoH error body that is kept: it is the server's text.
+const MAX_BODY_CHARS: usize = 200;
+
+fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
+    let outage = is_outage(&error);
+    let answered = matches!(error, NetError::Dns(_) | NetError::Http { .. });
+    let error = match error {
         NetError::Dns(DnsError::NoRecordsFound(NoRecords {
             response_code: ResponseCode::NXDomain,
             ..
-        })) => Err(ResolveError::NotFound),
-        NetError::Dns(DnsError::NoRecordsFound(_)) => Ok((Vec::new(), None)),
-        NetError::Timeout => Err(ResolveError::Timeout),
-        other => Err(ResolveError::Upstream(other.to_string())),
+        })) => ResolveError::NotFound,
+        NetError::Dns(DnsError::NoRecordsFound(_)) => return Ok((Vec::new(), None)),
+        NetError::Timeout => ResolveError::Timeout,
+        NetError::Http { status, body } => {
+            let body: String = body.chars().take(MAX_BODY_CHARS).collect();
+            ResolveError::Upstream(format!("the DoH server answered {status}: {body}"))
+        }
+        other => ResolveError::Upstream(other.to_string()),
+    };
+    Err(Failure {
+        error,
+        outage,
+        answered,
+    })
+}
+
+/// Whether `error` means the server could not be reached. A list of what is, not of what is
+/// not: an error kind a later hickory adds is not an outage until it is put here.
+fn is_outage(error: &NetError) -> bool {
+    match error {
+        NetError::Timeout | NetError::NoConnections => true,
+        NetError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        ),
+        _ => false,
     }
 }
 
@@ -218,6 +441,7 @@ mod tests {
     use hickory_resolver::proto::rr::Record;
     use parking_lot::Mutex;
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
@@ -228,6 +452,10 @@ mod tests {
         records: HashMap<&'static str, (Vec<IpAddr>, u32)>,
         /// name -> (target, TTL): answered with the CNAME and the target's records.
         cnames: HashMap<&'static str, (&'static str, u32)>,
+        /// Answers a name in `cnames` with the CNAME only, as some servers do.
+        alias_only: bool,
+        /// An address of another name, in every answer.
+        stray: Option<(&'static str, Ipv4Addr)>,
         /// Never answers.
         silent: bool,
         /// Waits this long before each answer.
@@ -344,8 +572,15 @@ mod tests {
             let target_name = hickory_resolver::proto::rr::Name::from_ascii(format!("{target}.")).unwrap();
             let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target_name.clone()));
             response.add_answer(Record::from_rdata(owner, *ttl, data));
+            if zone.alias_only {
+                return response.to_vec().ok();
+            }
             owner = target_name;
             name = (*target).to_string();
+        }
+        if let Some((stray, ip)) = zone.stray {
+            let stray = hickory_resolver::proto::rr::Name::from_ascii(format!("{stray}.")).unwrap();
+            response.add_answer(Record::from_rdata(stray, 60, RData::A(A(ip))));
         }
         match zone.records.get(name.as_str()) {
             None => response.metadata.response_code = ResponseCode::NXDomain,
@@ -368,6 +603,43 @@ mod tests {
         Remote {
             nameservers: vec![server.addr],
             ..Remote::default()
+        }
+    }
+
+    /// Plain DNS opens no TLS connection, so it does not need the system's CA certificates.
+    /// Runs this test binary again with none: the paths are read once per process.
+    #[test]
+    fn nameservers_mode_needs_no_ca_certificates() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-no-ca-{}", std::process::id()));
+        let certs = dir.join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let file = dir.join("ca.pem");
+        std::fs::write(&file, "").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hickory::tests::builds_without_ca_certificates", "--ignored"])
+            .env("SSL_CERT_FILE", &file)
+            .env("SSL_CERT_DIR", &certs)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "run by nameservers_mode_needs_no_ca_certificates"]
+    fn builds_without_ca_certificates() {
+        let remote = Remote {
+            nameservers: vec![SocketAddr::from(([127, 0, 0, 1], 53))],
+            ..Remote::default()
+        };
+        if let Err(e) = Hickory::new(&remote) {
+            panic!("{e}");
         }
     }
 
@@ -448,6 +720,91 @@ mod tests {
         );
     }
 
+    /// A server that answers with the alias only is asked again for its target, and the
+    /// answer is valid no longer than the alias.
+    #[tokio::test]
+    async fn an_alias_without_its_addresses_is_followed() {
+        let mut zone = zone(&[("target.test", &["192.0.2.1", "2001:db8::1"], 300)]);
+        zone.cnames.insert("c.test", ("b.test", 300));
+        zone.cnames.insert("b.test", ("target.test", 5));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]
+        );
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(
+            left > Duration::from_secs(3) && left <= Duration::from_secs(5),
+            "{left:?}"
+        );
+        let names = |kind| server.asked(kind).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(RecordType::A), ["c.test", "b.test", "target.test"]);
+        assert_eq!(names(RecordType::AAAA), ["c.test", "b.test", "target.test"]);
+    }
+
+    /// Aliases that lead back to a name already seen, or more than eight of them, are an
+    /// error, and each name is asked once.
+    #[tokio::test]
+    async fn aliases_in_a_circle_or_too_many_are_an_error() {
+        let chain: Vec<&'static str> = (0..=9).map(|i| &*format!("n{i}.test").leak()).collect();
+        let mut zone = zone(&[("n9.test", &["192.0.2.1"], 60), ("n8.test", &["192.0.2.2"], 60)]);
+        for pair in chain.windows(2) {
+            zone.cnames.insert(pair[0], (pair[1], 60));
+        }
+        zone.cnames.insert("loop1.test", ("loop2.test", 60));
+        zone.cnames.insert("loop2.test", ("loop1.test", 60));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+
+        let failed = lookup(&dns, "loop1.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.contains("go round in a circle")),
+            "{failed:?}"
+        );
+        assert_eq!(server.asked(RecordType::A).len(), 2);
+
+        // n1 has eight aliases up to n9; n0 has nine.
+        let answer = lookup(&dns, "n1.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let failed = lookup(&dns, "n0.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.contains("more than 8 aliases")),
+            "{failed:?}"
+        );
+    }
+
+    /// An alias the server answers alone, to a name that does not exist, is not found.
+    #[tokio::test]
+    async fn an_alias_alone_to_a_missing_name_is_not_found() {
+        let mut zone = zone(&[]);
+        zone.cnames.insert("dangling.test", ("gone.test", 60));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        assert_eq!(
+            lookup(&dns, "dangling.test", Purpose::Page).await,
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    /// Only the addresses of the name asked, or of the end of its aliases, are used.
+    #[tokio::test]
+    async fn an_address_of_another_name_in_the_answer_is_not_used() {
+        let mut zone = zone(&[("a.test", &["192.0.2.1"], 60), ("target.test", &["192.0.2.2"], 60)]);
+        zone.cnames.insert("c.test", ("target.test", 60));
+        zone.stray = Some(("other.test", Ipv4Addr::new(203, 0, 113, 9)));
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.2".parse::<IpAddr>().unwrap()]);
+    }
+
     /// A TTL with the top bit set is 0, not 68 years.
     #[tokio::test]
     async fn a_ttl_over_the_signed_range_counts_as_zero() {
@@ -476,7 +833,7 @@ mod tests {
             assert_eq!(server.asked(RecordType::A).last().map(|(n, _)| n.as_str()), Some(name));
         }
         // A backslash is a character, not an escape: the server gets the name given.
-        let _ = ask(&dns.client, None, "a\\.b.test").await;
+        let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver).await;
         let asked = server.asked.lock().last().map(|(n, _, _)| n.clone());
         assert_eq!(asked.as_deref(), Some("a\\.b.test"));
 

@@ -44,7 +44,7 @@
       "key": "mode",
       "type": "s",
       "label": "DNS resolver",
-      "values": "system,nameservers",
+      "values": "system,nameservers,doh,dot",
       "default": "s:system",
       "restart": true,
       "description": "Where host names are looked up that the local DNS table does not answer; the table is asked first in every mode. Each mode reads only its own settings: system reads none of the remote ones.",
@@ -56,6 +56,57 @@
         "nameservers": {
           "label": "Name servers",
           "description": "The servers in Name servers, asked directly over UDP, with TCP for long answers. They are taken as equals: their order does not count, two are asked at once and the first answer is used, so list only servers that give the same answers. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries are not encrypted."
+        },
+        "doh": {
+          "label": "DNS over HTTPS",
+          "description": "The server in DoH URL, asked over HTTPS: the network sees that a DNS server is asked, not which names. The server sees every name. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+        },
+        "dot": {
+          "label": "DNS over TLS",
+          "description": "The server in DoT server, asked over TLS on port 853: the network sees that a DNS server is asked, not which names. The server sees every name. Port 853 is blocked on some networks, where DNS over HTTPS still works. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries do not go through a proxy yet."
+        }
+      }
+    },
+    {
+      "key": "remote.bootstrap",
+      "type": "m",
+      "label": "DNS server addresses",
+      "default": "m:",
+      "restart": true,
+      "description": "IP addresses of the DoH or DoT server (192.0.2.1, 2001:db8::1), so its name does not have to be looked up first. Empty means the server's name is looked up with the system's resolver when it is first needed, which tells the network which DNS server is used. The certificate is checked against the server's name, never against these addresses. doh and dot modes only."
+    },
+    {
+      "key": "remote.doh.url",
+      "type": "s",
+      "label": "DoH URL",
+      "default": "s:",
+      "restart": true,
+      "description": "The https URL of the DNS over HTTPS server (https://dns.example/dns-query): its name, an optional port and the path. With a port other than 443 the request names the server without the port, which some servers refuse. Give the server by name, not as an IPv6 address, and its addresses in DNS server addresses. Gosub picks no server: the one chosen here sees every name looked up. doh mode only."
+    },
+    {
+      "key": "remote.dot.server",
+      "type": "s",
+      "label": "DoT server",
+      "default": "s:",
+      "restart": true,
+      "description": "The name of the DNS over TLS server (dns.example), asked on port 853; an IP address works if the server's certificate names it. Gosub picks no server: the one chosen here sees every name looked up. dot mode only."
+    },
+    {
+      "key": "remote.fallback",
+      "type": "s",
+      "label": "DNS fallback",
+      "values": "off,silent",
+      "default": "s:off",
+      "restart": true,
+      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused): off fails the lookup; silent asks the system's resolver instead, unencrypted, and logs it once; someone who can block the connection to the server can bring that about. A server that answers with an error, or whose certificate is rejected, never falls back. While the server is unreachable lookups do not wait for it; it is tried again every 30 seconds. doh and dot modes only.",
+      "choices": {
+        "off": {
+          "label": "Off",
+          "description": "The lookup fails until the server can be reached again."
+        },
+        "silent": {
+          "label": "System resolver",
+          "description": "The system's resolver answers until the server can be reached again. Anyone on the path then sees the names, and anyone who can block the connection to the server can make that happen on purpose."
         }
       }
     },

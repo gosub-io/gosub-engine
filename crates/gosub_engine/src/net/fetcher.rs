@@ -542,11 +542,11 @@ mod settings_tests {
         assert_eq!(FetcherSettings::default().dns, gosub_dns::DnsConfig::default());
         let cfg = default_config();
         let storage = gosub_config::storage::MemoryStorageAdapter::new();
-        gosub_config::StorageAdapter::set(&storage, "dns.mode", Setting::String("doh".into())).unwrap();
+        gosub_config::StorageAdapter::set(&storage, "dns.mode", Setting::String("doq".into())).unwrap();
         cfg.set_storage(Box::new(storage));
         let dns = FetcherSettings::from_config(&cfg).dns;
         let errors: Vec<String> = dns.errors().iter().map(ToString::to_string).collect();
-        assert_eq!(errors, ["dns.mode: 'doh' is not a mode this engine has"]);
+        assert_eq!(errors, ["dns.mode: 'doq' is not a mode this engine has"]);
     }
 
     /// Remembers which keys were asked for.

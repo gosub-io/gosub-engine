@@ -1654,7 +1654,7 @@ mod tests {
         gosub_config::StorageAdapter::set(
             &storage,
             "dns.mode",
-            gosub_config::settings::Setting::String("doh".into()),
+            gosub_config::settings::Setting::String("doq".into()),
         )
         .unwrap();
         ctx.config_store.set_storage(Box::new(storage));
@@ -1672,7 +1672,7 @@ mod tests {
             panic!("{result:?}");
         };
         assert!(
-            format!("{err:?}").contains("the DNS settings are invalid: dns.mode: 'doh' is not a mode this engine has"),
+            format!("{err:?}").contains("the DNS settings are invalid: dns.mode: 'doq' is not a mode this engine has"),
             "{err:?}"
         );
         router.shutdown_all().await;

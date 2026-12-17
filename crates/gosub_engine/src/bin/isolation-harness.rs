@@ -177,6 +177,7 @@ fn main() {
         "oversized" => oversized(),
         "resolve" => resolve(),
         "nameservers" => nameservers(),
+        "doh" => doh(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
         "decode-many" => decode_many(),
@@ -585,6 +586,92 @@ fn nameservers() -> i32 {
     }
     println!("{host} resolved in the network process ({variant})");
     0
+}
+
+/// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
+/// and checks its certificate there. The server runs in the test; its port and the CA that
+/// signed its certificate (hex DER) are the arguments. The certificate is for `dns.test`, and
+/// the server answers every A query with 127.0.0.1.
+fn doh() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(dns_port), Some(ca)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: doh <DoH server port> <CA certificate as hex DER>");
+        return 2;
+    };
+    let Some(dns_port) = dns_port.parse::<u16>().ok().filter(|&port| port != 0) else {
+        eprintln!("'{dns_port}' is not a port");
+        return 2;
+    };
+    let ca: Option<Vec<u8>> = (0..ca.len())
+        .step_by(2)
+        .map(|i| ca.get(i..i + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
+        .collect();
+    let Some(ca) = ca else {
+        eprintln!("the CA certificate is not hex");
+        return 2;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let url = format!("https://dns.test:{dns_port}/dns-query");
+    let mut dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "doh",
+                "dns.remote.doh.url" => url.as_str(),
+                "dns.remote.bootstrap" => "127.0.0.1",
+                "dns.remote.fallback" => "off",
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                _ => "",
+            }
+            .to_string()
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    dns.trust_only(ca);
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://doh.test:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {
+            println!("doh.test resolved over DoH in the network process");
+            0
+        }
+        other => {
+            eprintln!("doh.test did not load through the network process: {other:?}");
+            1
+        }
+    }
 }
 
 /// A 2x2 RGBA PNG: red, green, blue, white.
