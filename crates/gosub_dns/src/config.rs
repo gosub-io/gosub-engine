@@ -1,7 +1,7 @@
 //! What the resolver is built from: plain data read from the `dns.*` settings, the same on
 //! both sides of the network process link.
 
-use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, System};
+use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub struct DnsConfig {
     pub mode: Mode,
     /// Checked before the upstream, in every mode. Empty when `dns.local.enabled` is off.
     pub overrides: OverrideTable,
-    /// What `nameservers` mode uses; the default in `system` mode.
+    /// What the `nameservers`, `doh` and `dot` modes use; the default in `system` mode.
     pub(crate) remote: Remote,
     errors: Vec<SettingError>,
     /// What was left out: table entries, a hosts file that could not be read or is too big.
@@ -40,18 +40,27 @@ pub enum Mode {
     System,
     /// The user's nameservers, or those of `/etc/resolv.conf`, asked directly ([`Hickory`]).
     Nameservers,
+    /// One server, over HTTPS ([`Secure`]).
+    Doh,
+    /// One server, over TLS ([`Secure`]).
+    Dot,
 }
 
 /// The `dns.remote.*` settings, and the system files they need, read by the broker.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Remote {
-    /// Never empty once read: an empty setting means the servers of `/etc/resolv.conf`.
+    /// Never empty once read in `nameservers` mode: an empty setting means the servers of
+    /// `/etc/resolv.conf`. Empty in the other modes.
     pub(crate) nameservers: Vec<SocketAddr>,
     /// The contents of the hosts file; `None` when it is not used.
     pub(crate) hosts: Option<Vec<u8>>,
     pub(crate) timeout: Duration,
     /// Tries after the first.
     pub(crate) retries: usize,
+    /// The DoH or DoT server; `None` in the other modes.
+    pub(crate) server: Option<Server>,
+    /// Certificates (DER) trusted next to the platform's, for tests.
+    pub(crate) extra_roots: Vec<Vec<u8>>,
 }
 
 impl Default for Remote {
@@ -61,8 +70,34 @@ impl Default for Remote {
             hosts: None,
             timeout: Duration::from_secs(2),
             retries: 1,
+            server: None,
+            extra_roots: Vec::new(),
         }
     }
+}
+
+/// The DoH or DoT server (`dns.remote.doh.url`, `dns.remote.dot.server`,
+/// `dns.remote.bootstrap`, `dns.remote.fallback`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Server {
+    /// What the certificate is checked against, and what its addresses are looked up by when
+    /// no bootstrap address is given.
+    pub(crate) name: String,
+    pub(crate) port: u16,
+    /// The DoH query path; `None` for DoT.
+    pub(crate) path: Option<String>,
+    /// Its addresses; empty means look the name up.
+    pub(crate) bootstrap: Vec<IpAddr>,
+    pub(crate) fallback: Fallback,
+}
+
+/// What a lookup does while the DoH or DoT server cannot be reached (`dns.remote.fallback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Fallback {
+    /// It fails.
+    Off,
+    /// The system's resolver answers.
+    Silent,
 }
 
 /// A setting the configuration cannot be built from.
@@ -109,6 +144,14 @@ impl DnsConfig {
                 config.mode = Mode::Nameservers;
                 config.remote = config.read_remote(&get, &read);
             }
+            "doh" => {
+                config.mode = Mode::Doh;
+                config.remote = config.read_remote(&get, &read);
+            }
+            "dot" => {
+                config.mode = Mode::Dot;
+                config.remote = config.read_remote(&get, &read);
+            }
             other => config.errors.push(SettingError {
                 setting: "dns.mode".to_string(),
                 problem: format!("'{other}' is not a mode this engine has"),
@@ -135,7 +178,15 @@ impl DnsConfig {
                 problem,
             })
         };
-        let list = get("dns.remote.nameservers");
+        match self.mode {
+            Mode::Doh => remote.server = read_server(get, true, &mut error),
+            Mode::Dot => remote.server = read_server(get, false, &mut error),
+            _ => {}
+        }
+        let list = match self.mode {
+            Mode::Nameservers => get("dns.remote.nameservers"),
+            _ => String::new(),
+        };
         let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
         for entry in &entries {
             match parse_nameserver(entry) {
@@ -150,7 +201,7 @@ impl DnsConfig {
                 ),
             }
         }
-        if entries.is_empty() {
+        if entries.is_empty() && self.mode == Mode::Nameservers {
             match read(Path::new(RESOLV_CONF)) {
                 Err(e) => error(
                     "dns.remote.nameservers",
@@ -231,6 +282,13 @@ impl DnsConfig {
         remote
     }
 
+    /// Trust `der`, a certificate, next to the platform's trust store when checking the DoH
+    /// or DoT server. For tests, whose servers have certificates of their own.
+    #[doc(hidden)]
+    pub fn trust_also(&mut self, der: Vec<u8>) {
+        self.remote.extra_roots.push(der);
+    }
+
     /// What is wrong with the settings; empty when the configuration can be built.
     pub fn errors(&self) -> &[SettingError] {
         &self.errors
@@ -239,6 +297,135 @@ impl DnsConfig {
     /// What was left out, and why: table entries, or (part of) the hosts file.
     pub fn warnings(&self) -> &[SettingError] {
         &self.warnings
+    }
+}
+
+/// The DoH server from `dns.remote.doh.url`, or the DoT server from `dns.remote.dot.server`,
+/// with `dns.remote.bootstrap` and `dns.remote.fallback`. `None` when one of them is wrong;
+/// `error` has been told which.
+fn read_server(get: &impl Fn(&str) -> String, doh: bool, error: &mut impl FnMut(&str, String)) -> Option<Server> {
+    let mut bootstrap = Vec::new();
+    let mut ok = true;
+    for entry in get("dns.remote.bootstrap")
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        match entry.parse::<IpAddr>() {
+            Ok(ip) => bootstrap.push(ip),
+            Err(_) => {
+                error("dns.remote.bootstrap", format!("'{entry}' is not an IP address"));
+                ok = false;
+            }
+        }
+    }
+    let fallback = match get("dns.remote.fallback").as_str() {
+        "off" => Fallback::Off,
+        "silent" => Fallback::Silent,
+        other => {
+            error("dns.remote.fallback", format!("'{other}' is not off or silent"));
+            ok = false;
+            Fallback::Off
+        }
+    };
+    let (setting, value) = if doh {
+        ("dns.remote.doh.url", get("dns.remote.doh.url"))
+    } else {
+        ("dns.remote.dot.server", get("dns.remote.dot.server"))
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        let mode = if doh { "doh" } else { "dot" };
+        error(setting, format!("empty; {mode} mode needs a server, Gosub picks none"));
+        return None;
+    }
+    // It goes to the network process with the rest of the configuration, in one message.
+    if value.len() > MAX_SERVER_LEN {
+        error(setting, format!("longer than {MAX_SERVER_LEN} bytes"));
+        return None;
+    }
+    let parsed = if doh { doh_url(value) } else { dot_server(value) };
+    let (name, port, path) = match parsed {
+        Ok(parsed) => parsed,
+        Err(problem) => {
+            error(setting, problem);
+            return None;
+        }
+    };
+    // A server given as an address needs no lookup.
+    if bootstrap.is_empty() {
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            bootstrap.push(ip);
+        }
+    }
+    ok.then_some(Server {
+        name,
+        port,
+        path: doh.then_some(path),
+        bootstrap,
+        fallback,
+    })
+}
+
+/// The longest DoH URL or DoT server name taken.
+const MAX_SERVER_LEN: usize = 2048;
+
+/// The server name, port and path of a DoH URL.
+fn doh_url(value: &str) -> Result<(String, u16, String), String> {
+    let not_a_url = || format!("'{value}' is not an https URL with a host");
+    let url = url::Url::parse(value).map_err(|_| not_a_url())?;
+    if url.scheme() != "https" {
+        return Err(not_a_url());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("'{value}' has a user name or password, which DoH does not use"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!("'{value}' has a query or fragment, which DoH does not use"));
+    }
+    let name = match url.host() {
+        Some(url::Host::Domain(name)) => tls_name(value, name)?,
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        // hickory makes the request's authority of the server name, and an IPv6 address
+        // there would need brackets that the certificate check cannot take.
+        Some(url::Host::Ipv6(_)) => {
+            return Err(format!(
+                "'{value}' has an IPv6 address as host, which DoH cannot use: give the server's name, \
+                 and its address in dns.remote.bootstrap"
+            ))
+        }
+        None => return Err(not_a_url()),
+    };
+    match url.port() {
+        Some(0) => Err(format!("'{value}' has port 0")),
+        port => Ok((name, port.unwrap_or(443), url.path().to_string())),
+    }
+}
+
+/// `name`, if TLS can check a certificate against it.
+fn tls_name(value: &str, name: &str) -> Result<String, String> {
+    match rustls::pki_types::ServerName::try_from(name) {
+        Ok(_) => Ok(name.to_string()),
+        Err(_) => Err(format!(
+            "'{value}' has a host name a certificate cannot be checked against"
+        )),
+    }
+}
+
+/// The server name of a DoT server, which is a host name or an IP address, on port 853.
+fn dot_server(value: &str) -> Result<(String, u16, String), String> {
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Ok((ip.to_string(), 853, String::new()));
+    }
+    let not_a_name = || format!("'{value}' is not a host name or an IP address");
+    // The host parser would decode `%` escapes, read `\` as a separator and take a port.
+    if value.contains(|c: char| c.is_whitespace() || c.is_control() || "%/\\?#@:[]".contains(c)) {
+        return Err(not_a_name());
+    }
+    match url::Host::parse(value) {
+        Ok(url::Host::Domain(name)) => Ok((tls_name(value, &name)?, 853, String::new())),
+        Ok(url::Host::Ipv4(ip)) => Ok((ip.to_string(), 853, String::new())),
+        _ => Err(not_a_name()),
     }
 }
 
@@ -290,6 +477,13 @@ fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
                 Ok(hickory) => Arc::new(hickory),
                 Err(reason) => {
                     log::error!("dns: the nameservers cannot be used, names will not resolve: {reason}");
+                    Arc::new(Misconfigured(reason))
+                }
+            },
+            Mode::Doh | Mode::Dot => match Secure::new(&config.remote, config.mode == Mode::Doh) {
+                Ok(secure) => Arc::new(secure),
+                Err(reason) => {
+                    log::error!("dns: the DNS server cannot be used, names will not resolve: {reason}");
                     Arc::new(Misconfigured(reason))
                 }
             },
@@ -354,6 +548,10 @@ mod tests {
                 ("dns.remote.timeout", "2"),
                 ("dns.remote.retries", "1"),
                 ("dns.remote.use_hosts_file", "true"),
+                ("dns.remote.doh.url", ""),
+                ("dns.remote.dot.server", ""),
+                ("dns.remote.bootstrap", ""),
+                ("dns.remote.fallback", "off"),
             ]);
             all.extend(values.iter().copied());
             Settings {
@@ -698,7 +896,7 @@ mod tests {
     /// by hand: the setting is named, and nothing falls back to the system resolver.
     #[tokio::test]
     async fn an_unknown_mode_is_an_error_and_only_upstream_lookups_fail() {
-        for mode in ["doh", "", "true", "System"] {
+        for mode in ["doq", "", "true", "System"] {
             let config = Settings::new(&[("dns.mode", mode)]).config();
             assert_eq!(
                 config.errors(),
@@ -728,7 +926,7 @@ mod tests {
     /// Overrides work in every mode, and still answer when the settings have errors.
     #[tokio::test]
     async fn the_overrides_answer_whatever_the_mode() {
-        for mode in ["system", "doh"] {
+        for mode in ["system", "doq"] {
             let config = Settings::new(&[
                 ("dns.mode", mode),
                 ("dns.local.table", "a.test=127.0.0.1,b.test=,c.test=1.2.3"),
@@ -746,7 +944,7 @@ mod tests {
             let blocked = lookup(&*resolver, "b.test", Purpose::Page).await.unwrap_err();
             assert_eq!(blocked, ResolveError::Blocked, "{mode}");
         }
-        let config = Settings::new(&[("dns.mode", "doh"), ("dns.local.table", "a.test=127.0.0.1")]).config();
+        let config = Settings::new(&[("dns.mode", "doq"), ("dns.local.table", "a.test=127.0.0.1")]).config();
         let err = lookup(&*build(&config), "other.test", Purpose::Page).await.unwrap_err();
         assert!(matches!(err, ResolveError::Misconfigured(_)), "{err:?}");
         // A bad table entry is a warning, not an error.
@@ -772,8 +970,238 @@ mod tests {
     fn a_setting_error_names_the_setting() {
         let error = SettingError {
             setting: "dns.mode".into(),
-            problem: "'doh' is not a mode this engine has".into(),
+            problem: "'doq' is not a mode this engine has".into(),
         };
-        assert_eq!(error.to_string(), "dns.mode: 'doh' is not a mode this engine has");
+        assert_eq!(error.to_string(), "dns.mode: 'doq' is not a mode this engine has");
+    }
+
+    fn server_of(config: &DnsConfig) -> Server {
+        config.remote.server.clone().expect("a server")
+    }
+
+    #[test]
+    fn doh_takes_the_name_port_and_path_from_the_url() {
+        let settings = Settings::new(&[
+            ("dns.mode", "doh"),
+            ("dns.remote.doh.url", "https://DNS.Example/dns-query"),
+            ("dns.remote.bootstrap", "192.0.2.1, 2001:db8::1"),
+            ("dns.remote.fallback", "silent"),
+        ]);
+        let opened = Mutex::default();
+        let config = settings.config_with(&[("/etc/hosts", "")], &opened);
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(config.mode, Mode::Doh);
+        assert_eq!(
+            server_of(&config),
+            Server {
+                name: "dns.example".to_string(),
+                port: 443,
+                path: Some("/dns-query".to_string()),
+                bootstrap: vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+                fallback: Fallback::Silent,
+            }
+        );
+        // resolv.conf is nameservers mode's: not read here.
+        assert_eq!(*opened.lock(), [hosts_path()]);
+
+        let settings = Settings::new(&[
+            ("dns.mode", "doh"),
+            ("dns.remote.doh.url", "https://dns.example:8443/q"),
+        ]);
+        let config = settings.config();
+        assert_eq!(
+            (server_of(&config).port, server_of(&config).path),
+            (8443, Some("/q".to_string()))
+        );
+        assert_eq!(server_of(&config).fallback, Fallback::Off);
+        assert!(!settings.read.lock().contains(&"dns.remote.nameservers".to_string()));
+        assert!(!settings.read.lock().contains(&"dns.remote.dot.server".to_string()));
+    }
+
+    #[test]
+    fn dot_takes_a_name_on_port_853() {
+        for (value, name) in [
+            ("dns.example", "dns.example"),
+            ("DNS.Example.", "dns.example."),
+            ("2001:db8::1", "2001:db8::1"),
+            ("192.0.2.1", "192.0.2.1"),
+        ] {
+            let settings = Settings::new(&[("dns.mode", "dot"), ("dns.remote.dot.server", value)]);
+            let config = settings.config();
+            assert!(config.errors().is_empty(), "{value}: {:?}", config.errors());
+            assert_eq!(config.mode, Mode::Dot);
+            let got = server_of(&config);
+            assert_eq!((got.name.as_str(), got.port, got.path), (name, 853, None), "{value}");
+            assert!(!settings.read.lock().contains(&"dns.remote.doh.url".to_string()));
+        }
+    }
+
+    /// A server given as an address needs no lookup: it is its own bootstrap address. The
+    /// certificate is still checked against what was typed.
+    #[test]
+    fn a_server_given_as_an_address_is_its_own_bootstrap() {
+        let settings = Settings::new(&[
+            ("dns.mode", "doh"),
+            ("dns.remote.doh.url", "https://192.0.2.7/dns-query"),
+        ]);
+        let server = server_of(&settings.config());
+        assert_eq!(server.name, "192.0.2.7");
+        assert_eq!(server.bootstrap, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+
+        let settings = Settings::new(&[
+            ("dns.mode", "dot"),
+            ("dns.remote.dot.server", "192.0.2.7"),
+            ("dns.remote.bootstrap", "192.0.2.8"),
+        ]);
+        assert_eq!(
+            server_of(&settings.config()).bootstrap,
+            ["192.0.2.8".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    /// Each wrong value is named with its setting; the resolver then refuses every name, but
+    /// the overrides still answer.
+    #[tokio::test]
+    async fn a_wrong_doh_or_dot_setting_is_named() {
+        let long_url: &'static str = format!("https://dns.example/{}", "a".repeat(2029)).leak();
+        let cases: &[(&[(&'static str, &'static str)], &str)] = &[
+            (
+                &[("dns.mode", "doh")],
+                "dns.remote.doh.url: empty; doh mode needs a server, Gosub picks none",
+            ),
+            (
+                &[("dns.mode", "dot")],
+                "dns.remote.dot.server: empty; dot mode needs a server, Gosub picks none",
+            ),
+            (
+                &[
+                    ("dns.mode", "doh"),
+                    ("dns.remote.doh.url", "http://dns.example/dns-query"),
+                ],
+                "dns.remote.doh.url: 'http://dns.example/dns-query' is not an https URL with a host",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "dns.example/dns-query")],
+                "dns.remote.doh.url: 'dns.example/dns-query' is not an https URL with a host",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://user@dns.example/q")],
+                "dns.remote.doh.url: 'https://user@dns.example/q' has a user name or password, which DoH does not use",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns.example/q?x=1")],
+                "dns.remote.doh.url: 'https://dns.example/q?x=1' has a query or fragment, which DoH does not use",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns.example:0/q")],
+                "dns.remote.doh.url: 'https://dns.example:0/q' has port 0",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://[2001:db8::1]/dns-query")],
+                "dns.remote.doh.url: 'https://[2001:db8::1]/dns-query' has an IPv6 address as host, which DoH cannot use: give the server's name, and its address in dns.remote.bootstrap",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns..example/q")],
+                "dns.remote.doh.url: 'https://dns..example/q' has a host name a certificate cannot be checked against",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://-dns.example/q")],
+                "dns.remote.doh.url: 'https://-dns.example/q' has a host name a certificate cannot be checked against",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns..example")],
+                "dns.remote.dot.server: 'dns..example' has a host name a certificate cannot be checked against",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "*.example")],
+                "dns.remote.dot.server: '*.example' has a host name a certificate cannot be checked against",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example")],
+                "dns.remote.dot.server: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example' has a host name a certificate cannot be checked against",
+            ),
+            (
+                &[("dns.mode", "doh"), ("dns.remote.doh.url", long_url)],
+                "dns.remote.doh.url: longer than 2048 bytes",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example/x")],
+                "dns.remote.dot.server: 'dns.example/x' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns example")],
+                "dns.remote.dot.server: 'dns example' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example:853")],
+                "dns.remote.dot.server: 'dns.example:853' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example\\x")],
+                "dns.remote.dot.server: 'dns.example\\x' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.exa%6dple")],
+                "dns.remote.dot.server: 'dns.exa%6dple' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns\texample")],
+                "dns.remote.dot.server: 'dns\texample' is not a host name or an IP address",
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "[2001:db8::1]")],
+                "dns.remote.dot.server: '[2001:db8::1]' is not a host name or an IP address",
+            ),
+            (
+                &[
+                    ("dns.mode", "dot"),
+                    ("dns.remote.dot.server", "dns.example"),
+                    ("dns.remote.bootstrap", "192.0.2.1,dns.example"),
+                ],
+                "dns.remote.bootstrap: 'dns.example' is not an IP address",
+            ),
+            (
+                &[
+                    ("dns.mode", "doh"),
+                    ("dns.remote.doh.url", "https://dns.example/q"),
+                    ("dns.remote.fallback", "ask"),
+                ],
+                "dns.remote.fallback: 'ask' is not off or silent",
+            ),
+        ];
+        for (values, want) in cases {
+            let mut values = values.to_vec();
+            values.push(("dns.local.table", "pinned.test=192.0.2.9"));
+            let config = Settings::new(&values).config();
+            assert_eq!(errors(&config), [want.to_string()], "{values:?}");
+            let resolver = build(&config);
+            let err = lookup(&*resolver, "a.test", Purpose::Page).await.unwrap_err();
+            assert!(matches!(err, ResolveError::Misconfigured(_)), "{values:?}: {err:?}");
+            let pinned = lookup(&*resolver, "pinned.test", Purpose::Page).await.unwrap();
+            assert_eq!(pinned.source, Source::Override, "{values:?}");
+        }
+    }
+
+    /// nameservers mode reads none of the DoH and DoT settings.
+    #[test]
+    fn nameservers_mode_does_not_read_the_doh_or_dot_settings() {
+        let settings = Settings::new(&[
+            ("dns.mode", "nameservers"),
+            ("dns.remote.nameservers", "192.0.2.1"),
+            ("dns.remote.doh.url", "junk"),
+            ("dns.remote.bootstrap", "junk"),
+            ("dns.remote.fallback", "junk"),
+        ]);
+        let config = settings.config();
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(config.remote.server, None);
+        for key in [
+            "dns.remote.doh.url",
+            "dns.remote.dot.server",
+            "dns.remote.bootstrap",
+            "dns.remote.fallback",
+        ] {
+            assert!(!settings.read.lock().contains(&key.to_string()), "{key}");
+        }
     }
 }

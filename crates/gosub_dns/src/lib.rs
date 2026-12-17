@@ -15,12 +15,14 @@ mod config;
 mod hickory;
 mod host;
 mod overrides;
+mod secure;
 mod system;
 
 pub use config::{build, DnsConfig, Mode, SettingError};
 pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::{OverrideTable, Overrides};
+pub use secure::Secure;
 pub use system::System;
 
 use std::future::Future;

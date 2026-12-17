@@ -1,20 +1,83 @@
-//! Nameservers asked directly, with hickory: `nameservers` mode.
+//! Nameservers asked directly, with hickory: `nameservers` mode, and the pieces `doh` and
+//! `dot` share with it.
 
 use crate::config::Remote;
 use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
-use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, StreamExt};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::xfer::{DnsHandle, RetryDnsHandle};
+use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, RetryDnsHandle};
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
-use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
+use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Query, ResponseCode};
 use hickory_resolver::proto::rr::{RData, RecordType};
-use hickory_resolver::{Hosts, NameServerPool, PoolContext, TlsConfig};
+use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(crate) type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
+pub(crate) type Client = RetryDnsHandle<NameServerPool<Heard>>;
+
+/// Called for each reply a server sends, before hickory picks the error it returns.
+pub(crate) type OnReply = Arc<dyn Fn() + Send + Sync>;
+
+/// hickory's own connections, with each reply reported to `on_reply`: the pool and the
+/// retries keep one error of several, and rank a timeout above an error answer.
+#[derive(Clone)]
+pub(crate) struct Heard {
+    runtime: TokioRuntimeProvider,
+    on_reply: OnReply,
+}
+
+impl ConnectionProvider for Heard {
+    type Conn = HeardConn;
+    type FutureConn = BoxFuture<'static, Result<HeardConn, NetError>>;
+    type RuntimeProvider = TokioRuntimeProvider;
+
+    fn new_connection(
+        &self,
+        ip: IpAddr,
+        config: &ConnectionConfig,
+        cx: &PoolContext,
+    ) -> Result<Self::FutureConn, NetError> {
+        let connecting = self.runtime.new_connection(ip, config, cx)?;
+        let on_reply = Arc::clone(&self.on_reply);
+        Ok(async move {
+            let conn = connecting.await?;
+            Ok(HeardConn { conn, on_reply })
+        }
+        .boxed())
+    }
+
+    fn runtime_provider(&self) -> &TokioRuntimeProvider {
+        &self.runtime
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HeardConn {
+    conn: DnsExchange<TokioRuntimeProvider>,
+    on_reply: OnReply,
+}
+
+impl DnsHandle for HeardConn {
+    type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
+    type Runtime = TokioRuntimeProvider;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        let on_reply = Arc::clone(&self.on_reply);
+        self.conn
+            .send(request)
+            .inspect(move |result| {
+                if matches!(result, Ok(_) | Err(NetError::Dns(_) | NetError::Http { .. })) {
+                    on_reply();
+                }
+            })
+            .boxed()
+    }
+}
 
 /// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
@@ -36,9 +99,16 @@ impl Hickory {
             tcp.port = addr.port();
             NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
         });
-        let tls = TlsConfig::new().map_err(|e| e.to_string())?;
+        // No TLS here: an empty root store, so the system's is not read (and not needed).
+        let config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+        let tls = TlsConfig { config };
         Ok(Hickory {
-            client: client(servers, remote.timeout, remote.retries, tls),
+            client: client(servers, remote.timeout, remote.retries, tls, Arc::new(|| {})),
             hosts: hosts(remote),
             #[cfg(test)]
             finished: Arc::default(),
@@ -52,6 +122,7 @@ pub(crate) fn client(
     timeout: Duration,
     retries: usize,
     tls: TlsConfig,
+    on_reply: OnReply,
 ) -> Client {
     // The other pool options keep hickory's defaults: two servers asked at once, the fastest
     // first (so the list's order does not count), random source ports. Retries are
@@ -59,7 +130,11 @@ pub(crate) fn client(
     let mut options = ResolverOpts::default();
     options.timeout = timeout;
     let context = Arc::new(PoolContext::new(options, tls));
-    let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
+    let heard = Heard {
+        runtime: TokioRuntimeProvider::default(),
+        on_reply,
+    };
+    let pool = NameServerPool::from_config(servers, context, heard);
     RetryDnsHandle::new(pool, retries)
 }
 
@@ -91,7 +166,9 @@ impl Resolver for Hickory {
                 let answer = match query_name(&name) {
                     Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
                         Some(answer) => Ok(answer),
-                        None => ask(&client, query_name, Source::Nameserver).await,
+                        None => ask(&client, query_name, Source::Nameserver)
+                            .await
+                            .map_err(|failure| failure.error),
                     },
                     Err(e) => Err(e),
                 };
@@ -106,6 +183,42 @@ impl Resolver for Hickory {
     }
 
     fn flush(&self) {}
+}
+
+/// A lookup that got no addresses, and what that says about the server.
+#[derive(Debug, Clone)]
+pub(crate) struct Failure {
+    pub(crate) error: ResolveError,
+    /// The server could not be reached: no answer in time, or no connection. Everything else,
+    /// an answer with an error code included, is not.
+    pub(crate) outage: bool,
+    /// The server answered one of the queries: an error code, a DoH error status, or no
+    /// records.
+    pub(crate) answered: bool,
+    /// A certificate was rejected on the way (DoH and DoT).
+    pub(crate) rejected: bool,
+}
+
+impl Failure {
+    fn answer(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: true,
+            rejected: false,
+        }
+    }
+}
+
+impl From<ResolveError> for Failure {
+    fn from(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: false,
+            rejected: false,
+        }
+    }
 }
 
 /// `name` as hickory asks it. From the labels as they are: `from_ascii` is a zone-file
@@ -143,7 +256,7 @@ pub(crate) async fn ask(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     source: Source,
-) -> Result<Answer, ResolveError> {
+) -> Result<Answer, Failure> {
     let (v6, v4) = futures_util::join!(
         addresses(client, name.clone(), RecordType::AAAA),
         addresses(client, name, RecordType::A)
@@ -151,7 +264,13 @@ pub(crate) async fn ask(
     // IPv6 first, as getaddrinfo orders them (RFC 6724) and Happy Eyeballs starts (RFC 8305).
     let mut addrs = Vec::new();
     let mut valid_until: Option<Instant> = None;
-    let mut failure = None;
+    let mut failure: Option<Failure> = None;
+    // Unreachable only if neither query got an answer: one that did shows the server is there.
+    let unreachable = [&v6, &v4].iter().all(|result| matches!(result, Err(f) if f.outage));
+    let answer = [&v6, &v4].iter().any(|result| match result {
+        Ok(_) => true,
+        Err(f) => f.answered,
+    });
     for result in [v6, v4] {
         match result {
             Ok((found, until)) => {
@@ -161,14 +280,17 @@ pub(crate) async fn ask(
                 }
             }
             // One that does not exist outranks one that failed.
-            Err(ResolveError::NotFound) => failure = Some(ResolveError::NotFound),
+            Err(e) if e.error == ResolveError::NotFound => failure = Some(e),
             Err(e) => {
                 failure.get_or_insert(e);
             }
         }
     }
     if addrs.is_empty() {
-        return Err(failure.unwrap_or(ResolveError::NoAddresses));
+        let mut failure = failure.unwrap_or(Failure::from(ResolveError::NoAddresses));
+        failure.outage = unreachable;
+        failure.answered = answer;
+        return Err(failure);
     }
     Ok(Answer {
         addrs,
@@ -185,7 +307,7 @@ async fn addresses(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     kind: RecordType,
-) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
+) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
     let response = match client
         .lookup(Query::query(name, kind), DnsRequestOptions::default())
         .next()
@@ -193,7 +315,7 @@ async fn addresses(
     {
         Some(Ok(response)) => response,
         Some(Err(e)) => return no_records(e),
-        None => return Err(ResolveError::Upstream("no answer".to_string())),
+        None => return Err(ResolveError::Upstream("no answer".to_string()).into()),
     };
     let received = Instant::now();
     let ips: Vec<IpAddr> = response.answers.iter().filter_map(|record| ip(&record.data)).collect();
@@ -202,8 +324,10 @@ async fn addresses(
         // that does not exist comes here, with the NXDOMAIN of the end of the chain.
         return match response.response_code {
             ResponseCode::NoError => Ok((Vec::new(), None)),
-            ResponseCode::NXDomain => Err(ResolveError::NotFound),
-            code => Err(ResolveError::Upstream(format!("the nameserver answered {code}"))),
+            ResponseCode::NXDomain => Err(Failure::answer(ResolveError::NotFound)),
+            code => Err(Failure::answer(ResolveError::Upstream(format!(
+                "the nameserver answered {code}"
+            )))),
         };
     }
     // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
@@ -215,15 +339,47 @@ async fn addresses(
     Ok((ips, ttl.map(|ttl| received + Duration::from_secs(u64::from(ttl)))))
 }
 
-fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
-    match error {
+/// The longest part of a DoH error body that is kept: it is the server's text.
+const MAX_BODY_CHARS: usize = 200;
+
+fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
+    let outage = is_outage(&error);
+    let answered = matches!(error, NetError::Dns(_) | NetError::Http { .. });
+    let error = match error {
         NetError::Dns(DnsError::NoRecordsFound(NoRecords {
             response_code: ResponseCode::NXDomain,
             ..
-        })) => Err(ResolveError::NotFound),
-        NetError::Dns(DnsError::NoRecordsFound(_)) => Ok((Vec::new(), None)),
-        NetError::Timeout => Err(ResolveError::Timeout),
-        other => Err(ResolveError::Upstream(other.to_string())),
+        })) => ResolveError::NotFound,
+        NetError::Dns(DnsError::NoRecordsFound(_)) => return Ok((Vec::new(), None)),
+        NetError::Timeout => ResolveError::Timeout,
+        NetError::Http { status, body } => {
+            let body: String = body.chars().take(MAX_BODY_CHARS).collect();
+            ResolveError::Upstream(format!("the DoH server answered {status}: {body}"))
+        }
+        other => ResolveError::Upstream(other.to_string()),
+    };
+    Err(Failure {
+        error,
+        outage,
+        answered,
+        rejected: false,
+    })
+}
+
+/// Whether `error` means the server could not be reached. A list of what is, not of what is
+/// not: an error kind a later hickory adds is not an outage until it is put here.
+fn is_outage(error: &NetError) -> bool {
+    match error {
+        NetError::Timeout | NetError::NoConnections => true,
+        NetError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        ),
+        _ => false,
     }
 }
 
@@ -394,6 +550,43 @@ mod tests {
         Remote {
             nameservers: vec![server.addr],
             ..Remote::default()
+        }
+    }
+
+    /// Plain DNS opens no TLS connection, so it does not need the system's CA certificates.
+    /// Runs this test binary again with none: the paths are read once per process.
+    #[test]
+    fn nameservers_mode_needs_no_ca_certificates() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-no-ca-{}", std::process::id()));
+        let certs = dir.join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        let file = dir.join("ca.pem");
+        std::fs::write(&file, "").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hickory::tests::builds_without_ca_certificates", "--ignored"])
+            .env("SSL_CERT_FILE", &file)
+            .env("SSL_CERT_DIR", &certs)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "run by nameservers_mode_needs_no_ca_certificates"]
+    fn builds_without_ca_certificates() {
+        let remote = Remote {
+            nameservers: vec![SocketAddr::from(([127, 0, 0, 1], 53))],
+            ..Remote::default()
+        };
+        if let Err(e) = Hickory::new(&remote) {
+            panic!("{e}");
         }
     }
 

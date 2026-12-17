@@ -121,8 +121,11 @@ tracing-log = "0.2"
 tracing-subscriber = "0.3"
 url = "2.5.8"
 idna = "1.1.0"
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
+# DoH and DoT on rustls with aws-lc-rs and the platform verifier, as sonar and gemini use.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "https-aws-lc-rs", "tls-aws-lc-rs", "rustls-platform-verifier"] }
 resolv-conf = "0.7.6"
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+rustls-platform-verifier = "0.7.0"
 percent-encoding = "2.3"
 uuid = "1.22.0"
 vello = "0.8.0"

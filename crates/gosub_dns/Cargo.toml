@@ -12,14 +12,21 @@ futures-util = { workspace = true }
 hickory-resolver = { workspace = true }
 idna = { workspace = true }
 log = { workspace = true }
+parking_lot = { workspace = true }
 resolv-conf = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["net", "rt"] }
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+url = { workspace = true }
 
 [dev-dependencies]
-parking_lot = { workspace = true }
-url = { workspace = true }
-tokio = { workspace = true, features = ["net", "macros", "rt"] }
+bytes = { workspace = true }
+h2 = "0.4.17"
+http = { workspace = true }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio = { workspace = true, features = ["net", "macros", "rt", "time", "io-util"] }
 
 [lints]
 workspace = true

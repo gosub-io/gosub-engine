@@ -3407,15 +3407,22 @@ dependencies = [
 name = "gosub_dns"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "cow-utils",
  "futures-util",
+ "h2",
  "hickory-resolver",
+ "http",
  "idna",
  "log",
  "parking_lot",
+ "rcgen",
  "resolv-conf",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 
@@ -4117,19 +4124,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
+ "bytes",
  "cfg-if",
  "data-encoding",
+ "form_urlencoded",
  "futures-channel",
  "futures-io",
  "futures-util",
+ "h2",
  "hickory-proto",
+ "http",
  "idna",
  "ipnet",
  "jni",
  "rand 0.10.4",
+ "rustls",
+ "rustls-platform-verifier",
  "thiserror 2.0.21",
  "tinyvec",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "url",
 ]
@@ -4169,9 +4183,11 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "rand 0.10.4",
+ "rustls",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -6920,6 +6936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",

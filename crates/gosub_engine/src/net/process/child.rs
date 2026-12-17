@@ -966,7 +966,7 @@ mod configure_tests {
         gosub_config::StorageAdapter::set(
             &storage,
             "dns.mode",
-            gosub_config::settings::Setting::String("doh".into()),
+            gosub_config::settings::Setting::String("doq".into()),
         )
         .unwrap();
         cfg.set_storage(Box::new(storage));
@@ -978,7 +978,7 @@ mod configure_tests {
             .unwrap_err();
         assert_eq!(
             err,
-            gosub_dns::ResolveError::Misconfigured("dns.mode: 'doh' is not a mode this engine has".into())
+            gosub_dns::ResolveError::Misconfigured("dns.mode: 'doq' is not a mode this engine has".into())
         );
 
         // The default settings give the system resolver, asked here past `lookup`, which
