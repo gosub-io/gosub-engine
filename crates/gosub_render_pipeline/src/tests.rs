@@ -994,6 +994,28 @@ mod rendertree_from_engine {
 
     /// The tile rows `#card` on `html` is assigned to, at each of `scales`.
     fn card_rows(html: &str, scales: &[f64]) -> Vec<Vec<i64>> {
+        card_tiles(html, scales)
+            .into_iter()
+            .map(|tiles| {
+                let rows: std::collections::BTreeSet<_> = tiles.into_iter().map(|(_, y)| y).collect();
+                rows.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// The tile columns `#card` on `html` is assigned to, at each of `scales`.
+    fn card_columns(html: &str, scales: &[f64]) -> Vec<Vec<i64>> {
+        card_tiles(html, scales)
+            .into_iter()
+            .map(|tiles| {
+                let columns: std::collections::BTreeSet<_> = tiles.into_iter().map(|(x, _)| x).collect();
+                columns.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// The tiles (page x, page y) `#card` on `html` is assigned to, at each of `scales`.
+    fn card_tiles(html: &str, scales: &[f64]) -> Vec<Vec<(i64, i64)>> {
         use crate::common::geo::Dimension;
         use crate::layering::layer::LayerList;
         use crate::layouter::taffy::TaffyLayouter;
@@ -1021,12 +1043,15 @@ mod rendertree_from_engine {
                 let mut tile_list =
                     TileList::from_arc(Arc::clone(&layer_list), Dimension::new(256.0, 256.0)).with_scale(scale);
                 tile_list.generate();
-                let rows: std::collections::BTreeSet<_> = tile_list
+                tile_list
                     .get_tiles_for_element(card)
                     .into_iter()
-                    .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
-                    .collect();
-                rows.into_iter().collect()
+                    .filter_map(|id| {
+                        tile_list
+                            .get_tile(id)
+                            .map(|tile| (tile.rect.x as i64, tile.rect.y as i64))
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -1061,6 +1086,25 @@ mod rendertree_from_engine {
           <div style="height: 800px"></div>
         </body></html>"#;
         assert_eq!(card_rows(html, &[1.1, 1.0]), vec![vec![256, 512], vec![256]]);
+    }
+
+    /// The painter snaps a box to device px in its own coordinates, before its transform, so an
+    /// enlarging transform takes that rounding along. At 1.1 a box 25.95 px wide is painted
+    /// 26.36 wide (29 device px), and `translateX(-4px) scale(10)` puts its right edge at 259.6
+    /// on the page, though its layout box ends at 255.5: it paints into the tile at 256. The same
+    /// at 1, where a box 25.65 wide is painted 26 wide and, from -3, ends at 257.
+    #[test]
+    fn an_enlarged_box_is_tiled_where_its_snapped_edge_lands() {
+        let page = |width: f64, shift: f64| {
+            format!(
+                r#"<html><body style="margin: 0">
+                  <div id="card" style="width: {width}px; height: 10px; background: red;
+                       transform: translateX({shift}px) scale(10); transform-origin: 0 0"></div>
+                </body></html>"#
+            )
+        };
+        assert_eq!(card_columns(&page(25.95, -4.0), &[1.1]), vec![vec![0, 256]]);
+        assert_eq!(card_columns(&page(25.65, -3.0), &[1.0]), vec![vec![0, 256]]);
     }
 
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on

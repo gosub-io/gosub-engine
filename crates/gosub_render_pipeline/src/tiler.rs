@@ -188,6 +188,9 @@ pub struct TileList {
     /// How far past its box an element counts as painting, for the tiles it is assigned to (see
     /// [`Self::with_scale`]).
     seam_reach: f64,
+    /// How far the painter's snap to device px can move a box's edge, in its own coordinates
+    /// ([`Self::with_scale`]).
+    snap_reach: f64,
 }
 
 impl Debug for TileList {
@@ -332,6 +335,7 @@ impl TileList {
             default_tile_dimension: dimension,
             shape_cache: Arc::new(ShapeCache::new()),
             seam_reach: 0.0,
+            snap_reach: 0.0,
         }
     }
 
@@ -348,6 +352,7 @@ impl TileList {
             default_tile_dimension: dimension,
             shape_cache: Arc::new(ShapeCache::new()),
             seam_reach: 0.0,
+            snap_reach: 0.0,
         }
     }
 
@@ -358,13 +363,31 @@ impl TileList {
     /// or a glyph ending a fraction of a pixel short of the edge loses the column it half covers,
     /// so an element that close is assigned to it as well. At a whole scale the edges are exact
     /// and nothing more is assigned.
+    ///
+    /// The painter also puts a box's edges on device px, in the box's own coordinates, before
+    /// its transform: an enlarging transform takes that half pixel along, past the layout box.
+    /// So a transformed element reaches half a device px further in its own coordinates too, at
+    /// any scale.
     pub fn with_scale(mut self, scale: f64) -> Self {
-        self.seam_reach = if scale.fract() == 0.0 || scale <= 0.0 {
-            0.0
-        } else {
-            0.5 / scale
-        };
+        let half_px = if scale > 0.0 { 0.5 / scale } else { 0.0 };
+        self.seam_reach = if scale.fract() == 0.0 { 0.0 } else { half_px };
+        self.snap_reach = half_px;
         self
+    }
+
+    /// What `el` paints over in its own coordinates ([`ink_box`]), and for a transformed element
+    /// the half device px the painter's snap can move its edges by ([`Self::with_scale`]).
+    fn local_ink_box(&self, doc: &dyn PipelineDocument, el: &LayoutElementNode) -> Rect {
+        let ink = ink_box(doc, el);
+        let transformed = self
+            .layer_list
+            .placement(el.id)
+            .is_some_and(|placement| placement.transform().is_some());
+        if transformed {
+            reach(ink, self.snap_reach)
+        } else {
+            ink
+        }
     }
 
     /// Tile the whole page. The tile count grows with the page, so only tools and tests that
@@ -499,7 +522,10 @@ impl TileList {
                 for &eid in &layer.elements {
                     if let Some(el) = self.layer_list.layout_tree.get_node_by_id(eid) {
                         // Ink and all: a scaled shadow can reach rows the box does not.
-                        let m = reach(self.layer_list.to_page(eid, ink_box(doc, el)), self.seam_reach);
+                        let m = reach(
+                            self.layer_list.to_page(eid, self.local_ink_box(doc, el)),
+                            self.seam_reach,
+                        );
                         if m.width > 0.0 && m.height > 0.0 {
                             min_x = min_x.min(m.x);
                             min_y = min_y.min(m.y);
@@ -530,7 +556,7 @@ impl TileList {
                     log::warn!("Warning: Element {:?} not found in layout tree!", element_id);
                     continue;
                 };
-                let mut margin_box = ink_box(doc, element);
+                let mut margin_box = self.local_ink_box(doc, element);
                 // Only the part its clips let through needs tiles, where its transforms put it.
                 if let Some(placement) = self.layer_list.placement(element_id) {
                     match placement.page_bounds(margin_box) {
