@@ -156,6 +156,11 @@ impl DnsConfig {
                     "dns.remote.nameservers",
                     format!("empty, and {RESOLV_CONF} could not be read: {e}"),
                 ),
+                // Read up to the hosts limit; a cut line could name another server.
+                Ok(contents) if contents.len() > MAX_HOSTS_LEN => error(
+                    "dns.remote.nameservers",
+                    format!("empty, and {RESOLV_CONF} is over 8 MiB"),
+                ),
                 Ok(contents) => {
                     let (parsed, _) = resolv_conf::Config::parse_with_errors(&contents);
                     for ip in parsed.nameservers {
@@ -499,6 +504,23 @@ mod tests {
                 "dns.remote.nameservers: empty, and {RESOLV_CONF} names no nameserver"
             )]
         );
+    }
+
+    #[test]
+    fn a_resolv_conf_over_the_limit_is_an_error() {
+        let settings = Settings::new(&[("dns.mode", "nameservers")]);
+        // What from_settings reads of it: one byte past the limit, which ends in 192.0.2.1.
+        let mut resolv = "#".repeat(MAX_HOSTS_LEN + 1 - "\nnameserver 192.0.2.1".len());
+        resolv.push_str("\nnameserver 192.0.2.10\n");
+        let read = &resolv[..MAX_HOSTS_LEN + 1];
+        let config = settings.config_with(&[(RESOLV_CONF, read)], &Mutex::default());
+        assert_eq!(
+            errors(&config),
+            [format!(
+                "dns.remote.nameservers: empty, and {RESOLV_CONF} is over 8 MiB"
+            )]
+        );
+        assert!(config.remote.nameservers.is_empty());
     }
 
     #[test]
