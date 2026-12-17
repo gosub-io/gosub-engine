@@ -638,7 +638,7 @@ fn doh() -> i32 {
         eprintln!("the DNS settings have errors: {:?}", dns.errors());
         return 1;
     }
-    dns.trust_also(ca);
+    dns.trust_only(ca);
     let settings = gosub_engine::net::FetcherSettings {
         dns,
         ..gosub_engine::net::FetcherSettings::default()

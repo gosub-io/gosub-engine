@@ -59,8 +59,8 @@ pub(crate) struct Remote {
     pub(crate) retries: usize,
     /// The DoH or DoT server; `None` in the other modes.
     pub(crate) server: Option<Server>,
-    /// Certificates (DER) trusted next to the platform's, for tests.
-    pub(crate) extra_roots: Vec<Vec<u8>>,
+    /// Certificates (DER) trusted instead of the platform's, for tests.
+    pub(crate) test_roots: Vec<Vec<u8>>,
 }
 
 impl Default for Remote {
@@ -71,7 +71,7 @@ impl Default for Remote {
             timeout: Duration::from_secs(2),
             retries: 1,
             server: None,
-            extra_roots: Vec::new(),
+            test_roots: Vec::new(),
         }
     }
 }
@@ -282,11 +282,13 @@ impl DnsConfig {
         remote
     }
 
-    /// Trust `der`, a certificate, next to the platform's trust store when checking the DoH
-    /// or DoT server. For tests, whose servers have certificates of their own.
+    /// Trust `der`, a certificate, instead of the platform's trust store when checking the
+    /// DoH or DoT server. For tests, whose servers have certificates of their own: on Windows
+    /// and macOS the platform verifier still asks the system about an extra root, and rejects
+    /// one made by the test.
     #[doc(hidden)]
-    pub fn trust_also(&mut self, der: Vec<u8>) {
-        self.remote.extra_roots.push(der);
+    pub fn trust_only(&mut self, der: Vec<u8>) {
+        self.remote.test_roots.push(der);
     }
 
     /// What is wrong with the settings; empty when the configuration can be built.
@@ -1014,8 +1016,8 @@ mod tests {
             (8443, Some("/q".to_string()))
         );
         assert_eq!(server_of(&config).fallback, Fallback::Off);
-        assert!(!settings.read.lock().contains(&"dns.remote.nameservers".to_string()));
-        assert!(!settings.read.lock().contains(&"dns.remote.dot.server".to_string()));
+        assert!(!settings.read.lock().iter().any(|key| key == "dns.remote.nameservers"));
+        assert!(!settings.read.lock().iter().any(|key| key == "dns.remote.dot.server"));
     }
 
     #[test]
@@ -1032,7 +1034,7 @@ mod tests {
             assert_eq!(config.mode, Mode::Dot);
             let got = server_of(&config);
             assert_eq!((got.name.as_str(), got.port, got.path), (name, 853, None), "{value}");
-            assert!(!settings.read.lock().contains(&"dns.remote.doh.url".to_string()));
+            assert!(!settings.read.lock().iter().any(|key| key == "dns.remote.doh.url"));
         }
     }
 

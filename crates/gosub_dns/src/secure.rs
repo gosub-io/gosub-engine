@@ -119,15 +119,23 @@ impl Secure {
     ) -> Result<Secure, String> {
         let server = remote.server.clone().ok_or("no DoH or DoT server is set")?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let roots = remote.extra_roots.iter().map(|der| CertificateDer::from(der.clone()));
-        let platform = if remote.extra_roots.is_empty() {
-            rustls_platform_verifier::Verifier::new(provider.clone())
+        let inner: Arc<dyn ServerCertVerifier> = if remote.test_roots.is_empty() {
+            let platform = rustls_platform_verifier::Verifier::new(provider.clone())
+                .map_err(|e| format!("the trust store cannot be used: {e}"))?;
+            Arc::new(platform)
         } else {
-            rustls_platform_verifier::Verifier::new_with_extra_roots(roots, provider.clone())
-        }
-        .map_err(|e| format!("the trust store cannot be used: {e}"))?;
+            let mut roots = rustls::RootCertStore::empty();
+            for der in &remote.test_roots {
+                roots
+                    .add(CertificateDer::from(der.clone()))
+                    .map_err(|e| format!("a test root cannot be used: {e}"))?;
+            }
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|e| format!("a test root cannot be used: {e}"))?
+        };
         let verifier = Arc::new(Recording {
-            inner: Arc::new(platform),
+            inner,
             rejected: AtomicUsize::new(0),
             last: Mutex::default(),
         });
@@ -750,7 +758,7 @@ mod tests {
                 bootstrap: bootstrap.to_vec(),
                 fallback,
             }),
-            extra_roots: vec![ca.to_vec()],
+            test_roots: vec![ca.to_vec()],
             ..Remote::default()
         }
     }
@@ -785,7 +793,7 @@ mod tests {
             );
             assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
             assert!(answer.valid_until.is_some());
-            assert!(server.asked().contains(&"a.test".to_string()));
+            assert!(server.asked().iter().any(|name| name == "a.test"));
             assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
         }
     }
@@ -986,7 +994,7 @@ mod tests {
             answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
         }
         assert_eq!(answer.source, Source::Doh);
-        assert!(server.asked().contains(&"a.test".to_string()));
+        assert!(server.asked().iter().any(|name| name == "a.test"));
     }
 
     /// The hosts file answers during an outage too.
@@ -1453,7 +1461,7 @@ mod tests {
             let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
             let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
             let mut remote = remote(answering.port, &answering.ca, doh, &both, Fallback::Silent);
-            remote.extra_roots.push(silent.ca.clone());
+            remote.test_roots.push(silent.ca.clone());
             let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
             let failed = lookup(&dns, "fail.test", Purpose::Page).await;
             assert!(failed.is_err(), "doh {doh}: {failed:?}");
@@ -1544,7 +1552,7 @@ mod tests {
             let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
             let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
             let mut remote = remote(back.port, &back.ca, doh, &both, Fallback::Silent);
-            remote.extra_roots.push(silent.ca.clone());
+            remote.test_roots.push(silent.ca.clone());
             let probe_every = Duration::from_millis(1500);
             let (dns, fallback) = secure(&remote, doh, probe_every);
             let first = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
@@ -1611,7 +1619,7 @@ mod tests {
             let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
             let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
             let mut remote = remote(port, ca.der(), doh, &both, Fallback::Silent);
-            remote.extra_roots.push(silent.ca.clone());
+            remote.test_roots.push(silent.ca.clone());
             let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
             let failed = lookup(&dns, "a.test", Purpose::Page).await;
             assert!(
