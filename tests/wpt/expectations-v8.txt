@@ -552,19 +552,61 @@ FILE html/dom/documents/dom-tree-accessors/Document.currentScript.html
 ERROR html/dom/documents/dom-tree-accessors/Document.currentScript.html
 FILE html/dom/documents/dom-tree-accessors/document.embeds-document.plugins-01.html
 FILE html/dom/documents/dom-tree-accessors/document.forms.html
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: document.forms
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: document.forms.item with string arg
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: document.forms with empty string
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: document.forms iteration
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: document.forms getOwnPropertyNames
+PASS html/dom/documents/dom-tree-accessors/document.forms.html :: Document.forms should be a live collection
 FILE html/dom/documents/dom-tree-accessors/Document.getElementsByClassName-null-undef.html
 PASS html/dom/documents/dom-tree-accessors/Document.getElementsByClassName-null-undef.html :: getElementsByClassName and null/undefined
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByClassName-same.html
 PASS html/dom/documents/dom-tree-accessors/document.getElementsByClassName-same.html :: The user agent may return the same object as the object returned by the earlier call.
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case.html :: getElementsByName and case
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id.html :: getElementsByName and ids
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-interface.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-interface.html :: Document.getElementsByName: interfaces
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-liveness.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-liveness.html :: Document.getElementsByName() should be a live collection
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace.html :: getElementsByName and foreign namespaces
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("section")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("article")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("aside")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("hgroup")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("header")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("footer")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("nav")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("dialog")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("figure")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("audio")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("video")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("embed")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("mark")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("meter")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("progress")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("time")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("canvas")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("command")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("menu")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("details")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("datalist")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("keygen")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("output")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("ruby")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("rt")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("rp")
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html :: getElementsByName("source")
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef.html :: getElementsByName(null)
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef.html :: getElementsByName(undefined)
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param.html :: getElementsByName and the param element
 FILE html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-same.html
+PASS html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-same.html :: The user agent may return the same object as the object returned by the earlier call.
 FILE html/dom/documents/dom-tree-accessors/document.head-01.html
 PASS html/dom/documents/dom-tree-accessors/document.head-01.html :: document.head
 FILE html/dom/documents/dom-tree-accessors/document.head-02.html
@@ -572,7 +614,9 @@ PASS html/dom/documents/dom-tree-accessors/document.head-02.html :: document.hea
 FILE html/dom/documents/dom-tree-accessors/document.images.html
 HARNESS html/dom/documents/dom-tree-accessors/document.images.html
 FILE html/dom/documents/dom-tree-accessors/document.links.html
+PASS html/dom/documents/dom-tree-accessors/document.links.html :: Document.links should be a live collection
 FILE html/dom/documents/dom-tree-accessors/document.scripts.html
+PASS html/dom/documents/dom-tree-accessors/document.scripts.html :: Document.scripts should be a live collection
 FILE html/dom/documents/dom-tree-accessors/document.title-01.html
 PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: document.title with head blown away
 PASS html/dom/documents/dom-tree-accessors/document.title-01.html :: document.title with head blown away 1
@@ -649,12 +693,16 @@ FILE html/dom/documents/dom-tree-accessors/nameditem-img-name-removed.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-names.html
 HARNESS html/dom/documents/dom-tree-accessors/nameditem-names.html
 FILE html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html
+PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.forms is not shadowed
 PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.firstChild is not shadowed
 PASS html/dom/documents/dom-tree-accessors/nameditem-no-shadowing.tentative.html :: document.isSameNode() is not shadowed
 FILE html/dom/documents/dom-tree-accessors/nameditem-tree-order.html
 FILE html/dom/documents/resource-metadata-management/document-compatmode-01.html
+PASS html/dom/documents/resource-metadata-management/document-compatmode-01.html :: document.compatMode: Standards
 FILE html/dom/documents/resource-metadata-management/document-compatmode-02.html
+PASS html/dom/documents/resource-metadata-management/document-compatmode-02.html :: document.compatMode: Almost standards
 FILE html/dom/documents/resource-metadata-management/document-compatmode-03.html
+PASS html/dom/documents/resource-metadata-management/document-compatmode-03.html :: document.compatMode: Quirks
 FILE html/dom/documents/resource-metadata-management/document-cookie.html
 PASS html/dom/documents/resource-metadata-management/document-cookie.html :: document has no cookie
 PASS html/dom/documents/resource-metadata-management/document-cookie.html :: Empty value
@@ -2433,8 +2481,6 @@ PASS html/dom/reflection-forms.html :: form.hidden: IDL set to -Infinity
 PASS html/dom/reflection-forms.html :: form.hidden: IDL set to "\\0"
 PASS html/dom/reflection-forms.html :: form.hidden: IDL set to object "test-toString"
 PASS html/dom/reflection-forms.html :: form.hidden: IDL set to object "test-valueOf"
-PASS html/dom/reflection-forms.html :: form.action: IDL get with DOM attribute unset
-PASS html/dom/reflection-forms.html :: form.action: setAttribute() to ""
 PASS html/dom/reflection-forms.html :: form.noValidate: IDL set to true
 PASS html/dom/reflection-forms.html :: fieldset.className (<fieldset class>): typeof IDL attribute
 PASS html/dom/reflection-forms.html :: fieldset.className (<fieldset class>): IDL get with DOM attribute unset
@@ -2827,8 +2873,6 @@ PASS html/dom/reflection-forms.html :: input.disabled: IDL set to -Infinity
 PASS html/dom/reflection-forms.html :: input.disabled: IDL set to "\\0"
 PASS html/dom/reflection-forms.html :: input.disabled: IDL set to object "test-toString"
 PASS html/dom/reflection-forms.html :: input.disabled: IDL set to object "test-valueOf"
-PASS html/dom/reflection-forms.html :: input.formAction: IDL get with DOM attribute unset
-PASS html/dom/reflection-forms.html :: input.formAction: setAttribute() to ""
 PASS html/dom/reflection-forms.html :: input.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms.html :: input.readOnly: IDL set to true
@@ -3198,8 +3242,6 @@ PASS html/dom/reflection-forms.html :: button.hidden: IDL set to "\\0"
 PASS html/dom/reflection-forms.html :: button.hidden: IDL set to object "test-toString"
 PASS html/dom/reflection-forms.html :: button.hidden: IDL set to object "test-valueOf"
 PASS html/dom/reflection-forms.html :: button.disabled: IDL set to true
-PASS html/dom/reflection-forms.html :: button.formAction: IDL get with DOM attribute unset
-PASS html/dom/reflection-forms.html :: button.formAction: setAttribute() to ""
 PASS html/dom/reflection-forms.html :: button.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms.html :: select.className (<select class>): typeof IDL attribute
 PASS html/dom/reflection-forms.html :: select.className (<select class>): IDL get with DOM attribute unset
@@ -3991,8 +4033,6 @@ PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to -Inf
 PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to "\\0"
 PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to object "test-toString"
 PASS html/dom/reflection-forms-weekmonth.html :: input.disabled: IDL set to object "test-valueOf"
-PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: IDL get with DOM attribute unset
-PASS html/dom/reflection-forms-weekmonth.html :: input.formAction: setAttribute() to ""
 PASS html/dom/reflection-forms-weekmonth.html :: input.formNoValidate: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.multiple: IDL set to true
 PASS html/dom/reflection-forms-weekmonth.html :: input.readOnly: IDL set to true

@@ -122,6 +122,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 let origin = ScriptOrigin {
                     url: self.document.url().map(|url| url.to_string()).unwrap_or_default(),
                     line: end_line.saturating_sub(1).saturating_sub(line_breaks),
+                    element: Some(script),
                 };
                 self.execute_script(&source, &origin)
             }
@@ -153,6 +154,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         let origin = ScriptOrigin {
             url: url.to_owned(),
             line: 0,
+            element: Some(script),
         };
         let ran = self.execute_script(&source, &origin);
         // its promise jobs come first: the script's run ends with a checkpoint
@@ -598,6 +600,52 @@ mod script_tests {
             sources("<script>if (a < b && c) { d('</p>') } // <!-- x</script>"),
             ["if (a < b && c) { d('</p>') } // <!-- x"]
         );
+    }
+
+    /// Records the element each script the parser runs comes with.
+    struct Elements(Arc<Mutex<Vec<Option<NodeId>>>>);
+
+    impl ScriptHost for Elements {
+        fn execute_with(
+            &mut self,
+            _source: &str,
+            origin: &ScriptOrigin,
+            _lent: Lent<'_>,
+        ) -> std::result::Result<ScriptValue, ScriptError> {
+            self.0.lock().push(origin.element);
+            Ok(ScriptValue::Undefined)
+        }
+
+        fn microtask_checkpoint_with(&mut self, _lent: Lent<'_>) -> std::result::Result<(), ScriptError> {
+            Ok(())
+        }
+
+        fn terminator(&self) -> ScriptTerminator {
+            ScriptTerminator::noop()
+        }
+    }
+
+    #[test]
+    fn each_script_runs_with_its_element() {
+        let elements = Arc::new(Mutex::new(Vec::new()));
+        let options = Html5ParserOptions {
+            scripting_enabled: true,
+            stylesheets: None,
+            scripts: Some(Box::new(Elements(Arc::clone(&elements)))),
+            script_sources: Some(Arc::new(Files::default())),
+        };
+        let mut stream = ByteStream::from_str(
+            "<script id=i>inline()</script><script id=b src=\"/b.js\"></script>\
+             <script id=d defer src=\"/d.js\"></script>",
+            Encoding::UTF8,
+        );
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let id = |name: &str| doc.node_by_dom_id_in(NodeId::root(), &name.into());
+        assert_eq!(*elements.lock(), [id("i"), id("b"), id("d")]);
+        assert!(elements.lock().iter().all(Option::is_some));
     }
 
     /// Serves `/<name>.js` as `<name>()`, except `missing.js`. Records what was asked for.

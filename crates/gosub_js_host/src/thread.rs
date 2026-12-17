@@ -1344,6 +1344,7 @@ mod tests {
         let origin = ScriptOrigin {
             url: "https://example.test/page".to_owned(),
             line: 3,
+            element: None,
         };
 
         let (results, parsed_on) = parse_with(&source, move |host| {

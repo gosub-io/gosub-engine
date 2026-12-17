@@ -33,7 +33,11 @@ fn main() -> Result<()> {
     )?;
 
     let code = std::fs::read_to_string(&file)?;
-    let origin = ScriptOrigin { url: file, line: 0 };
+    let origin = ScriptOrigin {
+        url: file,
+        line: 0,
+        element: None,
+    };
 
     // As a page's script: its promise jobs run after it, also when it threw, but not when
     // it was ended.

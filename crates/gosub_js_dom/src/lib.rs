@@ -32,6 +32,7 @@ mod style;
 mod token_list;
 mod tree;
 mod ui_event;
+mod window;
 
 use std::rc::Rc;
 
@@ -51,7 +52,9 @@ pub use html_element::{
 pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
-pub use realm::{lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle};
+pub use realm::{
+    enter_script, leave_script, lend_interaction, set_readiness, DocHandle, DomData, DomRealm, InteractionHandle,
+};
 pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use selection::Selection;
@@ -80,8 +83,8 @@ const UNFORGEABLE: PropertyFlags = PropertyFlags {
 };
 
 /// Gives the realm `doc`: its interfaces and `DOMException`, `document`, `window` and `self`
-/// on the global, and the window's `addEventListener`, `removeEventListener` and
-/// `dispatchEvent`.
+/// on the global, the window's `addEventListener`, `removeEventListener` and
+/// `dispatchEvent`, and what says where the page is ([`window`]).
 /// Once per realm, before any page script; a second call throws a `TypeError`. A document
 /// has one realm at a time: one that another live realm has throws an `Error`. After an
 /// error the realm is half set up and cannot be installed again: discard it.
@@ -162,12 +165,14 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     selection::install_window::<R>(s, global)?;
     event::install_handlers::<R>(s)?;
     report::install::<R>(s, global)?;
+    // after `dispatchEvent`, which `postMessage` fires with
+    window::install::<R>(s, global)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }
 
 /// Gives the realm `location` for the URL of its document, `about:blank` when it has none,
-/// and `history`. `navigate` gets each navigation a script asks for through either, as
+/// `history`, and `open`. `navigate` gets each navigation a script asks for through either, as
 /// [`gosub_js_api::location::install`] and [`gosub_js_api::history::install`] say. Once per
 /// realm, after [`install`] or [`install_lent`].
 pub fn install_location<'s, R: Runtime>(
@@ -184,7 +189,9 @@ pub fn install_location<'s, R: Runtime>(
     let navigate: Rc<dyn Fn(gosub_js_api::location::Navigation)> = Rc::new(navigate);
     let asks = Rc::clone(&navigate);
     gosub_js_api::location::install::<R>(s, url, move |navigation| asks(navigation))?;
-    gosub_js_api::history::install::<R>(s, navigate)
+    gosub_js_api::history::install::<R>(s, navigate)?;
+    let global = s.global();
+    window::install_open::<R>(s, global)
 }
 
 /// Gives the realm `localStorage` and `sessionStorage`: what `open` gives for the URL of its

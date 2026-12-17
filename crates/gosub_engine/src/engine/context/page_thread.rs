@@ -402,6 +402,7 @@ mod tests {
         ScriptOrigin {
             url: "http://test.local/".to_owned(),
             line: 1,
+            element: None,
         }
     }
 

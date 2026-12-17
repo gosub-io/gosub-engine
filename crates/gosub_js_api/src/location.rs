@@ -252,7 +252,7 @@ pub fn ask<'s, R: Runtime>(s: &mut R::Scope<'s>, navigation: Navigation) -> JsRe
 }
 
 /// The URL the realm's `location` says, if it has one.
-pub(crate) fn current<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Option<Url>> {
+pub fn current<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Option<Url>> {
     let global = s.global();
     let value = s.get(global, "location")?;
     Ok(s.as_object(value)

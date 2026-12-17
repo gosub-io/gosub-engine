@@ -85,6 +85,17 @@ impl<R: Runtime> HTMLCollectionData<R> {
         }
     }
 
+    /// The elements of `collection` under `root`.
+    pub(crate) fn of(root: NodeId, collection: Collection) -> Self {
+        Self {
+            root,
+            collection,
+            cached: RefCell::new(None),
+            names: RefCell::new(None),
+            owner: Traced::boxed(),
+        }
+    }
+
     /// `names` as a script passed them: a list that is not valid text has a class no element
     /// has, so it matches none.
     pub(crate) fn class_names(root: NodeId, names: &DomString) -> Self {

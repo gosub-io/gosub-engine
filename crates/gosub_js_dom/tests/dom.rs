@@ -775,6 +775,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn resolve_url(&self, url: &str) -> Option<String> {
         self.inner().resolve_url(url)
     }
+    fn quirks(&self) -> bool {
+        self.inner().quirks()
+    }
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }
@@ -2596,8 +2599,8 @@ fn query_selector_in_quirks_mode_and_in_a_detached_subtree() {
              d.appendChild(s); s.appendChild(p); true",
             // the root's own ancestors and the root itself count for matching
             "d.querySelector('div p') === p && d.querySelector('div span p') === p && d.querySelector('div > span > p') === p",
-            "const top = document.createElement('section'); top.appendChild(d); true",
-            "top.querySelector('div p') === p && top.querySelector('div span p') === p && top.querySelector('div > span > p') === p",
+            "const section = document.createElement('section'); section.appendChild(d); true",
+            "section.querySelector('div p') === p && section.querySelector('div span p') === p && section.querySelector('div > span > p') === p",
             "(document.getElementById('a').remove(), document.querySelector('.x') === null)",
         ],
     );

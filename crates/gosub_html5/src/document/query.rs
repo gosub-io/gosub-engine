@@ -123,6 +123,13 @@ pub enum Collection {
     TagName { name: String, lower: String },
     /// "The list of elements with class names" (DOM 4.4): each of these must be a class.
     ClassNames(Vec<String>),
+    /// The HTML elements with one of these local names (`document.forms`, `images`,
+    /// `scripts`).
+    HtmlNamed(&'static [&'static str]),
+    /// The HTML `a` and `area` elements with an `href` attribute (`document.links`).
+    Links,
+    /// The HTML elements whose `name` attribute is this (`document.getElementsByName`).
+    Name(String),
     /// A name that is not valid text, or no class names: no element.
     Nothing,
 }
@@ -158,6 +165,13 @@ impl Collection {
     #[must_use]
     pub fn reads_classes(&self) -> bool {
         matches!(self, Self::ClassNames(_))
+    }
+
+    /// Whether which elements it holds can change with an attribute other than `class`:
+    /// `href` for [`Self::Links`], `name` for [`Self::Name`].
+    #[must_use]
+    pub fn reads_attributes(&self) -> bool {
+        matches!(self, Self::Links | Self::Name(_))
     }
 
     /// The elements, in tree order.
@@ -198,6 +212,17 @@ impl Collection {
                     })
                 }))
             }
+            Self::HtmlNamed(names) => Box::new(descendants::<C>(doc, root).filter(move |&id| {
+                doc.namespace(id) == Some(HTML_NAMESPACE) && doc.tag_name(id).is_some_and(|tag| names.contains(&tag))
+            })),
+            Self::Links => Box::new(descendants::<C>(doc, root).filter(move |&id| {
+                doc.namespace(id) == Some(HTML_NAMESPACE)
+                    && matches!(doc.tag_name(id), Some("a" | "area"))
+                    && doc.attribute(id, "href").is_some()
+            })),
+            Self::Name(name) => Box::new(descendants::<C>(doc, root).filter(move |&id| {
+                doc.namespace(id) == Some(HTML_NAMESPACE) && doc.attribute(id, "name") == Some(name.as_str())
+            })),
             Self::Nothing => Box::new(std::iter::empty()),
         }
     }

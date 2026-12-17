@@ -556,10 +556,22 @@ pub(crate) fn click_element<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) ->
 
 pub struct HTMLIFrameElement;
 
-// interface HTMLIFrameElement : HTMLElement, none of its members: there is no nested browsing
-// context, so a page can only tell an iframe from another element
+// interface HTMLIFrameElement : HTMLElement, only contentDocument and contentWindow: there is
+// no nested browsing context
 #[interface(name = "HTMLIFrameElement", extends = HTMLElement)]
-impl HTMLIFrameElement {}
+impl HTMLIFrameElement {
+    /// Null: the iframe shows no document (HTML 4.8.5, an iframe without a content navigable).
+    #[attribute(readonly)]
+    fn content_document<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.null()
+    }
+
+    /// Null, as `contentDocument`.
+    #[attribute(readonly)]
+    fn content_window<'s, R: Runtime>(_this: &NodeData<R>, s: &mut R::Scope<'s>) -> R::Value<'s> {
+        s.null()
+    }
+}
 
 pub struct HTMLTemplateElement;
 
