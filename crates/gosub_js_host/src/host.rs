@@ -2622,6 +2622,38 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn performance_measures_from_the_names_of_its_timing() {
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            assert_eq!(
+                host.execute_with(
+                    "const early = performance.measure('since', 'navigationStart'); \
+                     let thrown; \
+                     try { performance.measure('load', 'navigationStart', 'loadEventEnd') } catch (e) { thrown = e.name } \
+                     performance.timing.custom = 0; performance.mark('custom', { startTime: 5 }); \
+                     const own = performance.measure('own', 'custom', 10); \
+                     [early.startTime, early.duration > 0, thrown, own.startTime, own.duration].join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("0,true,InvalidAccessError,5,5")
+            );
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with(
+                    "const t = performance.timing; \
+                     const load = performance.measure('load', 'domInteractive', 'loadEventEnd'); \
+                     [load.startTime === t.domInteractive - t.navigationStart, \
+                      load.duration === t.loadEventEnd - t.domInteractive].join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("true,true")
+            );
+        }
+
+        #[test]
         fn a_page_with_an_opaque_origin_gets_messages_only_for_any_origin() {
             let mut host = lending_host();
             // no URL: about:blank, whose origin is opaque

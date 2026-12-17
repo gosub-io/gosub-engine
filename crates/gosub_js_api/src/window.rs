@@ -163,6 +163,12 @@ impl Performance {
 const TIMELINE: &str = "(function (performance) {
     const now = performance.now;
     let entries = [];
+    // the PerformanceTiming attributes: the network times are the start, the others 0 until stamped
+    const started = ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart',
+        'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading'];
+    const later = ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart',
+        'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
+        'loadEventStart', 'loadEventEnd'];
     function entry(name, type, start, duration, detail) {
         return {
             name: name, entryType: type, startTime: start, duration: duration, detail: detail,
@@ -172,6 +178,14 @@ const TIMELINE: &str = "(function (performance) {
         };
     }
     function markTime(name, what) {
+        // a name of performance.timing is that time (User Timing 4.2, convert a name)
+        if (started.indexOf(name) >= 0 || later.indexOf(name) >= 0) {
+            if (name === 'navigationStart') { return 0; }
+            if (timing[name] === 0) {
+                throw new DOMException(what + ': ' + name + ' has not happened yet', 'InvalidAccessError');
+            }
+            return timing[name] - timing.navigationStart;
+        }
         for (let i = entries.length - 1; i >= 0; i--) {
             if (entries[i].entryType === 'mark' && entries[i].name === name) { return entries[i].startTime; }
         }
@@ -250,13 +264,10 @@ const TIMELINE: &str = "(function (performance) {
         Object.defineProperty(performance, key,
             { value: methods[key], writable: true, enumerable: true, configurable: true });
     });
-    const started = Math.round(performance.timeOrigin);
+    const start = Math.round(performance.timeOrigin);
     const timing = {};
-    ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
-        'requestStart', 'responseStart', 'responseEnd', 'domLoading'].forEach(function (key) { timing[key] = started; });
-    ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart',
-        'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
-        'loadEventStart', 'loadEventEnd'].forEach(function (key) { timing[key] = 0; });
+    started.forEach(function (key) { timing[key] = start; });
+    later.forEach(function (key) { timing[key] = 0; });
     timing.toJSON = function toJSON() { return Object.assign({}, timing); };
     Object.defineProperty(performance, 'timing',
         { get: function () { return timing; }, enumerable: true, configurable: true });
