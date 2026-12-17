@@ -992,23 +992,14 @@ mod rendertree_from_engine {
         assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
     }
 
-    /// A box ending a fraction of a pixel short of a tile row belongs to that row too: at a
-    /// scale that is not a whole number the row's first device px starts above its CSS edge
-    /// (at 1.1 the row at 512 starts at device px 563, CSS 511.82), and the box's ink there is
-    /// that row's to draw.
-    #[test]
-    fn a_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+    /// The tile rows `#card` on `html` is assigned to, at each of `scales`.
+    fn card_rows(html: &str, scales: &[f64]) -> Vec<Vec<i64>> {
         use crate::common::geo::Dimension;
         use crate::layering::layer::LayerList;
         use crate::layouter::taffy::TaffyLayouter;
         use crate::layouter::CanLayout;
         use crate::tiler::TileList;
 
-        let html = r#"<html><body style="margin: 0">
-          <div style="height: 300px"></div>
-          <div id="card" style="height: 211.9px; background: red"></div>
-          <div style="height: 800px"></div>
-        </body></html>"#;
         let mut doc = html_compile::<Config>(html);
         doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
         let adapter = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
@@ -1023,23 +1014,53 @@ mod rendertree_from_engine {
             .map(|el| el.id)
             .expect("the card is laid out");
 
+        let layer_list = Arc::new(LayerList::new(Arc::new(layout_tree)));
+        scales
+            .iter()
+            .map(|&scale| {
+                let mut tile_list =
+                    TileList::from_arc(Arc::clone(&layer_list), Dimension::new(256.0, 256.0)).with_scale(scale);
+                tile_list.generate();
+                let rows: std::collections::BTreeSet<_> = tile_list
+                    .get_tiles_for_element(card)
+                    .into_iter()
+                    .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
+                    .collect();
+                rows.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// A box ending a fraction of a pixel short of a tile row belongs to that row too: at a
+    /// scale that is not a whole number the row's first device px starts above its CSS edge
+    /// (at 1.1 the row at 512 starts at device px 563, CSS 511.82), and the box's ink there is
+    /// that row's to draw.
+    #[test]
+    fn a_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+        let html = r#"<html><body style="margin: 0">
+          <div style="height: 300px"></div>
+          <div id="card" style="height: 211.9px; background: red"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
         // 300..511.9: at 1.1 the row at 256, and the one at 512 whose first device px it
         // reaches; at 1 and 2, where the edge is exact, the row at 256 only.
-        let layer_list = Arc::new(LayerList::new(Arc::new(layout_tree)));
-        let rows = |scale: f64| {
-            let mut tile_list =
-                TileList::from_arc(Arc::clone(&layer_list), Dimension::new(256.0, 256.0)).with_scale(scale);
-            tile_list.generate();
-            let rows: std::collections::BTreeSet<_> = tile_list
-                .get_tiles_for_element(card)
-                .into_iter()
-                .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
-                .collect();
-            rows.into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(rows(1.1), vec![256, 512]);
-        assert_eq!(rows(1.0), vec![256]);
-        assert_eq!(rows(2.0), vec![256]);
+        assert_eq!(
+            card_rows(html, &[1.1, 1.0, 2.0]),
+            vec![vec![256, 512], vec![256], vec![256]]
+        );
+    }
+
+    /// The same for a box its transform puts there: 2119 px tall at `scale(0.1)` from its top
+    /// ends at 511.9 on the page too. The half device pixel it reaches is half a pixel on the
+    /// page, not a tenth of that.
+    #[test]
+    fn a_transformed_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+        let html = r#"<html><body style="margin: 0">
+          <div style="height: 300px"></div>
+          <div id="card" style="height: 2119px; background: red; transform: scale(0.1); transform-origin: 0 0"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        assert_eq!(card_rows(html, &[1.1, 1.0]), vec![vec![256, 512], vec![256]]);
     }
 
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on

@@ -499,7 +499,7 @@ impl TileList {
                 for &eid in &layer.elements {
                     if let Some(el) = self.layer_list.layout_tree.get_node_by_id(eid) {
                         // Ink and all: a scaled shadow can reach rows the box does not.
-                        let m = self.layer_list.to_page(eid, ink_box(doc, el, self.seam_reach));
+                        let m = reach(self.layer_list.to_page(eid, ink_box(doc, el)), self.seam_reach);
                         if m.width > 0.0 && m.height > 0.0 {
                             min_x = min_x.min(m.x);
                             min_y = min_y.min(m.y);
@@ -530,7 +530,7 @@ impl TileList {
                     log::warn!("Warning: Element {:?} not found in layout tree!", element_id);
                     continue;
                 };
-                let mut margin_box = ink_box(doc, element, self.seam_reach);
+                let mut margin_box = ink_box(doc, element);
                 // Only the part its clips let through needs tiles, where its transforms put it.
                 if let Some(placement) = self.layer_list.placement(element_id) {
                     match placement.page_bounds(margin_box) {
@@ -538,6 +538,7 @@ impl TileList {
                         _ => continue,
                     }
                 }
+                let margin_box = reach(margin_box, self.seam_reach);
                 entries.push(GeomWithData::new(
                     rstar::primitives::Rectangle::from_corners(
                         [margin_box.x, margin_box.y],
@@ -637,18 +638,27 @@ fn tile_elements(index: &LayerIndex, tile_rect: Rect) -> Vec<TiledLayoutElement>
         .collect()
 }
 
-/// What an element paints over: its paint extent and the ink past it, and `reach` further out
-/// on every side ([`TileList::with_scale`]). An outline and an outer or text shadow paint
-/// outside the margin box; without this they are clipped at the edge of a tile the element
-/// isn't assigned to. A box with no area paints nothing of its own to reach with.
-fn ink_box(doc: &dyn PipelineDocument, el: &LayoutElementNode, reach: f64) -> Rect {
+/// What an element paints over: its paint extent and the ink past it. An outline and an outer
+/// or text shadow paint outside the margin box; without this they are clipped at the edge of a
+/// tile the element isn't assigned to.
+fn ink_box(doc: &dyn PipelineDocument, el: &LayoutElementNode) -> Rect {
     let b = paint_extent(el);
-    let reach = if b.width > 0.0 && b.height > 0.0 { reach } else { 0.0 };
-    let ext = ink_extent(doc, el) + reach;
+    let ext = ink_extent(doc, el);
     if ext > 0.0 {
         Rect::new(b.x - ext, b.y - ext, b.width + ext * 2.0, b.height + ext * 2.0)
     } else {
         b
+    }
+}
+
+/// `r`, a box in page px, `by` further out on every side ([`TileList::with_scale`]). Added in page
+/// space, after transforms: the half device pixel is the same on the page whatever the element's
+/// own scale. A box with no area paints nothing to reach with.
+fn reach(r: Rect, by: f64) -> Rect {
+    if by > 0.0 && r.width > 0.0 && r.height > 0.0 {
+        Rect::new(r.x - by, r.y - by, r.width + by * 2.0, r.height + by * 2.0)
+    } else {
+        r
     }
 }
 
