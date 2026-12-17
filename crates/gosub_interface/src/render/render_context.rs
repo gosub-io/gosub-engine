@@ -24,4 +24,10 @@ pub trait RenderContext {
     fn scroll_offset(&self) -> (f64, f64) {
         (0.0, 0.0)
     }
+
+    /// Device pixels per CSS px the page is drawn at, page zoom included. `None` leaves it to
+    /// the backend's device pixel ratio.
+    fn raster_scale(&self) -> Option<f64> {
+        None
+    }
 }

@@ -46,7 +46,7 @@ use gosub_render_pipeline::layouter::taffy::TaffyLayouter;
 use gosub_render_pipeline::layouter::{CanLayout, LayoutElementId, LayoutTree};
 use gosub_render_pipeline::painter::{PaintScene, Painter};
 use gosub_render_pipeline::render::backend::{
-    anchored_tile_pos, CachedTile, CompositeView, ExternalHandle, PlacedGpuTile,
+    anchored_tile_pos, tile_device_px, CachedTile, CompositeView, ExternalHandle, PlacedGpuTile,
 };
 use gosub_render_pipeline::rendertree_builder::RenderTree;
 use gosub_render_pipeline::tile_budget::{defer_tiles_outside_window, window_band};
@@ -131,6 +131,10 @@ struct PipelineCache {
     /// Passed to the next render so unchanged tiles skip rasterization.
     /// Value is (physical_width, physical_height, pixel_data).
     tile_pixel_cache: TilePixelCache,
+    /// Device px per CSS px the tiles were drawn at. The tab's scale until it changes: then a
+    /// page drawn here is dropped, and a page a renderer retains is kept and composited at this
+    /// scale until the renderer's answer for the new one replaces it.
+    scale: f64,
 }
 
 /// The layouter and the layout tree it produced, kept across frames.
@@ -194,11 +198,10 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// pulled back onto it. Taken by the worker, which keeps its own copy of the offset.
     scroll_clamped: bool,
 
-    /// Device-pixel ratio the cached tiles were rasterized at, or `None` before the first
-    /// render. The DPR lives in a process-wide atomic the host writes directly (page zoom
-    /// changes it), so it can move without any command reaching this context - see
-    /// `invalidate_raster_if_dpr_changed`.
-    cache_dpr: Option<u32>,
+    /// Device px per screen CSS px the tab is shown at, page zoom included
+    /// ([`Self::set_display_scale`]), or `None` before the tab first set one; the process-wide
+    /// default stands in until then.
+    display_scale: Option<f64>,
 
     /// What this tab's media environment answers instead of the user's settings
     /// ([`TabCommand::SetMediaOverrides`](crate::events::TabCommand::SetMediaOverrides)).
@@ -417,6 +420,9 @@ struct InflightPass {
     /// The height of the viewport the page is laid out in for this pass. A resize that comes
     /// meanwhile changes the tab's viewport, not the layout the pass answers with.
     viewport_height: f64,
+    /// Device px per CSS px the renderer draws this pass's tiles at: the tab's scale for a
+    /// resize, which carries it, else the scale of the tiles the tab holds.
+    scale: f64,
     page_url: String,
     rx: std::sync::mpsc::Receiver<(
         anyhow::Result<crate::fork_server::client::RenderedPage>,
@@ -482,7 +488,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             scroll_dirty: false,
             scroll_clamped: false,
             raster_dirty: false,
-            cache_dpr: None,
+            display_scale: None,
             media_overrides: crate::tab::MediaOverrides::default(),
             dpr_override: None,
             content_generation: 0,
@@ -843,38 +849,74 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let _ = self.input.take_invalid_report();
     }
 
-    /// Drop cached raster output when the device-pixel ratio has moved since it was produced.
-    ///
-    /// Tile pixel data is sized in *physical* pixels, so a DPR change makes every cached tile
-    /// the wrong size for the frame about to be composited. Unlike a viewport change there is
-    /// no command to hang this off: the host writes `DEVICE_PIXEL_RATIO` directly (page zoom
-    /// does exactly that), so the engine only learns about it when a backend reports the new
-    /// value. Without this the cached tiles are handed out stamped with the *new* DPR while
-    /// still holding pixels rasterized at the old one, and the host scales them by a
-    /// correction they do not match - leaving part of the viewport unpainted.
+    /// Show the tab at `scale` device px per screen CSS px from now on, page zoom included; one
+    /// that is not a finite number above 0 counts as 1. The page sees it as its device pixel
+    /// ratio, unless the tab overrides that, and its tiles are drawn at
+    /// [`raster_scale`](Self::raster_scale).
     ///
     /// Must run before the scroll fast path, which returns cached tiles without consulting the
     /// viewport at all.
-    pub fn invalidate_raster_if_dpr_changed(&mut self, dpr: u32) {
-        if self.cache_dpr == Some(dpr) {
+    pub fn set_display_scale(&mut self, scale: f64) {
+        let scale = gosub_render_pipeline::render::display_scale(scale);
+        if self.display_scale == Some(scale) {
             return;
         }
-        let first_render = self.cache_dpr.is_none();
-        self.cache_dpr = Some(dpr);
-        if first_render {
-            // Nothing cached yet; recording the value is enough.
-            return;
+        // Until now the tab was drawn at the default, which may be this scale already.
+        let drawn_at = self.raster_scale();
+        let seen = self.media_environment().device_pixel_ratio;
+        self.display_scale = Some(scale);
+        let relaid_remotely = self.drop_tiles_drawn_at_another_scale(drawn_at);
+        // A renderer laying the page out again at the new scale styles it under the new ratio
+        // too.
+        if !relaid_remotely && self.media_environment().device_pixel_ratio != seen {
+            self.restyle_for_media();
+        }
+    }
+
+    /// Device px per screen CSS px the tab is shown at ([`Self::set_display_scale`]).
+    fn display_scale(&self) -> f64 {
+        self.display_scale
+            .unwrap_or_else(gosub_render_pipeline::render::default_raster_scale)
+    }
+
+    /// Device px per layout CSS px the tab's tiles are drawn at: the display scale, times the
+    /// scale a page laid out wider than the screen is shown at to fit it
+    /// ([`page_scale`](Self::page_scale)), so the tiles hold the pixels the screen shows and no
+    /// more. Held to [`MIN_RASTER_SCALE`](gosub_render_pipeline::render::MIN_RASTER_SCALE)..[`MAX_RASTER_SCALE`](gosub_render_pipeline::render::MAX_RASTER_SCALE).
+    pub fn raster_scale(&self) -> f64 {
+        gosub_render_pipeline::render::raster_scale(self.display_scale() * self.page_scale.scale)
+    }
+
+    /// Tile pixel data is sized in device pixels, so a new raster scale makes every cached tile
+    /// the wrong size for the frame about to be composited: drop them when the tiles were
+    /// `drawn_at` another. Without this the cached tiles are handed out stamped with the *new*
+    /// scale while still holding pixels rasterized at the old one, and the host places them by a
+    /// size they do not have - leaving part of the viewport unpainted.
+    ///
+    /// A page a resident renderer retains keeps its tiles, composited at the scale they were
+    /// drawn at, and the renderer lays it out again at the new one: the page stays as the user
+    /// left it, where building it again would run its scripts again and lose what was typed.
+    /// True when that is what happened.
+    fn drop_tiles_drawn_at_another_scale(&mut self, drawn_at: f64) -> bool {
+        if self.raster_scale() == drawn_at {
+            return false;
+        }
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.try_remote_resize() {
+            self.note_invalidate("scale");
+            return true;
         }
         self.pipeline_cache = None;
         self.scene_cache = None;
         self.content_generation = self.content_generation.wrapping_add(1);
-        // A renderer's tile hashes say nothing about DPR, so the pixels it would
+        // A renderer's tile hashes say nothing about the scale, so the pixels it would
         // answer `TileUnchanged` for were rasterized at the old one.
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         self.remote_tile_memory.replace_with(std::iter::empty());
         self.tile_budget.reset();
         self.invalidate_render();
         self.raster_dirty = false;
+        false
     }
 
     /// Update the layout viewport's SIZE. Only triggers a full re-layout when width or height
@@ -910,6 +952,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let screen_moved = (self.device_viewport.width, self.device_viewport.height) != (screen.width, screen.height);
         self.device_viewport.width = screen.width;
         self.device_viewport.height = screen.height;
+        let drawn_at = self.raster_scale();
         self.page_scale = self.resolve_page_scale();
         let mut layout = screen;
         layout.width = self.page_scale.layout_width;
@@ -930,6 +973,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.tile_budget.reset();
             self.raster_dirty = false;
         }
+        // A layout viewport of the same size can be shown at another scale (a screen of the same
+        // shape at another size), and the tiles kept above are then drawn at the wrong one. A new
+        // size was laid out again at the new scale already.
+        if layout_kept {
+            self.drop_tiles_drawn_at_another_scale(drawn_at);
+        }
     }
 
     /// Answer `@media`, `light-dark()` and the engine-drawn controls with `overrides` over the
@@ -943,9 +992,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.restyle_for_media();
     }
 
-    /// Let the page see `dpr` as its device pixel ratio from now on instead of the host's, and
-    /// style it again under it. `None`, or a ratio that is not finite or not above 0, goes back
-    /// to the host's. Tiles are still drawn at the host's ratio.
+    /// Let the page see `dpr` as its device pixel ratio from now on instead of the tab's display
+    /// scale, and style it again under it. `None`, or a ratio that is not finite or not above 0,
+    /// goes back to the display scale. Tiles are still drawn at the raster scale.
     pub fn set_device_pixel_ratio(&mut self, dpr: Option<f32>) {
         let dpr = dpr.filter(|dpr| dpr.is_finite() && *dpr > 0.0);
         if self.dpr_override == dpr {
@@ -1018,7 +1067,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // in device-pixel steps. Compared as rendered positions, not as a distance: a move of
         // less than a device pixel can still cross a rounding boundary. Zoomed in, a device
         // pixel is a smaller part of a CSS one.
-        let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1)).max(self.scroll_scale);
+        let dpr = self.raster_scale().max(self.scroll_scale);
         let device = |v: f64| (v * dpr).round();
         if device(self.scroll_x) == device(x) && device(self.scroll_y) == device(y) {
             return;
@@ -1073,7 +1122,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// How many device pixels a CSS pixel of the page is drawn over, when that is more than the
-    /// device pixel ratio: a zoomed-in page shows a scroll the DPR would round away.
+    /// raster scale: a zoomed-in page shows a scroll the raster scale would round away.
     pub fn set_scroll_scale(&mut self, scale: f64) {
         self.scroll_scale = if scale.is_finite() { scale } else { 1.0 };
     }
@@ -1117,14 +1166,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 ReducedMotion::NoPreference
             }
         });
-        // The tab's override, else the live ratio the rasterizer draws at, which the embedder
-        // stores on every scale change. Note the latter is process-wide today, so `resolution`
-        // follows the most recently updated window when several are open at different scales.
-        let dpr = self.dpr_override.unwrap_or_else(|| {
-            gosub_render_pipeline::render::DEVICE_PIXEL_RATIO
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .max(1) as f32
-        });
+        // The tab's override, else the scale the tab is shown at, page zoom included, as
+        // browsers report a zoomed page's `devicePixelRatio`. Not the fit of a page laid out
+        // wider than the screen, which is left out as pinch zoom is.
+        let dpr = self.dpr_override.unwrap_or(self.display_scale() as f32);
 
         let forced_colors = overrides.forced_colors.unwrap_or(ForcedColors::None);
         // With forced colors, `prefers-contrast` must match more, less or custom (Media
@@ -1431,6 +1476,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 prev_tile_cache,
                 self.media_store.clone(),
                 self.config_store.get_uint("renderer.tile.size") as f64,
+                self.raster_scale(),
             ));
         }
         self.note_rastered_window();
@@ -1459,6 +1505,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             cached_tiles,
             hit_regions,
             fragment_targets,
+            scale,
         } = old_cache;
 
         // A remotely rendered page has no local layer list to re-tile from.
@@ -1476,6 +1523,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 fragment_targets,
                 tile_list: None,
                 tile_pixel_cache,
+                scale,
             });
             // The window is noted when the pass lands (`poll_remote_passes`).
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -1499,6 +1547,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             tile_pixel_cache,
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
+            self.raster_scale(),
         ));
         let tiled_after = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
         if let (Some(zoom), Some(before), Some(after)) = (self.zoom_tiles.as_mut(), tiled_before, tiled_after) {
@@ -1580,10 +1629,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let Some(cache) = self.pipeline_cache.as_mut() else {
             return;
         };
+        let scale = cache.scale;
         let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
         let report = self
             .tile_budget
-            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget);
+            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget, scale);
         if report.evicted_tiles > 0 {
             // The compositor tile list must not keep evicted pixels alive; rebuild it.
             cache.cached_tiles = Arc::new(cpu_cached_tiles(&cache.tiles));
@@ -1717,7 +1767,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 self.remote_inflight = None;
                 self.remote_hover_pending = false;
                 self.remote_resize_pending = None;
-                self.adopt_remote_page(page);
+                self.adopt_remote_page(page, self.raster_scale());
                 // the document is in its renderer now, and scripts can be sent to it
                 self.remote_page_ready = true;
                 self.remote_page_lost.store(0, std::sync::atomic::Ordering::Release);
@@ -1843,9 +1893,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         Ok(())
     }
 
-    /// A whole page from a renderer replaces what this tab holds.
+    /// A whole page from a renderer, its tiles drawn at `scale`, replaces what this tab holds.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    fn adopt_remote_page(&mut self, page: crate::fork_server::client::RenderedPage) {
+    fn adopt_remote_page(&mut self, page: crate::fork_server::client::RenderedPage, scale: f64) {
         // This page's tiles are exactly what came back: what an
         // earlier page of this tab kept cannot help it.
         self.remote_tile_memory
@@ -1867,6 +1917,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             fragment_targets: page.summary.fragment_targets,
             tile_list: None,
             tile_pixel_cache: Default::default(),
+            scale,
         });
         // A whole page's render may say where autofocus put the focus; nothing else a
         // renderer asks for is taken from a pass no input produced.
@@ -1904,10 +1955,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         crate::fork_server::client::TabResources {
             loader: self.loader_for_document(),
             media: Arc::clone(&self.remote_media),
-            prefs: crate::fork_server::protocol::MediaPrefs {
-                device_pixel_ratio: self.dpr_override,
-                ..crate::fork_server::protocol::MediaPrefs::of(&self.media_environment())
-            },
+            prefs: crate::fork_server::protocol::MediaPrefs::of(&self.media_environment()),
+            raster_scale: self.raster_scale(),
         }
     }
 
@@ -1975,12 +2024,20 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             RemotePass::Resize((_, height)) => *height,
             _ => self.viewport.height as f64,
         };
+        let held_scale = self.pipeline_cache.as_ref().map(|cache| cache.scale);
+        let scale = match &what {
+            RemotePass::Resize(_) => resources.raster_scale,
+            _ => held_scale.unwrap_or(resources.raster_scale),
+        };
         let hovered = self.hover_leaf.map(|id| id.into());
         let url = page_url.clone();
         // A pass that lays the page out again ships it by content hash against what this
         // tab holds; the other passes never answer `TileUnchanged`, so they look nothing up.
+        // Tiles drawn at another scale are never the same tiles, whatever their hash says.
         let known = match &what {
-            RemotePass::Input(..) | RemotePass::Resize(_) | RemotePass::Media => self.remote_tile_memory.clone(),
+            RemotePass::Input(..) | RemotePass::Resize(_) | RemotePass::Media if held_scale == Some(scale) => {
+                self.remote_tile_memory.clone()
+            }
             _ => crate::fork_server::client::TileMemory::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2037,6 +2094,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             generation: started_for,
             scroll,
             viewport_height,
+            scale,
             page_url,
             rx,
         });
@@ -2156,7 +2214,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         &page,
                         exchange,
                     );
-                    self.adopt_remote_page(page);
+                    self.adopt_remote_page(page, inflight.scale);
                     // Before the window is noted: its recheck asks for the window at an
                     // offset moved onto a page that came back shorter.
                     // Against the viewport it was laid out in: a size that came meanwhile is laid
@@ -2390,7 +2448,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
             self.repaint_band(),
-            f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+            self.raster_scale(),
         ));
         self.enforce_tile_budget(false);
     }
@@ -2448,6 +2506,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 self.scroll_y,
                 self.viewport.width as f64,
                 self.viewport.height as f64,
+                cache.scale,
                 &mut rl,
             );
             self.tile_budget.touch_composited(
@@ -2456,6 +2515,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 self.scroll_y,
                 self.viewport.width as f64,
                 self.viewport.height as f64,
+                cache.scale,
             );
         }
         self.render_list = rl;
@@ -2494,6 +2554,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     &self.viewport,
                     self.rasterizer.as_deref(),
                     self.media_store.clone(),
+                    self.raster_scale(),
                 ));
             }
             self.damage = Damage::none();
@@ -2562,7 +2623,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// render pipeline entirely. Returns `None` when a full render is needed.
     ///
     /// Calling this consumes the scroll-dirty flag and advances the scene epoch.
-    pub fn take_scroll_handle(&mut self, dpr: u32) -> Option<ExternalHandle> {
+    pub fn take_scroll_handle(&mut self) -> Option<ExternalHandle> {
         // With `raster_dirty` the cached tile list is missing tiles this frame needs, and any
         // content damage means the tiles themselves are wrong.
         if !self.scroll_dirty || !self.damage.is_none() || self.raster_dirty {
@@ -2572,7 +2633,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let handle = ExternalHandle::TileCache {
             viewport_width: self.viewport.width,
             viewport_height: self.viewport.height,
-            dpr,
+            scale: cache.scale,
             scroll_x: self.scroll_x as f32,
             scroll_y: self.scroll_y as f32,
             page_height: cache.page_height as f32,
@@ -2584,6 +2645,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.scroll_y,
             self.viewport.width as f64,
             self.viewport.height as f64,
+            cache.scale,
         );
         self.scroll_dirty = false;
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
@@ -2593,7 +2655,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Returns a `TileCache` handle from the current pipeline cache regardless of dirty flags.
     /// Used by backends (e.g. Skia) that bypass the display-list render pipeline entirely
     /// and composite tiles directly on the host thread.
-    pub fn tile_cache_handle(&self, dpr: u32) -> Option<ExternalHandle> {
+    pub fn tile_cache_handle(&self) -> Option<ExternalHandle> {
         let cache = self.pipeline_cache.as_ref()?;
         self.tile_budget.touch_composited(
             &cache.tiles,
@@ -2601,11 +2663,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.scroll_y,
             self.viewport.width as f64,
             self.viewport.height as f64,
+            cache.scale,
         );
         Some(ExternalHandle::TileCache {
             viewport_width: self.viewport.width,
             viewport_height: self.viewport.height,
-            dpr,
+            scale: cache.scale,
             scroll_x: self.scroll_x as f32,
             scroll_y: self.scroll_y as f32,
             page_height: cache.page_height as f32,
@@ -2638,14 +2701,19 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return Vec::new();
         };
-        let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1));
+        // The size the tiles were cut at, not the setting: that can change before they are
+        // drawn again.
+        let tile_size = cache.tile_list.as_ref().map_or_else(
+            || self.config_store.get_uint("renderer.tile.size") as f64,
+            |list| list.default_tile_dimension.width,
+        );
         let zoom = self
             .zoom_tiles
             .as_ref()
             .filter(|z| z.generation() == self.content_generation)
             .zip(cache.tile_list.as_ref());
         let Some((zoom, tile_list)) = zoom else {
-            return collect_placed_gpu_tiles(&cache.tiles, dpr);
+            return collect_placed_gpu_tiles(&cache.tiles, tile_size);
         };
         // The page's tiles are in layer order already; pick a layer at a time from them.
         let mut by_layer: std::collections::HashMap<u64, Vec<&BakedTile>> = std::collections::HashMap::new();
@@ -2658,7 +2726,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             if zoom.covers(layer, rect) {
                 placed.extend(zoom.placed(layer, rect, tile_list));
             } else if let Some(tiles) = by_layer.get(&layer.as_u64()) {
-                placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), dpr));
+                placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), tile_size));
             }
         }
         placed
@@ -2672,7 +2740,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// new scale are made in one go and replace the old ones, so the page sharpens all at once
     /// and never shows a hole. At a scale that holds, panning fills in what comes into view.
     pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool) -> bool {
-        let base = f64::from(self.cache_dpr.unwrap_or(1).max(1));
+        let base = self.raster_scale();
         let generation = self.content_generation;
         let tile_list = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
         let (Some(tile_list), Some(rasterizer)) = (tile_list, self.rasterizer.as_deref()) else {
@@ -3303,6 +3371,9 @@ impl<C: RenderConfiguration> RenderContext for BrowsingContext<C> {
     fn scroll_offset(&self) -> (f64, f64) {
         (self.scroll_x, self.scroll_y)
     }
+    fn raster_scale(&self) -> Option<f64> {
+        Some(BrowsingContext::raster_scale(self))
+    }
 }
 
 /// GPU-scene build: a paint pass over every element in `layer_list`, producing one ordered
@@ -3317,6 +3388,7 @@ fn pipeline_build_scene(
     viewport: &Viewport,
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
     media_store: Arc<MediaStore>,
+    scale: f64,
 ) -> SceneCache {
     // The layout width, which the paint rect below is sized against. Stages 1-3 moved to
     // `build_layer_list`, so it comes off the layer list rather than a layout tree built here.
@@ -3341,7 +3413,7 @@ fn pipeline_build_scene(
         tile_list: None,
         dpi_scale_factor: 1.0,
     };
-    let painter = Painter::new(Arc::clone(&layer_list), rasterizer.and_then(|r| r.font_system()));
+    let painter = Painter::new(Arc::clone(&layer_list), rasterizer.and_then(|r| r.font_system())).with_scale(scale);
     let commands = painter.paint_all(&state);
 
     SceneCache {
@@ -3367,12 +3439,13 @@ fn pipeline_build_cache(
     prev_tile_cache: TilePixelCache,
     media_store: Arc<MediaStore>,
     tile_size: f64,
+    scale: f64,
 ) -> PipelineCache {
     let ts_total = timing_start!(gosub_shared::timing::Timing::PipelineTotal);
 
     // Stage 4: tiling
     let ts4 = timing_start!(gosub_shared::timing::Timing::PipelineTiling);
-    let mut tile_list = TileList::from_arc(layer_list, PipelineDimension::new(tile_size, tile_size));
+    let mut tile_list = TileList::from_arc(layer_list, PipelineDimension::new(tile_size, tile_size)).with_scale(scale);
     let saved_layer_list = Arc::clone(&tile_list.layer_list);
     tile_list.cover(window_band(scroll_y, viewport.height as f64));
     timing_stop!(ts4);
@@ -3393,7 +3466,7 @@ fn pipeline_build_cache(
     let page_width = tile_list.layer_list.layout_tree.root_dimension.width;
     let full_page_rect = PipelineRect::new(0.0, 0.0, page_width.max(viewport.width as f64), render_height.max(1.0));
     let layer_ids = tile_list.layer_list.layer_ids.read().clone();
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, scale);
     timing_stop!(ts5);
 
     // Stage 6: rasterize tiles using the active backend's rasterizer + strategy (chosen at
@@ -3403,6 +3476,7 @@ fn pipeline_build_cache(
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            scale,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3410,9 +3484,14 @@ fn pipeline_build_cache(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            scale,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3431,6 +3510,7 @@ fn pipeline_build_cache(
         fragment_targets: Vec::new(),
         tile_list: Some(tile_list),
         tile_pixel_cache: new_tile_cache,
+        scale,
     }
 }
 
@@ -3449,6 +3529,7 @@ fn pipeline_extend_raster(
     mut prev_tile_cache: TilePixelCache,
     media_store: Arc<MediaStore>,
     tile_size: f64,
+    scale: f64,
 ) -> PipelineCache {
     let layer_list = Arc::clone(&tile_list.layer_list);
 
@@ -3468,7 +3549,7 @@ fn pipeline_extend_raster(
         tile_list.cover(band);
     } else {
         // `renderer.tile.size` changed under us, and the grid is a function of it.
-        tile_list = TileList::from_arc(Arc::clone(&layer_list), dimension);
+        tile_list = TileList::from_arc(Arc::clone(&layer_list), dimension).with_scale(scale);
         tile_list.cover(band);
         // Everything baked under the old size has to go with it. Both carry-over paths below
         // match on the tile's origin - the baked tiles on `(page_x, page_y, layer_id)`, the
@@ -3513,13 +3594,14 @@ fn pipeline_extend_raster(
 
     // Stage 5: only the newly in-window tiles are still dirty.
     let ts5 = timing_start!(gosub_shared::timing::Timing::PipelineExtendPainting);
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, scale);
     timing_stop!(ts5);
 
     // Stage 6: the pixel cache makes tiles that were merely evicted cheap to bring back.
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            scale,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3527,9 +3609,14 @@ fn pipeline_extend_raster(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineExtendRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            scale,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3555,6 +3642,7 @@ fn pipeline_extend_raster(
         fragment_targets: Vec::new(),
         tile_list: Some(tile_list),
         tile_pixel_cache: merged_tile_cache,
+        scale,
     }
 }
 
@@ -3803,8 +3891,8 @@ fn hit_region_at(
 /// so the rest of a repainted tile keeps its cached CSS. Used by `:hover` and `:focus`, and by
 /// anything else that changes appearance without moving a box.
 ///
-/// `raster_dpr` is the device pixel ratio `prev_baked_tiles` were rasterized at: their sizes are
-/// in device pixels, the damage in CSS ones.
+/// `scale` is the device px per CSS px `prev_baked_tiles` were rasterized at, and the new tiles
+/// are: their sizes are in device pixels, the damage in CSS ones.
 #[allow(clippy::too_many_arguments)]
 fn pipeline_repaint_damaged(
     layer_list: Arc<LayerList>,
@@ -3819,12 +3907,13 @@ fn pipeline_repaint_damaged(
     media_store: Arc<MediaStore>,
     tile_size: f64,
     band: TileBand,
-    raster_dpr: f64,
+    scale: f64,
 ) -> PipelineCache {
     // Stage 4: tiling — reuse existing LayerList, no layout work. Only `band` gets tiles; damage
     // outside it is dropped below rather than repainted.
     let ts4 = timing_start!(gosub_shared::timing::Timing::PipelineHoverTiling);
-    let mut tile_list = TileList::from_arc(Arc::clone(&layer_list), PipelineDimension::new(tile_size, tile_size));
+    let mut tile_list =
+        TileList::from_arc(Arc::clone(&layer_list), PipelineDimension::new(tile_size, tile_size)).with_scale(scale);
     tile_list.cover(band);
     let total_tiles = tile_list.arena.len();
     timing_stop!(ts4);
@@ -3865,13 +3954,27 @@ fn pipeline_repaint_damaged(
 
     let mut clean_baked: Vec<BakedTile> = Vec::with_capacity(total_tiles);
     if let Some(damage_rect) = damage_rect {
+        // Compared in device pixels, where a tile's extent is exact.
+        let damaged = |rect| {
+            gosub_render_pipeline::render::backend::device_rect_meets(
+                rect,
+                damage_rect.x,
+                damage_rect.y,
+                damage_rect.width,
+                damage_rect.height,
+                scale,
+            )
+        };
         for tile in tile_list.arena.values_mut() {
             let tile_rect = tile.rect;
-            let overlaps = tile_rect.x < damage_rect.x + damage_rect.width
-                && tile_rect.x + tile_rect.width > damage_rect.x
-                && tile_rect.y < damage_rect.y + damage_rect.height
-                && tile_rect.y + tile_rect.height > damage_rect.y;
-            if overlaps {
+            let device = gosub_render_pipeline::render::backend::tile_device_rect(
+                tile_rect.x,
+                tile_rect.y,
+                tile_rect.width,
+                tile_rect.height,
+                scale,
+            );
+            if damaged(device) {
                 // Leave it Dirty so stages 5-6 repaint it. Everything else in the tile keeps
                 // its cached CSS - only the damaged nodes were invalidated, above.
                 continue;
@@ -3887,12 +3990,8 @@ fn pipeline_repaint_damaged(
         // go. Nothing shows the gap: the band covers every row scrolling can reach without a new
         // pass, and that pass paints whatever has no baked tile.
         clean_baked.extend(prev_by_pos.into_values().filter(|baked| {
-            let w = f64::from(baked.width) / raster_dpr;
-            let h = f64::from(baked.height) / raster_dpr;
-            !(baked.page_x < damage_rect.x + damage_rect.width
-                && baked.page_x + w > damage_rect.x
-                && baked.page_y < damage_rect.y + damage_rect.height
-                && baked.page_y + h > damage_rect.y)
+            let (x, y) = (tile_device_px(baked.page_x, scale), tile_device_px(baked.page_y, scale));
+            !damaged((x as i64, y as i64, baked.width, baked.height))
         }));
     } else {
         // Nothing localised to repaint - carry every previous tile forward, but re-emit in
@@ -3910,19 +4009,21 @@ fn pipeline_repaint_damaged(
             fragment_targets: Vec::new(),
             tile_list: Some(tile_list),
             tile_pixel_cache: prev_tile_cache,
+            scale,
         };
     }
 
     // Stage 5: paint ONLY dirty (hover-affected) tiles. `full_page_rect` and `layer_ids` were
     // computed above (shared with the carry-over ordering).
     let ts5 = timing_start!(gosub_shared::timing::Timing::PipelineHoverPainting);
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, scale);
     timing_stop!(ts5);
 
     // Stage 6 (hover): rasterize the dirty tiles with the active backend's rasterizer + strategy.
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            scale,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3930,9 +4031,14 @@ fn pipeline_repaint_damaged(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineHoverRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            scale,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3959,6 +4065,7 @@ fn pipeline_repaint_damaged(
         fragment_targets: Vec::new(),
         tile_list: Some(tile_list),
         tile_pixel_cache: new_tile_cache,
+        scale,
     }
 }
 
@@ -3977,10 +4084,12 @@ fn paint_dirty_tiles(
     layer_ids: &[LayerId],
     full_page_rect: PipelineRect,
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
+    scale: f64,
 ) {
     let paint_state = paint_state(layer_ids.len(), full_page_rect);
     let painter = Painter::new(tile_list.layer_list.clone(), rasterizer.and_then(|r| r.font_system()))
-        .with_shape_cache(Arc::clone(&tile_list.shape_cache));
+        .with_shape_cache(Arc::clone(&tile_list.shape_cache))
+        .with_scale(scale);
 
     let mut painted = Vec::new();
     for &layer_id in layer_ids {
@@ -4046,15 +4155,25 @@ fn order_baked_tiles_by_layer(
 /// Stage 7: composite visible tiles from the cache into `rl`.
 ///
 /// Selects tiles that intersect `(scroll_x, scroll_y, vp_w, vp_h)` and blits them at
-/// screen-relative positions. This is the only work done on every scroll tick.
-fn pipeline_composite(cache: &PipelineCache, scroll_x: f64, scroll_y: f64, vp_w: f64, vp_h: f64, rl: &mut RenderList) {
+/// screen-relative positions. This is the only work done on every scroll tick. The tiles were
+/// rasterized at `scale` device px per CSS px.
+fn pipeline_composite(
+    cache: &PipelineCache,
+    scroll_x: f64,
+    scroll_y: f64,
+    vp_w: f64,
+    vp_h: f64,
+    scale: f64,
+    rl: &mut RenderList,
+) {
     let ts7 = timing_start!(gosub_shared::timing::Timing::PipelineComposite);
 
     for tile in &cache.tiles {
         // Resolve the tile's position in viewport space (fixed tiles ignore scroll), then cull
         // against the viewport rect [0, vp].
         let (ex, ey) = anchored_tile_pos(tile.page_x, tile.page_y, scroll_x, scroll_y, tile.anchor);
-        if ex + tile.width as f64 <= 0.0 || ey + tile.height as f64 <= 0.0 || ex >= vp_w || ey >= vp_h {
+        let (w, h) = (f64::from(tile.width) / scale, f64::from(tile.height) / scale);
+        if ex + w <= 0.0 || ey + h <= 0.0 || ex >= vp_w || ey >= vp_h {
             continue;
         }
 
@@ -4167,6 +4286,7 @@ mod tests {
                 generation: ctx.remote_epoch.load(std::sync::atomic::Ordering::Acquire),
                 scroll: (0.0, scroll_y),
                 viewport_height,
+                scale: 1.0,
                 page_url: "https://site.test/".into(),
                 rx,
             });
@@ -4209,7 +4329,7 @@ mod tests {
                 width: 400,
                 height: 600,
             });
-            ctx.adopt_remote_page(tall());
+            ctx.adopt_remote_page(tall(), 1.0);
             ctx.tile_budget.note_rastered_window(
                 PipelineRect::new(0.0, 0.0, 400.0, 600.0),
                 PipelineDimension::new(400.0, 5000.0),
@@ -4230,7 +4350,7 @@ mod tests {
             let mut page = empty_page();
             page.summary.page_width = 1200.0;
             let mut ctx = answered(RemotePass::Hover, 0.0, empty_page());
-            ctx.adopt_remote_page(page);
+            ctx.adopt_remote_page(page, 1.0);
             assert_eq!(ctx.page_width(), 1200.0);
         }
 
@@ -4316,7 +4436,7 @@ mod tests {
             });
             let mut tall = empty_page();
             tall.summary.page_height = 5000.0;
-            ctx.adopt_remote_page(tall);
+            ctx.adopt_remote_page(tall, 1.0);
             ctx.scroll_y = scroll_y;
             // What the last pass rendered there.
             ctx.note_rastered_window();
@@ -4602,27 +4722,30 @@ mod tests {
         fn a_remote_page_brings_its_autofocus_and_nothing_else() {
             use crate::fork_server::protocol::Effect;
             let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
-            ctx.adopt_remote_page(crate::fork_server::client::RenderedPage {
-                summary: Default::default(),
-                tiles: Vec::new(),
-                hit_regions: Vec::new(),
-                evicted: Default::default(),
-                scripts: Vec::new(),
-                effects: vec![
-                    Effect::Navigate {
-                        url: "https://elsewhere.test/".into(),
-                        post: false,
-                        body: None,
-                        referrer_policy: None,
-                    },
-                    Effect::Focus {
-                        focused: true,
-                        editable: true,
-                        bounds: None,
-                    },
-                    Effect::PasteRequested,
-                ],
-            });
+            ctx.adopt_remote_page(
+                crate::fork_server::client::RenderedPage {
+                    summary: Default::default(),
+                    tiles: Vec::new(),
+                    hit_regions: Vec::new(),
+                    evicted: Default::default(),
+                    scripts: Vec::new(),
+                    effects: vec![
+                        Effect::Navigate {
+                            url: "https://elsewhere.test/".into(),
+                            post: false,
+                            body: None,
+                            referrer_policy: None,
+                        },
+                        Effect::Focus {
+                            focused: true,
+                            editable: true,
+                            bounds: None,
+                        },
+                        Effect::PasteRequested,
+                    ],
+                },
+                1.0,
+            );
             let effects = ctx.take_remote_effects();
             assert!(
                 matches!(effects.as_slice(), [(_, Effect::Focus { focused: true, .. })]),
@@ -4641,17 +4764,20 @@ mod tests {
                 let doc = ctx.document.as_ref().expect("document");
                 crate::html::collect_fragment_targets(layer_list, doc)
             };
-            ctx.adopt_remote_page(crate::fork_server::client::RenderedPage {
-                summary: crate::fork_server::protocol::PageSummary {
-                    fragment_targets: targets,
-                    ..Default::default()
+            ctx.adopt_remote_page(
+                crate::fork_server::client::RenderedPage {
+                    summary: crate::fork_server::protocol::PageSummary {
+                        fragment_targets: targets,
+                        ..Default::default()
+                    },
+                    tiles: Vec::new(),
+                    hit_regions: Vec::new(),
+                    evicted: Default::default(),
+                    effects: Vec::new(),
+                    scripts: Vec::new(),
                 },
-                tiles: Vec::new(),
-                hit_regions: Vec::new(),
-                evicted: Default::default(),
-                effects: Vec::new(),
-                scripts: Vec::new(),
-            });
+                1.0,
+            );
             assert!(ctx.active_layer_list().is_none(), "a remote page keeps no layout");
 
             let y = ctx.fragment_target_y("section-2").expect("id target");
@@ -4688,17 +4814,20 @@ mod tests {
                 editable: false,
                 link_referrer_policy: None,
             };
-            ctx.adopt_remote_page(crate::fork_server::client::RenderedPage {
-                summary: Default::default(),
-                tiles: Vec::new(),
-                hit_regions: vec![
-                    region(0.0, HitCursor::Pointer, Some("https://example.test/")),
-                    region(100.0, HitCursor::Text, None),
-                ],
-                evicted: Default::default(),
-                effects: Vec::new(),
-                scripts: Vec::new(),
-            });
+            ctx.adopt_remote_page(
+                crate::fork_server::client::RenderedPage {
+                    summary: Default::default(),
+                    tiles: Vec::new(),
+                    hit_regions: vec![
+                        region(0.0, HitCursor::Pointer, Some("https://example.test/")),
+                        region(100.0, HitCursor::Text, None),
+                    ],
+                    evicted: Default::default(),
+                    effects: Vec::new(),
+                    scripts: Vec::new(),
+                },
+                1.0,
+            );
             assert!(ctx.document.is_none(), "a remote page keeps no document");
 
             ctx.update_hover(50.0, 50.0);
@@ -5287,7 +5416,8 @@ mod tests {
             assert!((height - 0.4).abs() < 1e-3, "{height}");
         }
 
-        /// What a render in a renderer process carries is the tab's override, and none without.
+        /// What a render in a renderer process carries is the ratio the page sees: the tab's
+        /// override, and without one the tab's display scale.
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         #[test]
         fn a_remote_render_carries_the_tabs_ratio() {
@@ -5299,10 +5429,296 @@ mod tests {
                     .device_pixel_ratio,
                 Some(2.5)
             );
+            let plain = context_on(PAGE, None);
             assert_eq!(
-                context_on(PAGE, None).tab_resources().media_prefs().device_pixel_ratio,
-                None
+                plain.tab_resources().media_prefs().device_pixel_ratio,
+                Some(plain.media_environment().device_pixel_ratio)
             );
+        }
+    }
+
+    /// A tab draws at its own scale, which need not be a whole number, and the page sees it as
+    /// its device pixel ratio.
+    mod raster_scale {
+        use super::super::*;
+        use crate::engine::settings_store;
+        use crate::html::DefaultRenderConfig;
+        use gosub_css3::system::Css3System;
+        use gosub_render_pipeline::common::texture::TextureId;
+        use gosub_render_pipeline::common::texture_store::TextureStore;
+        use gosub_render_pipeline::render::backend::{tile_device_rect, PixelFormat};
+        use gosub_render_pipeline::tiler::Tile;
+
+        /// Sizes each tile as the CPU rasterizers do at the scale it is given, and keeps the scale.
+        pub(super) struct Recorder {
+            pub(super) scales: Arc<parking_lot::Mutex<Vec<f64>>>,
+        }
+
+        impl Rasterable for Recorder {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                scale: f64,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
+                self.scales.lock().push(scale);
+                let r = tile.rect;
+                let (_, _, w, h) = tile_device_rect(r.x, r.y, r.width, r.height, scale);
+                let (w, h) = (w as usize, h as usize);
+                Some(store.add(w, h, vec![0xFF; w * h * 4], PixelFormat::PreMulArgb32))
+            }
+        }
+
+        /// One block per query, 0px tall unless it holds.
+        const PAGE: &str = r#"<html><head><style>
+                body { margin: 0 } div { display: block; height: 0 }
+                @media (resolution: 1.5dppx) { #one-and-a-half { height: 10px } }
+                @media (min-resolution: 3dppx) { #three { height: 20px } }
+                #page { height: 600px; background: #ddd }
+            </style></head><body><div id="one-and-a-half"></div><div id="three"></div><div id="page"></div></body></html>"#;
+
+        /// A context on `PAGE` drawn at `scale`, set before the document as a host does when it
+        /// opens a zoomed tab.
+        fn context_at(scale: f64) -> (BrowsingContext<DefaultRenderConfig>, Arc<parking_lot::Mutex<Vec<f64>>>) {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            let scales = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            ctx.set_rasterizer(
+                Box::new(Recorder {
+                    scales: Arc::clone(&scales),
+                }),
+                RasterStrategy::ParallelCached,
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            });
+            ctx.set_display_scale(scale);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PAGE);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            (ctx, scales)
+        }
+
+        /// Device px wide of each tile in the first row.
+        fn first_row_widths(ctx: &BrowsingContext<DefaultRenderConfig>) -> Vec<u32> {
+            let cache = ctx.pipeline_cache.as_ref().expect("rendered");
+            let mut row: Vec<_> = cache.tiles.iter().filter(|t| t.page_y == 0.0).collect();
+            row.sort_by(|a, b| a.page_x.total_cmp(&b.page_x));
+            row.iter().map(|t| t.width).collect()
+        }
+
+        #[test]
+        fn tiles_are_rasterized_at_the_tabs_scale() {
+            let (ctx, scales) = context_at(1.5);
+            assert!(!scales.lock().is_empty());
+            assert!(scales.lock().iter().all(|&s| s == 1.5), "{:?}", scales.lock());
+            // 400 CSS px wide: two tiles of 256 CSS px, 384 device px each.
+            assert_eq!(first_row_widths(&ctx), [384, 384]);
+            let Some(ExternalHandle::TileCache { scale, .. }) = ctx.tile_cache_handle() else {
+                panic!("a tile cache handle");
+            };
+            assert_eq!(scale, 1.5);
+        }
+
+        #[test]
+        fn two_tabs_draw_at_their_own_scales() {
+            let (one, _) = context_at(1.1);
+            let (two, _) = context_at(2.0);
+            // At 1.1 the tiles' device edges are 0, 282 and 563.
+            assert_eq!(first_row_widths(&one), [282, 281]);
+            assert_eq!(first_row_widths(&two), [512, 512]);
+        }
+
+        /// A new scale makes every cached tile the wrong size: none is handed out again, and the
+        /// next pass draws at the new one. The page's ratio is overridden, so no restyle drops
+        /// them instead.
+        #[test]
+        fn a_new_scale_drops_the_tiles_drawn_at_the_old_one() {
+            let (mut ctx, scales) = context_at(1.5);
+            ctx.set_device_pixel_ratio(Some(2.5));
+            ctx.rebuild_pipeline_cache_if_needed();
+            ctx.set_scroll(0.0, 10.0);
+            ctx.set_display_scale(2.25);
+            assert!(ctx.take_scroll_handle().is_none());
+            assert!(ctx.tile_cache_handle().is_none());
+            scales.lock().clear();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(scales.lock().iter().all(|&s| s == 2.25), "{:?}", scales.lock());
+            assert_eq!(first_row_widths(&ctx), [576, 576]);
+        }
+
+        /// A tab drawn at the default before its host sent a scale drops those tiles when the
+        /// first one comes. (Other tests set the default to 1 or 2 for a moment; 3 is neither.)
+        /// The page's ratio is overridden, so no restyle drops them instead.
+        #[test]
+        fn the_first_scale_drops_the_tiles_drawn_at_the_default() {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            let scales = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            ctx.set_rasterizer(
+                Box::new(Recorder {
+                    scales: Arc::clone(&scales),
+                }),
+                RasterStrategy::ParallelCached,
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+            });
+            ctx.set_device_pixel_ratio(Some(2.5));
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(PAGE);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert!(ctx.tile_cache_handle().is_some());
+
+            ctx.set_display_scale(3.0);
+            assert!(ctx.tile_cache_handle().is_none());
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(first_row_widths(&ctx), [768, 768]);
+        }
+
+        #[test]
+        fn the_page_sees_the_scale_as_its_device_pixel_ratio() {
+            let (ctx, _) = context_at(1.5);
+            assert_eq!(ctx.media_environment().device_pixel_ratio, 1.5);
+            assert_eq!(ctx.page_height(), 10.0 + 600.0);
+
+            // Zoomed on: the page is styled again for the new ratio.
+            let (mut ctx, _) = context_at(1.0);
+            assert_eq!(ctx.page_height(), 600.0);
+            ctx.set_display_scale(3.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 20.0 + 600.0);
+        }
+
+        /// A tab drawn at 1.5 makes zoom tiles only past 1.5, and draws them at the zoom.
+        #[test]
+        fn zoom_tiles_start_above_the_tabs_scale() {
+            let (mut ctx, scales) = context_at(1.5);
+            let view = |scale| CompositeView {
+                scroll: (0.0, 0.0),
+                origin: (0.0, 0.0),
+                size: (200.0, 150.0),
+                scale,
+            };
+            scales.lock().clear();
+            assert!(
+                !ctx.update_zoom_tiles(&view(1.5), true),
+                "the page tiles are drawn at 1.5"
+            );
+            assert!(scales.lock().is_empty());
+            assert!(ctx.update_zoom_tiles(&view(2.25), true), "zoom tiles at 2.25");
+            let drawn = scales.lock().clone();
+            assert!(!drawn.is_empty() && drawn.iter().all(|s| *s == 2.25), "{drawn:?}");
+        }
+
+        /// Sizes each tile as [`Recorder`] does, and keeps the page x of each tile in the first
+        /// row.
+        struct RowRecorder {
+            xs: Arc<parking_lot::Mutex<Vec<f64>>>,
+        }
+
+        impl Rasterable for RowRecorder {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                scale: f64,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
+                let r = tile.rect;
+                if r.y == 0.0 {
+                    self.xs.lock().push(r.x);
+                }
+                let (_, _, w, h) = tile_device_rect(r.x, r.y, r.width, r.height, scale);
+                let (w, h) = (w as usize, h as usize);
+                Some(store.add(w, h, vec![0xFF; w * h * 4], PixelFormat::PreMulArgb32))
+            }
+        }
+
+        /// At 1.1 the tile at page x 512 starts at device px 563, CSS 511.82. A link 511.9 px wide
+        /// paints into that column, so hovering it repaints that tile too; at 1 its edge is exact
+        /// and the tile is left alone.
+        #[test]
+        fn a_hover_repaints_the_tile_whose_first_column_it_reaches() {
+            let repainted = |scale: f64| {
+                let mut ctx: BrowsingContext<DefaultRenderConfig> =
+                    BrowsingContext::new(settings_store::default_config());
+                let xs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                ctx.set_rasterizer(
+                    Box::new(RowRecorder { xs: Arc::clone(&xs) }),
+                    RasterStrategy::Sequential,
+                );
+                ctx.set_viewport(Viewport {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 300,
+                });
+                ctx.set_display_scale(scale);
+                let html = r#"<html><head><style>
+                        a:hover { background: red }
+                    </style></head><body style="margin:0">
+                    <a href="https://example.com" style="display:block;width:511.9px;height:100px">hover</a>
+                    </body></html>"#;
+                let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+                doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+                ctx.set_document(Arc::new(doc), None);
+                ctx.rebuild_pipeline_cache_if_needed();
+                xs.lock().clear();
+                let _ = ctx.update_hover(50.0, 50.0);
+                ctx.rebuild_pipeline_cache_if_needed();
+                let mut xs = xs.lock().clone();
+                xs.sort_by(f64::total_cmp);
+                xs.dedup();
+                xs
+            };
+            assert_eq!(repainted(1.1), vec![0.0, 256.0, 512.0]);
+            assert_eq!(repainted(1.0), vec![0.0, 256.0]);
+        }
+
+        /// What a renderer process is sent for this tab carries the scale it draws at.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        #[test]
+        fn a_renderer_draws_at_the_tabs_scale() {
+            use crate::fork_server::client::RenderResources as _;
+            let (ctx, _) = context_at(1.5);
+            assert_eq!(ctx.tab_resources().raster_scale(), 1.5);
+        }
+
+        /// A tab shown at 6 has its tiles drawn at 4, the most they are drawn at, and its page
+        /// sees 6 in a renderer process as in this one.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        #[test]
+        fn a_renderer_shows_the_page_the_ratio_it_is_shown_at() {
+            use crate::fork_server::client::RenderResources as _;
+            let (ctx, _) = context_at(6.0);
+            let resources = ctx.tab_resources();
+            assert_eq!(resources.raster_scale(), 4.0);
+            assert_eq!(resources.prefs.device_pixel_ratio, Some(6.0));
+            assert_eq!(ctx.media_environment().device_pixel_ratio, 6.0);
+        }
+
+        #[test]
+        fn a_ratio_override_wins_over_the_scale() {
+            let (mut ctx, scales) = context_at(1.5);
+            ctx.set_device_pixel_ratio(Some(3.0));
+            scales.lock().clear();
+            ctx.rebuild_pipeline_cache_if_needed();
+            assert_eq!(ctx.page_height(), 20.0 + 600.0);
+            assert!(
+                scales.lock().iter().all(|&s| s == 1.5),
+                "still drawn at the tab's scale"
+            );
+            // A new scale under an override changes nothing the page sees.
+            ctx.set_display_scale(2.0);
+            assert_eq!(ctx.media_environment().device_pixel_ratio, 3.0);
         }
     }
 
@@ -5618,10 +6034,7 @@ mod tests {
                 dark: Arc<parking_lot::Mutex<Vec<bool>>>,
             }
             impl Rasterable for SchemeRecorder {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
-                    self.rasterize_at(tile, 1.0, store, media)
-                }
-                fn rasterize_at(
+                fn rasterize(
                     &self,
                     tile: &Tile,
                     scale: f64,
@@ -5654,7 +6067,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(SCHEME_PAGE);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.set_display_scale(1.0);
             ctx.rebuild_pipeline_cache_if_needed();
 
             // Another tab draws light on this thread meanwhile.
@@ -5706,7 +6119,13 @@ mod tests {
             assert_eq!(prefs.color_scheme, ColorScheme::Dark);
             assert_eq!(prefs.forced_colors, ForcedColors::Active);
             let plain = context(settings_store::default_config(), MediaOverrides::default());
-            assert_eq!(plain.tab_resources().media_prefs(), MediaPrefs::default());
+            assert_eq!(
+                plain.tab_resources().media_prefs(),
+                MediaPrefs {
+                    device_pixel_ratio: Some(plain.media_environment().device_pixel_ratio),
+                    ..MediaPrefs::default()
+                }
+            );
         }
 
         /// A change of overrides restyles even where no `@media` condition flips: `light-dark()`
@@ -5770,6 +6189,81 @@ mod tests {
             ctx.set_document(Arc::new(doc), None);
             ctx.rebuild_pipeline_cache_if_needed();
             ctx
+        }
+
+        /// A page laid out at 980px on a 3x phone 360px wide is shown at 360/980 of its size: its
+        /// tiles are drawn at that times 3, the pixels the screen shows. The page still sees the
+        /// screen's ratio, 3.
+        #[test]
+        fn a_page_fitted_to_the_screen_is_drawn_at_the_pixels_it_is_shown_at() {
+            let mut ctx = context(true, PHONE, "");
+            ctx.set_display_scale(3.0);
+            let fit = 360.0 / 980.0;
+            assert!((ctx.raster_scale() - 3.0 * fit).abs() < 1e-9, "{}", ctx.raster_scale());
+            assert_eq!(ctx.media_environment().device_pixel_ratio, 3.0);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let Some(ExternalHandle::TileCache { scale, .. }) = ctx.tile_cache_handle() else {
+                panic!("a tile cache handle");
+            };
+            assert!((scale - 3.0 * fit).abs() < 1e-9, "{scale}");
+
+            // A 3x screen at 200% is 6 device px per CSS px, more than tiles are drawn at, but
+            // fitted it is 6 * 360/980: in range, and drawn at that. The page sees 6.
+            let mut ctx = context(true, PHONE, "");
+            ctx.set_display_scale(6.0);
+            assert!((ctx.raster_scale() - 6.0 * fit).abs() < 1e-9, "{}", ctx.raster_scale());
+            assert_eq!(ctx.media_environment().device_pixel_ratio, 6.0);
+
+            // Unfitted, the tiles are drawn at the display scale.
+            let mut ctx = context(false, PHONE, "");
+            ctx.set_display_scale(3.0);
+            assert_eq!(ctx.raster_scale(), 3.0);
+        }
+
+        /// A screen of the same shape twice the size keeps the 980px layout, and shows it at
+        /// twice the scale: the tiles drawn at the old one go, though nothing on a page without
+        /// `device-width` queries asks for a restyle.
+        #[test]
+        fn a_page_fitted_to_a_larger_screen_is_drawn_again_at_its_new_scale() {
+            let config = settings_store::default_config();
+            config
+                .set_transient("useragent.viewport.mobile", gosub_config::settings::Setting::Bool(true))
+                .expect("the setting is known");
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(config);
+            ctx.set_rasterizer(
+                Box::new(super::raster_scale::Recorder {
+                    scales: Default::default(),
+                }),
+                RasterStrategy::Sequential,
+            );
+            ctx.set_viewport(PHONE);
+            ctx.set_display_scale(3.0);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(
+                r#"<html><body style="margin:0"><div style="height:10px"></div></body></html>"#,
+            );
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let first_width = |ctx: &BrowsingContext<DefaultRenderConfig>| {
+                let Some(ExternalHandle::TileCache { tiles, .. }) = ctx.tile_cache_handle() else {
+                    panic!("a tile cache handle");
+                };
+                tiles
+                    .iter()
+                    .find(|t| t.page_x == 0.0 && t.page_y == 0.0)
+                    .map(|t| t.width)
+            };
+            let before = first_width(&ctx);
+            ctx.set_viewport(Viewport {
+                width: 720,
+                height: 1560,
+                ..PHONE
+            });
+            assert_eq!(ctx.viewport().width, 980);
+            ctx.rebuild_pipeline_cache_if_needed();
+            let after = first_width(&ctx);
+            // 256 CSS px at 3 * 360/980, then at 6 * 360/980.
+            assert_eq!((before, after), (Some(282), Some(564)));
         }
 
         #[test]
@@ -6038,7 +6532,13 @@ mod tests {
                 calls: Arc<AtomicUsize>,
             }
             impl Rasterable for CountingRasterizer {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    _scale: f64,
+                    store: &mut TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<TextureId> {
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
                     Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
@@ -6115,6 +6615,59 @@ mod tests {
             );
         }
 
+        /// GPU tiles are placed at the size they were cut at, even once `renderer.tile.size` has
+        /// changed and they have not been cut again yet.
+        #[test]
+        fn gpu_tiles_are_placed_at_the_size_they_were_cut_at() {
+            use gosub_render_pipeline::common::texture::{GpuTile, TextureId};
+            use gosub_render_pipeline::common::texture_store::TextureStore;
+            use gosub_render_pipeline::render::backend::PixelFormat;
+            use gosub_render_pipeline::tiler::Tile;
+
+            struct Gpu;
+            impl Rasterable for Gpu {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    scale: f64,
+                    store: &mut TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<TextureId> {
+                    let px = |v: f64| (v * scale).round() as usize;
+                    let gpu = GpuTile::untracked(1);
+                    Some(store.add_gpu(px(tile.rect.width), px(tile.rect.height), gpu, PixelFormat::Rgba8))
+                }
+            }
+
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            ctx.set_rasterizer(Box::new(Gpu), RasterStrategy::Sequential);
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 512,
+                height: 512,
+            });
+            ctx.set_display_scale(1.5);
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(
+                r#"<html><body style="margin:0"><div style="height:2000px;background:#eee"></div></body></html>"#,
+            );
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.rebuild_pipeline_cache_if_needed();
+
+            ctx.config_store
+                .set("renderer.tile.size", gosub_config::settings::Setting::UInt(512))
+                .expect("tile size");
+            let view = CompositeView::unzoomed((768, 768), (0.0, 0.0), 1.5);
+            let placed = ctx.placed_gpu_tiles(&view);
+            assert!(!placed.is_empty());
+            assert!(
+                placed.iter().all(|t| t.width == 256.0 && t.height == 256.0),
+                "{:?}",
+                placed.iter().map(|t| (t.width, t.height)).collect::<Vec<_>>()
+            );
+        }
+
         /// Zoomed in past the scale its tiles were rasterized at, the page on screen is drawn again
         /// at the zoom, once it holds still: until then the tiles there are stay up, stretched.
         #[test]
@@ -6129,10 +6682,7 @@ mod tests {
                 scales: Arc<parking_lot::Mutex<Vec<f64>>>,
             }
             impl Rasterable for ScaleRecorder {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
-                    self.rasterize_at(tile, 1.0, store, media)
-                }
-                fn rasterize_at(
+                fn rasterize(
                     &self,
                     tile: &Tile,
                     scale: f64,
@@ -6169,7 +6719,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.set_display_scale(1.0);
             ctx.rebuild_pipeline_cache_if_needed();
             scales.lock().clear();
 
@@ -6268,10 +6818,7 @@ mod tests {
                 next: AtomicU64,
             }
             impl Rasterable for FailsToZoom {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
-                    self.rasterize_at(tile, 1.0, store, media)
-                }
-                fn rasterize_at(
+                fn rasterize(
                     &self,
                     tile: &Tile,
                     scale: f64,
@@ -6309,7 +6856,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.set_display_scale(1.0);
             ctx.rebuild_pipeline_cache_if_needed();
 
             let zoomed = CompositeView {
@@ -6349,10 +6896,7 @@ mod tests {
                 zoomed: Arc<parking_lot::Mutex<Vec<(f64, usize)>>>,
             }
             impl Rasterable for ElementRecorder {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
-                    self.rasterize_at(tile, 1.0, store, media)
-                }
-                fn rasterize_at(
+                fn rasterize(
                     &self,
                     tile: &Tile,
                     scale: f64,
@@ -6392,7 +6936,7 @@ mod tests {
             let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
             doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
             ctx.set_document(Arc::new(doc), None);
-            ctx.invalidate_raster_if_dpr_changed(1);
+            ctx.set_display_scale(1.0);
             // The window is 110..710, so the grid ends at 768, above the red box.
             ctx.set_scroll(0.0, 310.0);
             ctx.rebuild_pipeline_cache_if_needed();
@@ -6555,7 +7099,13 @@ mod tests {
         }
 
         impl Rasterable for SolidRasterizer {
-            fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                _scale: f64,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
                 Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
@@ -6710,7 +7260,7 @@ mod tests {
         #[test]
         fn a_scroll_that_lands_on_a_new_device_pixel_is_kept() {
             let (mut ctx, _) = tall_page_context(128);
-            ctx.invalidate_raster_if_dpr_changed(3);
+            ctx.set_display_scale(3.0);
             // At 3x, 0.4 CSS px renders at device pixel 1 (1.2) and 0.5 at 2 (1.5): a tenth of a
             // CSS pixel, but the page moves.
             ctx.set_scroll(0.0, 0.4);
@@ -6740,7 +7290,7 @@ mod tests {
                 "extending the raster window must not force a re-layout"
             );
             assert!(
-                ctx.take_scroll_handle(1).is_none(),
+                ctx.take_scroll_handle().is_none(),
                 "the composite-only path must not serve a frame with unbaked tiles"
             );
 
@@ -6930,7 +7480,13 @@ mod tests {
         struct DoubleDensityRasterizer;
 
         impl Rasterable for DoubleDensityRasterizer {
-            fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                _scale: f64,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
                 let (w, h) = (tile.rect.width as usize * 2, tile.rect.height as usize * 2);
                 Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
             }
@@ -6943,7 +7499,7 @@ mod tests {
         fn a_repaint_at_dpr_2_keeps_the_baked_tiles_next_to_the_damage() {
             let (mut ctx, _calls) = tall_page_context(128);
             ctx.set_rasterizer(Box::new(DoubleDensityRasterizer), RasterStrategy::ParallelCached);
-            ctx.invalidate_raster_if_dpr_changed(2);
+            ctx.set_display_scale(2.0);
             ctx.rebuild_pipeline_cache_if_needed();
             ctx.set_scroll(0.0, 5000.0);
             ctx.rebuild_pipeline_cache_if_needed();

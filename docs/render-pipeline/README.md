@@ -119,10 +119,10 @@ context.set_scroll(x, y);        // scroll only — stage 7, no rasterization
 context.rebuild_render_list_if_needed();
 
 // Zero-copy scroll handle (Cairo fast path): Some only when scroll_dirty && !render_dirty.
-context.take_scroll_handle(dpr) -> Option<ExternalHandle::TileCache>
+context.take_scroll_handle() -> Option<ExternalHandle::TileCache>
 
 // Tile cache handle (Skia path): always returns Some if cache is populated.
-context.tile_cache_handle(dpr)  -> Option<ExternalHandle::TileCache>
+context.tile_cache_handle()  -> Option<ExternalHandle::TileCache>
 ```
 
 ### tick_draw fast-path order
@@ -130,8 +130,8 @@ context.tile_cache_handle(dpr)  -> Option<ExternalHandle::TileCache>
 `tick_draw()` in the tab worker applies these optimisations in order:
 
 1. **TileCache path** (backends whose `raster_strategy()` is not `None` and that don't render to a GPU texture — Cairo and Skia): one unified block.
-   - Scroll-only: `take_scroll_handle(dpr)` → submit `TileCache`, return. Stages 1–6 skipped entirely.
-   - Full render: `rebuild_pipeline_cache_if_needed()` (stages 1–6, no display list) → `tile_cache_handle(dpr)` → submit `TileCache`, return. `RenderBackend::render()` is never called.
+   - Scroll-only: `take_scroll_handle()` → submit `TileCache`, return. Stages 1–6 skipped entirely.
+   - Full render: `rebuild_pipeline_cache_if_needed()` (stages 1–6, no display list) → `tile_cache_handle()` → submit `TileCache`, return. `RenderBackend::render()` is never called.
 2. **Default path** (Vello, Null): rebuild render list → `render_backend.render()` → `external_handle()` → submit frame. GPU backends with `renders_to_gpu_texture()` render from the paint scene here (see [gpu-render-flow.md](gpu-render-flow.md)).
 
 ## Feature flags
@@ -155,5 +155,5 @@ system, not a feature flag.
 | Default tile size | 256 × 256 px | `context.rs` | Grid unit for stage 4 |
 | `DEFAULT_FONT_SIZE` | 16.0 px | `layouter/taffy.rs` | Fallback when CSS font-size absent |
 | `DEFAULT_FONT_FAMILY` | `"sans-serif"` | `layouter/taffy.rs` | Fallback font family |
-| `DEVICE_PIXEL_RATIO` | `AtomicU32`, default 1 | `gosub_interface/src/render/viewport.rs` | Set by the display thread; scales Cairo/Skia tile surfaces |
+| `DEVICE_PIXEL_RATIO` | `AtomicU32`, default 1 | `gosub_interface/src/render/viewport.rs` | Set by the display thread; the raster scale of a tab that has no `SetDisplayScale` |
 | Invisible tags | `head style script meta link title` | `rendertree_builder/tree.rs` | Pruned from render tree before stage 1 |

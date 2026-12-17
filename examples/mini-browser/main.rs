@@ -385,7 +385,7 @@ impl BrowserApp {
             if let Some(tab) = self.tabs.get_mut(active) {
                 if let Some(ExternalHandle::TileCache {
                     tiles,
-                    dpr: tile_dpr,
+                    scale: tile_scale,
                     page_height,
                     scroll_x,
                     scroll_y,
@@ -395,7 +395,7 @@ impl BrowserApp {
                     tab.page_height = page_height;
                     composite_tiles(
                         &tiles,
-                        tile_dpr,
+                        tile_scale,
                         (scroll_x, scroll_y),
                         &mut TileTarget {
                             buf: &mut buf[..],

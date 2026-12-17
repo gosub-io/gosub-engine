@@ -88,6 +88,11 @@ pub trait RenderResources {
     fn media_prefs(&self) -> MediaPrefs {
         MediaPrefs::default()
     }
+    /// Device px per CSS px the tab the render is for is drawn at. The
+    /// default is the process-wide one.
+    fn raster_scale(&self) -> f64 {
+        gosub_render_pipeline::render::default_raster_scale()
+    }
 }
 
 impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources for T {
@@ -103,6 +108,8 @@ pub struct TabResources {
     /// The tab's media environment, taken on the tab's thread when the
     /// resources were.
     pub prefs: MediaPrefs,
+    /// The scale the tab is drawn at, taken with `prefs`.
+    pub raster_scale: f64,
 }
 
 impl RenderResources for TabResources {
@@ -117,6 +124,10 @@ impl RenderResources for TabResources {
 
     fn media_prefs(&self) -> MediaPrefs {
         self.prefs
+    }
+
+    fn raster_scale(&self) -> f64 {
+        self.raster_scale
     }
 }
 
@@ -1196,7 +1207,7 @@ impl ForkServer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr: loader.raster_scale(),
             media: loader.media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,
@@ -1525,7 +1536,7 @@ impl ResidentRenderer {
             document,
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr: loader.raster_scale(),
             media: loader.media_prefs(),
             scroll_x,
             scroll_y,
@@ -1617,7 +1628,7 @@ impl ResidentRenderer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr: loader.raster_scale(),
             media: loader.media_prefs(),
             scroll_x,
             scroll_y,
@@ -1872,6 +1883,58 @@ mod tests {
         assert!(renderer.is_dead());
         drop(renderer);
         far.join().expect("the far end");
+    }
+
+    /// The scale the tab is drawn at goes to the renderer with every page it lays out: a
+    /// navigation and a resize each carry it, fractional too.
+    #[test]
+    fn a_renderer_is_told_the_tabs_scale() {
+        struct Scaled;
+        impl RenderResources for Scaled {
+            fn load(&self, _: &url::Url, _: ResourceKind) -> Result<LoadedResource, LoadError> {
+                Err(LoadError::Pending)
+            }
+            fn raster_scale(&self) -> f64 {
+                1.5
+            }
+        }
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().expect("link pair");
+        let mut renderer = ResidentRenderer::around_link_for_test(Endpoint::from_channel(ours).expect("endpoint"));
+        let far = std::thread::spawn(move || {
+            let mut link = Endpoint::from_channel(theirs).expect("endpoint");
+            let mut sent = Vec::new();
+            for _ in 0..2 {
+                let Ok(message) = link.recv::<ToRenderer>() else {
+                    break;
+                };
+                sent.push(match message {
+                    ToRenderer::Navigate { dpr, .. } | ToRenderer::Resize { dpr, .. } => Some(dpr),
+                    _ => None,
+                });
+                if link.send(&rendered()).is_err() {
+                    break;
+                }
+            }
+            sent
+        });
+        let memory = TileMemory::default();
+        renderer
+            .navigate(
+                "<p>x</p>",
+                "https://site.test/",
+                "tab",
+                (800.0, 600.0),
+                (0.0, 0.0),
+                &Scaled,
+                &memory,
+                None,
+            )
+            .expect("navigated");
+        renderer
+            .resize("tab", (400.0, 300.0), (0.0, 0.0), &Scaled, &memory)
+            .expect("resized");
+        drop(renderer);
+        assert_eq!(far.join().expect("the far end"), [Some(1.5), Some(1.5)]);
     }
 
     /// A script the link cannot carry is refused before it is sent.

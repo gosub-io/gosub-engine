@@ -6942,6 +6942,125 @@ mod tests {
         }
     }
 
+    /// A backend that renders one scene into a GPU texture, as Vello does on a desktop, without
+    /// a GPU: it keeps the size of each surface it made and the scale each render was asked for.
+    struct SceneBackend {
+        inner: NullBackend,
+        surfaces: Arc<parking_lot::Mutex<Vec<(u32, u32)>>>,
+        scales: Arc<parking_lot::Mutex<Vec<Option<f64>>>>,
+    }
+
+    impl gosub_render_pipeline::render::backend::RenderBackend for SceneBackend {
+        fn name(&self) -> &'static str {
+            "scene"
+        }
+        fn create_surface(
+            &self,
+            size: gosub_render_pipeline::render::backend::SurfaceSize,
+            present: gosub_render_pipeline::render::backend::PresentMode,
+        ) -> anyhow::Result<Box<dyn gosub_render_pipeline::render::backend::ErasedSurface + Send>> {
+            self.surfaces.lock().push((size.width, size.height));
+            self.inner.create_surface(size, present)
+        }
+        fn render(
+            &self,
+            ctx: &mut dyn gosub_render_pipeline::render::render_context::RenderContext,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<()> {
+            self.scales.lock().push(ctx.raster_scale());
+            self.inner.render(ctx, surface)
+        }
+        fn snapshot(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+            max_dim: u32,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::RgbaImage> {
+            self.inner.snapshot(surface, max_dim)
+        }
+        fn external_handle(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::ExternalHandle> {
+            self.inner.external_handle(surface)
+        }
+        fn renders_to_gpu_texture(&self) -> bool {
+            true
+        }
+    }
+
+    /// A tab shown at 150% renders its scene at 1.5: a texture of 1.5 times the viewport, and a
+    /// scene drawn at that scale, not at the display's whole ratio.
+    #[tokio::test]
+    async fn a_scene_is_rendered_at_the_display_scale() {
+        use crate::events::TabCommand;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><body><p>zoomed</p></body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let surfaces = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let scales = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let backend = SceneBackend {
+            inner: NullBackend::new(),
+            surfaces: surfaces.clone(),
+            scales: scales.clone(),
+        };
+        let settings = EngineConfig::builder().max_zones(1).build().unwrap();
+        let mut engine: GosubEngine<crate::html::DefaultRenderConfig<SceneBackend>> = GosubEngine::new(
+            Some(settings),
+            Arc::new(backend),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::SetDisplayScale { scale: 1.5 })
+            .await
+            .expect("display scale");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+
+        let rendered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if surfaces.lock().contains(&(600, 450)) && scales.lock().contains(&Some(1.5)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            rendered.is_ok(),
+            "surfaces {:?}, scales {:?}",
+            surfaces.lock(),
+            scales.lock()
+        );
+    }
+
     /// A pinch on a phone zooms about the fingers: the tab reports the visual viewport that
     /// gives, and composites that part of the page, larger.
     #[tokio::test]

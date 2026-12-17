@@ -698,7 +698,7 @@ fn render_under_lockdown<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,
@@ -1121,6 +1121,49 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                     None => {}
                 }
 
+                // Zooming a page a resident renderer retains: the renderer lays it out again at
+                // the new scale, as for a resize, and the page is not built again (its scripts
+                // would run again and what was typed would be gone). Tiles come back drawn at it.
+                // Without a rasterizer the frames carry no tiles; the scale they are stamped with
+                // and the passes that ran still say what happened.
+                if matches!(F::confinement(), Confinement::Full) {
+                    let mut telemetry = gosub_engine::telemetry::subscribe();
+                    let _ = tab.send(TabCommand::SetDisplayScale { scale: 1.5 }).await;
+                    let zoom_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let zoomed = loop {
+                        if tokio::time::Instant::now() >= zoom_deadline {
+                            break None;
+                        }
+                        match compositor.frame_for(tab.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, scale, .. })
+                                if scale == 1.5
+                                    && (!cfg!(feature = "cairo-tiles")
+                                        || tiles.first().is_some_and(|t| t.width == 384)) =>
+                            {
+                                break Some(tiles.len());
+                            }
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    };
+                    let Some(count) = zoomed else {
+                        eprintln!("no frame drawn at 1.5 arrived after zooming a remote page");
+                        return 1;
+                    };
+                    let mut kinds = Vec::new();
+                    while let Ok(event) = telemetry.try_recv() {
+                        kinds.push(event.kind.clone());
+                    }
+                    if kinds.iter().any(|k| k == "remote.navigate") {
+                        eprintln!("zooming built the page again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    if !kinds.iter().any(|k| k == "remote.resize") {
+                        eprintln!("zooming did not lay the page out again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    println!("zoomed to 1.5 through a remote resize: {count} tiles");
+                }
+
                 engine.close_zone(zone).await;
             }
 
@@ -1379,7 +1422,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                         width: vw,
                         height: vh,
                     };
-                    composite_tiles(&cached, 1, (0.0, 0.0), &mut target);
+                    composite_tiles(&cached, 1.0, (0.0, 0.0), &mut target);
                     let presented = frame.iter().filter(|&&px| px != BACKGROUND).count();
                     if presented == 0 {
                         eprintln!("compositing the mapped tiles painted nothing over the background");
@@ -1706,7 +1749,7 @@ fn render_file_locked<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,

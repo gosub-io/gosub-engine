@@ -426,7 +426,7 @@ fn fork_and_render<C: RenderConfiguration>(
     tab: &str,
     viewport_width: f64,
     viewport_height: f64,
-    dpr: u32,
+    dpr: f64,
     media: crate::fork_server::protocol::MediaPrefs,
     known_tiles: &std::collections::HashSet<u64>,
     hovered_node: Option<u64>,

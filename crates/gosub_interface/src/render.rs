@@ -17,4 +17,7 @@ pub use backend::{
 };
 pub use render_context::RenderContext;
 pub use render_list::{Color, DisplayItem, RenderList};
-pub use viewport::{DevicePixelRatio, Viewport, DEVICE_PIXEL_RATIO};
+pub use viewport::{
+    default_raster_scale, display_scale, raster_scale, DevicePixelRatio, Viewport, DEVICE_PIXEL_RATIO,
+    MAX_RASTER_SCALE, MIN_RASTER_SCALE,
+};
