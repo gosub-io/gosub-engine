@@ -1,0 +1,671 @@
+//! Nameservers asked directly, with hickory: `nameservers` mode.
+
+use crate::config::Remote;
+use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
+use futures_util::StreamExt;
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::xfer::{DnsHandle, RetryDnsHandle};
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
+use hickory_resolver::proto::op::{DnsRequestOptions, Query, ResponseCode};
+use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::{Hosts, NameServerPool, PoolContext, TlsConfig};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
+
+/// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
+/// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
+/// layer of its own, and the hosts file comes from the broker.
+pub struct Hickory {
+    client: Client,
+    hosts: Option<Arc<Hosts>>,
+    /// Query tasks that ran to the end.
+    #[cfg(test)]
+    finished: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Hickory {
+    pub(crate) fn new(remote: &Remote) -> Result<Hickory, String> {
+        // The other pool options keep hickory's defaults: two servers asked at once, the
+        // fastest first (so the list's order does not count), random source ports. Retries
+        // are `RetryDnsHandle`'s.
+        let mut options = ResolverOpts::default();
+        options.timeout = remote.timeout;
+        let servers = remote.nameservers.iter().map(|addr| {
+            let mut udp = ConnectionConfig::udp();
+            udp.port = addr.port();
+            let mut tcp = ConnectionConfig::tcp();
+            tcp.port = addr.port();
+            NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
+        });
+        let tls = TlsConfig::new().map_err(|e| e.to_string())?;
+        let context = Arc::new(PoolContext::new(options, tls));
+        let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
+        let hosts = remote.hosts.as_ref().map(|contents| {
+            let mut hosts = Hosts::default();
+            // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
+            // Lines that do not parse are skipped, as the system's own resolver does.
+            let contents = String::from_utf8_lossy(contents);
+            if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
+                log::warn!("the hosts file was not read to the end: {e}");
+            }
+            Arc::new(hosts)
+        });
+        Ok(Hickory {
+            client: RetryDnsHandle::new(pool, remote.retries),
+            hosts,
+            #[cfg(test)]
+            finished: Arc::default(),
+        })
+    }
+}
+
+impl Resolver for Hickory {
+    fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
+        let client = self.client.clone();
+        let hosts = self.hosts.clone();
+        let name = name.as_str().to_string();
+        #[cfg(test)]
+        let finished = Arc::clone(&self.finished);
+        Box::pin(async move {
+            // A task of its own: a caller that gives up (sonar's connect timeout) does not
+            // cancel the query.
+            let query = tokio::spawn(async move {
+                let answer = ask(&client, hosts.as_deref(), &name).await;
+                #[cfg(test)]
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answer
+            });
+            query
+                .await
+                .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
+        })
+    }
+
+    fn flush(&self) {}
+}
+
+async fn ask(client: &Client, hosts: Option<&Hosts>, name: &str) -> Result<Answer, ResolveError> {
+    // From the labels as they are: `from_ascii` is a zone-file parser, with label rules of its
+    // own and backslash escapes, and the name is already normalized. Asked as written, with
+    // no search list.
+    let labels = name.split('.').map(str::as_bytes);
+    let query_name = hickory_resolver::proto::rr::Name::from_labels(labels).map_err(|_| ResolveError::InvalidName)?;
+
+    if let Some(hosts) = hosts {
+        let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
+            .into_iter()
+            .filter_map(|kind| hosts.lookup_static_host(&Query::query(query_name.clone(), kind)))
+            .flat_map(|lookup| {
+                lookup
+                    .answers()
+                    .iter()
+                    .filter_map(|record| ip(&record.data))
+                    .collect::<Vec<_>>()
+            })
+            .map(|ip| SocketAddr::new(ip, 0))
+            .collect();
+        if !addrs.is_empty() {
+            return Ok(Answer {
+                addrs,
+                valid_until: None,
+                source: Source::Hosts,
+                cached: false,
+            });
+        }
+    }
+
+    let (v6, v4) = futures_util::join!(
+        addresses(client, query_name.clone(), RecordType::AAAA),
+        addresses(client, query_name, RecordType::A)
+    );
+    // IPv6 first, as getaddrinfo orders them (RFC 6724) and Happy Eyeballs starts (RFC 8305).
+    let mut addrs = Vec::new();
+    let mut valid_until: Option<Instant> = None;
+    let mut failure = None;
+    for result in [v6, v4] {
+        match result {
+            Ok((found, until)) => {
+                addrs.extend(found.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+                if let Some(until) = until {
+                    valid_until = Some(valid_until.map_or(until, |t| t.min(until)));
+                }
+            }
+            // One that does not exist outranks one that failed.
+            Err(ResolveError::NotFound) => failure = Some(ResolveError::NotFound),
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err(failure.unwrap_or(ResolveError::NoAddresses));
+    }
+    Ok(Answer {
+        addrs,
+        valid_until,
+        source: Source::Nameserver,
+        cached: false,
+    })
+}
+
+/// The addresses of one record type, and until when they are valid: the shortest TTL in the
+/// answer, a CNAME on the way included, from when the answer came in. No records of that type
+/// is an empty list, not an error.
+async fn addresses(
+    client: &Client,
+    name: hickory_resolver::proto::rr::Name,
+    kind: RecordType,
+) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
+    let response = match client
+        .lookup(Query::query(name, kind), DnsRequestOptions::default())
+        .next()
+        .await
+    {
+        Some(Ok(response)) => response,
+        Some(Err(e)) => return no_records(e),
+        None => return Err(ResolveError::Upstream("no answer".to_string())),
+    };
+    let received = Instant::now();
+    let ips: Vec<IpAddr> = response.answers.iter().filter_map(|record| ip(&record.data)).collect();
+    if ips.is_empty() {
+        // hickory only makes an error of an answer section that is empty: a CNAME to a name
+        // that does not exist comes here, with the NXDOMAIN of the end of the chain.
+        return match response.response_code {
+            ResponseCode::NoError => Ok((Vec::new(), None)),
+            ResponseCode::NXDomain => Err(ResolveError::NotFound),
+            code => Err(ResolveError::Upstream(format!("the nameserver answered {code}"))),
+        };
+    }
+    // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
+    let ttl = response
+        .answers
+        .iter()
+        .map(|record| if record.ttl > i32::MAX as u32 { 0 } else { record.ttl })
+        .min();
+    Ok((ips, ttl.map(|ttl| received + Duration::from_secs(u64::from(ttl)))))
+}
+
+fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), ResolveError> {
+    match error {
+        NetError::Dns(DnsError::NoRecordsFound(NoRecords {
+            response_code: ResponseCode::NXDomain,
+            ..
+        })) => Err(ResolveError::NotFound),
+        NetError::Dns(DnsError::NoRecordsFound(_)) => Ok((Vec::new(), None)),
+        NetError::Timeout => Err(ResolveError::Timeout),
+        other => Err(ResolveError::Upstream(other.to_string())),
+    }
+}
+
+fn ip(data: &RData) -> Option<IpAddr> {
+    match data {
+        RData::A(a) => Some(IpAddr::V4(a.0)),
+        RData::AAAA(aaaa) => Some(IpAddr::V6(aaaa.0)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lookup;
+    use hickory_resolver::proto::op::Message;
+    use hickory_resolver::proto::rr::rdata::{A, AAAA};
+    use hickory_resolver::proto::rr::Record;
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    /// What the test server knows. A name it does not know is NXDOMAIN.
+    #[derive(Default)]
+    struct Zone {
+        records: HashMap<&'static str, (Vec<IpAddr>, u32)>,
+        /// name -> (target, TTL): answered with the CNAME and the target's records.
+        cnames: HashMap<&'static str, (&'static str, u32)>,
+        /// Never answers.
+        silent: bool,
+        /// Waits this long before each answer.
+        delay: Option<Duration>,
+        /// Waits this long before each AAAA answer.
+        delay_aaaa: Option<Duration>,
+        /// Answers over UDP truncated and empty, so the client has to ask again over TCP.
+        truncate_udp: bool,
+    }
+
+    /// (name, type, "udp" or "tcp") of each query the server got.
+    type Asked = Mutex<Vec<(String, RecordType, &'static str)>>;
+
+    /// A DNS server on loopback, UDP and TCP on one port.
+    struct Server {
+        addr: SocketAddr,
+        asked: Arc<Asked>,
+        answered: Arc<AtomicUsize>,
+    }
+
+    impl Server {
+        fn asked(&self, kind: RecordType) -> Vec<(String, &'static str)> {
+            self.asked
+                .lock()
+                .iter()
+                .filter(|(_, k, _)| *k == kind)
+                .map(|(name, _, transport)| (name.clone(), *transport))
+                .collect()
+        }
+    }
+
+    async fn server(zone: Zone) -> Server {
+        // UDP and TCP on the same free port: try again when the TCP one is taken.
+        let (udp, tcp) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()).await {
+                break (Arc::new(udp), tcp);
+            }
+        };
+        let addr = udp.local_addr().unwrap();
+        let zone = Arc::new(zone);
+        let asked: Arc<Asked> = Arc::default();
+        let answered = Arc::new(AtomicUsize::new(0));
+
+        let (z, a, n, socket) = (zone.clone(), asked.clone(), answered.clone(), udp.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let request = buf[..len].to_vec();
+                let (z, a, n, socket) = (z.clone(), a.clone(), n.clone(), socket.clone());
+                tokio::spawn(async move {
+                    if let Some(reply) = reply(&z, &a, &request, "udp").await {
+                        let _ = socket.send_to(&reply, from).await;
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        let (z, a, n) = (zone, asked.clone(), answered.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = tcp.accept().await {
+                let (z, a, n) = (z.clone(), a.clone(), n.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut len = [0u8; 2];
+                        if stream.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut request = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                        if stream.read_exact(&mut request).await.is_err() {
+                            return;
+                        }
+                        if let Some(reply) = reply(&z, &a, &request, "tcp").await {
+                            let len = u16::try_from(reply.len()).unwrap().to_be_bytes();
+                            let _ = stream.write_all(&len).await;
+                            let _ = stream.write_all(&reply).await;
+                            n.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        Server { addr, asked, answered }
+    }
+
+    async fn reply(zone: &Zone, asked: &Asked, request: &[u8], transport: &'static str) -> Option<Vec<u8>> {
+        let request = Message::from_vec(request).ok()?;
+        let query = request.queries.first()?.clone();
+        // The labels as sent, not `to_ascii`, which escapes them.
+        let name = query
+            .name()
+            .to_lowercase()
+            .iter()
+            .map(|label| String::from_utf8_lossy(label).into_owned())
+            .collect::<Vec<_>>()
+            .join(".");
+        asked.lock().push((name.clone(), query.query_type(), transport));
+        if zone.silent {
+            return None;
+        }
+        if let Some(delay) = zone.delay {
+            tokio::time::sleep(delay).await;
+        }
+        if let Some(delay) = zone.delay_aaaa.filter(|_| query.query_type() == RecordType::AAAA) {
+            tokio::time::sleep(delay).await;
+        }
+        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.recursion_available = true;
+        response.add_query(query.clone());
+        let mut owner = query.name().clone();
+        let mut name = name;
+        if let Some((target, ttl)) = zone.cnames.get(name.as_str()) {
+            let target_name = hickory_resolver::proto::rr::Name::from_ascii(format!("{target}.")).unwrap();
+            let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target_name.clone()));
+            response.add_answer(Record::from_rdata(owner, *ttl, data));
+            owner = target_name;
+            name = (*target).to_string();
+        }
+        match zone.records.get(name.as_str()) {
+            None => response.metadata.response_code = ResponseCode::NXDomain,
+            Some(_) if transport == "udp" && zone.truncate_udp => response.metadata.truncation = true,
+            Some((ips, ttl)) => {
+                for ip in ips {
+                    let data = match (ip, query.query_type()) {
+                        (IpAddr::V4(v4), RecordType::A) => RData::A(A(*v4)),
+                        (IpAddr::V6(v6), RecordType::AAAA) => RData::AAAA(AAAA(*v6)),
+                        _ => continue,
+                    };
+                    response.add_answer(Record::from_rdata(owner.clone(), *ttl, data));
+                }
+            }
+        }
+        response.to_vec().ok()
+    }
+
+    fn remote(server: &Server) -> Remote {
+        Remote {
+            nameservers: vec![server.addr],
+            ..Remote::default()
+        }
+    }
+
+    fn ips(answer: &Answer) -> Vec<IpAddr> {
+        answer.addrs.iter().map(SocketAddr::ip).collect()
+    }
+
+    fn zone(records: &[(&'static str, &[&str], u32)]) -> Zone {
+        Zone {
+            records: records
+                .iter()
+                .map(|(name, ips, ttl)| (*name, (ips.iter().map(|ip| ip.parse().unwrap()).collect(), *ttl)))
+                .collect(),
+            ..Zone::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nameserver_answers_with_both_address_families() {
+        let server = server(zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 300)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "A.Test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]
+        );
+        assert_eq!(answer.source, Source::Nameserver);
+        assert!(!answer.cached);
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(
+            left > Duration::from_secs(290) && left <= Duration::from_secs(300),
+            "{left:?}"
+        );
+    }
+
+    /// The shortest TTL of the records counts.
+    #[tokio::test]
+    async fn valid_until_comes_from_the_record_ttl() {
+        let server = server(zone(&[("short.test", &["192.0.2.1"], 7)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "short.test", Purpose::Page).await.unwrap();
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(
+            left > Duration::from_secs(5) && left <= Duration::from_secs(7),
+            "{left:?}"
+        );
+    }
+
+    /// An answer through a CNAME is valid no longer than the CNAME.
+    #[tokio::test]
+    async fn a_cname_with_a_shorter_ttl_shortens_the_answer() {
+        let mut zone = zone(&[("target.test", &["192.0.2.1", "2001:db8::1"], 300)]);
+        zone.cnames.insert("c.test", ("target.test", 5));
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]
+        );
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(
+            left > Duration::from_secs(3) && left <= Duration::from_secs(5),
+            "{left:?}"
+        );
+    }
+
+    /// The end of the chain decides: a CNAME to a name that does not exist is not found.
+    #[tokio::test]
+    async fn a_cname_to_a_missing_name_is_not_found() {
+        let mut zone = zone(&[]);
+        zone.cnames.insert("dangling.test", ("gone.test", 60));
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        assert_eq!(
+            lookup(&dns, "dangling.test", Purpose::Page).await,
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    /// A TTL with the top bit set is 0, not 68 years.
+    #[tokio::test]
+    async fn a_ttl_over_the_signed_range_counts_as_zero() {
+        let server = server(zone(&[("big.test", &["192.0.2.1"], u32::MAX)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "big.test", Purpose::Page).await.unwrap();
+        assert!(
+            answer.valid_until.unwrap() <= Instant::now(),
+            "{:?}",
+            answer.valid_until
+        );
+    }
+
+    /// Any label the URL parser lets through is asked as it is; only a name DNS cannot carry is
+    /// invalid.
+    #[tokio::test]
+    async fn a_name_is_asked_as_written() {
+        let server = server(zone(&[])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        for name in ["-a.test", "a!b.test", "a+b.test", "~user.test", "_dmarc.test"] {
+            assert_eq!(
+                lookup(&dns, name, Purpose::Page).await,
+                Err(ResolveError::NotFound),
+                "{name}"
+            );
+            assert_eq!(server.asked(RecordType::A).last().map(|(n, _)| n.as_str()), Some(name));
+        }
+        // A backslash is a character, not an escape: the server gets the name given.
+        let _ = ask(&dns.client, None, "a\\.b.test").await;
+        let asked = server.asked.lock().last().map(|(n, _, _)| n.clone());
+        assert_eq!(asked.as_deref(), Some("a\\.b.test"));
+
+        let before = server.asked.lock().len();
+        let long = format!("{}.test", "a".repeat(64));
+        assert_eq!(lookup(&dns, &long, Purpose::Page).await, Err(ResolveError::InvalidName));
+        assert_eq!(server.asked.lock().len(), before);
+    }
+
+    /// The TTL counts from when each answer came in: a slow AAAA answer does not stretch the
+    /// A record's.
+    #[tokio::test]
+    async fn valid_until_counts_from_each_answer() {
+        let server = server(Zone {
+            delay_aaaa: Some(Duration::from_millis(300)),
+            ..zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 1)])
+        })
+        .await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        // A came in at about 0 s, so about 0.7 s is left; from the end it would be 1 s.
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(left < Duration::from_millis(850), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_name_the_server_does_not_know_is_not_found() {
+        let server = server(zone(&[])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        assert_eq!(
+            lookup(&dns, "missing.test", Purpose::Page).await,
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_without_address_records_has_no_addresses() {
+        let server = server(zone(&[("empty.test", &[], 300)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        assert_eq!(
+            lookup(&dns, "empty.test", Purpose::Page).await,
+            Err(ResolveError::NoAddresses)
+        );
+    }
+
+    /// A server that never answers is asked once and then once per retry. Within a try hickory
+    /// may send a UDP query again (after 333 ms at the earliest); a 300 ms timeout leaves no
+    /// room for that, so here each try is one query.
+    #[tokio::test]
+    async fn a_silent_server_times_out_after_the_retries() {
+        let server = server(Zone {
+            silent: true,
+            ..Zone::default()
+        })
+        .await;
+        for retries in [0, 2] {
+            server.asked.lock().clear();
+            let dns = Hickory::new(&Remote {
+                timeout: Duration::from_millis(300),
+                retries,
+                ..remote(&server)
+            })
+            .unwrap();
+            assert_eq!(
+                lookup(&dns, "slow.test", Purpose::Page).await,
+                Err(ResolveError::Timeout)
+            );
+            assert_eq!(
+                server.asked(RecordType::A).len(),
+                1 + retries,
+                "{:?}",
+                server.asked(RecordType::A)
+            );
+        }
+    }
+
+    /// A line that is not UTF-8 is one bad line, not the end of the file.
+    #[tokio::test]
+    async fn a_hosts_line_that_is_not_utf8_skips_only_that_line() {
+        let server = server(zone(&[("b.test", &["192.0.2.50"], 300)])).await;
+        let hosts = b"192.0.2.1 a.test\n# caf\xe9\n192.0.2.3 caf\xe9.test\n192.0.2.2 b.test\n".to_vec();
+        let dns = Hickory::new(&Remote {
+            hosts: Some(hosts),
+            ..remote(&server)
+        })
+        .unwrap();
+        for (name, ip) in [("a.test", "192.0.2.1"), ("b.test", "192.0.2.2")] {
+            let answer = lookup(&dns, name, Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, Source::Hosts, "{name}");
+            assert_eq!(ips(&answer), [ip.parse::<IpAddr>().unwrap()], "{name}");
+        }
+        assert!(server.asked(RecordType::A).is_empty());
+    }
+
+    /// The servers are a set, not a list in order: a silent one is passed over, and two are
+    /// asked at once.
+    #[tokio::test]
+    async fn a_silent_server_is_passed_over_and_two_are_asked_at_once() {
+        let silent = server(Zone {
+            silent: true,
+            ..Zone::default()
+        })
+        .await;
+        let alive = server(zone(&[("a.test", &["192.0.2.1"], 300)])).await;
+        for order in [[silent.addr, alive.addr], [alive.addr, silent.addr]] {
+            silent.asked.lock().clear();
+            alive.asked.lock().clear();
+            let dns = Hickory::new(&Remote {
+                nameservers: order.to_vec(),
+                ..Remote::default()
+            })
+            .unwrap();
+            let started = Instant::now();
+            let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+            assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+            assert_eq!(silent.asked(RecordType::A).len(), 1, "{order:?}");
+            assert_eq!(alive.asked(RecordType::A).len(), 1, "{order:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hosts_file_answers_first_when_it_is_on() {
+        let server = server(zone(&[("h.test", &["192.0.2.1"], 300)])).await;
+        let hosts = b"# comment\n192.0.2.9 h.test alias.test\n".to_vec();
+        let on = Hickory::new(&Remote {
+            hosts: Some(hosts),
+            ..remote(&server)
+        })
+        .unwrap();
+        let answer = lookup(&on, "h.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(answer.source, Source::Hosts);
+        assert!(server.asked(RecordType::A).is_empty());
+
+        let off = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&off, "h.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(answer.source, Source::Nameserver);
+    }
+
+    /// hickory keeps nothing: the second lookup of a name goes to the server again.
+    #[tokio::test]
+    async fn every_lookup_reaches_the_server() {
+        let server = server(zone(&[("a.test", &["192.0.2.1"], 300)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(server.asked(RecordType::A).len(), 2);
+        assert_eq!(server.asked(RecordType::AAAA).len(), 2);
+    }
+
+    /// The caller gives up while the server is still thinking: the query is not cancelled,
+    /// the server's answer is taken and the query's task ends.
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_cancel_the_query() {
+        let server = server(Zone {
+            delay: Some(Duration::from_millis(300)),
+            ..zone(&[("a.test", &["192.0.2.1"], 300)])
+        })
+        .await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let caller = lookup(&dns, "a.test", Purpose::Page);
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), caller).await;
+        assert!(gave_up.is_err(), "answered before the caller gave up");
+        assert_eq!(dns.finished.load(Ordering::SeqCst), 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dns.finished.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(dns.finished.load(Ordering::SeqCst), 1, "the query task did not finish");
+        assert_eq!(server.answered.load(Ordering::SeqCst), 2, "A and AAAA answered");
+    }
+
+    /// A truncated answer over UDP is asked again over TCP.
+    #[tokio::test]
+    async fn a_truncated_answer_is_asked_again_over_tcp() {
+        let server = server(Zone {
+            truncate_udp: true,
+            ..zone(&[("big.test", &["192.0.2.1"], 300)])
+        })
+        .await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "big.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            server.asked(RecordType::A),
+            [("big.test".to_string(), "udp"), ("big.test".to_string(), "tcp")]
+        );
+    }
+}

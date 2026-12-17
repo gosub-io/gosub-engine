@@ -366,7 +366,7 @@ mod test {
         assert_eq!(cfg.get_string("dns.mode"), "system");
     }
 
-    /// `system` is the only mode until the others are built.
+    /// Only the modes that are built can be chosen.
     #[test]
     fn dns_mode_takes_only_the_modes_there_are() {
         let cfg = default_config();
@@ -375,7 +375,8 @@ mod test {
         assert!(cfg.set("dns.mode", Setting::Bool(true)).is_err());
         let info = cfg.get_info("dns.mode").unwrap();
         let values: Vec<&str> = info.choices.iter().map(|c| c.value.as_str()).collect();
-        assert_eq!(values, ["system"]);
+        assert_eq!(values, ["system", "nameservers"]);
+        assert!(cfg.set("dns.mode", Setting::String("nameservers".into())).is_ok());
     }
 
     #[test]
@@ -475,8 +476,9 @@ mod test {
     #[test]
     fn only_settings_read_once_need_a_restart() {
         // `fetcher_config_from` reads the net ones when a zone's fetchers start, the I/O router
-        // and the network process `dns.mode` and `dns.local.*` when they build their resolver,
-        // `Engine::start` the process ones, and a new zone `security.storage_service`.
+        // and the network process `dns.mode`, `dns.local.*` and `dns.remote.*` when they
+        // build their resolver, `Engine::start` the process ones, and a new zone
+        // `security.storage_service`.
         let cfg = default_config();
         let mut restart: Vec<String> = cfg
             .find("*")
@@ -490,6 +492,10 @@ mod test {
                 "dns.local.enabled",
                 "dns.local.table",
                 "dns.mode",
+                "dns.remote.nameservers",
+                "dns.remote.retries",
+                "dns.remote.timeout",
+                "dns.remote.use_hosts_file",
                 "net.http.global_slots",
                 "net.http.per_origin_h1",
                 "net.http.per_origin_h2",

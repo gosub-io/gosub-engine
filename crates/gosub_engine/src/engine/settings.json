@@ -6,14 +6,14 @@
       "label": "DNS cache size",
       "values": "0-1000000",
       "default": "u:1000",
-      "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted."
+      "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
     },
     {
       "key": "cache.ttl.override.enabled",
       "type": "b",
       "label": "Override DNS TTL",
       "default": "b:false",
-      "description": "When enabled, the TTL of each entry will be overridden with the value defined in resolve.ttl.override."
+      "description": "When enabled, the TTL of each entry will be overridden with the value defined in resolve.ttl.override. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
     },
     {
       "key": "cache.ttl.override.seconds",
@@ -22,7 +22,7 @@
       "unit": "s",
       "values": "0-86400",
       "default": "u:0",
-      "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly"
+      "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
     },
     {
       "key": "local.enabled",
@@ -44,7 +44,7 @@
       "key": "mode",
       "type": "s",
       "label": "DNS resolver",
-      "values": "system",
+      "values": "system,nameservers",
       "default": "s:system",
       "restart": true,
       "description": "Where host names are looked up that the local DNS table does not answer; the table is asked first in every mode. Each mode reads only its own settings: system reads none of the remote ones.",
@@ -52,6 +52,10 @@
         "system": {
           "label": "System",
           "description": "The operating system's resolver, as other programs on this machine use it: mDNS names and a VPN's own DNS work. The remote settings are not used."
+        },
+        "nameservers": {
+          "label": "Name servers",
+          "description": "The servers in Name servers, asked directly over UDP, with TCP for long answers. They are taken as equals: their order does not count, two are asked at once and the first answer is used, so list only servers that give the same answers. This skips the system's name services, so mDNS .local names and a VPN's own DNS may stop working. The queries are not encrypted."
         }
       }
     },
@@ -60,15 +64,17 @@
       "type": "m",
       "label": "Name servers",
       "default": "m:",
-      "description": "Any resolvers defined here will be used for DNS lookups. If no resolvers are defined, the system resolvers will be used."
+      "restart": true,
+      "description": "IP addresses of the DNS servers to ask, with an optional port (192.0.2.1, 192.0.2.1:5353, [2001:db8::1]:5353). Used in nameservers mode only. Empty means the servers in /etc/resolv.conf, without the system's name services and without its search list; where that file is missing or unreadable (Windows) list at least one server. The queries are plaintext: anyone on the path sees the names."
     },
     {
       "key": "remote.retries",
       "type": "u",
       "label": "DNS retries",
       "values": "0-10",
-      "default": "u:3",
-      "description": "How many times to retry a DNS lookup before giving up. Not used in system mode: the operating system decides."
+      "default": "u:1",
+      "restart": true,
+      "description": "How many times to retry a DNS lookup before giving up. Within one try a query over UDP may be sent more than once. Every mode but system: there the operating system decides."
     },
     {
       "key": "remote.timeout",
@@ -76,15 +82,17 @@
       "label": "DNS timeout",
       "unit": "s",
       "values": "1-60",
-      "default": "u:5",
-      "description": "How many seconds to wait for a DNS lookup to complete before giving up. Not used in system mode: the operating system decides."
+      "default": "u:2",
+      "restart": true,
+      "description": "How many seconds to wait for each try of a DNS lookup. Every mode but system: there the operating system decides. A lookup is part of the connect timeout, so the tries together should end inside it."
     },
     {
       "key": "remote.use_hosts_file",
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Not used in system mode: the operating system reads the hosts file itself."
+      "restart": true,
+      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Every mode but system: there the operating system reads the hosts file itself."
     }
   ],
   "net": [
@@ -165,7 +173,7 @@
       "values": "1-300",
       "default": "u:5",
       "restart": true,
-      "description": "TCP+TLS handshake timeout (seconds) before request bytes are sent."
+      "description": "Seconds to look up the name and make the TCP+TLS connection before request bytes are sent."
     },
     {
       "key": "timeout.request_secs",

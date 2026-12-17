@@ -121,6 +121,8 @@ tracing-log = "0.2"
 tracing-subscriber = "0.3"
 url = "2.5.8"
 idna = "1.1.0"
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
+resolv-conf = "0.7.6"
 percent-encoding = "2.3"
 uuid = "1.22.0"
 vello = "0.8.0"
