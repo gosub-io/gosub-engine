@@ -459,6 +459,130 @@ fn the_network_process_answers_from_the_hosts_file_the_broker_sent() {
     expect_nameservers("hosts");
 }
 
+/// A DoH server on loopback, for `dns.test`, in a thread of its own: it answers every A
+/// query with 127.0.0.1 and every other query with no records. Gives its port, the CA that
+/// signed its certificate (DER) and the names it was asked.
+fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use std::sync::Arc;
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("CA key");
+    let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let key = KeyPair::generate().expect("server key");
+    let cert = CertificateParams::new(vec!["dns.test".to_string()])
+        .expect("server params")
+        .signed_by(&key, &issuer)
+        .expect("server certificate");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .expect("server config");
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoH server");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("local address").port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        let log = Arc::clone(&log);
+                        tokio::spawn(async move {
+                            let mut body = request.into_body();
+                            let mut query = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                query.extend_from_slice(&chunk);
+                            }
+                            let Some((name, reply)) = dns_reply(&query) else { return };
+                            log.lock().push(name);
+                            let response = http::Response::builder()
+                                .header("content-type", "application/dns-message")
+                                .header("content-length", reply.len())
+                                .body(())
+                                .expect("response");
+                            if let Ok(mut send) = respond.send_response(response, false) {
+                                let _ = send.send_data(bytes::Bytes::from(reply), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+    (port, ca.der().to_vec(), asked)
+}
+
+/// The name asked in `query`, and the answer: 127.0.0.1 for an A query, no records for any
+/// other.
+fn dns_reply(query: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut labels = Vec::new();
+    let mut at = 12;
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).into_owned());
+        at += len;
+    }
+    let question = query.get(12..at + 4)?;
+    let is_a = query.get(at..at + 2)? == [0, 1];
+    let mut reply = query.get(..2)?.to_vec();
+    // A response to a recursive query, recursion available, no error; one question.
+    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if is_a {
+        // The name by pointer to the question, A, IN, TTL 60, 127.0.0.1.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    }
+    Some((labels.join("."), reply))
+}
+
+/// `doh` mode inside the sandbox: the network process asks a DoH server over HTTPS, checks
+/// its certificate against the platform trust store plus the test's CA, and loads the page.
+#[test]
+fn the_network_process_asks_a_doh_server() {
+    let (port, ca, asked) = doh_server();
+    let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
+    let out = Command::new(harness())
+        .args(["doh", &port.to_string(), &ca])
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "doh scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
+}
+
 /// A *spawned* child must run under the restricted token, not fall back to
 /// the inherited one: `gosub_sandbox::spawn` reports the fallback on stderr,
 /// which the harness (spawning the network process) inherits.

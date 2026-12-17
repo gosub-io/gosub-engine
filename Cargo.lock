@@ -3474,6 +3474,7 @@ dependencies = [
  "gosub_shared",
  "gosub_v8",
  "gosub_webexecutor",
+ "h2",
  "http",
  "image",
  "libc",
