@@ -296,43 +296,89 @@ pub(crate) async fn ask(
     })
 }
 
-/// The addresses of one record type, and until when they are valid: the shortest TTL in the
-/// answer, a CNAME on the way included, from when the answer came in. No records of that type
-/// is an empty list, not an error.
+/// The most aliases followed for one name. A reply that stops at an alias is asked again for
+/// its target, so this also caps the queries per name.
+const MAX_ALIASES: usize = 8;
+
+/// The addresses of one record type, and until when they are valid: the shortest TTL of the
+/// records used, the aliases on the way included, from when they came in. No records of that
+/// type is an empty list, not an error.
 async fn addresses(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     kind: RecordType,
 ) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
-    let response = match client
-        .lookup(Query::query(name, kind), DnsRequestOptions::default())
-        .next()
-        .await
-    {
-        Some(Ok(response)) => response,
-        Some(Err(e)) => return no_records(e),
-        None => return Err(ResolveError::Upstream("no answer".to_string()).into()),
-    };
-    let received = Instant::now();
-    let ips: Vec<IpAddr> = response.answers.iter().filter_map(|record| ip(&record.data)).collect();
-    if ips.is_empty() {
-        // hickory only makes an error of an answer section that is empty: a CNAME to a name
-        // that does not exist comes here, with the NXDOMAIN of the end of the chain.
-        return match response.response_code {
-            ResponseCode::NoError => Ok((Vec::new(), None)),
-            ResponseCode::NXDomain => Err(Failure::answer(ResolveError::NotFound)),
-            code => Err(Failure::answer(ResolveError::Upstream(format!(
-                "the nameserver answered {code}"
-            )))),
+    let mut asked = name.clone();
+    let mut seen = vec![name.clone()];
+    let mut valid_until: Option<Instant> = None;
+    loop {
+        let response = match client
+            .lookup(Query::query(asked.clone(), kind), DnsRequestOptions::default())
+            .next()
+            .await
+        {
+            Some(Ok(response)) => response,
+            Some(Err(e)) => return no_records(e),
+            None => return Err(ResolveError::Upstream("no answer".to_string()).into()),
         };
+        let received = Instant::now();
+        let until = |ttl: u32| {
+            // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
+            let ttl = if ttl > i32::MAX as u32 { 0 } else { ttl };
+            received + Duration::from_secs(u64::from(ttl))
+        };
+        // Follow the aliases in this reply, from the name asked.
+        let mut target = asked.clone();
+        let mut ttls = Vec::new();
+        while let Some(record) = response
+            .answers
+            .iter()
+            .find(|record| record.name.eq_ignore_root(&target) && matches!(record.data, RData::CNAME(_)))
+        {
+            let RData::CNAME(alias) = &record.data else { break };
+            if seen.iter().any(|name| name.eq_ignore_root(&alias.0)) {
+                return Err(Failure::answer(ResolveError::Upstream(format!(
+                    "the aliases of {name} go round in a circle"
+                ))));
+            }
+            if seen.len() > MAX_ALIASES {
+                return Err(Failure::answer(ResolveError::Upstream(format!(
+                    "{name} has more than {MAX_ALIASES} aliases"
+                ))));
+            }
+            ttls.push(record.ttl);
+            target = alias.0.clone();
+            seen.push(target.clone());
+        }
+        let records: Vec<_> = response
+            .answers
+            .iter()
+            .filter(|record| record.name.eq_ignore_root(&target))
+            .filter_map(|record| ip(&record.data).map(|ip| (ip, record.ttl)))
+            .collect();
+        if records.is_empty() {
+            // hickory only makes an error of an answer section that is empty: an alias to a
+            // name that does not exist comes here, with the NXDOMAIN of the end of the chain.
+            match response.response_code {
+                // The reply stops at an alias: ask for its target.
+                ResponseCode::NoError if !target.eq_ignore_root(&asked) => {
+                    valid_until = ttls.into_iter().map(until).chain(valid_until).min();
+                    asked = target;
+                    continue;
+                }
+                ResponseCode::NoError => return Ok((Vec::new(), None)),
+                ResponseCode::NXDomain => return Err(Failure::answer(ResolveError::NotFound)),
+                code => {
+                    return Err(Failure::answer(ResolveError::Upstream(format!(
+                        "the nameserver answered {code}"
+                    ))))
+                }
+            }
+        }
+        ttls.extend(records.iter().map(|(_, ttl)| *ttl));
+        let valid_until = ttls.into_iter().map(until).chain(valid_until).min();
+        return Ok((records.into_iter().map(|(ip, _)| ip).collect(), valid_until));
     }
-    // A TTL with the top bit set counts as 0 (RFC 2181 section 8).
-    let ttl = response
-        .answers
-        .iter()
-        .map(|record| if record.ttl > i32::MAX as u32 { 0 } else { record.ttl })
-        .min();
-    Ok((ips, ttl.map(|ttl| received + Duration::from_secs(u64::from(ttl)))))
 }
 
 /// The longest part of a DoH error body that is kept: it is the server's text.
@@ -395,6 +441,7 @@ mod tests {
     use hickory_resolver::proto::rr::Record;
     use parking_lot::Mutex;
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
@@ -405,6 +452,10 @@ mod tests {
         records: HashMap<&'static str, (Vec<IpAddr>, u32)>,
         /// name -> (target, TTL): answered with the CNAME and the target's records.
         cnames: HashMap<&'static str, (&'static str, u32)>,
+        /// Answers a name in `cnames` with the CNAME only, as some servers do.
+        alias_only: bool,
+        /// An address of another name, in every answer.
+        stray: Option<(&'static str, Ipv4Addr)>,
         /// Never answers.
         silent: bool,
         /// Waits this long before each answer.
@@ -521,8 +572,15 @@ mod tests {
             let target_name = hickory_resolver::proto::rr::Name::from_ascii(format!("{target}.")).unwrap();
             let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target_name.clone()));
             response.add_answer(Record::from_rdata(owner, *ttl, data));
+            if zone.alias_only {
+                return response.to_vec().ok();
+            }
             owner = target_name;
             name = (*target).to_string();
+        }
+        if let Some((stray, ip)) = zone.stray {
+            let stray = hickory_resolver::proto::rr::Name::from_ascii(format!("{stray}.")).unwrap();
+            response.add_answer(Record::from_rdata(stray, 60, RData::A(A(ip))));
         }
         match zone.records.get(name.as_str()) {
             None => response.metadata.response_code = ResponseCode::NXDomain,
@@ -660,6 +718,91 @@ mod tests {
             lookup(&dns, "dangling.test", Purpose::Page).await,
             Err(ResolveError::NotFound)
         );
+    }
+
+    /// A server that answers with the alias only is asked again for its target, and the
+    /// answer is valid no longer than the alias.
+    #[tokio::test]
+    async fn an_alias_without_its_addresses_is_followed() {
+        let mut zone = zone(&[("target.test", &["192.0.2.1", "2001:db8::1"], 300)]);
+        zone.cnames.insert("c.test", ("b.test", 300));
+        zone.cnames.insert("b.test", ("target.test", 5));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]
+        );
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(
+            left > Duration::from_secs(3) && left <= Duration::from_secs(5),
+            "{left:?}"
+        );
+        let names = |kind| server.asked(kind).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(RecordType::A), ["c.test", "b.test", "target.test"]);
+        assert_eq!(names(RecordType::AAAA), ["c.test", "b.test", "target.test"]);
+    }
+
+    /// Aliases that lead back to a name already seen, or more than eight of them, are an
+    /// error, and each name is asked once.
+    #[tokio::test]
+    async fn aliases_in_a_circle_or_too_many_are_an_error() {
+        let chain: Vec<&'static str> = (0..=9).map(|i| &*format!("n{i}.test").leak()).collect();
+        let mut zone = zone(&[("n9.test", &["192.0.2.1"], 60), ("n8.test", &["192.0.2.2"], 60)]);
+        for pair in chain.windows(2) {
+            zone.cnames.insert(pair[0], (pair[1], 60));
+        }
+        zone.cnames.insert("loop1.test", ("loop2.test", 60));
+        zone.cnames.insert("loop2.test", ("loop1.test", 60));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+
+        let failed = lookup(&dns, "loop1.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.contains("go round in a circle")),
+            "{failed:?}"
+        );
+        assert_eq!(server.asked(RecordType::A).len(), 2);
+
+        // n1 has eight aliases up to n9; n0 has nine.
+        let answer = lookup(&dns, "n1.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let failed = lookup(&dns, "n0.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.contains("more than 8 aliases")),
+            "{failed:?}"
+        );
+    }
+
+    /// An alias the server answers alone, to a name that does not exist, is not found.
+    #[tokio::test]
+    async fn an_alias_alone_to_a_missing_name_is_not_found() {
+        let mut zone = zone(&[]);
+        zone.cnames.insert("dangling.test", ("gone.test", 60));
+        zone.alias_only = true;
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        assert_eq!(
+            lookup(&dns, "dangling.test", Purpose::Page).await,
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    /// Only the addresses of the name asked, or of the end of its aliases, are used.
+    #[tokio::test]
+    async fn an_address_of_another_name_in_the_answer_is_not_used() {
+        let mut zone = zone(&[("a.test", &["192.0.2.1"], 60), ("target.test", &["192.0.2.2"], 60)]);
+        zone.cnames.insert("c.test", ("target.test", 60));
+        zone.stray = Some(("other.test", Ipv4Addr::new(203, 0, 113, 9)));
+        let server = server(zone).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let answer = lookup(&dns, "c.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.2".parse::<IpAddr>().unwrap()]);
     }
 
     /// A TTL with the top bit set is 0, not 68 years.

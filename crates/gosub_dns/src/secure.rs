@@ -648,7 +648,8 @@ mod tests {
     /// other name does not exist either. `None` is no answer at all: for a name
     /// starting with "slow", for the AAAA query of mixed.test (whose A query is a SERVFAIL)
     /// and half.test (whose A query has no records), and for the A query of mixed2.test
-    /// (whose AAAA query is a SERVFAIL).
+    /// (whose AAAA query is a SERVFAIL). alias.test and toslow.test are answered with an alias
+    /// only, to a.test and slow.test.
     fn reply(query: &[u8], asked: &Mutex<Vec<String>>) -> Option<Vec<u8>> {
         let request = Message::from_vec(query).ok()?;
         let query = request.queries.first()?.clone();
@@ -680,6 +681,12 @@ mod tests {
                 response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
             }
             ("fail.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+            (alias @ ("alias.test" | "toslow.test"), _) => {
+                let target = if alias == "alias.test" { "a.test." } else { "slow.test." };
+                let target = hickory_resolver::proto::rr::Name::from_ascii(target).unwrap();
+                let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target));
+                response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+            }
             _ => response.metadata.response_code = ResponseCode::NXDomain,
         }
         response.to_vec().ok()
@@ -776,6 +783,35 @@ mod tests {
             assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
             assert!(answer.valid_until.is_some());
             assert!(server.asked().iter().any(|name| name == "a.test"));
+            assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+        }
+    }
+
+    /// A server that answers with the alias only is asked for its target over the same
+    /// connection. A target that then gets no answer is a timeout, not an outage: the server
+    /// answered the alias.
+    #[tokio::test]
+    async fn an_alias_without_its_addresses_is_followed() {
+        for doh in [true, false] {
+            let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+            let (dns, fallback) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                PROBE_EVERY,
+            );
+            let answer = lookup(&dns, "alias.test", Purpose::Page).await.unwrap();
+            assert_eq!(
+                ips(&answer),
+                ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()],
+                "doh {doh}"
+            );
+            assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+
+            assert_eq!(
+                lookup(&dns, "toslow.test", Purpose::Page).await,
+                Err(ResolveError::Timeout)
+            );
+            assert!(dns.inner.outage.lock().is_none(), "doh {doh}");
             assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
         }
     }
