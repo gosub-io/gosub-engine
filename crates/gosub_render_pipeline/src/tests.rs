@@ -992,6 +992,56 @@ mod rendertree_from_engine {
         assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
     }
 
+    /// A box ending a fraction of a pixel short of a tile row belongs to that row too: at a
+    /// scale that is not a whole number the row's first device px starts above its CSS edge
+    /// (at 1.1 the row at 512 starts at device px 563, CSS 511.82), and the box's ink there is
+    /// that row's to draw.
+    #[test]
+    fn a_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+        use crate::common::geo::Dimension;
+        use crate::layering::layer::LayerList;
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout;
+        use crate::tiler::TileList;
+
+        let html = r#"<html><body style="margin: 0">
+          <div style="height: 300px"></div>
+          <div id="card" style="height: 211.9px; background: red"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
+        let card_node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), "card").expect("card");
+        let mut render_tree = RenderTree::new(adapter);
+        render_tree.parse().expect("render tree");
+        let layout_tree = TaffyLayouter::new().layout(render_tree, Some(Dimension::new(800.0, 600.0)), 1.0);
+        let card = layout_tree
+            .arena
+            .values()
+            .find(|el| el.dom_node_id == card_node)
+            .map(|el| el.id)
+            .expect("the card is laid out");
+
+        // 300..511.9: at 1.1 the row at 256, and the one at 512 whose first device px it
+        // reaches; at 1 and 2, where the edge is exact, the row at 256 only.
+        let layer_list = Arc::new(LayerList::new(Arc::new(layout_tree)));
+        let rows = |scale: f64| {
+            let mut tile_list =
+                TileList::from_arc(Arc::clone(&layer_list), Dimension::new(256.0, 256.0)).with_scale(scale);
+            tile_list.generate();
+            let rows: std::collections::BTreeSet<_> = tile_list
+                .get_tiles_for_element(card)
+                .into_iter()
+                .filter_map(|id| tile_list.get_tile(id).map(|tile| tile.rect.y as i64))
+                .collect();
+            rows.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(rows(1.1), vec![256, 512]);
+        assert_eq!(rows(1.0), vec![256]);
+        assert_eq!(rows(2.0), vec![256]);
+    }
+
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on
     /// `<html>` reaches every element and a nested one overrides it.
     #[test]
@@ -7418,6 +7468,8 @@ mod list_markers;
 mod overflow_clip;
 #[cfg(test)]
 mod preserved_white_space;
+#[cfg(test)]
+mod raster_scale;
 #[cfg(test)]
 mod shadow_dom;
 #[cfg(test)]

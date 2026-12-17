@@ -1156,6 +1156,10 @@ fn the_engine_spawns_the_renderer_fork_server_behind_its_setting() {
         stdout.contains("tier: Full"),
         "expected the default font system to announce the Full tier through the engine:\n{stdout}"
     );
+    assert!(
+        stdout.contains("zoomed to 1.5 through a remote resize"),
+        "a zoomed remote page was not laid out again at its scale:\n{stdout}"
+    );
 }
 
 /// The exec-fresh renderer: one throwaway, font-readable-confined process

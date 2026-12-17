@@ -6,8 +6,7 @@ use gosub_render_pipeline::common::texture::TextureId;
 use gosub_render_pipeline::common::TextureStore;
 use gosub_render_pipeline::painter::commands::PaintCommand;
 use gosub_render_pipeline::rasterizer::Rasterable;
-use gosub_render_pipeline::render::backend::TileAnchor;
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
+use gosub_render_pipeline::render::backend::{tile_device_rect, TileAnchor};
 use gosub_render_pipeline::tiler::Tile;
 
 use crate::backend::WgpuResources;
@@ -147,30 +146,23 @@ impl Rasterable for VelloRasterizer {
         Some(Arc::clone(&self.font_system))
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        self.rasterize_at(tile, f64::from(dpr), texture_store, media_store)
-    }
-
-    fn rasterize_at(
+    fn rasterize(
         &self,
         tile: &Tile,
         scale: f64,
         texture_store: &mut TextureStore,
         media_store: &MediaStore,
     ) -> Option<TextureId> {
-        // Tiles are rasterized at physical pixels, like the CPU rasterizers: the scene is built
-        // in CSS pixels and drawn under the scale into a texture `scale` times the tile's size.
-        // A zoom tile's size is chosen to make that a whole number of pixels.
-        let px = |v: f64| ((v * scale).round() as u32).max(1);
-        let (width, height) = (px(tile.rect.width), px(tile.rect.height));
+        // Tiles are rasterized at device pixels, as the CPU rasterizers do: the texture covers the
+        // device pixels the tile is shown on at `scale`, each edge rounded on its own, so at a
+        // scale that is not a whole number neighbouring tiles share their edges.
+        let (origin_x, origin_y, width, height) =
+            tile_device_rect(tile.rect.x, tile.rect.y, tile.rect.width, tile.rect.height, scale);
+        let (width, height) = (width.max(1), height.max(1));
 
         let mut scene = Scene::new();
 
         let tile_size = Dimension::new(tile.rect.width, tile.rect.height);
-
-        let clip = Rect::new(0.0, 0.0, tile_size.width, tile_size.height);
-        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
 
         let affine = Affine::translate(Vec2::new(-tile.rect.x, -tile.rect.y));
 
@@ -188,15 +180,20 @@ impl Rasterable for VelloRasterizer {
             );
         }
 
-        scene.pop_layer();
-
-        let scene = if scale != 1.0 {
-            let mut scaled = Scene::new();
-            scaled.append(&scene, Some(Affine::scale(scale)));
-            scaled
-        } else {
-            scene
-        };
+        // CSS px `p` lands on device px `p * scale - origin`, the same mapping in every tile, so
+        // what crosses a tile edge lines up with its other half. The scene above is relative to
+        // the tile's corner, which is not on a whole device pixel at every scale. Clipped to the
+        // texture, not to the tile's CSS edge, so an edge column is not left part covered.
+        let to_device = Affine::translate(Vec2::new(
+            tile.rect.x * scale - origin_x as f64,
+            tile.rect.y * scale - origin_y as f64,
+        )) * Affine::scale(scale);
+        let mut scaled = Scene::new();
+        let clip = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        scaled.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+        scaled.append(&scene, Some(to_device));
+        scaled.pop_layer();
+        let scene = scaled;
 
         let device: &vello::wgpu::Device = &self.resources.device;
         let queue: &vello::wgpu::Queue = &self.resources.queue;

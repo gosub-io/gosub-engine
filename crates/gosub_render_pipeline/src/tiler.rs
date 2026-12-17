@@ -185,6 +185,9 @@ pub struct TileList {
     /// runs were shaped against. A scroll that only extends the raster window keeps the grid,
     /// and that is the case the cache exists for.
     pub shape_cache: Arc<ShapeCache>,
+    /// How far past its box an element counts as painting, for the tiles it is assigned to (see
+    /// [`Self::with_scale`]).
+    seam_reach: f64,
 }
 
 impl Debug for TileList {
@@ -328,6 +331,7 @@ impl TileList {
             next_node_id: Arc::new(RwLock::new(TileId::new(0))),
             default_tile_dimension: dimension,
             shape_cache: Arc::new(ShapeCache::new()),
+            seam_reach: 0.0,
         }
     }
 
@@ -343,7 +347,24 @@ impl TileList {
             next_node_id: Arc::new(RwLock::new(TileId::new(0))),
             default_tile_dimension: dimension,
             shape_cache: Arc::new(ShapeCache::new()),
+            seam_reach: 0.0,
         }
+    }
+
+    /// Tiles for pixels drawn at `scale` device px per CSS px. A tile's pixels reach past its CSS
+    /// rect: its device edges are rounded to whole pixels
+    /// ([`tile_device_rect`](crate::render::backend::tile_device_rect)), up to half a device px
+    /// out at a scale that is not a whole number. Ink that lands there belongs to the tile too,
+    /// or a glyph ending a fraction of a pixel short of the edge loses the column it half covers,
+    /// so an element that close is assigned to it as well. At a whole scale the edges are exact
+    /// and nothing more is assigned.
+    pub fn with_scale(mut self, scale: f64) -> Self {
+        self.seam_reach = if scale.fract() == 0.0 || scale <= 0.0 {
+            0.0
+        } else {
+            0.5 / scale
+        };
+        self
     }
 
     /// Tile the whole page. The tile count grows with the page, so only tools and tests that
@@ -478,7 +499,7 @@ impl TileList {
                 for &eid in &layer.elements {
                     if let Some(el) = self.layer_list.layout_tree.get_node_by_id(eid) {
                         // Ink and all: a scaled shadow can reach rows the box does not.
-                        let m = self.layer_list.to_page(eid, ink_box(doc, el));
+                        let m = self.layer_list.to_page(eid, ink_box(doc, el, self.seam_reach));
                         if m.width > 0.0 && m.height > 0.0 {
                             min_x = min_x.min(m.x);
                             min_y = min_y.min(m.y);
@@ -509,7 +530,7 @@ impl TileList {
                     log::warn!("Warning: Element {:?} not found in layout tree!", element_id);
                     continue;
                 };
-                let mut margin_box = ink_box(doc, element);
+                let mut margin_box = ink_box(doc, element, self.seam_reach);
                 // Only the part its clips let through needs tiles, where its transforms put it.
                 if let Some(placement) = self.layer_list.placement(element_id) {
                     match placement.page_bounds(margin_box) {
@@ -616,12 +637,14 @@ fn tile_elements(index: &LayerIndex, tile_rect: Rect) -> Vec<TiledLayoutElement>
         .collect()
 }
 
-/// What an element paints over: its paint extent and the ink past it. An outline and an outer
-/// or text shadow paint outside the margin box; without this they are clipped at the edge of a
-/// tile the element isn't assigned to.
-fn ink_box(doc: &dyn PipelineDocument, el: &LayoutElementNode) -> Rect {
+/// What an element paints over: its paint extent and the ink past it, and `reach` further out
+/// on every side ([`TileList::with_scale`]). An outline and an outer or text shadow paint
+/// outside the margin box; without this they are clipped at the edge of a tile the element
+/// isn't assigned to. A box with no area paints nothing of its own to reach with.
+fn ink_box(doc: &dyn PipelineDocument, el: &LayoutElementNode, reach: f64) -> Rect {
     let b = paint_extent(el);
-    let ext = ink_extent(doc, el);
+    let reach = if b.width > 0.0 && b.height > 0.0 { reach } else { 0.0 };
+    let ext = ink_extent(doc, el) + reach;
     if ext > 0.0 {
         Rect::new(b.x - ext, b.y - ext, b.width + ext * 2.0, b.height + ext * 2.0)
     } else {

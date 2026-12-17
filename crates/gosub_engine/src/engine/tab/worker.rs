@@ -360,7 +360,8 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Scale and offset last reported with [`EngineEvent::VisualViewportChanged`]; `None` while
     /// nothing has been reported since the layout viewport was last set up.
     reported_visual: Option<(f64, f64, f64)>,
-    /// The embedder's display scale ([`TabCommand::SetDisplayScale`]).
+    /// Device px per CSS px the embedder shows the tab at, page zoom included
+    /// ([`TabCommand::SetDisplayScale`]).
     display_scale: Option<f32>,
     /// The view the GPU tile frame on screen was composited for: a pinch changes it without
     /// changing the page, and still needs a new frame.
@@ -1755,11 +1756,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 if self.zone_context.render_backend.raster_strategy() != RasterStrategy::None
                     && !self.zone_context.render_backend.gpu_tile_compositing()
                 {
-                    let dpr = self.zone_context.render_backend.device_pixel_ratio();
-                    // Same DPR guard as the render path: cached tiles rasterized at a different
-                    // DPR are the wrong physical size for this frame.
-                    self.context.invalidate_raster_if_dpr_changed(dpr);
-                    if let Some(handle) = self.context.take_scroll_handle(dpr) {
+                    // Same scale guard as the render path: cached tiles rasterized at another
+                    // scale are the wrong size for this frame.
+                    self.context.set_display_scale(self.display_scale());
+                    if let Some(handle) = self.context.take_scroll_handle() {
                         self.runtime.committed_scene_epoch = self.context.scene_epoch();
                         self.submit_frame(handle);
                         return ControlFlow::Continue;
@@ -1891,6 +1891,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::SetDisplayScale { scale } => {
                 self.display_scale = (scale.is_finite() && scale > 0.0).then_some(scale);
+                // Now, not at the next frame: the page sees the scale as its device pixel ratio.
+                self.context.set_display_scale(self.display_scale());
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -2917,7 +2919,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     tile_count,
                     tile_bytes,
                     scene_epoch: self.context.scene_epoch(),
-                    raster_dpr: self.zone_context.render_backend.device_pixel_ratio(),
+                    raster_scale: self.context.raster_scale(),
                 },
             };
             // A page sees the form a document POSTed to it, and which document that was, so
@@ -3756,22 +3758,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // through to the display-list path below so the backend draws those tiles into a GPU
         // texture and the host presents a `WgpuTextureId` instead of compositing CPU tiles.
         //
-        // DPR comes from the backend: every backend that honours it rasterizes at physical
-        // pixels on a HiDPI host. Only the null backend stays at 1.
+        // Tiles are rasterized at the tab's raster scale, the size they are shown at.
         let remote_render = self.context.remote_render_active();
         if remote_render
             || (render_backend.raster_strategy() != RasterStrategy::None && !render_backend.renders_to_gpu_texture())
         {
-            let dpr = render_backend.device_pixel_ratio();
             let frame_started = std::time::Instant::now();
 
-            // The host can change the DPR behind our back (page zoom writes the global atomic),
-            // which invalidates every cached tile's pixel size. Do this before the scroll fast
-            // path, which would otherwise hand back old tiles stamped with the new DPR.
-            self.context.invalidate_raster_if_dpr_changed(dpr);
+            // A host that sets no scale of its own can change the process-wide default behind
+            // our back, which invalidates every cached tile's pixel size. Do this before the
+            // scroll fast path, which would otherwise hand back old tiles stamped with the new
+            // scale.
+            self.context.set_display_scale(self.display_scale());
 
             // Scroll-only fast path: tiles are still valid, only the offset changed.
-            if let Some(handle) = self.context.take_scroll_handle(dpr) {
+            if let Some(handle) = self.context.take_scroll_handle() {
                 self.runtime.committed_scene_epoch = self.context.scene_epoch();
                 self.submit_frame(handle);
                 self.report_frame("scroll", frame_started);
@@ -3802,7 +3803,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             }
             let scene_epoch = self.context.scene_epoch();
-            if let Some(handle) = self.context.tile_cache_handle(dpr) {
+            if let Some(handle) = self.context.tile_cache_handle() {
                 self.runtime.committed_scene_epoch = scene_epoch;
                 self.submit_frame(handle);
             }
@@ -3822,28 +3823,34 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // The viewport is CSS pixels, the texture is physical ones. Sizing the texture in
             // CSS pixels leaves the host to upscale it, which reads as blurry text rather than
             // as the scaling bug it is. The backend scales its scene to match (or, on the GPU
-            // tile path, rasterizes its tiles at this ratio), so the page is re-rendered at
+            // tile path, rasterizes its tiles at this scale), so the page is re-rendered at
             // this resolution instead of stretched.
             //
-            // Sized from the layout viewport, which is set first: with mobile viewport handling
-            // it is wider than the screen, and the embedder shows the texture scaled to fit.
+            // Sized from the layout viewport, which is set first, at the tab's raster scale: with
+            // mobile viewport handling the layout is wider than the screen, and the raster scale
+            // takes the fit in, so the texture holds the pixels the screen shows.
             // Composited GPU tiles are the exception: their frame is the screen at the display
             // scale, showing the visual viewport, so a zoomed-in page is drawn sharp and the
             // embedder shows it pixel for pixel.
             self.apply_viewport();
-            let dpr = render_backend.device_pixel_ratio().max(1);
+            // Tiles and scenes are drawn at the tab's scale; page zoom (or a move to another
+            // display) changes it under resident tiles, which would be stretched.
+            self.context.set_display_scale(self.display_scale());
             let surface_size = if render_backend.gpu_tile_compositing() {
-                let scale = self.display_scale.map_or(f64::from(dpr), f64::from);
+                let scale = self.display_scale();
                 let px = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
                 SurfaceSize {
                     width: px(self.desired_viewport.width),
                     height: px(self.desired_viewport.height),
                 }
             } else {
-                let mut size = self.context.viewport().as_size();
-                size.width *= dpr;
-                size.height *= dpr;
-                size
+                let scale = self.context.raster_scale();
+                let px = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
+                let viewport = self.context.viewport();
+                SurfaceSize {
+                    width: px(viewport.width),
+                    height: px(viewport.height),
+                }
             };
 
             let surface_recreated = self.ensure_surface_tracked(render_backend.clone(), surface_size)?;
@@ -3854,9 +3861,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // `composite_tiles` blits the resident tiles into the surface. Same pipeline, only the
             // tile storage + compositor differ between CPU and GPU backends.
             if render_backend.gpu_tile_compositing() {
-                // Resident tiles were rasterized at the DPR they were made at; page zoom (or a
-                // move to another display) changes it under them, and they would be stretched.
-                self.context.invalidate_raster_if_dpr_changed(dpr);
                 {
                     // If `pipeline.rasterize` shows up here during a pure scroll, the page is being
                     // re-rasterized (it should not be - scroll only re-composites cached tiles).
@@ -3864,7 +3868,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.context.rebuild_pipeline_cache_if_needed();
                 }
                 let scene_epoch = self.context.scene_epoch();
-                let view = self.composite_view(dpr);
+                let view = self.composite_view();
                 let zoom_changed = {
                     let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::GpuZoomTiles);
                     self.context.update_zoom_tiles(&view, self.pinch_at.is_none())
@@ -4119,8 +4123,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// Tell the context how finely the page is drawn, for it to tell which scrolls show.
     fn sync_scroll_scale(&mut self) {
-        let dpr = self.zone_context.render_backend.device_pixel_ratio().max(1);
-        let scale = self.composite_view(dpr).scale;
+        let scale = self.composite_view().scale;
         self.context.set_scroll_scale(scale);
     }
 
@@ -4145,14 +4148,23 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// The view a GPU tile composite shows: the visual viewport, drawn at the display scale.
-    fn composite_view(&self, dpr: u32) -> CompositeView {
-        let display_scale = self.display_scale.map_or(f64::from(dpr), f64::from);
+    fn composite_view(&self) -> CompositeView {
         CompositeView {
             scroll: self.context.scroll_xy(),
             origin: self.visual.offset(),
             size: self.visual.size(),
-            scale: self.visual.scale() * display_scale,
+            scale: self.visual.scale() * self.display_scale(),
         }
+    }
+
+    /// Device px per screen CSS px the tab is shown at: the embedder's display scale, page zoom
+    /// included, else the backend's device pixel ratio.
+    fn display_scale(&self) -> f64 {
+        let scale = self.display_scale.map_or_else(
+            || f64::from(self.zone_context.render_backend.device_pixel_ratio()),
+            f64::from,
+        );
+        gosub_render_pipeline::render::display_scale(scale)
     }
 
     /// Bind local+session storage handles into the underlying browsing context.

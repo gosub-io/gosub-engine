@@ -18,7 +18,7 @@ use gosub_engine::tab::TabId;
 use gosub_engine::zone::{ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
-use gosub_render_pipeline::render::backend::{anchored_tile_pos, CachedTile, ExternalHandle};
+use gosub_render_pipeline::render::backend::{tile_screen_pos, CachedTile, ExternalHandle};
 use gosub_render_pipeline::render::DefaultCompositor;
 use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
 use gosub_renderer_skia::{SkiaBackend, SkiaFontSystem};
@@ -50,7 +50,8 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
 
 struct TileDrawState {
     tiles: Arc<Vec<CachedTile>>,
-    dpr: u32,
+    /// Device px per CSS px the tiles were drawn at.
+    scale: f64,
 }
 
 // ── GL helper ─────────────────────────────────────────────────────────────────
@@ -222,20 +223,18 @@ fn main() {
                     canvas.clear(skia_safe::Color4f::new(1.0, 1.0, 1.0, 1.0));
 
                     let (scroll_x, scroll_y) = local_scroll_render.get();
-                    let dpr = state.dpr as f32;
-
                     for tile in state.tiles.iter() {
-                        // anchored_tile_pos handles scroll / fixed / sticky uniformly (in CSS px);
-                        // scale the result to physical pixels for the GL surface.
-                        let (vx, vy) = anchored_tile_pos(
-                            tile.page_x as f64,
-                            tile.page_y as f64,
-                            scroll_x as f64,
-                            scroll_y as f64,
+                        // The tile's place in physical px - scroll, fixed and sticky alike -
+                        // rounded as the tile's own edges were, so neighbours meet at any scale.
+                        let (px, py) = tile_screen_pos(
+                            f64::from(tile.page_x),
+                            f64::from(tile.page_y),
+                            f64::from(scroll_x),
+                            f64::from(scroll_y),
                             tile.anchor,
+                            state.scale,
                         );
-                        let px = (vx * dpr as f64).round() as i32;
-                        let py = (vy * dpr as f64).round() as i32;
+                        let (px, py) = (px as i32, py as i32);
                         let tw = tile.width as i32;
                         let th = tile.height as i32;
 
@@ -290,13 +289,13 @@ fn main() {
                 while let Some(()) = rx_redraw.recv().await {
                     if let Some(ExternalHandle::TileCache {
                         tiles,
-                        dpr,
+                        scale,
                         scroll_x,
                         scroll_y,
                         ..
                     }) = compositor_rx.frame_for(tab_id)
                     {
-                        *local_tiles.borrow_mut() = Some(TileDrawState { tiles, dpr });
+                        *local_tiles.borrow_mut() = Some(TileDrawState { tiles, scale });
                         local_scroll.set((scroll_x, scroll_y));
                     }
                     gl_area.queue_render();

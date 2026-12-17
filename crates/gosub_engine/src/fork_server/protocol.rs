@@ -50,9 +50,10 @@ pub enum ToForkServer {
         tab: String,
         viewport_width: f64,
         viewport_height: f64,
-        /// The broker's device-pixel ratio. Tile pixels are physical; the
-        /// renderer is another process, so the host's global does not reach it.
-        dpr: u32,
+        /// Device px per CSS px the tab is drawn at, page zoom included. Tile
+        /// pixels are device pixels; the renderer is another process, so the
+        /// tab's scale has to be sent.
+        dpr: f64,
         /// The tab's media preferences the page's `@media` queries and
         /// `light-dark()` answer to: the renderer has no settings to read.
         media: MediaPrefs,
@@ -124,7 +125,7 @@ pub enum ToRenderer {
         viewport_height: f64,
         /// See [`ToForkServer::RenderPage::dpr`]; a retained page keeps it
         /// until the next navigate.
-        dpr: u32,
+        dpr: f64,
         /// See [`ToForkServer::RenderPage::media`]; kept until the next
         /// navigate or a [`ToRenderer::Resize`] that brings others.
         media: MediaPrefs,
@@ -184,7 +185,7 @@ pub enum ToRenderer {
         tab: String,
         viewport_width: f64,
         viewport_height: f64,
-        dpr: u32,
+        dpr: f64,
         /// See [`ToForkServer::RenderPage::media`]. A change lays the page out
         /// in full: the tab's media overrides changed.
         media: MediaPrefs,
@@ -654,14 +655,15 @@ pub struct MediaPrefs {
     pub reduced_motion: gosub_css3::media_query::ReducedMotion,
     pub contrast: gosub_css3::media_query::Contrast,
     pub forced_colors: gosub_css3::media_query::ForcedColors,
-    /// The device pixel ratio the page sees instead of the render's own `dpr`, which tiles
-    /// are still drawn at: the tab's override, finite and above 0. `None` sees `dpr`.
+    /// The device pixel ratio the page sees, finite and above 0: the tab's override, else its
+    /// display scale. Tiles are drawn at the render's own `dpr`, which a page fitted to the
+    /// screen or a scale past the raster range makes another number. `None` sees `dpr`.
     pub device_pixel_ratio: Option<f32>,
 }
 
 impl MediaPrefs {
-    /// The part of `env` a render request carries. No ratio override: `env` cannot tell an
-    /// override from the host's ratio, so the tab sets that itself.
+    /// The part of `env` a render request carries, its device pixel ratio included: the ratio
+    /// the page sees, which is not the scale its tiles are drawn at.
     pub fn of(env: &gosub_css3::media_query::MediaEnvironment) -> Self {
         Self {
             media_type: env.media_type,
@@ -669,7 +671,7 @@ impl MediaPrefs {
             reduced_motion: env.reduced_motion,
             contrast: env.contrast,
             forced_colors: env.forced_colors,
-            device_pixel_ratio: None,
+            device_pixel_ratio: Some(env.device_pixel_ratio),
         }
     }
 

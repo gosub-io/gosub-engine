@@ -12,7 +12,7 @@ use gosub_engine::zone::{ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::{
-    anchored_tile_pos, blend_over_argb_u32, scale_premul_argb_u32, CachedTile, ExternalHandle,
+    blend_over_argb_u32, scale_premul_argb_u32, tile_screen_pos, CachedTile, ExternalHandle,
 };
 use gosub_render_pipeline::render::{DefaultCompositor, DEVICE_PIXEL_RATIO};
 use gosub_renderer_skia::SkiaFontSystem;
@@ -47,7 +47,8 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
 /// Lives on the GTK main thread - no locking needed.
 struct TileDrawState {
     tiles: Arc<Vec<CachedTile>>,
-    dpr: u32,
+    /// Device px per CSS px the tiles were drawn at.
+    scale: f64,
     viewport_width: u32,
     viewport_height: u32,
     page_height: f32,
@@ -174,7 +175,7 @@ fn main() {
                 while let Some(()) = rx_redraw.recv().await {
                     if let Some(ExternalHandle::TileCache {
                         tiles,
-                        dpr,
+                        scale,
                         viewport_width,
                         viewport_height,
                         page_height,
@@ -184,7 +185,7 @@ fn main() {
                     {
                         *local_tiles.borrow_mut() = Some(TileDrawState {
                             tiles,
-                            dpr,
+                            scale,
                             viewport_width,
                             viewport_height,
                             page_height,
@@ -213,10 +214,10 @@ fn main() {
             if let Some(state) = tiles_opt.as_ref() {
                 let (scroll_x, scroll_y) = local_scroll_draw.get();
                 log::debug!(
-                    "[draw] TileCache {}x{} dpr={} scroll=({:.1},{:.1}) tiles={}",
+                    "[draw] TileCache {}x{} scale={} scroll=({:.1},{:.1}) tiles={}",
                     state.viewport_width,
                     state.viewport_height,
-                    state.dpr,
+                    state.scale,
                     scroll_x,
                     scroll_y,
                     state.tiles.len()
@@ -274,7 +275,7 @@ fn main() {
                     ExternalHandle::TileCache {
                         viewport_width,
                         viewport_height,
-                        dpr,
+                        scale,
                         scroll_x,
                         scroll_y,
                         page_height,
@@ -283,7 +284,7 @@ fn main() {
                         // This arm is only reached if local_tiles was empty - should be rare.
                         let state = TileDrawState {
                             tiles,
-                            dpr,
+                            scale,
                             viewport_width,
                             viewport_height,
                             page_height,
@@ -570,11 +571,8 @@ fn render_dpr(widget: &impl IsA<gtk4::Widget>) -> u32 {
 }
 
 fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawState, scroll_x: f32, scroll_y: f32) {
-    let dpr_i = state.dpr as i32;
-    let dpr_f = state.dpr as f64;
-
-    let w_phys = w * dpr_i;
-    let h_phys = h * dpr_i;
+    let w_phys = (f64::from(w) * state.scale).round() as i32;
+    let h_phys = (f64::from(h) * state.scale).round() as i32;
 
     // CPU-blit tiles into a single image buffer, then paint it once.
     // This avoids per-tile Cairo compositing (which can produce 1-pixel seams at
@@ -598,17 +596,16 @@ fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawSt
         }
 
         for tile in state.tiles.iter() {
-            // Viewport position in CSS px from the engine's scroll (handles scroll, fixed and
-            // sticky uniformly), then scaled to device px.
-            let (vx, vy) = anchored_tile_pos(
-                tile.page_x as f64,
-                tile.page_y as f64,
-                scroll_x as f64,
-                scroll_y as f64,
+            // The tile's place in device px - scroll, fixed and sticky alike - rounded as the
+            // tile's own edges were, so neighbours meet at any scale.
+            let (px, py) = tile_screen_pos(
+                f64::from(tile.page_x),
+                f64::from(tile.page_y),
+                f64::from(scroll_x),
+                f64::from(scroll_y),
                 tile.anchor,
+                state.scale,
             );
-            let px = (vx * dpr_f).round() as i64;
-            let py = (vy * dpr_f).round() as i64;
             let tw = tile.width as i64;
             let th = tile.height as i64;
 
@@ -653,15 +650,14 @@ fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawSt
         }
     }
 
-    // Apply device scale so GTK4 maps 1 CSS pixel → dpr physical pixels.
-    dst.set_device_scale(dpr_f, dpr_f);
+    // Apply device scale so GTK4 maps 1 CSS pixel -> `scale` physical pixels.
+    dst.set_device_scale(state.scale, state.scale);
 
     cr.set_source_surface(&dst, 0.0, 0.0).unwrap_or_default();
-    // `dst` is rendered at an integer DPR that is the ceil of the display's (possibly
-    // fractional) scale, so the draw context resamples it to the real device resolution.
-    // `Good` keeps that down/up-scale smooth (on a 1.5× display we rasterize at 2× then
-    // downscale - `Nearest` would alias that badly). All tiles were already CPU-blitted into
-    // this single surface, so there are no internal tile seams to worry about.
+    // `dst` is rendered at the scale the tiles were drawn at, which is the device resolution
+    // once the tab is told the display's scale; until then the draw context resamples it, and
+    // `Good` keeps that smooth. There are no internal tile seams to worry about here because
+    // all tiles were already CPU-blitted into this single surface.
     cr.source().set_filter(gtk4::cairo::Filter::Good);
     cr.paint().unwrap_or_default();
 }

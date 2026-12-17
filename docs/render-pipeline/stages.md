@@ -182,9 +182,9 @@ Returns `None` for tiles with no renderable content (mapped to `TileState::Empty
 
 Selected by naming `CairoBackend` in the config (see [../configuration.md](../configuration.md)).
 
-- **DPR:** reads `DEVICE_PIXEL_RATIO` static atomic (set by the GTK display thread from `area.scale_factor()`).
-- **Surface size:** `tile_css_width × DPR` by `tile_css_height × DPR` physical pixels.
-- **Context:** creates a `cairo::Context`, scales it by DPR so all CSS-pixel coordinates map to physical pixels, then dispatches commands:
+- **Scale:** the tab's raster scale, passed to `Rasterable::rasterize` (device px per CSS px, page zoom included; need not be a whole number).
+- **Surface size:** the tile's device rect at that scale (`tile_device_rect`).
+- **Context:** creates a `cairo::Context` and maps CSS px to device px (`p * scale - origin`), then dispatches commands:
   - `Rectangle` → `rectangle::do_paint_rectangle()` — path + fill; handles borders and border-radius.
   - `Text` → `text::glyphs::do_paint_text()` — draws the command's pre-shaped glyph runs with `show_glyphs` against FreeType faces; shaping happened earlier in the painter through the configured `FontSystem` — see [../fonts.md](../fonts.md).
   - `Svg` → `svg::do_paint_svg()` via resvg.
@@ -194,9 +194,9 @@ Selected by naming `CairoBackend` in the config (see [../configuration.md](../co
 
 Selected by naming `SkiaBackend` in the config (see [../configuration.md](../configuration.md)).
 
-- **DPR:** reads the global `DEVICE_PIXEL_RATIO` atomic at rasterize time (like Cairo).
-- **Surface size:** `tile_css_width × DPR` by `tile_css_height × DPR` physical pixels; the canvas is scaled by DPR so paint commands stay in CSS coordinates.
-- **Context:** creates a `skia_safe` raster surface, clips to tile bounds, pre-translates canvas by `-tile.rect.x, -tile.rect.y` so paint commands work in page coordinates, then dispatches:
+- **Scale:** the tab's raster scale, passed to `Rasterable::rasterize` (like Cairo).
+- **Surface size:** the tile's device rect at that scale (`tile_device_rect`); the canvas is scaled so paint commands stay in CSS coordinates.
+- **Context:** creates a `skia_safe` raster surface, clips to the whole surface, translates the canvas by minus the tile's device origin and scales it by the raster scale, so paint commands work in page coordinates, then dispatches:
   - `Rectangle` → `rectangle::do_paint_rectangle()` — `draw_rect` / `draw_round_rect`; handles solid fills and borders.
   - `Text` → `text::glyphs::do_paint_text()` — builds a `TextBlob` from the command's pre-shaped glyph run and draws it with `draw_text_blob()`.
   - `Svg` → `svg::do_paint_svg()`.
@@ -239,7 +239,7 @@ for tile in cache.tiles {
 
 ### Skia bypass (TileCache path)
 
-With the Skia backend, `pipeline_composite()` and `RenderBackend::render()` are not called. Instead the engine calls `tile_cache_handle(dpr)` which wraps the same `Arc<Vec<CachedTile>>` into an `ExternalHandle::TileCache` and submits it to the compositor. The host window thread composites the tiles directly — for example, by uploading each tile as a Skia image and calling `draw_image()` on a GPU canvas.
+With the Skia backend, `pipeline_composite()` and `RenderBackend::render()` are not called. Instead the engine calls `tile_cache_handle()` which wraps the same `Arc<Vec<CachedTile>>` into an `ExternalHandle::TileCache` and submits it to the compositor. The host window thread composites the tiles directly — for example, by uploading each tile as a Skia image and calling `draw_image()` on a GPU canvas.
 
 ---
 
@@ -259,9 +259,9 @@ With the Skia backend, `pipeline_composite()` and `RenderBackend::render()` are 
 
 ### Scroll fast paths
 
-**Cairo**: `take_scroll_handle(dpr)` returns `Some(TileCache)` only when `scroll_dirty && !render_dirty`. The tab worker submits the handle immediately (in the scroll event handler, not waiting for the next tick) to eliminate up to 33 ms of latency at 30 fps.
+**Cairo**: `take_scroll_handle()` returns `Some(TileCache)` only when `scroll_dirty && !render_dirty`. The tab worker submits the handle immediately (in the scroll event handler, not waiting for the next tick) to eliminate up to 33 ms of latency at 30 fps.
 
-**Skia**: `tile_cache_handle(dpr)` is called unconditionally after `rebuild_render_list_if_needed()`. The TileCache is always submitted regardless of what triggered the dirty flag.
+**Skia**: `tile_cache_handle()` is called unconditionally after `rebuild_render_list_if_needed()`. The TileCache is always submitted regardless of what triggered the dirty flag.
 
 ### Hover hit-testing
 

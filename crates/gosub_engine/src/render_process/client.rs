@@ -70,7 +70,7 @@ pub fn render_page(
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr: loader.raster_scale(),
             media: loader.media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,

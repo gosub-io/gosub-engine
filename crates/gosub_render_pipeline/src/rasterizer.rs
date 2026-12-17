@@ -12,21 +12,18 @@ use std::sync::Arc;
 pub use gosub_interface::render::backend::RasterStrategy;
 
 pub trait Rasterable {
-    /// Rasterize at the device pixel ratio.
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId>;
-
-    /// Rasterize at `scale` texture pixels per CSS px, which need not be a whole number: a
-    /// zoomed-in page is drawn sharp at the size it is shown. Only GPU tile compositing asks for
-    /// a scale of its own; a rasterizer that cannot draw at one draws at the device pixel ratio.
-    fn rasterize_at(
+    /// Rasterize `tile` at `scale` texture pixels per CSS px, which need not be a whole number:
+    /// a page zoomed to 150% is drawn at the size it is shown, not at 2x and shrunk. The texture
+    /// covers the device rect [`tile_device_rect`] gives, so neighbouring tiles share their edges.
+    ///
+    /// [`tile_device_rect`]: crate::render::backend::tile_device_rect
+    fn rasterize(
         &self,
         tile: &Tile,
-        _scale: f64,
+        scale: f64,
         texture_store: &mut TextureStore,
         media_store: &MediaStore,
-    ) -> Option<TextureId> {
-        self.rasterize(tile, texture_store, media_store)
-    }
+    ) -> Option<TextureId>;
 
     /// The font system this rasterizer draws with, so the layouter can measure against the very
     /// same font collection. `None` for rasterizers that don't shape through a [`FontSystem`]
@@ -43,6 +40,7 @@ impl Rasterable for NullRasterizer {
     fn rasterize(
         &self,
         _tile: &Tile,
+        _scale: f64,
         _texture_store: &mut TextureStore,
         _media_store: &MediaStore,
     ) -> Option<TextureId> {
@@ -382,10 +380,11 @@ pub fn tile_cache_key(tile: &crate::tiler::Tile) -> TileCacheKey {
     (tile.rect.x.to_bits(), tile.rect.y.to_bits(), tile.layer_id.as_u64(), h)
 }
 
-/// Sequential per-tile rasterization, used by GPU backends (e.g. Vello) whose shared
+/// Sequential per-tile rasterization at `scale`, used by GPU backends (e.g. Vello) whose shared
 /// `Mutex<Renderer>` rules out parallelism. No dirty-tile cache, so it returns an empty one.
 pub fn rasterize_sequential(
     rasterizer: &(dyn Rasterable + Send + Sync),
+    scale: f64,
     layer_ids: &[crate::layering::layer::LayerId],
     tile_list: &mut crate::tiler::TileList,
     full_page_rect: crate::common::geo::Rect,
@@ -403,7 +402,7 @@ pub fn rasterize_sequential(
         for tile_id in tile_ids {
             if let Some(tile) = tile_list.get_tile_mut(tile_id) {
                 if tile.state == TileState::Dirty {
-                    match rasterizer.rasterize(tile, &mut texture_store, media_store) {
+                    match rasterizer.rasterize(tile, scale, &mut texture_store, media_store) {
                         Some(texture_id) => {
                             tile.texture_id = Some(texture_id);
                             tile.state = TileState::Ready;
@@ -447,11 +446,14 @@ pub fn rasterize_sequential(
     (tiles, std::collections::HashMap::new())
 }
 
-/// Parallel per-tile rasterization with the dirty-tile pixel cache, used by CPU backends
-/// (Cairo, Skia) whose rasterizers are `Send + Sync`. Dirty tiles whose content hash still
-/// matches `prev_tile_cache` reuse those pixels; the rest go to a rayon worker.
+/// Parallel per-tile rasterization at `scale` with the dirty-tile pixel cache, used by CPU
+/// backends (Cairo, Skia) whose rasterizers are `Send + Sync`. Dirty tiles whose content hash
+/// still matches `prev_tile_cache` reuse those pixels; the rest go to a rayon worker. The cache
+/// holds pixels of one scale: its owner drops it when the scale changes.
+#[allow(clippy::too_many_arguments)]
 pub fn rasterize_parallel(
     rasterizer: &(dyn Rasterable + Send + Sync),
+    scale: f64,
     layer_ids: &[crate::layering::layer::LayerId],
     tile_list: &mut crate::tiler::TileList,
     full_page_rect: crate::common::geo::Rect,
@@ -505,7 +507,7 @@ pub fn rasterize_parallel(
 
             let mut local_store = TextureStore::new();
             let baked = rasterizer
-                .rasterize(tile, &mut local_store, media_store)
+                .rasterize(tile, scale, &mut local_store, media_store)
                 .and_then(|tid| local_store.get(tid))
                 .map(|tex| BakedTile {
                     page_x: tile.rect.x,
@@ -576,10 +578,11 @@ pub fn cpu_cached_tiles(baked: &[BakedTile]) -> Vec<CachedTile> {
 /// Placed GPU tiles for the current page, in page coordinates - handed to a GPU backend's
 /// `composite_tiles` step. Empty for CPU backends.
 ///
-/// The tiles were rasterized at `dpr`, which gives their size on the page.
+/// Page tiles are `tile_size` CSS px square, whatever their size in device px: placed by it,
+/// neighbouring tiles share their edges on screen.
 pub fn collect_placed_gpu_tiles<'a>(
     baked: impl IntoIterator<Item = &'a BakedTile>,
-    dpr: f64,
+    tile_size: f64,
 ) -> Vec<crate::render::backend::PlacedGpuTile> {
     baked
         .into_iter()
@@ -588,8 +591,8 @@ pub fn collect_placed_gpu_tiles<'a>(
                 Some(crate::render::backend::PlacedGpuTile {
                     page_x: t.page_x as f32,
                     page_y: t.page_y as f32,
-                    width: (f64::from(t.width) / dpr) as f32,
-                    height: (f64::from(t.height) / dpr) as f32,
+                    width: tile_size as f32,
+                    height: tile_size as f32,
                     texture_id: tile.id(),
                     opacity: t.opacity,
                     anchor: t.anchor,
