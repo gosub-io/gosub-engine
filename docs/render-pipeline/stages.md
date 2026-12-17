@@ -170,13 +170,14 @@ pub trait Rasterable {
     fn rasterize(
         &self,
         tile: &Tile,
+        scale: f64,
         texture_store: &mut TextureStore,
         media_store: &MediaStore,
     ) -> Option<TextureId>;
 }
 ```
 
-Returns `None` for tiles with no renderable content (mapped to `TileState::Empty`).
+`scale` is device px per CSS px, the tab's raster scale; the texture covers the tile's device rect at it (`tile_device_rect`). Returns `None` for tiles with no renderable content (mapped to `TileState::Empty`).
 
 ### Cairo rasterizer (`crates/gosub_renderer_cairo`)
 
