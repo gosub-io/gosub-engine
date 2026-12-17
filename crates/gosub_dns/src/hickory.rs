@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
+pub(crate) type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
 
 /// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
@@ -29,11 +29,6 @@ pub struct Hickory {
 
 impl Hickory {
     pub(crate) fn new(remote: &Remote) -> Result<Hickory, String> {
-        // The other pool options keep hickory's defaults: two servers asked at once, the
-        // fastest first (so the list's order does not count), random source ports. Retries
-        // are `RetryDnsHandle`'s.
-        let mut options = ResolverOpts::default();
-        options.timeout = remote.timeout;
         let servers = remote.nameservers.iter().map(|addr| {
             let mut udp = ConnectionConfig::udp();
             udp.port = addr.port();
@@ -42,25 +37,44 @@ impl Hickory {
             NameServerConfig::new(addr.ip(), true, vec![udp, tcp])
         });
         let tls = TlsConfig::new().map_err(|e| e.to_string())?;
-        let context = Arc::new(PoolContext::new(options, tls));
-        let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
-        let hosts = remote.hosts.as_ref().map(|contents| {
-            let mut hosts = Hosts::default();
-            // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
-            // Lines that do not parse are skipped, as the system's own resolver does.
-            let contents = String::from_utf8_lossy(contents);
-            if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
-                log::warn!("the hosts file was not read to the end: {e}");
-            }
-            Arc::new(hosts)
-        });
         Ok(Hickory {
-            client: RetryDnsHandle::new(pool, remote.retries),
-            hosts,
+            client: client(servers, remote.timeout, remote.retries, tls),
+            hosts: hosts(remote),
             #[cfg(test)]
             finished: Arc::default(),
         })
     }
+}
+
+/// A client for `servers`; `retries` are the tries after the first.
+pub(crate) fn client(
+    servers: impl IntoIterator<Item = NameServerConfig>,
+    timeout: Duration,
+    retries: usize,
+    tls: TlsConfig,
+) -> Client {
+    // The other pool options keep hickory's defaults: two servers asked at once, the fastest
+    // first (so the list's order does not count), random source ports. Retries are
+    // `RetryDnsHandle`'s.
+    let mut options = ResolverOpts::default();
+    options.timeout = timeout;
+    let context = Arc::new(PoolContext::new(options, tls));
+    let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
+    RetryDnsHandle::new(pool, retries)
+}
+
+/// The hosts file the broker read, when it is used.
+pub(crate) fn hosts(remote: &Remote) -> Option<Arc<Hosts>> {
+    remote.hosts.as_ref().map(|contents| {
+        let mut hosts = Hosts::default();
+        // hickory stops at the first line that is not UTF-8, so the contents go in lossy.
+        // Lines that do not parse are skipped, as the system's own resolver does.
+        let contents = String::from_utf8_lossy(contents);
+        if let Err(e) = hosts.read_hosts_conf(contents.as_bytes()) {
+            log::warn!("the hosts file was not read to the end: {e}");
+        }
+        Arc::new(hosts)
+    })
 }
 
 impl Resolver for Hickory {
@@ -74,7 +88,13 @@ impl Resolver for Hickory {
             // A task of its own: a caller that gives up (sonar's connect timeout) does not
             // cancel the query.
             let query = tokio::spawn(async move {
-                let answer = ask(&client, hosts.as_deref(), &name).await;
+                let answer = match query_name(&name) {
+                    Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
+                        Some(answer) => Ok(answer),
+                        None => ask(&client, query_name, Source::Nameserver).await,
+                    },
+                    Err(e) => Err(e),
+                };
                 #[cfg(test)]
                 finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 answer
@@ -88,39 +108,45 @@ impl Resolver for Hickory {
     fn flush(&self) {}
 }
 
-async fn ask(client: &Client, hosts: Option<&Hosts>, name: &str) -> Result<Answer, ResolveError> {
-    // From the labels as they are: `from_ascii` is a zone-file parser, with label rules of its
-    // own and backslash escapes, and the name is already normalized. Asked as written, with
-    // no search list.
+/// `name` as hickory asks it. From the labels as they are: `from_ascii` is a zone-file
+/// parser, with label rules of its own and backslash escapes, and the name is already
+/// normalized. Asked as written, with no search list.
+pub(crate) fn query_name(name: &str) -> Result<hickory_resolver::proto::rr::Name, ResolveError> {
     let labels = name.split('.').map(str::as_bytes);
-    let query_name = hickory_resolver::proto::rr::Name::from_labels(labels).map_err(|_| ResolveError::InvalidName)?;
+    hickory_resolver::proto::rr::Name::from_labels(labels).map_err(|_| ResolveError::InvalidName)
+}
 
-    if let Some(hosts) = hosts {
-        let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
-            .into_iter()
-            .filter_map(|kind| hosts.lookup_static_host(&Query::query(query_name.clone(), kind)))
-            .flat_map(|lookup| {
-                lookup
-                    .answers()
-                    .iter()
-                    .filter_map(|record| ip(&record.data))
-                    .collect::<Vec<_>>()
-            })
-            .map(|ip| SocketAddr::new(ip, 0))
-            .collect();
-        if !addrs.is_empty() {
-            return Ok(Answer {
-                addrs,
-                valid_until: None,
-                source: Source::Hosts,
-                cached: false,
-            });
-        }
-    }
+/// The hosts file's addresses for `name`, if it has any.
+pub(crate) fn from_hosts(hosts: Option<&Hosts>, name: &hickory_resolver::proto::rr::Name) -> Option<Answer> {
+    let addrs: Vec<SocketAddr> = [RecordType::AAAA, RecordType::A]
+        .into_iter()
+        .filter_map(|kind| hosts?.lookup_static_host(&Query::query(name.clone(), kind)))
+        .flat_map(|lookup| {
+            lookup
+                .answers()
+                .iter()
+                .filter_map(|record| ip(&record.data))
+                .collect::<Vec<_>>()
+        })
+        .map(|ip| SocketAddr::new(ip, 0))
+        .collect();
+    (!addrs.is_empty()).then_some(Answer {
+        addrs,
+        valid_until: None,
+        source: Source::Hosts,
+        cached: false,
+    })
+}
 
+/// Asks the servers of `client` for the addresses of `name`.
+pub(crate) async fn ask(
+    client: &Client,
+    name: hickory_resolver::proto::rr::Name,
+    source: Source,
+) -> Result<Answer, ResolveError> {
     let (v6, v4) = futures_util::join!(
-        addresses(client, query_name.clone(), RecordType::AAAA),
-        addresses(client, query_name, RecordType::A)
+        addresses(client, name.clone(), RecordType::AAAA),
+        addresses(client, name, RecordType::A)
     );
     // IPv6 first, as getaddrinfo orders them (RFC 6724) and Happy Eyeballs starts (RFC 8305).
     let mut addrs = Vec::new();
@@ -147,7 +173,7 @@ async fn ask(client: &Client, hosts: Option<&Hosts>, name: &str) -> Result<Answe
     Ok(Answer {
         addrs,
         valid_until,
-        source: Source::Nameserver,
+        source,
         cached: false,
     })
 }
@@ -476,7 +502,7 @@ mod tests {
             assert_eq!(server.asked(RecordType::A).last().map(|(n, _)| n.as_str()), Some(name));
         }
         // A backslash is a character, not an escape: the server gets the name given.
-        let _ = ask(&dns.client, None, "a\\.b.test").await;
+        let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver).await;
         let asked = server.asked.lock().last().map(|(n, _, _)| n.clone());
         assert_eq!(asked.as_deref(), Some("a\\.b.test"));
 
