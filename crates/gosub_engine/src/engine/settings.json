@@ -65,7 +65,7 @@
       "label": "Name servers",
       "default": "m:",
       "restart": true,
-      "description": "IP addresses of the DNS servers to ask, with an optional port (192.0.2.1, 192.0.2.1:5353, [2001:db8::1]:5353). Used in nameservers mode only. Empty means the servers in /etc/resolv.conf, without the system's name services and without its search list. The queries are plaintext: anyone on the path sees the names."
+      "description": "IP addresses of the DNS servers to ask, with an optional port (192.0.2.1, 192.0.2.1:5353, [2001:db8::1]:5353). Used in nameservers mode only. Empty means the servers in /etc/resolv.conf, without the system's name services and without its search list; where that file is missing or unreadable (Windows) list at least one server. The queries are plaintext: anyone on the path sees the names."
     },
     {
       "key": "remote.retries",
