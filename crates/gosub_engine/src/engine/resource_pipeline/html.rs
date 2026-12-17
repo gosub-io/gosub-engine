@@ -151,6 +151,9 @@ pub struct HtmlPipelineImpl<C: RenderConfiguration> {
     scripts: Option<Arc<dyn crate::html::ScriptHostSource>>,
     /// What the last parse's web font load kept back; see [`HtmlPipeline::take_deferred_fonts`].
     deferred_fonts: super::webfonts::DeferredFonts,
+    /// The decoder process layout decodes images in, if it has one; the size of an image a
+    /// script asks about is read there too.
+    image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
 }
 
 impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
@@ -169,6 +172,12 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
     /// Run the document's inline scripts through hosts from `scripts`.
     pub fn scripts(mut self, scripts: Option<Arc<dyn crate::html::ScriptHostSource>>) -> Self {
         self.scripts = scripts;
+        self
+    }
+
+    /// Read the size of a script's images in `decoder`, not in this process.
+    pub fn image_decoder(mut self, decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>) -> Self {
+        self.image_decoder = decoder;
         self
     }
 
@@ -200,6 +209,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             scripting: true,
             scripts: None,
             deferred_fonts: super::webfonts::DeferredFonts::default(),
+            image_decoder: None,
         }
     }
 
@@ -431,6 +441,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             referrer: doc_url.clone(),
             referrer_policy: settled_policy,
             header_policy,
+            image_decoder: self.image_decoder.clone(),
         });
         if scripts_run {
             cfg.script_sources = Some(gate.clone());
@@ -572,6 +583,8 @@ struct ParseSheetGate {
     referrer_policy: Arc<std::sync::OnceLock<gosub_sonar::ReferrerPolicy>>,
     /// The response header's policy, should the document's never have been settled.
     header_policy: gosub_sonar::ReferrerPolicy,
+    /// Where the size of a script's image is read; `None` reads it here, as layout does then.
+    image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
 }
 
 impl ParseSheetGate {
@@ -583,12 +596,25 @@ impl ParseSheetGate {
         url: &str,
         kind: crate::net::types::ResourceKind,
     ) -> SheetBody {
+        self.body_at(waiting, url, kind, crate::net::types::Priority::High)
+            .await
+    }
+
+    /// [`Self::body`], a new fetch going at `priority`.
+    async fn body_at(
+        &self,
+        waiting: Option<tokio::sync::oneshot::Receiver<SheetBody>>,
+        url: &str,
+        kind: crate::net::types::ResourceKind,
+        priority: crate::net::types::Priority,
+    ) -> SheetBody {
         match waiting {
             Some(rx) => rx.await.ok().flatten(),
             None => {
-                fetch_subresource(
+                fetch_subresource_at(
                     url,
                     kind,
+                    priority,
                     &SubFetch {
                         zone_id: self.zone_id,
                         tab_id: self.tab_id,
@@ -637,6 +663,22 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
         ))?;
 
         Some(script_text(&fetched.bytes))
+    }
+
+    fn image_size_blocking(&self, url: &str) -> Option<(u32, u32)> {
+        // on a fetch thread of the script host, which is no runtime worker either; at the
+        // priority layout fetches images at
+        let fetched = self.runtime.block_on(self.body_at(
+            None,
+            url,
+            crate::net::types::ResourceKind::Image { imageset: false },
+            crate::net::types::Priority::Low,
+        ))?;
+        image_size(
+            self.image_decoder.as_deref(),
+            fetched.content_type.as_deref(),
+            &fetched.bytes,
+        )
     }
 }
 
@@ -747,6 +789,49 @@ pub(crate) fn script_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
 
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The natural width and height of an image of type `content_type`, for its `img` element's
+/// `load` event; `None` for bytes no decoder of layout takes, which is its `error`. Read where
+/// layout decodes: in `decoder`, the decoder process, when there is one, else here with the
+/// decoders layout uses. A raster image's size comes from its header when that can be read;
+/// an SVG is parsed, and a dimension it does not give is 0.
+pub(crate) fn image_size(
+    decoder: Option<&dyn gosub_interface::media_decoder::ImageDecoder>,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) -> Option<(u32, u32)> {
+    use gosub_interface::media_decoder::BrokeredDecode;
+    use gosub_render_pipeline::common::media::{DecodedMedia, MediaDecoderRegistry, RasterDecoder, SvgDecoder};
+
+    let px = |length: Option<f32>| length.map_or(0, |length| length.round() as u32);
+    if let Some(decoder) = decoder {
+        if let Ok(size) = decoder.dimensions(content_type, bytes) {
+            return Some(size);
+        }
+        // the child answers the size of no SVG, nor of a raster whose header it cannot read
+        let BrokeredDecode::Raster(image) = decoder.decode(content_type, bytes).ok()?;
+        return Some(match image.natural {
+            Some(natural) => (px(natural.width), px(natural.height)),
+            None => (image.intrinsic_width, image.intrinsic_height),
+        });
+    }
+
+    static DECODERS: std::sync::OnceLock<MediaDecoderRegistry> = std::sync::OnceLock::new();
+    let decoders = DECODERS.get_or_init(|| {
+        let mut registry = MediaDecoderRegistry::new();
+        registry.register(Box::new(RasterDecoder));
+        // fonts only matter to `<text>`, which is not drawn here
+        registry.register(Box::new(SvgDecoder::without_system_fonts()));
+        registry
+    });
+    if let Some(size) = decoders.dimensions(content_type, bytes) {
+        return Some(size);
+    }
+    match decoders.decode(content_type, bytes).ok()? {
+        DecodedMedia::Raster(image) => Some((image.intrinsic_width(), image.intrinsic_height())),
+        DecodedMedia::Vector(_, natural) => Some((px(natural.width), px(natural.height))),
+    }
 }
 
 /// What the post-parse stages need to fetch something the document scan missed.
@@ -1007,6 +1092,92 @@ mod tests {
     use tokio::time::sleep;
     use url::Url;
 
+    #[test]
+    fn an_image_size_comes_from_the_decoders_layout_uses() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        assert_eq!(image_size(None, Some("image/png"), &png), Some((3, 2)));
+        // the content type is a hint only
+        assert_eq!(image_size(None, Some("text/plain"), &png), Some((3, 2)));
+        let svg = |root: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' {root}></svg>").into_bytes();
+        assert_eq!(
+            image_size(None, Some("image/svg+xml"), &svg("width='24' height='12.4px'")),
+            Some((24, 12))
+        );
+        assert_eq!(image_size(None, None, &svg("width='1in' height='2em'")), Some((96, 32)));
+        // only a viewBox: loaded, without a natural size
+        assert_eq!(image_size(None, None, &svg("viewBox='0 0 10 10'")), Some((0, 0)));
+        assert_eq!(
+            image_size(
+                None,
+                Some("text/html"),
+                b"<!DOCTYPE html><p>gone</p><svg width='3' height='3'></svg>"
+            ),
+            None
+        );
+        assert_eq!(image_size(None, None, b""), None);
+    }
+
+    /// A decoder process that answers the size of no SVG, as the real one.
+    #[derive(Debug)]
+    struct Child;
+
+    impl gosub_interface::media_decoder::ImageDecoder for Child {
+        fn decode(
+            &self,
+            _mime: Option<&str>,
+            bytes: &[u8],
+        ) -> Result<gosub_interface::media_decoder::BrokeredDecode, gosub_interface::media_decoder::DecodeError>
+        {
+            use gosub_interface::media_decoder::{BrokeredDecode, DecodeError, NaturalSize, RasterImage};
+            if !bytes.starts_with(b"<svg") {
+                return Err(DecodeError::Unsupported("not an image".into()));
+            }
+            Ok(BrokeredDecode::Raster(RasterImage {
+                width: 1,
+                height: 1,
+                intrinsic_width: 300,
+                intrinsic_height: 150,
+                natural: Some(NaturalSize {
+                    width: Some(24.0),
+                    height: None,
+                    ratio: None,
+                }),
+                rgba: bytes::Bytes::from_static(&[0; 4]),
+            }))
+        }
+
+        fn dimensions(
+            &self,
+            _mime: Option<&str>,
+            bytes: &[u8],
+        ) -> Result<(u32, u32), gosub_interface::media_decoder::DecodeError> {
+            match bytes {
+                b"raster" => Ok((5, 6)),
+                _ => Err(gosub_interface::media_decoder::DecodeError::Unsupported(
+                    "no size".into(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_decoder_process_an_image_size_is_read_there() {
+        // bytes this process could not read: the answer is the child's
+        assert_eq!(image_size(Some(&Child), Some("image/png"), b"raster"), Some((5, 6)));
+        // an SVG: the child decodes it and says what it gives of its own size
+        assert_eq!(image_size(Some(&Child), None, b"<svg width='24'/>"), Some((24, 0)));
+        assert_eq!(image_size(Some(&Child), None, b"neither"), None);
+        // a PNG this process reads is still asked of the child
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        assert_eq!(image_size(Some(&Child), None, &png), None);
+    }
+
     // Minimal HTML that triggers 3 resource discoveries: link/script/img + a title.
     const HTML_WITH_RESOURCES: &str = r#"
         <html>
@@ -1215,6 +1386,7 @@ mod tests {
             referrer: Url::parse("https://example.com/dir/page").unwrap(),
             referrer_policy: Arc::new(std::sync::OnceLock::new()),
             header_policy: ReferrerPolicy::NoReferrer,
+            image_decoder: None,
         });
         (runtime, gate, asked)
     }

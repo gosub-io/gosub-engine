@@ -423,6 +423,7 @@ impl Node {
             _ => {
                 let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
                 copy_control_state::<R>(s, this.id, copy)?;
+                crate::image::cloned::<R>(s, copy)?;
                 wrap::<R>(s, copy)
             }
         }

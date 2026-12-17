@@ -10392,6 +10392,82 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The page's images are fetched for their `load` and `error` events: the parser's at
+    /// `DOMContentLoaded`, one a script makes when it gets its `src`.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_image_fires_load_or_error_once_it_came() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(7, 5)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (status, kind, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                    "/page" => (
+                        "200 OK",
+                        "text/html",
+                        b"<script>var seen = []</script>\
+                          <img src=/pic.png onload=\"seen.push('pic ' + this.naturalWidth + 'x' + this.naturalHeight)\">\
+                          <img src=/gone.png onerror=\"seen.push('gone')\">\
+                          <img src=/soft.png onload=\"seen.push('soft load')\" onerror=\"seen.push('soft')\">\
+                          <script>const late = new Image(); late.onload = () => seen.push('late'); \
+                          late.src = '/pic.png?late'</script>"
+                            .to_vec(),
+                    ),
+                    p if p.starts_with("/pic.png") => ("200 OK", "image/png", png.clone()),
+                    // a page that is no image, with an inline svg in it
+                    "/soft.png" => (
+                        "200 OK",
+                        "text/html",
+                        b"<!DOCTYPE html><p>not found</p><svg width='3' height='3'></svg>".to_vec(),
+                    ),
+                    _ => ("404 Not Found", "text/plain", b"no".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page"))
+            .await
+            .expect("navigation");
+        let mut seen = serde_json::Value::Null;
+        for _ in 0..100 {
+            seen = script_value(
+                script_answer(
+                    &tab,
+                    &mut events,
+                    "typeof seen === 'undefined' ? '' : seen.slice().sort().join()",
+                )
+                .await,
+            );
+            if seen == serde_json::json!("gone,late,pic 7x5,soft") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, serde_json::json!("gone,late,pic 7x5,soft"));
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A script of a file page may take the tab to another file.
     #[cfg(feature = "js")]
     #[tokio::test]
