@@ -372,34 +372,41 @@ fn read_server(get: &impl Fn(&str) -> String, doh: bool, error: &mut impl FnMut(
 /// The longest DoH URL or DoT server name taken.
 const MAX_SERVER_LEN: usize = 2048;
 
-/// The server name, port and path of a DoH URL.
+/// The server name, port and path of a DoH URL. The errors show only the URL's scheme, host
+/// and port: they are logged, and the rest may hold a password or an account's token.
 fn doh_url(value: &str) -> Result<(String, u16, String), String> {
-    let not_a_url = || format!("'{value}' is not an https URL with a host");
+    let not_a_url = || "not an https URL with a host".to_string();
     let url = url::Url::parse(value).map_err(|_| not_a_url())?;
+    let host = url.host_str().ok_or_else(not_a_url)?;
+    let shown = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    let shown = shown.as_str();
     if url.scheme() != "https" {
-        return Err(not_a_url());
+        return Err(format!("'{shown}' is not an https URL with a host"));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!("'{value}' has a user name or password, which DoH does not use"));
+        return Err(format!("'{shown}' has a user name or password, which DoH does not use"));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err(format!("'{value}' has a query or fragment, which DoH does not use"));
+        return Err(format!("'{shown}' has a query or fragment, which DoH does not use"));
     }
     let name = match url.host() {
-        Some(url::Host::Domain(name)) => tls_name(value, name)?,
+        Some(url::Host::Domain(name)) => tls_name(shown, name)?,
         Some(url::Host::Ipv4(ip)) => ip.to_string(),
         // hickory makes the request's authority of the server name, and an IPv6 address
         // there would need brackets that the certificate check cannot take.
         Some(url::Host::Ipv6(_)) => {
             return Err(format!(
-                "'{value}' has an IPv6 address as host, which DoH cannot use: give the server's name, \
+                "'{shown}' has an IPv6 address as host, which DoH cannot use: give the server's name, \
                  and its address in dns.remote.bootstrap"
             ))
         }
         None => return Err(not_a_url()),
     };
     match url.port() {
-        Some(0) => Err(format!("'{value}' has port 0")),
+        Some(0) => Err(format!("'{shown}' has port 0")),
         port => Ok((name, port.unwrap_or(443), url.path().to_string())),
     }
 }
@@ -1080,35 +1087,35 @@ mod tests {
                     ("dns.mode", "doh"),
                     ("dns.remote.doh.url", "http://dns.example/dns-query"),
                 ],
-                "dns.remote.doh.url: 'http://dns.example/dns-query' is not an https URL with a host",
+                "dns.remote.doh.url: 'http://dns.example' is not an https URL with a host",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "dns.example/dns-query")],
-                "dns.remote.doh.url: 'dns.example/dns-query' is not an https URL with a host",
+                "dns.remote.doh.url: not an https URL with a host",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://user@dns.example/q")],
-                "dns.remote.doh.url: 'https://user@dns.example/q' has a user name or password, which DoH does not use",
+                "dns.remote.doh.url: 'https://dns.example' has a user name or password, which DoH does not use",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns.example/q?x=1")],
-                "dns.remote.doh.url: 'https://dns.example/q?x=1' has a query or fragment, which DoH does not use",
+                "dns.remote.doh.url: 'https://dns.example' has a query or fragment, which DoH does not use",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns.example:0/q")],
-                "dns.remote.doh.url: 'https://dns.example:0/q' has port 0",
+                "dns.remote.doh.url: 'https://dns.example:0' has port 0",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://[2001:db8::1]/dns-query")],
-                "dns.remote.doh.url: 'https://[2001:db8::1]/dns-query' has an IPv6 address as host, which DoH cannot use: give the server's name, and its address in dns.remote.bootstrap",
+                "dns.remote.doh.url: 'https://[2001:db8::1]' has an IPv6 address as host, which DoH cannot use: give the server's name, and its address in dns.remote.bootstrap",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://dns..example/q")],
-                "dns.remote.doh.url: 'https://dns..example/q' has a host name a certificate cannot be checked against",
+                "dns.remote.doh.url: 'https://dns..example' has a host name a certificate cannot be checked against",
             ),
             (
                 &[("dns.mode", "doh"), ("dns.remote.doh.url", "https://-dns.example/q")],
-                "dns.remote.doh.url: 'https://-dns.example/q' has a host name a certificate cannot be checked against",
+                "dns.remote.doh.url: 'https://-dns.example' has a host name a certificate cannot be checked against",
             ),
             (
                 &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns..example")],
@@ -1181,6 +1188,33 @@ mod tests {
             assert!(matches!(err, ResolveError::Misconfigured(_)), "{values:?}: {err:?}");
             let pinned = lookup(&*resolver, "pinned.test", Purpose::Page).await.unwrap();
             assert_eq!(pinned.source, Source::Override, "{values:?}");
+        }
+    }
+
+    /// A password or token in a rejected DoH URL, in the path too, is in no error: the errors
+    /// are logged.
+    #[tokio::test]
+    async fn a_rejected_doh_url_does_not_show_its_secret() {
+        for url in [
+            "https://user:s3cret@dns.example/q",
+            "http://user:s3cret@dns.example/q",
+            "https://dns.example/q?key=s3cret",
+            "https://dns.example/q#s3cret",
+            "https://user:s3cret@dns..example/q",
+            "https://user:s3cret@[2001:db8::1]/q",
+            "https://user:s3cret@dns.example:0/q",
+            "https://user:s3cret@dns example/q",
+            "http://dns.example/s3cret",
+            "https://dns.example/s3cret?x=1",
+            "https://dns..example/s3cret",
+            "https://dns.example:0/s3cret",
+        ] {
+            let config = Settings::new(&[("dns.mode", "doh"), ("dns.remote.doh.url", url)]).config();
+            let errors = errors(&config);
+            assert_eq!(errors.len(), 1, "{url}: {errors:?}");
+            assert!(!errors[0].contains("s3cret"), "{url}: {errors:?}");
+            let err = lookup(&*build(&config), "a.test", Purpose::Page).await.unwrap_err();
+            assert!(!err.to_string().contains("s3cret"), "{url}: {err}");
         }
     }
 
