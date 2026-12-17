@@ -267,7 +267,7 @@ On a phone, a page written for a desktop window would be squeezed into the scree
 
 `SetViewport` stays the screen size. When the page's layout size differs from it, the tab emits `PageScaleChanged`, and again whenever it changes (a navigation, a rotation). From then on:
 
--   Draw the frame into your screen rect. It covers the layout viewport, drawn at the scale that fits it to the screen times `SetDisplayScale`'s, so it is already the screen's pixels: show it pixel for pixel. On backends that composite GPU tiles it is the screen at the scale from `SetDisplayScale`, also shown pixel for pixel.
+-   Draw the frame into your screen rect. It covers the layout viewport, drawn at the scale that fits it to the screen times `SetDisplayScale`'s, so it is already the screen's pixels: show it pixel for pixel. That product is held to 0.25..4, though: past it (a 980px page on a 200px screen at 1x is 0.2) the tiles are drawn at the nearest end, the `scale` the frame carries, and you scale the frame by the product over that `scale` to fit the screen. On backends that composite GPU tiles it is the screen at the scale from `SetDisplayScale`, also shown pixel for pixel.
 -   Send pointer and touch positions and scroll deltas in screen CSS px, as without mobile handling. The tab maps them into the page itself.
 -   Positions the tab reports, such as `PickerRequested`'s and `FormInvalid`'s boxes, are layout-viewport CSS px. Unzoomed they are on screen at `scale` times that; zoomed in, see below.
 -   Send `SetDisplayScale` with the display scale (times the page zoom, if any), not times `scale`: the tab draws its tiles at that times `scale` itself, the pixels the screen shows.
