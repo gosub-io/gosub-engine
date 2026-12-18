@@ -47,6 +47,14 @@ pub type DocHandle = Rc<RefCell<dyn DomTree>>;
 /// user's `:checked`.
 pub type InteractionHandle = Rc<RefCell<InteractionState>>;
 
+/// What the realm reads of its page's layout: the host's for the call it lends it for.
+pub type LayoutHandle = Rc<RefCell<Box<dyn gosub_interface::script::LayoutQuery>>>;
+
+/// A handle to the layout of no page.
+pub(crate) fn no_layout() -> LayoutHandle {
+    Rc::new(RefCell::new(Box::new(gosub_interface::script::NoLayout)))
+}
+
 /// What the realm keeps for its DOM. Namespace data, so the realm keeps it for as long as it
 /// lives and every member reaches it from any receiver; the namespace object itself is never
 /// put on the global.
@@ -57,6 +65,9 @@ pub struct DomData<R: Runtime> {
     /// The state the host lent with [`lend_interaction`]; an empty one until then.
     #[trace(skip)]
     interaction: RefCell<InteractionHandle>,
+    /// The layout the host lent with [`lend_layout`]; the layout of no page until then.
+    #[trace(skip)]
+    layout: RefCell<LayoutHandle>,
     /// Borrowed only around map calls; no collection reads it.
     #[trace(skip)]
     wrappers: RefCell<Wrappers<R>>,
@@ -106,6 +117,10 @@ pub struct DomData<R: Runtime> {
     /// "force async" flag.
     #[trace(skip)]
     pub(crate) forced_async: RefCell<HashSet<NodeId>>,
+    /// The forms whose `reset` event is being fired: a `reset()` from one of its listeners
+    /// does nothing (HTML 4.10.21.4, "locked for reset").
+    #[trace(skip)]
+    pub(crate) resetting: RefCell<HashSet<NodeId>>,
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
@@ -132,6 +147,7 @@ impl<R: Runtime> DomData<R> {
         Self {
             doc,
             interaction: RefCell::default(),
+            layout: RefCell::new(no_layout()),
             wrappers: RefCell::new(Wrappers {
                 by_node: HashMap::new(),
                 trees: HashMap::new(),
@@ -152,6 +168,7 @@ impl<R: Runtime> DomData<R> {
             readiness: Cell::new(DocumentReadiness::Loading),
             unstarted_scripts: RefCell::default(),
             forced_async: RefCell::default(),
+            resetting: RefCell::default(),
             script_loader: RefCell::default(),
             image_loader: RefCell::default(),
             images: RefCell::default(),
@@ -276,6 +293,27 @@ pub fn lend_interaction<'s, R: Runtime>(s: &mut R::Scope<'s>, state: Interaction
     let dom = dom::<R>(s)?;
     *dom.interaction.borrow_mut() = state;
     Ok(())
+}
+
+/// Lends the realm `layout`: what it reads of the page's layout, until the host lends another.
+pub fn lend_layout<'s, R: Runtime>(s: &mut R::Scope<'s>, layout: LayoutHandle) -> JsResult<()> {
+    *dom::<R>(s)?.layout.borrow_mut() = layout;
+    Ok(())
+}
+
+/// Runs `f` with the layout the host lent, and the document lent with it as its owner's type
+/// (`None` for a document the realm owns). Layout the host holds mutably throws an `Error`.
+pub(crate) fn query_layout<'s, R: Runtime, T>(
+    s: &mut R::Scope<'s>,
+    f: impl FnOnce(&mut dyn gosub_interface::script::LayoutQuery, Option<&dyn std::any::Any>) -> T,
+) -> JsResult<T> {
+    let dom = dom::<R>(s)?;
+    let layout = Rc::clone(&dom.layout.borrow());
+    let Ok(mut layout) = layout.try_borrow_mut() else {
+        return Err(s.throw_error(ErrorKind::Error, "the layout is in use by the host"));
+    };
+    let document = dom.doc.any();
+    Ok(f(&mut **layout, document.as_deref()))
 }
 
 /// [`read`], with the interaction state the host lent. State the host holds mutably throws an

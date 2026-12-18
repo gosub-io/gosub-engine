@@ -86,6 +86,7 @@ fn lend(document: &mut dyn std::any::Any) -> Lent<'_> {
     Lent {
         document: Some(LentDocument::Mut(document)),
         interaction: None,
+        layout: None,
     }
 }
 

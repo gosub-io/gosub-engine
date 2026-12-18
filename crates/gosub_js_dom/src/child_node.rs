@@ -133,6 +133,7 @@ fn insert<'s, R: Runtime>(
     settle::<R>(s, &settled)?;
     match done {
         Ok(_) => {
+            crate::form::options_inserted::<R>(s, &moved)?;
             crate::script::inserted::<R>(s, &moved)?;
             crate::image::request_in::<R>(s, &moved)
         }
@@ -278,6 +279,7 @@ pub(crate) fn insert_adjacent<'s, R: Runtime>(
     match done {
         Ok(inserted) => {
             if inserted.is_some() {
+                crate::form::options_inserted::<R>(s, &[node])?;
                 crate::script::inserted::<R>(s, &[node])?;
                 crate::image::request_in::<R>(s, &[node])?;
             }

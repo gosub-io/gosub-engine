@@ -12,9 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gosub_interface::interaction::InteractionState;
-use gosub_interface::script::LentDocument;
+use gosub_interface::script::{LayoutQuery, LentDocument};
 
-use crate::realm::InteractionHandle;
+use crate::realm::{InteractionHandle, LayoutHandle};
 use crate::tree::DomTree;
 
 /// Where the realm finds its document when it reads or changes it. `None` when it has none to
@@ -22,6 +22,11 @@ use crate::tree::DomTree;
 pub(crate) trait DocSource {
     fn read(&self) -> Option<Ref<'_, dyn DomTree>>;
     fn write(&self) -> Option<RefMut<'_, dyn DomTree + 'static>>;
+    /// The document as its owner's type, for the owner's layout to read: `None` for one the
+    /// realm owns.
+    fn any(&self) -> Option<Ref<'_, dyn Any>> {
+        None
+    }
 }
 
 /// A document the realm has for its life, as [`crate::install`] takes it.
@@ -43,6 +48,7 @@ impl DocSource for Owned {
 pub struct Lending {
     slot: Rc<dyn Slot>,
     interaction: InteractionHandle,
+    layout: LayoutHandle,
 }
 
 impl Lending {
@@ -55,6 +61,7 @@ impl Lending {
                 stand_in: RefCell::new(Some(stand_in)),
             }),
             interaction: InteractionHandle::default(),
+            layout: crate::realm::no_layout(),
         }
     }
 
@@ -67,6 +74,7 @@ impl Lending {
         &self,
         document: Option<LentDocument<'_>>,
         interaction: Option<&mut InteractionState>,
+        layout: Option<&mut Box<dyn LayoutQuery>>,
         run: impl FnOnce() -> T,
     ) -> T {
         let mut back = GiveBack {
@@ -74,11 +82,21 @@ impl Lending {
             document: None,
             interaction: None,
             state: &self.interaction,
+            layout: None,
+            layout_state: &self.layout,
         };
+        let mut refused = false;
         if let Some(mut document) = document {
             if self.slot.put(&mut document) {
                 back.document = Some(document);
+            } else {
+                refused = true;
             }
+        }
+        // the layout is of the document lent with it: not lent where that one was refused
+        if let Some(layout) = layout.filter(|_| !refused) {
+            mem::swap(&mut *self.layout.borrow_mut(), layout);
+            back.layout = Some(layout);
         }
         if let Some(interaction) = interaction {
             mem::swap(&mut *self.interaction.borrow_mut(), interaction);
@@ -117,6 +135,10 @@ impl Lending {
     pub(crate) fn interaction(&self) -> InteractionHandle {
         Rc::clone(&self.interaction)
     }
+
+    pub(crate) fn layout(&self) -> LayoutHandle {
+        Rc::clone(&self.layout)
+    }
 }
 
 /// Puts back what [`Lending::lend`] lent when it is dropped.
@@ -125,6 +147,8 @@ struct GiveBack<'a, 'd> {
     document: Option<LentDocument<'d>>,
     interaction: Option<&'d mut InteractionState>,
     state: &'a InteractionHandle,
+    layout: Option<&'d mut Box<dyn LayoutQuery>>,
+    layout_state: &'a LayoutHandle,
 }
 
 impl Drop for GiveBack<'_, '_> {
@@ -134,6 +158,9 @@ impl Drop for GiveBack<'_, '_> {
         }
         if let Some(interaction) = self.interaction.take() {
             mem::swap(&mut *self.state.borrow_mut(), interaction);
+        }
+        if let Some(layout) = self.layout.take() {
+            mem::swap(&mut *self.layout_state.borrow_mut(), layout);
         }
     }
 }
@@ -178,6 +205,16 @@ impl<D: DomTree + Any> DocSource for TypedSlot<D> {
         // the owner keeps a copy it lent when this moved
         document.note_write();
         Some(document)
+    }
+
+    fn any(&self) -> Option<Ref<'_, dyn Any>> {
+        let lent = self.lent.try_borrow().ok()?;
+        Ref::filter_map(lent, |lent| match lent {
+            Lent::Nothing => None,
+            Lent::Mut(document) => Some(document as &dyn Any),
+            Lent::Shared(document) => Some(&**document as &dyn Any),
+        })
+        .ok()
     }
 }
 

@@ -174,6 +174,64 @@ pub struct Lent<'a> {
     pub document: Option<LentDocument<'a>>,
     /// What the user did to the document, as its selectors read it (`:hover`, `:focus`).
     pub interaction: Option<&'a mut InteractionState>,
+    /// What the scripts read of the page's layout. The realm holds it for the call and puts it
+    /// back, so it owns what it answers from.
+    pub layout: Option<&'a mut Box<dyn LayoutQuery>>,
+}
+
+/// The viewport as scripts see it (CSSOM View 4, 6), in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScriptViewport {
+    /// The viewport, scroll bars included (`innerWidth`, `innerHeight`).
+    pub width: f64,
+    pub height: f64,
+    /// How far the page is scrolled (`scrollX`, `scrollY`).
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    /// Device pixels per CSS pixel.
+    pub device_pixel_ratio: f64,
+    /// The screen the page is shown on (`screen.width`, `screen.height`).
+    pub screen_width: f64,
+    pub screen_height: f64,
+}
+
+/// What a page's scripts read of its layout, answered by the owner of the document for the
+/// document lent with it.
+pub trait LayoutQuery {
+    /// The viewport now.
+    fn viewport(&self) -> ScriptViewport;
+
+    /// The computed value of property `name` (lower case) of element `node` of `document`, or of
+    /// its pseudo-element `pseudo` (`before`, `after`, ...): `""` for a property it does not
+    /// know, and for an element not in the document. `document` is the document lent with this
+    /// query (`C::Document`).
+    fn computed_value(&mut self, document: &dyn Any, node: NodeId, pseudo: Option<&str>, name: &str) -> String;
+
+    /// The properties the computed style of `node` (or of its `pseudo`) lists, in order: none
+    /// for an element not in the document.
+    fn property_names(&mut self, document: &dyn Any, node: NodeId, pseudo: Option<&str>) -> Vec<String>;
+}
+
+/// The layout of no page: a viewport of nothing, and no computed values. What a realm holds
+/// while nothing is lent.
+#[derive(Debug, Default)]
+pub struct NoLayout;
+
+impl LayoutQuery for NoLayout {
+    fn viewport(&self) -> ScriptViewport {
+        ScriptViewport {
+            device_pixel_ratio: 1.0,
+            ..ScriptViewport::default()
+        }
+    }
+
+    fn computed_value(&mut self, _document: &dyn Any, _node: NodeId, _pseudo: Option<&str>, _name: &str) -> String {
+        String::new()
+    }
+
+    fn property_names(&mut self, _document: &dyn Any, _node: NodeId, _pseudo: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Lent<'_> {
@@ -186,6 +244,7 @@ impl Lent<'_> {
                 None => None,
             },
             interaction: self.interaction.as_deref_mut(),
+            layout: self.layout.as_deref_mut(),
         }
     }
 }

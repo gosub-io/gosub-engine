@@ -127,6 +127,30 @@ const ATTRIBUTES: &str = r#"(function (window) {
         }
         return data;
     }
+    // sets attribute `name` of `element` and gives the name it is stored under now: the
+    // parser's "xlink href" is no name a script may set, so it moves to its qualified name,
+    // which serializes the same, keeping its namespace and its Attr
+    function write(element, name, value) {
+        // converted first, as setAttribute would: one that throws leaves the attribute in place
+        value = `${value}`;
+        if (parsedPrefix(name) === null) {
+            call(setAttribute, element, name, value);
+            return name;
+        }
+        const moved = qualified(name);
+        const namespace = namespaceFor(element, name);
+        const held = nodes.get(element);
+        const attr = held === undefined ? undefined : held.get(name);
+        call(removeAttribute, element, name);
+        call(setAttribute, element, moved, value);
+        setNamespace(element, moved, namespace);
+        if (attr !== undefined) {
+            held.delete(name);
+            held.set(moved, attr);
+            attrs.get(attr).name = moved;
+        }
+        return moved;
+    }
     function newAttr(element, name, namespace, value) {
         const attr = Object.create(Attr.prototype);
         attrs.set(attr, { element: element, name: name, namespace: namespace, value: value });
@@ -162,7 +186,7 @@ const ATTRIBUTES: &str = r#"(function (window) {
     function setAttrValue(attr, value) {
         const data = attrData(attr);
         value = String(value);
-        if (data.element === null) { data.value = value; } else { call(setAttribute, data.element, data.name, value); }
+        if (data.element === null) { data.value = value; } else { write(data.element, data.name, value); }
     }
     function attrNamespace(data) {
         return data.element === null ? data.namespace : namespaceFor(data.element, data.name);
@@ -364,8 +388,7 @@ const ATTRIBUTES: &str = r#"(function (window) {
         const parts = extract(namespace, qualifiedName);
         const found = storedNS(this, parts[0], parts[2]);
         const name = found === null ? String(qualifiedName) : found;
-        call(setAttribute, this, name, value);
-        setNamespace(this, name, parts[0]);
+        setNamespace(this, write(this, name, value), parts[0]);
     });
     method(ElementProto, 'removeAttributeNS', function removeAttributeNS(namespace, local) {
         const found = storedNS(this, namespace, local);

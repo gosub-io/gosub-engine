@@ -10729,6 +10729,34 @@ mod tests {
         );
     }
 
+    /// The scripts the parse runs, and its DOMContentLoaded listeners, read the viewport the
+    /// page is laid out in and the styles of what was parsed so far, the user-agent sheet's
+    /// included; the size they read is the one a script reads after the load.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn scripts_read_the_viewport_and_styles_while_the_page_is_parsed() {
+        let html = "<style>p { color: rgb(0, 128, 0) }</style><p id=a>x</p>\
+                    <script>const show = (when) => console.log(when, innerWidth > 0, innerHeight > 0, \
+                        devicePixelRatio >= 1, getComputedStyle(document.getElementById('a')).color, getComputedStyle(document.body).display, \
+                        getComputedStyle(document.head).display); \
+                    show('inline'); document.addEventListener('DOMContentLoaded', () => show('dcl')); \
+                    const width = innerWidth, height = innerHeight; \
+                    Object.defineProperty(globalThis, 'left', { get: () => width === innerWidth && height === innerHeight }); 0</script>\
+                    <script>const p = document.getElementById('a'), before = getComputedStyle(p).color; \
+                    document.querySelector('style').firstChild.data = 'p { color: rgb(2, 2, 2) }'; \
+                    console.log('sheet', before, getComputedStyle(p).color)</script>";
+
+        assert_eq!(
+            page_script_output(true, html).await,
+            [
+                "inline true true true rgb(0, 128, 0) block none",
+                "sheet rgb(0, 128, 0) rgb(2, 2, 2)",
+                "dcl true true true rgb(2, 2, 2) block none",
+                "left: true",
+            ]
+        );
+    }
+
     #[cfg(feature = "js")]
     #[tokio::test]
     async fn page_scripts_read_and_change_the_document_as_it_is_parsed() {

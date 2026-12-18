@@ -543,9 +543,13 @@ impl<R: Runtime> JsHost<R> {
         let Some(lending) = self.lending.clone() else {
             return run(self);
         };
-        let Lent { document, interaction } = lent;
+        let Lent {
+            document,
+            interaction,
+            layout,
+        } = lent;
         let to_change = matches!(document, Some(LentDocument::Mut(_)));
-        lending.lend(document, interaction, || {
+        lending.lend(document, interaction, layout, || {
             // a loan the lending refused (another type, or one already out) installs nothing
             if to_change && self.dom == Dom::Waiting && lending.lent_to_change() {
                 self.install_dom(&lending);
@@ -2653,6 +2657,7 @@ pub(crate) mod tests {
             Lent {
                 document: Some(LentDocument::Mut(doc)),
                 interaction: None,
+                layout: None,
             }
         }
 
@@ -2951,6 +2956,7 @@ pub(crate) mod tests {
                 Lent {
                     document: Some(LentDocument::Shared(&shared)),
                     interaction: None,
+                    layout: None,
                 },
             );
 
@@ -2977,6 +2983,7 @@ pub(crate) mod tests {
             let lent = Lent {
                 document: Some(LentDocument::Mut(&mut other)),
                 interaction: None,
+                layout: None,
             };
             assert_eq!(host.execute_with("typeof document", &origin(), lent), text("undefined"));
 
@@ -3900,6 +3907,7 @@ pub(crate) mod tests {
             let _ = host.run_timers_with(Lent {
                 document: None,
                 interaction: None,
+                layout: None,
             });
             assert_eq!(
                 lines.lock().clone(),
@@ -4217,6 +4225,7 @@ pub(crate) mod tests {
                     Lent {
                         document: Some(LentDocument::Shared(&shared)),
                         interaction: None,
+                        layout: None,
                     },
                 )
             };

@@ -17,7 +17,7 @@ use crate::element::HTMLElement;
 use crate::event::{fire_cancelable, FireAt};
 use crate::html_collection::HTMLCollectionData;
 use crate::node::NodeData;
-use crate::realm::{self, change, change_interaction, read, settle, write};
+use crate::realm::{self, change, change_interaction, dom, read, settle, write};
 use crate::tree::DomTree;
 use crate::window::shim;
 
@@ -90,7 +90,12 @@ impl HTMLFormElement {
     #[operation]
     fn reset<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         let form = this.id();
-        if !fire_cancelable::<R>(s, FireAt::Node(form), "reset", true)? {
+        if !dom::<R>(s)?.resetting.borrow_mut().insert(form) {
+            return Ok(());
+        }
+        let fired = fire_cancelable::<R>(s, FireAt::Node(form), "reset", true);
+        dom::<R>(s)?.resetting.borrow_mut().remove(&form);
+        if !fired? {
             return Ok(());
         }
         let controls = read::<R, _>(s, |doc| controls(doc, form))?;
@@ -110,12 +115,15 @@ pub struct HTMLOptionElement;
 #[interface(name = "HTMLOptionElement", extends = HTMLElement)]
 impl HTMLOptionElement {
     /// Whether the option is its select's selected one: the one the user or a script picked,
-    /// else the one the markup selects. One without a select is selected by its `selected`
-    /// attribute.
+    /// else the one the markup selects. One without a select keeps its own selectedness, by
+    /// default its `selected` attribute.
     #[attribute]
     fn selected<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
         let option = this.id();
         let Some(select) = read::<R, _>(s, |doc| select_of(doc, option))? else {
+            if let Some(own) = own_selectedness::<R>(s, option)? {
+                return Ok(own);
+            }
             return read::<R, _>(s, |doc| {
                 doc.get_attribute(option, &DomString::from("selected")).is_some()
             });
@@ -129,7 +137,7 @@ impl HTMLOptionElement {
     fn set_selected<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
         let option = this.id();
         let Some(select) = read::<R, _>(s, |doc| select_of(doc, option))? else {
-            return Ok(());
+            return change_interaction::<R, _>(s, |state| state.set_checked(option, Some(value)));
         };
         if value {
             change_interaction::<R, _>(s, |state| state.set_selected(select, Some(option)))
@@ -271,6 +279,49 @@ pub(crate) fn selected_option<'s, R: Runtime>(s: &mut R::Scope<'s>, select: Node
     })
 }
 
+/// After an insertion of `moved`: an option a script selected while it had no select, now in
+/// one, is that select's selected option (`new Option(text, value, false, true)` appended).
+/// The option's own selectedness is dropped either way: in a select it is the select's.
+pub(crate) fn options_inserted<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -> JsResult<()> {
+    let owned = change_interaction::<R, _>(s, |state| !state.checked.is_empty())?;
+    if !owned {
+        return Ok(());
+    }
+    let found = read::<R, _>(s, |doc| {
+        let mut found = Vec::new();
+        for &node in moved {
+            let candidates = if doc.is_html_named(node, "optgroup") {
+                doc.children(node).to_vec()
+            } else {
+                vec![node]
+            };
+            for option in candidates {
+                if doc.is_html_named(option, "option") {
+                    if let Some(select) = select_of(doc, option) {
+                        found.push((select, option));
+                    }
+                }
+            }
+        }
+        found
+    })?;
+    change_interaction::<R, _>(s, |state| {
+        for (select, option) in found {
+            if let Some(own) = state.checked.remove(&option) {
+                if own {
+                    state.set_selected(select, Some(option));
+                }
+            }
+        }
+    })
+}
+
+/// The selectedness a script gave `option` while it had no select. Kept in the checkedness
+/// map, which no option is otherwise in.
+fn own_selectedness<'s, R: Runtime>(s: &mut R::Scope<'s>, option: NodeId) -> JsResult<Option<bool>> {
+    change_interaction::<R, _>(s, |state| state.checked.get(&option).copied())
+}
+
 /// An option's text: its descendants' text, white space stripped and collapsed.
 fn option_text(doc: &dyn DomTree, option: NodeId) -> String {
     let text = doc.text_content(option).unwrap_or_default();
@@ -316,12 +367,15 @@ const FORMS: &str = r#"(function (window) {
     const inputType = Object.getOwnPropertyDescriptor(Input, 'type').get;
     const inputChecked = Object.getOwnPropertyDescriptor(Input, 'checked').get;
     const selectValue = Object.getOwnPropertyDescriptor(Select, 'value').get;
+    const selectedIndex = Object.getOwnPropertyDescriptor(Select, 'selectedIndex').get;
+    const selectOptions = Object.getOwnPropertyDescriptor(Select, 'options').get;
     const textAreaValue = Object.getOwnPropertyDescriptor(TextArea, 'value').get;
     const formElements = Object.getOwnPropertyDescriptor(Form, 'elements').get;
     const nativeRequestSubmit = Form.requestSubmit;
     const DOMException_ = window.DOMException;
     const Element_ = window.Element;
     const optionSelected = Object.getOwnPropertyDescriptor(Option_, 'selected').set;
+    const optionValue = Object.getOwnPropertyDescriptor(Option_, 'value').get;
 
     function define(proto, name, get, set) {
         Object.defineProperty(proto, name, { get: get, set: set, enumerable: true, configurable: true });
@@ -343,6 +397,17 @@ const FORMS: &str = r#"(function (window) {
         return kind;
     }
     function attr(element, name) { return call(getAttribute, element, name); }
+    // the form owner: the form its `form` attribute names, else its nearest form ancestor
+    function ownerOf(element) {
+        if (has(element, 'form')) {
+            const named = document.getElementById(attr(element, 'form'));
+            return named !== null && Form.isPrototypeOf(named) ? named : null;
+        }
+        for (let node = call(parentNode, element); node !== null; node = call(parentNode, node)) {
+            if (node.nodeType === 1 && call(localNameOf, node) === 'form') { return node; }
+        }
+        return null;
+    }
     function has(element, name) { return call(hasAttribute, element, name); }
     function disabled(element) {
         if (has(element, 'disabled')) { return true; }
@@ -392,12 +457,24 @@ const FORMS: &str = r#"(function (window) {
                 const name = attr(element, 'name');
                 let checked = call(inputChecked, element);
                 if (!checked && name) {
+                    // its radio button group: the same name and the same form owner
+                    const owner = ownerOf(element);
                     const all = document.getElementsByName(name);
                     for (let i = 0; i < all.length; i++) {
-                        if (kindOf(all[i]) === 'input' && call(inputType, all[i]) === 'radio' && call(inputChecked, all[i])) { checked = true; }
+                        if (kindOf(all[i]) === 'input' && call(inputType, all[i]) === 'radio' &&
+                            ownerOf(all[i]) === owner && call(inputChecked, all[i])) { checked = true; }
                     }
                 }
                 result.valueMissing = !checked;
+            } else if (kind === 'select') {
+                // nothing selected, or its placeholder: a first option with an empty value,
+                // right in a select that shows one line
+                const index = call(selectedIndex, element);
+                const size = parseInt(attr(element, 'size') || '1', 10);
+                const lines = has(element, 'multiple') || size > 1;
+                const first = index === 0 ? call(selectOptions, element)[0] : null;
+                result.valueMissing = index < 0 || (!lines && first !== null &&
+                    call(parentNode, first) === element && call(optionValue, first) === '');
             } else {
                 result.valueMissing = value === '';
             }
@@ -411,7 +488,8 @@ const FORMS: &str = r#"(function (window) {
             try { new window.URL(value); } catch (e) { result.typeMismatch = true; }
         }
         const pattern = attr(element, 'pattern');
-        if (pattern !== null && kind === 'input') {
+        const patterned = ['text', 'search', 'url', 'tel', 'email', 'password'];
+        if (pattern !== null && kind === 'input' && patterned.indexOf(type) >= 0) {
             try {
                 result.patternMismatch = !new RegExp_('^(?:' + pattern + ')$', 'v').test(value);
             } catch (e) {
@@ -429,7 +507,9 @@ const FORMS: &str = r#"(function (window) {
                 if (stepAttr === null || stepAttr.toLowerCase() !== 'any') {
                     const step = number(stepAttr || '');
                     const size = step > 0 ? step : 1;
-                    const base = !isNaN(low) ? low : 0;
+                    // the step base: min, else the value attribute, else 0
+                    const written = number(attr(element, 'value') || '');
+                    const base = !isNaN(low) ? low : !isNaN(written) ? written : 0;
                     const steps = (n - base) / size;
                     if (Math.abs(steps - Math.round(steps)) > 1e-9) { result.stepMismatch = true; }
                 }
@@ -574,7 +654,8 @@ const FORMS: &str = r#"(function (window) {
         if (text !== undefined && String(text) !== '') { call(appendChild, option, call(createTextNode, document, String(text))); }
         if (value !== undefined) { call(setAttribute, option, 'value', String(value)); }
         if (defaultSelected) { call(setAttribute, option, 'selected', ''); }
-        if (selected) { call(optionSelected, option, true); }
+        // its selectedness is the fourth argument, else what `selected` says
+        if (selected !== undefined) { call(optionSelected, option, !!selected); }
         return option;
     };
     Object.defineProperty(Option, 'prototype', { value: Option_, writable: false });

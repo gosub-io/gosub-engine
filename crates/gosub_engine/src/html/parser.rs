@@ -84,6 +84,19 @@ pub trait ScriptHostSource: Send + Sync + std::fmt::Debug {
 struct UntilCancelled {
     host: Box<dyn ScriptHost>,
     cancel: CancellationToken,
+    /// What the scripts read of the layout while the document parses.
+    layout: Option<Box<dyn gosub_interface::script::LayoutQuery>>,
+}
+
+/// `lent`, with `layout` when the parser lent none.
+fn with_layout<'a>(
+    layout: &'a mut Option<Box<dyn gosub_interface::script::LayoutQuery>>,
+    mut lent: Lent<'a>,
+) -> Lent<'a> {
+    if lent.layout.is_none() {
+        lent.layout = layout.as_mut();
+    }
+    lent
 }
 
 impl ScriptHost for UntilCancelled {
@@ -99,19 +112,21 @@ impl ScriptHost for UntilCancelled {
                 "the navigation was cancelled",
             ));
         }
-        self.host.execute_with(source, origin, lent)
+        self.host
+            .execute_with(source, origin, with_layout(&mut self.layout, lent))
     }
 
     fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        self.host.microtask_checkpoint_with(lent)
+        self.host.microtask_checkpoint_with(with_layout(&mut self.layout, lent))
     }
 
     fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
         if !self.cancel.is_cancelled() {
-            self.host.document_readiness(readiness, lent);
+            self.host
+                .document_readiness(readiness, with_layout(&mut self.layout, lent));
         }
     }
 
@@ -119,7 +134,7 @@ impl ScriptHost for UntilCancelled {
         if self.cancel.is_cancelled() {
             return Ok(true);
         }
-        self.host.dispatch_event(event, lent)
+        self.host.dispatch_event(event, with_layout(&mut self.layout, lent))
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -172,6 +187,9 @@ pub struct HtmlParseConfig {
     /// What makes the requests of the page's scripts (`fetch`, `XMLHttpRequest`). `None` fails
     /// each one.
     pub page_fetch: Option<PageFetcher>,
+    /// The viewport and screen the document is parsed for, which its scripts read while it
+    /// parses. `None` lends them no layout.
+    pub media_environment: Option<gosub_css3::media_query::MediaEnvironment>,
 }
 
 /// A [`PageFetch`](gosub_interface::script::PageFetch) in a config that is `Debug`.
@@ -198,6 +216,7 @@ impl Default for HtmlParseConfig {
             scripts: None,
             script_sources: None,
             page_fetch: None,
+            media_environment: None,
         }
     }
 }
@@ -347,6 +366,7 @@ where
     let scripts = cfg.scripts.clone();
     let script_sources = cfg.script_sources.clone();
     let page_fetch = cfg.page_fetch.clone();
+    let media_environment = cfg.media_environment;
     let script_cancel = cancel.clone();
     let parse = move |host: Option<Box<dyn ScriptHost>>| -> Result<EngineDocument<C>, DocumentError> {
         let _scope = timing_scope.map(gosub_shared::timing::enter_scope);
@@ -378,6 +398,10 @@ where
                 Box::new(UntilCancelled {
                     host,
                     cancel: script_cancel,
+                    layout: media_environment.map(|environment| {
+                        Box::new(crate::engine::ScriptLayout::<C>::for_parse(environment))
+                            as Box<dyn gosub_interface::script::LayoutQuery>
+                    }),
                 }) as Box<dyn ScriptHost>
             }),
             script_sources,
@@ -808,6 +832,7 @@ mod tests {
         let mut host = UntilCancelled {
             host: Box::new(Counting(calls.clone())),
             cancel: cancel.clone(),
+            layout: None,
         };
         let origin = ScriptOrigin::default();
 
