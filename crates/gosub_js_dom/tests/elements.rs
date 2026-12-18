@@ -1079,3 +1079,18 @@ fn a_pattern_applies_only_to_text_like_inputs() {
              $('n').validity.valid && $('d').validity.valid && $('t').validity.patternMismatch"],
     );
 }
+
+#[test]
+fn a_required_select_misses_a_value_only_on_its_placeholder() {
+    check(
+        "<body><select id=p required><option value=''>-</option><option value=a>A</option></select>\
+         <select id=e required><option value=a>A</option><option value='' selected>None</option></select>\
+         <select id=m required multiple><option value='' selected>-</option></select>\
+         <select id=g required><optgroup><option value=''>-</option></optgroup></select></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('p').validity.valueMissing && ($('p').value = 'a', $('p').validity.valid)",
+            "$('e').validity.valid && $('m').validity.valid && $('g').validity.valid",
+        ],
+    );
+}

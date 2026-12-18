@@ -362,12 +362,15 @@ const FORMS: &str = r#"(function (window) {
     const inputType = Object.getOwnPropertyDescriptor(Input, 'type').get;
     const inputChecked = Object.getOwnPropertyDescriptor(Input, 'checked').get;
     const selectValue = Object.getOwnPropertyDescriptor(Select, 'value').get;
+    const selectedIndex = Object.getOwnPropertyDescriptor(Select, 'selectedIndex').get;
+    const selectOptions = Object.getOwnPropertyDescriptor(Select, 'options').get;
     const textAreaValue = Object.getOwnPropertyDescriptor(TextArea, 'value').get;
     const formElements = Object.getOwnPropertyDescriptor(Form, 'elements').get;
     const nativeRequestSubmit = Form.requestSubmit;
     const DOMException_ = window.DOMException;
     const Element_ = window.Element;
     const optionSelected = Object.getOwnPropertyDescriptor(Option_, 'selected').set;
+    const optionValue = Object.getOwnPropertyDescriptor(Option_, 'value').get;
 
     function define(proto, name, get, set) {
         Object.defineProperty(proto, name, { get: get, set: set, enumerable: true, configurable: true });
@@ -458,6 +461,15 @@ const FORMS: &str = r#"(function (window) {
                     }
                 }
                 result.valueMissing = !checked;
+            } else if (kind === 'select') {
+                // nothing selected, or its placeholder: a first option with an empty value,
+                // right in a select that shows one line
+                const index = call(selectedIndex, element);
+                const size = parseInt(attr(element, 'size') || '1', 10);
+                const lines = has(element, 'multiple') || size > 1;
+                const first = index === 0 ? call(selectOptions, element)[0] : null;
+                result.valueMissing = index < 0 || (!lines && first !== null &&
+                    call(parentNode, first) === element && call(optionValue, first) === '');
             } else {
                 result.valueMissing = value === '';
             }
