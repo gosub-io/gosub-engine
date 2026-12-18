@@ -10483,6 +10483,92 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The fetch that tells an image's listeners whether it came goes under the image's own
+    /// referrer policy, as the fetch layout shows it from does.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn an_images_load_fetch_keeps_its_referrer_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode");
+        let referers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&referers);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (kind, body): (&str, Vec<u8>) = if path.starts_with("/pic.png") {
+                    let referer = request
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("Referer: ")
+                                .or_else(|| line.strip_prefix("referer: "))
+                        })
+                        .unwrap_or("none")
+                        .to_owned();
+                    seen.lock().unwrap().push(referer);
+                    ("image/png", png.clone())
+                } else {
+                    (
+                        "text/html",
+                        b"<meta name=referrer content=unsafe-url>\
+                          <img src=/pic.png referrerpolicy=no-referrer onload=\"window.came = true\">"
+                            .to_vec(),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        tab.navigate(format!("http://127.0.0.1:{port}/page?secret"))
+            .await
+            .expect("navigation");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: crate::events::NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+        let mut came = serde_json::Value::Null;
+        for _ in 0..100 {
+            came = script_value(script_answer(&tab, &mut events, "window.came === true").await);
+            if came == serde_json::json!(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(came, serde_json::json!(true));
+        let referers = referers.lock().unwrap().clone();
+        assert!(!referers.is_empty());
+        assert!(referers.iter().all(|referer| referer == "none"), "{referers:?}");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A script of a file page may take the tab to another file.
     #[cfg(feature = "js")]
     #[tokio::test]

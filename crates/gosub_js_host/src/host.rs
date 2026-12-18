@@ -55,11 +55,13 @@ enum Job {
         url: String,
         fetch: ScriptFetch,
     },
-    /// The image of `img` element `element`, at `url`, for its request `generation`.
+    /// The image of `img` element `element`, at `url`, for its request `generation`, under the
+    /// element's `referrerpolicy`.
     Image {
         element: NodeId,
         generation: u64,
         url: String,
+        referrer_policy: String,
         fetch: ImageFetch,
     },
     /// A request of the page's scripts (`fetch`, `XMLHttpRequest`), by its id.
@@ -81,8 +83,9 @@ impl Job {
                 element,
                 generation,
                 url,
+                referrer_policy,
                 fetch,
-            } => Came::Image(element, generation, fetch(&url)),
+            } => Came::Image(element, generation, fetch(&url, &referrer_policy)),
             Job::Request { id, request, fetch } => Came::Request(id, fetch(&request)),
         }
     }
@@ -183,7 +186,13 @@ impl Loads {
     /// Starts fetching the image of `element` for its request `generation`; an `img` with no
     /// URL to fetch fails at once. A host with nothing to fetch images with fires nothing: the
     /// image may well show, so it must not get an `error`: false then.
-    fn start_image(self: &Arc<Self>, element: NodeId, generation: u64, url: Option<String>) -> bool {
+    fn start_image(
+        self: &Arc<Self>,
+        element: NodeId,
+        generation: u64,
+        url: Option<String>,
+        referrer_policy: String,
+    ) -> bool {
         let Some(url) = url else {
             self.images_open.fetch_add(1, Ordering::SeqCst);
             self.came.lock().push_back(Came::Image(element, generation, None));
@@ -197,6 +206,7 @@ impl Loads {
             element,
             generation,
             url,
+            referrer_policy,
             fetch,
         });
         true
@@ -578,8 +588,9 @@ impl<R: Runtime> JsHost<R> {
                     let _ = s.try_catch(|s| gosub_js_dom::set_script_loader::<R>(s, loader));
                 });
                 let loads = Arc::clone(&self.loads);
-                let images: Rc<gosub_js_dom::ImageLoader> =
-                    Rc::new(move |element, generation, url| loads.start_image(element, generation, url));
+                let images: Rc<gosub_js_dom::ImageLoader> = Rc::new(move |element, generation, url, policy| {
+                    loads.start_image(element, generation, url, policy)
+                });
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_image_loader::<R>(s, images));
                 });
@@ -1218,7 +1229,7 @@ pub(crate) mod tests {
         let loads = Arc::new(Loads::default());
         *loads.images.lock() = Some({
             let (go, at_once, most) = (Arc::clone(&go), Arc::clone(&at_once), Arc::clone(&most));
-            Arc::new(move |_: &str| {
+            Arc::new(move |_: &str, _: &str| {
                 let now = at_once.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
                 while !go.load(Ordering::SeqCst) {
@@ -1232,7 +1243,12 @@ pub(crate) mod tests {
 
         let images = 3 * FETCHES_AT_ONCE;
         for n in 0..images {
-            assert!(loads.start_image(NodeId::from(n), 1, Some(format!("https://example.org/{n}.png"))));
+            assert!(loads.start_image(
+                NodeId::from(n),
+                1,
+                Some(format!("https://example.org/{n}.png")),
+                String::new()
+            ));
         }
         let start = std::time::Instant::now();
         while most.load(Ordering::SeqCst) < IMAGES_AT_ONCE {
@@ -1268,7 +1284,7 @@ pub(crate) mod tests {
         let loads = Arc::new(Loads::default());
         *loads.images.lock() = Some({
             let go = Arc::clone(&go);
-            Arc::new(move |_: &str| {
+            Arc::new(move |_: &str, _: &str| {
                 while !go.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -1277,7 +1293,12 @@ pub(crate) mod tests {
         });
         // fills the image threads
         for n in 0..IMAGES_AT_ONCE {
-            loads.start_image(NodeId::from(n), 1, Some(format!("https://example.org/{n}.png")));
+            loads.start_image(
+                NodeId::from(n),
+                1,
+                Some(format!("https://example.org/{n}.png")),
+                String::new(),
+            );
         }
         let start = std::time::Instant::now();
         while loads.waiting.lock().image_threads < IMAGES_AT_ONCE {
@@ -1286,7 +1307,12 @@ pub(crate) mod tests {
         }
         let img = NodeId::from(100usize);
         for generation in 1..=50 {
-            loads.start_image(img, generation, Some(format!("https://example.org/x{generation}.png")));
+            loads.start_image(
+                img,
+                generation,
+                Some(format!("https://example.org/x{generation}.png")),
+                String::new(),
+            );
         }
         {
             let waiting = loads.waiting.lock();
@@ -1308,10 +1334,15 @@ pub(crate) mod tests {
     #[test]
     fn without_an_image_fetch_only_an_empty_src_fails() {
         let loads = Arc::new(Loads::default());
-        assert!(!loads.start_image(NodeId::from(1usize), 1, Some("https://example.org/a.png".to_owned())));
+        assert!(!loads.start_image(
+            NodeId::from(1usize),
+            1,
+            Some("https://example.org/a.png".to_owned()),
+            String::new()
+        ));
         assert!(loads.came.lock().is_empty());
         assert_eq!(loads.next(), None);
-        assert!(loads.start_image(NodeId::from(2usize), 2, None));
+        assert!(loads.start_image(NodeId::from(2usize), 2, None, String::new()));
         assert!(matches!(loads.came.lock().front(), Some(Came::Image(_, 2, None))));
     }
 
@@ -3054,7 +3085,7 @@ pub(crate) mod tests {
         /// Images at example.org: `big.png` is 40x30, `logo.svg` 0x0, anything else cannot be had.
         fn image_host() -> JsHost<V8> {
             let mut host = lending_host();
-            host.fetch_images_with(std::sync::Arc::new(|url: &str| match url {
+            host.fetch_images_with(std::sync::Arc::new(|url: &str, _policy: &str| match url {
                 "https://example.org/big.png" => Some((40, 30)),
                 "https://example.org/logo.svg" => Some((0, 0)),
                 _ => None,

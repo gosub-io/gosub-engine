@@ -24,9 +24,10 @@ use crate::window::shim;
 
 /// Starts fetching the image of an `img` element for its request generation, from the
 /// absolute URL; `None` for a `src` that is empty or no URL, which fails at once. False when it
-/// fetches no images at all: then nothing fires. Must not call back into the realm: the host
+/// fetches no images at all: then nothing fires. The last argument is the element's
+/// `referrerpolicy` attribute, `""` without one. Must not call back into the realm: the host
 /// hands back what came later, with [`image_loaded`].
-pub type ImageLoader = dyn Fn(NodeId, u64, Option<String>) -> bool;
+pub type ImageLoader = dyn Fn(NodeId, u64, Option<String>, String) -> bool;
 
 /// Where the request of an `img` is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -201,9 +202,14 @@ fn update<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<()> {
     let Some(url) = src else {
         return Ok(());
     };
+    let policy = read::<R, _>(s, |doc| {
+        doc.get_attribute(id, &DomString::from("referrerpolicy"))
+            .map(|policy| policy.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })?;
     let generation = dom.image_generation.get() + 1;
     dom.image_generation.set(generation);
-    if !loader(id, generation, url.clone()) {
+    if !loader(id, generation, url.clone(), policy) {
         return Ok(());
     }
     dom.images.borrow_mut().insert(

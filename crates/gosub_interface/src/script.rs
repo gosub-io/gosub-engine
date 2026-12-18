@@ -18,9 +18,10 @@ use gosub_shared::node::NodeId;
 pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Fetches the image at an absolute URL, blocking until it has it, and answers with its
-/// natural width and height; `None` for one that cannot be had or read. Called on a thread of
-/// the host's own, never the script thread.
-pub type ImageFetch = Arc<dyn Fn(&str) -> Option<(u32, u32)> + Send + Sync>;
+/// natural width and height; `None` for one that cannot be had or read. The second argument is
+/// the `img` element's `referrerpolicy` attribute, `""` without one. Called on a thread of the
+/// host's own, never the script thread.
+pub type ImageFetch = Arc<dyn Fn(&str, &str) -> Option<(u32, u32)> + Send + Sync>;
 
 /// A request a page's script makes (`fetch`, `XMLHttpRequest`), as data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

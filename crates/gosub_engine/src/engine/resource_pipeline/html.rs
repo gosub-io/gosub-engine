@@ -596,17 +596,19 @@ impl ParseSheetGate {
         url: &str,
         kind: crate::net::types::ResourceKind,
     ) -> SheetBody {
-        self.body_at(waiting, url, kind, crate::net::types::Priority::High)
+        self.body_at(waiting, url, kind, crate::net::types::Priority::High, None)
             .await
     }
 
-    /// [`Self::body`], a new fetch going at `priority`.
+    /// [`Self::body`], a new fetch going at `priority`, under the element's referrer `policy`
+    /// if it has one, else the document's.
     async fn body_at(
         &self,
         waiting: Option<tokio::sync::oneshot::Receiver<SheetBody>>,
         url: &str,
         kind: crate::net::types::ResourceKind,
         priority: crate::net::types::Priority,
+        policy: Option<ReferrerPolicy>,
     ) -> SheetBody {
         match waiting {
             Some(rx) => rx.await.ok().flatten(),
@@ -623,7 +625,9 @@ impl ParseSheetGate {
                         parent_cancel: &self.parent_cancel,
                         headers: &self.headers,
                         referrer: &self.referrer,
-                        referrer_policy: self.referrer_policy.get().copied().unwrap_or(self.header_policy),
+                        referrer_policy: policy
+                            .or_else(|| self.referrer_policy.get().copied())
+                            .unwrap_or(self.header_policy),
                     },
                 )
                 .await
@@ -665,14 +669,15 @@ impl gosub_html5::parser::ScriptSource for ParseSheetGate {
         Some(script_text(&fetched.bytes))
     }
 
-    fn image_size_blocking(&self, url: &str) -> Option<(u32, u32)> {
+    fn image_size_blocking(&self, url: &str, referrer_policy: &str) -> Option<(u32, u32)> {
         // on a fetch thread of the script host, which is no runtime worker either; at the
-        // priority layout fetches images at
+        // priority layout fetches images at, and under the policy the image's own fetch has
         let fetched = self.runtime.block_on(self.body_at(
             None,
             url,
             crate::net::types::ResourceKind::Image { imageset: false },
             crate::net::types::Priority::Low,
+            crate::html::policy_token(referrer_policy),
         ))?;
         image_size(
             self.image_decoder.as_deref(),

@@ -449,7 +449,7 @@ fn current_script_is_the_loaded_script_while_it_runs() {
 }
 
 /// The images the realm asked the loader for: element, generation and URL.
-type AskedImages = Rc<RefCell<Vec<(NodeId, u64, Option<String>)>>>;
+type AskedImages = Rc<RefCell<Vec<(NodeId, u64, Option<String>, String)>>>;
 
 /// [`check`] with an image loader that keeps what it is asked for; then each of `came` (URL and
 /// natural size) is handed back for every request of that URL, as the host does, and `after`
@@ -467,8 +467,8 @@ fn check_images(scripts: &[&str], came: &[(&str, Option<(u32, u32)>)], after: &[
             gosub_js_dom::install::<V8>(s, doc)?;
             gosub_js_dom::set_image_loader::<V8>(
                 s,
-                Rc::new(move |id, generation, url| {
-                    seen.borrow_mut().push((id, generation, url));
+                Rc::new(move |id, generation, url, policy| {
+                    seen.borrow_mut().push((id, generation, url, policy));
                     true
                 }),
             )?;
@@ -492,8 +492,8 @@ fn check_images(scripts: &[&str], came: &[(&str, Option<(u32, u32)>)], after: &[
         let requests: Vec<_> = asked
             .borrow()
             .iter()
-            .filter(|(_, _, asked)| asked.as_deref() == Some(*url))
-            .map(|&(id, generation, _)| (id, generation))
+            .filter(|(_, _, asked, _)| asked.as_deref() == Some(*url))
+            .map(|(id, generation, _, _)| (*id, *generation))
             .collect();
         assert!(!requests.is_empty(), "{url} was not asked for");
         for (id, generation) in requests {
@@ -552,7 +552,7 @@ fn an_image_is_asked_for_by_each_way_markup_or_a_clone_gives_it_a_src() {
         &[],
         &[],
     );
-    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url)| url.clone()).collect();
+    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url, _)| url.clone()).collect();
     assert_eq!(
         urls,
         [
@@ -607,6 +607,20 @@ fn an_image_of_template_contents_is_asked_for_once_inserted_into_the_page() {
         &[("https://a.test/dir/parsed.png", Some((5, 6)))],
         &["seen.join() === 'load 5'"],
     );
-    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url)| url.clone()).collect();
+    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url, _)| url.clone()).collect();
     assert_eq!(urls, ["https://a.test/dir/parsed.png"; 3]);
+}
+
+#[test]
+fn an_image_is_asked_for_with_its_referrer_policy() {
+    let asked = check_images(
+        &[
+            "const i = new Image(); i.setAttribute('referrerpolicy', 'no-referrer'); i.src = 'a.png'; \
+           const j = new Image(); j.src = 'b.png'; true",
+        ],
+        &[],
+        &[],
+    );
+    let policies: Vec<_> = asked.borrow().iter().map(|(_, _, _, policy)| policy.clone()).collect();
+    assert_eq!(policies, ["no-referrer", ""]);
 }
