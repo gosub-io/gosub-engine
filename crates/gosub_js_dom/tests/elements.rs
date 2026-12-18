@@ -1024,3 +1024,107 @@ fn a_file_input_has_an_empty_file_list_and_a_text_input_a_selection_range() {
         ],
     );
 }
+
+#[test]
+fn an_option_keeps_the_selectedness_it_was_made_with() {
+    check(
+        "<body><select id=s><option>a</option></select></body>",
+        &[
+            "new Option('x', 'x', false, true).selected && !new Option('x', 'x', true, false).selected && \
+             new Option('x', 'x', true).selected && !new Option('x').selected",
+            "const o = new Option('y'); o.selected = true; o.selected && (o.selected = false, !o.selected)",
+            // appended, it is its select's selected option
+            "const s = document.getElementById('s'); s.appendChild(new Option('b', 'b', false, true)); \
+             s.appendChild(new Option('c', 'c')); s.value === 'b' && s.selectedIndex === 1",
+        ],
+    );
+}
+
+#[test]
+fn a_required_radio_looks_only_at_its_own_group() {
+    check(
+        "<body><form id=a><input id=ra type=radio name=r required></form>\
+         <form id=b><input type=radio name=r checked></form><input id=out type=radio name=r required>\
+         <input type=radio name=r form=a></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('ra').validity.valueMissing && !$('a').checkValidity() && $('out').validity.valueMissing",
+            // a radio of form a outside it, by its form attribute
+            "document.querySelector('[form=a]').checked = true; $('ra').validity.valid && $('out').validity.valueMissing",
+        ],
+    );
+}
+
+#[test]
+fn a_number_steps_from_min_else_its_value_attribute() {
+    check(
+        "<body><input id=v type=number value=0.5><input id=m type=number min=0.25 value=0.5>\
+         <input id=z type=number></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('v').validity.valid && ($('v').value = '2.5', $('v').validity.valid) && \
+             ($('v').value = '2', $('v').validity.stepMismatch)",
+            "$('m').validity.stepMismatch && ($('m').value = '1.25', $('m').validity.valid)",
+            "$('z').value = '3'; $('z').validity.valid && ($('z').value = '0.5', $('z').validity.stepMismatch)",
+        ],
+    );
+}
+
+#[test]
+fn a_pattern_applies_only_to_text_like_inputs() {
+    check(
+        "<body><input id=n type=number step=any value=1.5 pattern='[0-9]+'>\
+         <input id=d type=date value=2026-01-02 pattern=x><input id=t type=tel value=12a pattern='[0-9]+'></body>",
+        &["const $ = id => document.getElementById(id); \
+             $('n').validity.valid && $('d').validity.valid && $('t').validity.patternMismatch"],
+    );
+}
+
+#[test]
+fn a_required_select_misses_a_value_only_on_its_placeholder() {
+    check(
+        "<body><select id=p required><option value=''>-</option><option value=a>A</option></select>\
+         <select id=e required><option value=a>A</option><option value='' selected>None</option></select>\
+         <select id=m required multiple><option value='' selected>-</option></select>\
+         <select id=g required><optgroup><option value=''>-</option></optgroup></select></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('p').validity.valueMissing && ($('p').value = 'a', $('p').validity.valid)",
+            "$('e').validity.valid && $('m').validity.valid && $('g').validity.valid",
+        ],
+    );
+}
+
+#[test]
+fn a_reset_from_a_reset_listener_does_nothing() {
+    check(
+        "<body><form id=f><input id=t value=start></form></body>",
+        &[
+            "const f = document.getElementById('f'); globalThis.resets = 0; \
+             f.addEventListener('reset', () => { resets++; f.reset(); }); \
+             document.getElementById('t').value = 'typed'; f.reset(); \
+             resets === 1 && document.getElementById('t').value === 'start'",
+            // unlocked again after
+            "f.reset(); resets === 2",
+        ],
+    );
+}
+
+#[test]
+fn a_parsed_xlink_href_can_be_set() {
+    check(
+        "<body><svg><use id=u xlink:href='#old'/><use id=w xlink:href='#w'/></svg></body>",
+        &[
+            "const XLINK = 'http://www.w3.org/1999/xlink'; const u = document.getElementById('u'); \
+             const attr = u.getAttributeNodeNS(XLINK, 'href'); \
+             u.setAttributeNS(XLINK, 'xlink:href', '#new'); u.getAttributeNS(XLINK, 'href') === '#new'",
+            "attr.value === '#new' && attr.ownerElement === u && attr.name === 'xlink:href'",
+            "attr.value = '#third'; u.getAttributeNS(XLINK, 'href') === '#third' && \
+             u.getAttributeNames().join() === 'id,xlink:href' && u.outerHTML.includes('xlink:href=\"#third\"')",
+            // a value that does not convert leaves the parser's attribute in place
+            "const w = document.getElementById('w'); \
+             (() => { try { w.setAttributeNS(XLINK, 'xlink:href', Symbol()); return false; } \
+             catch (e) { return e instanceof TypeError; } })() && w.getAttributeNS(XLINK, 'href') === '#w'",
+        ],
+    );
+}

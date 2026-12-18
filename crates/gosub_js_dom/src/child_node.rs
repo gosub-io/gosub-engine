@@ -132,7 +132,10 @@ fn insert<'s, R: Runtime>(
     settled.extend(made.fragment);
     settle::<R>(s, &settled)?;
     match done {
-        Ok(_) => crate::script::inserted::<R>(s, &moved),
+        Ok(_) => {
+            crate::form::options_inserted::<R>(s, &moved)?;
+            crate::script::inserted::<R>(s, &moved)
+        }
         Err(error) => Err(throw_dom_error::<R>(s, error)),
     }
 }
@@ -275,6 +278,7 @@ pub(crate) fn insert_adjacent<'s, R: Runtime>(
     match done {
         Ok(inserted) => {
             if inserted.is_some() {
+                crate::form::options_inserted::<R>(s, &[node])?;
                 crate::script::inserted::<R>(s, &[node])?;
             }
             Ok(inserted)
