@@ -3,7 +3,7 @@
 
 use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,28 @@ pub struct DnsConfig {
     errors: Vec<SettingError>,
     /// What was left out: table entries, a hosts file that could not be read or is too big.
     warnings: Vec<SettingError>,
+    /// The system files it was read from, to read again when they change. Only the broker
+    /// reads them, so they do not cross the link.
+    #[serde(skip)]
+    watched: Vec<PathBuf>,
+}
+
+/// Where the system's resolver files are: the real ones, unless a test gives its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemFiles {
+    /// The nameservers `nameservers` mode uses when none are set.
+    pub resolv_conf: PathBuf,
+    /// Asked before the nameservers when `dns.remote.use_hosts_file` is on.
+    pub hosts: PathBuf,
+}
+
+impl Default for SystemFiles {
+    fn default() -> SystemFiles {
+        SystemFiles {
+            resolv_conf: PathBuf::from(RESOLV_CONF),
+            hosts: PathBuf::from(hosts_path()),
+        }
+    }
 }
 
 /// Where names go that the engine does not answer itself (`dns.mode`).
@@ -124,14 +146,27 @@ impl DnsConfig {
     /// Only the settings the mode uses are read and checked: a half-typed value for another
     /// mode must not make this one fail.
     pub fn from_settings(get: impl Fn(&str) -> String) -> DnsConfig {
+        DnsConfig::from_settings_in(get, &SystemFiles::default())
+    }
+
+    /// [`DnsConfig::from_settings`], with the system files at `files`.
+    pub fn from_settings_in(get: impl Fn(&str) -> String, files: &SystemFiles) -> DnsConfig {
         // One byte past the hosts limit is enough to see a file is over it.
-        DnsConfig::from_settings_and_files(get, |path| read_at_most(path, MAX_HOSTS_LEN + 1))
+        DnsConfig::read(get, files, |path| read_at_most(path, MAX_HOSTS_LEN + 1))
     }
 
     /// [`DnsConfig::from_settings`], with `read` in place of reading `/etc/resolv.conf` and
     /// the hosts file from disk.
     pub fn from_settings_and_files(
         get: impl Fn(&str) -> String,
+        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> DnsConfig {
+        DnsConfig::read(get, &SystemFiles::default(), read)
+    }
+
+    fn read(
+        get: impl Fn(&str) -> String,
+        files: &SystemFiles,
         read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> DnsConfig {
         let mut config = DnsConfig::default();
@@ -142,15 +177,15 @@ impl DnsConfig {
             "system" => config.mode = Mode::System,
             "nameservers" => {
                 config.mode = Mode::Nameservers;
-                config.remote = config.read_remote(&get, &read);
+                config.remote = config.read_remote(&get, files, &read);
             }
             "doh" => {
                 config.mode = Mode::Doh;
-                config.remote = config.read_remote(&get, &read);
+                config.remote = config.read_remote(&get, files, &read);
             }
             "dot" => {
                 config.mode = Mode::Dot;
-                config.remote = config.read_remote(&get, &read);
+                config.remote = config.read_remote(&get, files, &read);
             }
             other => config.errors.push(SettingError {
                 setting: "dns.mode".to_string(),
@@ -168,8 +203,10 @@ impl DnsConfig {
     fn read_remote(
         &mut self,
         get: &impl Fn(&str) -> String,
+        files: &SystemFiles,
         read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Remote {
+        let resolv_conf = files.resolv_conf.display().to_string();
         let mut remote = Remote::default();
         let mut skipped = Vec::new();
         let mut error = |setting: &str, problem: String| {
@@ -202,15 +239,17 @@ impl DnsConfig {
             }
         }
         if entries.is_empty() && self.mode == Mode::Nameservers {
-            match read(Path::new(RESOLV_CONF)) {
+            // Watched also when it cannot be read: it may come.
+            self.watched.push(files.resolv_conf.clone());
+            match read(&files.resolv_conf) {
                 Err(e) => error(
                     "dns.remote.nameservers",
-                    format!("empty, and {RESOLV_CONF} could not be read: {e}"),
+                    format!("empty, and {resolv_conf} could not be read: {e}"),
                 ),
                 // Read up to the hosts limit; a cut line could name another server.
                 Ok(contents) if contents.len() > MAX_HOSTS_LEN => error(
                     "dns.remote.nameservers",
-                    format!("empty, and {RESOLV_CONF} is over 8 MiB"),
+                    format!("empty, and {resolv_conf} is over 8 MiB"),
                 ),
                 Ok(contents) => {
                     let (parsed, _) = resolv_conf::Config::parse_with_errors(&contents);
@@ -224,7 +263,7 @@ impl DnsConfig {
                     if remote.nameservers.is_empty() {
                         error(
                             "dns.remote.nameservers",
-                            format!("empty, and {RESOLV_CONF} names no nameserver"),
+                            format!("empty, and {resolv_conf} names no nameserver"),
                         );
                     }
                 }
@@ -252,12 +291,13 @@ impl DnsConfig {
         for entry in skipped {
             self.warnings.push(SettingError {
                 setting: "dns.remote.nameservers".to_string(),
-                problem: format!("{RESOLV_CONF} names {entry}, a scoped address that cannot be used, so it is skipped"),
+                problem: format!("{resolv_conf} names {entry}, a scoped address that cannot be used, so it is skipped"),
             });
         }
-        let hosts = hosts_path();
+        let hosts = files.hosts.display().to_string();
         if get("dns.remote.use_hosts_file") == "true" {
-            match read(Path::new(&hosts)) {
+            self.watched.push(files.hosts.clone());
+            match read(&files.hosts) {
                 Ok(mut contents) => {
                     if contents.len() > MAX_HOSTS_LEN {
                         // Up to the last whole line that fits.
@@ -289,6 +329,13 @@ impl DnsConfig {
     #[doc(hidden)]
     pub fn trust_only(&mut self, der: Vec<u8>) {
         self.remote.test_roots.push(der);
+    }
+
+    /// The system files this configuration was read from: `/etc/resolv.conf` in `nameservers`
+    /// mode without nameservers set, the hosts file when it is used. A change to one of them
+    /// changes the configuration.
+    pub fn watched(&self) -> &[PathBuf] {
+        &self.watched
     }
 
     /// What is wrong with the settings; empty when the configuration can be built.
@@ -1216,6 +1263,66 @@ mod tests {
             let err = lookup(&*build(&config), "a.test", Purpose::Page).await.unwrap_err();
             assert!(!err.to_string().contains("s3cret"), "{url}: {err}");
         }
+    }
+
+    /// The system files come from where `SystemFiles` says, and `watched` names those the
+    /// configuration read: resolv.conf only for nameservers mode without nameservers, the
+    /// hosts file only in a mode that asks a server and with `dns.remote.use_hosts_file`.
+    #[test]
+    fn the_system_files_read_are_the_ones_watched() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = SystemFiles {
+            resolv_conf: dir.join("resolv.conf"),
+            hosts: dir.join("hosts"),
+        };
+        std::fs::write(&files.resolv_conf, "nameserver 192.0.2.53\n").unwrap();
+        std::fs::write(&files.hosts, "127.0.0.1 h.test\n").unwrap();
+        let config = |values: &[(&'static str, &'static str)]| {
+            let settings = Settings::new(values);
+            DnsConfig::from_settings_in(
+                |key| settings.values.get(key).copied().unwrap_or_default().to_string(),
+                &files,
+            )
+        };
+        let both = [files.resolv_conf.clone(), files.hosts.clone()];
+        let nameservers = config(&[("dns.mode", "nameservers")]);
+        assert_eq!(nameservers.watched(), both);
+        assert_eq!(nameservers.remote.nameservers, ["192.0.2.53:53".parse().unwrap()]);
+        assert_eq!(nameservers.remote.hosts.as_deref(), Some(&b"127.0.0.1 h.test\n"[..]));
+        type Values = &'static [(&'static str, &'static str)];
+        let cases: &[(Values, &[PathBuf])] = &[
+            (&[("dns.mode", "system")], &[]),
+            (
+                &[("dns.mode", "nameservers"), ("dns.remote.use_hosts_file", "false")],
+                &both[..1],
+            ),
+            (
+                &[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")],
+                &both[1..],
+            ),
+            (
+                &[
+                    ("dns.mode", "nameservers"),
+                    ("dns.remote.nameservers", "192.0.2.1"),
+                    ("dns.remote.use_hosts_file", "false"),
+                ],
+                &[],
+            ),
+            (
+                &[("dns.mode", "dot"), ("dns.remote.dot.server", "dns.example")],
+                &both[1..],
+            ),
+        ];
+        for (values, watched) in cases {
+            assert_eq!(config(values).watched(), *watched, "{values:?}");
+        }
+        // A file that cannot be read yet is watched: it may come.
+        std::fs::remove_file(&files.resolv_conf).unwrap();
+        let missing = config(&[("dns.mode", "nameservers"), ("dns.remote.use_hosts_file", "false")]);
+        assert_eq!(missing.watched(), &both[..1]);
+        assert_eq!(missing.errors().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// nameservers mode reads none of the DoH and DoT settings.

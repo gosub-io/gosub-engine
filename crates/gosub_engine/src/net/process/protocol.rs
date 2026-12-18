@@ -93,6 +93,12 @@ pub enum ToNet {
     Audit { tag: RequestTag },
     /// The answer to [`FromNet::AskPin`] for the request with this tag.
     Pin { tag: RequestTag, answer: PinAnswer },
+    /// The `dns.*` settings or the system files they read changed: look names up this way
+    /// from the next lookup on, and drop the pooled connections, which were opened to the
+    /// addresses the old configuration gave.
+    Dns(Box<gosub_dns::DnsConfig>),
+    /// Drop the resolver's cached answers.
+    FlushDns,
 }
 
 /// What the broker answers when a request asks for a server's pin.

@@ -459,6 +459,65 @@ fn the_network_process_answers_from_the_hosts_file_the_broker_sent() {
     expect_nameservers("hosts");
 }
 
+fn expect_dns_live(variant: &str) {
+    let out = run_with_backend("dns-live", variant);
+    assert!(
+        out.status.success(),
+        "dns-live scenario ({variant}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A name moved in the DNS settings is looked up again by the running network process, and
+/// the connection pooled to its old address is not reused.
+#[test]
+fn the_network_process_follows_a_name_moved_in_the_dns_settings() {
+    expect_dns_live("moved");
+}
+
+/// A name blocked in the DNS settings fails in the running network process.
+#[test]
+fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
+    expect_dns_live("blocked");
+}
+
+/// A `dns.*` change made through the settings store reaches the running network process: an
+/// http and a gopher navigation follow a moved name, and clearing the DNS cache leaves it
+/// working.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_dns_settings_change_reaches_the_network_process() {
+    let out = run("engine-dns-live");
+    assert!(
+        out.status.success(),
+        "engine-dns-live scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A `dns.*` change made while the engine starts, before the I/O thread listens for changes,
+/// is not lost.
+#[cfg(feature = "gopher")]
+#[test]
+fn a_dns_settings_change_made_while_the_engine_starts_applies() {
+    let out = run_with_backend("engine-dns-live", "early");
+    assert!(
+        out.status.success(),
+        "engine-dns-live scenario (early) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A respawned network process resolves by the DNS settings last sent, not those it was
+/// first started with.
+#[test]
+fn a_respawned_network_process_keeps_the_changed_dns_settings() {
+    expect_dns_live("respawn");
+}
+
 /// A DoH server on loopback, for `dns.test`, in a thread of its own: it answers every A
 /// query with 127.0.0.1 and every other query with no records. Gives its port, the CA that
 /// signed its certificate (DER) and the names it was asked.

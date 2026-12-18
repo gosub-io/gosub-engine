@@ -583,8 +583,9 @@ pub struct NetProcess {
     closed: AtomicBool,
     /// How a respawned process's vault line is handed to the vault.
     relink: Mutex<Option<Relink>>,
-    /// What the fetchers are built from; a respawned process gets the same.
-    settings: FetcherSettings,
+    /// What the fetchers are built from; a respawned process gets the same, with the DNS
+    /// configuration it was last sent.
+    settings: Mutex<FetcherSettings>,
 }
 
 /// Audits in flight, by tag: each call waits for its own answer, and a late one
@@ -916,7 +917,7 @@ impl NetProcess {
             respawn: Mutex::new(None),
             closed: AtomicBool::new(false),
             relink: Mutex::new(None),
-            settings,
+            settings: Mutex::new(settings),
         };
 
         // Confirm the child really is a network process before returning it as
@@ -996,7 +997,8 @@ impl NetProcess {
         #[cfg(not(target_os = "linux"))]
         let (vault_end, net_line): (Option<gosub_ipc::channel::Channel>, Option<VaultLine>) = (None, None);
 
-        let launched = match launch(net_line, &self.settings) {
+        let settings = self.settings.lock().clone();
+        let launched = match launch(net_line, &settings) {
             Ok(launched) => launched,
             Err(e) => {
                 log::error!("the network process could not be respawned ({e}); requests fail");
@@ -1075,6 +1077,27 @@ impl NetProcess {
         // Gone either way: answered, timed out, or woken by a closed link.
         self.audit_waiter.lock().remove(&tag);
         answer.map_err(|_| anyhow::anyhow!("the network process did not answer the audit"))
+    }
+
+    /// Look names up by `dns` from now on, also in a process respawned later. Blocking.
+    pub fn set_dns(&self, dns: gosub_dns::DnsConfig) {
+        // Under `respawn`: a respawn under way launches with the old configuration, and is
+        // the process this goes to.
+        let _respawn = self.respawn.lock();
+        self.settings.lock().dns = dns.clone();
+        // A process left on the old configuration would resolve names the settings no longer
+        // allow. Ended, it is respawned with the new one at the next request, or stays down.
+        if let Err(e) = self.tx.lock().send(&ToNet::Dns(Box::new(dns))) {
+            log::warn!("could not send the network process its new DNS settings, ending it ({e})");
+            self.kill();
+        }
+    }
+
+    /// Drop the resolver's cached answers in the network process. Blocking.
+    pub fn flush_dns(&self) {
+        if let Err(e) = self.tx.lock().send(&ToNet::FlushDns) {
+            log::warn!("could not ask the network process to clear its DNS cache ({e})");
+        }
     }
 
     /// Hand the child a new line to a respawned vault, over its own link. The

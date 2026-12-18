@@ -1,15 +1,17 @@
 //! A [`gosub_dns::Resolver`] for tests: it answers every name the same way and records what it
-//! was asked, and why.
+//! was asked, and why, and how often it was flushed.
 
 use gosub_dns::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
 use parking_lot::Mutex;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub(crate) struct FakeDns {
     answer: Result<Vec<SocketAddr>, ResolveError>,
     source: Source,
     asked: Mutex<Vec<(String, Purpose)>>,
+    flushed: AtomicUsize,
 }
 
 impl FakeDns {
@@ -19,6 +21,7 @@ impl FakeDns {
             answer: Ok(addrs),
             source,
             asked: Mutex::default(),
+            flushed: AtomicUsize::new(0),
         })
     }
 
@@ -39,12 +42,18 @@ impl FakeDns {
             answer: Err(error),
             source: Source::System,
             asked: Mutex::default(),
+            flushed: AtomicUsize::new(0),
         })
     }
 
     /// The names it was asked, in order.
     pub(crate) fn asked(&self) -> Vec<String> {
         self.asked.lock().iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// How often it was flushed.
+    pub(crate) fn flushed(&self) -> usize {
+        self.flushed.load(Ordering::SeqCst)
     }
 
     /// The names it was asked, each with why.
@@ -65,5 +74,7 @@ impl Resolver for FakeDns {
         Box::pin(async move { answer })
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        self.flushed.fetch_add(1, Ordering::SeqCst);
+    }
 }

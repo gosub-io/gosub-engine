@@ -29,7 +29,6 @@
       "type": "b",
       "label": "Local DNS table",
       "default": "b:true",
-      "restart": true,
       "description": "Answer the names in the local DNS table from the table, before any resolver and in every mode. Off, the table is kept but not used."
     },
     {
@@ -37,7 +36,6 @@
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
-      "restart": true,
       "description": "Names pointed at fixed addresses, one entry per name=address; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= with no address blocks the name. *.example.test covers every name under example.test but not example.test itself: add example.test= or example.test=address for that. An entry replaces the resolver's answer, it is not merged with it. Names are matched as a lookup normalizes them (case, a trailing dot, international names). Entries with localhost, an IP address as name, a port, or 0.0.0.0 or :: as address are left out with a warning. At most 100000 entries are used; the rest are left out with a warning. A proxy that resolves names itself does not see this table."
     },
     {
@@ -46,7 +44,6 @@
       "label": "DNS resolver",
       "values": "system,nameservers,doh,dot",
       "default": "s:system",
-      "restart": true,
       "description": "Where host names are looked up that the local DNS table does not answer; the table is asked first in every mode. Each mode reads only its own settings: system reads none of the remote ones.",
       "choices": {
         "system": {
@@ -72,7 +69,6 @@
       "type": "m",
       "label": "DNS server addresses",
       "default": "m:",
-      "restart": true,
       "description": "IP addresses of the DoH or DoT server (192.0.2.1, 2001:db8::1), so its name does not have to be looked up first. Empty means the server's name is looked up with the system's resolver when it is first needed, which tells the network which DNS server is used. The certificate is checked against the server's name, never against these addresses. doh and dot modes only."
     },
     {
@@ -80,7 +76,6 @@
       "type": "s",
       "label": "DoH URL",
       "default": "s:",
-      "restart": true,
       "description": "The https URL of the DNS over HTTPS server (https://dns.example/dns-query): its name, an optional port and the path. With a port other than 443 the request names the server without the port, which some servers refuse. Give the server by name, not as an IPv6 address, and its addresses in DNS server addresses. Gosub picks no server: the one chosen here sees every name looked up. doh mode only."
     },
     {
@@ -88,7 +83,6 @@
       "type": "s",
       "label": "DoT server",
       "default": "s:",
-      "restart": true,
       "description": "The name of the DNS over TLS server (dns.example), asked on port 853; an IP address works if the server's certificate names it. Gosub picks no server: the one chosen here sees every name looked up. dot mode only."
     },
     {
@@ -97,7 +91,6 @@
       "label": "DNS fallback",
       "values": "off,silent",
       "default": "s:off",
-      "restart": true,
       "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused): off fails the lookup; silent asks the system's resolver instead, unencrypted, and logs it once; someone who can block the connection to the server can bring that about. A server that answers with an error, or whose certificate is rejected, never falls back. While the server is unreachable lookups do not wait for it; it is tried again every 30 seconds. doh and dot modes only.",
       "choices": {
         "off": {
@@ -115,7 +108,6 @@
       "type": "m",
       "label": "Name servers",
       "default": "m:",
-      "restart": true,
       "description": "IP addresses of the DNS servers to ask, with an optional port (192.0.2.1, 192.0.2.1:5353, [2001:db8::1]:5353). Used in nameservers mode only. Empty means the servers in /etc/resolv.conf, without the system's name services and without its search list; where that file is missing or unreadable (Windows) list at least one server. The queries are plaintext: anyone on the path sees the names."
     },
     {
@@ -124,7 +116,6 @@
       "label": "DNS retries",
       "values": "0-10",
       "default": "u:1",
-      "restart": true,
       "description": "How many times to retry a DNS lookup before giving up. Within one try a query over UDP may be sent more than once. Every mode but system: there the operating system decides."
     },
     {
@@ -134,7 +125,6 @@
       "unit": "s",
       "values": "1-60",
       "default": "u:2",
-      "restart": true,
       "description": "How many seconds to wait for each try of a DNS lookup. Every mode but system: there the operating system decides. A lookup is part of the connect timeout, so the tries together should end inside it."
     },
     {
@@ -142,7 +132,6 @@
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "restart": true,
       "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Every mode but system: there the operating system reads the hosts file itself."
     }
   ],

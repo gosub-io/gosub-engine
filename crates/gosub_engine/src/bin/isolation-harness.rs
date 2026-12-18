@@ -172,11 +172,13 @@ fn main() {
         "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
         "engine-gopher-override" => engine_gopher_override(),
+        "engine-dns-live" => engine_dns_live(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
         "nameservers" => nameservers(),
+        "dns-live" => dns_live(),
         "doh" => doh(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
@@ -586,6 +588,379 @@ fn nameservers() -> i32 {
     }
     println!("{host} resolved in the network process ({variant})");
     0
+}
+
+/// Listeners on one port, at 127.0.0.1 and at ::1, both bound before either is handed out.
+/// `None` on a machine without an IPv6 loopback: the scenario is skipped there.
+fn loopback_pair() -> Result<Option<(TcpListener, TcpListener)>, String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let v4 = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))?;
+        let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
+            Ok(v6) => return Ok(Some((v4, v6))),
+            // Another process holds the port on ::1: try another.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = e.to_string(),
+            Err(e) => {
+                println!("skipped: no IPv6 loopback ({e})");
+                return Ok(None);
+            }
+        }
+    }
+    Err(format!("no port free on both 127.0.0.1 and ::1: {last}"))
+}
+
+/// An HTTP server on `listener` that answers every request with `body` and keeps the
+/// connection open for the next, as a server the fetcher pools a connection to. Counts the
+/// requests.
+fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let counter = Arc::clone(&counter);
+            std::thread::spawn(move || loop {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    requests
+}
+
+/// The `dns.*` settings applied to a running network process (`NetProcess::set_dns`).
+/// `a.test` is first in `dns.local.table` at 127.0.0.1, where a server keeps the
+/// connection open; the same port on ::1 answers differently.
+/// - `moved`: the table then points `a.test` at ::1, and the next request goes there, not
+///   over the pooled connection;
+/// - `blocked`: the table then blocks `a.test`, and the next request fails;
+/// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
+///   the new table.
+fn dns_live() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    if !["moved", "blocked", "respawn"].contains(&variant.as_str()) {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn");
+        return 2;
+    }
+    let (v4, v6) = match loopback_pair() {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Ok(port) = v4.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let first = serve_tagged(v4, "first");
+    serve_tagged(v6, "second");
+    let config = |table: &str| {
+        gosub_dns::DnsConfig::from_settings_and_files(
+            |key| match key {
+                "dns.local.enabled" => "true".to_string(),
+                "dns.local.table" => table.to_string(),
+                _ => String::new(),
+            },
+            |_| Ok(Vec::new()),
+        )
+    };
+    let settings = gosub_engine::net::FetcherSettings {
+        dns: config("a.test=127.0.0.1"),
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let get = |net: &NetProcess| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let out = Outbound {
+            reach: AddressSpace::Loopback,
+            ..Outbound::get(format!("http://a.test:{port}/"))
+        };
+        match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+            FetchOutcome::Ok { status: 200, body, .. } => Ok(String::from_utf8_lossy(&body).into_owned()),
+            other => Err(format!("{other:?}")),
+        }
+    };
+
+    let result = (|| -> Result<String, String> {
+        if get(&net)? != "first" {
+            return Err("the first request did not reach 127.0.0.1".into());
+        }
+        match variant.as_str() {
+            "moved" => {
+                net.set_dns(config("a.test=::1"));
+                match get(&net)?.as_str() {
+                    "second" => Ok(format!("a.test moved to ::1; 127.0.0.1 saw {first:?} requests")),
+                    other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
+                }
+            }
+            "blocked" => {
+                net.set_dns(config("a.test="));
+                match get(&net) {
+                    Err(e) => Ok(format!("a.test is blocked: {e}")),
+                    Ok(body) => Err(format!("a blocked a.test still loaded ({body})")),
+                }
+            }
+            _ => {
+                net.set_dns(config("a.test=::1"));
+                let Some(pid) = net.pid() else {
+                    return Err("no network process to kill".into());
+                };
+                net.condemn();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while net.is_alive() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("the broker did not notice the kill".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                net.ensure_alive();
+                if net.pid().is_none_or(|new| new == pid) {
+                    return Err("the network process was not respawned".into());
+                }
+                match get(&net)?.as_str() {
+                    "second" => Ok("the respawned process kept a.test at ::1".into()),
+                    other => Err(format!("the respawned process went back to 127.0.0.1 ({other})")),
+                }
+            }
+        }
+    })();
+    net.shutdown();
+    match result {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `dns.*` changed through the settings store while the engine runs with its network process:
+/// `a.test` is in `dns.local.table` at 127.0.0.1, and moved to ::1, where the same ports answer
+/// differently. The next http navigation goes to ::1, not over the connection pooled to
+/// 127.0.0.1, and so does a gopher one. After `clear_dns_cache` the network process still
+/// loads. With `early`, the table is changed right after `start()`, while the I/O thread is
+/// still starting: the first navigation goes to ::1.
+#[cfg(feature = "gopher")]
+fn engine_dns_live() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A gopher server on `listener` that answers every selector with one line. Counts them.
+    fn serve_gopher(listener: TcpListener) -> Arc<AtomicUsize> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+            }
+        });
+        requests
+    }
+
+    let early = std::env::args().nth(2).as_deref() == Some("early");
+    let pairs = (loopback_pair(), loopback_pair());
+    let ((http_v4, http_v6), (gopher_v4, gopher_v6)) = match pairs {
+        (Ok(Some(http)), Ok(Some(gopher))) => (http, gopher),
+        (Ok(None), _) | (_, Ok(None)) => return 0,
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let (Ok(http_port), Ok(gopher_port)) = (http_v4.local_addr(), gopher_v4.local_addr()) else {
+        return 1;
+    };
+    let (http_port, gopher_port) = (http_port.port(), gopher_port.port());
+    let http = (serve_tagged(http_v4, "first"), serve_tagged(http_v6, "second"));
+    let gopher = (serve_gopher(gopher_v4), serve_gopher(gopher_v6));
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["a.test=127.0.0.1".into()])),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        // While the I/O thread is still starting the network process.
+        if early {
+            if let Err(e) = engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+            {
+                eprintln!("could not set dns.local.table: {e}");
+                return 1;
+            }
+        }
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        let mut visit = async |url: String| -> Result<(), String> {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            ..
+                        }) => return Ok(()),
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Failed { error, .. },
+                            ..
+                        }) => return Err(format!("{url} failed: {error}")),
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(e) => return Err(format!("event channel closed: {e}")),
+                    }
+                }
+            })
+            .await;
+            outcome.unwrap_or_else(|_| Err(format!("{url} neither finished nor failed")))
+        };
+        let http_url = format!("http://a.test:{http_port}/");
+        let result = async {
+            if early {
+                visit(http_url.clone()).await?;
+                if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != 0 {
+                    return Err("a change made while the engine started was lost".to_string());
+                }
+                return Ok(());
+            }
+            visit(http_url.clone()).await?;
+            if http.0.load(Ordering::SeqCst) == 0 {
+                return Err("the first navigation did not reach 127.0.0.1".to_string());
+            }
+            engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+                .map_err(|e| format!("could not set dns.local.table: {e}"))?;
+            let before = http.0.load(Ordering::SeqCst);
+            visit(http_url.clone()).await?;
+            if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != before {
+                return Err(format!(
+                    "the navigation after the change did not go to ::1 (127.0.0.1: {}, ::1: {})",
+                    http.0.load(Ordering::SeqCst),
+                    http.1.load(Ordering::SeqCst)
+                ));
+            }
+            visit(format!("gopher://a.test:{gopher_port}/1/")).await?;
+            if gopher.1.load(Ordering::SeqCst) == 0 || gopher.0.load(Ordering::SeqCst) != 0 {
+                return Err("the gopher navigation after the change did not go to ::1".to_string());
+            }
+            engine.clear_dns_cache().await;
+            let before = http.1.load(Ordering::SeqCst);
+            visit(http_url).await?;
+            if http.1.load(Ordering::SeqCst) == before {
+                return Err("nothing loaded after the DNS cache was cleared".to_string());
+            }
+            Ok(())
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        match result {
+            Ok(()) => {
+                println!("http and gopher followed a.test to ::1 in the network process");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    })
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_dns_live() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
 }
 
 /// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS

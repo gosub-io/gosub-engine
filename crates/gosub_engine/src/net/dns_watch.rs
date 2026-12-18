@@ -1,0 +1,346 @@
+//! Watches the system files the DNS configuration was read from (`/etc/resolv.conf`, the
+//! hosts file), so a VPN or another network applies without a restart. In the browser
+//! process: it reads these files for the network process too, which may not open them.
+//!
+//! The directory is watched, not the file. systemd-resolved and NetworkManager replace
+//! `resolv.conf` instead of writing to it, and a watch on the file would stay on the old one.
+//! When the file is a symlink, the directory of each link it goes through is watched too. A
+//! directory that is not there is watched through its nearest ancestor that is, and the watch
+//! is set again when it comes or goes.
+//!
+//! Only writes, creates and removes count. A read is no change: every `getaddrinfo` on the
+//! machine opens the hosts file, and so does reading the configuration again.
+
+use notify::{EventKind, EventKindMask, RecursiveMode, Watcher};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The watch over the files of the current DNS configuration.
+#[derive(Default)]
+pub(crate) struct DnsWatch {
+    plan: Plan,
+    watcher: Option<notify::RecommendedWatcher>,
+}
+
+/// The most links followed from one file: past it the chain is a loop or not worth following.
+const MAX_LINKS: usize = 8;
+
+/// The directories to watch, the paths in them that count, and which of the directories are
+/// there now.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    dirs: BTreeSet<PathBuf>,
+    paths: BTreeSet<PathBuf>,
+    present: BTreeSet<PathBuf>,
+}
+
+impl Plan {
+    fn of(files: &[PathBuf]) -> Plan {
+        let mut plan = Plan::default();
+        for file in files {
+            // A symlink's target changes where its own path does not. A target that is not
+            // there yet is watched too: it may come.
+            let mut path = file.clone();
+            for _ in 0..MAX_LINKS {
+                // Event paths are canonical on some systems (macOS reports `/private/etc`).
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+                    if let Ok(dir) = dir.canonicalize() {
+                        plan.add(dir.join(name));
+                    }
+                }
+                plan.add(path.clone());
+                let Ok(target) = std::fs::read_link(&path) else {
+                    break;
+                };
+                path = match path.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+        }
+        // A directory going away takes its watch with it, and one that is not there has none:
+        // the directory itself counts as a change, and so does each one on the way down from
+        // the nearest ancestor that is there, which is watched instead.
+        for dir in plan.dirs.clone() {
+            let mut missing = dir;
+            plan.paths.insert(missing.clone());
+            while !missing.is_dir() {
+                let Some(parent) = missing.parent() else {
+                    break;
+                };
+                plan.dirs.insert(parent.to_path_buf());
+                plan.paths.insert(parent.to_path_buf());
+                missing = parent.to_path_buf();
+            }
+        }
+        plan.present = plan.dirs.iter().filter(|dir| dir.is_dir()).cloned().collect();
+        plan
+    }
+
+    fn add(&mut self, path: PathBuf) {
+        if let Some(dir) = path.parent() {
+            self.dirs.insert(dir.to_path_buf());
+        }
+        self.paths.insert(path);
+    }
+}
+
+impl DnsWatch {
+    /// Watch `files` from now on, and call `changed` when one of them is written, replaced
+    /// or removed. Nothing changes when the files, their symlink targets and which of their
+    /// directories are there are the same.
+    /// Returns whether the watch changed: the files were read before it was set, so read them
+    /// again to catch a change in between.
+    pub(crate) fn update(&mut self, files: &[PathBuf], changed: impl Fn() + Send + Sync + 'static) -> bool {
+        let plan = Plan::of(files);
+        if plan == self.plan {
+            return false;
+        }
+        self.watcher = None;
+        if !plan.dirs.is_empty() {
+            self.watcher = start(&plan, changed);
+        }
+        self.plan = plan;
+        true
+    }
+}
+
+fn start(plan: &Plan, changed: impl Fn() + Send + Sync + 'static) -> Option<notify::RecommendedWatcher> {
+    let paths: Arc<BTreeSet<PathBuf>> = Arc::new(plan.paths.clone());
+    let handler = move |event: notify::Result<notify::Event>| match event {
+        Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+        Ok(event) if event.paths.iter().any(|path| paths.contains(path)) => changed(),
+        Ok(_) => {}
+        Err(e) => log::debug!("dns: watching the system files: {e}"),
+    };
+    let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
+    let mut watcher = match notify::RecommendedWatcher::new(handler, config) {
+        Ok(watcher) => watcher,
+        Err(e) => {
+            log::warn!("dns: cannot watch the system files, a change to them needs a restart: {e}");
+            return None;
+        }
+    };
+    // One that is not there now is watched through an ancestor, which says when it comes.
+    for dir in &plan.present {
+        if let Err(e) = watcher.watch(Path::new(dir), RecursiveMode::NonRecursive) {
+            log::warn!(
+                "dns: cannot watch {}, a change in it needs a restart: {e}",
+                dir.display()
+            );
+        }
+    }
+    Some(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DnsWatch;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn watch(files: &[PathBuf]) -> (DnsWatch, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        let mut watch = DnsWatch::default();
+        watch.update(files, move || {
+            let _ = tx.lock().send(());
+        });
+        (watch, rx)
+    }
+
+    fn heard(rx: &mpsc::Receiver<()>, within: Duration) -> bool {
+        rx.recv_timeout(within).is_ok()
+    }
+
+    /// A file replaced by a rename, as systemd-resolved and NetworkManager write resolv.conf,
+    /// is seen, and so is one written in place.
+    #[test]
+    fn a_replaced_or_written_file_is_seen() {
+        let dir = dir("replaced");
+        let file = dir.join("resolv.conf");
+        std::fs::write(&file, "nameserver 192.0.2.1\n").unwrap();
+        let (_watch, rx) = watch(std::slice::from_ref(&file));
+
+        std::fs::write(dir.join("resolv.conf.new"), "nameserver 192.0.2.2\n").unwrap();
+        std::fs::rename(dir.join("resolv.conf.new"), &file).unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the rename was not seen");
+        while heard(&rx, Duration::from_millis(200)) {}
+
+        std::fs::write(&file, "nameserver 192.0.2.3\n").unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the write was not seen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reading a file is not a change: reading the configuration again would be the next one.
+    #[test]
+    fn a_file_that_is_only_read_is_not_seen() {
+        let dir = dir("read");
+        let file = dir.join("hosts");
+        std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
+        let (_watch, rx) = watch(std::slice::from_ref(&file));
+
+        std::fs::read(&file).unwrap();
+        assert!(!heard(&rx, Duration::from_millis(500)), "a read was taken for a change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another file in the same directory is not a change.
+    #[test]
+    fn another_file_in_the_directory_is_not_seen() {
+        let dir = dir("other");
+        let file = dir.join("hosts");
+        std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
+        let (_watch, rx) = watch(std::slice::from_ref(&file));
+
+        std::fs::write(dir.join("hosts.allow"), "ALL: LOCAL\n").unwrap();
+        assert!(
+            !heard(&rx, Duration::from_millis(500)),
+            "a file next to it was taken for it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is a symlink is watched where it points too: the target changes, the
+    /// link does not.
+    #[cfg(unix)]
+    #[test]
+    fn the_target_of_a_symlink_is_watched() {
+        let dir = dir("symlink");
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let target = dir.join("run").join("resolv.conf");
+        std::fs::write(&target, "nameserver 192.0.2.1\n").unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (_watch, rx) = watch(std::slice::from_ref(&link));
+
+        std::fs::write(&target, "nameserver 192.0.2.2\n").unwrap();
+        assert!(
+            heard(&rx, Duration::from_secs(5)),
+            "a change to the target was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink to a file that is not there yet, as `/etc/resolv.conf` before
+    /// systemd-resolved writes its stub: the target is seen when it comes.
+    #[cfg(unix)]
+    #[test]
+    fn the_missing_target_of_a_symlink_is_seen_when_it_comes() {
+        let dir = dir("missing");
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/stub-resolv.conf", &link).unwrap();
+        let (_watch, rx) = watch(std::slice::from_ref(&link));
+
+        std::fs::write(dir.join("run").join("stub-resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        assert!(
+            heard(&rx, Duration::from_secs(5)),
+            "the target was not seen when it came"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink's target directory removed and made again, as a resolver service may do when
+    /// it restarts: the file in the new directory is seen, once the watch is set again as the
+    /// I/O thread does after each change.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_directory_made_again_is_watched_again() {
+        let dir = dir("remade");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/stub-resolv.conf", &link).unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&link));
+        let (tx, again) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        let mut rewatch = || {
+            let tx = parking_lot::Mutex::new(tx.lock().clone());
+            watch.update(std::slice::from_ref(&link), move || {
+                let _ = tx.lock().send(());
+            })
+        };
+
+        std::fs::remove_dir_all(&run).unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the removal was not seen");
+        while heard(&rx, Duration::from_millis(200)) {}
+        assert!(rewatch(), "a removed directory did not set the watch again");
+        std::fs::create_dir_all(&run).unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "the directory coming back was not seen"
+        );
+        while heard(&again, Duration::from_millis(200)) {}
+        assert!(rewatch(), "a directory made again did not set the watch again");
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.2\n").unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "the file in the new directory was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink into directories of which two levels are not there yet: each level is seen
+    /// when it comes, and so is the file, with the watch set again after each change.
+    #[cfg(unix)]
+    #[test]
+    fn missing_directories_are_seen_level_by_level() {
+        let dir = dir("levels");
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/systemd/resolve/stub-resolv.conf", &link).unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&link));
+        let (tx, again) = mpsc::channel();
+        let mut rewatch = || {
+            let tx = parking_lot::Mutex::new(tx.clone());
+            watch.update(std::slice::from_ref(&link), move || {
+                let _ = tx.lock().send(());
+            })
+        };
+
+        std::fs::create_dir(dir.join("run/systemd")).unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the first level was not seen");
+        assert!(rewatch(), "the first level did not set the watch again");
+        std::fs::create_dir(dir.join("run/systemd/resolve")).unwrap();
+        assert!(heard(&again, Duration::from_secs(5)), "the second level was not seen");
+        while heard(&again, Duration::from_millis(200)) {}
+        assert!(rewatch(), "the second level did not set the watch again");
+        std::fs::write(
+            dir.join("run/systemd/resolve/stub-resolv.conf"),
+            "nameserver 192.0.2.1\n",
+        )
+        .unwrap();
+        assert!(heard(&again, Duration::from_secs(5)), "the file was not seen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Setting the same files again keeps the watch; other files replace it.
+    #[test]
+    fn the_watch_changes_only_with_the_files() {
+        let dir = dir("update");
+        let (hosts, resolv) = (dir.join("hosts"), dir.join("resolv.conf"));
+        let mut watch = DnsWatch::default();
+        assert!(watch.update(std::slice::from_ref(&hosts), || {}));
+        assert!(!watch.update(std::slice::from_ref(&hosts), || {}));
+        assert!(watch.update(&[hosts, resolv], || {}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing is watched when the configuration reads no file (the system mode).
+    #[test]
+    fn nothing_is_watched_without_files() {
+        let (watch, _rx) = watch(&[]);
+        assert!(watch.watcher.is_none());
+    }
+}
