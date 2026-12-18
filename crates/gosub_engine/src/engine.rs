@@ -3,6 +3,7 @@
 //! Most users should start with [`GosubEngine`].
 
 mod context;
+pub(crate) use context::script_layout::ScriptLayout;
 pub mod damage;
 pub mod diagnostics;
 pub(crate) mod edit;

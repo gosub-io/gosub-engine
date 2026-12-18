@@ -269,6 +269,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             scripts: self.scripts.clone(),
             script_sources: None,
             page_fetch: None,
+            media_environment: Some(self.media_environment),
         };
 
         let io_tx = self.io_tx.clone();

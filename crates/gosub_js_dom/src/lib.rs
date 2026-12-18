@@ -32,6 +32,7 @@ mod style;
 mod token_list;
 mod tree;
 mod ui_event;
+mod viewport;
 mod window;
 
 use std::rc::Rc;
@@ -96,7 +97,8 @@ pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: DocHandle) -> JsResult
 /// interaction state it lends. Only while one is lent to be changed: the realm claims it.
 pub fn install_lent<'s, R: Runtime>(s: &mut R::Scope<'s>, lending: &Lending) -> JsResult<()> {
     install_source::<R>(s, lending.source())?;
-    lend_interaction::<R>(s, lending.interaction())
+    lend_interaction::<R>(s, lending.interaction())?;
+    realm::lend_layout::<R>(s, lending.layout())
 }
 
 fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSource>) -> JsResult<()> {
@@ -167,6 +169,9 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     report::install::<R>(s, global)?;
     // after `dispatchEvent`, which `postMessage` fires with
     window::install::<R>(s, global)?;
+    viewport::install::<R>(s, global)?;
+    let computed = s.new_function("getComputedStyle", 1, style::get_computed_style::<R>)?;
+    s.define(global, "getComputedStyle", computed.into(), PropertyFlags::DEFAULT)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }
