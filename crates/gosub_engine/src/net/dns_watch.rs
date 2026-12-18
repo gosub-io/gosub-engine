@@ -87,10 +87,14 @@ impl Plan {
     /// `/run/current/resolv.conf`: pointed elsewhere, it changes the file without touching it.
     /// Its own directory is watched for that. Not one right under the root (macOS has `/etc`
     /// as a link to `/private/etc`): watching `/` would report every change on the volume.
+    /// Only the links on the path as written are followed, not links inside where those point.
     fn add_linked_dirs(&mut self, path: &Path) {
         for dir in path.ancestors().skip(1) {
-            let under_root = dir.parent().is_some_and(|parent| parent.parent().is_none());
-            if under_root {
+            // Resolved, so `/etc/..` counts as the root too.
+            let parent = dir
+                .parent()
+                .map(|parent| parent.canonicalize().unwrap_or(parent.to_path_buf()));
+            if parent.is_none_or(|parent| parent.parent().is_none()) {
                 break;
             }
             if dir.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -110,12 +114,14 @@ impl Plan {
 impl DnsWatch {
     /// Watch `files` from now on, and call `changed` when one of them is written, replaced
     /// or removed. Nothing changes when the files, their symlink targets and which of their
-    /// directories are there are the same.
+    /// directories are there are the same, unless a watched directory was removed or made
+    /// since: its watch may have gone with it.
     /// Returns whether the watch changed: the files were read before it was set, so read them
     /// again to catch a change in between.
     pub(crate) fn update(&mut self, files: &[PathBuf], changed: impl Fn() + Send + Sync + 'static) -> bool {
         let plan = Plan::of(files);
-        if plan == self.plan && !self.stale.swap(false, Ordering::AcqRel) {
+        let stale = self.stale.swap(false, Ordering::AcqRel);
+        if plan == self.plan && !stale {
             return false;
         }
         self.watcher = None;
@@ -393,6 +399,62 @@ mod tests {
         assert!(
             heard(&again, Duration::from_secs(5)),
             "a change in the new directory was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same with the file right in the directory and nothing watched above it: the
+    /// directory's own removal says its watch is gone.
+    #[test]
+    fn a_directory_remade_under_an_unwatched_parent_is_watched_again() {
+        let dir = dir("quick-plain");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let hosts = run.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 a.test\n").unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&hosts));
+
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(&hosts, "127.0.0.1 b.test\n").unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the removal was not seen");
+        while heard(&rx, Duration::from_millis(200)) {}
+
+        let (tx, again) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        assert!(
+            watch.update(std::slice::from_ref(&hosts), move || {
+                let _ = tx.lock().send(());
+            }),
+            "a directory made again kept its dead watch"
+        );
+        std::fs::write(&hosts, "127.0.0.1 c.test\n").unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "a change in the new directory was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once the watch is set again it stays: a removal is not taken for a change twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_directory_sets_the_watch_again_once() {
+        let dir = dir("once");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/stub-resolv.conf", &link).unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&link));
+
+        std::fs::remove_dir_all(&run).unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the removal was not seen");
+        while heard(&rx, Duration::from_millis(200)) {}
+        assert!(watch.update(std::slice::from_ref(&link), || {}));
+        assert!(
+            !watch.update(std::slice::from_ref(&link), || {}),
+            "the removal set the watch again twice"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
