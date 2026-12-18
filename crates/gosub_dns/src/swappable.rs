@@ -28,7 +28,12 @@ impl Swappable {
 impl Resolver for Swappable {
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
         let current = Arc::clone(&self.current.read());
-        current.resolve(name, purpose)
+        let lookup = current.resolve(name, purpose);
+        Box::pin(async move {
+            // Held until the lookup ends: a swap does not drop the resolver under it.
+            let _current = current;
+            lookup.await
+        })
     }
 
     fn flush(&self) {
@@ -107,6 +112,7 @@ mod tests {
             wait: Some(Arc::clone(&wait)),
             ..Arc::into_inner(One::new(1)).unwrap()
         });
+        let held = Arc::downgrade(&old);
         let dns = Arc::new(Swappable::new(old));
         let running = tokio::spawn({
             let dns = Arc::clone(&dns);
@@ -114,8 +120,14 @@ mod tests {
         });
         tokio::task::yield_now().await;
         dns.replace(One::new(2));
+        assert_eq!(
+            held.strong_count(),
+            1,
+            "the swap dropped the resolver of a running lookup"
+        );
         wait.notify_one();
         assert_eq!(ip(running.await.unwrap().unwrap()), IpAddr::from([192, 0, 2, 1]));
+        assert_eq!(held.strong_count(), 0, "the old resolver outlived its last lookup");
         assert_eq!(
             ip(lookup(&*dns, "a.test", Purpose::Page).await.unwrap()),
             IpAddr::from([192, 0, 2, 2])
