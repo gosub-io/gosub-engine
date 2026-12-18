@@ -1109,3 +1109,22 @@ fn a_reset_from_a_reset_listener_does_nothing() {
         ],
     );
 }
+
+#[test]
+fn a_parsed_xlink_href_can_be_set() {
+    check(
+        "<body><svg><use id=u xlink:href='#old'/><use id=w xlink:href='#w'/></svg></body>",
+        &[
+            "const XLINK = 'http://www.w3.org/1999/xlink'; const u = document.getElementById('u'); \
+             const attr = u.getAttributeNodeNS(XLINK, 'href'); \
+             u.setAttributeNS(XLINK, 'xlink:href', '#new'); u.getAttributeNS(XLINK, 'href') === '#new'",
+            "attr.value === '#new' && attr.ownerElement === u && attr.name === 'xlink:href'",
+            "attr.value = '#third'; u.getAttributeNS(XLINK, 'href') === '#third' && \
+             u.getAttributeNames().join() === 'id,xlink:href' && u.outerHTML.includes('xlink:href=\"#third\"')",
+            // a value that does not convert leaves the parser's attribute in place
+            "const w = document.getElementById('w'); \
+             (() => { try { w.setAttributeNS(XLINK, 'xlink:href', Symbol()); return false; } \
+             catch (e) { return e instanceof TypeError; } })() && w.getAttributeNS(XLINK, 'href') === '#w'",
+        ],
+    );
+}
