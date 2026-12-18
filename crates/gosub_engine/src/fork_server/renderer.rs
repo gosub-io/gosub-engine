@@ -1037,7 +1037,8 @@ impl<C: RenderConfiguration> RetainedPage<C> {
             tile_list: None,
             dpi_scale_factor: 1.0,
         };
-        let painter = Painter::new(Arc::clone(&tile_list.layer_list), Some(Arc::clone(&self.fonts)));
+        let painter = Painter::new(Arc::clone(&tile_list.layer_list), Some(Arc::clone(&self.fonts)))
+            .with_device_pixel_ratio(self.dpr);
         let mut painted_tiles: u64 = 0;
         let mut paint_commands: u64 = 0;
         for &layer_id in &self.layer_ids {
@@ -1099,6 +1100,7 @@ impl<C: RenderConfiguration> RetainedPage<C> {
             Some(rasterizer) => {
                 let (baked, _tile_cache) = gosub_render_pipeline::rasterizer::rasterize_sequential(
                     rasterizer.as_ref(),
+                    self.dpr,
                     &self.layer_ids,
                     &mut tile_list,
                     full_page_rect,
@@ -1963,6 +1965,7 @@ style=\"width:100px;height:40px\"></body>",
         fn rasterize(
             &self,
             tile: &gosub_render_pipeline::tiler::Tile,
+            _dpr: u32,
             store: &mut gosub_render_pipeline::common::texture_store::TextureStore,
             _media: &gosub_render_pipeline::common::media::MediaStore,
         ) -> Option<gosub_render_pipeline::common::texture::TextureId> {

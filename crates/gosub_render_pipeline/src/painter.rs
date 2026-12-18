@@ -108,6 +108,10 @@ pub struct Painter {
     /// the window edge that the last one already shaped. `None` when the caller has no grid to
     /// hang a cache on (a one-shot whole-page paint), and then every run is shaped here.
     shape_cache: Option<Arc<ShapeCache>>,
+    /// Device pixels per CSS px the commands will be rasterized at, for snapping box edges to
+    /// the device pixel grid. Per painter, not the process-wide `DEVICE_PIXEL_RATIO`: two tabs
+    /// on screen at different zoom levels snap to different grids.
+    dpr: f64,
 }
 
 impl Painter {
@@ -117,7 +121,15 @@ impl Painter {
             font_system,
             memo: Mutex::new(std::collections::HashMap::new()),
             shape_cache: None,
+            dpr: f64::from(DEVICE_PIXEL_RATIO.load(Ordering::Relaxed).max(1)),
         }
+    }
+
+    /// Snap to the grid of `dpr` device pixels per CSS px rather than the process-wide ratio.
+    #[must_use]
+    pub fn with_device_pixel_ratio(mut self, dpr: u32) -> Painter {
+        self.dpr = f64::from(dpr.max(1));
+        self
     }
 
     /// Share `cache` with the other passes over the same tile grid, so a run at the window edge
@@ -215,7 +227,10 @@ impl Painter {
 
         // An ancestor's `overflow`, and its own or an ancestor's `clip`/`clip-path`, clip the element's
         // own paint; the debug overlays stay whole. The clip snaps as the boxes it cuts do.
-        let clip = self.layer_list.clip(element_id).map(snap_to_pixels);
+        let clip = self
+            .layer_list
+            .clip(element_id)
+            .map(|clip| snap_to_pixels(clip, self.dpr));
         let clipped = |own: Vec<PaintCommand>| match clip {
             None => own,
             Some(_) if own.is_empty() => own,
@@ -354,7 +369,7 @@ impl Painter {
         media: Option<BackgroundMedia>,
         with_border: bool,
     ) -> Vec<PaintCommand> {
-        let areas = BackgroundAreas::of(layout_element);
+        let areas = BackgroundAreas::of(layout_element, self.dpr);
         let (brush, layers) = self.background_fill(dom_node_id, &areas);
         let collapsed = layout_element.collapsed_borders.is_some();
         let layered = media.is_some() || !layers.is_empty();
@@ -587,7 +602,7 @@ impl Painter {
         layout_element: &LayoutElementNode,
         dom_node_id: NodeId,
     ) -> Vec<PaintCommand> {
-        let areas = BackgroundAreas::of(layout_element);
+        let areas = BackgroundAreas::of(layout_element, self.dpr);
         // An SVG that could not be rasterized has no tile to place, and is stretched over the
         // border box.
         let (origin, clip) = match bg {
@@ -644,15 +659,18 @@ impl Painter {
     /// the cell (css-tables-3 §5.3.2).
     fn table_layer_commands(&self, cell: &LayoutElementNode) -> Vec<PaintCommand> {
         let unsnapped = cell.box_model.border_box;
-        let cell_box = snap_to_pixels(unsnapped);
+        let cell_box = snap_to_pixels(unsnapped, self.dpr);
         let mut commands = Vec::new();
         for layer in &cell.table_layers {
-            let area = snap_to_pixels(Rect::new(
-                unsnapped.x + layer.rect.x,
-                unsnapped.y + layer.rect.y,
-                layer.rect.width,
-                layer.rect.height,
-            ));
+            let area = snap_to_pixels(
+                Rect::new(
+                    unsnapped.x + layer.rect.x,
+                    unsnapped.y + layer.rect.y,
+                    layer.rect.width,
+                    layer.rect.height,
+                ),
+                self.dpr,
+            );
             // A part paints as if it had no border or padding: its layers are placed over its box.
             let (brush, overlays) = self.background_fill(layer.dom_node_id, &BackgroundAreas::uniform(area));
             let mut overlays: Vec<Gradient> = overlays.into_iter().map(|layer| layer.gradient).collect();
@@ -795,7 +813,7 @@ impl Painter {
                 }
             }
             ElementContext::Svg(svg_ctx) => {
-                let border_box = snap_to_pixels(layout_element.box_model.border_box);
+                let border_box = snap_to_pixels(layout_element.box_model.border_box, self.dpr);
                 commands.extend(inset_shadows.take());
                 commands.push(PaintCommand::svg(svg_ctx.media_id, Rectangle::new(border_box)));
                 // The SVG painter doesn't draw the element's CSS border/radius, so emit it as a
@@ -807,7 +825,7 @@ impl Painter {
                 }
             }
             ElementContext::Image(image_ctx) => {
-                let border_box = snap_to_pixels(layout_element.box_model.border_box);
+                let border_box = snap_to_pixels(layout_element.box_model.border_box, self.dpr);
                 let blend = self.mix_blend_mode(dom_node_id);
 
                 // CSS paints background-color behind the (possibly transparent) replaced content,
@@ -826,7 +844,7 @@ impl Painter {
                 if !image_ctx.placeholder && fit != ObjectFit::Fill {
                     let natural = (image_ctx.dimension.width as f32, image_ctx.dimension.height as f32);
                     let position = style.box_group.object_position;
-                    let content_box = snap_to_pixels(layout_element.box_model.content_box);
+                    let content_box = snap_to_pixels(layout_element.box_model.content_box, self.dpr);
                     if let Some(tiling) = object_fit_placement(natural, content_box, fit, position) {
                         // The rectangle is the whole content box, rounded by its inner radii; the
                         // image is one non-repeating tile in it, and backends paint a tile only
@@ -957,7 +975,7 @@ impl Painter {
             return (None, None);
         }
 
-        let bb = snap_to_pixels(layout_element.box_model.border_box);
+        let bb = snap_to_pixels(layout_element.box_model.border_box, self.dpr);
         let border = &style.border;
         let radii = used::border_radii(border, bb.width, bb.height);
         let border_box = RoundedRect::new(bb, radii.map(|(x, y)| Radius::new_double(x, y)));
@@ -1029,7 +1047,7 @@ impl Painter {
         // A negative offset pulls the ring inside the border box.
         let grow = offset + width;
 
-        let bb = snap_to_pixels(layout_element.box_model.border_box);
+        let bb = snap_to_pixels(layout_element.box_model.border_box, self.dpr);
         let ring = Rect::new(bb.x - grow, bb.y - grow, bb.width + grow * 2.0, bb.height + grow * 2.0);
         if ring.width <= 0.0 || ring.height <= 0.0 {
             return None;
@@ -1583,7 +1601,7 @@ impl Painter {
     /// abut without a seam.
     fn collapsed_cell_border_commands(&self, border_box: Rect, cb: &CollapsedCellBorders) -> Vec<PaintCommand> {
         let doc = &self.layer_list.layout_tree.render_tree.doc;
-        let dpr = f64::from(DEVICE_PIXEL_RATIO.load(Ordering::Relaxed).max(1));
+        let dpr = self.dpr;
         let snap = |line: f64, half: f64| snap_collapsed(line, half, dpr);
         let (x0, y0) = (border_box.x, border_box.y);
         let (x1, y1) = (x0 + border_box.width, y0 + border_box.height);
@@ -2029,9 +2047,9 @@ struct BackgroundAreas {
 impl BackgroundAreas {
     /// An element's boxes. A collapsed cell's border is its half of each collapsed border, and a
     /// collapsed table's the outer half of its own, so their padding boxes are inside those.
-    fn of(element: &LayoutElementNode) -> Self {
+    fn of(element: &LayoutElementNode, dpr: f64) -> Self {
         let bm = &element.box_model;
-        let border = snap_to_pixels(bm.border_box);
+        let border = snap_to_pixels(bm.border_box, dpr);
         let from_border = |inner: Rect| {
             let left = inner.x - bm.border_box.x;
             let top = inner.y - bm.border_box.y;
@@ -2046,8 +2064,8 @@ impl BackgroundAreas {
         };
         Self {
             border,
-            padding: snap_to_pixels(bm.padding_box),
-            content: snap_to_pixels(bm.content_box),
+            padding: snap_to_pixels(bm.padding_box, dpr),
+            content: snap_to_pixels(bm.content_box, dpr),
             padding_origin: from_border(bm.padding_box),
             content_origin: from_border(bm.content_box),
         }
@@ -2180,8 +2198,7 @@ mod collapsed_snap_tests {
 
 /// `r` with its edges on the device pixel grid, as browsers paint a box: two boxes that share a
 /// fractional edge then meet on one pixel, and what is behind them does not show through.
-fn snap_to_pixels(r: Rect) -> Rect {
-    let dpr = f64::from(DEVICE_PIXEL_RATIO.load(Ordering::Relaxed).max(1));
+fn snap_to_pixels(r: Rect, dpr: f64) -> Rect {
     let snap = |v: f64| (v * dpr).round() / dpr;
     let (x, y) = (snap(r.x), snap(r.y));
     Rect::new(x, y, snap(r.x + r.width) - x, snap(r.y + r.height) - y)
@@ -2195,12 +2212,12 @@ mod snap_tests {
     /// Each edge rounds on its own, so boxes that share an edge still share it.
     #[test]
     fn edges_round_to_whole_pixels() {
-        let a = snap_to_pixels(Rect::new(8.0, 0.0, 3.6, 20.0));
-        let b = snap_to_pixels(Rect::new(11.6, 0.0, 3.6, 20.0));
+        let a = snap_to_pixels(Rect::new(8.0, 0.0, 3.6, 20.0), 1.0);
+        let b = snap_to_pixels(Rect::new(11.6, 0.0, 3.6, 20.0), 1.0);
         assert_eq!((a.x, a.width), (8.0, 4.0));
         assert_eq!((b.x, b.width), (12.0, 3.0));
-        assert_eq!(snap_to_pixels(Rect::new(8.0, 27.0, 100.2, 100.0)).width, 100.0);
-        assert_eq!(snap_to_pixels(Rect::new(8.0, 27.0, 100.8, 100.0)).width, 101.0);
+        assert_eq!(snap_to_pixels(Rect::new(8.0, 27.0, 100.2, 100.0), 1.0).width, 100.0);
+        assert_eq!(snap_to_pixels(Rect::new(8.0, 27.0, 100.8, 100.0), 1.0).width, 101.0);
     }
 }
 

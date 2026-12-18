@@ -24,4 +24,12 @@ pub trait RenderContext {
     fn scroll_offset(&self) -> (f64, f64) {
         (0.0, 0.0)
     }
+
+    /// Device pixels per CSS px this tab is drawn at, page zoom included. `None` leaves it to
+    /// the backend's own [`device_pixel_ratio`], the process-wide ratio.
+    ///
+    /// [`device_pixel_ratio`]: crate::render::backend::RenderBackend::device_pixel_ratio
+    fn device_pixel_ratio(&self) -> Option<u32> {
+        None
+    }
 }

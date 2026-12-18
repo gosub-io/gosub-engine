@@ -124,6 +124,7 @@ impl ZoomTiles {
         rasterizer: &(dyn Rasterable + Send + Sync),
         media_store: &MediaStore,
         paint_state: &BrowserState,
+        dpr: u32,
     ) -> bool {
         let layer_ids = tile_list.layer_list.layer_ids.read().clone();
         let mut painter: Option<Painter> = None;
@@ -138,6 +139,7 @@ impl ZoomTiles {
                 let painter = painter.get_or_insert_with(|| {
                     Painter::new(Arc::clone(&tile_list.layer_list), rasterizer.font_system())
                         .with_shape_cache(Arc::clone(&tile_list.shape_cache))
+                        .with_device_pixel_ratio(dpr)
                 });
                 let pixels = match self.rasterize(key, layer, tile_list, painter, paint_state, rasterizer, media_store)
                 {

@@ -358,6 +358,8 @@ pub struct TabWorker<C: RenderConfiguration> {
     reported_visual: Option<(f64, f64, f64)>,
     /// The embedder's display scale ([`TabCommand::SetDisplayScale`]).
     display_scale: Option<f32>,
+    /// This tab's raster ratio ([`TabCommand::SetDevicePixelRatio`]); `None` follows the backend.
+    device_pixel_ratio: Option<u32>,
     /// The view the GPU tile frame on screen was composited for: a pinch changes it without
     /// changing the page, and still needs a new frame.
     committed_view: Option<CompositeView>,
@@ -538,6 +540,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             document_visual: None,
             reported_visual: None,
             display_scale: None,
+            device_pixel_ratio: None,
             committed_view: None,
             pinch_at: None,
             scroll_x: 0,
@@ -1743,7 +1746,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 if self.zone_context.render_backend.raster_strategy() != RasterStrategy::None
                     && !self.zone_context.render_backend.gpu_tile_compositing()
                 {
-                    let dpr = self.zone_context.render_backend.device_pixel_ratio();
+                    let dpr = self.device_pixel_ratio();
                     // Same DPR guard as the render path: cached tiles rasterized at a different
                     // DPR are the wrong physical size for this frame.
                     self.context.invalidate_raster_if_dpr_changed(dpr);
@@ -1871,6 +1874,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
             TabCommand::SetDisplayScale { scale } => {
                 self.display_scale = (scale.is_finite() && scale > 0.0).then_some(scale);
                 self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
+            TabCommand::SetDevicePixelRatio { dpr } => {
+                let dpr = (dpr > 0).then_some(dpr);
+                if dpr != self.device_pixel_ratio {
+                    self.device_pixel_ratio = dpr;
+                    self.runtime.dirty = true;
+                }
                 ControlFlow::Continue
             }
             TabCommand::PinchZoom {
@@ -2838,7 +2849,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     tile_count,
                     tile_bytes,
                     scene_epoch: self.context.scene_epoch(),
-                    raster_dpr: self.zone_context.render_backend.device_pixel_ratio(),
+                    raster_dpr: self.device_pixel_ratio(),
                 },
             };
             // A page sees the form a document POSTed to it, and which document that was, so
@@ -3657,7 +3668,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         if remote_render
             || (render_backend.raster_strategy() != RasterStrategy::None && !render_backend.renders_to_gpu_texture())
         {
-            let dpr = render_backend.device_pixel_ratio();
+            let dpr = self.device_pixel_ratio();
             let frame_started = std::time::Instant::now();
 
             // The host can change the DPR behind our back (page zoom writes the global atomic),
@@ -3726,7 +3737,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // scale, showing the visual viewport, so a zoomed-in page is drawn sharp and the
             // embedder shows it pixel for pixel.
             self.apply_viewport();
-            let dpr = render_backend.device_pixel_ratio().max(1);
+            let dpr = self.device_pixel_ratio();
             let surface_size = if render_backend.gpu_tile_compositing() {
                 let scale = self.display_scale.map_or(f64::from(dpr), f64::from);
                 let px = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
@@ -4012,9 +4023,17 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.runtime.render_now = true;
     }
 
+    /// Device pixels per CSS px this tab rasterizes at: its own ratio once the embedder set one,
+    /// the backend's (the process-wide ratio) until then.
+    fn device_pixel_ratio(&self) -> u32 {
+        self.device_pixel_ratio
+            .unwrap_or_else(|| self.zone_context.render_backend.device_pixel_ratio())
+            .max(1)
+    }
+
     /// Tell the context how finely the page is drawn, for it to tell which scrolls show.
     fn sync_scroll_scale(&mut self) {
-        let dpr = self.zone_context.render_backend.device_pixel_ratio().max(1);
+        let dpr = self.device_pixel_ratio();
         let scale = self.composite_view(dpr).scale;
         self.context.set_scroll_scale(scale);
     }

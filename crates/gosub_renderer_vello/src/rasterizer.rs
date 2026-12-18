@@ -7,7 +7,6 @@ use gosub_render_pipeline::common::TextureStore;
 use gosub_render_pipeline::painter::commands::PaintCommand;
 use gosub_render_pipeline::rasterizer::Rasterable;
 use gosub_render_pipeline::render::backend::TileAnchor;
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
 use gosub_render_pipeline::tiler::Tile;
 
 use crate::backend::WgpuResources;
@@ -156,9 +155,14 @@ impl Rasterable for VelloRasterizer {
         Some(Arc::clone(&self.font_system))
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        self.rasterize_at(tile, f64::from(dpr), texture_store, media_store)
+    fn rasterize(
+        &self,
+        tile: &Tile,
+        dpr: u32,
+        texture_store: &mut TextureStore,
+        media_store: &MediaStore,
+    ) -> Option<TextureId> {
+        self.rasterize_at(tile, f64::from(dpr.max(1)), texture_store, media_store)
     }
 
     fn rasterize_at(

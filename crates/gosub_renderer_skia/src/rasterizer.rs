@@ -5,7 +5,6 @@ use gosub_render_pipeline::common::TextureStore;
 use gosub_render_pipeline::layering::layer::LayerId;
 use gosub_render_pipeline::painter::commands::PaintCommand;
 use gosub_render_pipeline::rasterizer::Rasterable;
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
 use gosub_render_pipeline::tiler::Tile;
 use parking_lot::Mutex;
 use skia_safe::Rect;
@@ -44,11 +43,17 @@ impl Rasterable for SkiaRasterizer {
         self.font_system.clone()
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
+    fn rasterize(
+        &self,
+        tile: &Tile,
+        dpr: u32,
+        texture_store: &mut TextureStore,
+        media_store: &MediaStore,
+    ) -> Option<TextureId> {
         // Rasterize at physical resolution (CSS px × DPR) so text/edges are crisp on HiDPI. The
         // compositor places these physical-sized tiles at physical positions (mirrors Cairo); at
         // DPR=1 this is a no-op.
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed).max(1);
+        let dpr = dpr.max(1);
         let width = tile.rect.width as u32 * dpr;
         let height = tile.rect.height as u32 * dpr;
 

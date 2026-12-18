@@ -1168,6 +1168,7 @@ impl ForkServer {
         url: &str,
         tab: &str,
         viewport: (f64, f64),
+        dpr: u32,
         loader: &dyn RenderResources,
         known_tiles: &TileMemory,
         hovered_node: Option<u64>,
@@ -1175,7 +1176,7 @@ impl ForkServer {
         // One that failed an exchange was stopped (see below); a new one takes
         // its place rather than every later render failing with it.
         self.ensure_running()?;
-        let rendered = self.exchange_render(html, url, tab, viewport, loader, known_tiles, hovered_node);
+        let rendered = self.exchange_render(html, url, tab, viewport, dpr, loader, known_tiles, hovered_node);
         if rendered.is_err() {
             // A failed exchange leaves the link at no known message: the fork
             // server may still be relaying that render's tiles, and the next
@@ -1193,6 +1194,7 @@ impl ForkServer {
         url: &str,
         tab: &str,
         viewport: (f64, f64),
+        dpr: u32,
         loader: &dyn RenderResources,
         known_tiles: &TileMemory,
         hovered_node: Option<u64>,
@@ -1203,7 +1205,7 @@ impl ForkServer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr,
             media: media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,
@@ -1456,6 +1458,7 @@ impl ResidentRenderer {
             url,
             tab,
             viewport,
+            gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
             (scroll_x, scroll_y),
             loader,
             known_tiles,
@@ -1473,6 +1476,7 @@ impl ResidentRenderer {
         url: &str,
         tab: &str,
         viewport: (f64, f64),
+        dpr: u32,
         (scroll_x, scroll_y): (f64, f64),
         loader: &dyn RenderResources,
         known_tiles: &TileMemory,
@@ -1486,7 +1490,7 @@ impl ResidentRenderer {
             url: url.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr,
             media: media_prefs(),
             scroll_x,
             scroll_y,
@@ -1569,6 +1573,7 @@ impl ResidentRenderer {
         &mut self,
         tab: &str,
         viewport: (f64, f64),
+        dpr: u32,
         (scroll_x, scroll_y): (f64, f64),
         loader: &dyn RenderResources,
         known_tiles: &TileMemory,
@@ -1577,7 +1582,7 @@ impl ResidentRenderer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr,
             scroll_x,
             scroll_y,
             known_tiles: known_tiles.hashes(),

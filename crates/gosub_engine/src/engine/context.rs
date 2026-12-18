@@ -822,10 +822,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// Drop cached raster output when the device-pixel ratio has moved since it was produced.
     ///
     /// Tile pixel data is sized in *physical* pixels, so a DPR change makes every cached tile
-    /// the wrong size for the frame about to be composited. Unlike a viewport change there is
-    /// no command to hang this off: the host writes `DEVICE_PIXEL_RATIO` directly (page zoom
-    /// does exactly that), so the engine only learns about it when a backend reports the new
-    /// value. Without this the cached tiles are handed out stamped with the *new* DPR while
+    /// the wrong size for the frame about to be composited. The worker calls this with the
+    /// tab's ratio before every frame: the one `TabCommand::SetDevicePixelRatio` set (page
+    /// zoom), or the process-wide `DEVICE_PIXEL_RATIO` the backend reports. Without this the cached tiles are handed out stamped with the *new* DPR while
     /// still holding pixels rasterized at the old one, and the host scales them by a
     /// correction they do not match - leaving part of the viewport unpainted.
     ///
@@ -851,6 +850,16 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.tile_budget.reset();
         self.invalidate_render();
         self.raster_dirty = false;
+    }
+
+    /// Device pixels per CSS px this tab is rasterized at: the last ratio the worker rendered
+    /// with, or the process-wide default before its first render.
+    pub(crate) fn raster_dpr(&self) -> u32 {
+        self.cache_dpr
+            .unwrap_or_else(|| {
+                gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .max(1)
     }
 
     /// Update the layout viewport's SIZE. Only triggers a full re-layout when width or height
@@ -1023,10 +1032,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         } else {
             ReducedMotion::NoPreference
         };
-        // The live ratio the rasterizer draws at, which the embedder stores on every scale
-        // change. Note this is process-wide today, so `resolution` follows the most recently
-        // updated window when several are open at different scales.
-        let dpr = gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed);
+        // The ratio this tab is rasterized at, so `resolution` follows the tab's own zoom.
+        let dpr = self.raster_dpr();
 
         MediaEnvironment {
             width: self.viewport.width as f32,
@@ -1312,6 +1319,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 prev_tile_cache,
                 self.media_store.clone(),
                 self.config_store.get_uint("renderer.tile.size") as f64,
+                self.raster_dpr(),
             ));
         }
         self.note_rastered_window();
@@ -1380,6 +1388,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             tile_pixel_cache,
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
+            self.raster_dpr(),
         ));
         let tiled_after = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
         if let (Some(zoom), Some(before), Some(after)) = (self.zoom_tiles.as_mut(), tiled_before, tiled_after) {
@@ -1538,6 +1547,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // while holding its scheduler core can trap tasks woken into this
         // worker's unstealable LIFO slot - the brokered loader's reply path
         // among them - so hand the core to another thread for the duration.
+        let dpr = self.raster_dpr();
         let run = || match remote {
             RemoteRenderer::Resident { pool, zone, tab } => {
                 let site = url::Url::parse(&page_url)
@@ -1550,6 +1560,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     &page_url,
                     &self.remote_tab,
                     viewport,
+                    dpr,
                     (self.scroll_x, self.scroll_y),
                     &resources,
                     &self.remote_tile_memory,
@@ -1562,6 +1573,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 &page_url,
                 &self.remote_tab,
                 viewport,
+                dpr,
                 &resources,
                 &self.remote_tile_memory,
                 self.hover_leaf.map(|id| id.into()),
@@ -1571,6 +1583,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 &page_url,
                 &self.remote_tab,
                 viewport,
+                dpr,
                 &resources,
                 &self.remote_tile_memory,
                 self.hover_leaf.map(|id| id.into()),
@@ -1851,6 +1864,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             _ => (self.scroll_x, self.scroll_y),
         };
         let hovered = self.hover_leaf.map(|id| id.into());
+        let dpr = self.raster_dpr();
         let url = page_url.clone();
         // A pass that lays the page out again ships it by content hash against what this
         // tab holds; the other passes never answer `TileUnchanged`, so they look nothing up.
@@ -1888,7 +1902,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         RemotePass::Scroll => renderer.scroll(&remote_tab, scroll, &resources, &known),
                         RemotePass::Hover => renderer.hover(&remote_tab, hovered, &resources, &known),
                         RemotePass::Input(event, _) => renderer.input(&remote_tab, scroll, event, &resources, &known),
-                        RemotePass::Resize(size) => renderer.resize(&remote_tab, size, scroll, &resources, &known),
+                        RemotePass::Resize(size) => renderer.resize(&remote_tab, size, dpr, scroll, &resources, &known),
                         // The page laid out again, not built again: what the user did
                         // on it (focus, typed text) stays.
                         RemotePass::Media => renderer.media_landed(&remote_tab, scroll, &resources, &known),
@@ -2253,7 +2267,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
             self.repaint_band(),
-            f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+            self.raster_dpr(),
         ));
         self.enforce_tile_budget(false);
     }
@@ -2356,6 +2370,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     &self.viewport,
                     self.rasterizer.as_deref(),
                     self.media_store.clone(),
+                    self.raster_dpr(),
                 ));
             }
             self.damage = Damage::none();
@@ -2568,7 +2583,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 zoom_tiles::ZoomTiles::new(view.scale, generation)
             }
         };
-        changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state);
+        changed |= zoom.fill(view, tile_list, rasterizer, &media_store, &state, self.raster_dpr());
         self.zoom_tiles = Some(zoom);
         changed
     }
@@ -3163,6 +3178,9 @@ impl<C: RenderConfiguration> RenderContext for BrowsingContext<C> {
     fn scroll_offset(&self) -> (f64, f64) {
         (self.scroll_x, self.scroll_y)
     }
+    fn device_pixel_ratio(&self) -> Option<u32> {
+        Some(self.raster_dpr())
+    }
 }
 
 /// GPU-scene build: a paint pass over every element in `layer_list`, producing one ordered
@@ -3177,6 +3195,7 @@ fn pipeline_build_scene(
     viewport: &Viewport,
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
     media_store: Arc<MediaStore>,
+    dpr: u32,
 ) -> SceneCache {
     // The layout width, which the paint rect below is sized against. Stages 1-3 moved to
     // `build_layer_list`, so it comes off the layer list rather than a layout tree built here.
@@ -3201,7 +3220,8 @@ fn pipeline_build_scene(
         tile_list: None,
         dpi_scale_factor: 1.0,
     };
-    let painter = Painter::new(Arc::clone(&layer_list), rasterizer.and_then(|r| r.font_system()));
+    let painter =
+        Painter::new(Arc::clone(&layer_list), rasterizer.and_then(|r| r.font_system())).with_device_pixel_ratio(dpr);
     let commands = painter.paint_all(&state);
 
     SceneCache {
@@ -3227,6 +3247,7 @@ fn pipeline_build_cache(
     prev_tile_cache: TilePixelCache,
     media_store: Arc<MediaStore>,
     tile_size: f64,
+    dpr: u32,
 ) -> PipelineCache {
     let ts_total = timing_start!(gosub_shared::timing::Timing::PipelineTotal);
 
@@ -3253,7 +3274,7 @@ fn pipeline_build_cache(
     let page_width = tile_list.layer_list.layout_tree.root_dimension.width;
     let full_page_rect = PipelineRect::new(0.0, 0.0, page_width.max(viewport.width as f64), render_height.max(1.0));
     let layer_ids = tile_list.layer_list.layer_ids.read().clone();
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, dpr);
     timing_stop!(ts5);
 
     // Stage 6: rasterize tiles using the active backend's rasterizer + strategy (chosen at
@@ -3263,6 +3284,7 @@ fn pipeline_build_cache(
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            dpr,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3270,9 +3292,14 @@ fn pipeline_build_cache(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            dpr,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3309,6 +3336,7 @@ fn pipeline_extend_raster(
     mut prev_tile_cache: TilePixelCache,
     media_store: Arc<MediaStore>,
     tile_size: f64,
+    dpr: u32,
 ) -> PipelineCache {
     let layer_list = Arc::clone(&tile_list.layer_list);
 
@@ -3373,13 +3401,14 @@ fn pipeline_extend_raster(
 
     // Stage 5: only the newly in-window tiles are still dirty.
     let ts5 = timing_start!(gosub_shared::timing::Timing::PipelineExtendPainting);
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, dpr);
     timing_stop!(ts5);
 
     // Stage 6: the pixel cache makes tiles that were merely evicted cheap to bring back.
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            dpr,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3387,9 +3416,14 @@ fn pipeline_extend_raster(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineExtendRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            dpr,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3679,8 +3713,9 @@ fn pipeline_repaint_damaged(
     media_store: Arc<MediaStore>,
     tile_size: f64,
     band: TileBand,
-    raster_dpr: f64,
+    dpr: u32,
 ) -> PipelineCache {
+    let raster_dpr = f64::from(dpr);
     // Stage 4: tiling — reuse existing LayerList, no layout work. Only `band` gets tiles; damage
     // outside it is dropped below rather than repainted.
     let ts4 = timing_start!(gosub_shared::timing::Timing::PipelineHoverTiling);
@@ -3776,13 +3811,14 @@ fn pipeline_repaint_damaged(
     // Stage 5: paint ONLY dirty (hover-affected) tiles. `full_page_rect` and `layer_ids` were
     // computed above (shared with the carry-over ordering).
     let ts5 = timing_start!(gosub_shared::timing::Timing::PipelineHoverPainting);
-    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer);
+    paint_dirty_tiles(&mut tile_list, &layer_ids, full_page_rect, rasterizer, dpr);
     timing_stop!(ts5);
 
     // Stage 6 (hover): rasterize the dirty tiles with the active backend's rasterizer + strategy.
     let (baked_tiles, new_tile_cache) = match (strategy, rasterizer) {
         (RasterStrategy::ParallelCached, Some(rasterizer)) => rasterize_parallel(
             rasterizer,
+            dpr,
             &layer_ids,
             &mut tile_list,
             full_page_rect,
@@ -3790,9 +3826,14 @@ fn pipeline_repaint_damaged(
             &prev_tile_cache,
             gosub_shared::timing::Timing::PipelineHoverRasterize,
         ),
-        (RasterStrategy::Sequential, Some(rasterizer)) => {
-            rasterize_sequential(rasterizer, &layer_ids, &mut tile_list, full_page_rect, &media_store)
-        }
+        (RasterStrategy::Sequential, Some(rasterizer)) => rasterize_sequential(
+            rasterizer,
+            dpr,
+            &layer_ids,
+            &mut tile_list,
+            full_page_rect,
+            &media_store,
+        ),
         _ => (Vec::new(), std::collections::HashMap::new()),
     };
 
@@ -3829,10 +3870,12 @@ fn paint_dirty_tiles(
     layer_ids: &[LayerId],
     full_page_rect: PipelineRect,
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
+    dpr: u32,
 ) {
     let paint_state = paint_state(layer_ids.len(), full_page_rect);
     let painter = Painter::new(tile_list.layer_list.clone(), rasterizer.and_then(|r| r.font_system()))
-        .with_shape_cache(Arc::clone(&tile_list.shape_cache));
+        .with_shape_cache(Arc::clone(&tile_list.shape_cache))
+        .with_device_pixel_ratio(dpr);
 
     let mut painted = Vec::new();
     for &layer_id in layer_ids {
@@ -5102,7 +5145,13 @@ mod tests {
                 calls: Arc<AtomicUsize>,
             }
             impl Rasterable for CountingRasterizer {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    _dpr: u32,
+                    store: &mut TextureStore,
+                    _media: &MediaStore,
+                ) -> Option<TextureId> {
                     self.calls.fetch_add(1, Ordering::Relaxed);
                     let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
                     Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
@@ -5193,7 +5242,13 @@ mod tests {
                 scales: Arc<parking_lot::Mutex<Vec<f64>>>,
             }
             impl Rasterable for ScaleRecorder {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    _dpr: u32,
+                    store: &mut TextureStore,
+                    media: &MediaStore,
+                ) -> Option<TextureId> {
                     self.rasterize_at(tile, 1.0, store, media)
                 }
                 fn rasterize_at(
@@ -5332,7 +5387,13 @@ mod tests {
                 next: AtomicU64,
             }
             impl Rasterable for FailsToZoom {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    _dpr: u32,
+                    store: &mut TextureStore,
+                    media: &MediaStore,
+                ) -> Option<TextureId> {
                     self.rasterize_at(tile, 1.0, store, media)
                 }
                 fn rasterize_at(
@@ -5413,7 +5474,13 @@ mod tests {
                 zoomed: Arc<parking_lot::Mutex<Vec<(f64, usize)>>>,
             }
             impl Rasterable for ElementRecorder {
-                fn rasterize(&self, tile: &Tile, store: &mut TextureStore, media: &MediaStore) -> Option<TextureId> {
+                fn rasterize(
+                    &self,
+                    tile: &Tile,
+                    _dpr: u32,
+                    store: &mut TextureStore,
+                    media: &MediaStore,
+                ) -> Option<TextureId> {
                     self.rasterize_at(tile, 1.0, store, media)
                 }
                 fn rasterize_at(
@@ -5619,7 +5686,13 @@ mod tests {
         }
 
         impl Rasterable for SolidRasterizer {
-            fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                _dpr: u32,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
                 Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
@@ -5698,6 +5771,95 @@ mod tests {
                 ranks.windows(2).all(|w| w[0] <= w[1]),
                 "tiles must be composited layer by layer, bottom first: {ranks:?}"
             );
+        }
+
+        /// Records the ratio each tile is rasterized at, and draws it that much larger.
+        struct DprRecorder {
+            seen: Arc<parking_lot::Mutex<Vec<u32>>>,
+        }
+
+        impl Rasterable for DprRecorder {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                dpr: u32,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
+                self.seen.lock().push(dpr);
+                let w = tile.rect.width as usize * dpr as usize;
+                let h = tile.rect.height as usize * dpr as usize;
+                Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
+            }
+        }
+
+        fn dpr_context(
+            strategy: RasterStrategy,
+            dpr: u32,
+        ) -> (BrowsingContext<DefaultRenderConfig>, Arc<parking_lot::Mutex<Vec<u32>>>) {
+            let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::new(settings_store::default_config());
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            ctx.set_rasterizer(
+                Box::new(DprRecorder {
+                    seen: Arc::clone(&seen),
+                }),
+                strategy,
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 512,
+                height: VP_H,
+            });
+            let html =
+                r#"<html><body style="margin:0"><div style="height:10000px;background:#ddd"></div></body></html>"#;
+            let mut doc = gosub_html5::html_compile::<DefaultRenderConfig>(html);
+            doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+            ctx.set_document(Arc::new(doc), None);
+            ctx.invalidate_raster_if_dpr_changed(dpr);
+            (ctx, seen)
+        }
+
+        /// Two tabs on screen at different zoom levels: each is rasterized at its own ratio,
+        /// whatever the process-wide one says.
+        #[test]
+        fn each_tab_rasterizes_at_its_own_device_pixel_ratio() {
+            for strategy in [RasterStrategy::ParallelCached, RasterStrategy::Sequential] {
+                let (mut a, seen_a) = dpr_context(strategy, 2);
+                let (mut b, seen_b) = dpr_context(strategy, 3);
+                a.rebuild_pipeline_cache_if_needed();
+                b.rebuild_pipeline_cache_if_needed();
+                // And again after a scroll that extends the window, which rasterizes on a
+                // different path than the first pass.
+                a.set_scroll(0.0, 5000.0);
+                b.set_scroll(0.0, 5000.0);
+                a.rebuild_pipeline_cache_if_needed();
+                b.rebuild_pipeline_cache_if_needed();
+
+                let seen_a = seen_a.lock().clone();
+                let seen_b = seen_b.lock().clone();
+                assert!(
+                    !seen_a.is_empty() && !seen_b.is_empty(),
+                    "{strategy:?}: nothing was rasterized"
+                );
+                assert!(
+                    seen_a.iter().all(|&d| d == 2),
+                    "{strategy:?}: tab at 2x rasterized at {seen_a:?}"
+                );
+                assert!(
+                    seen_b.iter().all(|&d| d == 3),
+                    "{strategy:?}: tab at 3x rasterized at {seen_b:?}"
+                );
+            }
+        }
+
+        /// `resolution` and `-webkit-device-pixel-ratio` match against the tab's ratio.
+        #[test]
+        fn media_queries_see_the_tabs_own_device_pixel_ratio() {
+            let (a, _) = dpr_context(RasterStrategy::ParallelCached, 2);
+            let (b, _) = dpr_context(RasterStrategy::ParallelCached, 3);
+            assert_eq!(a.media_environment().device_pixel_ratio, 2.0);
+            assert_eq!(b.media_environment().device_pixel_ratio, 3.0);
         }
 
         fn has_tile_near(cache: &PipelineCache, y: f64, within: f64) -> bool {
@@ -5994,7 +6156,13 @@ mod tests {
         struct DoubleDensityRasterizer;
 
         impl Rasterable for DoubleDensityRasterizer {
-            fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+            fn rasterize(
+                &self,
+                tile: &Tile,
+                _dpr: u32,
+                store: &mut TextureStore,
+                _media: &MediaStore,
+            ) -> Option<TextureId> {
                 let (w, h) = (tile.rect.width as usize * 2, tile.rect.height as usize * 2);
                 Some(store.add(w, h, vec![0xFFu8; w * h * 4], PixelFormat::PreMulArgb32))
             }

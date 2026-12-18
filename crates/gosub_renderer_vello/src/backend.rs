@@ -337,7 +337,10 @@ impl<C: WgpuContextProvider + Send + Sync> RenderBackend for VelloBackend<C> {
     }
 
     fn render(&self, ctx: &mut dyn RenderContext, surface: &mut dyn ErasedSurface) -> Result<()> {
-        let dpr = self.device_pixel_ratio();
+        let dpr = ctx
+            .device_pixel_ratio()
+            .unwrap_or_else(|| self.device_pixel_ratio())
+            .max(1);
         // GPU scene path: one viewport-level paint-command list → one scene, no tiles, no readback.
         let scene = if let Some(scene) = self.build_scene_from_paint_commands(&*ctx, dpr) {
             scene

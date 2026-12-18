@@ -749,3 +749,29 @@ fn a_collapsed_table_with_layers_paints_no_border_rect() {
     });
     assert!(!empty, "{commands:?}");
 }
+
+/// A box snaps to the device pixel grid of the painter's own ratio: two tabs on screen at
+/// different zoom levels share no process-wide grid.
+#[test]
+fn a_box_snaps_to_the_painters_device_pixels() {
+    let (layers, [fractional]) = lay_out(
+        r#"<html><body style="margin: 0">
+          <div id="fractional" style="margin-left: 10.3px; width: 20.4px; height: 10px; background: red"></div>
+        </body></html>"#,
+        ["fractional"],
+    );
+    let colour_rect = |painter: Painter| {
+        painter
+            .paint_element(fractional, &state())
+            .into_iter()
+            .find_map(|c| match c {
+                PaintCommand::Rectangle(r) if matches!(r.background(), Some(Brush::Solid(_))) => Some(r.rect()),
+                _ => None,
+            })
+            .expect("a colour rect")
+    };
+    let at_1x = colour_rect(Painter::new(Arc::clone(&layers), None).with_device_pixel_ratio(1));
+    let at_2x = colour_rect(Painter::new(Arc::clone(&layers), None).with_device_pixel_ratio(2));
+    assert_eq!((at_1x.x, at_1x.width), (10.0, 21.0));
+    assert_eq!((at_2x.x, at_2x.width), (10.5, 20.0));
+}

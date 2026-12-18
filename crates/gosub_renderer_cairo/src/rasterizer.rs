@@ -15,8 +15,6 @@ mod shadow;
 mod svg;
 mod text;
 
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
-
 pub struct CairoRasterizer {
     /// Exposed to the layouter so it measures with the configured instance. Painting doesn't
     /// need it - text commands carry their pre-shaped glyph runs.
@@ -51,8 +49,14 @@ impl Rasterable for CairoRasterizer {
         self.config_font_system.clone()
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed) as i32;
+    fn rasterize(
+        &self,
+        tile: &Tile,
+        dpr: u32,
+        texture_store: &mut TextureStore,
+        media_store: &MediaStore,
+    ) -> Option<TextureId> {
+        let dpr = dpr.max(1) as i32;
 
         // Tile surface is created at physical pixel resolution (CSS pixels × DPR).
         let tile_w = tile.rect.width as i32 * dpr;

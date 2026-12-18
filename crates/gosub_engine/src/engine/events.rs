@@ -364,6 +364,12 @@ pub enum TabCommand {
     SetDisplayScale {
         scale: f32,
     },
+    /// Device pixels per CSS px this tab is rasterized at, page zoom included. Per tab, so two
+    /// tabs on screen at once can be zoomed apart. Until it is set, the tab follows the
+    /// process-wide `DEVICE_PIXEL_RATIO`.
+    SetDevicePixelRatio {
+        dpr: u32,
+    },
     /// Zoom the page by `factor` about the screen point (`focus_x`, `focus_y`), screen CSS px:
     /// one step of a pinch, the factor being how much the fingers' distance changed since the
     /// last one. The page point under the focus stays under it. Clamped to the zoom range the

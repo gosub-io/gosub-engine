@@ -14,11 +14,13 @@ pub const RENDERER_ROLE: &str = "renderer";
 /// (subresources answered by `loader`, tiles streamed in as sealed memfds),
 /// reap. The process is gone when this returns - the strongest isolation a
 /// `FontPathsReadable` configuration can get, at ~4 ms of spawn cost.
+#[allow(clippy::too_many_arguments)] // one wire message, spelled out
 pub fn render_page(
     html: &str,
     url: &str,
     tab: &str,
     viewport: (f64, f64),
+    dpr: u32,
     loader: &dyn crate::fork_server::client::RenderResources,
     known_tiles: &TileMemory,
     hovered_node: Option<u64>,
@@ -70,7 +72,7 @@ pub fn render_page(
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr,
             media: media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,

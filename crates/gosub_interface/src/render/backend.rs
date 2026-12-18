@@ -530,8 +530,9 @@ pub trait RenderBackend: Send {
         RasterStrategy::None
     }
 
-    /// The device-pixel ratio this backend rasterizes at. Cairo, Skia and Vello all override
-    /// this to follow the host's [`DEVICE_PIXEL_RATIO`]; only the null backend keeps 1.
+    /// The device-pixel ratio this backend rasterizes at by default. Cairo, Skia and Vello all
+    /// override this to follow the host's [`DEVICE_PIXEL_RATIO`]; only the null backend keeps 1.
+    /// A tab given a ratio of its own (`TabCommand::SetDevicePixelRatio`) uses that instead.
     ///
     /// [`DEVICE_PIXEL_RATIO`]: crate::render::DEVICE_PIXEL_RATIO
     fn device_pixel_ratio(&self) -> u32 {

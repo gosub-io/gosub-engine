@@ -779,6 +779,7 @@ fn exec_renderer_roundtrip<F: FontSystem + Default>() -> i32 {
             "http://harness.invalid/index.html",
             "exec-harness-tab",
             (1280.0, 720.0),
+            1,
             &loader,
             &Default::default(),
             None,
@@ -894,6 +895,7 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                         "http://harness.invalid/",
                         "fork-harness-tab",
                         (1280.0, 720.0),
+                        1,
                         &gosub_engine::net::resource_loader::NoResourceLoader,
                         &Default::default(),
                         None,
@@ -1299,6 +1301,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
             "http://harness.invalid/index.html",
             "fork-harness-tab",
             (1280.0, 720.0),
+            1,
             &loader,
             &memory,
             None,
@@ -1428,6 +1431,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                 "http://harness.invalid/index.html",
                 "fork-harness-tab",
                 (1280.0, 720.0),
+                1,
                 &loader,
                 &memory,
                 None,
@@ -1470,6 +1474,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                     "http://harness.invalid/index.html",
                     "fork-harness-tab",
                     (1280.0, 720.0),
+                    1,
                     &loader,
                     &memory,
                     Some(node),
@@ -1509,6 +1514,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                 "http://harness.invalid/tall.html",
                 "fork-harness-tab",
                 (1280.0, 720.0),
+                1,
                 &loader,
                 &Default::default(),
                 None,
@@ -1616,6 +1622,7 @@ fn render_file<F: FontSystem + Default>() -> i32 {
             &base_url,
             "render-file-tab",
             (1280.0, 720.0),
+            1,
             &gosub_engine::net::resource_loader::NoResourceLoader,
             &Default::default(),
             None,
@@ -3967,7 +3974,7 @@ fn renderer_resize<F: FontSystem + Default>() -> i32 {
         let wide_height = wide.summary.page_height;
         println!("at 1280 px the page is {wide_height} px tall");
 
-        let narrow = match renderer.resize(&tab_name, (600.0, 720.0), (0.0, 0.0), &loader, &memory) {
+        let narrow = match renderer.resize(&tab_name, (600.0, 720.0), 1, (0.0, 0.0), &loader, &memory) {
             Ok(page) => page,
             Err(e) => {
                 eprintln!("resize to 600 failed: {e}");
@@ -4013,7 +4020,7 @@ fn renderer_resize<F: FontSystem + Default>() -> i32 {
         }
         memory.apply_pass(&narrow.evicted, narrow.tiles.iter().map(PageTile::keep));
 
-        let back = match renderer.resize(&tab_name, (1280.0, 720.0), (0.0, 0.0), &loader, &memory) {
+        let back = match renderer.resize(&tab_name, (1280.0, 720.0), 1, (0.0, 0.0), &loader, &memory) {
             Ok(page) => page,
             Err(e) => {
                 eprintln!("resize back to 1280 failed: {e}");
@@ -4052,7 +4059,7 @@ fn renderer_resize<F: FontSystem + Default>() -> i32 {
 
         // 1000 px flips no condition and no sheet reads the viewport: taffy
         // over the kept tree, with the paragraph wrapping more than at 1280.
-        let mid = match renderer.resize(&tab_name, (1000.0, 720.0), (0.0, 0.0), &loader, &memory) {
+        let mid = match renderer.resize(&tab_name, (1000.0, 720.0), 1, (0.0, 0.0), &loader, &memory) {
             Ok(page) => page,
             Err(e) => {
                 eprintln!("resize to 1000 failed: {e}");
