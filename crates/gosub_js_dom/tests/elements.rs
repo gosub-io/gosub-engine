@@ -1069,3 +1069,13 @@ fn a_number_steps_from_min_else_its_value_attribute() {
         ],
     );
 }
+
+#[test]
+fn a_pattern_applies_only_to_text_like_inputs() {
+    check(
+        "<body><input id=n type=number step=any value=1.5 pattern='[0-9]+'>\
+         <input id=d type=date value=2026-01-02 pattern=x><input id=t type=tel value=12a pattern='[0-9]+'></body>",
+        &["const $ = id => document.getElementById(id); \
+             $('n').validity.valid && $('d').validity.valid && $('t').validity.patternMismatch"],
+    );
+}

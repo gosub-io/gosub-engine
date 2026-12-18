@@ -471,7 +471,8 @@ const FORMS: &str = r#"(function (window) {
             try { new window.URL(value); } catch (e) { result.typeMismatch = true; }
         }
         const pattern = attr(element, 'pattern');
-        if (pattern !== null && kind === 'input') {
+        const patterned = ['text', 'search', 'url', 'tel', 'email', 'password'];
+        if (pattern !== null && kind === 'input' && patterned.indexOf(type) >= 0) {
             try {
                 result.patternMismatch = !new RegExp_('^(?:' + pattern + ')$', 'v').test(value);
             } catch (e) {
