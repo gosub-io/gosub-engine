@@ -700,6 +700,8 @@ fn mutate<'s, R: Runtime>(
     let id = change::<R, _>(s, f)?;
     settle::<R>(s, moved)?;
     crate::script::inserted::<R>(s, moved)?;
+    // an image the page now has, such as one of a template's contents, has no request yet
+    crate::image::request_in::<R>(s, moved)?;
     wrap::<R>(s, id)
 }
 

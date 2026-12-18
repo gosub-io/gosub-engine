@@ -591,3 +591,22 @@ fn an_attribute_change_asks_again_or_drops_the_request() {
     assert_eq!(asked.len(), 4);
     assert_eq!(asked[3].2, None);
 }
+
+#[test]
+fn an_image_of_template_contents_is_asked_for_once_inserted_into_the_page() {
+    let asked = check_images(
+        &[
+            SEEN,
+            "const t = document.getElementById('t'); \
+             document.body.appendChild(t.content.cloneNode(true)); \
+             document.body.append(t.content.cloneNode(true)); \
+             document.body.insertAdjacentElement('beforeend', t.content.firstElementChild.cloneNode()); \
+             const img = document.body.querySelector('img'); \
+             img.onload = () => seen.push('load ' + img.naturalWidth); true",
+        ],
+        &[("https://a.test/dir/parsed.png", Some((5, 6)))],
+        &["seen.join() === 'load 5'"],
+    );
+    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url)| url.clone()).collect();
+    assert_eq!(urls, ["https://a.test/dir/parsed.png"; 3]);
+}
