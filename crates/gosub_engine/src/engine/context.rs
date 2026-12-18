@@ -66,6 +66,7 @@ mod mouse;
 #[cfg_attr(not(test), allow(dead_code))]
 mod page_thread;
 mod regions;
+pub(crate) mod script_layout;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
 mod webfont_tests;
@@ -9010,6 +9011,92 @@ mod tests {
             assert_eq!(ctx.input(up), Some(InputTaken::Posted));
             settle(ctx).await;
             ctx.take_input_effects().into_iter().map(|(_, effect)| effect).collect()
+        }
+
+        /// The page's scripts read the viewport the tab lays it out in, and the computed values
+        /// of its elements, also after they change the document.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn scripts_read_the_viewport_and_computed_styles() {
+            let (mut ctx, thread) = on_scripted_thread(
+                "<style>p { color: rgb(0, 128, 0) } .wide { width: 50vw }</style>\
+                 <p id=a style=\"margin-left: 2em\">a</p>",
+            );
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            for (script, expected) in [
+                ("[innerWidth, innerHeight, outerWidth, devicePixelRatio].join()", "800,600,800,1"),
+                ("[scrollX, scrollY, pageYOffset].join()", "0,0,0"),
+                ("[screen.width, screen.height, visualViewport.width].join()", "800,600,800"),
+                ("getComputedStyle(document.getElementById('a')).color", "rgb(0, 128, 0)"),
+                ("getComputedStyle(document.getElementById('a')).getPropertyValue('margin-left')", "32px"),
+                ("getComputedStyle(document.body).display", "block"),
+                ("getComputedStyle(document.head).display", "none"),
+                ("getComputedStyle(document.querySelector('style')).display", "none"),
+                ("getComputedStyle(document.querySelector('style')).color", "rgb(0, 0, 0)"),
+                // the document as the script changed it
+                (
+                    "const a = document.getElementById('a'); a.className = 'wide'; getComputedStyle(a).width",
+                    "400px",
+                ),
+                (
+                    "document.getElementById('a').style.color = 'blue'; getComputedStyle(document.getElementById('a')).color",
+                    "rgb(0, 0, 255)",
+                ),
+                (
+                    "try { getComputedStyle(document.body).color = 'red'; 'set' } catch (e) { e.name }",
+                    "NoModificationAllowedError",
+                ),
+                ("try { getComputedStyle(document) } catch (e) { e.name }", "TypeError"),
+                ("getComputedStyle(document.body).length > 100", "true"),
+                // CSSOM 7.2: no element in the document, no pseudo-element selector: no style
+                ("const d = getComputedStyle(document.createElement('div')); [d.display, d.length].join()", ",0"),
+                ("const g = document.createElement('p'); document.body.append(g); const gs = getComputedStyle(g); g.remove(); [gs.color, gs.length].join()", ",0"),
+                ("const n = getComputedStyle(document.body, '::nonsense'); [n.display, n.length].join()", ",0"),
+                ("getComputedStyle(document.getElementById('a'), 'before').color", "rgb(0, 0, 255)"),
+                ("getComputedStyle(document.getElementById('a'), ':hover').display", ""),
+                // keywords as the values they stand for
+                ("getComputedStyle(document.body).color", "rgb(0, 0, 0)"),
+                ("getComputedStyle(document.getElementById('a')).borderTopWidth", "0px"),
+                ("const b = document.getElementById('a'); b.style.border = 'medium solid'; getComputedStyle(b).borderTopWidth", "3px"),
+                ("getComputedStyle(document.getElementById('a')).borderTopColor", "rgb(0, 0, 255)"),
+                ("getComputedStyle(document.body).fontWeight", "400"),
+                ("getComputedStyle(document.body).backgroundColor", "rgba(0, 0, 0, 0)"),
+                // a sheet's text changed in the same call
+                ("const s = getComputedStyle(document.body); const before = s.color; \
+                  document.querySelector('style').firstChild.data = 'body { color: rgb(2, 2, 2) }'; \
+                  [before, s.color].join(' ')", "rgb(0, 0, 0) rgb(2, 2, 2)"),
+            ] {
+                let value = run_script(&mut ctx, &thread, &format!("String(eval({script:?}))")).await;
+                assert_eq!(value, Ok(ScriptValue::String(expected.to_owned())), "{script}");
+            }
+        }
+
+        /// A scroll of the tab reaches the page's scripts, and so does a resize.
+        #[cfg(feature = "js")]
+        #[tokio::test(flavor = "current_thread")]
+        async fn scripts_read_where_the_tab_scrolled_and_its_size() {
+            let (mut ctx, thread) = on_scripted_thread(TALL);
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            ctx.set_scroll(0.0, 120.0);
+            settle(&mut ctx).await;
+            assert_eq!(
+                run_script(&mut ctx, &thread, "[scrollX, scrollY, pageYOffset].join()").await,
+                Ok(ScriptValue::String("0,120,120".to_owned()))
+            );
+            ctx.set_viewport(Viewport {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            });
+            ctx.rebuild_pipeline_cache_if_needed();
+            settle(&mut ctx).await;
+            assert_eq!(
+                run_script(&mut ctx, &thread, "[innerWidth, innerHeight].join()").await,
+                Ok(ScriptValue::String("640,480".to_owned()))
+            );
         }
 
         const LINKS: &str = r#"<a id=go href="/next" style="display:block;height:40px">go</a><a id=stay href="/no" style="display:block;height:40px"><span id=in>stay</span></a>"#;

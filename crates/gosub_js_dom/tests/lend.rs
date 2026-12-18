@@ -12,7 +12,7 @@ use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::InteractionState;
-use gosub_interface::script::LentDocument;
+use gosub_interface::script::{LayoutQuery, LentDocument, ScriptViewport};
 use gosub_js::{Caught, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
 use gosub_js_dom::Lending;
 use gosub_js_v8::V8;
@@ -78,7 +78,7 @@ fn run(realm: &mut <V8 as Runtime>::Realm, script: &str) -> String {
 /// A realm with `doc` installed through `lending`, which lends it to be changed for that.
 fn installed(lending: &Lending, doc: &mut Doc) -> <V8 as Runtime>::Realm {
     let mut realm = realm();
-    lending.lend(Some(LentDocument::Mut(doc)), None, || {
+    lending.lend(Some(LentDocument::Mut(doc)), None, None, || {
         realm.enter(|s| {
             if s.try_catch(|s| gosub_js_dom::install_lent::<V8>(s, lending)).is_err() {
                 panic!("install failed");
@@ -101,7 +101,7 @@ fn a_document_lent_to_change_is_changed_in_its_owners_hands() {
     let mut doc = parse(PAGE);
     let mut realm = installed(&lending, &mut doc);
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(
             &mut realm,
             "const a = document.getElementById('a'); a.textContent = 'two'; \
@@ -122,7 +122,7 @@ fn between_loans_the_realm_has_no_document() {
     let lending = lending();
     let mut doc = parse(PAGE);
     let mut realm = installed(&lending, &mut doc);
-    lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(&mut realm, "var kept = document.getElementById('a')")
     });
 
@@ -135,7 +135,7 @@ fn between_loans_the_realm_has_no_document() {
         "the document is in use by the host"
     );
     // lent again, the wrappers made before are the document's
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(&mut realm, "kept === document.getElementById('a') && kept.textContent")
     });
     assert_eq!(seen, "one");
@@ -148,7 +148,7 @@ fn a_shared_document_is_read_and_a_change_throws() {
     let mut realm = installed(&lending, &mut doc);
     let shared = Arc::new(doc);
 
-    let seen = lending.lend(Some(LentDocument::Shared(&shared)), None, || {
+    let seen = lending.lend(Some(LentDocument::Shared(&shared)), None, None, || {
         let read = run(&mut realm, "document.getElementById('a').textContent");
         let write = run(
             &mut realm,
@@ -176,10 +176,10 @@ fn selectors_read_the_interaction_state_lent_with_the_document() {
         ..Default::default()
     };
 
-    let focused = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let focused = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(&mut realm, "document.querySelector(':focus').id")
     });
-    let without = lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    let without = lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(&mut realm, "document.querySelector(':focus')")
     });
 
@@ -195,8 +195,8 @@ fn a_loan_inside_a_loan_lends_nothing_and_the_first_comes_back() {
     let mut realm = installed(&lending, &mut doc);
     let other = Arc::new(parse("<p id=a>other</p>"));
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
-        let inner = lending.lend(Some(LentDocument::Shared(&other)), None, || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
+        let inner = lending.lend(Some(LentDocument::Shared(&other)), None, None, || {
             run(&mut realm, "document.getElementById('a').textContent")
         });
         let after = run(&mut realm, "document.getElementById('a').textContent");
@@ -230,7 +230,7 @@ fn a_controls_value_and_checkedness_are_the_lent_interaction_states() {
         Some(gosub_interface::document::ControlEditState::new("typed".to_owned(), 5)),
     );
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(
             &mut realm,
             "const t = document.getElementById('t'); const seen = t.value; t.value = 'set';
@@ -255,7 +255,7 @@ fn a_clone_takes_its_originals_value_and_checkedness() {
     let mut realm = installed(&lending, &mut doc);
     let mut state = InteractionState::default();
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(
             &mut realm,
             "const t = document.getElementById('t'); t.value = 'set';
@@ -277,7 +277,7 @@ fn focus_from_script_is_the_lent_states_and_fires_its_events() {
     let t = node(&doc, "t");
     let mut state = InteractionState::default();
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(
             &mut realm,
             "const log = []; const t = document.getElementById('t'); const c = document.getElementById('c');
@@ -297,7 +297,7 @@ fn focus_from_script_is_the_lent_states_and_fires_its_events() {
          blur:c:t:true:true focusout:c:t:true:true focus:t:c:true:true focusin:t:c:true:true"
     );
     assert_eq!((state.focus, state.focus_visible), (Some(t), true));
-    let blurred = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let blurred = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(
             &mut realm,
             "document.getElementById('c').blur(); const a = document.activeElement.id;
@@ -315,7 +315,7 @@ fn what_a_script_set_with_no_state_lent_is_handed_to_the_first_state_lent() {
     let mut realm = installed(&lending, &mut doc);
     let (t, c) = (node(&doc, "t"), node(&doc, "c"));
     // as a script of the parse: the document is lent, the interaction state is not
-    lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(
             &mut realm,
             "document.getElementById('t').value = 'early'; document.getElementById('c').checked = true",
@@ -323,7 +323,7 @@ fn what_a_script_set_with_no_state_lent_is_handed_to_the_first_state_lent() {
     });
     let mut state = InteractionState::default();
 
-    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(
             &mut realm,
             "document.getElementById('t').value + ' ' + document.getElementById('c').checked",
@@ -341,22 +341,151 @@ fn a_focus_a_script_set_with_no_state_lent_is_handed_over_once() {
     let mut doc = parse(FORM);
     let mut realm = installed(&lending, &mut doc);
     let (t, c) = (node(&doc, "t"), node(&doc, "c"));
-    lending.lend(Some(LentDocument::Mut(&mut doc)), None, || {
+    lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
         run(&mut realm, "document.getElementById('t').focus(); 'ok'")
     });
     let mut state = InteractionState {
         focus: Some(c),
         ..InteractionState::default()
     };
-    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(&mut realm, "1")
     });
     assert_eq!(state.focus, Some(c));
 
     state.focus = None;
-    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), || {
+    lending.lend(Some(LentDocument::Mut(&mut doc)), Some(&mut state), None, || {
         run(&mut realm, "1")
     });
 
     assert_eq!(state.focus, None, "the focus of the parse came back after {t:?}");
+}
+
+/// A layout that answers every property with its name and the element, and counts the reads.
+struct Layout {
+    reads: usize,
+}
+
+impl LayoutQuery for Layout {
+    fn viewport(&self) -> ScriptViewport {
+        ScriptViewport {
+            width: 800.0,
+            height: 600.0,
+            scroll_x: 0.0,
+            scroll_y: 40.0,
+            device_pixel_ratio: 2.0,
+            screen_width: 1024.0,
+            screen_height: 768.0,
+        }
+    }
+
+    fn computed_value(
+        &mut self,
+        document: &dyn std::any::Any,
+        node: NodeId,
+        pseudo: Option<&str>,
+        name: &str,
+    ) -> String {
+        self.reads += 1;
+        let Some(doc) = document.downcast_ref::<Doc>() else {
+            panic!("not the lent document");
+        };
+        let id = doc.attribute(node, "id").map(str::to_owned);
+        format!("{name} of {} {}", id.unwrap_or_default(), pseudo.unwrap_or("-"))
+    }
+
+    fn property_names(&mut self, _document: &dyn std::any::Any, _node: NodeId, _pseudo: Option<&str>) -> Vec<String> {
+        vec!["color".to_owned(), "width".to_owned()]
+    }
+}
+
+#[test]
+fn the_layout_lent_with_the_document_answers_the_viewport_and_computed_styles() {
+    let lending = lending();
+    let mut doc = parse(PAGE);
+    let mut realm = installed(&lending, &mut doc);
+    let mut layout: Box<dyn LayoutQuery> = Box::new(Layout { reads: 0 });
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, Some(&mut layout), || {
+        [
+            "[innerWidth, innerHeight, scrollY, pageYOffset, devicePixelRatio, screen.width, screen.availHeight].join()",
+            "getComputedStyle(document.getElementById('a')).color",
+            "getComputedStyle(document.getElementById('a'), '::before').getPropertyValue('WIDTH')",
+            "getComputedStyle(document.getElementById('a'), ':after').width",
+            "getComputedStyle(document.getElementById('a'), 'after').width",
+            "const n = getComputedStyle(document.getElementById('a'), ':::before'); [n.width, n.length].join()",
+            "getComputedStyle(document.getElementById('a'), null).marginTop",
+            "getComputedStyle(document.body).getPropertyPriority('color')",
+            "[outerWidth, outerHeight, scrollX, pageXOffset, screenX, screenY, screenLeft, screenTop].join()",
+            "[screen.availWidth, screen.availLeft, screen.availTop, screen.colorDepth, screen.pixelDepth, String(screen)].join()",
+            "const v = visualViewport; [v.width, v.height, v.offsetLeft, v.offsetTop, v.pageLeft, v.pageTop, v.scale, v instanceof EventTarget].join()",
+            "const cs = getComputedStyle(document.getElementById('a')); [cs.length, cs.item(1), cs.cssText === ''].join()",
+            "try { getComputedStyle(document.body).setProperty('color', 'red') } catch (e) { e.name }",
+            "try { getComputedStyle(document.body).removeProperty('color') } catch (e) { e.name }",
+            "try { getComputedStyle(document.body).cssText = '' } catch (e) { e.name }",
+            "try { getComputedStyle({}) } catch (e) { e.name }",
+            "innerWidth = 5; innerWidth",
+        ]
+        .map(|script| run(&mut realm, script))
+    });
+    // given back: the realm reads a viewport of nothing again
+    let after = run(&mut realm, "[innerHeight, devicePixelRatio].join()");
+
+    assert_eq!(
+        seen,
+        [
+            "800,600,40,40,2,1024,768",
+            "color of a -",
+            "width of a before",
+            "width of a after",
+            "width of a -",
+            ",0",
+            "margin-top of a -",
+            "",
+            "800,600,0,0,0,0,0,0",
+            "1024,0,0,24,24,[object Screen]",
+            "800,600,0,0,0,40,1,true",
+            "2,width,true",
+            "NoModificationAllowedError",
+            "NoModificationAllowedError",
+            "NoModificationAllowedError",
+            "TypeError",
+            "5",
+        ]
+    );
+    assert_eq!(after, "0,1");
+}
+
+#[test]
+fn without_a_layout_a_computed_style_reads_empty() {
+    let lending = lending();
+    let mut doc = parse(PAGE);
+    let mut realm = installed(&lending, &mut doc);
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, None, || {
+        run(
+            &mut realm,
+            "const cs = getComputedStyle(document.body); [cs.color === '', cs.length, innerHeight].join()",
+        )
+    });
+
+    assert_eq!(seen, "true,0,0");
+}
+
+#[test]
+fn a_loan_refused_inside_a_loan_keeps_the_outer_layout() {
+    let lending = lending();
+    let mut doc = parse(PAGE);
+    let mut other = parse(PAGE);
+    let mut realm = installed(&lending, &mut doc);
+    let mut outer: Box<dyn LayoutQuery> = Box::new(Layout { reads: 0 });
+    let mut inner: Box<dyn LayoutQuery> = Box::new(gosub_interface::script::NoLayout);
+
+    let seen = lending.lend(Some(LentDocument::Mut(&mut doc)), None, Some(&mut outer), || {
+        lending.lend(Some(LentDocument::Mut(&mut other)), None, Some(&mut inner), || {
+            run(&mut realm, "innerWidth")
+        })
+    });
+
+    assert_eq!(seen, "800");
 }

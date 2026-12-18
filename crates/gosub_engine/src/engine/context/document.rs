@@ -346,6 +346,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     fn lend(&mut self, run: &mut dyn FnMut(Lent<'_>)) -> bool {
         #[cfg(test)]
         LENDS.with(|lends| lends.set(lends.get() + 1));
+        let mut layout = self.script_layout();
         let Some(doc) = self.document.as_mut() else {
             run(Lent::default());
             return false;
@@ -357,6 +358,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 run(Lent {
                     document: Some(LentDocument::Mut(doc)),
                     interaction: Some(&mut self.interaction),
+                    layout: Some(&mut layout),
                 });
                 shown(doc) != before
             }
@@ -368,6 +370,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 run(Lent {
                     document: Some(LentDocument::Mut(&mut copy)),
                     interaction: Some(&mut self.interaction),
+                    layout: Some(&mut layout),
                 });
                 if copy.writes() != writes {
                     *doc = Arc::new(copy);
@@ -389,6 +392,30 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.damage.rebuild();
         }
         changed
+    }
+
+    /// What the scripts read of the layout during one call: the viewport and scroll now.
+    fn script_layout(&self) -> Box<dyn gosub_interface::script::LayoutQuery> {
+        // one reading of the ratio, for `devicePixelRatio` and `@media (resolution)` alike
+        let environment = self.media_environment();
+        let viewport = gosub_interface::script::ScriptViewport {
+            width: f64::from(self.viewport.width),
+            height: f64::from(self.viewport.height),
+            scroll_x: self.scroll_x,
+            scroll_y: self.scroll_y,
+            device_pixel_ratio: f64::from(environment.device_pixel_ratio),
+            screen_width: f64::from(self.device_viewport.width),
+            screen_height: f64::from(self.device_viewport.height),
+        };
+        let interaction = match &self.document {
+            Some(doc) => InteractionSnapshot::new::<C>(&self.interaction, doc),
+            None => InteractionSnapshot::default(),
+        };
+        Box::new(super::script_layout::ScriptLayout::<C>::new(
+            viewport,
+            environment,
+            interaction,
+        ))
     }
 
     /// Install the rasterizer the tab got after this document.

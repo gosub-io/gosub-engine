@@ -198,6 +198,27 @@ impl CssSystem for Css3System {
         Some(map)
     }
 
+    fn computed_value_text(map: Option<&Self::PropertyMap>, name: &str, own: bool) -> String {
+        if name.starts_with("--") {
+            return crate::computed::custom_value(map, name).unwrap_or_default();
+        }
+        if !own {
+            if name == "display" {
+                return "none".to_owned();
+            }
+            if !crate::computed::inherits(name) {
+                let value = crate::computed::value_of(None, name).unwrap_or_default();
+                return crate::computed::resolve_keywords(None, name, value);
+            }
+        }
+        let value = crate::computed::value_of(map, name).unwrap_or_default();
+        crate::computed::resolve_keywords(map, name, value)
+    }
+
+    fn computed_property_names() -> Vec<String> {
+        crate::computed::property_names()
+    }
+
     fn resolve_imports(sheet: &mut Self::Stylesheet, fetch: &mut gosub_interface::css3::ImportFetcher<'_>) {
         crate::imports::resolve_imports(sheet, fetch);
     }

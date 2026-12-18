@@ -1,27 +1,44 @@
 //! `CSSStyleDeclaration` (CSSOM 6.7) as `element.style`: the declarations of the element's
-//! `style` attribute.
+//! `style` attribute; and as what `getComputedStyle` gives, the element's computed values.
 //!
 //! The attribute is the state. Each member splits it into declarations, and a change writes
 //! the block back to it, where the cascade reads it. Values are kept as text: nothing here
 //! checks a value against its property's grammar, and a shorthand is not expanded into its
 //! longhands, so `style.borderTop` reads `""` after `style.border = "1px solid"`.
+//!
+//! A computed style reads each value from the layout the host lent (`LayoutQuery`), so it
+//! follows the document as scripts change it, and throws a `NoModificationAllowedError` on
+//! every change.
 
-use gosub_js::{DomString, JsResult, Runtime};
+use gosub_js::{Args, DomString, ErrorKind, JsResult, Runtime, Scope, Thrown, ValueKind};
+use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 use gosub_shared::node::NodeId;
 
-use crate::realm::{change, read};
+use crate::realm::{change, query_layout, read};
 
-/// Whose `style` attribute the declaration shows.
+/// Whose `style` attribute the declaration shows, or whose computed values.
 #[derive(Trace)]
 pub struct CSSStyleDeclarationData {
     #[trace(skip)]
     element: NodeId,
+    #[trace(skip)]
+    computed: Option<Computed>,
+}
+
+/// What a computed style is of: the element, or its pseudo-element `pseudo` (`before`).
+/// `None` for a pseudo-element argument that did not parse, which gives a style with no
+/// properties.
+struct Computed {
+    pseudo: Option<Option<String>>,
 }
 
 impl CSSStyleDeclarationData {
     pub(crate) fn new(element: NodeId) -> Self {
-        Self { element }
+        Self {
+            element,
+            computed: None,
+        }
     }
 }
 
@@ -39,6 +56,9 @@ pub struct CSSStyleDeclaration;
 impl CSSStyleDeclaration {
     #[attribute]
     fn css_text<'s, R: Runtime>(this: &CSSStyleDeclarationData, s: &mut R::Scope<'s>) -> JsResult<String> {
+        if this.computed.is_some() {
+            return Ok(String::new());
+        }
         Ok(serialize(&declarations::<R>(s, this)?))
     }
 
@@ -48,20 +68,28 @@ impl CSSStyleDeclaration {
         s: &mut R::Scope<'s>,
         value: DomString,
     ) -> JsResult<()> {
+        read_only::<R>(s, this)?;
         store::<R>(s, this, &parse(&value.to_string_lossy()))
     }
 
     #[attribute(readonly)]
     fn length<'s, R: Runtime>(this: &CSSStyleDeclarationData, s: &mut R::Scope<'s>) -> JsResult<u32> {
-        let count = declarations::<R>(s, this)?.len();
+        let count = match &this.computed {
+            Some(computed) => computed_names::<R>(s, this.element, computed)?.len(),
+            None => declarations::<R>(s, this)?.len(),
+        };
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     /// The name of the declaration at `index`, `""` past the end.
     #[operation]
     fn item<'s, R: Runtime>(this: &CSSStyleDeclarationData, s: &mut R::Scope<'s>, index: u32) -> JsResult<String> {
-        let declarations = declarations::<R>(s, this)?;
         let index = usize::try_from(index).unwrap_or(usize::MAX);
+        if let Some(computed) = &this.computed {
+            let names = computed_names::<R>(s, this.element, computed)?;
+            return Ok(names.get(index).cloned().unwrap_or_default());
+        }
+        let declarations = declarations::<R>(s, this)?;
         Ok(declarations.get(index).map(|d| d.name.clone()).unwrap_or_default())
     }
 
@@ -72,6 +100,9 @@ impl CSSStyleDeclaration {
         property: DomString,
     ) -> JsResult<String> {
         let name = property_name(&property.to_string_lossy());
+        if let Some(computed) = &this.computed {
+            return computed_value::<R>(s, this.element, computed, &name);
+        }
         let declarations = declarations::<R>(s, this)?;
         Ok(find(&declarations, &name).map(|d| d.value.clone()).unwrap_or_default())
     }
@@ -82,6 +113,9 @@ impl CSSStyleDeclaration {
         s: &mut R::Scope<'s>,
         property: DomString,
     ) -> JsResult<String> {
+        if this.computed.is_some() {
+            return Ok(String::new());
+        }
         let name = property_name(&property.to_string_lossy());
         let declarations = declarations::<R>(s, this)?;
         let important = find(&declarations, &name).is_some_and(|d| d.important);
@@ -98,6 +132,7 @@ impl CSSStyleDeclaration {
         value: Option<DomString>,
         #[optional] priority: Option<DomString>,
     ) -> JsResult<()> {
+        read_only::<R>(s, this)?;
         let name = property_name(&property.to_string_lossy());
         // `[LegacyNullToEmptyString]`
         let value = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
@@ -142,6 +177,7 @@ impl CSSStyleDeclaration {
         s: &mut R::Scope<'s>,
         property: DomString,
     ) -> JsResult<String> {
+        read_only::<R>(s, this)?;
         let name = property_name(&property.to_string_lossy());
         remove::<R>(s, this, &name)
     }
@@ -341,6 +377,107 @@ pub(crate) const DEFINE_PROPERTIES: &str = "(function (proto, names) {
     }
     define('cssFloat', 'float');
 })";
+
+/// Throws the `NoModificationAllowedError` of a change to a computed style.
+fn read_only<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &CSSStyleDeclarationData) -> JsResult<()> {
+    if this.computed.is_none() {
+        return Ok(());
+    }
+    let message = "the style is computed: its properties are read-only";
+    Err(dom_exception::throw::<R>(
+        s,
+        ErrorName::NoModificationAllowedError,
+        message,
+    ))
+}
+
+/// The computed value of `name`, from the layout the host lent; `""` with none, and for a
+/// document the realm owns, which nothing lays out.
+fn computed_value<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    element: NodeId,
+    computed: &Computed,
+    name: &str,
+) -> JsResult<String> {
+    let Some(pseudo) = &computed.pseudo else {
+        return Ok(String::new());
+    };
+    query_layout::<R, _>(s, |layout, document| {
+        document.map_or_else(String::new, |document| {
+            layout.computed_value(document, element, pseudo.as_deref(), name)
+        })
+    })
+}
+
+/// The properties a computed style lists.
+fn computed_names<'s, R: Runtime>(s: &mut R::Scope<'s>, element: NodeId, computed: &Computed) -> JsResult<Vec<String>> {
+    let Some(pseudo) = &computed.pseudo else {
+        return Ok(Vec::new());
+    };
+    query_layout::<R, _>(s, |layout, document| {
+        document.map_or_else(Vec::new, |document| {
+            layout.property_names(document, element, pseudo.as_deref())
+        })
+    })
+}
+
+/// The `pseudoElt` argument of `getComputedStyle` (CSSOM 7.2): one that does not start with a
+/// colon is ignored, one that does is a pseudo-element selector, `None` when it is not one.
+/// The CSS 2 pseudo-elements also take one colon.
+fn pseudo_element(argument: &str) -> Option<Option<String>> {
+    if !argument.starts_with(':') {
+        return Some(None);
+    }
+    let mut argument = argument.to_owned();
+    argument.make_ascii_lowercase();
+    let name = match argument.strip_prefix("::") {
+        Some(name) => name,
+        None => argument
+            .strip_prefix(':')
+            .filter(|name| matches!(*name, "before" | "after" | "first-line" | "first-letter"))?,
+    };
+    const PSEUDO_ELEMENTS: &[&str] = &[
+        "before",
+        "after",
+        "marker",
+        "first-line",
+        "first-letter",
+        "placeholder",
+        "selection",
+        "backdrop",
+        "file-selector-button",
+    ];
+    PSEUDO_ELEMENTS.contains(&name).then(|| Some(name.to_owned()))
+}
+
+/// `getComputedStyle(element, pseudoElt)` (CSSOM 7.2): a new computed style of `element`.
+pub(crate) fn get_computed_style<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResult<R::Value<'s>> {
+    let element = args.get(0);
+    let element = s
+        .as_object(element)
+        .and_then(|object| s.unwrap::<crate::Element>(object))
+        .map(crate::node::NodeData::id);
+    let Some(element) = element else {
+        return Err(not_an_element::<R>(s));
+    };
+    let pseudo = args.get(1);
+    let pseudo = if matches!(s.kind(pseudo), ValueKind::Undefined | ValueKind::Null) {
+        Some(None)
+    } else {
+        let pseudo = s.to_string(pseudo)?;
+        pseudo_element(&pseudo)
+    };
+    let data = CSSStyleDeclarationData {
+        element,
+        computed: Some(Computed { pseudo }),
+    };
+    Ok(s.new_instance::<CSSStyleDeclaration>(data)?.into())
+}
+
+fn not_an_element<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Thrown {
+    let message = "getComputedStyle: parameter 1 is not of type 'Element'";
+    s.throw_error(ErrorKind::TypeError, message)
+}
 
 /// A property name as the block holds it: ASCII lower case, except a custom property's.
 fn property_name(name: &str) -> String {

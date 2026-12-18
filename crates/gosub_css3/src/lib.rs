@@ -17,6 +17,7 @@ use gosub_shared::{timing_start, timing_stop};
 
 pub mod ast;
 pub mod colors;
+pub mod computed;
 mod functions;
 pub mod imports;
 pub mod layers;

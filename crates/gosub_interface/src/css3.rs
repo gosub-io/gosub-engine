@@ -70,6 +70,20 @@ pub trait CssSystem: Clone + Debug + 'static {
         parent: Option<&Self::PropertyMap>,
     ) -> Option<Self::PropertyMap>;
 
+    /// The computed value of property `name` for `map`, a map [`Self::properties_from_node`]
+    /// gave with each value computed, as `getComputedStyle` reports it; `""` for a property it
+    /// does not know. With `own` false, `map` is the parent's, for an element the cascade has
+    /// nothing for (`<script>`, `<head>`): it takes only inherited values from it, and does not
+    /// display.
+    fn computed_value_text(_map: Option<&Self::PropertyMap>, _name: &str, _own: bool) -> String {
+        String::new()
+    }
+
+    /// The properties a computed style lists, in order.
+    fn computed_property_names() -> Vec<String> {
+        Vec::new()
+    }
+
     /// Returns the properties that apply to the `::before` / `::after` / `::marker`
     /// pseudo-element of `id`. `pseudo` is the pseudo-element name without colons (`"before"`,
     /// `"after"` or `"marker"`). Returns `None` when no rule targets a `::before` / `::after`
