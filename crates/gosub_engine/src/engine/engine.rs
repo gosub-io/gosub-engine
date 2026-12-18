@@ -10448,6 +10448,21 @@ mod tests {
         tab.navigate(format!("http://127.0.0.1:{port}/page"))
             .await
             .expect("navigation");
+        // a script sent before the page is committed runs on the one it replaces
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: crate::events::NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
         let mut seen = serde_json::Value::Null;
         for _ in 0..100 {
             seen = script_value(
