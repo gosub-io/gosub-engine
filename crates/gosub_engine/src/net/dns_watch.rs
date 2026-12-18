@@ -54,6 +54,7 @@ impl Plan {
                     }
                 }
                 plan.add(path.clone());
+                plan.add_linked_dirs(&path);
                 let Ok(target) = std::fs::read_link(&path) else {
                     break;
                 };
@@ -80,6 +81,22 @@ impl Plan {
         }
         plan.present = plan.dirs.iter().filter(|dir| dir.is_dir()).cloned().collect();
         plan
+    }
+
+    /// A directory on the way to `path` that is a symlink, as `/run/current` in
+    /// `/run/current/resolv.conf`: pointed elsewhere, it changes the file without touching it.
+    /// Its own directory is watched for that. Not one right under the root (macOS has `/etc`
+    /// as a link to `/private/etc`): watching `/` would report every change on the volume.
+    fn add_linked_dirs(&mut self, path: &Path) {
+        for dir in path.ancestors().skip(1) {
+            let under_root = dir.parent().is_some_and(|parent| parent.parent().is_none());
+            if under_root {
+                break;
+            }
+            if dir.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+                self.add(dir.to_path_buf());
+            }
+        }
     }
 
     fn add(&mut self, path: PathBuf) {
@@ -333,6 +350,46 @@ mod tests {
             "a directory made again kept its dead watch"
         );
         std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.3\n").unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "a change in the new directory was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory on the way to the file that is a symlink, pointed at another directory: the
+    /// file there is the one read now, and a change to it is seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_pointed_elsewhere_is_seen() {
+        let dir = dir("linked-dir");
+        let run = dir.join("run");
+        for (name, server) in [("a", "192.0.2.1"), ("b", "192.0.2.2")] {
+            std::fs::create_dir_all(run.join(name)).unwrap();
+            std::fs::write(run.join(name).join("resolv.conf"), format!("nameserver {server}\n")).unwrap();
+        }
+        std::os::unix::fs::symlink("a", run.join("current")).unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/current/resolv.conf", &link).unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&link));
+
+        // Pointed elsewhere in one step, as a service switching configurations does.
+        std::os::unix::fs::symlink("b", run.join("current.new")).unwrap();
+        std::fs::rename(run.join("current.new"), run.join("current")).unwrap();
+        assert!(
+            heard(&rx, Duration::from_secs(5)),
+            "the directory pointed elsewhere was not seen"
+        );
+
+        let (tx, again) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        assert!(
+            watch.update(std::slice::from_ref(&link), move || {
+                let _ = tx.lock().send(());
+            }),
+            "the watch stayed on the old directory"
+        );
+        std::fs::write(run.join("b").join("resolv.conf"), "nameserver 192.0.2.3\n").unwrap();
         assert!(
             heard(&again, Duration::from_secs(5)),
             "a change in the new directory was not seen"
