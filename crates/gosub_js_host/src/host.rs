@@ -671,9 +671,8 @@ impl<R: Runtime> JsHost<R> {
         }
         if self.load_held && self.loads.images_open.load(Ordering::SeqCst) == 0 {
             self.load_held = false;
-            if let Err(e) = self.complete() {
-                log::debug!("a listener for the document's readiness was ended: {e}");
-            }
+            // a script ended in it ends the turn, as one of the loads above does
+            self.complete()?;
         }
         Ok(())
     }
@@ -3133,6 +3132,43 @@ pub(crate) mod tests {
                 host.execute_with("seen.join()", &origin(), to_change(doc))
                     == text("dcl,img interactive,load complete true 40")
             });
+        }
+
+        /// A promise job of the window load listener that is ended after the last image came
+        /// ends the turn that fired it, as one of any other task does.
+        #[test]
+        fn a_load_job_ended_after_the_images_came_ends_the_turn() {
+            let mut host = image_host();
+            let mut doc = parse("<img src=big.png>");
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "window.addEventListener('load', () => Promise.resolve().then(() => { for (;;) {} })); true",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            let ended = super::ended_by_time(&mut host, |host| {
+                let start = std::time::Instant::now();
+                loop {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "the load never ran"
+                    );
+                    match host.next_timer() {
+                        Some(wait) if wait.is_zero() => {
+                            if let Err(error) = host.run_timers_with(to_change(&mut doc)) {
+                                break Some(error);
+                            }
+                        }
+                        Some(wait) => std::thread::sleep(wait),
+                        None => break None,
+                    }
+                }
+            });
+            assert_eq!(ended.map(|error| error.kind), Some(ScriptErrorKind::Terminated));
         }
 
         #[test]
