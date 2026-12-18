@@ -33,6 +33,7 @@ use crate::html_collection::{HTMLCollection, HTMLCollectionData};
 use crate::html_element::{
     HTMLAnchorElement, HTMLInputElement, HTMLScriptElement, HTMLSelectElement, HTMLTextAreaElement,
 };
+use crate::image::HTMLImageElement;
 use crate::lend::DocSource;
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
 use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
@@ -123,6 +124,18 @@ pub struct DomData<R: Runtime> {
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
+    /// What fetches the images of `img` elements ([`crate::image::set_image_loader`]).
+    #[trace(skip)]
+    pub(crate) image_loader: RefCell<Option<Rc<crate::image::ImageLoader>>>,
+    /// The current request of each `img` that has one.
+    #[trace(skip)]
+    pub(crate) images: RefCell<HashMap<NodeId, crate::image::ImageRequest>>,
+    /// What each request on its way holds.
+    #[trace(skip)]
+    pub(crate) image_holds: RefCell<HashMap<NodeId, crate::image::Held<R>>>,
+    /// The generation of the last image request.
+    #[trace(skip)]
+    pub(crate) image_generation: std::cell::Cell<u64>,
     /// The scripts that run now, the innermost last: `None` for one that is not an element's.
     /// The last is `document.currentScript`; the elements are not freed while they run.
     #[trace(skip)]
@@ -157,6 +170,10 @@ impl<R: Runtime> DomData<R> {
             forced_async: RefCell::default(),
             resetting: RefCell::default(),
             script_loader: RefCell::default(),
+            image_loader: RefCell::default(),
+            images: RefCell::default(),
+            image_holds: RefCell::default(),
+            image_generation: std::cell::Cell::new(0),
             running_scripts: RefCell::new(Vec::new()),
         }
     }
@@ -431,6 +448,7 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
                 Some("a") => Html::Anchor,
                 Some("form") => Html::Form,
                 Some("iframe") => Html::IFrame,
+                Some("img") => Html::Image,
                 Some("input") => Html::Input,
                 Some("option") => Html::Option,
                 Some("script") => Html::Script,
@@ -455,6 +473,7 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
             Some(Html::Anchor) => s.new_instance::<HTMLAnchorElement>(data),
             Some(Html::Form) => s.new_instance::<HTMLFormElement>(data),
             Some(Html::IFrame) => s.new_instance::<HTMLIFrameElement>(data),
+            Some(Html::Image) => s.new_instance::<HTMLImageElement>(data),
             Some(Html::Input) => s.new_instance::<HTMLInputElement>(data),
             Some(Html::Option) => s.new_instance::<HTMLOptionElement>(data),
             Some(Html::Script) => s.new_instance::<HTMLScriptElement>(data),
@@ -484,6 +503,7 @@ enum Html {
     Anchor,
     Form,
     IFrame,
+    Image,
     Input,
     Option,
     Script,
@@ -780,6 +800,7 @@ fn free<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId) ->
         }
         return Ok(());
     }
+    crate::image::freed(dom, &nodes);
     // the entries of dead wrappers and groups: a tree's members are all below its root, so
     // the freed nodes cover them
     let mut wrappers = dom.wrappers.borrow_mut();

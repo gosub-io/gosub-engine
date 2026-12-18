@@ -716,6 +716,12 @@ impl ScriptHost for ParseHost {
         }
     }
 
+    fn fetch_images_with(&mut self, fetch: gosub_interface::script::ImageFetch) {
+        if let Ok(host) = self.host.borrow_mut().get(&self.shared) {
+            host.fetch_images_with(fetch);
+        }
+    }
+
     /// The parse's watch ends a script that runs past the limit; nothing else stops one.
     fn terminator(&self) -> ScriptTerminator {
         ScriptTerminator::noop()

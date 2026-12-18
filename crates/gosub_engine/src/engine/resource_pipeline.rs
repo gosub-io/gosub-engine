@@ -59,6 +59,7 @@ impl<C: RenderConfiguration> ResourcePipelines<C> {
         source_only: bool,
         scripting: bool,
         scripts: Option<Arc<dyn crate::html::ScriptHostSource>>,
+        image_decoder: Option<Arc<dyn gosub_interface::media_decoder::ImageDecoder>>,
     ) -> Self {
         // A renderer process that will re-parse the document is also the only
         // process that should parse it: keep just the source here. Not for the
@@ -80,6 +81,7 @@ impl<C: RenderConfiguration> ResourcePipelines<C> {
                 .source_only(source_only)
                 .scripting(scripting)
                 .scripts(scripts)
+                .image_decoder(image_decoder)
                 .media_environment(media_environment),
             ),
             css: Box::new(CssPipelineImpl {}),

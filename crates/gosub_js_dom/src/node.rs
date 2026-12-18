@@ -423,6 +423,7 @@ impl Node {
             _ => {
                 let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
                 copy_control_state::<R>(s, this.id, copy)?;
+                crate::image::cloned::<R>(s, copy)?;
                 wrap::<R>(s, copy)
             }
         }
@@ -700,6 +701,8 @@ fn mutate<'s, R: Runtime>(
     settle::<R>(s, moved)?;
     crate::form::options_inserted::<R>(s, moved)?;
     crate::script::inserted::<R>(s, moved)?;
+    // an image the page now has, such as one of a template's contents, has no request yet
+    crate::image::request_in::<R>(s, moved)?;
     wrap::<R>(s, id)
 }
 

@@ -2268,7 +2268,59 @@ PASS html/dom/reflection-embedded.html :: img.tabIndex: IDL set to 0
 PASS html/dom/reflection-embedded.html :: img.tabIndex: IDL set to 1
 PASS html/dom/reflection-embedded.html :: img.tabIndex: IDL set to 2147483647
 PASS html/dom/reflection-embedded.html :: img.tabIndex: IDL set to -2147483648
+PASS html/dom/reflection-embedded.html :: img.alt: typeof IDL attribute
+PASS html/dom/reflection-embedded.html :: img.alt: IDL get with DOM attribute unset
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to ""
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to undefined
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to 7
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to 1.5
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to "5%"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to "+100"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to ".5"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to true
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to false
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to object "[object Object]"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to NaN
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to Infinity
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to -Infinity
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to "\\0"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to null
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to object "test-toString"
+PASS html/dom/reflection-embedded.html :: img.alt: setAttribute() to object "test-valueOf"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to ""
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to " \\0\\x01\\x02\\x03\\x04\\x05\\x06\\x07 \\b\\t\\n\\v\\f\\r\\x0e\\x0f \\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17 \\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f  foo "
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to undefined
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to 7
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to 1.5
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to "5%"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to "+100"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to ".5"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to true
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to false
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to object "[object Object]"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to NaN
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to Infinity
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to -Infinity
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to "\\0"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to null
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to object "test-toString"
+PASS html/dom/reflection-embedded.html :: img.alt: IDL set to object "test-valueOf"
+PASS html/dom/reflection-embedded.html :: img.src: typeof IDL attribute
+PASS html/dom/reflection-embedded.html :: img.src: IDL get with DOM attribute unset
 PASS html/dom/reflection-embedded.html :: img.isMap: IDL set to true
+PASS html/dom/reflection-embedded.html :: img.width: typeof IDL attribute
+PASS html/dom/reflection-embedded.html :: img.width: IDL set to 0
+PASS html/dom/reflection-embedded.html :: img.width: IDL set to 1
+PASS html/dom/reflection-embedded.html :: img.width: IDL set to 257
+PASS html/dom/reflection-embedded.html :: img.width: IDL set to 2147483647
+PASS html/dom/reflection-embedded.html :: img.width: IDL set to "-0"
+PASS html/dom/reflection-embedded.html :: img.height: typeof IDL attribute
+PASS html/dom/reflection-embedded.html :: img.height: IDL set to 0
+PASS html/dom/reflection-embedded.html :: img.height: IDL set to 1
+PASS html/dom/reflection-embedded.html :: img.height: IDL set to 257
+PASS html/dom/reflection-embedded.html :: img.height: IDL set to 2147483647
+PASS html/dom/reflection-embedded.html :: img.height: IDL set to "-0"
 PASS html/dom/reflection-embedded.html :: iframe.title: typeof IDL attribute
 PASS html/dom/reflection-embedded.html :: iframe.title: IDL get with DOM attribute unset
 PASS html/dom/reflection-embedded.html :: iframe.title: setAttribute() to ""

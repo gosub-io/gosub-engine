@@ -22,6 +22,7 @@ mod focus;
 mod form;
 mod html_collection;
 mod html_element;
+mod image;
 mod inner_text;
 mod lend;
 mod node;
@@ -54,6 +55,7 @@ pub use html_collection::{HTMLCollection, HTMLCollectionData};
 pub use html_element::{
     HTMLAnchorElement, HTMLInputElement, HTMLScriptElement, HTMLSelectElement, HTMLTextAreaElement,
 };
+pub use image::{image_loaded, request_images, set_image_loader, HTMLImageElement, ImageLoader};
 pub use lend::Lending;
 pub use node::{CharacterData, Comment, DocumentType, Node, NodeData, Text};
 pub use node_list::{NodeList, NodeListData};
@@ -142,6 +144,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, HTMLElement>(s, global)?;
     interface::<R, HTMLTemplateElement>(s, global)?;
     interface::<R, HTMLIFrameElement>(s, global)?;
+    interface::<R, HTMLImageElement>(s, global)?;
     interface::<R, HTMLAnchorElement>(s, global)?;
     interface::<R, HTMLFormElement>(s, global)?;
     interface::<R, HTMLOptionElement>(s, global)?;
@@ -169,6 +172,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     let document = realm::wrap::<R>(s, root)?;
     s.define(global, "document", document.into(), UNFORGEABLE)?;
     s.define(global, "window", global.into(), UNFORGEABLE)?;
+    image::install::<R>(s, global)?;
     attr::install::<R>(s, global)?;
     inner_text::install::<R>(s, global)?;
     form::install::<R>(s, global)?;

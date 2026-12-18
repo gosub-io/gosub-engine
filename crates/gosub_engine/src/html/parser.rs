@@ -385,8 +385,12 @@ where
             scripts: host.map(|mut host| {
                 // what the page's scripts insert later is fetched as the parse fetches
                 if let Some(sources) = &script_sources {
-                    let sources = std::sync::Arc::clone(sources);
-                    host.fetch_scripts_with(std::sync::Arc::new(move |url: &str| sources.fetch_blocking(url)));
+                    let scripts = std::sync::Arc::clone(sources);
+                    host.fetch_scripts_with(std::sync::Arc::new(move |url: &str| scripts.fetch_blocking(url)));
+                    let images = std::sync::Arc::clone(sources);
+                    host.fetch_images_with(std::sync::Arc::new(move |url: &str, policy: &str| {
+                        images.image_size_blocking(url, policy)
+                    }));
                 }
                 if let Some(fetch) = &page_fetch {
                     host.fetch_requests_with(std::sync::Arc::clone(&fetch.0));
@@ -796,6 +800,7 @@ fn decode_ampersands(url: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

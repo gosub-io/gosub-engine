@@ -71,6 +71,14 @@ pub trait ScriptSource: Send + Sync + std::fmt::Debug {
     ///
     /// `None` for a script that could not be had; it must not hang instead.
     fn fetch_blocking(&self, url: &str) -> Option<String>;
+
+    /// Block until the image at `url` has been fetched and read, and answer with its natural
+    /// width and height, for the `load` and `error` events of the page's `img` elements. `None`
+    /// for one that could not be had or read; a source that fetches no images answers that for
+    /// all. `referrer_policy` is the element's `referrerpolicy` attribute, `""` without one.
+    fn image_size_blocking(&self, _url: &str, _referrer_policy: &str) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// The document being parsed, lent to a script to read and change.

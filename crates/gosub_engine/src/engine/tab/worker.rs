@@ -3392,6 +3392,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             ..self.context.media_environment()
         };
         let scripts = Some(self.document_scripts(nav_id));
+        // the size of an image a script asks about is read where layout decodes it
+        let image_decoder = crate::engine::context::image_decoder_from(&self.zone_context.config_store);
 
         let span = tracing::info_span!(
             "tab_nav",
@@ -3469,6 +3471,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 capture_source,
                 scripting,
                 scripts,
+                image_decoder.clone(),
             );
 
             // The URL a source-only document lands on: the response's, after redirects.
@@ -3771,6 +3774,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             ..self.context.media_environment()
         };
         let scripts = Some(self.document_scripts(nav_id));
+        // the size of an image a script asks about is read where layout decodes it
+        let image_decoder = crate::engine::context::image_decoder_from(&self.zone_context.config_store);
         // The engine's own pages are parsed here too: they are the ones allowed to
         // fall back to in-process rendering, which needs a document. `LoadHtml`
         // content is the embedder's page and goes to the renderer like any other.
@@ -3862,6 +3867,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 source_only,
                 scripting,
                 scripts,
+                image_decoder.clone(),
             );
 
             match hooks.html.parse_bytes(req, handle, meta, html.as_bytes()).await {

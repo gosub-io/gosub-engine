@@ -4417,13 +4417,17 @@ fn pipeline_composite(tiles: &[BakedTile], scroll_x: f64, scroll_y: f64, vp_w: f
 /// dispatch precondition is checked here too: without it a decoder child is
 /// the embedder re-exec'd, per image. Decoding then stays in-process.
 #[cfg(feature = "process-isolation")]
-fn image_decoder_from(config: &Config) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
+pub(crate) fn image_decoder_from(
+    config: &Config,
+) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
     (crate::child_process::was_dispatched() && config.get_bool("security.image_decoder_process"))
         .then(|| std::sync::Arc::new(crate::decoder_process::client::ProcessImageDecoder) as _)
 }
 
 #[cfg(not(feature = "process-isolation"))]
-fn image_decoder_from(_config: &Config) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
+pub(crate) fn image_decoder_from(
+    _config: &Config,
+) -> Option<std::sync::Arc<dyn gosub_interface::media_decoder::ImageDecoder>> {
     None
 }
 

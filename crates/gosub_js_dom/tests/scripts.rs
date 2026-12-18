@@ -447,3 +447,180 @@ fn current_script_is_the_loaded_script_while_it_runs() {
         &["seen === 'x' && document.currentScript === null"],
     );
 }
+
+/// The images the realm asked the loader for: element, generation and URL.
+type AskedImages = Rc<RefCell<Vec<(NodeId, u64, Option<String>, String)>>>;
+
+/// [`check`] with an image loader that keeps what it is asked for; then each of `came` (URL and
+/// natural size) is handed back for every request of that URL, as the host does, and `after`
+/// are true.
+fn check_images(scripts: &[&str], came: &[(&str, Option<(u32, u32)>)], after: &[&str]) -> AskedImages {
+    let doc = parse(
+        "<!DOCTYPE html><html><head></head><body><template id=t><img src=parsed.png></template></body></html>",
+        Some("https://a.test/dir/page"),
+    );
+    let asked: AskedImages = Rc::default();
+    let seen = Rc::clone(&asked);
+    let mut realm = realm();
+    realm.enter(|s| {
+        let installed = s.try_catch(|s| {
+            gosub_js_dom::install::<V8>(s, doc)?;
+            gosub_js_dom::set_image_loader::<V8>(
+                s,
+                Rc::new(move |id, generation, url, policy| {
+                    seen.borrow_mut().push((id, generation, url, policy));
+                    true
+                }),
+            )?;
+            gosub_js_dom::request_images::<V8>(s)
+        });
+        if installed.is_err() {
+            panic!("install failed");
+        }
+    });
+    let truthy = |s: &mut <V8 as Runtime>::Scope<'_>, script: &str| match s.try_catch(|s| s.evaluate(script, &origin()))
+    {
+        Ok(value) => assert!(s.to_boolean(value), "{script}"),
+        Err(Caught::Exception { message, .. }) => panic!("{script}: {message}"),
+        Err(Caught::Terminated(ended)) => panic!("{script}: {ended}"),
+    };
+    // each in an `enter` of its own, as a task would, so a `gc()` has collected before the next
+    for script in scripts {
+        realm.enter(|s| truthy(s, script));
+    }
+    for (url, size) in came {
+        let requests: Vec<_> = asked
+            .borrow()
+            .iter()
+            .filter(|(_, _, asked, _)| asked.as_deref() == Some(*url))
+            .map(|(id, generation, _, _)| (*id, *generation))
+            .collect();
+        assert!(!requests.is_empty(), "{url} was not asked for");
+        for (id, generation) in requests {
+            realm.enter(|s| {
+                if s.try_catch(|s| gosub_js_dom::image_loaded::<V8>(s, id, generation, *size))
+                    .is_err()
+                {
+                    panic!("the event of {url} was not fired");
+                }
+            });
+        }
+    }
+    for script in after {
+        realm.enter(|s| truthy(s, script));
+    }
+    asked
+}
+
+const SEEN: &str = "globalThis.seen = []; true";
+
+#[test]
+fn an_image_nothing_refers_to_still_fires_load() {
+    check_images(
+        &[
+            SEEN,
+            "(function () { const i = new Image(); i.onload = () => seen.push('load ' + i.naturalWidth); \
+             i.src = 'pic.png'; })(); true",
+            "gc({ type: 'major', execution: 'async' }); true",
+            // a change frees what was collected
+            "document.body.append(document.createElement('p')); true",
+        ],
+        &[("https://a.test/dir/pic.png", Some((4, 3)))],
+        &["seen.join() === 'load 4'"],
+    );
+}
+
+#[test]
+fn an_image_in_template_contents_is_not_fetched() {
+    let asked = check_images(
+        &["document.getElementById('t').innerHTML = '<img src=a.png onerror=\"seen.push(1)\">'; true"],
+        &[],
+        &[],
+    );
+    assert_eq!(*asked.borrow(), []);
+}
+
+#[test]
+fn an_image_is_asked_for_by_each_way_markup_or_a_clone_gives_it_a_src() {
+    let asked = check_images(
+        &["const d = document.createElement('div'); document.body.append(d); \
+             d.insertAdjacentHTML('beforeend', '<img src=adjacent.png>'); \
+             const o = document.createElement('p'); d.append(o); o.outerHTML = '<img src=outer.png>'; \
+             const c = new Image(); c.src = 'cloned.png'; d.append(c.cloneNode()); \
+             const deep = document.createElement('div'); deep.innerHTML = '<span><img src=deep.png></span>'; \
+             deep.cloneNode(true); true"],
+        &[],
+        &[],
+    );
+    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url, _)| url.clone()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://a.test/dir/adjacent.png",
+            "https://a.test/dir/outer.png",
+            "https://a.test/dir/cloned.png",
+            "https://a.test/dir/cloned.png",
+            "https://a.test/dir/deep.png",
+            "https://a.test/dir/deep.png",
+        ]
+    );
+}
+
+#[test]
+fn an_attribute_change_asks_again_or_drops_the_request() {
+    let asked = check_images(
+        &[
+            SEEN,
+            "globalThis.i = new Image(); i.onload = () => seen.push('i'); i.onerror = () => seen.push('i error'); \
+             i.src = 'gone.png'; i.removeAttribute('src'); i.complete",
+            "globalThis.j = new Image(); j.onload = () => seen.push('j'); \
+             j.src = 'j.png'; j.setAttribute('srcset', 'j2.png 2x'); true",
+            "globalThis.k = new Image(); k.onerror = () => seen.push('k error'); k.toggleAttribute('src'); true",
+        ],
+        &[
+            ("https://a.test/dir/gone.png", Some((1, 1))),
+            ("https://a.test/dir/j.png", Some((2, 2))),
+        ],
+        &[
+            "seen.join() === 'j'",
+            "i.complete && i.naturalWidth === 0 && j.naturalWidth === 2",
+        ],
+    );
+    let asked = asked.borrow();
+    // j twice, the first request no longer current; k's empty src as no URL
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[3].2, None);
+}
+
+#[test]
+fn an_image_of_template_contents_is_asked_for_once_inserted_into_the_page() {
+    let asked = check_images(
+        &[
+            SEEN,
+            "const t = document.getElementById('t'); \
+             document.body.appendChild(t.content.cloneNode(true)); \
+             document.body.append(t.content.cloneNode(true)); \
+             document.body.insertAdjacentElement('beforeend', t.content.firstElementChild.cloneNode()); \
+             const img = document.body.querySelector('img'); \
+             img.onload = () => seen.push('load ' + img.naturalWidth); true",
+        ],
+        &[("https://a.test/dir/parsed.png", Some((5, 6)))],
+        &["seen.join() === 'load 5'"],
+    );
+    let urls: Vec<_> = asked.borrow().iter().filter_map(|(_, _, url, _)| url.clone()).collect();
+    assert_eq!(urls, ["https://a.test/dir/parsed.png"; 3]);
+}
+
+#[test]
+fn an_image_is_asked_for_with_its_referrer_policy() {
+    let asked = check_images(
+        &[
+            "const i = new Image(); i.setAttribute('referrerpolicy', 'no-referrer'); i.src = 'a.png'; \
+           const j = new Image(); j.src = 'b.png'; true",
+        ],
+        &[],
+        &[],
+    );
+    let policies: Vec<_> = asked.borrow().iter().map(|(_, _, _, policy)| policy.clone()).collect();
+    assert_eq!(policies, ["no-referrer", ""]);
+}

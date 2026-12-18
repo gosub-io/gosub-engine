@@ -17,6 +17,12 @@ use gosub_shared::node::NodeId;
 /// one that cannot be had. Called on a thread of the host's own, never the script thread.
 pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Fetches the image at an absolute URL, blocking until it has it, and answers with its
+/// natural width and height; `None` for one that cannot be had or read. The second argument is
+/// the `img` element's `referrerpolicy` attribute, `""` without one. Called on a thread of the
+/// host's own, never the script thread.
+pub type ImageFetch = Arc<dyn Fn(&str, &str) -> Option<(u32, u32)> + Send + Sync>;
+
 /// A request a page's script makes (`fetch`, `XMLHttpRequest`), as data.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageRequest {
@@ -420,6 +426,10 @@ pub trait ScriptHost {
     /// What fetches the scripts a script inserts (`<script src>`) from now on. Without it,
     /// they fail to load.
     fn fetch_scripts_with(&mut self, _fetch: ScriptFetch) {}
+
+    /// What fetches the images of the page's `img` elements for their `load` and `error`
+    /// events from now on. Without it, an image fires neither.
+    fn fetch_images_with(&mut self, _fetch: ImageFetch) {}
 
     /// What makes the requests of the page's scripts (`fetch`, `XMLHttpRequest`) from now on.
     /// Without it, each one is a network error.

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, LentDocument, MouseInput, PageFetch, PageRequest, PageResponse, ScriptError,
-    ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin, ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, MouseInput, PageFetch, PageRequest, PageResponse,
+    ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin, ScriptTerminator,
+    ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -26,9 +27,13 @@ const TIMERS_PER_TURN: usize = 64;
 /// its way.
 const LOAD_POLL: Duration = Duration::from_millis(10);
 
-/// The most inserted scripts and page requests fetched at once; the rest wait for one of
-/// those threads.
+/// The most inserted scripts, page requests and images fetched at once; the rest wait for one
+/// of those threads.
 const FETCHES_AT_ONCE: usize = 6;
+
+/// The most of those threads that fetch images, so a script or request never waits behind all
+/// of the page's images.
+const IMAGES_AT_ONCE: usize = 4;
 
 /// The most page requests whose reply the realm has not taken: waiting for a thread, on one,
 /// or come back. One more is a network error at once.
@@ -50,6 +55,15 @@ enum Job {
         url: String,
         fetch: ScriptFetch,
     },
+    /// The image of `img` element `element`, at `url`, for its request `generation`, under the
+    /// element's `referrerpolicy`.
+    Image {
+        element: NodeId,
+        generation: u64,
+        url: String,
+        referrer_policy: String,
+        fetch: ImageFetch,
+    },
     /// A request of the page's scripts (`fetch`, `XMLHttpRequest`), by its id.
     Request {
         id: u64,
@@ -65,6 +79,13 @@ impl Job {
                 let text = fetch(&url);
                 Came::Script(element, url, text)
             }
+            Job::Image {
+                element,
+                generation,
+                url,
+                referrer_policy,
+                fetch,
+            } => Came::Image(element, generation, fetch(&url, &referrer_policy)),
             Job::Request { id, request, fetch } => Came::Request(id, fetch(&request)),
         }
     }
@@ -73,6 +94,9 @@ impl Job {
     fn failed(self) -> Came {
         match self {
             Job::Script { element, url, .. } => Came::Script(element, url, None),
+            Job::Image {
+                element, generation, ..
+            } => Came::Image(element, generation, None),
             Job::Request { id, .. } => Came::Request(id, None),
         }
     }
@@ -82,6 +106,9 @@ impl Job {
 enum Came {
     /// The element, its script's URL, and the text, or `None` when it could not be had.
     Script(NodeId, String, Option<String>),
+    /// An `img` element, the generation of its request, and the image's natural size, or
+    /// `None` when it could not be had or read.
+    Image(NodeId, u64, Option<(u32, u32)>),
     /// A request's id and its response, or `None` for a network error.
     Request(u64, Option<PageResponse>),
     /// Requests were refused at once (id 0): the realm fails every one refused before it. In
@@ -99,12 +126,14 @@ fn reply_bytes(response: &PageResponse) -> usize {
     response.body.len() + headers + response.url.len() + response.status_text.len()
 }
 
-/// The scripts the page inserts with a `src`, and the requests of its scripts: fetched on at
-/// most [`FETCHES_AT_ONCE`] threads of their own, and handed to the realm on the script thread
-/// when they came ([`ScriptHost::run_timers_with`]).
+/// The scripts the page inserts with a `src`, the requests of its scripts and the images of
+/// its `img` elements: fetched on at most [`FETCHES_AT_ONCE`] threads of their own, and handed
+/// to the realm on the script thread when they came ([`ScriptHost::run_timers_with`]). A
+/// script or request waiting goes before an image.
 #[derive(Default)]
 struct Loads {
     fetch: parking_lot::Mutex<Option<ScriptFetch>>,
+    images: parking_lot::Mutex<Option<ImageFetch>>,
     requests: parking_lot::Mutex<Option<PageFetch>>,
     /// The id of the last request.
     last_request: AtomicU64,
@@ -116,6 +145,9 @@ struct Loads {
     reply_bytes: AtomicUsize,
     /// Whether `came` holds [`Came::Refused`].
     refused: AtomicBool,
+    /// The image requests started and not yet taken by the realm, which delay the window's
+    /// `load` (HTML 4.8.4.3).
+    images_open: AtomicUsize,
 }
 
 /// The jobs no fetch thread took yet, how many requests are open ([`REQUESTS_OPEN`]), how many
@@ -123,16 +155,20 @@ struct Loads {
 #[derive(Default)]
 struct Waiting {
     jobs: VecDeque<Job>,
+    /// The image jobs, taken only when no other job waits.
+    images: VecDeque<Job>,
     requests: usize,
     body_bytes: usize,
     threads: usize,
+    /// The threads fetching an image now, at most [`IMAGES_AT_ONCE`].
+    image_threads: usize,
 }
 
 /// The bytes of a request's body; none for another job.
 fn body_bytes(job: &Job) -> usize {
     match job {
         Job::Request { request, .. } => request.body.as_ref().map_or(0, Vec::len),
-        Job::Script { .. } => 0,
+        Job::Script { .. } | Job::Image { .. } => 0,
     }
 }
 
@@ -145,6 +181,35 @@ impl Loads {
             return;
         };
         self.queue(Job::Script { element, url, fetch });
+    }
+
+    /// Starts fetching the image of `element` for its request `generation`; an `img` with no
+    /// URL to fetch fails at once. A host with nothing to fetch images with fires nothing: the
+    /// image may well show, so it must not get an `error`: false then.
+    fn start_image(
+        self: &Arc<Self>,
+        element: NodeId,
+        generation: u64,
+        url: Option<String>,
+        referrer_policy: String,
+    ) -> bool {
+        let Some(url) = url else {
+            self.images_open.fetch_add(1, Ordering::SeqCst);
+            self.came.lock().push_back(Came::Image(element, generation, None));
+            return true;
+        };
+        let Some(fetch) = self.images.lock().clone() else {
+            return false;
+        };
+        self.images_open.fetch_add(1, Ordering::SeqCst);
+        self.queue(Job::Image {
+            element,
+            generation,
+            url,
+            referrer_policy,
+            fetch,
+        });
+        true
     }
 
     /// Starts `request` and gives the id its response comes back under, or 0 when it is
@@ -207,6 +272,9 @@ impl Loads {
             Came::Request(..) => self.waiting.lock().requests -= 1,
             // before the realm fails those refused so far: one refused after it gets a new one
             Came::Refused => self.refused.store(false, Ordering::SeqCst),
+            Came::Image(..) => {
+                self.images_open.fetch_sub(1, Ordering::SeqCst);
+            }
             Came::Script(..) => {}
         }
         Some(came)
@@ -221,8 +289,24 @@ impl Loads {
             waiting.requests += 1;
             waiting.body_bytes += body_bytes(&job);
         }
-        waiting.jobs.push_back(job);
-        if waiting.threads >= FETCHES_AT_ONCE {
+        let image = matches!(job, Job::Image { .. });
+        if let Job::Image { element, .. } = &job {
+            // a request of the same img still waiting is no longer current: it goes, so an img
+            // whose src changes without end queues one job, not one per change
+            let element = *element;
+            let before = waiting.images.len();
+            waiting
+                .images
+                .retain(|queued| !matches!(queued, Job::Image { element: e, .. } if *e == element));
+            let dropped = before - waiting.images.len();
+            self.pending.fetch_sub(dropped, Ordering::SeqCst);
+            self.images_open.fetch_sub(dropped, Ordering::SeqCst);
+            waiting.images.push_back(job);
+        } else {
+            waiting.jobs.push_back(job);
+        }
+        // a thread started for an image while IMAGES_AT_ONCE fetch one would find nothing to do
+        if waiting.threads >= FETCHES_AT_ONCE || image && waiting.image_threads >= IMAGES_AT_ONCE {
             return;
         }
         waiting.threads += 1;
@@ -238,7 +322,8 @@ impl Loads {
             // the threads still running take what waits; without one it cannot be had
             if waiting.threads == 0 {
                 // still open: they leave `requests` when the realm takes their failure
-                let failed: Vec<_> = waiting.jobs.drain(..).collect();
+                let mut failed: Vec<_> = waiting.jobs.drain(..).collect();
+                failed.extend(waiting.images.drain(..));
                 waiting.body_bytes = 0;
                 drop(waiting);
                 for job in failed {
@@ -249,17 +334,23 @@ impl Loads {
         }
     }
 
-    /// A fetch thread: does what waits until nothing does.
+    /// A fetch thread: does what waits until nothing does, or only images do while
+    /// [`IMAGES_AT_ONCE`] threads fetch one.
     fn fetch_waiting(&self) {
         loop {
             let next = {
                 let mut waiting = self.waiting.lock();
-                let next = waiting.jobs.pop_front();
+                let mut next = waiting.jobs.pop_front();
+                if next.is_none() && waiting.image_threads < IMAGES_AT_ONCE {
+                    next = waiting.images.pop_front();
+                }
                 match &next {
                     Some(job @ Job::Request { .. }) => waiting.body_bytes -= body_bytes(job),
+                    Some(Job::Image { .. }) => waiting.image_threads += 1,
                     Some(Job::Script { .. }) => {}
                     // under the same lock as the push in `queue`, so a job queued just now
-                    // is taken here or gets a thread there
+                    // is taken here or gets a thread there; an image left waiting is taken by
+                    // a thread that fetches one now, when it is done
                     None => waiting.threads -= 1,
                 }
                 next
@@ -267,8 +358,12 @@ impl Loads {
             let Some(job) = next else {
                 return;
             };
+            let image = matches!(job, Job::Image { .. });
             // in `came` before it leaves `pending`, so the thread never sees neither
             self.arrive(job.fetch());
+            if image {
+                self.waiting.lock().image_threads -= 1;
+            }
             self.pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -312,6 +407,8 @@ pub struct JsHost<R: Runtime> {
     dom: Dom,
     /// What the host last said of the document, for a DOM installed after it.
     readiness: DocumentReadiness,
+    /// The document is parsed and its window's `load` waits for its images.
+    load_held: bool,
     /// Where `localStorage` and `sessionStorage` come from, given the document's URL.
     storage: Option<gosub_js_api::storage::Opener>,
     loads: Arc<Loads>,
@@ -398,6 +495,7 @@ impl<R: Runtime> JsHost<R> {
             lending: None,
             dom: Dom::Waiting,
             readiness: DocumentReadiness::Loading,
+            load_held: false,
             storage: None,
             loads: Arc::default(),
             replies: None,
@@ -493,6 +591,13 @@ impl<R: Runtime> JsHost<R> {
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_script_loader::<R>(s, loader));
                 });
+                let loads = Arc::clone(&self.loads);
+                let images: Rc<gosub_js_dom::ImageLoader> = Rc::new(move |element, generation, url, policy| {
+                    loads.start_image(element, generation, url, policy)
+                });
+                self.realm.enter(|s| {
+                    let _ = s.try_catch(|s| gosub_js_dom::set_image_loader::<R>(s, images));
+                });
                 let readiness = self.readiness;
                 self.realm.enter(|s| {
                     let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, readiness));
@@ -541,6 +646,9 @@ impl<R: Runtime> JsHost<R> {
                     Came::Script(element, url, text) => {
                         s.try_catch(|s| gosub_js_dom::run_loaded_script::<R>(s, *element, url, text.as_deref()))
                     }
+                    Came::Image(element, generation, size) => {
+                        s.try_catch(|s| gosub_js_dom::image_loaded::<R>(s, *element, *generation, *size))
+                    }
                     Came::Request(id, response) => {
                         let Some(replies) = replies else {
                             return Ok(());
@@ -558,6 +666,7 @@ impl<R: Runtime> JsHost<R> {
                     Err(Caught::Terminated(by)) => return Err(ended(by)),
                     Err(e) => match &came {
                         Came::Script(_, url, _) => log::debug!("{url} did not run: {}", caught_text::<R>(e)),
+                        Came::Image(..) => log::debug!("an image's event was not fired: {}", caught_text::<R>(e)),
                         Came::Request(id, _) => log::debug!("request {id} was not delivered: {}", caught_text::<R>(e)),
                         Came::Refused => log::debug!("refused requests were not delivered: {}", caught_text::<R>(e)),
                     },
@@ -575,6 +684,32 @@ impl<R: Runtime> JsHost<R> {
                 return result;
             }
         }
+        if self.load_held && self.loads.images_open.load(Ordering::SeqCst) == 0 {
+            self.load_held = false;
+            // a script ended in it ends the turn, as one of the loads above does
+            self.complete()?;
+        }
+        Ok(())
+    }
+
+    /// HTML 13.2.7, "the end", once nothing delays the load event: the document is complete,
+    /// then the window's `load`.
+    fn complete(&mut self) -> Result<(), ScriptError> {
+        use gosub_js_dom::FireAt;
+
+        let stamp = |host: &mut Self, names: &[&str]| {
+            host.realm.enter(|s| {
+                let _ = s.try_catch(|s| gosub_js_api::window::stamp_timing::<R>(s, names));
+            });
+        };
+        self.realm.enter(|s| {
+            let _ = s.try_catch(|s| gosub_js_dom::set_readiness::<R>(s, DocumentReadiness::Complete));
+        });
+        stamp(self, &["domComplete"]);
+        self.fire(FireAt::Document, "readystatechange", false)?;
+        stamp(self, &["loadEventStart"]);
+        self.fire(FireAt::Window, "load", false)?;
+        stamp(self, &["loadEventEnd"]);
         Ok(())
     }
 
@@ -677,22 +812,24 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                 DocumentReadiness::Interactive => {
                     set(host, readiness);
                     stamp(host, &["domInteractive"]);
+                    // the parser's images: those a script inserts start when they get a URL
+                    host.realm.enter(|s| {
+                        let _ = s.try_catch(|s| gosub_js_dom::request_images::<R>(s));
+                    });
                     host.fire(FireAt::Document, "readystatechange", false)
                 }
                 DocumentReadiness::Complete => {
                     stamp(host, &["domContentLoadedEventStart"]);
-                    host.fire(FireAt::Document, "DOMContentLoaded", true)
-                        .and_then(|()| {
-                            stamp(host, &["domContentLoadedEventEnd"]);
-                            set(host, readiness);
-                            stamp(host, &["domComplete"]);
-                            host.fire(FireAt::Document, "readystatechange", false)
-                        })
-                        .and_then(|()| {
-                            stamp(host, &["loadEventStart"]);
-                            host.fire(FireAt::Window, "load", false)
-                        })
-                        .map(|()| stamp(host, &["loadEventEnd"]))
+                    host.fire(FireAt::Document, "DOMContentLoaded", true).and_then(|()| {
+                        stamp(host, &["domContentLoadedEventEnd"]);
+                        // the images delay the rest, which `run_loaded` does once they came
+                        if host.loads.images_open.load(Ordering::SeqCst) > 0 {
+                            host.load_held = true;
+                            Ok(())
+                        } else {
+                            host.complete()
+                        }
+                    })
                 }
             };
             if let Err(e) = fired {
@@ -795,6 +932,10 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
 
     fn fetch_requests_with(&mut self, fetch: PageFetch) {
         *self.loads.requests.lock() = Some(fetch);
+    }
+
+    fn fetch_images_with(&mut self, fetch: ImageFetch) {
+        *self.loads.images.lock() = Some(fetch);
     }
 
     fn terminator(&self) -> ScriptTerminator {
@@ -1083,6 +1224,133 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn images_leave_threads_free_for_a_script_and_wait_behind_it() {
+        use std::sync::atomic::AtomicBool;
+
+        let go = Arc::new(AtomicBool::new(false));
+        let at_once = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let loads = Arc::new(Loads::default());
+        *loads.images.lock() = Some({
+            let (go, at_once, most) = (Arc::clone(&go), Arc::clone(&at_once), Arc::clone(&most));
+            Arc::new(move |_: &str, _: &str| {
+                let now = at_once.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at_once.fetch_sub(1, Ordering::SeqCst);
+                Some((1, 1))
+            })
+        });
+        *loads.fetch.lock() = Some(Arc::new(|url: &str| Some(url.to_owned())));
+
+        let images = 3 * FETCHES_AT_ONCE;
+        for n in 0..images {
+            assert!(loads.start_image(
+                NodeId::from(n),
+                1,
+                Some(format!("https://example.org/{n}.png")),
+                String::new()
+            ));
+        }
+        let start = std::time::Instant::now();
+        while most.load(Ordering::SeqCst) < IMAGES_AT_ONCE {
+            assert!(start.elapsed() < Duration::from_secs(5), "the fetches did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // a script inserted now does not wait for the images
+        loads.start(NodeId::from(images), Some("https://example.org/x.js".to_owned()));
+        while loads.came.lock().is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the script waited for the images"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(loads.came.lock().front(), Some(Came::Script(..))));
+        assert_eq!(most.load(Ordering::SeqCst), IMAGES_AT_ONCE);
+
+        go.store(true, Ordering::SeqCst);
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the fetches did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(loads.came.lock().len(), images + 1, "every image came");
+        assert_eq!(most.load(Ordering::SeqCst), IMAGES_AT_ONCE);
+    }
+
+    #[test]
+    fn a_waiting_image_job_gives_way_to_a_newer_one_of_its_img() {
+        use std::sync::atomic::AtomicBool;
+
+        let go = Arc::new(AtomicBool::new(false));
+        let loads = Arc::new(Loads::default());
+        *loads.images.lock() = Some({
+            let go = Arc::clone(&go);
+            Arc::new(move |_: &str, _: &str| {
+                while !go.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Some((1, 1))
+            })
+        });
+        // fills the image threads
+        for n in 0..IMAGES_AT_ONCE {
+            loads.start_image(
+                NodeId::from(n),
+                1,
+                Some(format!("https://example.org/{n}.png")),
+                String::new(),
+            );
+        }
+        let start = std::time::Instant::now();
+        while loads.waiting.lock().image_threads < IMAGES_AT_ONCE {
+            assert!(start.elapsed() < Duration::from_secs(5), "the fetches did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let img = NodeId::from(100usize);
+        for generation in 1..=50 {
+            loads.start_image(
+                img,
+                generation,
+                Some(format!("https://example.org/x{generation}.png")),
+                String::new(),
+            );
+        }
+        {
+            let waiting = loads.waiting.lock();
+            assert_eq!(waiting.images.len(), 1, "only the last request waits");
+            assert_eq!(waiting.threads, IMAGES_AT_ONCE, "no thread was started for nothing");
+        }
+        assert_eq!(loads.pending.load(Ordering::SeqCst), IMAGES_AT_ONCE + 1);
+
+        go.store(true, Ordering::SeqCst);
+        while loads.pending.load(Ordering::SeqCst) > 0 || loads.waiting.lock().threads > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the fetches did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let came = loads.came.lock();
+        assert_eq!(came.len(), IMAGES_AT_ONCE + 1);
+        assert!(came.iter().any(|c| matches!(c, Came::Image(e, 50, _) if *e == img)));
+    }
+
+    #[test]
+    fn without_an_image_fetch_only_an_empty_src_fails() {
+        let loads = Arc::new(Loads::default());
+        assert!(!loads.start_image(
+            NodeId::from(1usize),
+            1,
+            Some("https://example.org/a.png".to_owned()),
+            String::new()
+        ));
+        assert!(loads.came.lock().is_empty());
+        assert_eq!(loads.next(), None);
+        assert!(loads.start_image(NodeId::from(2usize), 2, None, String::new()));
+        assert!(matches!(loads.came.lock().front(), Some(Came::Image(_, 2, None))));
+    }
+
+    #[test]
     fn requests_share_the_fetch_threads_and_wait_in_a_bounded_queue() {
         use std::sync::atomic::AtomicBool;
 
@@ -1231,7 +1499,7 @@ pub(crate) mod tests {
             .iter()
             .map(|came| match came {
                 Came::Request(id, response) => (*id, response.is_some()),
-                Came::Script(..) | Came::Refused => panic!("only requests were made"),
+                Came::Script(..) | Came::Image(..) | Came::Refused => panic!("only requests were made"),
             })
             .collect();
         assert_eq!(
@@ -2819,6 +3087,184 @@ pub(crate) mod tests {
                     None => panic!("the host is waiting for nothing"),
                 }
             }
+        }
+
+        /// Images at example.org: `big.png` is 40x30, `logo.svg` 0x0, anything else cannot be had.
+        fn image_host() -> JsHost<V8> {
+            let mut host = lending_host();
+            host.fetch_images_with(std::sync::Arc::new(|url: &str, _policy: &str| match url {
+                "https://example.org/big.png" => Some((40, 30)),
+                "https://example.org/logo.svg" => Some((0, 0)),
+                _ => None,
+            }));
+            host
+        }
+
+        #[test]
+        fn an_image_the_parser_made_fires_load_or_error_once_the_document_is_parsed() {
+            let mut host = image_host();
+            let mut doc = parse(
+                "<img id=a src=big.png onload=\"seen.push('a load ' + this.complete + ' ' + this.naturalWidth)\">\
+                 <img id=b src=gone.png onerror=\"seen.push('b error ' + this.complete + ' ' + this.naturalWidth)\">\
+                 <img id=h src=big.png style='display: none'><img id=n><img id=e src=''>",
+            );
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 document.getElementById('h').addEventListener('load', (e) => seen.push('h load ' + e.bubbles)); \
+                 document.getElementById('e').addEventListener('error', () => seen.push('e error')); \
+                 document.getElementById('n').addEventListener('load', () => seen.push('n load')); \
+                 document.getElementById('a').complete + ' ' + document.getElementById('n').complete",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            let seen = |host: &mut JsHost<V8>, doc: &mut Doc| {
+                host.execute_with("seen.slice().sort().join()", &origin(), to_change(doc))
+            };
+            run_due(&mut host, &mut doc, |host, doc| {
+                seen(host, doc) == text("a load true 40,b error true 0,e error,h load false")
+            });
+            assert_eq!(
+                host.execute_with(
+                    "const a = document.getElementById('a'); \
+                     [a instanceof HTMLImageElement, a.naturalHeight, a.width, a.currentSrc].join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("true,30,40,https://example.org/big.png")
+            );
+        }
+
+        #[test]
+        fn the_window_load_waits_for_the_images() {
+            let mut host = image_host();
+            let mut doc = parse(
+                "<img id=a src=big.png onload=\"seen.push('img ' + document.readyState)\">\
+                 <img src=gone.png>",
+            );
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 document.addEventListener('DOMContentLoaded', () => seen.push('dcl')); \
+                 window.addEventListener('load', () => { const a = document.getElementById('a'); \
+                   seen.push('load ' + document.readyState + ' ' + a.complete + ' ' + a.naturalWidth); }); true",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with(
+                    "seen.join() + ' ' + document.readyState",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("dcl interactive")
+            );
+            run_due(&mut host, &mut doc, |host, doc| {
+                host.execute_with("seen.join()", &origin(), to_change(doc))
+                    == text("dcl,img interactive,load complete true 40")
+            });
+        }
+
+        /// A promise job of the window load listener that is ended after the last image came
+        /// ends the turn that fired it, as one of any other task does.
+        #[test]
+        fn a_load_job_ended_after_the_images_came_ends_the_turn() {
+            let mut host = image_host();
+            let mut doc = parse("<img src=big.png>");
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "window.addEventListener('load', () => Promise.resolve().then(() => { for (;;) {} })); true",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            let ended = super::ended_by_time(&mut host, |host| {
+                let start = std::time::Instant::now();
+                loop {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "the load never ran"
+                    );
+                    match host.next_timer() {
+                        Some(wait) if wait.is_zero() => {
+                            if let Err(error) = host.run_timers_with(to_change(&mut doc)) {
+                                break Some(error);
+                            }
+                        }
+                        Some(wait) => std::thread::sleep(wait),
+                        None => break None,
+                    }
+                }
+            });
+            assert_eq!(ended.map(|error| error.kind), Some(ScriptErrorKind::Terminated));
+        }
+
+        #[test]
+        fn without_images_the_window_load_comes_at_once() {
+            let mut host = image_host();
+            let mut doc = parse(PAGE);
+            host.execute_with(
+                "globalThis.seen = []; window.onload = () => seen.push('load'); true",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            host.document_readiness(DocumentReadiness::Complete, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with(
+                    "seen.join() + ' ' + document.readyState",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("load complete")
+            );
+        }
+
+        #[test]
+        fn an_image_a_script_makes_fires_once_for_its_last_src() {
+            let mut host = image_host();
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/page".parse().ok();
+
+            host.execute_with(
+                "globalThis.seen = []; \
+                 const i = new Image(5); i.onload = () => seen.push('i load ' + i.naturalWidth + ' ' + i.width); \
+                 i.onerror = () => seen.push('i error'); i.src = 'gone.png'; i.src = 'big.png'; \
+                 const j = document.createElement('img'); j.addEventListener('error', () => seen.push('j error')); \
+                 j.setAttribute('src', 'nope.png'); \
+                 document.body.innerHTML = '<img src=logo.svg onload=\"seen.push(`svg load`)\">'; \
+                 globalThis.decoded = []; \
+                 i.decode().then(() => decoded.push('i'), () => decoded.push('i rejected')); \
+                 j.decode().then(() => decoded.push('j'), (e) => decoded.push('j ' + e.name)); \
+                 const v = new Image(); v.src = 'logo.svg'; v.decode().then(() => decoded.push('svg')); \
+                 const w = new Image(); w.src = 'big.png'; \
+                 w.decode().then(() => decoded.push('w'), (e) => decoded.push('w ' + e.name)); w.src = 'big.png?2'; \
+                 i.complete",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let seen = |host: &mut JsHost<V8>, doc: &mut Doc| {
+                host.execute_with(
+                    "seen.slice().sort().join() + ';' + decoded.slice().sort().join()",
+                    &origin(),
+                    to_change(doc),
+                )
+            };
+            run_due(&mut host, &mut doc, |host, doc| {
+                seen(host, doc) == text("i load 40 5,j error,svg load;i,j EncodingError,svg,w EncodingError")
+            });
         }
 
         #[test]

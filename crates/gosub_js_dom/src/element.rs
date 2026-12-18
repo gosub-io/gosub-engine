@@ -147,7 +147,8 @@ impl Element {
         value: DomString,
     ) -> JsResult<()> {
         change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))?;
-        crate::event::handler_attribute_set::<R>(s, this.id(), &qualified_name)
+        crate::event::handler_attribute_set::<R>(s, this.id(), &qualified_name)?;
+        crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)
     }
 
     #[operation]
@@ -156,7 +157,8 @@ impl Element {
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
     ) -> JsResult<()> {
-        write::<R, _>(s, |doc| doc.remove_attribute(this.id(), &qualified_name))
+        write::<R, _>(s, |doc| doc.remove_attribute(this.id(), &qualified_name))?;
+        crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)
     }
 
     #[operation]
@@ -166,7 +168,9 @@ impl Element {
         qualified_name: DomString,
         #[optional] force: Option<bool>,
     ) -> JsResult<bool> {
-        change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &qualified_name, force))
+        let present = change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &qualified_name, force))?;
+        crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)?;
+        Ok(present)
     }
 
     #[attribute(readonly)]
@@ -319,11 +323,13 @@ impl Element {
         value: Option<DomString>,
     ) -> JsResult<()> {
         let markup = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-        write::<R, _>(s, |doc| {
+        let nodes = write::<R, _>(s, |doc| {
             let nodes = doc.parse_fragment(Some(this.id()), &markup);
             let target = doc.template_contents(this.id()).unwrap_or(this.id());
             doc.replace_all(target, &nodes);
-        })
+            nodes
+        })?;
+        crate::image::request_in::<R>(s, &nodes)
     }
 
     /// The serialization of the element itself (HTML 8.5).
@@ -357,12 +363,14 @@ impl Element {
             NodeType::ElementNode => Some(parent),
             _ => None,
         };
-        change::<R, _>(s, |doc| {
-            for node in doc.parse_fragment(context, &markup) {
+        let nodes = change::<R, _>(s, |doc| {
+            let nodes = doc.parse_fragment(context, &markup);
+            for &node in &nodes {
                 doc.pre_insert(node, parent, Some(id))?;
             }
-            doc.pre_remove(id, parent).map(|_| ())
-        })
+            doc.pre_remove(id, parent).map(|_| nodes)
+        })?;
+        crate::image::request_in::<R>(s, &nodes)
     }
 
     /// Parses `text` and inserts the nodes before the element, as its first or last children,
@@ -416,12 +424,13 @@ impl Element {
                 "beforeend" => (Some(id), None),
                 _ => (doc.parent(id), doc.next_sibling(id)),
             };
-            let Some(parent) = parent else { return Ok(()) };
-            for node in nodes {
+            let Some(parent) = parent else { return Ok(Vec::new()) };
+            for &node in &nodes {
                 doc.pre_insert(node, parent, before)?;
             }
-            Ok(())
+            Ok(nodes)
         })
+        .and_then(|nodes| crate::image::request_in::<R>(s, &nodes))
     }
 
     /// Inserts `element` before this element, as its first or last child, or after it (DOM
