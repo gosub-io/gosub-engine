@@ -10494,7 +10494,7 @@ mod tests {
         image::RgbaImage::new(2, 2)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .expect("encode");
-        let referers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let referers = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let seen = std::sync::Arc::clone(&referers);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10516,7 +10516,7 @@ mod tests {
                         })
                         .unwrap_or("none")
                         .to_owned();
-                    seen.lock().unwrap().push(referer);
+                    seen.lock().push(referer);
                     ("image/png", png.clone())
                 } else {
                     (
@@ -10562,7 +10562,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(came, serde_json::json!(true));
-        let referers = referers.lock().unwrap().clone();
+        let referers = referers.lock().clone();
         assert!(!referers.is_empty());
         assert!(referers.iter().all(|referer| referer == "none"), "{referers:?}");
 
