@@ -1094,3 +1094,18 @@ fn a_required_select_misses_a_value_only_on_its_placeholder() {
         ],
     );
 }
+
+#[test]
+fn a_reset_from_a_reset_listener_does_nothing() {
+    check(
+        "<body><form id=f><input id=t value=start></form></body>",
+        &[
+            "const f = document.getElementById('f'); globalThis.resets = 0; \
+             f.addEventListener('reset', () => { resets++; f.reset(); }); \
+             document.getElementById('t').value = 'typed'; f.reset(); \
+             resets === 1 && document.getElementById('t').value === 'start'",
+            // unlocked again after
+            "f.reset(); resets === 2",
+        ],
+    );
+}

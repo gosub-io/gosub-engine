@@ -105,6 +105,10 @@ pub struct DomData<R: Runtime> {
     /// "force async" flag.
     #[trace(skip)]
     pub(crate) forced_async: RefCell<HashSet<NodeId>>,
+    /// The forms whose `reset` event is being fired: a `reset()` from one of its listeners
+    /// does nothing (HTML 4.10.21.4, "locked for reset").
+    #[trace(skip)]
+    pub(crate) resetting: RefCell<HashSet<NodeId>>,
     /// Starts the fetch of an inserted script element's `src`; see [`crate::script`].
     #[trace(skip)]
     pub(crate) script_loader: RefCell<Option<Rc<crate::script::Loader>>>,
@@ -139,6 +143,7 @@ impl<R: Runtime> DomData<R> {
             readiness: Cell::new(DocumentReadiness::Loading),
             unstarted_scripts: RefCell::default(),
             forced_async: RefCell::default(),
+            resetting: RefCell::default(),
             script_loader: RefCell::default(),
             running_scripts: RefCell::new(Vec::new()),
         }

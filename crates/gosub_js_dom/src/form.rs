@@ -17,7 +17,7 @@ use crate::element::HTMLElement;
 use crate::event::{fire_cancelable, FireAt};
 use crate::html_collection::HTMLCollectionData;
 use crate::node::NodeData;
-use crate::realm::{self, change, change_interaction, read, settle, write};
+use crate::realm::{self, change, change_interaction, dom, read, settle, write};
 use crate::tree::DomTree;
 use crate::window::shim;
 
@@ -90,7 +90,12 @@ impl HTMLFormElement {
     #[operation]
     fn reset<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         let form = this.id();
-        if !fire_cancelable::<R>(s, FireAt::Node(form), "reset", true)? {
+        if !dom::<R>(s)?.resetting.borrow_mut().insert(form) {
+            return Ok(());
+        }
+        let fired = fire_cancelable::<R>(s, FireAt::Node(form), "reset", true);
+        dom::<R>(s)?.resetting.borrow_mut().remove(&form);
+        if !fired? {
             return Ok(());
         }
         let controls = read::<R, _>(s, |doc| controls(doc, form))?;
