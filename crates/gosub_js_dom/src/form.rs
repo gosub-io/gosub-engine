@@ -489,7 +489,9 @@ const FORMS: &str = r#"(function (window) {
                 if (stepAttr === null || stepAttr.toLowerCase() !== 'any') {
                     const step = number(stepAttr || '');
                     const size = step > 0 ? step : 1;
-                    const base = !isNaN(low) ? low : 0;
+                    // the step base: min, else the value attribute, else 0
+                    const written = number(attr(element, 'value') || '');
+                    const base = !isNaN(low) ? low : !isNaN(written) ? written : 0;
                     const steps = (n - base) / size;
                     if (Math.abs(steps - Math.round(steps)) > 1e-9) { result.stepMismatch = true; }
                 }

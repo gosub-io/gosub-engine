@@ -1054,3 +1054,18 @@ fn a_required_radio_looks_only_at_its_own_group() {
         ],
     );
 }
+
+#[test]
+fn a_number_steps_from_min_else_its_value_attribute() {
+    check(
+        "<body><input id=v type=number value=0.5><input id=m type=number min=0.25 value=0.5>\
+         <input id=z type=number></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('v').validity.valid && ($('v').value = '2.5', $('v').validity.valid) && \
+             ($('v').value = '2', $('v').validity.stepMismatch)",
+            "$('m').validity.stepMismatch && ($('m').value = '1.25', $('m').validity.valid)",
+            "$('z').value = '3'; $('z').validity.valid && ($('z').value = '0.5', $('z').validity.stepMismatch)",
+        ],
+    );
+}
