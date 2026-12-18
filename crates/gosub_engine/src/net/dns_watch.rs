@@ -14,6 +14,7 @@
 use notify::{EventKind, EventKindMask, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The watch over the files of the current DNS configuration.
@@ -21,6 +22,9 @@ use std::sync::Arc;
 pub(crate) struct DnsWatch {
     plan: Plan,
     watcher: Option<notify::RecommendedWatcher>,
+    /// A watched directory was removed or made. One removed and made again before the next
+    /// update leaves the plan as it was, but its watch went with the old one.
+    stale: Arc<AtomicBool>,
 }
 
 /// The most links followed from one file: past it the chain is a loop or not worth following.
@@ -94,23 +98,32 @@ impl DnsWatch {
     /// again to catch a change in between.
     pub(crate) fn update(&mut self, files: &[PathBuf], changed: impl Fn() + Send + Sync + 'static) -> bool {
         let plan = Plan::of(files);
-        if plan == self.plan {
+        if plan == self.plan && !self.stale.swap(false, Ordering::AcqRel) {
             return false;
         }
         self.watcher = None;
         if !plan.dirs.is_empty() {
-            self.watcher = start(&plan, changed);
+            self.watcher = start(&plan, changed, Arc::clone(&self.stale));
         }
         self.plan = plan;
         true
     }
 }
 
-fn start(plan: &Plan, changed: impl Fn() + Send + Sync + 'static) -> Option<notify::RecommendedWatcher> {
-    let paths: Arc<BTreeSet<PathBuf>> = Arc::new(plan.paths.clone());
+fn start(
+    plan: &Plan,
+    changed: impl Fn() + Send + Sync + 'static,
+    stale: Arc<AtomicBool>,
+) -> Option<notify::RecommendedWatcher> {
+    let (paths, dirs) = (plan.paths.clone(), plan.dirs.clone());
     let handler = move |event: notify::Result<notify::Event>| match event {
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
-        Ok(event) if event.paths.iter().any(|path| paths.contains(path)) => changed(),
+        Ok(event) if event.paths.iter().any(|path| paths.contains(path)) => {
+            if event.paths.iter().any(|path| dirs.contains(path)) {
+                stale.store(true, Ordering::Release);
+            }
+            changed();
+        }
         Ok(_) => {}
         Err(e) => log::debug!("dns: watching the system files: {e}"),
     };
@@ -287,6 +300,42 @@ mod tests {
         assert!(
             heard(&again, Duration::from_secs(5)),
             "the file in the new directory was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A target directory removed and made again before the watch is set again, as within
+    /// the I/O thread's wait after a change: the next update still sets it again, and a change
+    /// in the new directory is seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_remade_before_the_next_update_is_watched_again() {
+        let dir = dir("quick");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("run/stub-resolv.conf", &link).unwrap();
+        let (mut watch, rx) = watch(std::slice::from_ref(&link));
+
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.2\n").unwrap();
+        assert!(heard(&rx, Duration::from_secs(5)), "the removal was not seen");
+        while heard(&rx, Duration::from_millis(200)) {}
+
+        let (tx, again) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        assert!(
+            watch.update(std::slice::from_ref(&link), move || {
+                let _ = tx.lock().send(());
+            }),
+            "a directory made again kept its dead watch"
+        );
+        std::fs::write(run.join("stub-resolv.conf"), "nameserver 192.0.2.3\n").unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "a change in the new directory was not seen"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
