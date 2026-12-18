@@ -1024,3 +1024,18 @@ fn a_file_input_has_an_empty_file_list_and_a_text_input_a_selection_range() {
         ],
     );
 }
+
+#[test]
+fn an_option_keeps_the_selectedness_it_was_made_with() {
+    check(
+        "<body><select id=s><option>a</option></select></body>",
+        &[
+            "new Option('x', 'x', false, true).selected && !new Option('x', 'x', true, false).selected && \
+             new Option('x', 'x', true).selected && !new Option('x').selected",
+            "const o = new Option('y'); o.selected = true; o.selected && (o.selected = false, !o.selected)",
+            // appended, it is its select's selected option
+            "const s = document.getElementById('s'); s.appendChild(new Option('b', 'b', false, true)); \
+             s.appendChild(new Option('c', 'c')); s.value === 'b' && s.selectedIndex === 1",
+        ],
+    );
+}

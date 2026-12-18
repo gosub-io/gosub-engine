@@ -110,12 +110,15 @@ pub struct HTMLOptionElement;
 #[interface(name = "HTMLOptionElement", extends = HTMLElement)]
 impl HTMLOptionElement {
     /// Whether the option is its select's selected one: the one the user or a script picked,
-    /// else the one the markup selects. One without a select is selected by its `selected`
-    /// attribute.
+    /// else the one the markup selects. One without a select keeps its own selectedness, by
+    /// default its `selected` attribute.
     #[attribute]
     fn selected<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
         let option = this.id();
         let Some(select) = read::<R, _>(s, |doc| select_of(doc, option))? else {
+            if let Some(own) = own_selectedness::<R>(s, option)? {
+                return Ok(own);
+            }
             return read::<R, _>(s, |doc| {
                 doc.get_attribute(option, &DomString::from("selected")).is_some()
             });
@@ -129,7 +132,7 @@ impl HTMLOptionElement {
     fn set_selected<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
         let option = this.id();
         let Some(select) = read::<R, _>(s, |doc| select_of(doc, option))? else {
-            return Ok(());
+            return change_interaction::<R, _>(s, |state| state.set_checked(option, Some(value)));
         };
         if value {
             change_interaction::<R, _>(s, |state| state.set_selected(select, Some(option)))
@@ -269,6 +272,49 @@ pub(crate) fn selected_option<'s, R: Runtime>(s: &mut R::Scope<'s>, select: Node
             .filter(|&option| doc.has_node(option) && select_of(doc, option) == Some(select))
             .or_else(|| doc.selected_option(select))
     })
+}
+
+/// After an insertion of `moved`: an option a script selected while it had no select, now in
+/// one, is that select's selected option (`new Option(text, value, false, true)` appended).
+/// The option's own selectedness is dropped either way: in a select it is the select's.
+pub(crate) fn options_inserted<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -> JsResult<()> {
+    let owned = change_interaction::<R, _>(s, |state| !state.checked.is_empty())?;
+    if !owned {
+        return Ok(());
+    }
+    let found = read::<R, _>(s, |doc| {
+        let mut found = Vec::new();
+        for &node in moved {
+            let candidates = if doc.is_html_named(node, "optgroup") {
+                doc.children(node).to_vec()
+            } else {
+                vec![node]
+            };
+            for option in candidates {
+                if doc.is_html_named(option, "option") {
+                    if let Some(select) = select_of(doc, option) {
+                        found.push((select, option));
+                    }
+                }
+            }
+        }
+        found
+    })?;
+    change_interaction::<R, _>(s, |state| {
+        for (select, option) in found {
+            if let Some(own) = state.checked.remove(&option) {
+                if own {
+                    state.set_selected(select, Some(option));
+                }
+            }
+        }
+    })
+}
+
+/// The selectedness a script gave `option` while it had no select. Kept in the checkedness
+/// map, which no option is otherwise in.
+fn own_selectedness<'s, R: Runtime>(s: &mut R::Scope<'s>, option: NodeId) -> JsResult<Option<bool>> {
+    change_interaction::<R, _>(s, |state| state.checked.get(&option).copied())
 }
 
 /// An option's text: its descendants' text, white space stripped and collapsed.
@@ -574,7 +620,8 @@ const FORMS: &str = r#"(function (window) {
         if (text !== undefined && String(text) !== '') { call(appendChild, option, call(createTextNode, document, String(text))); }
         if (value !== undefined) { call(setAttribute, option, 'value', String(value)); }
         if (defaultSelected) { call(setAttribute, option, 'selected', ''); }
-        if (selected) { call(optionSelected, option, true); }
+        // its selectedness is the fourth argument, else what `selected` says
+        if (selected !== undefined) { call(optionSelected, option, !!selected); }
         return option;
     };
     Object.defineProperty(Option, 'prototype', { value: Option_, writable: false });
