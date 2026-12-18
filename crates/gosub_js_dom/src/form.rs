@@ -389,6 +389,17 @@ const FORMS: &str = r#"(function (window) {
         return kind;
     }
     function attr(element, name) { return call(getAttribute, element, name); }
+    // the form owner: the form its `form` attribute names, else its nearest form ancestor
+    function ownerOf(element) {
+        if (has(element, 'form')) {
+            const named = document.getElementById(attr(element, 'form'));
+            return named !== null && Form.isPrototypeOf(named) ? named : null;
+        }
+        for (let node = call(parentNode, element); node !== null; node = call(parentNode, node)) {
+            if (node.nodeType === 1 && call(localNameOf, node) === 'form') { return node; }
+        }
+        return null;
+    }
     function has(element, name) { return call(hasAttribute, element, name); }
     function disabled(element) {
         if (has(element, 'disabled')) { return true; }
@@ -438,9 +449,12 @@ const FORMS: &str = r#"(function (window) {
                 const name = attr(element, 'name');
                 let checked = call(inputChecked, element);
                 if (!checked && name) {
+                    // its radio button group: the same name and the same form owner
+                    const owner = ownerOf(element);
                     const all = document.getElementsByName(name);
                     for (let i = 0; i < all.length; i++) {
-                        if (kindOf(all[i]) === 'input' && call(inputType, all[i]) === 'radio' && call(inputChecked, all[i])) { checked = true; }
+                        if (kindOf(all[i]) === 'input' && call(inputType, all[i]) === 'radio' &&
+                            ownerOf(all[i]) === owner && call(inputChecked, all[i])) { checked = true; }
                     }
                 }
                 result.valueMissing = !checked;

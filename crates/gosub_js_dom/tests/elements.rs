@@ -1039,3 +1039,18 @@ fn an_option_keeps_the_selectedness_it_was_made_with() {
         ],
     );
 }
+
+#[test]
+fn a_required_radio_looks_only_at_its_own_group() {
+    check(
+        "<body><form id=a><input id=ra type=radio name=r required></form>\
+         <form id=b><input type=radio name=r checked></form><input id=out type=radio name=r required>\
+         <input type=radio name=r form=a></body>",
+        &[
+            "const $ = id => document.getElementById(id); \
+             $('ra').validity.valueMissing && !$('a').checkValidity() && $('out').validity.valueMissing",
+            // a radio of form a outside it, by its form attribute
+            "document.querySelector('[form=a]').checked = true; $('ra').validity.valid && $('out').validity.valueMissing",
+        ],
+    );
+}
