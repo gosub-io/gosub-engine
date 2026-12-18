@@ -514,6 +514,140 @@ impl HTMLElement {
         change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &name, Some(value)).map(|_| ()))
     }
 
+    /// Reflects the `title` attribute.
+    #[attribute]
+    fn title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        attribute_or_empty::<R>(s, this, "title")
+    }
+
+    fn set_title<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set::<R>(s, this, "title", value)
+    }
+
+    /// Reflects the `lang` attribute.
+    #[attribute]
+    fn lang<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<DomString> {
+        attribute_or_empty::<R>(s, this, "lang")
+    }
+
+    fn set_lang<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set::<R>(s, this, "lang", value)
+    }
+
+    /// Reflects the `dir` attribute, limited to known values: `ltr`, `rtl` or `auto` in lower
+    /// case, else `""`.
+    #[attribute]
+    fn dir<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        let dir = attribute_or_empty::<R>(s, this, "dir")?
+            .to_ascii_lowercase()
+            .to_string_lossy()
+            .into_owned();
+        Ok(match dir.as_str() {
+            "ltr" | "rtl" | "auto" => dir,
+            _ => String::new(),
+        })
+    }
+
+    fn set_dir<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: DomString) -> JsResult<()> {
+        set::<R>(s, this, "dir", value)
+    }
+
+    /// The `tabindex` attribute as an integer (HTML 6.6.3), or when it has none that parses,
+    /// 0 for an element that can have focus by default and -1 for the rest.
+    #[attribute]
+    fn tab_index<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<i32> {
+        read::<R, _>(s, |doc| {
+            let id = this.id();
+            let written = doc
+                .get_attribute(id, &DomString::from("tabindex"))
+                .and_then(|value| parse_integer(&value.to_string_lossy()));
+            written.unwrap_or_else(|| if focusable_by_default(doc, id) { 0 } else { -1 })
+        })
+    }
+
+    fn set_tab_index<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: i32) -> JsResult<()> {
+        set::<R>(s, this, "tabindex", DomString::from(value.to_string()))
+    }
+
+    /// The `contenteditable` attribute's state (HTML 6.8.1): `true`, `false`,
+    /// `plaintext-only`, or `inherit` for a missing or unknown value.
+    #[attribute]
+    fn content_editable<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<String> {
+        read::<R, _>(s, |doc| editable_state(doc, this.id()).unwrap_or("inherit").to_owned())
+    }
+
+    /// `inherit` removes the attribute, the other states set it; anything else is a
+    /// `SyntaxError`. Case is ignored.
+    fn set_content_editable<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        value: DomString,
+    ) -> JsResult<()> {
+        let value = value.to_ascii_lowercase().to_string_lossy().into_owned();
+        let name = DomString::from("contenteditable");
+        match value.as_str() {
+            "inherit" => change::<R, _>(s, |doc| {
+                doc.remove_attribute(this.id(), &name);
+                Ok(())
+            }),
+            "true" | "false" | "plaintext-only" => set::<R>(s, this, "contenteditable", DomString::from(value)),
+            _ => Err(dom_exception::throw::<R>(
+                s,
+                ErrorName::SyntaxError,
+                "contentEditable is true, false, plaintext-only or inherit",
+            )),
+        }
+    }
+
+    /// Whether the element is editable: the nearest `contenteditable` state on it or an
+    /// ancestor is `true` or `plaintext-only`. `designMode` is not looked at.
+    #[attribute(readonly)]
+    fn is_content_editable<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        read::<R, _>(s, |doc| {
+            let mut current = Some(this.id());
+            while let Some(id) = current {
+                if doc.is_html_element(id) {
+                    match editable_state(doc, id) {
+                        Some("false") => return false,
+                        Some(_) => return true,
+                        None => {}
+                    }
+                }
+                current = doc.parent(id);
+            }
+            false
+        })
+    }
+
+    /// The `draggable` attribute: `true` and `false` as written, otherwise true for an image
+    /// and a link with an `href` (HTML 6.11.6).
+    #[attribute]
+    fn draggable<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<bool> {
+        read::<R, _>(s, |doc| {
+            let id = this.id();
+            let written = doc
+                .get_attribute(id, &DomString::from("draggable"))
+                .map(|value| value.to_ascii_lowercase().to_string_lossy().into_owned());
+            match written.as_deref() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => {
+                    doc.is_html_named(id, "img")
+                        || (doc.is_html_named(id, "a") && doc.get_attribute(id, &DomString::from("href")).is_some())
+                }
+            }
+        })
+    }
+
+    fn set_draggable<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>, value: bool) -> JsResult<()> {
+        set::<R>(
+            s,
+            this,
+            "draggable",
+            DomString::from(if value { "true" } else { "false" }),
+        )
+    }
+
     /// HTML 6.4.4, `click()`: a `click` that is not trusted, unless one of this element's is
     /// running or it is a disabled form control; what it activates is
     /// [`crate::activation`]'s.
@@ -536,6 +670,51 @@ impl HTMLElement {
     #[operation]
     fn blur<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<()> {
         crate::focus::blur::<R>(s, this.id())
+    }
+}
+
+/// HTML 2.3.4.1, "rules for parsing integers": leading white space, a sign, then digits; the
+/// rest is ignored. `None` for no digits or a value out of range.
+fn parse_integer(value: &str) -> Option<i32> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, rest) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let number: i64 = rest[..digits].parse().ok()?;
+    i32::try_from(if negative { -number } else { number }).ok()
+}
+
+/// Whether `tabIndex` defaults to 0 for `id` (HTML 6.6.3): `a`, `area`, `button`, `frame`,
+/// `iframe`, `input`, `object`, `select`, `textarea`, and the summary of a `details`.
+fn focusable_by_default(doc: &dyn DomTree, id: NodeId) -> bool {
+    match doc.is_html_element(id).then(|| doc.local_name(id)).flatten() {
+        Some("a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea") => true,
+        Some("summary") => doc.parent(id).is_some_and(|details| {
+            doc.is_html_named(details, "details")
+                && doc
+                    .children(details)
+                    .iter()
+                    .find(|&&child| doc.is_html_named(child, "summary"))
+                    == Some(&id)
+        }),
+        _ => false,
+    }
+}
+
+/// The state of `id`'s `contenteditable` attribute, `None` for none or an unknown value.
+fn editable_state(doc: &dyn DomTree, id: NodeId) -> Option<&'static str> {
+    let value = doc.get_attribute(id, &DomString::from("contenteditable"))?;
+    match value.to_ascii_lowercase().to_string_lossy().into_owned().as_str() {
+        "" | "true" => Some("true"),
+        "false" => Some("false"),
+        "plaintext-only" => Some("plaintext-only"),
+        _ => None,
     }
 }
 
