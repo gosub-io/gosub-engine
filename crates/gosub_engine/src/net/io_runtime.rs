@@ -965,6 +965,27 @@ pub(crate) async fn submit_to_io(
 /// a file is often written in more than one go.
 const DNS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// One command for a burst of settings changes, until the loop takes it.
+#[derive(Default)]
+struct OneQueued(parking_lot::Mutex<bool>);
+
+impl OneQueued {
+    /// Calls `send` unless a command is queued already. Under the lock: a caller that finds
+    /// one queued returns only once it was sent, so a request it makes next queues behind it.
+    fn send(&self, send: impl FnOnce()) {
+        let mut queued = self.0.lock();
+        if !*queued {
+            *queued = true;
+            send();
+        }
+    }
+
+    /// The command was taken: the next change sends another.
+    fn taken(&self) {
+        *self.0.lock() = false;
+    }
+}
+
 /// Spawns the IO thread and runs a single fetcher on top. The fetcher config is read from
 /// the settings store per zone, when it first fetches.
 pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
@@ -984,15 +1005,15 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
     // change. A settings page saves several keys in a row: one command for the lot, until the
     // loop takes it. Before the router reads the settings, so a change made while it starts
     // is not lost.
-    let settings_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let settings_pending = Arc::new(OneQueued::default());
     let subscription = engine_ctx.config_store.subscribe("dns.*", {
         let (tx, pending) = (dns_tx.clone(), Arc::clone(&settings_pending));
         move |_, _| {
-            if !pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            pending.send(|| {
                 if let Some(tx) = tx.upgrade() {
                     let _ = tx.send(IoCommand::DnsSettingsChanged);
                 }
-            }
+            })
         }
     });
 
@@ -1341,7 +1362,7 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
                             let _ = reply_tx.send(());
                         }
                         Some(IoCommand::DnsSettingsChanged) => {
-                            settings_pending.store(false, std::sync::atomic::Ordering::Release);
+                            settings_pending.taken();
                             router.reconfigure_dns().await;
                             rewatch(&mut watch, &mut dns_due);
                         }
@@ -1375,6 +1396,47 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    /// A second change made while the first one's command is not queued yet waits for it: a
+    /// request it makes next cannot overtake the command.
+    #[test]
+    fn a_change_waits_for_the_command_queued_for_an_earlier_one() {
+        let queued = Arc::new(OneQueued::default());
+        let (sending, sending_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let queued = Arc::clone(&queued);
+            move || {
+                queued.send(|| {
+                    sending.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            }
+        });
+        sending_rx.recv().unwrap();
+
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn({
+            let queued = Arc::clone(&queued);
+            move || {
+                queued.send(|| panic!("a second command for the same burst"));
+                done.send(()).unwrap();
+            }
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a change returned before the command for it was queued"
+        );
+        release.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        first.join().unwrap();
+        second.join().unwrap();
+
+        queued.taken();
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        queued.send(move || sent.send(()).unwrap());
+        assert!(sent_rx.try_recv().is_ok(), "no command after the last one was taken");
+    }
 
     /// A tab with its cache disabled never reads the cache, whatever its request asked for,
     /// and a request that may not touch the cache at all keeps that.
