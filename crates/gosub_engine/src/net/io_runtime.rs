@@ -284,11 +284,24 @@ impl IoRouter {
     /// closed. Pooled connections are dropped, so the next request to a host that moved or
     /// was blocked resolves again. Returns whether it changed.
     pub(crate) async fn reconfigure_dns(&self) -> bool {
-        let config = crate::net::fetcher::dns_config_from(&self.engine_ctx.config_store, &self.system_files);
-        if *self.dns_config.lock() == config {
+        let (ctx, files, current) = (
+            Arc::clone(&self.engine_ctx),
+            self.system_files.clone(),
+            self.dns_config.lock().clone(),
+        );
+        // Off the runtime: the files run to megabytes, and the requests in flight go on.
+        let built = tokio::task::spawn_blocking(move || {
+            let config = crate::net::fetcher::dns_config_from(&ctx.config_store, &files);
+            (config != current).then(|| {
+                let resolver = gosub_dns::build(&config);
+                (config, resolver)
+            })
+        })
+        .await;
+        let Ok(Some((config, resolver))) = built else {
             return false;
-        }
-        self.dns.replace(gosub_dns::build(&config));
+        };
+        self.dns.replace(resolver);
         for zone in self.zones.iter() {
             zone.fetchers.reset_connections();
         }
@@ -2121,6 +2134,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.as_deref(), Ok("second"));
         io.shutdown().await;
+    }
+
+    /// Reading the files again does not hold up the runtime: a hosts file that is slow to read
+    /// (a pipe here) leaves the other tasks running meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn reading_the_dns_files_again_leaves_the_runtime_running() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: dir.join("resolv.conf"),
+            hosts: dir.join("hosts"),
+        };
+        std::fs::write(&files.hosts, "127.0.0.1 a.test\n").unwrap();
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient(
+                "dns.mode",
+                gosub_config::settings::Setting::String("nameservers".into()),
+            )
+            .unwrap();
+        ctx.config_store
+            .set_transient("dns.remote.nameservers", table("127.0.0.1:9"))
+            .unwrap();
+        let router = IoRouter::with_system_files(ctx, files.clone());
+
+        // A read of the hosts file now waits until something is written into it.
+        std::fs::remove_file(&files.hosts).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&files.hosts).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo failed");
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let writer = std::thread::spawn({
+            let (ticks, hosts) = (Arc::clone(&ticks), files.hosts.clone());
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let seen = ticks.load(std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(hosts, "::1 a.test\n").unwrap();
+                seen
+            }
+        });
+        assert!(router.reconfigure_dns().await, "the new hosts file was not taken");
+        let seen = writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(seen > 0, "nothing else ran while the files were read");
     }
 
     /// `/etc/resolv.conf` replaced, as systemd-resolved and NetworkManager do, gives a new
