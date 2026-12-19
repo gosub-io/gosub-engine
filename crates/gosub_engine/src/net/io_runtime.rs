@@ -978,6 +978,16 @@ pub(crate) async fn submit_to_io(
 /// a file is often written in more than one go.
 const DNS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// How long until a watch on the system files that could not be set is tried again, and
+/// the files are read again with it.
+const DNS_WATCH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Sets `due` to `at`, unless it is due before that: a change waits from the first event,
+/// and not for a retry further off.
+fn sooner(due: &mut Option<tokio::time::Instant>, at: tokio::time::Instant) {
+    *due = Some(due.map_or(at, |due| due.min(at)));
+}
+
 /// One command for a burst of settings changes, until the loop takes it.
 #[derive(Default)]
 struct OneQueued(parking_lot::Mutex<bool>);
@@ -1042,9 +1052,11 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
         let mut dns_due: Option<tokio::time::Instant> = None;
         // The files were read before the watch was set: read them again once it is, so a
         // change in between is not missed. Also when a symlinked file points elsewhere now.
+        // A watch that could not be set is tried again later, with the files read again.
         let rewatch = |watch: &mut crate::net::dns_watch::DnsWatch, due: &mut Option<tokio::time::Instant>| {
             if watch.update(&router.dns_watched(), files_changed.clone()) {
-                due.get_or_insert_with(|| tokio::time::Instant::now() + DNS_SETTLE);
+                let wait = if watch.failed() { DNS_WATCH_RETRY } else { DNS_SETTLE };
+                sooner(due, tokio::time::Instant::now() + wait);
             }
         };
         rewatch(&mut watch, &mut dns_due);
@@ -1380,7 +1392,7 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
                             rewatch(&mut watch, &mut dns_due);
                         }
                         Some(IoCommand::DnsFilesChanged) => {
-                            dns_due.get_or_insert_with(|| tokio::time::Instant::now() + DNS_SETTLE);
+                            sooner(&mut dns_due, tokio::time::Instant::now() + DNS_SETTLE);
                         }
                         Some(IoCommand::ClearDnsCache { reply_tx }) => {
                             router.clear_dns_cache().await;
@@ -1409,6 +1421,21 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    /// A file change while a retry of the watch is due later is read after the settle, not
+    /// at the retry; a second change does not push the read further out.
+    #[test]
+    fn a_change_is_read_before_a_later_retry() {
+        let now = tokio::time::Instant::now();
+        let mut due = Some(now + DNS_WATCH_RETRY);
+        sooner(&mut due, now + DNS_SETTLE);
+        assert_eq!(due, Some(now + DNS_SETTLE));
+        sooner(&mut due, now + DNS_SETTLE * 2);
+        assert_eq!(due, Some(now + DNS_SETTLE));
+        let mut none = None;
+        sooner(&mut none, now + DNS_SETTLE);
+        assert_eq!(none, Some(now + DNS_SETTLE));
+    }
 
     /// A second change made while the first one's command is not queued yet waits for it: a
     /// request it makes next cannot overtake the command.

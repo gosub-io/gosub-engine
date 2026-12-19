@@ -25,6 +25,8 @@ pub(crate) struct DnsWatch {
     /// A watched directory was removed or made. One removed and made again before the next
     /// update leaves the plan as it was, but its watch went with the old one.
     stale: Arc<AtomicBool>,
+    /// A watch could not be set, for lack of inotify watches or the like.
+    failed: bool,
 }
 
 /// The most links followed from one file: past it the chain is a loop or not worth following.
@@ -121,15 +123,22 @@ impl DnsWatch {
     pub(crate) fn update(&mut self, files: &[PathBuf], changed: impl Fn() + Send + Sync + 'static) -> bool {
         let plan = Plan::of(files);
         let stale = self.stale.swap(false, Ordering::AcqRel);
-        if plan == self.plan && !stale {
+        if plan == self.plan && !stale && !self.failed {
             return false;
         }
         self.watcher = None;
+        self.failed = false;
         if !plan.dirs.is_empty() {
-            self.watcher = start(&plan, changed, Arc::clone(&self.stale));
+            (self.watcher, self.failed) = start(&plan, changed, Arc::clone(&self.stale));
         }
-        self.plan = plan;
+        // Not kept when a watch could not be set: the next update tries again.
+        self.plan = if self.failed { Plan::default() } else { plan };
         true
+    }
+
+    /// Whether a watch could not be set at the last update. Update again later to retry.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
     }
 }
 
@@ -137,7 +146,7 @@ fn start(
     plan: &Plan,
     changed: impl Fn() + Send + Sync + 'static,
     stale: Arc<AtomicBool>,
-) -> Option<notify::RecommendedWatcher> {
+) -> (Option<notify::RecommendedWatcher>, bool) {
     let (paths, dirs) = (plan.paths.clone(), plan.dirs.clone());
     let handler = move |event: notify::Result<notify::Event>| match event {
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
@@ -154,20 +163,19 @@ fn start(
     let mut watcher = match notify::RecommendedWatcher::new(handler, config) {
         Ok(watcher) => watcher,
         Err(e) => {
-            log::warn!("dns: cannot watch the system files, a change to them needs a restart: {e}");
-            return None;
+            log::warn!("dns: cannot watch the system files, trying again later: {e}");
+            return (None, true);
         }
     };
     // One that is not there now is watched through an ancestor, which says when it comes.
+    let mut failed = false;
     for dir in &plan.present {
         if let Err(e) = watcher.watch(Path::new(dir), RecursiveMode::NonRecursive) {
-            log::warn!(
-                "dns: cannot watch {}, a change in it needs a restart: {e}",
-                dir.display()
-            );
+            log::warn!("dns: cannot watch {}, trying again later: {e}", dir.display());
+            failed = true;
         }
     }
-    Some(watcher)
+    (Some(watcher), failed)
 }
 
 #[cfg(test)]
@@ -456,6 +464,76 @@ mod tests {
             !watch.update(std::slice::from_ref(&link), || {}),
             "the removal set the watch again twice"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory that cannot be watched now (no read permission here; out of inotify
+    /// watches in practice) is tried again at the next update, and watched once it can be.
+    #[cfg(unix)]
+    #[test]
+    fn a_watch_that_could_not_be_set_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("denied");
+        let etc = dir.join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        let hosts = etc.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 a.test\n").unwrap();
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&etc).is_ok() {
+            // Root reads it anyway: nothing fails to watch.
+            std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (mut watch, _rx) = watch(std::slice::from_ref(&hosts));
+        assert!(watch.failed(), "a directory without read permission was watched");
+
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, again) = mpsc::channel();
+        let tx = parking_lot::Mutex::new(tx);
+        assert!(
+            watch.update(std::slice::from_ref(&hosts), move || {
+                let _ = tx.lock().send(());
+            }),
+            "the watch was not tried again"
+        );
+        assert!(!watch.failed());
+        std::fs::write(&hosts, "127.0.0.1 b.test\n").unwrap();
+        assert!(
+            heard(&again, Duration::from_secs(5)),
+            "a change after the retry was not seen"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One directory watched and another not: with no files left to watch, the watch that was
+    /// set goes too.
+    #[cfg(unix)]
+    #[test]
+    fn a_partly_set_watch_goes_when_nothing_is_left_to_watch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("partly");
+        let (denied, open) = (dir.join("denied"), dir.join("open"));
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&denied).is_ok() {
+            // Root reads it anyway: nothing fails to watch.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let files = [denied.join("hosts"), open.join("resolv.conf")];
+        let (mut watch, rx) = watch(&files);
+        assert!(watch.failed());
+
+        assert!(watch.update(&[], || {}), "the partly set watch was kept");
+        assert!(!watch.failed());
+        std::fs::write(open.join("resolv.conf"), "nameserver 192.0.2.1\n").unwrap();
+        assert!(
+            !heard(&rx, Duration::from_millis(500)),
+            "a file no longer watched was seen"
+        );
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
