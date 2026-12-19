@@ -304,6 +304,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             stream_events_with(stream, Duration::from_millis(100)).await;
         });
+        #[allow(clippy::disallowed_methods)] // a test connecting to the address it bound
         let mut client = TcpStream::connect(addr).await.unwrap();
         let mut head = [0u8; 256];
         let _ = client.read(&mut head).await.unwrap();
@@ -326,6 +327,7 @@ mod tests {
             });
             handle(stream, context).await;
         });
+        #[allow(clippy::disallowed_methods)] // a test connecting to the address it bound
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n")
@@ -363,6 +365,7 @@ mod tests {
                 });
                 handle(stream, context).await;
             });
+            #[allow(clippy::disallowed_methods)] // a test connecting to the address it bound
             let mut client = TcpStream::connect(addr).await.unwrap();
             client
                 .write_all(format!("GET /health HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
@@ -412,6 +415,7 @@ mod tests {
                 });
                 handle(stream, context).await;
             });
+            #[allow(clippy::disallowed_methods)] // a test connecting to the address it bound
             let mut client = TcpStream::connect(addr).await.unwrap();
             let origin_line = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
             let header_line = if with_header {

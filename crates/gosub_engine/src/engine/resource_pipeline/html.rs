@@ -1009,8 +1009,10 @@ mod tests {
                     IoCommand::SetTopLevel { .. }
                     | IoCommand::StartNavigation { .. }
                     | IoCommand::CommitDocument { .. }
-                    | IoCommand::SetCacheDisabled { .. } => { /* not used here */ }
-                    IoCommand::ShutdownZone { reply_tx, .. } => {
+                    | IoCommand::SetCacheDisabled { .. }
+                    | IoCommand::DnsSettingsChanged
+                    | IoCommand::DnsFilesChanged => { /* not used here */ }
+                    IoCommand::ShutdownZone { reply_tx, .. } | IoCommand::ClearDnsCache { reply_tx } => {
                         let _ = reply_tx.send(());
                     }
                     #[cfg(feature = "process-isolation")]

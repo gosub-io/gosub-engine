@@ -54,6 +54,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // the renderer: do the thing that needs the privilege before dropping it.
     {
         use std::net::ToSocketAddrs;
+        #[allow(clippy::disallowed_methods)] // the warm-up: loads the NSS modules before the sandbox, the answer unused
         let _ = "gosub-resolver-warmup.invalid:80".to_socket_addrs();
     }
 
@@ -94,17 +95,18 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // ticket, by tag; what the fetcher's cookie hooks answer with instead.
     let attached: Attached = Arc::new(Mutex::new(HashMap::new()));
 
-    // The broker's `net.*` settings come first: without them the fetchers
-    // would go out with sonar's own user agent and limits, not the engine's.
-    let config = match link_rx.recv::<ToNet>() {
-        Ok(ToNet::Configure(settings)) => settings.fetcher_config(),
+    // The broker's `net.*` and `dns.*` settings come first: without them the fetchers
+    // would go out with sonar's own user agent and limits, not the engine's, and resolve
+    // names the way the broker was told not to.
+    let (config, swappable) = match link_rx.recv::<ToNet>() {
+        Ok(ToNet::Configure(settings)) => configured(&settings),
         Ok(_) => {
             eprintln!("[net] the broker sent a request before the fetcher settings");
             return 1;
         }
         Err(_) => return 0,
     };
-
+    let dns: Arc<dyn gosub_dns::Resolver> = swappable.clone();
     // In-process, `EngineNetContext` turns the fetcher's events into engine
     // events and resolves request references against engine state. This
     // process holds no tab map, no jar, no event bus, so its observer sends
@@ -113,7 +115,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // keep no jar either: they ask the vault, under the request's ticket.
     let build = |reach: AddressSpace| {
         Fetcher::new(
-            crate::net::fetcher::reach_config(&config, reach),
+            crate::net::fetcher::reach_config(&config, reach, &dns),
             Arc::new(NetProcessContext {
                 reach,
                 link_tx: Arc::clone(&link_tx),
@@ -181,6 +183,17 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                     let _ = waiter.send(answer);
                 }
             }
+            // Requests in flight finish on their connection and their resolver; the next
+            // ones resolve again, through the new one.
+            ToNet::Dns(config) => {
+                swappable.replace(gosub_dns::build(&config));
+                for fetcher in [&loopback, &local, &public] {
+                    if let Err(e) = fetcher.reset_connections() {
+                        eprintln!("[net] could not drop the pooled connections: {e}");
+                    }
+                }
+            }
+            ToNet::FlushDns => dns.flush(),
             // On a runtime worker, not here: requests run there, so that is
             // where the confinement has to hold. The main thread proved
             // nothing about them once - it reported Landlock active while
@@ -213,6 +226,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 let tickets = tickets.clone();
                 let attached = attached.clone();
                 let pin_answers = pin_answers.clone();
+                let dns = Arc::clone(&dns);
                 // A scheme the engine speaks itself goes to its own client, not the fetcher.
                 let protocol = fetch
                     .url
@@ -220,7 +234,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                     .and_then(|(scheme, _)| crate::net::protocols::lookup(scheme));
                 let handle = runtime.spawn(async move {
                     let performed = match protocol {
-                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers).await,
+                        Some(protocol) => perform_protocol(protocol, fetch, token, &link_tx, &pin_answers, &dns).await,
                         None => perform(&fetcher, fetch, token, &tickets, &attached, &previews).await,
                     };
                     cancels.lock().remove(&tag);
@@ -668,6 +682,7 @@ async fn perform_protocol(
     cancel: CancellationToken,
     link_tx: &Arc<Mutex<gosub_ipc::EndpointTx>>,
     answers: &PinAnswers,
+    dns: &Arc<dyn gosub_dns::Resolver>,
 ) -> Performed {
     let done = Performed::Done;
     let streaming = fetch.streaming && platform::STREAMING;
@@ -706,7 +721,7 @@ async fn perform_protocol(
     });
     let request = crate::net::protocols::ProtocolRequest {
         url: &url,
-        reach: fetch.reach,
+        policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(dns), fetch.reach),
         pins: protocol
             .pins_certificates()
             .then_some(&pins as &dyn crate::net::protocols::known_hosts::Pins),
@@ -924,6 +939,14 @@ async fn perform_inner(
     }
 }
 
+/// The fetcher configuration and the one resolver of the process: every fetcher and protocol
+/// asks that resolver, each through the policy for its reach. [`ToNet::Dns`] replaces what
+/// it holds.
+fn configured(settings: &crate::net::FetcherSettings) -> (gosub_sonar::FetcherConfig, Arc<gosub_dns::Swappable>) {
+    let dns = gosub_dns::Swappable::new(gosub_dns::build(&settings.dns));
+    (settings.fetcher_config(), Arc::new(dns))
+}
+
 /// A response's headers for the reply to the broker. Once the vault has the
 /// cookies, only what it was given leaves: a value it could not be sent stays,
 /// for the broker's jar to judge.
@@ -942,6 +965,75 @@ fn reply_headers(headers: &http::HeaderMap, vaulted: bool) -> crate::net::proces
 /// sent to the vault and what leaves the reply, so the two cannot disagree.
 pub(crate) fn set_cookie_text(value: &[u8]) -> Option<&str> {
     std::str::from_utf8(value).ok()
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::configured;
+
+    /// The process resolves through what the broker's settings describe, not the system
+    /// resolver regardless: settings it cannot use fail closed here as in the broker.
+    #[tokio::test]
+    async fn the_resolver_is_built_from_the_settings_sent() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doq".into()),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        let settings = crate::net::FetcherSettings::from_config(&cfg);
+
+        let (_, dns) = configured(&settings);
+        let err = gosub_dns::lookup(&*dns, "example.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            gosub_dns::ResolveError::Misconfigured("dns.mode: 'doq' is not a mode this engine has".into())
+        );
+
+        // The default settings give the system resolver, asked here past `lookup`, which
+        // would answer `localhost` itself.
+        let (_, dns) = configured(&crate::net::FetcherSettings::default());
+        let Ok(gosub_dns::Host::Name(name)) = gosub_dns::Host::parse("localhost") else {
+            panic!("localhost is a name");
+        };
+        let answer = gosub_dns::Resolver::resolve(&*dns, &name, gosub_dns::Purpose::Page)
+            .await
+            .unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::System);
+    }
+}
+
+#[cfg(test)]
+mod overrides_tests {
+    use super::configured;
+
+    #[tokio::test]
+    async fn the_overrides_sent_are_answered() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into(), "b.test=".into()]),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        let (_, dns) = configured(&crate::net::FetcherSettings::from_config(&cfg));
+        let answer = gosub_dns::lookup(&*dns, "a.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap();
+        assert_eq!(answer.source, gosub_dns::Source::Override);
+        assert_eq!(answer.addrs, ["127.0.0.1:0".parse().unwrap()]);
+        let blocked = gosub_dns::lookup(&*dns, "b.test", gosub_dns::Purpose::Page)
+            .await
+            .unwrap_err();
+        assert_eq!(blocked, gosub_dns::ResolveError::Blocked);
+    }
 }
 
 #[cfg(test)]

@@ -215,6 +215,13 @@ pub(crate) enum IoCommand {
     /// The network process's pid, when there is one (tools and tests).
     #[cfg(feature = "process-isolation")]
     NetPid { reply_tx: oneshot::Sender<Option<u32>> },
+    /// A `dns.*` setting changed: read the DNS configuration again before the next request.
+    DnsSettingsChanged,
+    /// A system file the DNS configuration read changed: read it again shortly after, as a
+    /// file is often written in more than one go.
+    DnsFilesChanged,
+    /// Drop the resolver's cached answers, here and in the network process; replies when done.
+    ClearDnsCache { reply_tx: oneshot::Sender<()> },
 }
 
 /// Which picker an input opens; the `type` attribute, for the six types the engine does not

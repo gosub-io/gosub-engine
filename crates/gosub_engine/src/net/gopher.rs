@@ -44,7 +44,7 @@ mod stream;
 
 use crate::net::protocols::socket::{self, invalid, Close, Limits, Opened};
 use crate::net::protocols::{BodyStream, Protocol, ProtocolError, ProtocolRequest, ProtocolResponse};
-use crate::net::ssrf::AddressSpace;
+use crate::net::ssrf::ReachPolicy;
 use crate::net::types::NetError;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -95,7 +95,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     if request.needs_search_terms() {
         // The prompt needs no server, but it is placed by where its server is: the form
         // submits from it, and that search may reach only as far as the prompt's space.
-        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, asked.reach).await?;
+        let addrs = socket::resolve(&Gopher, asked.url, &request.host, request.port, asked.policy).await?;
         return Ok(html(render::search_page(asked.url), socket::most_public(&addrs)));
     }
     // Only a plain request falls back on mirrors: a Gopher+ one asks the server it names what
@@ -109,14 +109,14 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
     let mut line = request.gopher_plus.is_some().then(|| request.wire_line());
     match request.command() {
         Some(Command::Ask) => {
-            let server = connect(asked.url, request.clone(), asked.reach, &[]).await?;
+            let server = connect(asked.url, request.clone(), asked.policy, &[]).await?;
             match ask(server, line.as_deref().unwrap_or_default(), limits, asked.body).await? {
                 Ok(answers) => line = Some(answers),
                 Err(page) => return Ok(page),
             }
         }
         Some(Command::Attributes(_) | Command::Directory(_)) => {
-            let server = connect(asked.url, request.clone(), asked.reach, &[]).await?;
+            let server = connect(asked.url, request.clone(), asked.policy, &[]).await?;
             return Ok(
                 match attributes(server, line.as_deref().unwrap_or_default(), limits).await? {
                     Ok((body, peer)) => html(plus::attributes_page(asked.url, &request, &body), peer),
@@ -130,7 +130,7 @@ async fn fetch_within(asked: ProtocolRequest<'_>, limits: &Limits) -> Result<Pro
         }
         Some(Command::Item) | None => {}
     }
-    let server = connect(asked.url, request, asked.reach, &mirrors).await?;
+    let server = connect(asked.url, request, asked.policy, &mirrors).await?;
     let mirrored = (server.url != *asked.url).then(|| server.url.clone());
     let keeper = asked.zone.map(|zone| Keeper {
         zone: zone.to_string(),
@@ -161,8 +161,8 @@ struct Connected {
 /// to the first of its `mirrors` that does. Only a connection that failed falls back: a
 /// server refused by policy is refused, and a mirror refused by policy is skipped. Each
 /// mirror is held to the reach and the blocked ports as its own URL.
-async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Url]) -> Result<Connected, NetError> {
-    let failed = match connect_to(url, &request, reach).await {
+async fn connect(url: &Url, request: Request, policy: &ReachPolicy, mirrors: &[Url]) -> Result<Connected, NetError> {
+    let failed = match connect_to(url, &request, policy).await {
         Ok((stream, peer)) => {
             return Ok(Connected {
                 url: url.clone(),
@@ -182,7 +182,7 @@ async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Ur
         if alternate.item_type != request.item_type {
             continue;
         }
-        match tokio::time::timeout_at(deadline, connect_to(mirror, &alternate, reach)).await {
+        match tokio::time::timeout_at(deadline, connect_to(mirror, &alternate, policy)).await {
             Ok(Ok((stream, peer))) => {
                 log::info!("{url} did not answer ({failed}); serving it from its mirror {mirror}");
                 return Ok(Connected {
@@ -203,10 +203,10 @@ async fn connect(url: &Url, request: Request, reach: AddressSpace, mirrors: &[Ur
 async fn connect_to(
     url: &Url,
     request: &Request,
-    reach: AddressSpace,
+    policy: &ReachPolicy,
 ) -> Result<(TcpStream, Option<SocketAddr>), NetError> {
-    let to = socket::resolve(&Gopher, url, &request.host, request.port, reach).await?;
-    socket::connect(url, &request.host, &to, reach).await
+    let to = socket::resolve(&Gopher, url, &request.host, request.port, policy).await?;
+    socket::connect(url, &request.host, &to, policy.reach()).await
 }
 
 /// The response to a request on the connection made for it, its menus' mirrors kept by
@@ -614,6 +614,7 @@ fn html(page: String, peer: Option<SocketAddr>) -> ProtocolResponse {
 mod tests {
     use super::*;
     use crate::net::protocols::{self, socket::MAX_RESPONSE_BYTES};
+    use crate::net::ssrf::AddressSpace;
     use crate::net::types::NetError;
     use gosub_sonar::net::types::BlockReason;
     use gosub_sonar::types::PeekBuf;
@@ -644,6 +645,38 @@ mod tests {
         (port, task)
     }
 
+    #[tokio::test]
+    async fn a_gopher_fetch_reaches_the_overridden_address() {
+        let (port, served) = serve_once(b"iHello\t\terror.host\t1\r\n.\r\n").await;
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "gopher.test=127.0.0.1",
+                _ => "",
+            }
+            .to_string()
+        });
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let url = Url::parse(&format!("gopher://gopher.test:{port}/1/x")).unwrap();
+        let response = Gopher
+            .fetch(ProtocolRequest {
+                url: &url,
+                policy: &policy,
+                pins: None,
+                identity: None,
+                zone: None,
+                from: None,
+                body: None,
+                declare: None,
+            })
+            .await
+            .map_err(|e| e.error)
+            .expect("served");
+        drop(response);
+        assert_eq!(served.await.unwrap(), b"/x\r\n");
+    }
+
     async fn fetch(url: &str, reach: AddressSpace) -> Result<ProtocolResponse, NetError> {
         post(url, reach, None).await
     }
@@ -654,7 +687,7 @@ mod tests {
         Gopher
             .fetch(ProtocolRequest {
                 url: &url,
-                reach,
+                policy: &crate::net::protocols::system_policy(reach),
                 pins: None,
                 identity: None,
                 zone: None,
@@ -702,7 +735,7 @@ mod tests {
         let url = Url::parse(url).unwrap();
         let request = ProtocolRequest {
             url: &url,
-            reach: AddressSpace::Loopback,
+            policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
             pins: None,
             identity: None,
             zone: None,
@@ -760,7 +793,7 @@ mod tests {
         Gopher
             .fetch(ProtocolRequest {
                 url: &url,
-                reach: AddressSpace::Loopback,
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: None,
                 identity: None,
                 zone: Some(zone),
@@ -817,7 +850,7 @@ mod tests {
         let response = Gopher
             .fetch(ProtocolRequest {
                 url: &menu,
-                reach: AddressSpace::Loopback,
+                policy: &crate::net::protocols::system_policy(AddressSpace::Loopback),
                 pins: None,
                 identity: None,
                 zone: Some("zone-declares"),
@@ -989,6 +1022,54 @@ mod tests {
             assert!(!mirror_server.is_finished());
             mirror_server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_blocked_in_the_override_table_is_not_left_for_a_mirror() {
+        let (mirror, server) = serve_once(b"from the mirror\r\n.\r\n").await;
+        let menu = menu_listing(
+            "zone-mirror-blocked",
+            "0Doc\t/doc\tblocked.test\t70".to_string(),
+            &[format!("+Doc\t/doc\t127.0.0.1\t{mirror}")],
+        )
+        .await;
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "blocked.test=",
+                _ => "",
+            }
+            .to_string()
+        });
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let url = Url::parse("gopher://blocked.test/0/doc").unwrap();
+        let err = Gopher
+            .fetch(ProtocolRequest {
+                url: &url,
+                policy: &policy,
+                pins: None,
+                identity: None,
+                zone: Some("zone-mirror-blocked"),
+                from: Some(&menu),
+                body: None,
+                declare: None,
+            })
+            .await
+            .map_err(|e| e.error)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NetError::Blocked {
+                    reason: BlockReason::UrlPolicy,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!server.is_finished(), "the mirror was asked");
+        server.abort();
     }
 
     #[tokio::test]

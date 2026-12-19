@@ -81,6 +81,14 @@ impl IoHandle {
         self.tx_submit.clone()
     }
 
+    /// Drop the cached DNS answers, here and in the network process.
+    pub async fn clear_dns_cache(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx_submit.send(IoCommand::ClearDnsCache { reply_tx: tx }).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     /// The escape audit in the network process; `None` without one.
     #[cfg(feature = "process-isolation")]
     pub async fn audit_net(&self) -> Option<gosub_sandbox::audit::AuditReport> {
@@ -119,6 +127,16 @@ pub struct ZoneFetchers {
 }
 
 impl ZoneFetchers {
+    /// Drop every pooled connection: they were opened to addresses the old DNS configuration
+    /// gave. Requests in flight finish on theirs.
+    fn reset_connections(&self) {
+        for fetcher in [&self.loopback, &self.local, &self.public] {
+            if let Err(e) = fetcher.reset_connections() {
+                log::warn!("could not drop the pooled connections: {e}");
+            }
+        }
+    }
+
     /// The fetcher for requests that may reach `reach` and nothing more private.
     pub fn for_reach(&self, reach: AddressSpace) -> Arc<Fetcher> {
         match reach {
@@ -135,6 +153,14 @@ pub struct IoRouter {
     zones: DashMap<ZoneId, ZoneEntry>,
     /// Shared engine context for event broadcasting and request tracking
     engine_ctx: Arc<EngineContext>,
+    /// The engine's resolver: one for every zone and every reach, so a navigation and its
+    /// subresources look names up alike. Each fetcher reaches it through the policy for its
+    /// reach (`reach_config`). Replaced in place when the DNS configuration changes.
+    dns: Arc<gosub_dns::Swappable>,
+    /// What `dns` was built from.
+    dns_config: parking_lot::Mutex<gosub_dns::DnsConfig>,
+    /// Where the DNS configuration reads the system's resolver files.
+    system_files: gosub_dns::SystemFiles,
     /// Observer factory for requests the engine serves itself (the `file://` scheme),
     /// so they emit the same resource events a gosub-sonar fetch would.
     local_ctx: EngineNetContext,
@@ -146,7 +172,33 @@ pub struct IoRouter {
 }
 
 impl IoRouter {
+    #[cfg(test)]
     pub fn new(engine_ctx: Arc<EngineContext>) -> Self {
+        Self::with_system_files(engine_ctx, gosub_dns::SystemFiles::default())
+    }
+
+    /// A router that reads the system's resolver files from `files`.
+    pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
+        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
+        Self::build(engine_ctx, gosub_dns::build(&config), config, files)
+    }
+
+    /// A router whose fetchers resolve through `dns`.
+    #[cfg(test)]
+    pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
+        let files = gosub_dns::SystemFiles::default();
+        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
+        Self::build(engine_ctx, dns, config, files)
+    }
+
+    /// A router resolving through `dns`, built from `dns_config`; the network process is
+    /// handed the same configuration.
+    fn build(
+        engine_ctx: Arc<EngineContext>,
+        dns: Arc<dyn gosub_dns::Resolver>,
+        dns_config: gosub_dns::DnsConfig,
+        system_files: gosub_dns::SystemFiles,
+    ) -> Self {
         let local_ctx = EngineNetContext {
             resource_tx: engine_ctx.resource_tx.clone(),
             event_tx: engine_ctx.event_tx.clone(),
@@ -156,11 +208,14 @@ impl IoRouter {
             reach: AddressSpace::Loopback,
         };
         #[cfg(feature = "process-isolation")]
-        let net_process = start_net_process(&engine_ctx);
+        let net_process = start_net_process(&engine_ctx, &dns_config);
 
         Self {
             zones: DashMap::new(),
             engine_ctx,
+            dns: Arc::new(gosub_dns::Swappable::new(dns)),
+            dns_config: parking_lot::Mutex::new(dns_config),
+            system_files,
             local_ctx,
             #[cfg(feature = "process-isolation")]
             net_process,
@@ -223,6 +278,58 @@ impl IoRouter {
         None
     }
 
+    /// Read the DNS configuration again from the settings and the system files, and when it
+    /// changed, resolve by the new one from the next lookup on: in this process and in the
+    /// network process. A configuration with errors replaces the old one too, and fails
+    /// closed. Pooled connections are dropped, so the next request to a host that moved or
+    /// was blocked resolves again. Returns whether it changed.
+    pub(crate) async fn reconfigure_dns(&self) -> bool {
+        let (ctx, files, current) = (
+            Arc::clone(&self.engine_ctx),
+            self.system_files.clone(),
+            self.dns_config.lock().clone(),
+        );
+        // Off the runtime: the files run to megabytes, and the requests in flight go on.
+        let built = tokio::task::spawn_blocking(move || {
+            let config = crate::net::fetcher::dns_config_from(&ctx.config_store, &files);
+            (config != current).then(|| {
+                let resolver = gosub_dns::build(&config);
+                (config, resolver)
+            })
+        })
+        .await;
+        let Ok(Some((config, resolver))) = built else {
+            return false;
+        };
+        self.dns.replace(resolver);
+        for zone in self.zones.iter() {
+            zone.fetchers.reset_connections();
+        }
+        #[cfg(feature = "process-isolation")]
+        if let Some(net) = self.net_process.clone() {
+            let config = config.clone();
+            // Awaited: a request sent after this goes out after the new configuration.
+            let _ = tokio::task::spawn_blocking(move || net.set_dns(config)).await;
+        }
+        *self.dns_config.lock() = config;
+        true
+    }
+
+    /// The system files the DNS configuration was read from.
+    pub(crate) fn dns_watched(&self) -> Vec<std::path::PathBuf> {
+        self.dns_config.lock().watched().to_vec()
+    }
+
+    /// Drop the resolver's cached answers, here and in the network process.
+    pub(crate) async fn clear_dns_cache(&self) {
+        use gosub_dns::Resolver;
+        self.dns.flush();
+        #[cfg(feature = "process-isolation")]
+        if let Some(net) = self.net_process.clone() {
+            let _ = tokio::task::spawn_blocking(move || net.flush_dns()).await;
+        }
+    }
+
     /// The zone's fetchers, spawned on first use.
     pub fn get_or_spawn_zone_fetchers(&self, zone_id: ZoneId) -> Result<ZoneFetchers, EngineError> {
         if let Some(entry) = self.zones.get(&zone_id) {
@@ -243,7 +350,8 @@ impl IoRouter {
                 tab_identities: Arc::clone(&self.engine_ctx.tab_identities),
                 reach,
             });
-            Fetcher::new(reach_config(&cfg, reach), context)
+            let dns: Arc<dyn gosub_dns::Resolver> = self.dns.clone();
+            Fetcher::new(reach_config(&cfg, reach, &dns), context)
                 .map(Arc::new)
                 .map_err(|e| EngineError::NetworkError(e.to_string()))
         };
@@ -330,7 +438,10 @@ impl IoRouter {
 
 /// Start the network process if the setting asks for one.
 #[cfg(feature = "process-isolation")]
-fn start_net_process(engine_ctx: &Arc<EngineContext>) -> Option<Arc<crate::net::process::client::NetProcess>> {
+fn start_net_process(
+    engine_ctx: &Arc<EngineContext>,
+    dns: &gosub_dns::DnsConfig,
+) -> Option<Arc<crate::net::process::client::NetProcess>> {
     if !engine_ctx.config_store.get_bool("security.network_process") {
         return None;
     }
@@ -345,8 +456,9 @@ fn start_net_process(engine_ctx: &Arc<EngineContext>) -> Option<Arc<crate::net::
     #[cfg(not(target_os = "linux"))]
     let vault_line = None;
     // Read once, here: the process and its fetchers serve every zone, and a respawn reuses
-    // them. In-process, each zone reads the store when it first fetches.
-    let settings = crate::net::FetcherSettings::from_config(&engine_ctx.config_store);
+    // them. In-process, each zone reads the store when it first fetches. The DNS configuration
+    // is the router's, and goes to the process again when it changes (`reconfigure_dns`).
+    let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, dns.clone());
     match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
@@ -862,15 +974,92 @@ pub(crate) async fn submit_to_io(
     Ok((handle, reply_rx))
 }
 
+/// How long the DNS configuration waits after a system file changed before it is read again:
+/// a file is often written in more than one go.
+const DNS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long until a watch on the system files that could not be set is tried again, and
+/// the files are read again with it.
+const DNS_WATCH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Sets `due` to `at`, unless it is due before that: a change waits from the first event,
+/// and not for a retry further off.
+fn sooner(due: &mut Option<tokio::time::Instant>, at: tokio::time::Instant) {
+    *due = Some(due.map_or(at, |due| due.min(at)));
+}
+
+/// One command for a burst of settings changes, until the loop takes it.
+#[derive(Default)]
+struct OneQueued(parking_lot::Mutex<bool>);
+
+impl OneQueued {
+    /// Calls `send` unless a command is queued already. Under the lock: a caller that finds
+    /// one queued returns only once it was sent, so a request it makes next queues behind it.
+    fn send(&self, send: impl FnOnce()) {
+        let mut queued = self.0.lock();
+        if !*queued {
+            *queued = true;
+            send();
+        }
+    }
+
+    /// The command was taken: the next change sends another.
+    fn taken(&self) {
+        *self.0.lock() = false;
+    }
+}
+
 /// Spawns the IO thread and runs a single fetcher on top. The fetcher config is read from
 /// the settings store per zone, when it first fetches.
 pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
+    spawn_io_thread_reading(engine_ctx, gosub_dns::SystemFiles::default())
+}
+
+/// [`spawn_io_thread`], with the DNS configuration reading the system's resolver files from
+/// `files`.
+pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> IoHandle {
     let (tx_submit, mut rx_submit) = mpsc::unbounded_channel::<IoCommand>();
     let shutdown_token = CancellationToken::new();
     let cancel = shutdown_token.clone();
+    // Weak, so neither the subscription nor the watcher keeps the queue open.
+    let dns_tx = tx_submit.downgrade();
+
+    // The subscriber runs in `Config::set`, so a request sent after it is queued after the
+    // change. A settings page saves several keys in a row: one command for the lot, until the
+    // loop takes it. Before the router reads the settings, so a change made while it starts
+    // is not lost.
+    let settings_pending = Arc::new(OneQueued::default());
+    let subscription = engine_ctx.config_store.subscribe("dns.*", {
+        let (tx, pending) = (dns_tx.clone(), Arc::clone(&settings_pending));
+        move |_, _| {
+            pending.send(|| {
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(IoCommand::DnsSettingsChanged);
+                }
+            })
+        }
+    });
 
     let join_handle = spawn_named("I/O Thread", async move {
-        let router = IoRouter::new(engine_ctx);
+        let router = IoRouter::with_system_files(engine_ctx, files);
+
+        let files_changed = move || {
+            if let Some(tx) = dns_tx.upgrade() {
+                let _ = tx.send(IoCommand::DnsFilesChanged);
+            }
+        };
+        let mut watch = crate::net::dns_watch::DnsWatch::default();
+        let mut dns_due: Option<tokio::time::Instant> = None;
+        // The files were read before the watch was set: read them again once it is, so a
+        // change in between is not missed. Also when a symlinked file points elsewhere now.
+        // A watch that could not be set is tried again later, with the files read again.
+        let rewatch = |watch: &mut crate::net::dns_watch::DnsWatch, due: &mut Option<tokio::time::Instant>| {
+            if watch.update(&router.dns_watched(), files_changed.clone()) {
+                let wait = if watch.failed() { DNS_WATCH_RETRY } else { DNS_SETTLE };
+                sooner(due, tokio::time::Instant::now() + wait);
+            }
+        };
+        rewatch(&mut watch, &mut dns_due);
 
         loop {
             tokio::select! {
@@ -878,6 +1067,11 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                 _ = cancel.cancelled() => {
                     log::trace!("I/O thread received global shutdown signal");
                     break;
+                }
+                _ = tokio::time::sleep_until(dns_due.unwrap_or_else(tokio::time::Instant::now)), if dns_due.is_some() => {
+                    dns_due = None;
+                    router.reconfigure_dns().await;
+                    rewatch(&mut watch, &mut dns_due);
                 }
                 maybe_req = rx_submit.recv() => {
                     match maybe_req {
@@ -979,6 +1173,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 },
                             };
                             let tab_identities = Arc::clone(&router.engine_ctx.tab_identities);
+                            let dns: Arc<dyn gosub_dns::Resolver> = router.dns.clone();
                             let reference = REF_REGISTRY.from_net(req.reference);
                             // The network process has no fetcher of ours to ask for an
                             // observer: built here, as the in-process fetcher would.
@@ -1121,7 +1316,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                         Some((protocol, observer)) => {
                                             let request = crate::net::protocols::ProtocolRequest {
                                                 url: &req.url,
-                                                reach,
+                                                policy: &crate::net::ssrf::ReachPolicy::new(Arc::clone(&dns), reach),
                                                 pins: pins
                                                     .as_deref()
                                                     .map(|pins| pins as &dyn crate::net::protocols::known_hosts::Pins),
@@ -1191,11 +1386,24 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                             let _ = router.shutdown_zone(zone_id).await;
                             let _ = reply_tx.send(());
                         }
+                        Some(IoCommand::DnsSettingsChanged) => {
+                            settings_pending.taken();
+                            router.reconfigure_dns().await;
+                            rewatch(&mut watch, &mut dns_due);
+                        }
+                        Some(IoCommand::DnsFilesChanged) => {
+                            sooner(&mut dns_due, tokio::time::Instant::now() + DNS_SETTLE);
+                        }
+                        Some(IoCommand::ClearDnsCache { reply_tx }) => {
+                            router.clear_dns_cache().await;
+                            let _ = reply_tx.send(());
+                        }
                         None => break,
                     }
                 }
             }
         }
+        router.engine_ctx.config_store.unsubscribe(subscription);
 
         log::trace!("I/O thread shutting down all zone fetchers");
         router.shutdown_all().await;
@@ -1213,6 +1421,62 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    /// A file change while a retry of the watch is due later is read after the settle, not
+    /// at the retry; a second change does not push the read further out.
+    #[test]
+    fn a_change_is_read_before_a_later_retry() {
+        let now = tokio::time::Instant::now();
+        let mut due = Some(now + DNS_WATCH_RETRY);
+        sooner(&mut due, now + DNS_SETTLE);
+        assert_eq!(due, Some(now + DNS_SETTLE));
+        sooner(&mut due, now + DNS_SETTLE * 2);
+        assert_eq!(due, Some(now + DNS_SETTLE));
+        let mut none = None;
+        sooner(&mut none, now + DNS_SETTLE);
+        assert_eq!(none, Some(now + DNS_SETTLE));
+    }
+
+    /// A second change made while the first one's command is not queued yet waits for it: a
+    /// request it makes next cannot overtake the command.
+    #[test]
+    fn a_change_waits_for_the_command_queued_for_an_earlier_one() {
+        let queued = Arc::new(OneQueued::default());
+        let (sending, sending_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let queued = Arc::clone(&queued);
+            move || {
+                queued.send(|| {
+                    sending.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+            }
+        });
+        sending_rx.recv().unwrap();
+
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn({
+            let queued = Arc::clone(&queued);
+            move || {
+                queued.send(|| panic!("a second command for the same burst"));
+                done.send(()).unwrap();
+            }
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a change returned before the command for it was queued"
+        );
+        release.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        first.join().unwrap();
+        second.join().unwrap();
+
+        queued.taken();
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        queued.send(move || sent.send(()).unwrap());
+        assert!(sent_rx.try_recv().is_ok(), "no command after the last one was taken");
+    }
 
     /// A tab with its cache disabled never reads the cache, whatever its request asked for,
     /// and a request that may not touch the cache at all keeps that.
@@ -1605,6 +1869,105 @@ mod tests {
         router.shutdown_all().await;
     }
 
+    /// A zone's loopback and public fetchers resolve through the one resolver of the router:
+    /// an override or DoH applies to a navigation and its subresources alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_fetcher_of_a_zone_resolves_through_the_one_resolver() {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        // A port nothing listens on any more: whether the connection is made does not matter.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
+        for reach in [AddressSpace::Loopback, AddressSpace::Public] {
+            let before = dns.asked().len();
+            let req = crate::net::types::FetchRequest::builder(http::Method::GET, url.clone()).build();
+            let _ = timeout(Duration::from_secs(10), fetchers.for_reach(reach).fetch(req))
+                .await
+                .expect("the fetch ends");
+            assert!(
+                dns.asked().len() > before,
+                "the {reach:?} fetcher did not ask the router's resolver"
+            );
+        }
+        router.shutdown_all().await;
+    }
+
+    /// The router resolves through what the `dns.*` settings describe: settings it cannot use
+    /// fail every page name with the reason, never the system resolver instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_router_resolves_through_the_dns_settings() {
+        let ctx = test_engine_ctx();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doq".into()),
+        )
+        .unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        let router = IoRouter::new(ctx);
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        let url = url::Url::parse("http://a.test/").unwrap();
+        let req = crate::net::types::FetchRequest::builder(http::Method::GET, url).build();
+        let result = timeout(
+            Duration::from_secs(10),
+            fetchers.for_reach(AddressSpace::Loopback).fetch(req),
+        )
+        .await
+        .expect("the fetch ends");
+        let crate::net::types::FetchResult::Error(err) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            format!("{err:?}").contains("the DNS settings are invalid: dns.mode: 'doq' is not a mode this engine has"),
+            "{err:?}"
+        );
+        router.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_fetch_reaches_the_overridden_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\noverride");
+        });
+        let ctx = test_engine_ctx();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into()]),
+        )
+        .unwrap();
+        ctx.config_store.set_storage(Box::new(storage));
+        let router = IoRouter::new(ctx);
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
+        let req = crate::net::types::FetchRequest::builder(http::Method::GET, url).build();
+        let result = timeout(
+            Duration::from_secs(10),
+            fetchers.for_reach(AddressSpace::Loopback).fetch(req),
+        )
+        .await
+        .expect("the fetch ends");
+        let crate::net::types::FetchResult::Buffered { meta, body } = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(meta.status, 200);
+        assert_eq!(&body[..], b"override");
+        router.shutdown_all().await;
+    }
+
     /// Shutting down an unknown zone is a no-op (returns false).
     #[tokio::test(flavor = "current_thread")]
     async fn router_shutdown_unknown_zone_is_noop() {
@@ -1617,5 +1980,361 @@ mod tests {
         assert!(!stopped, "unknown zone should return false on shutdown");
 
         router.shutdown_all().await;
+    }
+
+    /// An HTTP/1.1 server on `listener` that keeps each connection open and answers every
+    /// request with `body`. Counts the connections it accepted.
+    fn keep_alive_server(listener: std::net::TcpListener, body: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+        use std::io::{Read, Write};
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || loop {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                });
+            }
+        });
+        accepted
+    }
+
+    /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
+    /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
+    /// an IPv6 loopback: the test is skipped there.
+    /// Only a machine without an IPv6 loopback skips the tests that need one; running out of
+    /// descriptors fails them.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_ipv6_loopback_skips() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(no_ipv6_loopback(&error(libc::EAFNOSUPPORT)));
+        assert!(no_ipv6_loopback(&error(libc::EADDRNOTAVAIL)));
+        assert!(!no_ipv6_loopback(&error(libc::EMFILE)));
+        assert!(!no_ipv6_loopback(&error(libc::EACCES)));
+    }
+
+    fn first_and_second() -> Option<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
+        for _ in 0..8 {
+            let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = v4.local_addr().unwrap().port();
+            match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
+                Ok(v6) => {
+                    keep_alive_server(v6, "second");
+                    return Some((port, keep_alive_server(v4, "first")));
+                }
+                // Another process holds the port on ::1: try another.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) if no_ipv6_loopback(&e) => {
+                    eprintln!("skipped: no IPv6 loopback ({e})");
+                    return None;
+                }
+                Err(e) => panic!("cannot listen on ::1: {e}"),
+            }
+        }
+        panic!("no port free on both 127.0.0.1 and ::1");
+    }
+
+    /// Whether `e`, from listening on ::1, says the machine has no IPv6 loopback, rather than
+    /// that this one listen failed (out of descriptors, say).
+    fn no_ipv6_loopback(e: &std::io::Error) -> bool {
+        #[cfg(unix)]
+        let unsupported = e.raw_os_error() == Some(libc::EAFNOSUPPORT);
+        // WSAEAFNOSUPPORT
+        #[cfg(windows)]
+        let unsupported = e.raw_os_error() == Some(10047);
+        #[cfg(not(any(unix, windows)))]
+        let unsupported = false;
+        unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
+    }
+
+    /// A GET of `url` through the I/O thread, as a navigation of `zone`: the body, or the error.
+    async fn get(io: &IoHandle, zone: ZoneId, url: &str) -> Result<String, String> {
+        let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap()).build();
+        let (_handle, reply) = submit_to_io(zone, None, req, io.subscribe(), None).await.unwrap();
+        match timeout(Duration::from_secs(10), reply).await {
+            Ok(Ok(FetchResult::Buffered { body, .. })) => Ok(String::from_utf8_lossy(&body).into_owned()),
+            Ok(Ok(other)) => Err(format!("{other:?}")),
+            Ok(Err(_)) => Err("no reply".into()),
+            Err(_) => Err("timed out".into()),
+        }
+    }
+
+    /// [`get`] again until `done` holds for what it gives, for up to 5 s. Gives the last.
+    async fn get_until(
+        io: &IoHandle,
+        zone: ZoneId,
+        url: &str,
+        done: impl Fn(&Result<String, String>) -> bool,
+    ) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = get(io, zone, url).await;
+            if done(&got) || tokio::time::Instant::now() > deadline {
+                return got;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn table(entry: &str) -> gosub_config::settings::Setting {
+        gosub_config::settings::Setting::Map(vec![entry.to_string()])
+    }
+
+    /// A name moved in `dns.local.table` while the engine runs: the next request goes to the
+    /// new address, not over the connection pooled to the old one. A `dns.*` change that leaves
+    /// the configuration as it was keeps the pooled connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_moved_in_the_dns_settings_is_followed_without_a_restart() {
+        let Some((port, first)) = first_and_second() else {
+            return;
+        };
+        let ctx = test_engine_ctx();
+        let settings = &ctx.config_store;
+        settings
+            .set_transient("dns.local.table", table("a.test=127.0.0.1"))
+            .unwrap();
+        let io = spawn_io_thread(ctx.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+
+        // The system mode does not read the remote settings.
+        settings
+            .set_transient("dns.remote.timeout", gosub_config::settings::Setting::UInt(9))
+            .unwrap();
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(
+            first.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a change that changed nothing dropped the pooled connection"
+        );
+
+        // The very next request: a settings change applies before it.
+        settings.set_transient("dns.local.table", table("a.test=::1")).unwrap();
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("second"));
+        io.shutdown().await;
+    }
+
+    /// A name blocked in `dns.local.table` while the engine runs no longer loads, also with a
+    /// connection to it in the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_blocked_in_the_dns_settings_stops_loading_without_a_restart() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test=127.0.0.1"))
+            .unwrap();
+        let io = spawn_io_thread(ctx.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test="))
+            .unwrap();
+        let got = get(&io, zone, &url).await;
+        assert!(got.is_err(), "a blocked name still loaded: {got:?}");
+        io.shutdown().await;
+    }
+
+    /// The hosts file is edited while the engine runs: the next request resolves by what it
+    /// says now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edited_hosts_file_is_followed_without_a_restart() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("gosub-dns-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: dir.join("resolv.conf"),
+            hosts: dir.join("hosts"),
+        };
+        std::fs::write(&files.hosts, "127.0.0.1 a.test\n").unwrap();
+        let ctx = test_engine_ctx();
+        let settings = &ctx.config_store;
+        settings
+            .set_transient(
+                "dns.mode",
+                gosub_config::settings::Setting::String("nameservers".into()),
+            )
+            .unwrap();
+        // Never asked: the hosts file answers a.test first.
+        settings
+            .set_transient("dns.remote.nameservers", table("127.0.0.1:9"))
+            .unwrap();
+        let io = spawn_io_thread_reading(ctx.clone(), files.clone());
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+
+        std::fs::write(&files.hosts, "::1 a.test\n").unwrap();
+        let got = get_until(&io, zone, &url, |got| got.as_deref() == Ok("second")).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Ok("second"));
+        io.shutdown().await;
+    }
+
+    /// Reading the files again does not hold up the runtime: a hosts file that is slow to read
+    /// (a pipe here) leaves the other tasks running meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn reading_the_dns_files_again_leaves_the_runtime_running() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: dir.join("resolv.conf"),
+            hosts: dir.join("hosts"),
+        };
+        std::fs::write(&files.hosts, "127.0.0.1 a.test\n").unwrap();
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient(
+                "dns.mode",
+                gosub_config::settings::Setting::String("nameservers".into()),
+            )
+            .unwrap();
+        ctx.config_store
+            .set_transient("dns.remote.nameservers", table("127.0.0.1:9"))
+            .unwrap();
+        let router = IoRouter::with_system_files(ctx, files.clone());
+
+        // A read of the hosts file now waits until something is written into it.
+        std::fs::remove_file(&files.hosts).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&files.hosts).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo failed");
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let writer = std::thread::spawn({
+            let (ticks, hosts) = (Arc::clone(&ticks), files.hosts.clone());
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let seen = ticks.load(std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(hosts, "::1 a.test\n").unwrap();
+                seen
+            }
+        });
+        assert!(router.reconfigure_dns().await, "the new hosts file was not taken");
+        let seen = writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(seen > 0, "nothing else ran while the files were read");
+    }
+
+    /// `/etc/resolv.conf` replaced, as systemd-resolved and NetworkManager do, gives a new
+    /// configuration in nameservers mode with no nameservers set; the same contents again
+    /// give none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_resolv_conf_reconfigures_only_when_it_says_something_else() {
+        let dir = std::env::temp_dir().join(format!("gosub-dns-resolv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = gosub_dns::SystemFiles {
+            resolv_conf: dir.join("resolv.conf"),
+            hosts: dir.join("hosts"),
+        };
+        let replace = |text: &str| {
+            std::fs::write(dir.join("resolv.conf.new"), text).unwrap();
+            std::fs::rename(dir.join("resolv.conf.new"), &files.resolv_conf).unwrap();
+        };
+        replace("nameserver 192.0.2.1\n");
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient(
+                "dns.mode",
+                gosub_config::settings::Setting::String("nameservers".into()),
+            )
+            .unwrap();
+        let router = IoRouter::with_system_files(ctx, files.clone());
+        assert!(router.dns_watched().contains(&files.resolv_conf));
+
+        replace("nameserver 192.0.2.1\n");
+        assert!(
+            !router.reconfigure_dns().await,
+            "the same nameserver gave a new configuration"
+        );
+        replace("nameserver 192.0.2.2\n");
+        assert!(
+            router.reconfigure_dns().await,
+            "another nameserver gave no new configuration"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        router.shutdown_all().await;
+    }
+
+    /// Settings that cannot be used replace the working ones like any other and fail closed:
+    /// a name the table does not answer fails with the reason, one it does still loads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_that_cannot_be_used_fail_closed_when_applied() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let ctx = test_engine_ctx();
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test=127.0.0.1"))
+            .unwrap();
+        let router = IoRouter::new(ctx.clone());
+        let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
+        ctx.config_store
+            .set_transient("dns.mode", gosub_config::settings::Setting::String("doh".into()))
+            .unwrap();
+        assert!(router.reconfigure_dns().await);
+
+        let fetcher = fetchers.for_reach(AddressSpace::Loopback);
+        let fetch = |host: &str| {
+            let url = url::Url::parse(&format!("http://{host}:{port}/")).unwrap();
+            fetcher.fetch(FetchRequest::builder(http::Method::GET, url).build())
+        };
+        let result = timeout(Duration::from_secs(10), fetch("b.test")).await.unwrap();
+        let FetchResult::Error(err) = result else {
+            panic!("b.test loaded with settings that cannot be used: {result:?}");
+        };
+        assert!(format!("{err:?}").contains("the DNS settings are invalid"), "{err:?}");
+        let result = timeout(Duration::from_secs(10), fetch("a.test")).await.unwrap();
+        assert!(
+            matches!(&result, FetchResult::Buffered { body, .. } if &body[..] == b"first"),
+            "{result:?}"
+        );
+        router.shutdown_all().await;
+    }
+
+    /// Clearing the DNS cache flushes the resolver the router resolves through.
+    #[tokio::test(flavor = "current_thread")]
+    async fn clearing_the_dns_cache_flushes_the_resolver() {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
+        router.clear_dns_cache().await;
+        assert_eq!(dns.flushed(), 1);
+    }
+
+    /// The engine's call to clear the DNS cache is answered by the I/O thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_io_thread_answers_a_clear_dns_cache() {
+        let io = spawn_io_thread(test_engine_ctx());
+        timeout(Duration::from_secs(2), io.clear_dns_cache())
+            .await
+            .expect("clearing the DNS cache was not answered");
+        io.shutdown().await;
     }
 }

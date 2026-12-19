@@ -171,10 +171,15 @@ fn main() {
         "engine-net-events" => engine_net_events(),
         "engine-net-settings" => engine_net_settings(),
         "engine-gopher" => engine_gopher(),
+        "engine-gopher-override" => engine_gopher_override(),
+        "engine-dns-live" => engine_dns_live(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
         "resolve" => resolve(),
+        "nameservers" => nameservers(),
+        "dns-live" => dns_live(),
+        "doh" => doh(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
         "decode-many" => decode_many(),
@@ -387,6 +392,675 @@ fn resolve() -> i32 {
         }
         other => {
             eprintln!("the network process did not survive: {other:?}");
+            1
+        }
+    }
+}
+
+/// A DNS server on loopback, UDP and TCP on one port, answering `dns.test` with 127.0.0.1
+/// and every other name with NXDOMAIN. With `truncate_udp` an answer over UDP is truncated and
+/// empty, so the client has to ask again over TCP. Records the names asked, with "udp" or "tcp".
+fn dns_server(truncate_udp: bool) -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
+    // UDP and TCP on the same free port: try again when the TCP one is taken.
+    let (udp, tcp) = loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        if let Ok(tcp) = TcpListener::bind(udp.local_addr()?) {
+            break (udp, tcp);
+        }
+    };
+    let port = udp.local_addr()?.port();
+    let asked: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((len, from)) = udp.recv_from(&mut buf) {
+            if let Some(reply) = dns_reply(&buf[..len], truncate_udp, "udp", &seen) {
+                let _ = udp.send_to(&reply, from);
+            }
+        }
+    });
+    let seen = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in tcp.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || loop {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
+                if stream.read_exact(&mut query).is_err() {
+                    return;
+                }
+                let Some(reply) = dns_reply(&query, false, "tcp", &seen) else {
+                    return;
+                };
+                let Ok(len) = u16::try_from(reply.len()) else {
+                    return;
+                };
+                if stream.write_all(&len.to_be_bytes()).is_err() || stream.write_all(&reply).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    Ok((port, asked))
+}
+
+/// The answer to one DNS query, built by hand: the header, the question copied, and an A
+/// record for `dns.test`.
+fn dns_reply(
+    query: &[u8],
+    truncate: bool,
+    transport: &str,
+    asked: &parking_lot::Mutex<Vec<String>>,
+) -> Option<Vec<u8>> {
+    // The question: labels up to the root, then type and class.
+    let mut at = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = usize::from(*query.get(at)?);
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(query.get(at..at + len)?).into_owned());
+        at += len;
+    }
+    let kind = u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]);
+    let question = query.get(12..at + 4)?;
+    let name = labels.join(".");
+    asked.lock().push(format!("{name} {transport}"));
+
+    let known = name == "dns.test";
+    let answer = known && kind == 1 && !truncate;
+    let mut reply = Vec::new();
+    reply.extend_from_slice(query.get(0..2)?); // id
+    let mut flags: u16 = 0x8180; // a response, recursion desired and available
+    if truncate {
+        flags |= 0x0200;
+    }
+    if !known {
+        flags |= 3; // NXDOMAIN
+    }
+    reply.extend_from_slice(&flags.to_be_bytes());
+    reply.extend_from_slice(&[0, 1, 0, u8::from(answer), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if answer {
+        // The name as a pointer to the question, A, IN, a TTL of 60, four bytes of address.
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    }
+    Some(reply)
+}
+
+/// `nameservers` mode inside the sandboxed network process: the child asks a nameserver
+/// itself, over UDP (`udp`) or over TCP after a truncated answer (`tcp`), and answers from the
+/// hosts file the broker read (`hosts`). The hosts file is one the child cannot open: it only
+/// has the contents in its settings.
+fn nameservers() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    let (host, truncate, hosts_file) = match variant.as_str() {
+        "udp" => ("dns.test", false, false),
+        "tcp" => ("dns.test", true, false),
+        "hosts" => ("hosts.test", false, true),
+        other => {
+            eprintln!("unknown variant {other:?}; one of udp, tcp, hosts");
+            return 2;
+        }
+    };
+    let Ok((dns_port, asked)) = dns_server(truncate) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let nameserver = format!("127.0.0.1:{dns_port}");
+    let dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "nameservers",
+                "dns.remote.nameservers" => nameserver.as_str(),
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                "dns.remote.use_hosts_file" if hosts_file => "true",
+                _ => "",
+            }
+            .to_string()
+        },
+        // No real file is read: only what the broker gives the child. With nameservers given
+        // the hosts file is the only file asked for, at whatever path the platform has.
+        |_| Ok(b"127.0.0.1 hosts.test\n".to_vec()),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://{host}:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    let asked = asked.lock().clone();
+    println!("the DNS server was asked: {asked:?}");
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {}
+        other => {
+            eprintln!("{host} did not load through the network process: {other:?}");
+            return 1;
+        }
+    }
+    let ok = match variant.as_str() {
+        "udp" => asked.iter().any(|a| a == "dns.test udp") && !asked.iter().any(|a| a.ends_with(" tcp")),
+        "tcp" => asked.iter().any(|a| a == "dns.test tcp"),
+        _ => asked.is_empty(),
+    };
+    if !ok {
+        eprintln!("the DNS server was not asked as expected for {variant}");
+        return 1;
+    }
+    println!("{host} resolved in the network process ({variant})");
+    0
+}
+
+/// Listeners on one port, at 127.0.0.1 and at ::1, both bound before either is handed out.
+/// `None` on a machine without an IPv6 loopback: the scenario is skipped there.
+fn loopback_pair() -> Result<Option<(TcpListener, TcpListener)>, String> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let v4 = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))?;
+        let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)) {
+            Ok(v6) => return Ok(Some((v4, v6))),
+            // Another process holds the port on ::1: try another.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = e.to_string(),
+            Err(e) if no_ipv6_loopback(&e) => {
+                println!("skipped: no IPv6 loopback ({e})");
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("cannot listen on ::1: {e}")),
+        }
+    }
+    Err(format!("no port free on both 127.0.0.1 and ::1: {last}"))
+}
+
+/// Whether `e`, from listening on ::1, says the machine has no IPv6 loopback, rather than
+/// that this one listen failed (out of descriptors, say).
+fn no_ipv6_loopback(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let unsupported = e.raw_os_error() == Some(libc::EAFNOSUPPORT);
+    // WSAEAFNOSUPPORT
+    #[cfg(windows)]
+    let unsupported = e.raw_os_error() == Some(10047);
+    #[cfg(not(any(unix, windows)))]
+    let unsupported = false;
+    unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
+/// An HTTP server on `listener` that answers every request with `body` and keeps the
+/// connection open for the next, as a server the fetcher pools a connection to. Counts the
+/// requests for `/`: a navigation's favicon can come in after the navigation finished.
+fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let counter = Arc::clone(&counter);
+            std::thread::spawn(move || loop {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with(b"GET / ") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    requests
+}
+
+/// The `dns.*` settings applied to a running network process (`NetProcess::set_dns`).
+/// `a.test` is first in `dns.local.table` at 127.0.0.1, where a server keeps the
+/// connection open; the same port on ::1 answers differently.
+/// - `moved`: the table then points `a.test` at ::1, and the next request goes there, not
+///   over the pooled connection;
+/// - `blocked`: the table then blocks `a.test`, and the next request fails;
+/// - `respawn`: the table points at ::1 and the process is ended; the respawned one keeps
+///   the new table.
+fn dns_live() -> i32 {
+    use gosub_engine::net::process::client::{NetProcess, Outbound};
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let variant = std::env::args().nth(2).unwrap_or_default();
+    if !["moved", "blocked", "respawn"].contains(&variant.as_str()) {
+        eprintln!("unknown variant {variant:?}; one of moved, blocked, respawn");
+        return 2;
+    }
+    let (v4, v6) = match loopback_pair() {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Ok(port) = v4.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let first = serve_tagged(v4, "first");
+    serve_tagged(v6, "second");
+    let config = |table: &str| {
+        gosub_dns::DnsConfig::from_settings_and_files(
+            |key| match key {
+                "dns.local.enabled" => "true".to_string(),
+                "dns.local.table" => table.to_string(),
+                _ => String::new(),
+            },
+            |_| Ok(Vec::new()),
+        )
+    };
+    let settings = gosub_engine::net::FetcherSettings {
+        dns: config("a.test=127.0.0.1"),
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let get = |net: &NetProcess| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let out = Outbound {
+            reach: AddressSpace::Loopback,
+            ..Outbound::get(format!("http://a.test:{port}/"))
+        };
+        match runtime.block_on(net.fetch(out, &cancel, None)).outcome {
+            FetchOutcome::Ok { status: 200, body, .. } => Ok(String::from_utf8_lossy(&body).into_owned()),
+            other => Err(format!("{other:?}")),
+        }
+    };
+
+    let result = (|| -> Result<String, String> {
+        if get(&net)? != "first" {
+            return Err("the first request did not reach 127.0.0.1".into());
+        }
+        match variant.as_str() {
+            "moved" => {
+                net.set_dns(config("a.test=::1"));
+                match get(&net)?.as_str() {
+                    "second" => Ok(format!("a.test moved to ::1; 127.0.0.1 saw {first:?} requests")),
+                    other => Err(format!("a.test still answered from 127.0.0.1 ({other})")),
+                }
+            }
+            "blocked" => {
+                net.set_dns(config("a.test="));
+                match get(&net) {
+                    Err(e) => Ok(format!("a.test is blocked: {e}")),
+                    Ok(body) => Err(format!("a blocked a.test still loaded ({body})")),
+                }
+            }
+            _ => {
+                net.set_dns(config("a.test=::1"));
+                let Some(pid) = net.pid() else {
+                    return Err("no network process to kill".into());
+                };
+                net.condemn();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while net.is_alive() {
+                    if std::time::Instant::now() > deadline {
+                        return Err("the broker did not notice the kill".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                net.ensure_alive();
+                if net.pid().is_none_or(|new| new == pid) {
+                    return Err("the network process was not respawned".into());
+                }
+                match get(&net)?.as_str() {
+                    "second" => Ok("the respawned process kept a.test at ::1".into()),
+                    other => Err(format!("the respawned process went back to 127.0.0.1 ({other})")),
+                }
+            }
+        }
+    })();
+    net.shutdown();
+    match result {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `dns.*` changed through the settings store while the engine runs with its network process:
+/// `a.test` is in `dns.local.table` at 127.0.0.1, and moved to ::1, where the same ports answer
+/// differently. The next http navigation goes to ::1, not over the connection pooled to
+/// 127.0.0.1, and so does a gopher one. After `clear_dns_cache` the network process still
+/// loads. With `early`, the table is changed right after `start()`, while the I/O thread is
+/// still starting: the first navigation goes to ::1.
+#[cfg(feature = "gopher")]
+fn engine_dns_live() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A gopher server on `listener` that answers every selector with one line. Counts them.
+    fn serve_gopher(listener: TcpListener) -> Arc<AtomicUsize> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+            }
+        });
+        requests
+    }
+
+    let early = std::env::args().nth(2).as_deref() == Some("early");
+    let pairs = (loopback_pair(), loopback_pair());
+    let ((http_v4, http_v6), (gopher_v4, gopher_v6)) = match pairs {
+        // An error in either is not hidden by a skip in the other.
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return 1;
+        }
+        (Ok(Some(http)), Ok(Some(gopher))) => (http, gopher),
+        _ => return 0,
+    };
+    let (Ok(http_port), Ok(gopher_port)) = (http_v4.local_addr(), gopher_v4.local_addr()) else {
+        return 1;
+    };
+    let (http_port, gopher_port) = (http_port.port(), gopher_port.port());
+    let http = (serve_tagged(http_v4, "first"), serve_tagged(http_v6, "second"));
+    let gopher = (serve_gopher(gopher_v4), serve_gopher(gopher_v6));
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["a.test=127.0.0.1".into()])),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        // While the I/O thread is still starting the network process.
+        if early {
+            if let Err(e) = engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+            {
+                eprintln!("could not set dns.local.table: {e}");
+                return 1;
+            }
+        }
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        let mut visit = async |url: String| -> Result<(), String> {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            ..
+                        }) => return Ok(()),
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Failed { error, .. },
+                            ..
+                        }) => return Err(format!("{url} failed: {error}")),
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(e) => return Err(format!("event channel closed: {e}")),
+                    }
+                }
+            })
+            .await;
+            outcome.unwrap_or_else(|_| Err(format!("{url} neither finished nor failed")))
+        };
+        let http_url = format!("http://a.test:{http_port}/");
+        let result = async {
+            if early {
+                visit(http_url.clone()).await?;
+                if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != 0 {
+                    return Err("a change made while the engine started was lost".to_string());
+                }
+                return Ok(());
+            }
+            visit(http_url.clone()).await?;
+            if http.0.load(Ordering::SeqCst) == 0 {
+                return Err("the first navigation did not reach 127.0.0.1".to_string());
+            }
+            engine
+                .settings()
+                .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
+                .map_err(|e| format!("could not set dns.local.table: {e}"))?;
+            let before = http.0.load(Ordering::SeqCst);
+            visit(http_url.clone()).await?;
+            if http.1.load(Ordering::SeqCst) == 0 || http.0.load(Ordering::SeqCst) != before {
+                return Err(format!(
+                    "the navigation after the change did not go to ::1 (127.0.0.1: {}, ::1: {})",
+                    http.0.load(Ordering::SeqCst),
+                    http.1.load(Ordering::SeqCst)
+                ));
+            }
+            visit(format!("gopher://a.test:{gopher_port}/1/")).await?;
+            if gopher.1.load(Ordering::SeqCst) == 0 || gopher.0.load(Ordering::SeqCst) != 0 {
+                return Err("the gopher navigation after the change did not go to ::1".to_string());
+            }
+            engine.clear_dns_cache().await;
+            let before = http.1.load(Ordering::SeqCst);
+            visit(http_url).await?;
+            if http.1.load(Ordering::SeqCst) == before {
+                return Err("nothing loaded after the DNS cache was cleared".to_string());
+            }
+            Ok(())
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        match result {
+            Ok(()) => {
+                println!("http and gopher followed a.test to ::1 in the network process");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    })
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_dns_live() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
+/// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
+/// and checks its certificate there. The server runs in the test; its port and the CA that
+/// signed its certificate (hex DER) are the arguments. The certificate is for `dns.test`, and
+/// the server answers every A query with 127.0.0.1.
+fn doh() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(dns_port), Some(ca)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: doh <DoH server port> <CA certificate as hex DER>");
+        return 2;
+    };
+    let Some(dns_port) = dns_port.parse::<u16>().ok().filter(|&port| port != 0) else {
+        eprintln!("'{dns_port}' is not a port");
+        return 2;
+    };
+    let ca: Option<Vec<u8>> = (0..ca.len())
+        .step_by(2)
+        .map(|i| ca.get(i..i + 2).and_then(|byte| u8::from_str_radix(byte, 16).ok()))
+        .collect();
+    let Some(ca) = ca else {
+        eprintln!("the CA certificate is not hex");
+        return 2;
+    };
+    let Ok((port, server)) = serve_once() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let url = format!("https://dns.test:{dns_port}/dns-query");
+    let mut dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "doh",
+                "dns.remote.doh.url" => url.as_str(),
+                "dns.remote.bootstrap" => "127.0.0.1",
+                "dns.remote.fallback" => "off",
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                _ => "",
+            }
+            .to_string()
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if !dns.errors().is_empty() {
+        eprintln!("the DNS settings have errors: {:?}", dns.errors());
+        return 1;
+    }
+    dns.trust_only(ca);
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(format!("http://doh.test:{port}/"))
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    drop(server);
+    match outcome {
+        FetchOutcome::Ok { status: 200, body, .. } if body == BODY.as_bytes() => {
+            println!("doh.test resolved over DoH in the network process");
+            0
+        }
+        other => {
+            eprintln!("doh.test did not load through the network process: {other:?}");
             1
         }
     }
@@ -11256,7 +11930,8 @@ fn engine_net_events() -> i32 {
 /// leaves it with the `User-Agent` the settings name, and a request timeout set
 /// there ends a request the server never answers. argv[2] picks the variant:
 /// `default` (nothing set: the compat UA), `empty` (`net.user_agent` set to ""),
-/// `custom` (a UA of its own) or `timeout` (`net.timeout.request_secs` of 1).
+/// `custom` (a UA of its own), `timeout` (`net.timeout.request_secs` of 1) or
+/// `dns-override` (the host is only in `dns.local.table`).
 fn engine_net_settings() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
@@ -11284,10 +11959,18 @@ fn engine_net_settings() -> i32 {
         "empty" => (Some(""), gosub_engine::net::default_user_agent(None), false),
         "custom" => (Some(CUSTOM_UA), CUSTOM_UA.to_string(), false),
         "timeout" => (None, gosub_engine::net::default_user_agent(None), true),
+        "dns-override" => (None, gosub_engine::net::default_user_agent(None), false),
         other => {
-            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout");
+            eprintln!("unknown variant {other:?}; one of default, empty, custom, timeout, dns-override");
             return 2;
         }
+    };
+    // Only dns.local.table knows this name, so the request only arrives if the network
+    // process got the table.
+    let host = if variant == "dns-override" {
+        "harness.test"
+    } else {
+        "127.0.0.1"
     };
 
     // Records the `User-Agent` of each request; answers it, or with `hold`
@@ -11360,6 +12043,9 @@ fn engine_net_settings() -> i32 {
         if hold {
             settings.push(("net.timeout.request_secs", Setting::UInt(1)));
         }
+        if host != "127.0.0.1" {
+            settings.push(("dns.local.table", Setting::Map(vec![format!("{host}=127.0.0.1")])));
+        }
         for (key, value) in settings {
             if let Err(e) = engine.settings().set(key, value) {
                 eprintln!("could not set {key}: {e}");
@@ -11395,7 +12081,7 @@ fn engine_net_settings() -> i32 {
             eprintln!("could not create a tab");
             return 1;
         };
-        if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+        if tab.navigate(format!("http://{host}:{port}/")).await.is_err() {
             eprintln!("navigate failed");
             return 1;
         }
@@ -11780,6 +12466,137 @@ fn engine_gopher() -> i32 {
 
 #[cfg(not(feature = "gopher"))]
 fn engine_gopher() -> i32 {
+    eprintln!("this harness was built without the gopher feature");
+    2
+}
+
+/// A gopher navigation to a name only `dns.local.table` knows, with the network process on.
+/// It loads only if the network process resolves the name from the table.
+#[cfg(feature = "gopher")]
+fn engine_gopher_override() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        return 1;
+    };
+    let requests = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            served.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+        }
+    });
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.local.table", Setting::Map(vec!["gopher.test=127.0.0.1".into()])),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the request would be served in process");
+            return 1;
+        }
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        if tab.navigate(format!("gopher://gopher.test:{port}/1/")).await.is_err() {
+            eprintln!("navigate failed");
+            return 1;
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return Ok(()),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => return Err(error.to_string()),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => return Err(format!("event channel closed: {e}")),
+                }
+            }
+        })
+        .await;
+        let code = match outcome {
+            Ok(Ok(())) if requests.load(Ordering::SeqCst) > 0 => 0,
+            Ok(Ok(())) => {
+                eprintln!("the navigation finished but no request reached the server");
+                1
+            }
+            Ok(Err(error)) => {
+                eprintln!("navigation failed: {error}");
+                1
+            }
+            Err(_) => {
+                eprintln!("the navigation neither finished nor failed");
+                1
+            }
+        };
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        code
+    })
+}
+
+#[cfg(not(feature = "gopher"))]
+fn engine_gopher_override() -> i32 {
     eprintln!("this harness was built without the gopher feature");
     2
 }

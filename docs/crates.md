@@ -80,6 +80,10 @@ Runtime-selectable backend that bundles Cairo, Skia, and Vello behind a single `
 
 The async networking stack: streaming HTTP fetcher with priority queues, inflight coalescing, and redirect handling. It lives in its own project, [**gosub-sonar**](https://github.com/gosub-io/gosub-sonar), and is consumed from crates.io by `gosub_engine` (and by the other crates for one-shot fetches). Engine-specific networking concerns that sonar does not know about — UA decision requests, rich resource classification, request-reference tracking — live in `gosub_engine::net`.
 
+### gosub_dns
+
+Name resolution for the engine: the `Resolver` trait, `lookup` (the one entry point, which answers IP literals and `localhost` itself) `System`, the operating system's resolver, and `DnsConfig` with `build`, which turn the `dns.*` settings into the resolver (one that refuses every name when the settings are wrong). `gosub_engine` holds one resolver per process and asks it only through `net::ssrf::ReachPolicy`, which refuses a name with any answer beyond the document's address space; it is also the only resolver sonar gets. clippy bans name lookups outside this crate (`clippy.toml`).
+
 ------------------------------------------------------------------------
 
 ## Process isolation
@@ -154,6 +158,7 @@ flowchart TD
     interface("gosub_interface")
     config("gosub_config")
     net("gosub-sonar (external)")
+    dns("gosub_dns")
     css3("gosub_css3")
     html5("gosub_html5")
     svg("gosub_svg")
@@ -202,6 +207,7 @@ flowchart TD
     html5 --> engine
     css3 --> engine
     net --> engine
+    dns --> engine
     interface --> engine
     fontmgr --> engine
     pipeline --> engine

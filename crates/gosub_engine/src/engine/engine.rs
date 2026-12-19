@@ -614,6 +614,14 @@ impl<C: RenderConfiguration> GosubEngine<C> {
         self.io_handle.as_ref()?.net_pid().await
     }
 
+    /// Drop the cached DNS answers, in this process and in the network process, so the next
+    /// lookup of every name asks again. Nothing to do before `start()`.
+    pub async fn clear_dns_cache(&self) {
+        if let Some(io) = &self.io_handle {
+            io.clear_dns_cache().await;
+        }
+    }
+
     /// The cookie vault, when one runs (tools and tests).
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn cookie_vault(&self) -> Option<&Arc<crate::cookie_vault::client::CookieVault>> {

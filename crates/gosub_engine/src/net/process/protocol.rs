@@ -70,8 +70,9 @@ pub fn cut_string(s: String, max: usize) -> String {
 /// Broker → network process.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToNet {
-    /// What the `net.*` settings make of a fetcher. The first message on a new
-    /// link: the child builds its fetchers from it and takes nothing else first.
+    /// What the `net.*` and `dns.*` settings make of a fetcher. The first message
+    /// on a new link: the child builds its fetchers and its resolver from it and
+    /// takes nothing else first.
     Configure(Box<crate::net::FetcherSettings>),
     /// Prove the child is a network process before anything is entrusted to it.
     Ping,
@@ -92,6 +93,12 @@ pub enum ToNet {
     Audit { tag: RequestTag },
     /// The answer to [`FromNet::AskPin`] for the request with this tag.
     Pin { tag: RequestTag, answer: PinAnswer },
+    /// The `dns.*` settings or the system files they read changed: look names up this way
+    /// from the next lookup on, and drop the pooled connections, which were opened to the
+    /// addresses the old configuration gave.
+    Dns(Box<gosub_dns::DnsConfig>),
+    /// Drop the resolver's cached answers.
+    FlushDns,
 }
 
 /// What the broker answers when a request asks for a server's pin.
@@ -1144,6 +1151,42 @@ impl FetchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The DNS settings reach the network process as the broker read them, errors included,
+    /// so it fails closed on the same ones.
+    #[test]
+    fn the_dns_settings_cross_the_link_with_their_errors() {
+        let cfg = crate::engine::settings_store::default_config();
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.mode",
+            gosub_config::settings::Setting::String("doq".into()),
+        )
+        .unwrap();
+        gosub_config::StorageAdapter::set(
+            &storage,
+            "dns.local.table",
+            gosub_config::settings::Setting::Map(vec!["a.test=127.0.0.1".into(), "*.b.test=".into(), "junk".into()]),
+        )
+        .unwrap();
+        cfg.set_storage(Box::new(storage));
+        for settings in [
+            crate::net::FetcherSettings::default(),
+            crate::net::FetcherSettings::from_config(&cfg),
+        ] {
+            let (mut broker, mut child) = gosub_ipc::local_pair();
+            broker.send(&ToNet::Configure(Box::new(settings.clone()))).unwrap();
+            let Ok(ToNet::Configure(received)) = child.recv::<ToNet>() else {
+                panic!("not a Configure");
+            };
+            assert_eq!(*received, settings);
+        }
+        assert_eq!(crate::net::FetcherSettings::from_config(&cfg).dns.errors().len(), 1);
+        let dns = crate::net::FetcherSettings::from_config(&cfg).dns;
+        assert!(!dns.overrides.is_empty());
+        assert_eq!(dns.warnings().len(), 1);
+    }
 
     /// An identity crosses whole: what the network process presents is what the zone holds.
     #[test]

@@ -15,6 +15,7 @@ gosub-sonar = { version = "0.19.0", features = ["socks"] }
 sys-locale = "0.3"
 gosub_shared = { version = "0.1.1", path = "../gosub_shared" }
 gosub_config = { version = "0.1.1", path = "../gosub_config" }
+gosub_dns = { version = "0.1.0", path = "../gosub_dns" }
 gosub_html5 = { version = "0.1.1", path = "../gosub_html5" }
 gosub_css3 = { version = "0.1.2", path = "../gosub_css3" }
 gosub_interface = { version = "0.1.2", path = "../gosub_interface" }
@@ -83,6 +84,9 @@ brotli-decompressor = "6"
 flate2 = "1"
 # Download bodies are spooled to a temp file while the embedder decides (see net::router).
 tempfile = { workspace = true }
+# Watches /etc/resolv.conf and the hosts file, so a VPN or a new network applies without a
+# restart (see net::dns_watch).
+notify = { workspace = true }
 
 # Exercises the isolated components from a binary that dispatches child roles the
 # way an embedder must; `tests/process_isolation.rs` runs it. Pointless without
@@ -101,8 +105,14 @@ path = "src/bin/isolation-harness.rs"
 required-features = ["process-isolation"]
 
 [dev-dependencies]
+testing_logger = "0.1.1"
 # Builds small Brotli bombs for the web-font size-cap tests.
 brotli = "9"
+# The DoH server the sandboxed network process asks in the process isolation tests.
+h2 = "0.4.17"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+tokio-rustls = { version = "0.26", default-features = false }
 
 [features]
 default = ["sqlite_cookie_store", "process-isolation", "gopher", "finger", "gemini"]

@@ -1,0 +1,32 @@
+[package]
+name = "gosub_dns"
+version = "0.1.0"
+edition = "2021"
+authors = ["Gosub Community <info@gosub.io>"]
+license = "MIT"
+description = "Gosub name resolution: where a host name points, behind a Resolver trait"
+
+[dependencies]
+cow-utils = { workspace = true }
+futures-util = { workspace = true }
+hickory-resolver = { workspace = true }
+idna = { workspace = true }
+log = { workspace = true }
+parking_lot = { workspace = true }
+resolv-conf = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+url = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+h2 = "0.4.17"
+http = { workspace = true }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio = { workspace = true, features = ["net", "macros", "rt", "time", "io-util"] }
+
+[lints]
+workspace = true

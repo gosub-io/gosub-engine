@@ -348,6 +348,43 @@ mod test {
         assert_eq!(cfg.get_uint("scripting.heap_limit_bytes"), 64 * 1024 * 1024);
     }
 
+    /// The two DNS switches `dns.mode` replaced are gone from the schema. A store that still
+    /// holds them loads as before: nothing reads them, and the mode is the default.
+    #[test]
+    fn a_stored_value_for_a_removed_dns_switch_does_not_fail_the_load() {
+        let storage = gosub_config::storage::MemoryStorageAdapter::new();
+        for key in ["dns.remote.doh.enabled", "dns.remote.dot.enabled"] {
+            gosub_config::StorageAdapter::set(&storage, key, Setting::Bool(true)).unwrap();
+        }
+        gosub_config::StorageAdapter::set(&storage, "dns.remote.retries", Setting::UInt(7)).unwrap();
+        let cfg = default_config();
+        cfg.set_storage(Box::new(storage));
+        // The rest of the store came in with them.
+        assert_eq!(cfg.get_uint("dns.remote.retries"), 7);
+        assert!(cfg.get_info("dns.remote.doh.enabled").is_none());
+        assert!(cfg.get_info("dns.remote.dot.enabled").is_none());
+        assert_eq!(cfg.get_string("dns.mode"), "system");
+    }
+
+    /// Only the modes, and the fallbacks, that are built can be chosen.
+    #[test]
+    fn dns_mode_and_fallback_take_only_the_values_there_are() {
+        let cfg = default_config();
+        assert_eq!(cfg.get_string("dns.mode"), "system");
+        assert!(cfg.set("dns.mode", Setting::String("doq".into())).is_err());
+        assert!(cfg.set("dns.mode", Setting::Bool(true)).is_err());
+        let info = cfg.get_info("dns.mode").unwrap();
+        let values: Vec<&str> = info.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["system", "nameservers", "doh", "dot"]);
+        for mode in ["nameservers", "doh", "dot"] {
+            assert!(cfg.set("dns.mode", Setting::String(mode.into())).is_ok(), "{mode}");
+        }
+        // `ask` comes with the question it asks.
+        assert!(cfg.set("dns.remote.fallback", Setting::String("ask".into())).is_err());
+        assert_eq!(cfg.get_string("dns.remote.fallback"), "off");
+        assert!(cfg.set("dns.remote.fallback", Setting::String("silent".into())).is_ok());
+    }
+
     #[test]
     fn choices_follow_the_order_of_the_values() {
         let info = default_config().get_info("useragent.colorpicker.details").unwrap();
@@ -445,7 +482,8 @@ mod test {
     #[test]
     fn only_settings_read_once_need_a_restart() {
         // `fetcher_config_from` reads the net ones when a zone's fetchers start, `Engine::start`
-        // the process ones, and a new zone `security.storage_service`.
+        // the process ones, and a new zone `security.storage_service`. The I/O router reads
+        // `dns.*` again when one changes.
         let cfg = default_config();
         let mut restart: Vec<String> = cfg
             .find("*")
