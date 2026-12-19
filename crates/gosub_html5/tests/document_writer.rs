@@ -204,7 +204,7 @@ fn svg_mode_sets_attributes_per_element() {
     };
     assert_eq!(
         doc.write_svg_from_node(svg, &attrs),
-        "<svg viewBox=\"0 0 1 1\" fill=\"#fff\" color=\"a&quot;b\"><path fill=\"blue\" style=\"fill: green\"></path><rect fill=\"red\"></rect></svg>"
+        "<svg viewBox=\"0 0 1 1\" fill=\"#fff\" color=\"a&quot;b\" xmlns=\"http://www.w3.org/2000/svg\"><path fill=\"blue\" style=\"fill: green\"></path><rect fill=\"red\"></rect></svg>"
     );
 }
 
