@@ -334,6 +334,7 @@ impl ReportedRequest {
             | FetchOutcome::Failed { message, .. }
             | FetchOutcome::CertificateChanged { message, .. }
             | FetchOutcome::IdentityAsked { message, .. } => self.fail(message),
+            FetchOutcome::TooLarge { max } => self.fail(&NetError::BodyTooLarge { max: *max }.to_string()),
         }
     }
 
@@ -1318,6 +1319,7 @@ impl NetProcess {
                 *message = cut_string(std::mem::take(message), MAX_EVENT_STRING);
                 return reply;
             }
+            FetchOutcome::TooLarge { .. } => return reply,
             // An answer from a server the request reached over its own scheme, which pins and
             // so presents identities: what the user is asked to make one for.
             FetchOutcome::IdentityAsked {
@@ -1473,6 +1475,7 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. } => return Err(net_error(e)),
+        FetchOutcome::TooLarge { max } => return Err(NetError::BodyTooLarge { max }),
         // Checked where the reply was received (`plausible_reply`).
         FetchOutcome::IdentityAsked {
             url,
@@ -1673,6 +1676,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.meta().unwrap().peer_addr, Some(peer));
+    }
+
+    /// A body over its limit comes back from the network process as the error the
+    /// in-process fetcher gives, not as text: a caller can tell the limit from other
+    /// failures, and the request's observer hears it failed.
+    #[test]
+    fn a_body_over_its_limit_crosses_as_body_too_large() {
+        let wire = serde_json::to_vec(&FetchOutcome::TooLarge { max: 1024 }).unwrap();
+        let outcome: FetchOutcome = serde_json::from_slice(&wire).unwrap();
+        let reply = NetProcess::plausible_reply(
+            NetReply {
+                outcome,
+                ring: None,
+                stream_end: None,
+                redirects: None,
+            },
+            "https://site.test/",
+            &[],
+        );
+        let (seen, request) = reported();
+        request.finish(&reply.outcome);
+        assert_eq!(*seen.0.lock(), vec!["failed"]);
+        assert!(matches!(
+            outcome_to_result(reply),
+            Err(NetError::BodyTooLarge { max: 1024 })
+        ));
     }
 
     /// A reply's strings and headers are the child's: cut where cutting keeps

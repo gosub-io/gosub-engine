@@ -784,7 +784,7 @@ async fn perform_protocol(
                 presented: asked.presented,
                 certificates,
             },
-            None if certificates.is_empty() => FetchOutcome::Error(e.to_string()),
+            None if certificates.is_empty() => failure(&e),
             None => FetchOutcome::Failed {
                 message: e.to_string(),
                 certificates,
@@ -919,8 +919,16 @@ async fn perform_inner(
                 Err(e) => done(FetchOutcome::Error(format!("could not set up a body stream: {e}"))),
             }
         }
-        Ok(FetchResult::Error(e)) => done(FetchOutcome::Error(e.to_string())),
+        Ok(FetchResult::Error(e)) => done(failure(&e)),
         Err(_) => done(FetchOutcome::Error("the fetcher dropped the request".into())),
+    }
+}
+
+/// A failed request for the reply to the broker: its text, but the size limit as itself.
+fn failure(e: &NetError) -> FetchOutcome {
+    match e {
+        NetError::BodyTooLarge { max } => FetchOutcome::TooLarge { max: *max },
+        e => FetchOutcome::Error(e.to_string()),
     }
 }
 
@@ -946,7 +954,22 @@ pub(crate) fn set_cookie_text(value: &[u8]) -> Option<&str> {
 
 #[cfg(test)]
 mod reply_tests {
-    use super::reply_headers;
+    use super::{failure, reply_headers};
+    use crate::net::process::protocol::FetchOutcome;
+    use crate::net::types::NetError;
+
+    /// The size limit goes to the broker as itself; any other failure as its text.
+    #[test]
+    fn a_failure_goes_to_the_broker_typed_only_for_the_limit() {
+        assert!(matches!(
+            failure(&NetError::BodyTooLarge { max: 1024 }),
+            FetchOutcome::TooLarge { max: 1024 }
+        ));
+        assert!(matches!(
+            failure(&NetError::Timeout("read idle timeout".into())),
+            FetchOutcome::Error(e) if e.contains("read idle timeout")
+        ));
+    }
 
     /// The vault is given every `Set-Cookie` that reads as text, a non-ASCII
     /// one included, and only those leave the reply; one that does not read

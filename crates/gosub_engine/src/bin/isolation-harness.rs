@@ -351,6 +351,11 @@ fn resolve() -> i32 {
         | FetchOutcome::IdentityAsked { message: e, .. } => {
             println!("resolution failed as it should: {e}")
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("a .invalid name must not resolve, got a body over {max} bytes");
+            net.shutdown();
+            return 1;
+        }
     }
 
     // 2. The strict fetchers classify the loopback literal at the hop: neither
@@ -370,6 +375,11 @@ fn resolve() -> i32 {
             | FetchOutcome::CertificateChanged { message: e, .. }
             | FetchOutcome::IdentityAsked { message: e, .. } => {
                 eprintln!("{reach:?} fetcher failed for the wrong reason: {e}");
+                net.shutdown();
+                return 1;
+            }
+            FetchOutcome::TooLarge { max } => {
+                eprintln!("{reach:?} fetcher reached loopback, for a body over {max} bytes");
                 net.shutdown();
                 return 1;
             }
@@ -8568,6 +8578,7 @@ fn stream() -> i32 {
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
         | FetchOutcome::IdentityAsked { message: e, .. } => Err(format!("fetch failed: {e}")),
+        FetchOutcome::TooLarge { max } => Err(format!("fetch failed: body over {max} bytes")),
     };
     net.shutdown();
     drop(server);
@@ -10099,6 +10110,10 @@ fn direct() -> i32 {
             eprintln!("fetch through the network process failed: {e}");
             1
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("fetch through the network process failed: body over {max} bytes");
+            1
+        }
     }
 }
 
@@ -10513,6 +10528,11 @@ fn oversized() -> i32 {
             net.shutdown();
             return 1;
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("the oversized body failed: over {max} bytes, but nothing set a limit");
+            net.shutdown();
+            return 1;
+        }
         FetchOutcome::Ok { body, .. } => {
             eprintln!("a {}-byte body cannot have crossed a frame here", body.len());
             net.shutdown();
@@ -10551,6 +10571,10 @@ fn oversized() -> i32 {
         | FetchOutcome::CertificateChanged { message: e, .. }
         | FetchOutcome::IdentityAsked { message: e, .. } => {
             eprintln!("the link did not survive the oversized body: {e}");
+            1
+        }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("second fetch: body over {max} bytes, but nothing set a limit");
             1
         }
         FetchOutcome::Streaming { .. } => {
@@ -10722,8 +10746,22 @@ fn engine_cache_mode() -> i32 {
                 return 1;
             }
         }
+        // Refused by the limit, not by a timeout or a send that failed, and only after the
+        // server was asked: the source view reports the error's text.
+        let limit = gosub_sonar::net::types::NetError::BodyTooLarge { max: 1024 }.to_string();
         match source(&format!("http://127.0.0.1:{port}/big"), None).await {
-            Err(_) => {}
+            Err(e) if e == limit && asked("/big") == 1 => {}
+            Err(e) if e == limit => {
+                eprintln!(
+                    "the 4 KiB source was refused, but the server was asked {} times, not once",
+                    asked("/big")
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("the 4 KiB source failed with {e:?}, not the document limit's {limit:?}");
+                return 1;
+            }
             Ok(body) => {
                 eprintln!(
                     "a {}-byte source over the 1024-byte document limit was read whole",
