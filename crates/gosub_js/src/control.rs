@@ -25,9 +25,10 @@ pub struct RealmOptions {
     /// [`Ended::OutOfMemory`](crate::Ended::OutOfMemory). A limit, not isolation: an engine
     /// that cannot stop an allocation in time may still abort the process.
     ///
-    /// Engines: V8 per isolate, through the near-heap-limit callback; a limit of a few MiB or
-    /// less, or a single allocation larger than the limit, can abort the process. SpiderMonkey
-    /// per context, a soft cap (`JSGC_MAX_BYTES`).
+    /// Engines: V8 per isolate, through the near-heap-limit callback. A script that reaches
+    /// the limit can still grow the heap to twice the limit, or to 1 GiB past it if that is
+    /// more, before it ends: some allocations do not stop for the end. With the JIT on, a limit of a few MiB or less can
+    /// abort the process. SpiderMonkey per context, a soft cap (`JSGC_MAX_BYTES`).
     ///
     /// The memory of array buffers is limited to as many bytes again, apart from the heap: an
     /// `ArrayBuffer` that would go past it is a `RangeError`. A resizable or growable buffer

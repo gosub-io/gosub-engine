@@ -3835,8 +3835,7 @@ fn check_heap_limit<R: Runtime>() {
     .unwrap();
     // a dictionary-mode fill runs in V8's runtime, which does not look at the request to end
     // it: it goes past the limit and returns. It is the one that ends, not what runs next.
-    // The fill takes both of `near_heap_limit`'s raises: under 32 MiB, 1.3e6 entries stay
-    // below the limit and 3e6 abort the process, so 2e6 sits in that window
+    // Under 32 MiB, 1.3e6 entries stay below the limit and 2e6 go past it
     const FILL: &str = "new Array(4e7).fill(0, 0, 2e6); 1";
     // and throws after it: ended too, not reported as what it threw
     const FILL_THROW: &str = "new Array(4e7).fill(0, 0, 2e6); throw 1";
@@ -3972,6 +3971,32 @@ fn check_heap_limit<R: Runtime>() {
     for _ in 0..3 {
         small.enter(|s| assert_eq!(ended::<R>(s, HOARD), Some(Ended::OutOfMemory)));
         small.enter(|s| check!(s, "1 + 1 === 2"));
+    }
+}
+
+/// Allocations that do not look at the request to end the script, each larger than half
+/// the limit: the table a fill of a dictionary-mode array grows. Each ends the script, and
+/// the realm stays usable.
+fn check_allocations_past_the_limit<R: Runtime>() {
+    start::<R>();
+    let mut realm = R::Realm::new(&RealmOptions {
+        heap_limit: Some(32 * 1024 * 1024),
+    })
+    .unwrap();
+    let cases = [
+        "new Array(4e7).fill(0); 1",
+        "new Array(4e7).fill(0, 0, 3e6); 1",
+        // a second one that starts past the limit, while the first is kept
+        "const k = []; for (let i = 0; i < 2; i++) k.push(new Array(4e8).fill(0, 0, 2e7)); 1",
+        // kept by the global after the script ended
+        "globalThis.kept = new Array(4e7).fill(0); 1",
+    ];
+    for code in cases {
+        realm.enter(|s| {
+            assert_eq!(ended::<R>(s, code), Some(Ended::OutOfMemory), "{code}");
+            check!(s, "1 + 1 === 2");
+        });
+        realm.enter(|s| check!(s, "1 + 1 === 2"));
     }
 }
 
@@ -4619,6 +4644,29 @@ fn namespaces() {
 #[test]
 fn heap_limit() {
     check_heap_limit::<V8>();
+}
+
+const PAST_LIMIT_PROBE: &str = "GOSUB_JS_PAST_LIMIT_PROBE";
+
+/// In its own process: on failure V8 aborts it.
+#[test]
+fn allocations_past_the_limit_end_the_script() {
+    if std::env::var_os(PAST_LIMIT_PROBE).is_some() {
+        check_allocations_past_the_limit::<V8>();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "allocations_past_the_limit_end_the_script",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PAST_LIMIT_PROBE, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?}: {stderr}", output.status);
 }
 
 #[test]

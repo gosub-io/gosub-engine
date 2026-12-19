@@ -140,12 +140,24 @@ impl HeapLimit {
     }
 }
 
+/// The least `near_heap_limit` raises the limit by. V8 does not say how much it needs, and
+/// some allocations do not look at the request to end the script: the table a fill of a
+/// dictionary-mode array grows is one allocation, which needed a step of more than 128 MiB
+/// (V8 throws for a bigger table). With half of a small limit as the step, that aborts the
+/// process.
+const MIN_RAISE: usize = 256 << 20;
+
+/// How far past the limit V8 applied `near_heap_limit` raises it, at least. Room for a second
+/// such allocation that starts near the limit: a script that keeps the first one's array and
+/// fills another went past twice a 512 MiB limit.
+const MIN_HEADROOM: usize = 4 * MIN_RAISE;
+
 /// V8 calls this when the heap is about to exceed its limit, and aborts the process if the
-/// limit is not raised. So end the script and raise the limit to let it unwind - but to at
-/// most twice the limit V8 applied. A script that is still allocating by then takes the
-/// process down. Seen with the JIT on at V8's smallest heap, where an optimized loop sees the
-/// request only when its interrupt budget runs out (not seen jitless), and for one allocation
-/// larger than what is left.
+/// limit is not raised. So end the script and raise the limit to let it unwind: by half the
+/// limit V8 applied or `MIN_RAISE`, to at most twice that limit or `MIN_HEADROOM` past it. A
+/// script that is still allocating by then takes the process down. Seen with the JIT on at
+/// V8's smallest heap, where an optimized loop sees the request only when its interrupt budget
+/// runs out (not seen jitless).
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, initial_limit: usize) -> usize {
     // SAFETY: `data` is the `HeapLimit` the isolate's owner keeps until it uninstalls this
     // or drops the isolate.
@@ -170,9 +182,11 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current_limit: usize, in
 
     // count from what V8 applied, which `restore` puts back
     heap.applied.store(initial_limit, Ordering::SeqCst);
-    let ceiling = initial_limit.saturating_mul(2);
+    let ceiling = initial_limit
+        .saturating_mul(2)
+        .max(initial_limit.saturating_add(MIN_HEADROOM));
     current_limit
-        .saturating_add(initial_limit / 2)
+        .saturating_add((initial_limit / 2).max(MIN_RAISE))
         .min(ceiling)
         .max(current_limit)
 }
