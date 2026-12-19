@@ -481,10 +481,9 @@ mod test {
 
     #[test]
     fn only_settings_read_once_need_a_restart() {
-        // `fetcher_config_from` reads the net ones when a zone's fetchers start, the I/O router
-        // and the network process `dns.mode`, `dns.local.*` and `dns.remote.*` when they
-        // build their resolver, `Engine::start` the process ones, and a new zone
-        // `security.storage_service`.
+        // `fetcher_config_from` reads the net ones when a zone's fetchers start, `Engine::start`
+        // the process ones, and a new zone `security.storage_service`. The I/O router reads
+        // `dns.*` again when one changes.
         let cfg = default_config();
         let mut restart: Vec<String> = cfg
             .find("*")
@@ -495,17 +494,6 @@ mod test {
         assert_eq!(
             restart,
             [
-                "dns.local.enabled",
-                "dns.local.table",
-                "dns.mode",
-                "dns.remote.bootstrap",
-                "dns.remote.doh.url",
-                "dns.remote.dot.server",
-                "dns.remote.fallback",
-                "dns.remote.nameservers",
-                "dns.remote.retries",
-                "dns.remote.timeout",
-                "dns.remote.use_hosts_file",
                 "net.http.global_slots",
                 "net.http.per_origin_h1",
                 "net.http.per_origin_h2",

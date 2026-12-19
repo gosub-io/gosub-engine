@@ -84,6 +84,9 @@ brotli-decompressor = "6"
 flate2 = "1"
 # Download bodies are spooled to a temp file while the embedder decides (see net::router).
 tempfile = { workspace = true }
+# Watches /etc/resolv.conf and the hosts file, so a VPN or a new network applies without a
+# restart (see net::dns_watch).
+notify = { workspace = true }
 
 # Exercises the isolated components from a binary that dispatches child roles the
 # way an embedder must; `tests/process_isolation.rs` runs it. Pointless without

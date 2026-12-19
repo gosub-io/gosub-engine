@@ -13,7 +13,24 @@ pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
     FetcherSettings::read(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
 }
 
-/// What the `net.*` and `dns.*` settings set on a fetcher, read once from the settings store.
+/// The `dns.*` settings, with the system files they need read from `files`.
+pub(crate) fn dns_config_from(cfg: &gosub_config::Config, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
+    // `value_string` because `get_string` warns on a setting that is not a string, and
+    // dns.local.* are a bool and a map.
+    gosub_dns::DnsConfig::from_settings_in(
+        |key| match cfg.get(key) {
+            Ok(Some(value)) => value.value_string(),
+            Ok(None) => String::new(),
+            Err(err) => {
+                log::warn!("config error: {err}");
+                String::new()
+            }
+        },
+        files,
+    )
+}
+
+/// What the `net.*` and `dns.*` settings set on a fetcher, as read from the settings store.
 ///
 /// Plain values, so the network process can be handed them over its link: it has no settings
 /// store of its own, and its fetchers have to send the same `User-Agent`, keep the same
@@ -35,16 +52,12 @@ pub struct FetcherSettings {
 
 impl FetcherSettings {
     pub fn from_config(cfg: &gosub_config::Config) -> Self {
-        // `value_string` because `get_string` warns on a setting that is not a string, and
-        // dns.local.* are a bool and a map.
-        let dns = gosub_dns::DnsConfig::from_settings(|key| match cfg.get(key) {
-            Ok(Some(value)) => value.value_string(),
-            Ok(None) => String::new(),
-            Err(err) => {
-                log::warn!("config error: {err}");
-                String::new()
-            }
-        });
+        Self::read(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
+    }
+
+    /// The `net.*` settings from `cfg`, with `dns` read already.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) fn with_dns(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         Self::read(cfg, dns)
     }
 
