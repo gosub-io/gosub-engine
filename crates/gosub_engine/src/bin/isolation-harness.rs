@@ -626,7 +626,7 @@ fn no_ipv6_loopback(e: &std::io::Error) -> bool {
 
 /// An HTTP server on `listener` that answers every request with `body` and keeps the
 /// connection open for the next, as a server the fetcher pools a connection to. Counts the
-/// requests.
+/// requests for `/`: a navigation's favicon can come in after the navigation finished.
 fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = Arc::clone(&requests);
@@ -645,7 +645,9 @@ fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::ato
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
                 }
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if head.starts_with(b"GET / ") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
