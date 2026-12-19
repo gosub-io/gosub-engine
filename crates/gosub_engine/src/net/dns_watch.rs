@@ -508,7 +508,8 @@ mod tests {
 
     /// A directory that cannot be watched now (no read permission here; out of inotify
     /// watches in practice) is tried again at the next update, and watched once it can be.
-    #[cfg(unix)]
+    // inotify needs read permission on the directory; FSEvents does not.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_watch_that_could_not_be_set_is_tried_again() {
         use std::os::unix::fs::PermissionsExt;
@@ -547,7 +548,8 @@ mod tests {
 
     /// One directory watched and another not: with no files left to watch, the watch that was
     /// set goes too.
-    #[cfg(unix)]
+    // inotify needs read permission on the directory; FSEvents does not.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_partly_set_watch_goes_when_nothing_is_left_to_watch() {
         use std::os::unix::fs::PermissionsExt;
