@@ -181,7 +181,7 @@ fn write_node<C: HasDocument>(
     let mut stack = vec![Step::Enter(root)];
     let (add_svg_namespace, add_xlink_namespace) =
         if format == Format::Xml && doc.node_type(root) == NodeType::ElementNode {
-            missing_xml_namespaces(root, doc)
+            missing_xml_namespaces::<C>(root, doc)
         } else {
             (false, false)
         };
