@@ -474,6 +474,7 @@ impl ServerCertVerifier for Recording {
 mod tests {
     use super::*;
     use hickory_resolver::proto::op::{Message, ResponseCode};
+    use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
     use hickory_resolver::proto::rr::rdata::{A, AAAA};
     use hickory_resolver::proto::rr::{RData, Record, RecordType};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -493,19 +494,29 @@ mod tests {
         Unavailable,
     }
 
+    /// A query a test server got.
+    #[derive(Debug, Clone)]
+    struct Asked {
+        name: String,
+        /// The size of the DNS message, without the DoT length or the HTTP framing.
+        size: usize,
+        /// It carries the EDNS padding option.
+        padded: bool,
+    }
+
     /// A DoH or DoT server on loopback.
     struct TestServer {
         port: u16,
         /// The CA that signed its certificate, to trust.
         ca: Vec<u8>,
-        /// The names it was asked for.
-        asked: Arc<Mutex<Vec<String>>>,
+        /// The queries it got.
+        asked: Arc<Mutex<Vec<Asked>>>,
         behaviour: Arc<Mutex<Behaviour>>,
     }
 
     impl TestServer {
         fn asked(&self) -> Vec<String> {
-            self.asked.lock().clone()
+            self.asked.lock().iter().map(|asked| asked.name.clone()).collect()
         }
 
         fn set(&self, behaviour: Behaviour) {
@@ -575,7 +586,7 @@ mod tests {
 
     async fn serve_dot(
         tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-        asked: Arc<Mutex<Vec<String>>>,
+        asked: Arc<Mutex<Vec<Asked>>>,
         behaviour: Arc<Mutex<Behaviour>>,
     ) {
         // Each query on its own: hickory sends the next before the last is answered.
@@ -603,7 +614,7 @@ mod tests {
 
     async fn serve_doh(
         tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-        asked: Arc<Mutex<Vec<String>>>,
+        asked: Arc<Mutex<Vec<Asked>>>,
         behaviour: Arc<Mutex<Behaviour>>,
     ) {
         let Ok(mut connection) = h2::server::handshake(tls).await else {
@@ -650,15 +661,24 @@ mod tests {
     /// and half.test (whose A query has no records), and for the A query of mixed2.test
     /// (whose AAAA query is a SERVFAIL). alias.test and toslow.test are answered with an alias
     /// only, to a.test and slow.test.
-    fn reply(query: &[u8], asked: &Mutex<Vec<String>>) -> Option<Vec<u8>> {
+    fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
+        let size = query.len();
         let request = Message::from_vec(query).ok()?;
         let query = request.queries.first()?.clone();
         let name = query.name().to_ascii();
         let name = name.trim_end_matches('.').to_string();
+        let padded = request
+            .edns
+            .as_ref()
+            .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some());
         let times = {
             let mut asked = asked.lock();
-            asked.push(name.clone());
-            asked.iter().filter(|asked| **asked == name).count()
+            asked.push(Asked {
+                name: name.clone(),
+                size,
+                padded,
+            });
+            asked.iter().filter(|asked| asked.name == name).count()
         };
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         response.metadata.recursion_available = true;
@@ -784,6 +804,47 @@ mod tests {
             assert!(answer.valid_until.is_some());
             assert!(server.asked().iter().any(|name| name == "a.test"));
             assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+        }
+    }
+
+    /// Every query is padded to a multiple of 128 bytes (RFC 8467 section 4.1), so its size
+    /// tells the name's length only to the nearest block. The edge name is 128 bytes with an
+    /// empty padding option, and one byte more needs the next block; the long one is over 128
+    /// bytes unpadded. The alias is asked twice, for itself and for its target.
+    #[tokio::test]
+    async fn doh_and_dot_queries_are_padded_to_a_multiple_of_128_bytes() {
+        let edge = format!("{}.{}.test", "x".repeat(63), "y".repeat(26));
+        let over = format!("{}.{}.test", "x".repeat(63), "y".repeat(27));
+        let long = format!("{0}.{0}.{0}.test", "z".repeat(63));
+        for doh in [true, false] {
+            let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+            let (dns, _) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Off),
+                doh,
+                PROBE_EVERY,
+            );
+            let names = [
+                ("a.test", 128),
+                (edge.as_str(), 128),
+                (over.as_str(), 256),
+                (long.as_str(), 256),
+            ];
+            for (name, size) in names {
+                let _ = lookup(&dns, name, Purpose::Page).await;
+                let asked: Vec<Asked> = server.asked.lock().iter().filter(|a| a.name == name).cloned().collect();
+                assert_eq!(asked.len(), 2, "doh {doh} {name}: {asked:?}");
+                assert!(
+                    asked.iter().all(|a| a.padded && a.size == size),
+                    "doh {doh} {name}: {asked:?}"
+                );
+            }
+            lookup(&dns, "alias.test", Purpose::Page).await.unwrap();
+            let asked = server.asked.lock().clone();
+            assert!(asked.iter().any(|a| a.name == "alias.test"), "doh {doh}");
+            assert!(
+                asked.iter().all(|a| a.padded && a.size % 128 == 0),
+                "doh {doh}: {asked:?}"
+            );
         }
     }
 
