@@ -601,13 +601,27 @@ fn loopback_pair() -> Result<Option<(TcpListener, TcpListener)>, String> {
             Ok(v6) => return Ok(Some((v4, v6))),
             // Another process holds the port on ::1: try another.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = e.to_string(),
-            Err(e) => {
+            Err(e) if no_ipv6_loopback(&e) => {
                 println!("skipped: no IPv6 loopback ({e})");
                 return Ok(None);
             }
+            Err(e) => return Err(format!("cannot listen on ::1: {e}")),
         }
     }
     Err(format!("no port free on both 127.0.0.1 and ::1: {last}"))
+}
+
+/// Whether `e`, from listening on ::1, says the machine has no IPv6 loopback, rather than
+/// that this one listen failed (out of descriptors, say).
+fn no_ipv6_loopback(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let unsupported = e.raw_os_error() == Some(libc::EAFNOSUPPORT);
+    // WSAEAFNOSUPPORT
+    #[cfg(windows)]
+    let unsupported = e.raw_os_error() == Some(10047);
+    #[cfg(not(any(unix, windows)))]
+    let unsupported = false;
+    unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
 }
 
 /// An HTTP server on `listener` that answers every request with `body` and keeps the
@@ -805,12 +819,13 @@ fn engine_dns_live() -> i32 {
     let early = std::env::args().nth(2).as_deref() == Some("early");
     let pairs = (loopback_pair(), loopback_pair());
     let ((http_v4, http_v6), (gopher_v4, gopher_v6)) = match pairs {
-        (Ok(Some(http)), Ok(Some(gopher))) => (http, gopher),
-        (Ok(None), _) | (_, Ok(None)) => return 0,
+        // An error in either is not hidden by a skip in the other.
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("{e}");
             return 1;
         }
+        (Ok(Some(http)), Ok(Some(gopher))) => (http, gopher),
+        _ => return 0,
     };
     let (Ok(http_port), Ok(gopher_port)) = (http_v4.local_addr(), gopher_v4.local_addr()) else {
         return 1;

@@ -2016,6 +2016,18 @@ mod tests {
     /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
     /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
     /// an IPv6 loopback: the test is skipped there.
+    /// Only a machine without an IPv6 loopback skips the tests that need one; running out of
+    /// descriptors fails them.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_ipv6_loopback_skips() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(no_ipv6_loopback(&error(libc::EAFNOSUPPORT)));
+        assert!(no_ipv6_loopback(&error(libc::EADDRNOTAVAIL)));
+        assert!(!no_ipv6_loopback(&error(libc::EMFILE)));
+        assert!(!no_ipv6_loopback(&error(libc::EACCES)));
+    }
+
     fn first_and_second() -> Option<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
         for _ in 0..8 {
             let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2027,13 +2039,27 @@ mod tests {
                 }
                 // Another process holds the port on ::1: try another.
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
-                Err(e) => {
+                Err(e) if no_ipv6_loopback(&e) => {
                     eprintln!("skipped: no IPv6 loopback ({e})");
                     return None;
                 }
+                Err(e) => panic!("cannot listen on ::1: {e}"),
             }
         }
         panic!("no port free on both 127.0.0.1 and ::1");
+    }
+
+    /// Whether `e`, from listening on ::1, says the machine has no IPv6 loopback, rather than
+    /// that this one listen failed (out of descriptors, say).
+    fn no_ipv6_loopback(e: &std::io::Error) -> bool {
+        #[cfg(unix)]
+        let unsupported = e.raw_os_error() == Some(libc::EAFNOSUPPORT);
+        // WSAEAFNOSUPPORT
+        #[cfg(windows)]
+        let unsupported = e.raw_os_error() == Some(10047);
+        #[cfg(not(any(unix, windows)))]
+        let unsupported = false;
+        unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
     }
 
     /// A GET of `url` through the I/O thread, as a navigation of `zone`: the body, or the error.
