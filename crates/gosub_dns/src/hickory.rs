@@ -6,11 +6,12 @@ use crate::{Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverOpts};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle, RetryDnsHandle};
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
-use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Query, ResponseCode};
+use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Edns, Query, ResponseCode};
+use hickory_resolver::proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::{ConnectionProvider, Hosts, NameServerPool, PoolContext, TlsConfig};
 use std::io::ErrorKind;
@@ -24,7 +25,8 @@ pub(crate) type Client = RetryDnsHandle<NameServerPool<Heard>>;
 pub(crate) type OnReply = Arc<dyn Fn() + Send + Sync>;
 
 /// hickory's own connections, with each reply reported to `on_reply`: the pool and the
-/// retries keep one error of several, and rank a timeout above an error answer.
+/// retries keep one error of several, and rank a timeout above an error answer. Queries over
+/// TLS and HTTPS are padded.
 #[derive(Clone)]
 pub(crate) struct Heard {
     runtime: TokioRuntimeProvider,
@@ -44,9 +46,14 @@ impl ConnectionProvider for Heard {
     ) -> Result<Self::FutureConn, NetError> {
         let connecting = self.runtime.new_connection(ip, config, cx)?;
         let on_reply = Arc::clone(&self.on_reply);
+        // Not on an unencrypted transport (RFC 7830 section 6).
+        let pad = matches!(
+            config.protocol,
+            ProtocolConfig::Tls { .. } | ProtocolConfig::Https { .. }
+        );
         Ok(async move {
             let conn = connecting.await?;
-            Ok(HeardConn { conn, on_reply })
+            Ok(HeardConn { conn, on_reply, pad })
         }
         .boxed())
     }
@@ -60,13 +67,18 @@ impl ConnectionProvider for Heard {
 pub(crate) struct HeardConn {
     conn: DnsExchange<TokioRuntimeProvider>,
     on_reply: OnReply,
+    /// Pads each query, so its size does not give the name away.
+    pad: bool,
 }
 
 impl DnsHandle for HeardConn {
     type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
     type Runtime = TokioRuntimeProvider;
 
-    fn send(&self, request: DnsRequest) -> Self::Response {
+    fn send(&self, mut request: DnsRequest) -> Self::Response {
+        if self.pad {
+            pad(&mut request);
+        }
         let on_reply = Arc::clone(&self.on_reply);
         self.conn
             .send(request)
@@ -76,6 +88,27 @@ impl DnsHandle for HeardConn {
                 }
             })
             .boxed()
+    }
+}
+
+/// The block size a padded query is a multiple of (RFC 8467 section 4.1).
+const PADDING_BLOCK: usize = 128;
+
+/// Adds the EDNS(0) padding option (RFC 7830), filled with zeros up to the next multiple of
+/// `PADDING_BLOCK` bytes. The ids hickory sets later do not change the length.
+fn pad(request: &mut DnsRequest) {
+    let padding = |len: usize| EdnsOption::Unknown(EdnsCode::Padding.into(), vec![0; len]);
+    let options = request.edns.get_or_insert_with(Edns::new).options_mut();
+    options.remove(EdnsCode::Padding);
+    // Measured with the option in, empty: its own 4 bytes count too.
+    options.insert(padding(0));
+    let Ok(len) = request.to_vec().map(|bytes| bytes.len()) else {
+        return;
+    };
+    let fill = (PADDING_BLOCK - len % PADDING_BLOCK) % PADDING_BLOCK;
+    if let Some(edns) = request.edns.as_mut() {
+        edns.options_mut().remove(EdnsCode::Padding);
+        edns.options_mut().insert(padding(fill));
     }
 }
 
@@ -466,8 +499,8 @@ mod tests {
         truncate_udp: bool,
     }
 
-    /// (name, type, "udp" or "tcp") of each query the server got.
-    type Asked = Mutex<Vec<(String, RecordType, &'static str)>>;
+    /// (name, type, "udp" or "tcp", padded) of each query the server got.
+    type Asked = Mutex<Vec<(String, RecordType, &'static str, bool)>>;
 
     /// A DNS server on loopback, UDP and TCP on one port.
     struct Server {
@@ -481,8 +514,8 @@ mod tests {
             self.asked
                 .lock()
                 .iter()
-                .filter(|(_, k, _)| *k == kind)
-                .map(|(name, _, transport)| (name.clone(), *transport))
+                .filter(|(_, k, _, _)| *k == kind)
+                .map(|(name, _, transport, _)| (name.clone(), *transport))
                 .collect()
         }
     }
@@ -552,7 +585,11 @@ mod tests {
             .map(|label| String::from_utf8_lossy(label).into_owned())
             .collect::<Vec<_>>()
             .join(".");
-        asked.lock().push((name.clone(), query.query_type(), transport));
+        let padded = request
+            .edns
+            .as_ref()
+            .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some());
+        asked.lock().push((name.clone(), query.query_type(), transport, padded));
         if zone.silent {
             return None;
         }
@@ -834,7 +871,7 @@ mod tests {
         }
         // A backslash is a character, not an escape: the server gets the name given.
         let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver).await;
-        let asked = server.asked.lock().last().map(|(n, _, _)| n.clone());
+        let asked = server.asked.lock().last().map(|(n, _, _, _)| n.clone());
         assert_eq!(asked.as_deref(), Some("a\\.b.test"));
 
         let before = server.asked.lock().len();
@@ -1024,5 +1061,52 @@ mod tests {
             server.asked(RecordType::A),
             [("big.test".to_string(), "udp"), ("big.test".to_string(), "tcp")]
         );
+    }
+
+    /// A request without EDNS gets it, and a padding option already on the request is
+    /// replaced, not added to.
+    #[test]
+    fn pad_adds_edns_and_replaces_an_earlier_padding_option() {
+        let query = Query::query(query_name("a.test").unwrap(), RecordType::A);
+        let mut options = DnsRequestOptions::default();
+        options.use_edns = false;
+        let mut request = DnsRequest::from_query(query.clone(), options);
+        assert!(request.edns.is_none());
+        pad(&mut request);
+        assert!(request.edns.is_some());
+        assert_eq!(request.to_vec().unwrap().len() % PADDING_BLOCK, 0);
+
+        let mut request = DnsRequest::from_query(query, DnsRequestOptions::default());
+        let options = request.edns.as_mut().unwrap().options_mut();
+        options.insert(EdnsOption::Unknown(EdnsCode::Padding.into(), vec![0; 50]));
+        options.insert(EdnsOption::Unknown(EdnsCode::Padding.into(), vec![0; 3]));
+        options.insert(EdnsOption::Unknown(65001, vec![1, 2]));
+        pad(&mut request);
+        let edns = request.edns.as_ref().unwrap();
+        assert_eq!(edns.options().get_all(EdnsCode::Padding).len(), 1);
+        assert!(edns.option(EdnsCode::Unknown(65001)).is_some());
+        assert_eq!(request.to_vec().unwrap().len(), PADDING_BLOCK);
+    }
+
+    /// Plain UDP and TCP are readable on the wire anyway: their queries are not padded.
+    #[tokio::test]
+    async fn nameservers_mode_does_not_pad() {
+        let server = server(Zone {
+            truncate_udp: true,
+            ..zone(&[("big.test", &["192.0.2.1"], 300)])
+        })
+        .await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        lookup(&dns, "big.test", Purpose::Page).await.unwrap();
+        let asked = server.asked.lock().clone();
+        assert!(
+            asked.iter().any(|(_, _, transport, _)| *transport == "udp"),
+            "{asked:?}"
+        );
+        assert!(
+            asked.iter().any(|(_, _, transport, _)| *transport == "tcp"),
+            "{asked:?}"
+        );
+        assert!(asked.iter().all(|(_, _, _, padded)| !padded), "{asked:?}");
     }
 }
