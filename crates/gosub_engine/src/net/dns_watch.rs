@@ -142,6 +142,22 @@ impl DnsWatch {
     }
 }
 
+/// What `event` means for the watch: `None` when it is about nothing watched, else whether the
+/// watch has to be set again before the files are read.
+fn reaction(event: &notify::Event, paths: &BTreeSet<PathBuf>, dirs: &BTreeSet<PathBuf>) -> Option<bool> {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return None;
+    }
+    // The event queue ran over and changes were lost; it names no paths.
+    if event.need_rescan() {
+        return Some(true);
+    }
+    if !event.paths.iter().any(|path| paths.contains(path)) {
+        return None;
+    }
+    Some(event.paths.iter().any(|path| dirs.contains(path)))
+}
+
 fn start(
     plan: &Plan,
     changed: impl Fn() + Send + Sync + 'static,
@@ -149,14 +165,14 @@ fn start(
 ) -> (Option<notify::RecommendedWatcher>, bool) {
     let (paths, dirs) = (plan.paths.clone(), plan.dirs.clone());
     let handler = move |event: notify::Result<notify::Event>| match event {
-        Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
-        Ok(event) if event.paths.iter().any(|path| paths.contains(path)) => {
-            if event.paths.iter().any(|path| dirs.contains(path)) {
-                stale.store(true, Ordering::Release);
+        Ok(event) => {
+            if let Some(set_again) = reaction(&event, &paths, &dirs) {
+                if set_again {
+                    stale.store(true, Ordering::Release);
+                }
+                changed();
             }
-            changed();
         }
-        Ok(_) => {}
         Err(e) => log::debug!("dns: watching the system files: {e}"),
     };
     let config = notify::Config::default().with_event_kinds(EventKindMask::CORE);
@@ -465,6 +481,29 @@ mod tests {
             "the removal set the watch again twice"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Events lost to a full queue (inotify says so in an event without paths) make the files
+    /// be read again and the watch set again; a change elsewhere does nothing.
+    #[test]
+    fn lost_events_read_the_files_again() {
+        use notify::event::{DataChange, Flag, ModifyKind};
+        use notify::{Event, EventKind};
+        use std::collections::BTreeSet;
+        let paths = BTreeSet::from([PathBuf::from("/etc"), PathBuf::from("/etc/hosts")]);
+        let dirs = BTreeSet::from([PathBuf::from("/etc")]);
+        let reaction = |event: &Event| super::reaction(event, &paths, &dirs);
+        let written = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+
+        assert_eq!(
+            reaction(&Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            Some(true)
+        );
+        assert_eq!(
+            reaction(&Event::new(written).add_path("/etc/hosts".into())),
+            Some(false)
+        );
+        assert_eq!(reaction(&Event::new(written).add_path("/etc/passwd".into())), None);
     }
 
     /// A directory that cannot be watched now (no read permission here; out of inotify
