@@ -35,6 +35,7 @@ mod selection;
 mod style;
 mod token_list;
 mod tree;
+mod tree_walker;
 mod ui_event;
 mod viewport;
 mod window;
@@ -68,6 +69,7 @@ pub use selection::Selection;
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
+pub use tree_walker::{NodeFilter, TreeWalker, TreeWalkerData};
 pub use ui_event::{
     fire_event, FocusEvent, FocusEventData, HashChangeEvent, HashChangeEventData, KeyboardEvent, KeyboardEventData,
     PopStateEvent, PopStateEventData, SubmitEvent, SubmitEventData,
@@ -160,6 +162,8 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, CSSStyleDeclaration>(s, global)?;
     interface::<R, DOMStringMap>(s, global)?;
     interface::<R, Selection>(s, global)?;
+    interface::<R, TreeWalker>(s, global)?;
+    interface::<R, NodeFilter>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
     let token_list = s.constructor::<DOMTokenList>()?;

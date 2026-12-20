@@ -199,15 +199,7 @@ impl Node {
 
     #[attribute(readonly)]
     fn node_type<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<u16> {
-        let node_type = read::<R, _>(s, |doc| doc.node_type(this.id))?;
-        Ok(match node_type {
-            NodeType::ElementNode => Self::ELEMENT_NODE,
-            NodeType::TextNode => Self::TEXT_NODE,
-            NodeType::CommentNode => Self::COMMENT_NODE,
-            NodeType::DocumentNode => Self::DOCUMENT_NODE,
-            NodeType::DocTypeNode => Self::DOCUMENT_TYPE_NODE,
-            NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => Self::DOCUMENT_FRAGMENT_NODE,
-        })
+        read::<R, _>(s, |doc| node_type_value(doc.node_type(this.id)))
     }
 
     #[attribute(readonly)]
@@ -887,4 +879,16 @@ fn normalize_below(doc: &mut dyn DomTree, id: NodeId) -> Vec<NodeId> {
         }
     }
     removed
+}
+
+/// `nodeType` for a node of `node_type`.
+pub(crate) fn node_type_value(node_type: NodeType) -> u16 {
+    match node_type {
+        NodeType::ElementNode => Node::ELEMENT_NODE,
+        NodeType::TextNode => Node::TEXT_NODE,
+        NodeType::CommentNode => Node::COMMENT_NODE,
+        NodeType::DocumentNode => Node::DOCUMENT_NODE,
+        NodeType::DocTypeNode => Node::DOCUMENT_TYPE_NODE,
+        NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => Node::DOCUMENT_FRAGMENT_NODE,
+    }
 }
