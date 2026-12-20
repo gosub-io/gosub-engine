@@ -17,7 +17,7 @@ use gosub_html5::parser::Html5Parser;
 use gosub_interface::config::ModuleConfiguration;
 use gosub_interface::document::Document as _;
 use gosub_interface::interaction::InteractionState;
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, ShadowRootInit};
 use gosub_js::{Caught, DomString, ProcessOptions, Realm, RealmOptions, Runtime, Scope, ScriptOrigin};
 use gosub_js_api::console::{ConsoleObject, LogLevel, Printer};
 use gosub_js_api::dom_exception::{DOMException, DomException, ErrorName};
@@ -629,6 +629,9 @@ impl gosub_js_dom::DomTree for Counting {
     }
     fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
         self.inner().fragment_host(id)
+    }
+    fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit> {
+        self.inner().shadow_root_init(id)
     }
     fn free_tree(&mut self, root: NodeId) -> bool {
         self.inner_mut().free_tree(root)

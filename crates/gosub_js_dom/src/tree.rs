@@ -19,7 +19,7 @@ use gosub_html5::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::interaction::InteractionState;
-use gosub_interface::node::{NodeType, QuirksMode};
+use gosub_interface::node::{NodeType, QuirksMode, ShadowRootInit};
 use gosub_shared::byte_stream::Location;
 use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
@@ -64,6 +64,8 @@ pub trait DomTree {
     /// The host of DocumentFragment `id`: a shadow root's host, or the template whose contents
     /// `id` is.
     fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
+    /// The flags shadow root `id` was attached with.
+    fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;
     /// Deletes `root` and every node below it from the document, shadow trees and template
     /// contents included, unless the host holds one of them ([`DocumentImpl::pin`]): then it
     /// deletes nothing and returns false. `root` is the root of a detached tree no script reaches any more.
@@ -428,6 +430,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn fragment_host(&self, id: NodeId) -> Option<NodeId> {
         Document::fragment_host(self, id)
+    }
+
+    fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit> {
+        Document::shadow_root_init(self, id)
     }
 
     fn free_tree(&mut self, root: NodeId) -> bool {

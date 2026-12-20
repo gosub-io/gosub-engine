@@ -1,4 +1,4 @@
-//! Events: `Event`, `CustomEvent` and `EventTarget`, DOM 2.2-2.10, with no shadow trees.
+//! Events: `Event`, `CustomEvent` and `EventTarget`, DOM 2.2-2.10.
 //!
 //! The window's listeners are the realm's ([`DomData`](crate::DomData)): `addEventListener`,
 //! `removeEventListener` and `dispatchEvent` are functions on the global, which is not an
@@ -21,11 +21,14 @@ use gosub_js_api::console;
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
 
+use gosub_html5::node::HTML_NAMESPACE;
+use gosub_interface::node::{NodeType, ShadowRootMode, SlotAssignmentMode};
 use gosub_shared::node::NodeId;
 
 use crate::activation;
-use crate::node::Node;
+use crate::node::{dom_root, Node};
 use crate::realm::{dom, read, wrap};
+use crate::tree::DomTree;
 
 /// One entry of an event listener list. Its callback is kept by `id` in the target's
 /// `callbacks`, where the GC sees it.
@@ -316,10 +319,25 @@ pub struct EventData<R: Runtime> {
     pub(crate) trusted: Cell<bool>,
     phase: Cell<u16>,
     target: Pin<Box<Traced<R>>>,
+    /// The event's relatedTarget, which a dispatch retargets as it does `target`. Only a
+    /// `FocusEvent` has one yet.
+    pub(crate) related_target: Pin<Box<Traced<R>>>,
     current_target: Pin<Box<Traced<R>>>,
     /// The targets of the dispatch going on, from the target out; empty otherwise.
     path: TracedList<R>,
+    /// What `composedPath()` hides of each of `path`'s targets.
+    #[trace(skip)]
+    hidden: RefCell<Vec<Hidden>>,
     time_stamp: f64,
+}
+
+/// The flags of an event path's struct (DOM 2.9) that `composedPath()` reads.
+#[derive(Clone, Copy, Default)]
+struct Hidden {
+    /// The target is a closed shadow root.
+    root_of_closed_tree: bool,
+    /// The target is a slot in a closed shadow tree, reached from a node it was assigned.
+    slot_in_closed_tree: bool,
 }
 
 /// An `EventInit`, or the `EventInit` part of a `CustomEventInit`.
@@ -387,8 +405,10 @@ impl<R: Runtime> EventData<R> {
             trusted: Cell::new(false),
             phase: Cell::new(Event::NONE),
             target: Traced::boxed(),
+            related_target: Traced::boxed(),
             current_target: Traced::boxed(),
             path: TracedList::new(),
+            hidden: RefCell::new(Vec::new()),
             time_stamp,
         }
     }
@@ -460,13 +480,20 @@ impl Event {
         load_object::<R>(s, &this.current_target)
     }
 
-    /// The targets of the dispatch going on, from the target out; with no shadow trees that
-    /// is the whole path. Empty outside a dispatch.
+    /// The targets of the dispatch going on, from the target out, without the ones in a
+    /// closed shadow tree the current target is outside of (DOM 2.3). Empty outside a dispatch.
     #[operation]
     fn composed_path<'s, R: Runtime>(this: &EventData<R>, s: &mut R::Scope<'s>) -> JsResult<R::Object<'s>> {
-        let values: Vec<R::Value<'s>> = (0..this.path.len())
+        let path: Vec<R::Value<'s>> = (0..this.path.len())
             .filter_map(|index| this.path.load(s, index))
             .collect();
+        let current = s.load(this.current_target.as_ref());
+        let Some(current) = current.filter(|_| !path.is_empty()) else {
+            return s.new_array(&[]);
+        };
+        let current = path.iter().position(|&value| s.strict_equals(value, current));
+        let kept = composed_path_indices(&this.hidden.borrow(), current.unwrap_or(0));
+        let values: Vec<R::Value<'s>> = kept.into_iter().map(|index| path[index]).collect();
         s.new_array(&values)
     }
 
@@ -802,56 +829,314 @@ pub fn fire_mouse<'s, R: Runtime>(
     dispatch::<R>(s, target, event, "fire")
 }
 
-/// One stop of a dispatch: a target and its listener list.
+/// The indices of the event path that `composedPath()` gives when the current target is at
+/// `current`, in path order: DOM 2.3, which leaves out what is in a closed shadow tree the
+/// current target is outside of.
+fn composed_path_indices(hidden: &[Hidden], current: usize) -> Vec<usize> {
+    let Some(last) = hidden.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let current = current.min(last);
+    let mut level = 0i32;
+    for index in (current..hidden.len()).rev() {
+        if hidden[index].root_of_closed_tree {
+            level += 1;
+        }
+        if index == current {
+            break;
+        }
+        if hidden[index].slot_in_closed_tree {
+            level -= 1;
+        }
+    }
+    let mut kept = Vec::new();
+    let (mut at, mut max) = (level, level);
+    for index in (0..current).rev() {
+        if hidden[index].root_of_closed_tree {
+            at += 1;
+        }
+        if at <= max {
+            kept.push(index);
+        }
+        if hidden[index].slot_in_closed_tree {
+            at -= 1;
+            max = max.min(at);
+        }
+    }
+    kept.reverse();
+    kept.push(current);
+    let (mut at, mut max) = (level, level);
+    for (index, flags) in hidden.iter().enumerate().skip(current + 1) {
+        if flags.slot_in_closed_tree {
+            at += 1;
+        }
+        if at <= max {
+            kept.push(index);
+        }
+        if flags.root_of_closed_tree {
+            at -= 1;
+            max = max.min(at);
+        }
+    }
+    kept
+}
+
+/// Whether an event of `kind` the engine fires crosses shadow roots: the focus, keyboard and
+/// input events of UI Events do (their "Composed" row), as the mouse events of
+/// [`fire_mouse`] do. HTML's `input` at a control is composed too, its `change` is not.
+pub(crate) fn is_composed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "blur" | "focus" | "focusin" | "focusout" | "keydown" | "keypress" | "keyup" | "beforeinput" | "input"
+    )
+}
+
+/// One stop of a dispatch (DOM 2.9's struct of an event path): a target and its listener list.
 struct Stop<'s, R: Runtime> {
     object: R::Object<'s>,
     listeners: &'s EventTargetData<R>,
+    /// The shadow-adjusted target: what `target` is at this stop and at the ones after it
+    /// that have none, which are in the same tree.
+    target: Option<R::Object<'s>>,
+    /// What `relatedTarget` is at this stop.
+    related: Option<R::Object<'s>>,
+    hidden: Hidden,
 }
 
-/// The event path of `target` (DOM 2.9 "dispatch", step 5): the target, its ancestors, and
-/// the window after the realm's document, except for `load`.
-fn path<'s, R: Runtime>(s: &mut R::Scope<'s>, target: R::Object<'s>, kind: &DomString) -> JsResult<Vec<Stop<'s, R>>> {
+/// A stop of the event path in node ids: `node` is `None` for the window.
+struct Step {
+    node: Option<NodeId>,
+    target: Option<NodeId>,
+    related: Option<NodeId>,
+    hidden: Hidden,
+}
+
+/// What "get the parent" (DOM 2.9) gives.
+#[derive(Clone, Copy)]
+enum Parent {
+    Node(NodeId),
+    Window,
+}
+
+/// The event path of node `target` in node ids (DOM 2.9 "dispatch", steps 4-5.11), and
+/// whether the dispatch nulls `target` and `relatedTarget` at its end (clearTargets).
+/// `related` is the event's relatedTarget when it is a node; `composed` and `load` are what
+/// the event is.
+fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: bool, load: bool) -> (Vec<Step>, bool) {
+    let first_root = dom_root(doc, target);
+    // "get the parent": a non-composed event does not leave the shadow tree it starts in
+    let get_parent = |node: NodeId| -> Option<Parent> {
+        if let Some(host) = doc.shadow_host(node) {
+            return (composed || node != first_root).then_some(Parent::Node(host));
+        }
+        if node == doc.root() {
+            return (!load).then_some(Parent::Window);
+        }
+        assigned_slot(doc, node).or_else(|| doc.parent(node)).map(Parent::Node)
+    };
+    let related_at = |against: Option<NodeId>| related.map(|related| retarget(doc, related, against));
+
+    let related_here = related_at(Some(target));
+    // step 5: an event whose relatedTarget is retargeted to its target goes nowhere
+    if related_here == Some(target) && related != Some(target) {
+        return (Vec::new(), false);
+    }
+    let mut steps = vec![Step {
+        node: Some(target),
+        target: Some(target),
+        related: related_here,
+        hidden: Hidden {
+            root_of_closed_tree: is_closed_root(doc, target),
+            slot_in_closed_tree: false,
+        },
+    }];
+    let mut target_root = first_root;
+    let mut slottable = assigned_slot(doc, target).map(|_| target);
+    let mut parent = get_parent(target);
+    while let Some(at) = parent {
+        let mut slot_in_closed_tree = false;
+        if slottable.take().is_some() {
+            if let Parent::Node(slot) = at {
+                slot_in_closed_tree = is_closed_root(doc, dom_root(doc, slot));
+            }
+        }
+        let node = match at {
+            Parent::Node(node) => Some(node),
+            Parent::Window => None,
+        };
+        if let Some(node) = node.filter(|&node| assigned_slot(doc, node).is_some()) {
+            slottable = Some(node);
+        }
+        let related = related_at(node);
+        let hidden = Hidden {
+            root_of_closed_tree: node.is_some_and(|node| is_closed_root(doc, node)),
+            slot_in_closed_tree,
+        };
+        match node {
+            Some(node) if !shadow_including_ancestor(doc, target_root, node) => {
+                if related == Some(node) {
+                    break;
+                }
+                target_root = dom_root(doc, node);
+                steps.push(Step {
+                    node: Some(node),
+                    target: Some(node),
+                    related,
+                    hidden,
+                });
+            }
+            _ => steps.push(Step {
+                node,
+                target: None,
+                related,
+                hidden,
+            }),
+        }
+        parent = node.and_then(get_parent);
+    }
+    let in_shadow_tree = |node: Option<NodeId>| node.is_some_and(|node| doc.shadow_host(dom_root(doc, node)).is_some());
+    let clear = steps
+        .iter()
+        .rev()
+        .find(|step| step.target.is_some())
+        .is_some_and(|step| in_shadow_tree(step.target) || in_shadow_tree(step.related));
+    (steps, clear)
+}
+
+/// Whether `id` is a shadow root in closed mode.
+fn is_closed_root(doc: &dyn DomTree, id: NodeId) -> bool {
+    doc.shadow_root_init(id)
+        .is_some_and(|init| init.mode == ShadowRootMode::Closed)
+}
+
+/// Whether `ancestor` is a shadow-including inclusive ancestor of `node` (DOM 4.2.2).
+fn shadow_including_ancestor(doc: &dyn DomTree, ancestor: NodeId, node: NodeId) -> bool {
+    let mut at = Some(node);
+    while let Some(node) = at {
+        if node == ancestor {
+            return true;
+        }
+        at = doc.parent(node).or_else(|| doc.shadow_host(node));
+    }
+    false
+}
+
+/// DOM 4.2.2's "retarget" `node` against `against`, a node, or `None` for an object that is
+/// not one: the host of its shadow tree, and of that one's, until the tree is one `against`
+/// is in.
+fn retarget(doc: &dyn DomTree, node: NodeId, against: Option<NodeId>) -> NodeId {
+    let mut node = node;
+    loop {
+        let root = dom_root(doc, node);
+        let Some(host) = doc.shadow_host(root) else {
+            return node;
+        };
+        if against.is_some_and(|against| shadow_including_ancestor(doc, root, against)) {
+            return node;
+        }
+        node = host;
+    }
+}
+
+/// The slot `id` is assigned to: "find a slot" (DOM 4.2.2.3) for named assignment, the first
+/// slot in tree order of its parent's shadow tree with its name. Manual assignment assigns
+/// nothing yet: only a script could ask for it, and there is no `attachShadow`.
+fn assigned_slot(doc: &dyn DomTree, id: NodeId) -> Option<NodeId> {
+    let root = doc.parent(id).and_then(|parent| doc.shadow_root(parent))?;
+    if doc.shadow_root_init(root)?.slot_assignment != SlotAssignmentMode::Named {
+        return None;
+    }
+    let empty = DomString::default();
+    let name = match doc.node_type(id) {
+        NodeType::ElementNode => doc.get_attribute(id, &DomString::from("slot")).unwrap_or(&empty),
+        NodeType::TextNode => &empty,
+        _ => return None,
+    };
+    let key = DomString::from("name");
+    let mut stack: Vec<NodeId> = doc.children(root).iter().rev().copied().collect();
+    while let Some(node) = stack.pop() {
+        if doc.local_name(node) == Some("slot")
+            && doc.namespace(node) == Some(HTML_NAMESPACE)
+            && doc.get_attribute(node, &key).unwrap_or(&empty) == name
+        {
+            return Some(node);
+        }
+        stack.extend(doc.children(node).iter().rev());
+    }
+    None
+}
+
+/// The event path of `target` (DOM 2.9 "dispatch", steps 4-5.11), and clearTargets.
+fn path<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    target: R::Object<'s>,
+    data: &EventData<R>,
+) -> JsResult<(Vec<Stop<'s, R>>, bool)> {
     let window = &dom::<R>(s)?.window;
     let global = s.global();
-    if s.strict_equals(target.into(), global.into()) {
-        return Ok(vec![Stop {
-            object: global,
-            listeners: window,
-        }]);
-    }
-    let Some(listeners) = s.unwrap::<EventTarget>(target) else {
-        return Err(s.throw_error(ErrorKind::TypeError, "Illegal invocation"));
-    };
-    let mut path = vec![Stop {
-        object: target,
-        listeners,
-    }];
-    let Some(id) = s.unwrap::<Node>(target).map(|node| node.id()) else {
-        return Ok(path);
-    };
-    let (ancestors, to_window) = read::<R, _>(s, |doc| {
-        let mut ancestors = Vec::new();
-        let mut last = id;
-        while let Some(parent) = doc.parent(last) {
-            ancestors.push(parent);
-            last = parent;
-        }
-        (ancestors, last == doc.root())
-    })?;
-    for ancestor in ancestors {
-        let object = wrap::<R>(s, ancestor)?;
-        let Some(listeners) = s.unwrap::<EventTarget>(object) else {
-            return Err(s.throw_error(ErrorKind::TypeError, "a node is not an EventTarget"));
+    let related = load_object::<R>(s, &data.related_target);
+    let related_node = related.and_then(|related| s.unwrap::<Node>(related).map(|node| node.id()));
+    let outside = related.is_some() && related_node.is_none();
+    let target_node = s.unwrap::<Node>(target).map(|node| node.id());
+    let Some(target_node) = target_node else {
+        // the window or an EventTarget: a path of its own, with relatedTarget retargeted
+        // against an object that is not a node
+        let listeners = if s.strict_equals(target.into(), global.into()) {
+            window
+        } else {
+            match s.unwrap::<EventTarget>(target) {
+                Some(listeners) => listeners,
+                None => return Err(s.throw_error(ErrorKind::TypeError, "Illegal invocation")),
+            }
         };
-        path.push(Stop { object, listeners });
-    }
-    if to_window && kind.as_str() != Some("load") {
+        let related = match related_node {
+            Some(node) => {
+                let node = read::<R, _>(s, |doc| retarget(doc, node, None))?;
+                Some(wrap::<R>(s, node)?)
+            }
+            None => related,
+        };
+        let stop = Stop {
+            object: target,
+            listeners,
+            target: Some(target),
+            related,
+            hidden: Hidden::default(),
+        };
+        return Ok((vec![stop], false));
+    };
+    let composed = data.composed.get();
+    let load = data.kind.borrow().as_str() == Some("load");
+    let (steps, clear) = read::<R, _>(s, |doc| steps(doc, target_node, related_node, composed, load))?;
+    let mut path = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (object, listeners) = match step.node {
+            None => (global, window),
+            Some(node) => {
+                let object = wrap::<R>(s, node)?;
+                match s.unwrap::<EventTarget>(object) {
+                    Some(listeners) => (object, listeners),
+                    None => return Err(s.throw_error(ErrorKind::TypeError, "a node is not an EventTarget")),
+                }
+            }
+        };
+        let target = match step.target {
+            Some(node) => Some(wrap::<R>(s, node)?),
+            None => None,
+        };
+        let related = match step.related {
+            Some(node) => Some(wrap::<R>(s, node)?),
+            None => related.filter(|_| outside),
+        };
         path.push(Stop {
-            object: global,
-            listeners: window,
+            object,
+            listeners,
+            target,
+            related,
+            hidden: step.hidden,
         });
     }
-    Ok(path)
+    Ok((path, clear))
 }
 
 /// `dispatchEvent(event)` on `target`: DOM 2.9's "dispatch", after the checks. False when
@@ -889,62 +1174,79 @@ pub(crate) fn dispatch<'s, R: Runtime>(
     while !data.path.is_empty() {
         data.path.remove(data.path.len() - 1);
     }
+    data.hidden.borrow_mut().clear();
     data.dispatching.set(false);
     data.stop_propagation.set(false);
     data.stop_immediate_propagation.set(false);
-    result?;
+    // step 8: a target in a shadow tree is not left for a script to find later
+    if result? {
+        s.store(data.target.as_ref(), None);
+        s.store(data.related_target.as_ref(), None);
+    }
     if let Some(activation) = activation {
         activation::after::<R>(s, activation, data.canceled.get())?;
     }
     Ok(!data.canceled.get())
 }
 
+/// The dispatch proper: true when the targets are to be cleared after it.
 fn run<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
     target: R::Object<'s>,
     event: R::Object<'s>,
     data: &EventData<R>,
-) -> JsResult<()> {
+) -> JsResult<bool> {
     let kind = data.kind.borrow().clone();
-    let path = path::<R>(s, target, &kind)?;
-    s.store(data.target.as_ref(), Some(target.into()));
+    let (path, clear) = path::<R>(s, target, data)?;
+    // an event step 5 sends nowhere keeps the target it had
+    if !path.is_empty() {
+        s.store(data.target.as_ref(), Some(target.into()));
+    }
     for stop in &path {
         data.path.push(s, stop.object.into());
+        data.hidden.borrow_mut().push(stop.hidden);
     }
     for stop in &path {
         markup_handler::<R>(s, stop.object, &kind)?;
     }
 
     for (index, stop) in path.iter().enumerate().rev() {
-        let phase = if index == 0 {
+        let phase = if stop.target.is_some() {
             Event::AT_TARGET
         } else {
             Event::CAPTURING_PHASE
         };
         data.phase.set(phase);
-        invoke::<R>(s, stop, event, data, true)?;
+        invoke::<R>(s, &path, index, event, data, true)?;
     }
     for (index, stop) in path.iter().enumerate() {
-        let phase = match index {
-            0 => Event::AT_TARGET,
-            _ if data.bubbles.get() => Event::BUBBLING_PHASE,
-            _ => continue,
+        let phase = match stop.target {
+            Some(_) => Event::AT_TARGET,
+            None if data.bubbles.get() => Event::BUBBLING_PHASE,
+            None => continue,
         };
         data.phase.set(phase);
-        invoke::<R>(s, stop, event, data, false)?;
+        invoke::<R>(s, &path, index, event, data, false)?;
     }
-    Ok(())
+    Ok(clear)
 }
 
-/// DOM's "invoke" and "inner invoke" at one stop, for the capturing or the bubbling pass.
-/// Only a termination ends it early with an error; what a listener throws is reported.
+/// DOM's "invoke" and "inner invoke" at stop `index` of `path`, for the capturing or the
+/// bubbling pass. Only a termination ends it early with an error; what a listener throws is
+/// reported.
 fn invoke<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
-    stop: &Stop<'s, R>,
+    path: &[Stop<'s, R>],
+    index: usize,
     event: R::Object<'s>,
     data: &EventData<R>,
     capturing: bool,
 ) -> JsResult<()> {
+    let stop = &path[index];
+    // the shadow-adjusted target of this stop, or of the nearest one before it with one
+    let target = path[..=index].iter().rev().find_map(|stop| stop.target);
+    s.store(data.target.as_ref(), target.map(Into::into));
+    s.store(data.related_target.as_ref(), stop.related.map(Into::into));
     if data.stop_propagation.get() {
         return Ok(());
     }
@@ -1058,7 +1360,7 @@ fn fire_init<'s, R: Runtime>(
     let init = Init {
         bubbles,
         cancelable,
-        ..Init::default()
+        composed: is_composed(kind),
     };
     let data = EventData::new(DomString::from(kind), &init, now::<R>(s)?);
     data.trusted.set(true);
