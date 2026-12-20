@@ -2445,7 +2445,9 @@ mod tests {
     }
 
     /// A name the cache holds an upstream answer for, overridden afterwards in
-    /// `dns.local.table`: the next request goes where the override says.
+    /// `dns.local.table`: the next request goes where the override says. The edit builds a new
+    /// chain, cache and all; that overrides sit above the cache in one chain is tested in
+    /// gosub_dns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_override_set_after_a_cached_answer_applies() {
         let Some((port, _)) = first_and_second() else {
@@ -2458,6 +2460,23 @@ mod tests {
             move |ctx| IoRouter::with_upstream(ctx, dns)
         });
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        io.subscribe()
+            .send(IoCommand::RegisterZone {
+                zone_id: zone,
+                dns_cache: DnsCache::Shared,
+            })
+            .unwrap();
+        // Warmed on a closed port: no connection is kept there that a request could reuse
+        // without a lookup.
+        let closed = format!("http://a.test:{}/", closed_port());
+        for _ in 0..2 {
+            let _ = get(&io, zone, &closed).await;
+        }
+        assert_eq!(
+            dns.asked(),
+            ["a.test"],
+            "the second lookup was not answered from the cache"
+        );
         assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
         assert_eq!(dns.asked(), ["a.test"]);
         ctx.config_store
