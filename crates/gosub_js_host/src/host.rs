@@ -442,6 +442,8 @@ pub struct JsHost<R: Runtime> {
     /// Settles an `import()` with a module's namespace once its evaluation has
     /// ([`settle_import`]).
     settle_import: Root<R>,
+    /// [`ScriptLimits::single_threaded`]: the module graph is fetched on this thread.
+    single_threaded: bool,
 }
 
 /// Whether the realm has its `document`.
@@ -532,6 +534,7 @@ impl<R: Runtime> JsHost<R> {
             navigate: None,
             modules: Modules::default(),
             settle_import,
+            single_threaded: limits.single_threaded,
         })
     }
 
@@ -802,7 +805,7 @@ impl<R: Runtime> JsHost<R> {
             if urls.is_empty() {
                 return true;
             }
-            let fetched = modules::fetch_all(&urls, fetch, FETCHES_AT_ONCE);
+            let fetched = modules::fetch_all(&urls, fetch, FETCHES_AT_ONCE, !self.single_threaded);
             let modules = &mut self.modules;
             self.realm.enter(|s| {
                 for (url, source) in urls.iter().zip(fetched) {
@@ -957,7 +960,7 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
     }
 
     /// The graph is fetched on up to [`FETCHES_AT_ONCE`] threads at once, a level of imports
-    /// at a time.
+    /// at a time; single-threaded, on this one.
     fn fetch_module_graph(
         &mut self,
         source: Option<&str>,

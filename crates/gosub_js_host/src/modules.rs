@@ -180,12 +180,18 @@ pub(crate) fn resolve(specifier: &str, base: &str) -> Option<String> {
     Url::parse(specifier).ok().map(String::from)
 }
 
-/// Fetches `urls` with `fetch`, at most `at_once` at a time, blocking until all came.
+/// Fetches `urls` with `fetch`, at most `at_once` at a time, blocking until all came. Without
+/// `threads` one after the other on this thread: a renderer that may start none dies on the
+/// attempt, before an error could come back.
 pub(crate) fn fetch_all(
     urls: &[String],
     fetch: &(dyn Fn(&str) -> Option<String> + Sync),
     at_once: usize,
+    threads: bool,
 ) -> Vec<Option<String>> {
+    if !threads {
+        return urls.iter().map(|url| fetch(url)).collect();
+    }
     let mut out = Vec::with_capacity(urls.len());
     for batch in urls.chunks(at_once.max(1)) {
         std::thread::scope(|scope| {
@@ -230,7 +236,7 @@ mod tests {
     #[test]
     fn fetches_keep_the_order_of_their_urls() {
         let urls: Vec<String> = (0..9).map(|n| format!("u{n}")).collect();
-        let fetched = fetch_all(&urls, &|url: &str| (url != "u4").then(|| format!("got {url}")), 4);
+        let fetched = fetch_all(&urls, &|url: &str| (url != "u4").then(|| format!("got {url}")), 4, true);
         let expected: Vec<Option<String>> = (0..9).map(|n| (n != 4).then(|| format!("got u{n}"))).collect();
         assert_eq!(fetched, expected);
     }
