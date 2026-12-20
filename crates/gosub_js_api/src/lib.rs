@@ -5,6 +5,7 @@
 
 pub mod base64;
 pub mod console;
+pub mod crypto;
 pub mod dom_exception;
 pub mod events;
 pub mod fetch;

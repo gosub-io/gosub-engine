@@ -17,8 +17,8 @@ const READONLY: PropertyFlags = PropertyFlags {
     configurable: true,
 };
 
-/// Puts `parent`, `top`, `opener`, `frameElement`, `isSecureContext` and `postMessage` on
-/// `global`, for the realm's document.
+/// Puts `parent`, `top`, `opener`, `frameElement`, `isSecureContext`, `crypto` and
+/// `postMessage` on `global`, for the realm's document.
 pub(crate) fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Object<'s>) -> JsResult<()> {
     // `top` is `[LegacyUnforgeable]`, `parent` and `opener` are `[Replaceable]`
     s.define(global, "top", global.into(), crate::UNFORGEABLE)?;
@@ -28,8 +28,11 @@ pub(crate) fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, global: R::Object<'s
     s.define(global, "frameElement", null, READONLY)?;
 
     let url = document_url::<R>(s)?;
-    let secure = s.boolean(is_secure(&url));
-    s.define(global, "isSecureContext", secure, READONLY)?;
+    let secure = is_secure(&url);
+    let is_secure_context = s.boolean(secure);
+    s.define(global, "isSecureContext", is_secure_context, READONLY)?;
+    // here for the secure context: `crypto.subtle` and `randomUUID` are `[SecureContext]`
+    gosub_js_api::crypto::install::<R>(s, secure)?;
 
     let origin = Url::parse(&url, None).map_or_else(|_| "null".to_owned(), |url| url.origin());
     let origin = s.string(&origin)?;

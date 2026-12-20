@@ -3530,11 +3530,14 @@ version = "0.1.1"
 dependencies = [
  "cow-utils",
  "encoding_rs",
+ "getrandom 0.4.2",
  "gosub_js",
  "gosub_js_macros",
  "gosub_js_v8",
  "gosub_shared",
  "regex",
+ "sha1",
+ "sha2 0.11.1",
  "url",
  "uuid",
 ]

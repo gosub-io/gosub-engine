@@ -1,4 +1,5 @@
-//! Script elements a script inserts, and the storage the realm gets for its document's URL.
+//! Script elements a script inserts, and the storage and `crypto` the realm gets for its
+//! document's URL.
 
 // panics are how a test helper fails
 #![allow(clippy::panic)]
@@ -81,7 +82,12 @@ impl Printer for Lines {
 
 /// Each script is true on a realm with `html` as its document; gives what the console printed.
 fn check(html: &str, scripts: &[&str]) -> Vec<String> {
-    let doc = parse(html, Some("https://a.test/page"));
+    check_at(html, Some("https://a.test/page"), scripts)
+}
+
+/// [`check`] for a document at `url`.
+fn check_at(html: &str, url: Option<&str>, scripts: &[&str]) -> Vec<String> {
+    let doc = parse(html, url);
     let lines = Rc::new(RefCell::new(Vec::new()));
     let printer = Lines(Rc::clone(&lines));
     realm().enter(|s| {
@@ -414,6 +420,30 @@ fn a_document_without_a_url_has_no_storage() {
         &["try { sessionStorage; false } catch (e) { e.name === 'SecurityError' }"],
     );
     assert!(asked.is_empty());
+}
+
+#[test]
+fn crypto_has_subtle_and_random_uuid_only_in_a_secure_context() {
+    for url in [Some("https://a.test/page"), Some("http://localhost:8080/"), None] {
+        check_at(
+            PAGE,
+            url,
+            &[
+                "isSecureContext && crypto.subtle instanceof SubtleCrypto",
+                "typeof crypto.randomUUID() === 'string'",
+                "crypto.getRandomValues(new Uint8Array(4)).length === 4",
+            ],
+        );
+    }
+    check_at(
+        PAGE,
+        Some("http://a.test/page"),
+        &[
+            "!isSecureContext && crypto.subtle === undefined && crypto.randomUUID === undefined",
+            "typeof SubtleCrypto === 'undefined' && crypto instanceof Crypto",
+            "crypto.getRandomValues(new Uint8Array(4)).length === 4",
+        ],
+    );
 }
 
 #[test]
