@@ -11,7 +11,7 @@ use gosub_interface::script::{DomEvent, EventDetail, EventTarget as Target, KeyI
 use gosub_js::{DomString, Embeds, ErrorKind, JsResult, Runtime, Scope, Traced, ValueKind};
 use gosub_js_macros::{interface, Trace};
 
-use crate::event::{dispatch, event_init, member, now, Event, EventData, Init};
+use crate::event::{dispatch, event_init, is_composed, member, now, Event, EventData, Init};
 use crate::realm::{read, wrap};
 use gosub_shared::node::NodeId;
 
@@ -222,10 +222,10 @@ impl KeyboardEvent {
     }
 }
 
+/// A `FocusEvent`'s data: an event's, whose relatedTarget is the one it was made with.
 #[derive(Trace)]
 pub struct FocusEventData<R: Runtime> {
     event: EventData<R>,
-    related: Pin<Box<Traced<R>>>,
 }
 
 impl<R: Runtime> Embeds<EventData<R>> for FocusEventData<R> {
@@ -238,7 +238,7 @@ pub struct FocusEvent;
 
 #[interface(extends = Event, data = FocusEventData<R>)]
 impl FocusEvent {
-    /// Makes its instance, to keep `relatedTarget` in it.
+    /// Makes its instance, to keep `relatedTarget` in its event.
     #[constructor]
     fn constructor<'s, R: Runtime>(
         s: &mut R::Scope<'s>,
@@ -264,18 +264,19 @@ impl FocusEvent {
         };
         let data = FocusEventData {
             event: EventData::new(kind, &event, now::<R>(s)?),
-            related: Traced::boxed(),
         };
         let object = s.new_instance::<Self>(data)?;
         if let (Some(related), Some(data)) = (related, s.unwrap::<Self>(object)) {
-            s.store(data.related.as_ref(), Some(related.into()));
+            s.store(data.event.related_target.as_ref(), Some(related.into()));
         }
         Ok(object)
     }
 
+    /// Retargeted during a dispatch, as `target` is.
     #[attribute(readonly)]
     fn related_target<'s, R: Runtime>(this: &FocusEventData<R>, s: &mut R::Scope<'s>) -> Option<R::Object<'s>> {
-        s.load(this.related.as_ref()).and_then(|value| s.as_object(value))
+        s.load(this.event.related_target.as_ref())
+            .and_then(|value| s.as_object(value))
     }
 }
 
@@ -478,7 +479,7 @@ pub fn fire_event<'s, R: Runtime>(s: &mut R::Scope<'s>, event: &DomEvent) -> JsR
     let init = Init {
         bubbles: event.bubbles,
         cancelable: event.cancelable,
-        composed: false,
+        composed: is_composed(&event.kind),
     };
     let kind = DomString::from(event.kind.as_str());
     let data = EventData::new(kind, &init, now::<R>(s)?);
@@ -491,12 +492,9 @@ pub fn fire_event<'s, R: Runtime>(s: &mut R::Scope<'s>, event: &DomEvent) -> JsR
                 Some(id) if read::<R, _>(s, |doc| doc.has_node(*id))? => Some(wrap::<R>(s, *id)?),
                 _ => None,
             };
-            let object = s.new_instance::<FocusEvent>(FocusEventData {
-                event: data,
-                related: Traced::boxed(),
-            })?;
+            let object = s.new_instance::<FocusEvent>(FocusEventData { event: data })?;
             if let (Some(related), Some(data)) = (related, s.unwrap::<FocusEvent>(object)) {
-                s.store(data.related.as_ref(), Some(related.into()));
+                s.store(data.event.related_target.as_ref(), Some(related.into()));
             }
             object
         }

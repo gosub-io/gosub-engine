@@ -755,7 +755,7 @@ fn replace_data_units<'s, R: Runtime>(
 
 /// The root of `id`'s tree: up the parents only, so a shadow root or a template's contents is
 /// a root of its own.
-fn dom_root(doc: &dyn DomTree, id: NodeId) -> NodeId {
+pub(crate) fn dom_root(doc: &dyn DomTree, id: NodeId) -> NodeId {
     let mut root = id;
     while let Some(parent) = doc.parent(root) {
         root = parent;
