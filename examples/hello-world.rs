@@ -5,7 +5,7 @@ use gosub_engine::{
     events::EngineEvent,
     storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
     zone::ZoneConfig,
-    zone::ZoneServices,
+    zone::{DnsCache, ZoneServices},
     DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
 };
 use gosub_render_pipeline::render::{DefaultCompositor, Viewport};
@@ -98,6 +98,7 @@ async fn run() -> Result<(), EngineError> {
         cookie_jar: None,
         partition_policy: PartitionPolicy::None,
         places: None,
+        dns_cache: DnsCache::Shared,
     };
 
     // Create the zone. Note that we can define our own zone ID to keep zones deterministic

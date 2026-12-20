@@ -11,6 +11,7 @@
 //!
 //! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
+mod cache;
 mod config;
 mod hickory;
 mod host;
@@ -19,7 +20,7 @@ mod secure;
 mod swappable;
 mod system;
 
-pub use config::{build, DnsConfig, Mode, SettingError, SystemFiles};
+pub use config::{build, build_over, Chains, DnsConfig, Mode, SettingError, SystemFiles};
 pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::{OverrideTable, Overrides};
@@ -46,7 +47,7 @@ pub trait Resolver: Send + Sync {
 }
 
 /// Why a name is looked up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
     /// A host a page or the user asked for.
     Page,
@@ -63,7 +64,8 @@ pub struct Answer {
     /// (`fe80::1%eth0`), without which it cannot be connected to.
     pub addrs: Vec<SocketAddr>,
     /// When the answer expires. `None` when the source gives no TTL (getaddrinfo, an
-    /// override, a literal).
+    /// override, a literal); through the cache, when the cache asks again. Now, when one
+    /// address family failed: the answer is used, but not kept.
     pub valid_until: Option<Instant>,
     /// Where the answer came from first.
     pub source: Source,

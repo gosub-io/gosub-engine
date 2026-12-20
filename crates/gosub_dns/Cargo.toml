@@ -17,7 +17,7 @@ resolv-conf = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["net", "rt", "sync"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 url = { workspace = true }
 
 [dev-dependencies]
@@ -26,7 +26,7 @@ h2 = "0.4.17"
 http = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
-tokio = { workspace = true, features = ["net", "macros", "rt", "time", "io-util"] }
+tokio = { workspace = true, features = ["net", "macros", "rt", "time", "io-util", "test-util"] }
 
 [lints]
 workspace = true

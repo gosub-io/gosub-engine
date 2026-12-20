@@ -39,7 +39,7 @@
 //! use gosub_render_pipeline::render::DefaultCompositor;
 //! use gosub_engine::events::{EngineEvent, TabCommand};
 //! use gosub_engine::storage::{StorageService, InMemoryLocalStore, InMemorySessionStore, PartitionPolicy};
-//! use gosub_engine::zone::{ZoneConfig, ZoneServices};
+//! use gosub_engine::zone::{DnsCache, ZoneConfig, ZoneServices};
 //!
 //! #[tokio::main]
 //! async fn main() -> anyhow::Result<()> {
@@ -63,6 +63,7 @@
 //!         cookie_jar: None,
 //!         partition_policy: PartitionPolicy::None,
 //!         places: None,
+//!         dns_cache: DnsCache::Shared,
 //!     };
 //!
 //!     // 3) Create a zone (ZoneHandle)

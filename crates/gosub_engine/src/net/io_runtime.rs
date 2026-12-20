@@ -2,6 +2,7 @@ use crate::cookies::SameSiteContext;
 use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
+use crate::net::dns_chains::DnsChains;
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -12,7 +13,7 @@ use crate::net::tab_identity::{TabIdentity, TabIdentityRegistry};
 use crate::net::types::{FetchHandle, FetchRequest, FetchResult};
 use crate::tab::TabId;
 use crate::util::spawn_named;
-use crate::zone::ZoneId;
+use crate::zone::{DnsCache, ZoneId};
 use crate::EngineError;
 use dashmap::DashMap;
 use gosub_sonar::CacheMode;
@@ -153,10 +154,14 @@ pub struct IoRouter {
     zones: DashMap<ZoneId, ZoneEntry>,
     /// Shared engine context for event broadcasting and request tracking
     engine_ctx: Arc<EngineContext>,
-    /// The engine's resolver: one for every zone and every reach, so a navigation and its
-    /// subresources look names up alike. Each fetcher reaches it through the policy for its
-    /// reach (`reach_config`). Replaced in place when the DNS configuration changes.
-    dns: Arc<gosub_dns::Swappable>,
+    /// The engine's resolvers, with the DNS cache and without it: a zone uses the one its
+    /// `DnsCache` names for every reach, so a navigation and its subresources look names up
+    /// alike. Each fetcher reaches it through the policy for its reach (`reach_config`).
+    /// Replaced in place when the DNS configuration changes.
+    dns: DnsChains,
+    /// How each zone's lookups are cached, from `IoCommand::RegisterZone`. A zone not in it,
+    /// or no longer (a late fetch of a closed zone), keeps nothing: it may have been `Off`.
+    zone_dns: DashMap<ZoneId, DnsCache>,
     /// What `dns` was built from.
     dns_config: parking_lot::Mutex<gosub_dns::DnsConfig>,
     /// Where the DNS configuration reads the system's resolver files.
@@ -183,19 +188,31 @@ impl IoRouter {
         Self::build(engine_ctx, gosub_dns::build(&config), config, files)
     }
 
-    /// A router whose fetchers resolve through `dns`.
+    /// A router whose fetchers resolve through `dns`, with no cache in front of it.
     #[cfg(test)]
     pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
         let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
-        Self::build(engine_ctx, dns, config, files)
+        let chains = gosub_dns::Chains {
+            cached: Arc::clone(&dns),
+            uncached: dns,
+        };
+        Self::build(engine_ctx, chains, config, files)
+    }
+
+    /// A router whose chains, the cache included, are built from the settings over `upstream`.
+    #[cfg(test)]
+    pub(crate) fn with_upstream(engine_ctx: Arc<EngineContext>, upstream: Arc<dyn gosub_dns::Resolver>) -> Self {
+        let files = gosub_dns::SystemFiles::default();
+        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
+        Self::build(engine_ctx, gosub_dns::build_over(&config, upstream), config, files)
     }
 
     /// A router resolving through `dns`, built from `dns_config`; the network process is
     /// handed the same configuration.
     fn build(
         engine_ctx: Arc<EngineContext>,
-        dns: Arc<dyn gosub_dns::Resolver>,
+        dns: gosub_dns::Chains,
         dns_config: gosub_dns::DnsConfig,
         system_files: gosub_dns::SystemFiles,
     ) -> Self {
@@ -213,7 +230,8 @@ impl IoRouter {
         Self {
             zones: DashMap::new(),
             engine_ctx,
-            dns: Arc::new(gosub_dns::Swappable::new(dns)),
+            dns: DnsChains::new(dns),
+            zone_dns: DashMap::new(),
             dns_config: parking_lot::Mutex::new(dns_config),
             system_files,
             local_ctx,
@@ -322,7 +340,6 @@ impl IoRouter {
 
     /// Drop the resolver's cached answers, here and in the network process.
     pub(crate) async fn clear_dns_cache(&self) {
-        use gosub_dns::Resolver;
         self.dns.flush();
         #[cfg(feature = "process-isolation")]
         if let Some(net) = self.net_process.clone() {
@@ -341,6 +358,7 @@ impl IoRouter {
         // Read the settings store now rather than at engine start, so `net.*` overrides made
         // after `start()` apply to every zone that fetches from then on.
         let cfg = fetcher_config_from(&self.engine_ctx.config_store);
+        let dns = self.zone_resolver(zone_id);
         let fetcher = |reach: AddressSpace| {
             let context = Arc::new(EngineNetContext {
                 resource_tx: self.engine_ctx.resource_tx.clone(),
@@ -350,7 +368,6 @@ impl IoRouter {
                 tab_identities: Arc::clone(&self.engine_ctx.tab_identities),
                 reach,
             });
-            let dns: Arc<dyn gosub_dns::Resolver> = self.dns.clone();
             Fetcher::new(reach_config(&cfg, reach, &dns), context)
                 .map(Arc::new)
                 .map_err(|e| EngineError::NetworkError(e.to_string()))
@@ -385,6 +402,21 @@ impl IoRouter {
         Ok(fetchers)
     }
 
+    /// How `zone_id`'s lookups are cached, from now on.
+    pub(crate) fn register_zone(&self, zone_id: ZoneId, dns_cache: DnsCache) {
+        self.zone_dns.insert(zone_id, dns_cache);
+    }
+
+    /// The resolver `zone_id` looks names up through.
+    fn zone_resolver(&self, zone_id: ZoneId) -> Arc<dyn gosub_dns::Resolver> {
+        self.dns.get(self.zone_dns_cache(zone_id))
+    }
+
+    /// How `zone_id`'s lookups are cached.
+    fn zone_dns_cache(&self, zone_id: ZoneId) -> DnsCache {
+        self.zone_dns.get(&zone_id).map_or(DnsCache::Off, |entry| *entry)
+    }
+
     #[instrument(
         name = "zone.shutdown",
         level = "debug",
@@ -393,6 +425,7 @@ impl IoRouter {
     )]
     pub async fn shutdown_zone(&self, zone_id: ZoneId) -> bool {
         log::trace!("removing zone fetcher");
+        self.zone_dns.remove(&zone_id);
         let Some((_, entry)) = self.zones.remove(&zone_id) else {
             return false;
         };
@@ -507,6 +540,7 @@ fn dispatch_to_net_process(
     net: Arc<crate::net::process::client::NetProcess>,
     req: FetchRequest,
     reach: AddressSpace,
+    dns_cache: DnsCache,
     grant: Option<Grant>,
     pins: Option<Arc<RequestPins>>,
     client_identity: Option<ClientIdentity>,
@@ -576,6 +610,7 @@ fn dispatch_to_net_process(
             headers,
             body,
             reach,
+            dns_cache,
             streaming,
             cookies,
             body_preview,
@@ -1018,6 +1053,14 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
 /// [`spawn_io_thread`], with the DNS configuration reading the system's resolver files from
 /// `files`.
 pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> IoHandle {
+    spawn_io_thread_with(engine_ctx, move |ctx| IoRouter::with_system_files(ctx, files))
+}
+
+/// [`spawn_io_thread`], with the router `router` makes.
+fn spawn_io_thread_with(
+    engine_ctx: Arc<EngineContext>,
+    router: impl FnOnce(Arc<EngineContext>) -> IoRouter + Send + 'static,
+) -> IoHandle {
     let (tx_submit, mut rx_submit) = mpsc::unbounded_channel::<IoCommand>();
     let shutdown_token = CancellationToken::new();
     let cancel = shutdown_token.clone();
@@ -1041,7 +1084,7 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
     });
 
     let join_handle = spawn_named("I/O Thread", async move {
-        let router = IoRouter::with_system_files(engine_ctx, files);
+        let router = router(engine_ctx);
 
         let files_changed = move || {
             if let Some(tx) = dns_tx.upgrade() {
@@ -1173,7 +1216,8 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
                                 },
                             };
                             let tab_identities = Arc::clone(&router.engine_ctx.tab_identities);
-                            let dns: Arc<dyn gosub_dns::Resolver> = router.dns.clone();
+                            let dns_cache = router.zone_dns_cache(zone_id);
+                            let dns = router.dns.get(dns_cache);
                             let reference = REF_REGISTRY.from_net(req.reference);
                             // The network process has no fetcher of ours to ask for an
                             // observer: built here, as the in-process fetcher would.
@@ -1304,6 +1348,7 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
                                         net,
                                         req,
                                         reach,
+                                        dns_cache,
                                         grant,
                                         pins,
                                         client_identity,
@@ -1381,6 +1426,9 @@ pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gos
                                 };
                                 let _ = reply_tx.send(report);
                             });
+                        }
+                        Some(IoCommand::RegisterZone { zone_id, dns_cache }) => {
+                            router.register_zone(zone_id, dns_cache);
                         }
                         Some(IoCommand::ShutdownZone { zone_id, reply_tx }) => {
                             let _ = router.shutdown_zone(zone_id).await;
@@ -2110,6 +2158,12 @@ mod tests {
             .unwrap();
         let io = spawn_io_thread(ctx.clone());
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        io.subscribe()
+            .send(IoCommand::RegisterZone {
+                zone_id: zone,
+                dns_cache: DnsCache::Shared,
+            })
+            .unwrap();
         assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
 
         // The system mode does not read the remote settings.
@@ -2326,6 +2380,111 @@ mod tests {
         let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
         router.clear_dns_cache().await;
         assert_eq!(dns.flushed(), 1);
+    }
+
+    /// A port nothing listens on any more: a fetch to it looks its name up and fails, and
+    /// leaves no pooled connection that would skip the next lookup.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// Through the I/O thread: a zone registered without the DNS cache asks the upstream for
+    /// every fetch and leaves nothing for a zone with the cache, which asks once, and again
+    /// after the cache is cleared. A zone never registered, or shut down, keeps nothing. Over http, served by
+    /// the zone's fetchers, and over gopher, which the engine speaks itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zone_without_the_dns_cache_asks_every_time_and_keeps_nothing() {
+        let schemes: &[&str] = if cfg!(feature = "gopher") {
+            &["http", "gopher"]
+        } else {
+            &["http"]
+        };
+        for scheme in schemes {
+            let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+            let io = spawn_io_thread_with(test_engine_ctx(), {
+                let dns = dns.clone();
+                move |ctx| IoRouter::with_upstream(ctx, dns)
+            });
+            let (off, shared, unregistered) = (ZoneId::new(), ZoneId::new(), ZoneId::new());
+            for (zone_id, dns_cache) in [(off, DnsCache::Off), (shared, DnsCache::Shared)] {
+                io.subscribe()
+                    .send(IoCommand::RegisterZone { zone_id, dns_cache })
+                    .unwrap();
+            }
+            let url = format!("{scheme}://a.test:{}/", closed_port());
+            let mut asked = Vec::new();
+            for zone in [off, off, shared, shared, unregistered, unregistered] {
+                let before = dns.asked().len();
+                let _ = get(&io, zone, &url).await;
+                asked.push(dns.asked().len() - before);
+            }
+            // A fetch that comes in after its zone closed keeps nothing either.
+            io.shutdown_zone(off).await.unwrap();
+            for _ in 0..2 {
+                let before = dns.asked().len();
+                let _ = get(&io, off, &url).await;
+                asked.push(dns.asked().len() - before);
+            }
+            io.clear_dns_cache().await;
+            let before = dns.asked().len();
+            let _ = get(&io, shared, &url).await;
+            asked.push(dns.asked().len() - before);
+            let n = asked[0];
+            assert!(n > 0, "{scheme}: {asked:?}");
+            assert_eq!(
+                asked,
+                [n, n, 1, 0, n, n, n, n, 1],
+                "{scheme}: off, off, shared, shared, unregistered x2, off after its shutdown x2, cleared"
+            );
+            io.shutdown().await;
+        }
+    }
+
+    /// A name the cache holds an upstream answer for, overridden afterwards in
+    /// `dns.local.table`: the next request goes where the override says. The edit builds a new
+    /// chain, cache and all; that overrides sit above the cache in one chain is tested in
+    /// gosub_dns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_override_set_after_a_cached_answer_applies() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let ctx = test_engine_ctx();
+        let io = spawn_io_thread_with(ctx.clone(), {
+            let dns = dns.clone();
+            move |ctx| IoRouter::with_upstream(ctx, dns)
+        });
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        io.subscribe()
+            .send(IoCommand::RegisterZone {
+                zone_id: zone,
+                dns_cache: DnsCache::Shared,
+            })
+            .unwrap();
+        // Warmed on a closed port: no connection is kept there that a request could reuse
+        // without a lookup.
+        let closed = format!("http://a.test:{}/", closed_port());
+        for _ in 0..2 {
+            let _ = get(&io, zone, &closed).await;
+        }
+        assert_eq!(
+            dns.asked(),
+            ["a.test"],
+            "the second lookup was not answered from the cache"
+        );
+        assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
+        assert_eq!(dns.asked(), ["a.test"]);
+        ctx.config_store
+            .set_transient("dns.local.table", table("a.test=::1"))
+            .unwrap();
+        let got = get_until(&io, zone, &url, |got| got.as_deref() == Ok("second")).await;
+        assert_eq!(got.as_deref(), Ok("second"));
+        io.shutdown().await;
     }
 
     /// The engine's call to clear the DNS cache is answered by the I/O thread.

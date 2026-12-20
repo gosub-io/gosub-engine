@@ -482,7 +482,7 @@ mod dns_resolver_tests {
         let settings = FetcherSettings::from_config(&cfg);
         assert!(settings.dns.errors().is_empty(), "{:?}", settings.dns.errors());
 
-        let dns = gosub_dns::build(&settings.dns);
+        let dns = gosub_dns::build(&settings.dns).cached;
         // Without sonar's retries, which would ask again after the first lookup fails.
         let config = FetcherConfig {
             proxy: gosub_sonar::ProxyConfig::Disabled,

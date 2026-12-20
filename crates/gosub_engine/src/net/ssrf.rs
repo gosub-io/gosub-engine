@@ -276,7 +276,7 @@ impl DnsResolver for ReachPolicy {
 /// spec's IP address spaces, from the most public to the most private. A
 /// document's space lifts the protection off what it loads, so anything less
 /// than certainty earns it public.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AddressSpace {
     Public,
     /// The private ranges, link-local, CGNAT, ... - every range in
@@ -591,7 +591,7 @@ mod tests {
             }
             .to_string()
         });
-        let dns = gosub_dns::build(&config);
+        let dns = gosub_dns::build(&config).cached;
         let refused = ReachPolicy::new(dns.clone(), AddressSpace::Public)
             .lookup("a.test")
             .await
@@ -608,6 +608,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer.source, gosub_dns::Source::Override);
+    }
+
+    /// A cached answer is judged as a fresh one: a navigation's lookup puts 127.0.0.1 in the
+    /// cache, and a public page's subresource to the same name is still refused.
+    #[tokio::test]
+    async fn a_cached_answer_is_judged_alike() {
+        let upstream = FakeDns::ips(&["127.0.0.1"], gosub_dns::Source::Doh);
+        let config = gosub_dns::DnsConfig::from_settings(|key| match key {
+            "dns.mode" => "system".to_string(),
+            "dns.cache.max_entries" => "1000".to_string(),
+            _ => String::new(),
+        });
+        let dns = gosub_dns::build_over(&config, upstream.clone()).cached;
+        let answer = ReachPolicy::new(dns.clone(), AddressSpace::Loopback)
+            .lookup("a.test")
+            .await
+            .unwrap();
+        assert!(!answer.cached);
+        let refused = ReachPolicy::new(dns.clone(), AddressSpace::Public)
+            .lookup("a.test")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Beyond {
+                ip: ip("127.0.0.1"),
+                category: "loopback (127.0.0.0/8)"
+            }
+        );
+        let again = ReachPolicy::new(dns, AddressSpace::Loopback)
+            .lookup("a.test")
+            .await
+            .unwrap();
+        assert!(again.cached);
+        assert_eq!(upstream.asked(), ["a.test"]);
     }
 
     /// A name with one answer beyond the reach is refused whole: which answer is connected to

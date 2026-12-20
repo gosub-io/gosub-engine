@@ -88,11 +88,27 @@ pub struct ZoneServices {
     pub partition_policy: PartitionPolicy,
     /// Bookmarks + visited history for this zone (None = nothing recorded, e.g. private).
     pub places: Option<crate::places::PlacesHandle>,
+    /// Whether the names the zone looks up are kept in the engine's DNS cache.
+    pub dns_cache: DnsCache,
+}
+
+/// Whether a zone's lookups go through the engine's DNS cache (`dns.cache.*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DnsCache {
+    /// The cache every zone with this choice shares: one per engine, not per zone.
+    #[default]
+    Shared,
+    /// No cache: every lookup is asked again, and nothing it finds is kept by the engine, for
+    /// a private profile. In the `system` DNS mode the operating system may still keep it
+    /// (systemd-resolved, nscd, the macOS resolver), and so may `doh` and `dot` with
+    /// `dns.remote.fallback` silent, which ask it while their server is unreachable.
+    Off,
 }
 
 impl Default for ZoneServices {
     /// An ephemeral profile: in-memory storage, an engine-provisioned cookie jar, nothing
-    /// persisted, nothing partitioned, no history. The starting point for
+    /// persisted, nothing partitioned, no history. Its lookups do go through the shared DNS
+    /// cache; [`DnsCache::Off`] is the private choice. The starting point for
     /// [`ZoneBuilder`](crate::ZoneBuilder).
     fn default() -> Self {
         Self {
@@ -104,6 +120,7 @@ impl Default for ZoneServices {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         }
     }
 }

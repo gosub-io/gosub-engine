@@ -202,6 +202,12 @@ pub(crate) enum IoCommand {
     /// [`TabCommand::SetCacheDisabled`]). Through the same queue as its fetches, so a request
     /// sent after the command is held to it.
     SetCacheDisabled { tab_id: TabId, disabled: bool },
+    /// A zone was created: how its lookups are cached. Sent before any of its fetches, through
+    /// the same queue.
+    RegisterZone {
+        zone_id: ZoneId,
+        dns_cache: crate::zone::DnsCache,
+    },
     /// Ask IO to shut down a specific zone; replies when fully stopped.
     ShutdownZone {
         zone_id: ZoneId,

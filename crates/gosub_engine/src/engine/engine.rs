@@ -1066,6 +1066,11 @@ impl<C: RenderConfiguration> GosubEngine<C> {
 
         let zone_id = zone.id;
         self.zones.insert(zone.id, zone.sink.clone());
+        // Through the queue its fetches take, so the first of them already finds it.
+        let _ = zone.context.io_tx.send(crate::engine::events::IoCommand::RegisterZone {
+            zone_id,
+            dns_cache: zone.context.services.dns_cache,
+        });
         if let Some(store) = cookie_store {
             self.cookie_stores.insert(zone_id, store);
         }
@@ -1193,6 +1198,13 @@ impl<C: RenderConfiguration> ZoneBuilder<'_, C> {
         self
     }
 
+    /// Whether the zone's lookups are kept in the engine's DNS cache. `Shared` (the default)
+    /// keeps them; `Off` keeps nothing, as a private profile would.
+    pub fn dns_cache(mut self, dns_cache: crate::zone::DnsCache) -> Self {
+        self.services.dns_cache = dns_cache;
+        self
+    }
+
     /// Where the zone keeps the certificates it trusted on first use (`gemini://`). The
     /// default keeps them in memory for the zone's life, so every run trusts anew; pass a
     /// persistent store for a profile. Never share one between a private zone and others.
@@ -1244,6 +1256,7 @@ mod tests {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: crate::zone::DnsCache::Shared,
         }
     }
 

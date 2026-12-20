@@ -657,7 +657,7 @@ mod tests {
             }
             .to_string()
         });
-        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config).cached, AddressSpace::Loopback);
         let url = Url::parse(&format!("gopher://gopher.test:{port}/1/x")).unwrap();
         let response = Gopher
             .fetch(ProtocolRequest {
@@ -1042,7 +1042,7 @@ mod tests {
             }
             .to_string()
         });
-        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config), AddressSpace::Loopback);
+        let policy = crate::net::ssrf::ReachPolicy::new(gosub_dns::build(&config).cached, AddressSpace::Loopback);
         let url = Url::parse("gopher://blocked.test/0/doc").unwrap();
         let err = Gopher
             .fetch(ProtocolRequest {

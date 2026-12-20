@@ -13,7 +13,7 @@
 use gosub_engine::{
     events::{EngineEvent, NavigationEvent, TabCommand},
     storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
-    zone::ZoneServices,
+    zone::{DnsCache, ZoneServices},
     DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
 };
 use gosub_render_pipeline::render::{backends::null::NullBackend, DefaultCompositor, Viewport};
@@ -63,6 +63,7 @@ async fn run() -> Result<(), EngineError> {
         cookie_jar: None,
         partition_policy: PartitionPolicy::None,
         places: None,
+        dns_cache: DnsCache::Shared,
     };
     let mut zone = engine.zone_builder().services(services).create()?;
 

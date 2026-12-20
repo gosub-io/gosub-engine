@@ -143,6 +143,10 @@ pub struct NetFetch {
     /// private at every hop (`net::ssrf`); `Loopback` refuses nothing. The
     /// broker decides this from the tab's document, never the requester.
     pub reach: crate::net::ssrf::AddressSpace,
+    /// Whether the request's lookups go through the DNS cache: its zone's choice, which the
+    /// broker knows and this process does not.
+    #[serde(default)]
+    pub dns_cache: crate::zone::DnsCache,
     /// The requester wants the body as it arrives. Honoured where the link can
     /// carry a ring fd (Linux); elsewhere the reply is buffered as usual.
     pub streaming: bool,

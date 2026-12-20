@@ -173,6 +173,7 @@ fn main() {
         "engine-gopher" => engine_gopher(),
         "engine-gopher-override" => engine_gopher_override(),
         "engine-dns-live" => engine_dns_live(),
+        "engine-dns-cache" => engine_dns_cache(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
@@ -796,7 +797,7 @@ fn engine_dns_live() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -888,6 +889,7 @@ fn engine_dns_live() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -978,6 +980,159 @@ fn engine_dns_live() -> i32 {
 fn engine_dns_live() -> i32 {
     eprintln!("this harness was built without the gopher feature");
     2
+}
+
+/// The engine's DNS cache, with the network process on (`net`) or off (`in-process`): a zone
+/// built with `DnsCache::Off` asks the nameserver for every navigation and leaves nothing for
+/// a zone with the cache, which asks once, and again after `clear_dns_cache`. Over http and,
+/// with the gopher feature, gopher, which the engine speaks itself. The navigations go to a
+/// port nothing listens on: a failed connection is pooled nowhere, so each one looks the name
+/// up.
+fn engine_dns_cache() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    use gosub_engine::zone::DnsCache;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let net = match std::env::args().nth(2).as_deref() {
+        Some("net") => true,
+        Some("in-process") => false,
+        other => {
+            eprintln!("unknown variant {other:?}; one of net, in-process");
+            return 2;
+        }
+    };
+    let Ok((dns_port, asked)) = dns_server(false) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok(port) = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+    else {
+        eprintln!("could not find a free port");
+        return 1;
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(net)),
+            ("dns.mode", Setting::String("nameservers".into())),
+            (
+                "dns.remote.nameservers",
+                Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
+            ),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_some() != net {
+            eprintln!("the network process is not as asked (on: {net})");
+            return 1;
+        }
+        let (Ok(mut off), Ok(mut shared)) = (
+            engine.zone_builder().dns_cache(DnsCache::Off).create(),
+            engine.zone_builder().create(),
+        ) else {
+            eprintln!("could not create the zones");
+            return 1;
+        };
+        let (Ok(off_tab), Ok(shared_tab)) = (off.tab_builder().create().await, shared.tab_builder().create().await)
+        else {
+            eprintln!("could not create the tabs");
+            return 1;
+        };
+        // The names the nameserver was asked for once the navigation to `url` ended either way.
+        let mut visit = async |tab: &gosub_engine::tab::TabHandle, url: &str| -> Result<usize, String> {
+            let url = url.to_string();
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. } | NavigationEvent::Failed { .. },
+                            ..
+                        }) => return Ok(()),
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(e) => return Err(format!("event channel closed: {e}")),
+                    }
+                }
+            })
+            .await;
+            ended.unwrap_or_else(|_| Err(format!("{url} neither finished nor failed")))?;
+            Ok(asked.lock().iter().filter(|a| a.starts_with("dns.test ")).count())
+        };
+        let mut urls = vec![format!("http://dns.test:{port}/")];
+        if cfg!(feature = "gopher") {
+            urls.push(format!("gopher://dns.test:{port}/"));
+        }
+        let result = async {
+            let mut all = Vec::new();
+            for url in &urls {
+                // What the http round kept is not the gopher round's.
+                engine.clear_dns_cache().await;
+                let start = asked.lock().iter().filter(|a| a.starts_with("dns.test ")).count();
+                let mut counts = vec![start];
+                for tab in [&off_tab, &off_tab, &shared_tab, &shared_tab] {
+                    counts.push(visit(tab, url).await?);
+                }
+                engine.clear_dns_cache().await;
+                counts.push(visit(&shared_tab, url).await?);
+                // How often each navigation asked. One may look the name up more than once;
+                // with the cache only the first goes out.
+                let added: Vec<usize> = counts.windows(2).map(|w| w[1] - w[0]).collect();
+                let ok = matches!(added[..], [off, off_again, shared, 0, cleared]
+                    if off > 0 && off_again == off && shared > 0 && cleared == shared);
+                if !ok {
+                    return Err(format!(
+                        "{url}: the nameserver was asked {added:?} times by each navigation (off, off, \
+                         shared, shared, shared after clearing)"
+                    ));
+                }
+                all.push(added);
+            }
+            Ok(all)
+        }
+        .await;
+        engine.close_zone(off).await;
+        engine.close_zone(shared).await;
+        let _ = engine.shutdown().await;
+        match result {
+            Ok(counts) => {
+                println!("the DNS cache held for the shared zone only (net: {net}): {counts:?}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    })
 }
 
 /// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
@@ -1623,7 +1778,7 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                 use gosub_engine::storage::{
                     InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService,
                 };
-                use gosub_engine::zone::ZoneServices;
+                use gosub_engine::zone::{DnsCache, ZoneServices};
                 use gosub_render_pipeline::render::backend::ExternalHandle;
 
                 let Ok((port, _server)) = serve_once_with(TALL_BODY) else {
@@ -1640,6 +1795,7 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                     cookie_jar: None,
                     partition_policy: PartitionPolicy::None,
                     places: None,
+                    dns_cache: DnsCache::Shared,
                 };
                 let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                     eprintln!("could not create a zone");
@@ -3582,7 +3738,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -3679,6 +3835,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -4106,7 +4263,7 @@ fn engine_remote_input<F: FontSystem + Default>() -> i32 {
         use gosub_engine::events::{EngineEvent, HitTestToken, Modifiers, MouseButton, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -4181,6 +4338,7 @@ fn engine_remote_input<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -4392,7 +4550,7 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
         };
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -4469,6 +4627,7 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -4881,7 +5040,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
         use gosub_engine::tab::{ColorScheme, MediaOverrides, MediaType, TabHandle};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -4947,6 +5106,7 @@ fn engine_remote_media<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -5132,7 +5292,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
         use gosub_engine::tab::{MediaOverrides, MediaType};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -5189,6 +5349,7 @@ fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -5979,7 +6140,7 @@ fn engine_remote_latency<F: FontSystem + Default>() -> i32 {
         use gosub_engine::events::{EngineEvent, Modifiers, MouseButton, NavigationEvent, TabCommand};
         use gosub_engine::fork_server::protocol::ConfinementTier;
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::DefaultCompositor;
@@ -6054,6 +6215,7 @@ fn engine_remote_latency<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -6459,7 +6621,7 @@ fn engine_renderer_crash<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -6513,6 +6675,7 @@ fn engine_renderer_crash<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -6693,7 +6856,7 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
         use gosub_render_pipeline::render::DefaultCompositor;
@@ -6744,6 +6907,7 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -6945,7 +7109,7 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -7007,6 +7171,7 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: Some(places.clone()),
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -7133,7 +7298,7 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -7196,6 +7361,7 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -7323,7 +7489,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -7380,6 +7546,7 @@ fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -7503,7 +7670,7 @@ fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -7559,6 +7726,7 @@ fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -7715,7 +7883,7 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -7779,6 +7947,7 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -8134,7 +8303,7 @@ fn engine_soak<F: FontSystem + Default>() -> i32 {
         use gosub_config::settings::Setting;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backend::ExternalHandle;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -8203,6 +8372,7 @@ fn engine_soak<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -8435,7 +8605,7 @@ fn escape_audit<F: FontSystem + Default>() -> i32 {
         use gosub_engine::decoder_process::client::ProcessImageDecoder;
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{FileLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
         use gosub_render_pipeline::render::DefaultCompositor;
@@ -8494,6 +8664,7 @@ fn escape_audit<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -8631,7 +8802,7 @@ fn engine_stress<F: FontSystem + Default>() -> i32 {
         use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
         use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
         use gosub_engine::tab::{TabHandle, TabId};
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
         use gosub_render_pipeline::render::DefaultCompositor;
@@ -8753,6 +8924,7 @@ fn engine_stress<F: FontSystem + Default>() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let Ok(mut zone) = engine.zone_builder().services(services).create() else {
                 eprintln!("could not create a zone");
@@ -9698,7 +9870,7 @@ fn vault() -> i32 {
 fn engine_cookie_vault() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -9803,6 +9975,7 @@ fn engine_cookie_vault() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let created = if builder {
             engine.zone_builder().create()
@@ -10054,7 +10227,7 @@ fn engine_cookie_vault_cross_site(in_process: bool) -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, Modifiers, NavigationEvent, TabCommand};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -10121,6 +10294,7 @@ fn engine_cookie_vault_cross_site(in_process: bool) -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -10337,7 +10511,7 @@ fn engine_storage_service() -> i32 {
         use gosub_engine::storage::{
             FileLocalStore, InMemorySessionStore, PartitionKey, PartitionPolicy, StorageService,
         };
-        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::zone::{DnsCache, ZoneServices};
         use gosub_engine::GosubEngine;
         use gosub_render_pipeline::render::backends::null::NullBackend;
         use gosub_render_pipeline::render::DefaultCompositor;
@@ -10381,6 +10555,7 @@ fn engine_storage_service() -> i32 {
                 cookie_jar: None,
                 partition_policy: PartitionPolicy::None,
                 places: None,
+                dns_cache: DnsCache::Shared,
             };
             let zone = match engine.zone_builder().services(services).create() {
                 Ok(zone) => zone,
@@ -10460,6 +10635,7 @@ fn engine_storage_service() -> i32 {
                     cookie_jar: None,
                     partition_policy: PartitionPolicy::None,
                     places: None,
+                    dns_cache: DnsCache::Shared,
                 })
                 .create()
             {
@@ -11241,7 +11417,7 @@ fn engine_cache_mode() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -11294,6 +11470,7 @@ fn engine_cache_mode() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -11416,7 +11593,7 @@ fn engine_cache_disabled() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -11459,6 +11636,7 @@ fn engine_cache_disabled() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -11602,7 +11780,7 @@ fn engine() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -11649,6 +11827,7 @@ fn engine() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -11713,7 +11892,7 @@ fn engine_net_events() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{ConnectionPeer, EngineEvent, HttpVersion, NavigationEvent, ResourceEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -11762,6 +11941,7 @@ fn engine_net_events() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -11893,7 +12073,7 @@ fn engine_net_settings() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::{GosubEngine, LoadError};
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -12029,6 +12209,7 @@ fn engine_net_settings() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -12124,7 +12305,7 @@ fn engine_gopher() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DownloadId, EngineEvent, NavigationEvent, TabCommand};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -12211,6 +12392,7 @@ fn engine_gopher() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -12434,7 +12616,7 @@ fn engine_gopher_override() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -12501,6 +12683,7 @@ fn engine_gopher_override() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");
@@ -12577,7 +12760,7 @@ fn engine_gemini() -> i32 {
     };
     use gosub_engine::net::protocols::known_hosts::{CertPin, InMemoryKnownHosts, KnownHosts};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -12794,6 +12977,7 @@ fn engine_gemini() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let known_hosts = Arc::new(InMemoryKnownHosts::new());
         let identities = Arc::new(InMemoryClientIdentities::new());
@@ -13148,7 +13332,7 @@ fn engine_security() -> i32 {
     use gosub_engine::net::protocols::Transport;
     use gosub_engine::net::types::ResourceKind;
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::zone::{DnsCache, ZoneServices};
     use gosub_engine::GosubEngine;
     use gosub_render_pipeline::render::backends::null::NullBackend;
     use gosub_render_pipeline::render::DefaultCompositor;
@@ -13233,6 +13417,7 @@ fn engine_security() -> i32 {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let Ok(mut zone) = engine.zone_builder().services(services).create() else {
             eprintln!("could not create a zone");

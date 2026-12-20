@@ -29,6 +29,8 @@ pub struct Outbound {
     /// The most private address space the request may reach: its document's
     /// (see `net::ssrf`); `Loopback` refuses nothing.
     pub reach: AddressSpace,
+    /// Whether its lookups go through the DNS cache; see `NetFetch::dns_cache`.
+    pub dns_cache: crate::zone::DnsCache,
     /// Deliver the body through a ring as it arrives, where the link can carry one.
     pub streaming: bool,
     /// Whose cookies to attach, resolved by the network process against the
@@ -68,6 +70,7 @@ impl Outbound {
             headers: Vec::new(),
             body: None,
             reach: AddressSpace::Loopback,
+            dns_cache: crate::zone::DnsCache::Shared,
             streaming: false,
             cookies: None,
             body_preview: None,
@@ -1191,6 +1194,7 @@ impl NetProcess {
             headers,
             body,
             reach,
+            dns_cache,
             streaming,
             cookies,
             body_preview,
@@ -1246,6 +1250,7 @@ impl NetProcess {
             headers,
             body,
             reach,
+            dns_cache,
             streaming,
             cookies,
             body_preview,

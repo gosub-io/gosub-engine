@@ -40,7 +40,7 @@ use gosub_engine::cookies::{CookieStoreHandle, SqliteCookieStore};
 use gosub_engine::events::{EngineEvent, MouseButton as GosubMouseButton, NavigationEvent, TabCommand};
 use gosub_engine::storage::{FileLocalStore, InMemorySessionStore, PartitionKey, PartitionPolicy, StorageService};
 use gosub_engine::tab::{TabHandle, TabId};
-use gosub_engine::zone::{Zone, ZoneServices};
+use gosub_engine::zone::{DnsCache, Zone, ZoneServices};
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::ExternalHandle;
 use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -1003,6 +1003,7 @@ fn main() {
         cookie_jar: None,
         partition_policy: PartitionPolicy::None,
         places: None,
+        dns_cache: DnsCache::Shared,
     };
     let zone = engine.zone_builder().services(services).create().expect("create zone");
     println!("storage and cookies under {}", data_dir.display());
