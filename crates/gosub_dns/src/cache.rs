@@ -116,24 +116,37 @@ impl Resolver for Cache {
             }
         };
         // A task of its own where there is a runtime, so a query whose callers all went away
-        // still ends, is stored and leaves `in_flight`. The guard sits out here, so a task that
-        // never ran (its runtime went away first) leaves too.
-        let running: Resolving = match tokio::runtime::Handle::try_current() {
+        // still ends, is stored and leaves `in_flight`. The guard goes with the task: it leaves
+        // `in_flight` however the task ends, also when its runtime drops it before it ran.
+        let (running, task): (Resolving, _) = match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let task = runtime.spawn(settled);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let task = async move {
+                    let _guard = guard;
+                    let _ = tx.send(settled.await);
+                };
+                let running = Box::pin(async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(ResolveError::Upstream("the lookup did not end".to_string())))
+                });
+                (running, Some((runtime, task)))
+            }
+            Err(_) => (
                 Box::pin(async move {
                     let _guard = guard;
-                    task.await
-                        .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup did not end: {e}"))))
-                })
-            }
-            Err(_) => Box::pin(async move {
-                let _guard = guard;
-                settled.await
-            }),
+                    settled.await
+                }),
+                None,
+            ),
         };
         let running = running.shared();
         state.in_flight.insert(key, (id, running.clone()));
+        drop(state);
+        // Spawned once the lock is let go: a runtime that has shut down drops the task, and so
+        // its guard, right here.
+        if let Some((runtime, task)) = task {
+            drop(runtime.spawn(task));
+        }
         Box::pin(running)
     }
 
@@ -685,8 +698,8 @@ mod tests {
         );
     }
 
-    /// A query whose runtime went away before it ran ends its lookup with an error; the next
-    /// lookup asks again instead of getting that error too.
+    /// A query whose runtime went away before it ran leaves `in_flight` with its task: the
+    /// first lookup on another runtime asks again instead of getting its error.
     #[test]
     fn a_query_whose_runtime_went_away_is_asked_again() {
         let upstream = Upstream::ttl(None);
@@ -703,12 +716,31 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let first = lookup(&cache, "a.test", Purpose::Page).await;
-            assert!(matches!(first, Err(ResolveError::Upstream(_))), "{first:?}");
             let again = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
             assert!(!again.cached);
         });
         assert_eq!(upstream.asked(), 2);
+    }
+
+    /// A lookup on a runtime that has shut down: the task is dropped as it is spawned, and
+    /// with it the guard, which takes the lock `resolve` held.
+    #[test]
+    fn a_lookup_on_a_runtime_that_shut_down_does_not_hang() {
+        let upstream = Upstream::ttl(None);
+        let cache = cache(&upstream, 1000, None);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _runtime = handle.enter();
+            let found = cache.resolve(&name("a.test"), Purpose::Page).now_or_never();
+            done.send(found).unwrap();
+        });
+        let found = ended
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the lookup hangs on the lock");
+        assert!(matches!(found, Some(Err(ResolveError::Upstream(_)))), "{found:?}");
     }
 
     /// `a.test.` and `a.test` are kept apart: a search list may make the second into another
