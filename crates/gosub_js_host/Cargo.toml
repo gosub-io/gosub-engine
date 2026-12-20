@@ -15,6 +15,7 @@ gosub_shared = { version = "0.1.1", registry = "gosub", path = "../gosub_shared"
 log = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
+url = { workspace = true }
 
 [dev-dependencies]
 # path only, as in gosub_js_macros: a neutral crate is tested on the one engine there is
@@ -22,8 +23,6 @@ gosub_js_v8 = { path = "../gosub_js_v8" }
 # a document to lend
 gosub_css3 = { path = "../gosub_css3" }
 gosub_html5 = { path = "../gosub_html5" }
-# a document with a URL
-url = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

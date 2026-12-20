@@ -9,6 +9,7 @@
 
 mod console;
 mod host;
+mod modules;
 mod thread;
 
 pub use console::ConsoleSink;

@@ -109,9 +109,10 @@ Inline classic scripts run while the page is parsed. `Html5ParserOptions::script
 `ScriptHost`; the parser calls it at each `</script>` (HTML and SVG) with the element's
 text, after the stylesheets before it have settled, and runs a microtask checkpoint when
 no script is left on the stack. Not run as inline: a script with a `src` (see below).
-Not run at all: a `type` that is not
-JavaScript (modules included), a script in a `<template>` or a fragment, and anything when
-scripting is disabled. A script that fails does not stop the parse. In-process, the engine
+Not run at all: a `type` that is neither
+JavaScript nor `module`, a `nomodule` classic script, a script in a `<template>` or a
+fragment, and anything when scripting is disabled. A script that fails does not stop the
+parse. In-process, the engine
 parses a document whose scripts run on the script thread of that document
 (`DocumentScripts`), and the parser calls the host there directly, as it does in a
 renderer process. A thread of its own (`gosub-script-watch`) watches the parse and ends a
@@ -128,6 +129,20 @@ document's stylesheets, the `async` ones do not. In the engine the parse's
 once into a per-parse map, and the parser takes it from there, or fetches a `src` the scan
 missed. A script that cannot be loaded is logged and skipped. Script text is read as
 UTF-8; a `charset` is not looked at.
+
+A `<script type="module">`, inline or with a `src`, is deferred unless it is `async`, and runs
+in document order with the `defer` scripts. Its graph is fetched first
+(`ScriptHost::fetch_module_graph`, with the parse's `ScriptSource`, a level of imports at a
+time on up to six threads), outside the script's time; then it is linked and evaluated
+(`ScriptHost::execute_module_with`) on the script's time. The host keeps the document's
+module map, so each URL is fetched and evaluated once. A specifier is a URL or a path that
+starts with `/`, `./` or `../`, resolved against the importing module (an inline module:
+the document); a bare name and import maps are not supported. A graph with a module that
+cannot be had fires `error` at the element and runs nothing; a module that does not parse is
+reported when the script runs. `import.meta.url` is the module's URL and top-level `await`
+works. `import()` is loaded on the host's fetch threads after the parse and settles with the
+module's namespace. Modules are fetched as classic scripts are: no CORS check, and the
+response's MIME type is not looked at. Script-inserted module scripts do not run yet.
 
 ### In a renderer process
 

@@ -4408,9 +4408,100 @@ fn check_first_store_from_another_realm<R: Runtime>(case: FirstStore) {
     });
 }
 
+/// Modules: imports linked by the keys the host resolved them to, `import.meta.url`, a throw
+/// before the first `await`, and `import()` handed to the host.
+fn check_modules<R: Runtime>() {
+    let mut realm = realm::<R>();
+    realm.enter(|s| {
+        let none = |_: &str| None;
+        let by_key = |specifier: &str| Some(format!("key:{specifier}"));
+        let dep_source = "export const value = 2; globalThis.url = import.meta.url;";
+        let dep = s
+            .compile_module("key:dep", dep_source, &origin("https://example.test/dep.js", 0), &none)
+            .unwrap();
+        assert!(dep.is_empty());
+        let main_source = "import { value } from 'dep'; import 'dep'; globalThis.got = value * 21;";
+        let main = s
+            .compile_module("main", main_source, &origin("https://example.test/main.js", 0), &by_key)
+            .unwrap();
+        assert_eq!(main, ["key:dep"]);
+        s.evaluate_module("main").unwrap();
+        assert_eq!(text::<R>(s, "got + ' ' + url"), "42 https://example.test/dep.js");
+        let namespace = s.module_namespace("key:dep").unwrap();
+        let value = s.get(namespace, "value").unwrap();
+        assert_eq!(s.number_value(value), Some(2.0));
+
+        let page = origin("https://example.test/page", 0);
+        let caught = s
+            .try_catch(|s| s.compile_module("bad", "export {", &page, &none))
+            .err()
+            .unwrap();
+        assert!(
+            describe::<R>(&caught).contains("SyntaxError"),
+            "{}",
+            describe::<R>(&caught)
+        );
+        let caught = s
+            .try_catch(|s| s.compile_module("bad", "import 'x';", &page, &none))
+            .err()
+            .unwrap();
+        assert!(
+            describe::<R>(&caught).contains("TypeError"),
+            "{}",
+            describe::<R>(&caught)
+        );
+        let caught = s.try_catch(|s| s.module_namespace("bad")).err().unwrap();
+        assert!(
+            describe::<R>(&caught).contains("TypeError"),
+            "{}",
+            describe::<R>(&caught)
+        );
+
+        // thrown to the caller, and so not left as a rejection nobody handled
+        s.compile_module("throws", "throw new RangeError('no');", &page, &none)
+            .unwrap();
+        let caught = s.try_catch(|s| s.evaluate_module("throws")).err().unwrap();
+        assert!(
+            describe::<R>(&caught).contains("RangeError: no"),
+            "{}",
+            describe::<R>(&caught)
+        );
+        let caught = s.try_catch(|s| s.evaluate_module("throws")).err().unwrap();
+        assert!(
+            describe::<R>(&caught).contains("RangeError: no"),
+            "{}",
+            describe::<R>(&caught)
+        );
+        s.run_jobs().unwrap();
+        assert!(s.take_uncaught().is_empty());
+
+        // pending until the host settles it
+        s.compile_module("waits", "await null; globalThis.awaited = true;", &page, &none)
+            .unwrap();
+        let evaluation = s.evaluate_module("waits").unwrap();
+        assert_eq!(text::<R>(s, "String(globalThis.awaited)"), "undefined");
+        s.run_jobs().unwrap();
+        assert_eq!(text::<R>(s, "String(globalThis.awaited)"), "true");
+        let evaluation: R::Object<'_> = evaluation.into();
+        assert_eq!(s.class(evaluation), ObjectClass::Promise);
+
+        s.evaluate("globalThis.later = import('./later.js')", &page).unwrap();
+        let imports = s.take_imports();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].specifier, "./later.js");
+        assert_eq!(imports[0].referrer, "https://example.test/page");
+        assert!(s.take_imports().is_empty());
+    });
+}
+
 #[test]
 fn values() {
     check_values::<V8>();
+}
+
+#[test]
+fn modules() {
+    check_modules::<V8>();
 }
 
 #[test]

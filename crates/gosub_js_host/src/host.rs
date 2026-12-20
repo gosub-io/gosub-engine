@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, MouseInput, PageFetch, PageRequest, PageResponse,
-    ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin, ScriptTerminator,
-    ScriptValue,
+    DocumentReadiness, DomEvent, ImageFetch, Lent, LentDocument, ModuleScript, MouseInput, PageFetch, PageRequest,
+    PageResponse, ScriptError, ScriptErrorKind, ScriptFetch, ScriptHost, ScriptNavigation, ScriptOrigin,
+    ScriptTerminator, ScriptValue,
 };
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
@@ -18,6 +18,7 @@ use gosub_js_dom::Lending;
 use gosub_shared::node::NodeId;
 
 use crate::console::{self, ConsoleSink};
+use crate::modules::{self, Modules};
 use crate::thread::unavailable;
 
 /// The most timer callbacks one [`ScriptHost::run_timers_with`] runs.
@@ -55,6 +56,8 @@ enum Job {
         url: String,
         fetch: ScriptFetch,
     },
+    /// The module at `url`, for an `import()`.
+    Module { url: String, fetch: ScriptFetch },
     /// The image of `img` element `element`, at `url`, for its request `generation`, under the
     /// element's `referrerpolicy`.
     Image {
@@ -79,6 +82,10 @@ impl Job {
                 let text = fetch(&url);
                 Came::Script(element, url, text)
             }
+            Job::Module { url, fetch } => {
+                let text = fetch(&url);
+                Came::Module(url, text)
+            }
             Job::Image {
                 element,
                 generation,
@@ -94,6 +101,7 @@ impl Job {
     fn failed(self) -> Came {
         match self {
             Job::Script { element, url, .. } => Came::Script(element, url, None),
+            Job::Module { url, .. } => Came::Module(url, None),
             Job::Image {
                 element, generation, ..
             } => Came::Image(element, generation, None),
@@ -106,6 +114,8 @@ impl Job {
 enum Came {
     /// The element, its script's URL, and the text, or `None` when it could not be had.
     Script(NodeId, String, Option<String>),
+    /// A module's URL and its text, or `None` when it could not be had.
+    Module(String, Option<String>),
     /// An `img` element, the generation of its request, and the image's natural size, or
     /// `None` when it could not be had or read.
     Image(NodeId, u64, Option<(u32, u32)>),
@@ -168,7 +178,7 @@ struct Waiting {
 fn body_bytes(job: &Job) -> usize {
     match job {
         Job::Request { request, .. } => request.body.as_ref().map_or(0, Vec::len),
-        Job::Script { .. } | Job::Image { .. } => 0,
+        Job::Script { .. } | Job::Module { .. } | Job::Image { .. } => 0,
     }
 }
 
@@ -181,6 +191,16 @@ impl Loads {
             return;
         };
         self.queue(Job::Script { element, url, fetch });
+    }
+
+    /// Starts the fetch of the module at `url`.
+    fn start_module(self: &Arc<Self>, url: String) {
+        let fetch = self.fetch.lock().clone();
+        let Some(fetch) = fetch else {
+            self.came.lock().push_back(Came::Module(url, None));
+            return;
+        };
+        self.queue(Job::Module { url, fetch });
     }
 
     /// Starts fetching the image of `element` for its request `generation`; an `img` with no
@@ -275,7 +295,7 @@ impl Loads {
             Came::Image(..) => {
                 self.images_open.fetch_sub(1, Ordering::SeqCst);
             }
-            Came::Script(..) => {}
+            Came::Script(..) | Came::Module(..) => {}
         }
         Some(came)
     }
@@ -347,7 +367,7 @@ impl Loads {
                 match &next {
                     Some(job @ Job::Request { .. }) => waiting.body_bytes -= body_bytes(job),
                     Some(Job::Image { .. }) => waiting.image_threads += 1,
-                    Some(Job::Script { .. }) => {}
+                    Some(Job::Script { .. } | Job::Module { .. }) => {}
                     // under the same lock as the push in `queue`, so a job queued just now
                     // is taken here or gets a thread there; an image left waiting is taken by
                     // a thread that fetches one now, when it is done
@@ -417,6 +437,11 @@ pub struct JsHost<R: Runtime> {
     replies: Option<Root<R>>,
     /// Where the history entries and traversals the page's scripts ask for go.
     navigate: Option<Rc<dyn Fn(ScriptNavigation)>>,
+    /// The document's module map.
+    modules: Modules<R>,
+    /// Settles an `import()` with a module's namespace once its evaluation has
+    /// ([`settle_import`]).
+    settle_import: Root<R>,
 }
 
 /// Whether the realm has its `document`.
@@ -467,7 +492,7 @@ impl<R: Runtime> JsHost<R> {
         })
         .map_err(|e| unavailable(&format!("no realm: {e}")))?;
 
-        let stringify = realm.enter(|s| {
+        let (stringify, settle_import) = realm.enter(|s| {
             s.try_catch(|s| console::install::<R>(s, sink))
                 .map_err(|e| unavailable(&format!("no console: {}", caught_text::<R>(e))))?;
             // also where there is no document: an API without one throws it too
@@ -485,8 +510,13 @@ impl<R: Runtime> JsHost<R> {
                 gosub_js_api::window::install_idle_callbacks::<R>(s)
             })
             .map_err(|e| unavailable(&format!("no window: {}", caught_text::<R>(e))))?;
-            s.try_catch(|s| json_stringify::<R>(s))
-                .map_err(|e| unavailable(&format!("no JSON.stringify: {}", caught_text::<R>(e))))
+            let stringify = s
+                .try_catch(|s| json_stringify::<R>(s))
+                .map_err(|e| unavailable(&format!("no JSON.stringify: {}", caught_text::<R>(e))))?;
+            let settle_import = s
+                .try_catch(|s| settle_import::<R>(s))
+                .map_err(|e| unavailable(&format!("no import(): {}", caught_text::<R>(e))))?;
+            Ok::<_, ScriptError>((stringify, settle_import))
         })?;
 
         Ok(Self {
@@ -500,6 +530,8 @@ impl<R: Runtime> JsHost<R> {
             loads: Arc::default(),
             replies: None,
             navigate: None,
+            modules: Modules::default(),
+            settle_import,
         })
     }
 
@@ -635,11 +667,21 @@ impl<R: Runtime> JsHost<R> {
         if self.dom != Dom::Installed {
             return Ok(());
         }
+        self.take_imports();
+        self.start_imports()?;
         let turn = self.loads.came.lock().len();
         for _ in 0..turn {
             let Some(came) = self.loads.take() else {
-                return Ok(());
+                break;
             };
+            if let Came::Module(url, source) = came {
+                // a module script of the parse may have fetched it in the meantime, and run it
+                if self.modules.is_fetching(&url) {
+                    let modules = &mut self.modules;
+                    self.realm.enter(|s| modules.arrived(s, &url, &url, 0, source));
+                }
+                continue;
+            }
             let replies = &self.replies;
             let result = self.realm.enter(|s| {
                 let run = match &came {
@@ -660,6 +702,7 @@ impl<R: Runtime> JsHost<R> {
                         Some(replies) => s.try_catch(|s| gosub_js_api::fetch::deliver::<R>(s, replies, 0, None)),
                         None => return Ok(()),
                     },
+                    Came::Module(..) => return Ok(()),
                 };
                 match run {
                     Ok(()) => {}
@@ -669,6 +712,7 @@ impl<R: Runtime> JsHost<R> {
                         Came::Image(..) => log::debug!("an image's event was not fired: {}", caught_text::<R>(e)),
                         Came::Request(id, _) => log::debug!("request {id} was not delivered: {}", caught_text::<R>(e)),
                         Came::Refused => log::debug!("refused requests were not delivered: {}", caught_text::<R>(e)),
+                        Came::Module(..) => {}
                     },
                 }
                 checkpoint::<R>(s).map_err(ended)
@@ -684,6 +728,7 @@ impl<R: Runtime> JsHost<R> {
                 return result;
             }
         }
+        self.settle_imports()?;
         if self.load_held && self.loads.images_open.load(Ordering::SeqCst) == 0 {
             self.load_held = false;
             // a script ended in it ends the turn, as one of the loads above does
@@ -734,30 +779,163 @@ impl<R: Runtime> JsHost<R> {
             if entered {
                 let _ = gosub_js_dom::leave_script::<R>(s);
             }
-            match caught {
-                Ok(value) => Ok(value),
-                Err(Caught::Exception {
-                    value,
-                    message,
-                    position,
-                }) => {
-                    let error = exception::<R>(s, value, message.clone(), &position);
-                    if !page {
-                        return Err(error);
-                    }
-                    match gosub_js_api::console::exception_to_page::<R>(s, value, &message, &position) {
-                        Ok(_) => Err(error),
-                        Err(by) => Err(ended(by)),
-                    }
-                }
-                Err(Caught::Terminated(by)) => Err(ended(by)),
-            }
+            outcome::<R>(s, caught, page)
         });
         if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
             self.realm.drop_jobs();
         }
 
         result
+    }
+
+    /// Fetches what the graph of module `key` is missing with `fetch`, level by level, until
+    /// it is complete. False when a module of it could not be had.
+    fn fetch_graph(&mut self, key: &str, fetch: &(dyn Fn(&str) -> Option<String> + Sync)) -> bool {
+        loop {
+            let graph = self.modules.graph(key);
+            if graph.failed {
+                return false;
+            }
+            // one an `import()` is fetching too: the first to come is taken
+            let mut urls = graph.missing;
+            urls.extend(graph.fetching);
+            if urls.is_empty() {
+                return true;
+            }
+            let fetched = modules::fetch_all(&urls, fetch, FETCHES_AT_ONCE);
+            let modules = &mut self.modules;
+            self.realm.enter(|s| {
+                for (url, source) in urls.iter().zip(fetched) {
+                    modules.arrived(s, url, url, 0, source);
+                }
+            });
+        }
+    }
+
+    /// Links and evaluates module `key`, whose graph is complete. Its exceptions are reported
+    /// as a classic script's are; it is no `document.currentScript`.
+    fn run_module(&mut self, key: &str) -> Result<ScriptValue, ScriptError> {
+        let page = self.dom == Dom::Installed;
+        let modules = &self.modules;
+        let result = self.realm.enter(|s| {
+            let caught = s.try_catch(|s| {
+                modules.rethrow(s, key)?;
+                s.evaluate_module(key)?;
+                Ok(ScriptValue::Undefined)
+            });
+            outcome::<R>(s, caught, page)
+        });
+        if matches!(&result, Err(e) if e.kind != ScriptErrorKind::Exception) {
+            self.realm.drop_jobs();
+        }
+
+        result
+    }
+
+    /// Takes the `import()` calls the scripts made since the last look. True when there are
+    /// some to start ([`JsHost::start_imports`]).
+    fn take_imports(&mut self) -> bool {
+        let taken = self.realm.enter(|s| s.take_imports());
+        self.modules.asked.extend(taken);
+        !self.modules.asked.is_empty()
+    }
+
+    /// Starts loading what the `import()` calls taken so far ask for: a specifier that names
+    /// no URL rejects at once with a `TypeError`.
+    fn start_imports(&mut self) -> Result<(), ScriptError> {
+        let mut asked = std::mem::take(&mut self.modules.asked).into_iter();
+        while let Some(import) = asked.next() {
+            let Some(url) = modules::resolve(&import.specifier, &import.referrer) else {
+                let message = format!("Failed to resolve module specifier \"{}\"", import.specifier);
+                if let Err(e) = self.realm.enter(|s| reject_import::<R>(s, &import.resolver, &message)) {
+                    // a listener of the rejection was ended: the imports after it wait for the
+                    // next turn
+                    self.modules.asked.extend(asked);
+                    return Err(e);
+                }
+                continue;
+            };
+            self.modules.waiting.push((url, import.resolver));
+        }
+        self.fetch_imports();
+        Ok(())
+    }
+
+    /// Starts the fetch of each module the graphs of the waiting `import()` calls miss.
+    fn fetch_imports(&mut self) {
+        let mut missing = Vec::new();
+        for (key, _) in &self.modules.waiting {
+            missing.extend(self.modules.graph(key).missing);
+        }
+        for url in missing {
+            if !self.modules.has(&url) {
+                self.modules.fetching(&url);
+                self.loads.start_module(url);
+            }
+        }
+    }
+
+    /// Settles each waiting `import()` whose graph is complete, with the module's namespace
+    /// once its evaluation is done, or failed: rejected with a `TypeError`, or with what the
+    /// evaluation threw. Only an ending is an error.
+    fn settle_imports(&mut self) -> Result<(), ScriptError> {
+        self.fetch_imports();
+        let (settled, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.modules.waiting)
+            .into_iter()
+            .map(|(key, resolver)| (self.modules.graph(&key), key, resolver))
+            .partition(|(graph, ..)| graph.failed || graph.complete());
+        self.modules.waiting = waiting.into_iter().map(|(_, key, resolver)| (key, resolver)).collect();
+        let mut settled = settled.into_iter();
+        while let Some((graph, key, resolver)) = settled.next() {
+            if graph.failed {
+                let message = format!("Failed to fetch dynamically imported module: {key}");
+                if let Err(e) = self.realm.enter(|s| reject_import::<R>(s, &resolver, &message)) {
+                    // the imports after it are settled in the next turn
+                    self.modules
+                        .waiting
+                        .extend(settled.map(|(_, key, resolver)| (key, resolver)));
+                    return Err(e);
+                }
+                continue;
+            }
+            let modules = &self.modules;
+            let settle = &self.settle_import;
+            let result = self.realm.enter(|s| {
+                let Some(resolver) = s.rooted_resolver(&resolver) else {
+                    return Ok(());
+                };
+                let caught = s.try_catch(|s| {
+                    modules.rethrow(s, &key)?;
+                    let evaluation = s.evaluate_module(&key)?;
+                    let namespace = s.module_namespace(&key)?;
+                    let settle = s.rooted(settle).and_then(|settle| s.as_function(settle));
+                    let Some(settle) = settle else {
+                        return s.resolve(resolver, namespace.into());
+                    };
+                    let undefined = s.undefined();
+                    let settled = s.call(settle, undefined, &[evaluation.into(), namespace.into()])?;
+                    s.resolve(resolver, settled)
+                });
+                match caught {
+                    Ok(()) => {}
+                    Err(Caught::Exception { value, .. }) => {
+                        if let Err(Caught::Terminated(by)) = s.try_catch(|s| s.reject(resolver, value)) {
+                            return Err(ended(by));
+                        }
+                    }
+                    Err(Caught::Terminated(by)) => return Err(ended(by)),
+                }
+                checkpoint::<R>(s).map_err(ended)
+            });
+            if result.is_err() {
+                self.realm.drop_jobs();
+                self.modules
+                    .waiting
+                    .extend(settled.map(|(_, key, resolver)| (key, resolver)));
+                return result;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -776,6 +954,37 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         lent: Lent<'_>,
     ) -> Result<ScriptValue, ScriptError> {
         self.with_lent(lent, |host| host.run(source, origin))
+    }
+
+    /// The graph is fetched on up to [`FETCHES_AT_ONCE`] threads at once, a level of imports
+    /// at a time.
+    fn fetch_module_graph(
+        &mut self,
+        source: Option<&str>,
+        origin: &ScriptOrigin,
+        fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Option<ModuleScript> {
+        let key = match source {
+            Some(source) => {
+                let key = self.modules.inline_key();
+                let modules = &mut self.modules;
+                self.realm.enter(|s| {
+                    modules.arrived(s, &key, &origin.url, origin.line, Some(source.to_owned()));
+                });
+                key
+            }
+            None => origin.url.clone(),
+        };
+        self.fetch_graph(&key, fetch).then_some(ModuleScript(key))
+    }
+
+    fn execute_module_with(
+        &mut self,
+        module: &ModuleScript,
+        _origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.with_lent(lent, |host| host.run_module(&module.0))
     }
 
     fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
@@ -870,7 +1079,12 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         })
     }
 
+    /// An `import()` a script made since is due at once: it is started in the next turn. A
+    /// realm without its document loads nothing (`run_loaded`), so its imports stay pending.
     fn next_timer(&mut self) -> Option<std::time::Duration> {
+        if self.dom == Dom::Installed && self.take_imports() {
+            return Some(Duration::ZERO);
+        }
         let timer = self.realm.enter(|s| gosub_js_api::timers::next_due::<R>(s));
         match (timer, self.loads.next()) {
             (Some(timer), Some(load)) => Some(timer.min(load)),
@@ -1042,6 +1256,71 @@ fn json_stringify<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Root<R>> {
     match s.as_function(stringify) {
         Some(stringify) => Ok(s.root(stringify.into())),
         None => Err(s.throw_error(gosub_js::ErrorKind::TypeError, "JSON.stringify is not a function")),
+    }
+}
+
+/// `(evaluation, namespace) => evaluation.then(() => namespace)`, with the `then` the realm
+/// started with: what an `import()` is resolved with, so it settles when the module's
+/// evaluation does, top-level `await` included (HTML 8.1.5.4, "HostLoadImportedModule" and
+/// ECMA-262 16.2.1.10, "ContinueDynamicImport").
+fn settle_import<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<Root<R>> {
+    const SETTLE: &str = "(() => {
+        const then = Promise.prototype.then;
+        const apply = Reflect.apply;
+        return (evaluation, namespace) => apply(then, evaluation, [() => namespace]);
+    })()";
+    let origin = gosub_js::ScriptOrigin::default();
+    let settle = s.evaluate(SETTLE, &origin)?;
+    Ok(s.root(settle))
+}
+
+/// Rejects an `import()` with a `TypeError` saying `message`, and runs the jobs that queues.
+/// Only an ending is an error.
+fn reject_import<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    resolver: &gosub_js::ResolverRoot<R>,
+    message: &str,
+) -> Result<(), ScriptError> {
+    let Some(resolver) = s.rooted_resolver(resolver) else {
+        return Ok(());
+    };
+    let rejected = s.try_catch(|s| {
+        let thrown = s.throw_error(gosub_js::ErrorKind::TypeError, message);
+        Err::<(), _>(thrown)
+    });
+    if let Err(Caught::Exception { value, .. }) = rejected {
+        match s.try_catch(|s| s.reject(resolver, value)) {
+            Ok(()) | Err(Caught::Exception { .. }) => {}
+            Err(Caught::Terminated(by)) => return Err(ended(by)),
+        }
+    }
+    checkpoint::<R>(s).map_err(ended)
+}
+
+/// What a script that ran came to, as the host answers it: its value, or its exception, which
+/// a page's script also reports to the page (whoever gets the error prints it).
+fn outcome<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    caught: Result<ScriptValue, Caught<'s, R>>,
+    page: bool,
+) -> Result<ScriptValue, ScriptError> {
+    match caught {
+        Ok(value) => Ok(value),
+        Err(Caught::Exception {
+            value,
+            message,
+            position,
+        }) => {
+            let error = exception::<R>(s, value, message.clone(), &position);
+            if !page {
+                return Err(error);
+            }
+            match gosub_js_api::console::exception_to_page::<R>(s, value, &message, &position) {
+                Ok(_) => Err(error),
+                Err(by) => Err(ended(by)),
+            }
+        }
+        Err(Caught::Terminated(by)) => Err(ended(by)),
     }
 }
 
@@ -1499,7 +1778,9 @@ pub(crate) mod tests {
             .iter()
             .map(|came| match came {
                 Came::Request(id, response) => (*id, response.is_some()),
-                Came::Script(..) | Came::Image(..) | Came::Refused => panic!("only requests were made"),
+                Came::Script(..) | Came::Module(..) | Came::Image(..) | Came::Refused => {
+                    panic!("only requests were made")
+                }
             })
             .collect();
         assert_eq!(
@@ -4238,6 +4519,212 @@ pub(crate) mod tests {
             assert_eq!(read(&mut host, "document.getElementById('a').textContent"), text("one"));
             let error = read(&mut host, "document.body.textContent = 'x'").unwrap_err();
             assert_eq!(error.message, "Error: the document is in use by the host");
+        }
+
+        /// The modules at example.org: anything not here cannot be had.
+        fn module_file(url: &str) -> Option<String> {
+            let text = match url {
+                "https://example.org/m/a.js" => "import '../shared.js'; seen.push('a');",
+                "https://example.org/b.js" => "import 'https://example.org/shared.js'; seen.push('b');",
+                "https://example.org/shared.js" => "seen.push('shared'); export const shared = 1;",
+                "https://example.org/m/broken.js" => "seen.push('broken'",
+                "https://example.org/m/imports-broken.js" => "import './broken.js'; seen.push('imports-broken');",
+                "https://example.org/m/imports-missing.js" => "import './missing.js'; seen.push('imports-missing');",
+                "https://example.org/m/meta.js" => "seen.push(import.meta.url);",
+                "https://example.org/m/d.js" => "import '../shared.js'; export const name = 'd';",
+                "https://example.org/m/late.js" => "await null; export const name = 'late';",
+                "https://example.org/m/throws.js" => "throw new TypeError('in module');",
+                _ => return None,
+            };
+            Some(text.to_owned())
+        }
+
+        /// A host with a document at `https://example.org/m/page` and `seen = []`, whose
+        /// `import()` fetches go through [`module_file`]; and every URL fetched, in order.
+        fn module_host() -> (JsHost<V8>, Doc, Arc<Mutex<Vec<String>>>) {
+            let mut host = lending_host();
+            let fetched = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&fetched);
+            host.fetch_scripts_with(Arc::new(move |url: &str| {
+                seen.lock().push(url.to_owned());
+                module_file(url)
+            }));
+            let mut doc = parse(PAGE);
+            doc.url = "https://example.org/m/page".parse().ok();
+            host.execute_with("globalThis.seen = []", &page_origin(), to_change(&mut doc))
+                .unwrap();
+            (host, doc, fetched)
+        }
+
+        fn page_origin() -> ScriptOrigin {
+            ScriptOrigin {
+                url: "https://example.org/m/page".to_owned(),
+                line: 0,
+                element: None,
+            }
+        }
+
+        /// Fetches the graph of `source` (`None`: of the module at `url`) and runs it; `None`
+        /// when the graph could not be had.
+        fn run_module(
+            host: &mut JsHost<V8>,
+            doc: &mut Doc,
+            fetched: &Arc<Mutex<Vec<String>>>,
+            source: Option<&str>,
+            url: &str,
+        ) -> Option<Result<ScriptValue, ScriptError>> {
+            let origin = ScriptOrigin {
+                url: url.to_owned(),
+                line: 0,
+                element: None,
+            };
+            let fetch = |url: &str| {
+                fetched.lock().push(url.to_owned());
+                module_file(url)
+            };
+            let module = host.fetch_module_graph(source, &origin, &fetch)?;
+            let result = host.execute_module_with(&module, &origin, to_change(doc));
+            host.microtask_checkpoint_with(to_change(doc)).unwrap();
+            Some(result)
+        }
+
+        fn modules_seen(host: &mut JsHost<V8>, doc: &mut Doc) -> Result<ScriptValue, ScriptError> {
+            host.execute_with("seen.join()", &page_origin(), to_change(doc))
+        }
+
+        #[test]
+        fn a_module_graph_runs_each_module_once_and_in_order() {
+            let (mut host, mut doc, fetched) = module_host();
+            let page = "https://example.org/m/page";
+            let source = "import './a.js'; import 'https://example.org/b.js'; seen.push('inline');";
+
+            let ran = run_module(&mut host, &mut doc, &fetched, Some(source), page);
+            assert_eq!(ran, Some(Ok(ScriptValue::Undefined)));
+            assert_eq!(modules_seen(&mut host, &mut doc), text("shared,a,b,inline"));
+
+            // a module the document has is neither fetched nor run again
+            let again = "import 'https://example.org/b.js'; seen.push('again');";
+            run_module(&mut host, &mut doc, &fetched, Some(again), page);
+            assert_eq!(modules_seen(&mut host, &mut doc), text("shared,a,b,inline,again"));
+            let external = run_module(&mut host, &mut doc, &fetched, None, "https://example.org/m/a.js");
+            assert_eq!(external, Some(Ok(ScriptValue::Undefined)));
+            assert_eq!(modules_seen(&mut host, &mut doc), text("shared,a,b,inline,again"));
+            let mut urls = fetched.lock().clone();
+            urls.sort();
+            assert_eq!(
+                urls,
+                [
+                    "https://example.org/b.js",
+                    "https://example.org/m/a.js",
+                    "https://example.org/shared.js"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_graph_with_a_module_that_cannot_be_had_runs_nothing() {
+            let (mut host, mut doc, fetched) = module_host();
+            let source = "import './imports-missing.js'; seen.push('inline');";
+
+            let ran = run_module(
+                &mut host,
+                &mut doc,
+                &fetched,
+                Some(source),
+                "https://example.org/m/page",
+            );
+            assert_eq!(ran, None);
+            let external = run_module(&mut host, &mut doc, &fetched, None, "https://example.org/m/none.js");
+            assert_eq!(external, None);
+            assert_eq!(modules_seen(&mut host, &mut doc), text(""));
+        }
+
+        #[test]
+        fn a_module_that_does_not_parse_throws_when_its_script_runs() {
+            let (mut host, mut doc, fetched) = module_host();
+
+            let ran = run_module(
+                &mut host,
+                &mut doc,
+                &fetched,
+                None,
+                "https://example.org/m/imports-broken.js",
+            );
+            let error = ran.expect("a parse error is no fetch failure").unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Exception);
+            assert!(error.message.starts_with("SyntaxError"), "{error:?}");
+            let unresolved = run_module(
+                &mut host,
+                &mut doc,
+                &fetched,
+                Some("import 'react';"),
+                "https://example.org/m/page",
+            );
+            let error = unresolved.expect("nothing to fetch").unwrap_err();
+            assert!(error.message.starts_with("TypeError"), "{error:?}");
+            let thrown = run_module(&mut host, &mut doc, &fetched, None, "https://example.org/m/throws.js");
+            assert_eq!(thrown.unwrap().unwrap_err().message, "TypeError: in module");
+            assert_eq!(modules_seen(&mut host, &mut doc), text(""));
+        }
+
+        #[test]
+        fn a_module_knows_its_url_and_awaits_at_top_level() {
+            let (mut host, mut doc, fetched) = module_host();
+            let source = "import './meta.js'; seen.push(import.meta.url); await null; seen.push('after');";
+
+            let ran = run_module(
+                &mut host,
+                &mut doc,
+                &fetched,
+                Some(source),
+                "https://example.org/m/page",
+            );
+            assert_eq!(ran, Some(Ok(ScriptValue::Undefined)));
+            assert_eq!(
+                modules_seen(&mut host, &mut doc),
+                text("https://example.org/m/meta.js,https://example.org/m/page,after")
+            );
+        }
+
+        /// An import whose rejection handler runs away is ended with it; the imports after it
+        /// are still settled, in the next turn.
+        #[test]
+        fn imports_after_one_whose_handler_was_ended_still_settle() {
+            let (mut host, mut doc, _) = module_host();
+            let source = "globalThis.done = ''; \
+                import('react').catch(() => { for (;;) {} }); \
+                import('./d.js').then(ns => done = ns.name);";
+
+            host.execute_with(source, &page_origin(), to_change(&mut doc)).unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            assert_eq!(host.next_timer(), Some(Duration::ZERO));
+            let ended = ended_by_time(&mut host, |host| host.run_timers_with(to_change(&mut doc)));
+            assert_eq!(ended.unwrap_err().kind, ScriptErrorKind::Terminated);
+            let done = |host: &mut JsHost<V8>, doc: &mut Doc| host.execute_with("done", &page_origin(), to_change(doc));
+            run_due(&mut host, &mut doc, |host, doc| done(host, doc) != text(""));
+            assert_eq!(done(&mut host, &mut doc), text("d"));
+        }
+
+        #[test]
+        fn import_settles_with_the_namespace_once_the_module_is_loaded() {
+            let (mut host, mut doc, fetched) = module_host();
+            let source = "globalThis.done = ''; Promise.all([\
+                import('./d.js').then(ns => ns.name),\
+                import('./late.js').then(ns => ns.name),\
+                import('./imports-missing.js').catch(e => e.name),\
+                import('react').catch(e => e.name),\
+                import('./throws.js').catch(e => e.message),\
+            ]).then(all => done = all.join())";
+
+            host.execute_with(source, &page_origin(), to_change(&mut doc)).unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            let done = |host: &mut JsHost<V8>, doc: &mut Doc| host.execute_with("done", &page_origin(), to_change(doc));
+            run_due(&mut host, &mut doc, |host, doc| done(host, doc) != text(""));
+            assert_eq!(done(&mut host, &mut doc), text("d,late,TypeError,TypeError,in module"));
+            // the module the import loaded is the document's: `shared.js` ran once
+            assert_eq!(modules_seen(&mut host, &mut doc), text("shared"));
+            let shared = fetched.lock().iter().filter(|url| url.ends_with("/shared.js")).count();
+            assert_eq!(shared, 1);
         }
     }
 }

@@ -4,14 +4,14 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gosub_js::{
-    Accessor, Caught, Class, DomString, Ended, ErrorKind, JsResult, Namespace, NativeFn, ObjectClass, Position,
+    Accessor, Caught, Class, DomString, Ended, ErrorKind, Import, JsResult, Namespace, NativeFn, ObjectClass, Position,
     PropertyFlags, ResolverRoot, Root, Scope as _, ScriptKind, ScriptOrigin, Thrown, Traced, Uncaught, ValueKind, Weak,
     WellKnownSymbol,
 };
 use v8::Local;
 
 use crate::js::gc::{V8RootSlot, V8WeakSlot};
-use crate::js::realm::{broken, Pending, RealmState};
+use crate::js::realm::{broken, ModuleEntry, Pending, RealmState};
 use crate::js::{class, native, V8};
 
 /// The code units of `string`.
@@ -204,6 +204,20 @@ impl<'s> V8Scope<'s> {
             return Err(Thrown::pending());
         }
         value.ok_or_else(Thrown::pending)
+    }
+
+    /// The module compiled as `key`.
+    fn module(&mut self, key: &str) -> JsResult<Local<'s, v8::Module>> {
+        let state = self.state();
+        let module = state
+            .modules
+            .borrow()
+            .get(key)
+            .map(|entry| Local::new(&self.0, &entry.module));
+        match module {
+            Some(module) => Ok(module),
+            None => Err(self.throw_error(ErrorKind::TypeError, &format!("no module {key}"))),
+        }
     }
 
     /// A property name.
@@ -765,6 +779,116 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         self.check(result)
     }
 
+    fn compile_module(
+        &mut self,
+        key: &str,
+        source: &str,
+        origin: &ScriptOrigin,
+        resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> JsResult<Vec<String>> {
+        self.settle();
+        let source = self.string(source)?;
+        let url = self.string(&origin.url)?;
+        let line = i32::try_from(origin.line).unwrap_or(i32::MAX);
+        let v8_origin = v8::ScriptOrigin::new(&self.0, url.into(), line, 0, false, 0, None, false, false, true, None);
+        let mut source = v8::script_compiler::Source::new(source, Some(&v8_origin));
+        let module = v8::script_compiler::compile_module(&self.0, &mut source);
+        let module = self.check(module)?;
+
+        let requests = module.get_module_requests();
+        let mut imports = std::collections::HashMap::new();
+        let mut keys = Vec::new();
+        for i in 0..requests.length() {
+            let Some(request) = requests
+                .get(&self.0, i)
+                .and_then(|request| Local::<v8::ModuleRequest>::try_from(request).ok())
+            else {
+                continue;
+            };
+            let specifier = request.get_specifier().to_rust_string_lossy(&self.0);
+            let Some(target) = resolve(&specifier) else {
+                return Err(self.throw_error(
+                    ErrorKind::TypeError,
+                    &format!("Failed to resolve module specifier \"{specifier}\""),
+                ));
+            };
+            if !keys.contains(&target) {
+                keys.push(target.clone());
+            }
+            imports.insert(specifier, target);
+        }
+        let entry = ModuleEntry {
+            module: v8::Global::new(&self.0, module),
+            hash: module.get_identity_hash(),
+            url: origin.url.clone(),
+            imports,
+        };
+        self.state().modules.borrow_mut().insert(key.to_owned(), entry);
+
+        Ok(keys)
+    }
+
+    fn evaluate_module(&mut self, key: &str) -> JsResult<Local<'s, v8::Promise>> {
+        self.settle();
+        let module = self.module(key)?;
+        // linking again is not allowed once evaluating failed; its error stays the module's
+        if module.get_status() == v8::ModuleStatus::Errored {
+            let exception = module.get_exception();
+            return Err(self.throw(exception));
+        }
+        let linked = module.instantiate_module(&self.0, resolve_import);
+        self.check(linked)?;
+        let evaluated = module.evaluate(&self.0);
+        let evaluated = self.check(evaluated)?;
+        let Ok(promise) = Local::<v8::Promise>::try_from(evaluated) else {
+            return Err(self.throw_error(ErrorKind::TypeError, "a module evaluated to no promise"));
+        };
+        if promise.state() == v8::PromiseState::Rejected {
+            // the caller reports it as the script's exception, not as a rejection nobody handled
+            promise.mark_as_handled();
+            self.state().uncaught.borrow_mut().retain(|pending| match pending {
+                Pending::Rejection { promise: kept, .. } => Local::new(&self.0, kept) != promise,
+                Pending::Exception { .. } => true,
+            });
+            let reason = promise.result(&self.0);
+            return Err(self.throw(reason));
+        }
+
+        Ok(promise)
+    }
+
+    fn module_namespace(&mut self, key: &str) -> JsResult<Local<'s, v8::Object>> {
+        self.settle();
+        let module = self.module(key)?;
+        // V8 aborts for the namespace of a module that is not linked
+        if matches!(
+            module.get_status(),
+            v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating
+        ) {
+            return Err(self.throw_error(ErrorKind::TypeError, "the module is not linked"));
+        }
+        let namespace = module.get_module_namespace();
+        match namespace.to_object(&self.0) {
+            Some(namespace) => Ok(namespace),
+            None => Err(self.throw_error(ErrorKind::TypeError, "the module has no namespace")),
+        }
+    }
+
+    fn take_imports(&mut self) -> Vec<Import<V8>> {
+        let pending = std::mem::take(&mut *self.state().imports.borrow_mut());
+        pending
+            .into_iter()
+            .map(|import| {
+                let resolver = Local::new(&self.0, import.resolver);
+                Import {
+                    specifier: import.specifier,
+                    referrer: import.referrer,
+                    resolver: self.root_resolver(resolver),
+                }
+            })
+            .collect()
+    }
+
     fn throw(&mut self, value: Local<'s, v8::Value>) -> Thrown {
         self.0.throw_exception(value);
         Thrown::pending()
@@ -981,6 +1105,35 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
         let done = resolver.reject(&self.0, reason);
         self.check(done).map(|_| ())
     }
+}
+
+/// The module an import of a module being linked names: the one the host resolved its
+/// specifier to when it compiled the importing module (`Scope::compile_module`). Runs no JS.
+fn resolve_import<'s>(
+    context: Local<'s, v8::Context>,
+    specifier: Local<'s, v8::String>,
+    _attributes: Local<'s, v8::FixedArray>,
+    referrer: Local<'s, v8::Module>,
+) -> Option<Local<'s, v8::Module>> {
+    v8::callback_scope!(unsafe scope, context);
+    let state = RealmState::of(scope);
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let module = {
+        let modules = state.modules.borrow();
+        RealmState::module_entry(&modules, scope, referrer)
+            .and_then(|entry| entry.imports.get(&specifier))
+            .and_then(|key| modules.get(key))
+            .map(|entry| Local::new(scope, &entry.module))
+    };
+    if module.is_none() {
+        // V8 wants an exception for a module it does not get
+        let message = format!("Cannot find module \"{specifier}\"");
+        if let Some(message) = v8::String::new(scope, &message) {
+            let error = v8::Exception::type_error(scope, message);
+            scope.throw_exception(error);
+        }
+    }
+    module
 }
 
 /// The message and position of what `tc` caught. Runs no JS: V8 made the message when the

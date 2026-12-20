@@ -88,7 +88,8 @@ enum Start {
     /// Fetch the script at this URL, then run it; `None` for a `src` that is no URL, which
     /// fails to load.
     Fetch(Option<String>),
-    /// Not started: no text and no `src`, or not classic JavaScript. It may start later.
+    /// Not started: no text and no `src`, not classic JavaScript, or `nomodule`. It may start
+    /// later.
     Wait,
 }
 
@@ -103,6 +104,10 @@ fn start(doc: &dyn DomTree, id: NodeId) -> Start {
         return Start::Wait;
     }
     if !gosub_html5::parser::is_classic_script_type(attribute("type").as_deref(), attribute("language").as_deref()) {
+        return Start::Wait;
+    }
+    // the fallback for a browser without modules (HTML 4.12.1.1)
+    if attribute("nomodule").is_some() {
         return Start::Wait;
     }
     if let Some(src) = src {

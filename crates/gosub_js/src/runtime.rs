@@ -150,6 +150,17 @@ pub trait Realm<R: Runtime>: Sized {
     }
 }
 
+/// An `import()` a script made, for the host to load ([`Scope::take_imports`]).
+pub struct Import<R: Runtime> {
+    /// As the script wrote it.
+    pub specifier: String,
+    /// The URL of the script that made the call, which a relative specifier is resolved
+    /// against; empty when the engine does not know it (code made by `eval`).
+    pub referrer: String,
+    /// Settles the promise `import()` returned.
+    pub resolver: ResolverRoot<R>,
+}
+
 /// What kind of value a handle holds, without converting it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueKind {
@@ -341,6 +352,44 @@ pub trait Scope<'s, R: Runtime> {
 
     /// Compiles and runs a classic script. A syntax error is thrown like any exception.
     fn evaluate(&mut self, source: &str, origin: &ScriptOrigin) -> JsResult<R::Value<'s>>;
+
+    /// Compiles module `source` and keeps it in the realm as the module `key`, which names it
+    /// from then on; `origin.url` is its `import.meta.url`. `resolve` gives the key of the
+    /// module each import specifier names. Answers with those keys, in source order, each
+    /// once. A source that does not parse throws its `SyntaxError`, a specifier `resolve` has
+    /// no key for a `TypeError`; nothing is kept then.
+    ///
+    /// Engines: V8 `script_compiler::compile_module`; SpiderMonkey `JS::CompileModule`. An
+    /// engine without modules throws a `TypeError`.
+    fn compile_module(
+        &mut self,
+        _key: &str,
+        _source: &str,
+        _origin: &ScriptOrigin,
+        _resolve: &dyn Fn(&str) -> Option<String>,
+    ) -> JsResult<Vec<String>> {
+        Err(self.throw_error(ErrorKind::TypeError, "modules are not supported"))
+    }
+    /// Links module `key` to the modules it imports, and theirs, all compiled before, and
+    /// evaluates what of that graph was not evaluated yet. Answers with the promise of the
+    /// evaluation, which a top-level `await` keeps pending. Throws a link error, and what the
+    /// evaluation threw before it was settled: the promise is then rejected and counts as
+    /// handled, so it is not reported a second time.
+    fn evaluate_module(&mut self, _key: &str) -> JsResult<R::Promise<'s>> {
+        Err(self.throw_error(ErrorKind::TypeError, "modules are not supported"))
+    }
+    /// The namespace object of module `key`, once it is linked.
+    fn module_namespace(&mut self, _key: &str) -> JsResult<R::Object<'s>> {
+        Err(self.throw_error(ErrorKind::TypeError, "modules are not supported"))
+    }
+    /// The `import()` calls since the last call, oldest first. Each one's promise stays
+    /// pending until the host settles it through the import's resolver.
+    ///
+    /// Engines: V8 the isolate's dynamic import callback. One that keeps none gives nothing,
+    /// and `import()` rejects there.
+    fn take_imports(&mut self) -> Vec<Import<R>> {
+        Vec::new()
+    }
 
     /// Throws `value`. Returns the [`Thrown`] to pass on:
     /// `return Err(s.throw(value))`.

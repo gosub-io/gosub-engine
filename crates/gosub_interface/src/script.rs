@@ -17,6 +17,12 @@ use gosub_shared::node::NodeId;
 /// one that cannot be had. Called on a thread of the host's own, never the script thread.
 pub type ScriptFetch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// A module script whose graph has been fetched ([`ScriptHost::fetch_module_graph`]), to run
+/// with [`ScriptHost::execute_module_with`]. What it holds is the host's name for the script's
+/// module, and means nothing to anyone else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleScript(pub String);
+
 /// Fetches the image at an absolute URL, blocking until it has it, and answers with its
 /// natural width and height; `None` for one that cannot be had or read. The second argument is
 /// the `img` element's `referrerpolicy` attribute, `""` without one. Called on a thread of the
@@ -383,6 +389,38 @@ pub trait ScriptHost {
     /// [`execute_with`](ScriptHost::execute_with), with nothing lent.
     fn execute(&mut self, source: &str, origin: &ScriptOrigin) -> Result<ScriptValue, ScriptError> {
         self.execute_with(source, origin, Lent::default())
+    }
+
+    /// Fetches module script `source` (`None`: the one at `origin.url`) and every module it
+    /// imports, and theirs, with `fetch`, and parses them; runs none. `fetch` blocks as
+    /// [`ScriptFetch`] does and may be called from several threads at once. A module the
+    /// document already has is not fetched again. `None` when one of them could not be had:
+    /// nothing of the script runs, and its element gets `error` (HTML 8.1.4.2, "fetch the
+    /// descendants of and link"). A module that does not parse is not that: running the
+    /// script reports it.
+    fn fetch_module_graph(
+        &mut self,
+        _source: Option<&str>,
+        _origin: &ScriptOrigin,
+        _fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Option<ModuleScript> {
+        None
+    }
+
+    /// Runs module script `module`: links its graph and evaluates it, with what `lent` lends
+    /// it. What the evaluation does after a top-level `await` runs in later checkpoints. An
+    /// error for a module of the graph that did not parse, a link error, and what the
+    /// evaluation threw before its first `await`; [`ScriptValue::Undefined`] otherwise.
+    fn execute_module_with(
+        &mut self,
+        _module: &ModuleScript,
+        _origin: &ScriptOrigin,
+        _lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        Err(ScriptError::new(
+            ScriptErrorKind::Unavailable,
+            "module scripts are not supported",
+        ))
     }
 
     /// Runs the promise jobs the scripts so far have queued, with what `lent` lends them.
