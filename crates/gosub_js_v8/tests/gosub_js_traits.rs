@@ -4491,6 +4491,26 @@ fn check_modules<R: Runtime>() {
         assert_eq!(imports[0].specifier, "./later.js");
         assert_eq!(imports[0].referrer, "https://example.test/page");
         assert!(s.take_imports().is_empty());
+
+        // what the host has not taken yet is bounded: past it an `import()` is rejected
+        s.evaluate(
+            "globalThis.many = []; for (let i = 0; i < 5000; i++) many.push(import('./m.js'));",
+            &page,
+        )
+        .unwrap();
+        assert_eq!(s.take_imports().len(), 4096);
+        s.evaluate("globalThis.long = import('x'.repeat(5 * 1024 * 1024))", &page).unwrap();
+        assert!(s.take_imports().is_empty());
+        s.evaluate(
+            "globalThis.refused = ''; Promise.all([many[4096], long].map(p => p.catch(e => e.name))).then(n => refused = n.join());",
+            &page,
+        )
+        .unwrap();
+        s.run_jobs().unwrap();
+        assert_eq!(text::<R>(s, "refused"), "TypeError,TypeError");
+        // taking them makes room again
+        s.evaluate("import('./again.js')", &page).unwrap();
+        assert_eq!(s.take_imports().len(), 1);
     });
 }
 

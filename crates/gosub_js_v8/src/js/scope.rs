@@ -875,7 +875,9 @@ impl<'s> gosub_js::Scope<'s, V8> for V8Scope<'s> {
     }
 
     fn take_imports(&mut self) -> Vec<Import<V8>> {
-        let pending = std::mem::take(&mut *self.state().imports.borrow_mut());
+        let state = self.state();
+        let pending = std::mem::take(&mut *state.imports.borrow_mut());
+        state.import_units.set(0);
         pending
             .into_iter()
             .map(|import| {

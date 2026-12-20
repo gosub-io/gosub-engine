@@ -77,7 +77,18 @@ pub(crate) struct RealmState {
     pub(crate) modules: RefCell<HashMap<String, ModuleEntry>>,
     /// The `import()` calls the host has not taken yet (`Scope::take_imports`).
     pub(crate) imports: RefCell<Vec<PendingImport>>,
+    /// The length of their specifiers and referrers, in UTF-16 units: copies outside the
+    /// heap, which its limit does not see.
+    pub(crate) import_units: Cell<usize>,
 }
+
+/// The most `import()` calls the host has not taken yet ([`RealmState::imports`]); one more is
+/// rejected.
+const PENDING_IMPORTS_MOST: usize = 4096;
+
+/// The most UTF-16 units of specifier and referrer they may hold together
+/// ([`RealmState::import_units`]).
+const PENDING_IMPORT_UNITS_MOST: usize = 4 * 1024 * 1024;
 
 /// One entry of [`RealmState::modules`].
 pub(crate) struct ModuleEntry {
@@ -295,6 +306,7 @@ impl V8Realm {
             uncaught: RefCell::new(Vec::new()),
             modules: RefCell::new(HashMap::new()),
             imports: RefCell::new(Vec::new()),
+            import_units: Cell::new(0),
         }));
         isolate.add_message_listener(on_message);
         isolate.set_promise_reject_callback(on_reject);
@@ -367,11 +379,20 @@ fn import_dynamically<'s>(
     let resolver = v8::PromiseResolver::new(scope)?;
     let state = scope.get_slot::<Rc<RealmState>>()?.clone();
     // code made by `eval` or `new Function` has no name
-    let referrer = if resource_name.is_string() {
-        resource_name.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
+    let name = resource_name
+        .is_string()
+        .then(|| resource_name.to_string(scope))
+        .flatten();
+    // counted before anything is copied
+    let units = state.import_units.get() + specifier.length() + name.map_or(0, |name| name.length());
+    if state.imports.borrow().len() >= PENDING_IMPORTS_MOST || units > PENDING_IMPORT_UNITS_MOST {
+        let message = v8::String::new(scope, "import(): too many imports pending")?;
+        let error = v8::Exception::type_error(scope, message);
+        resolver.reject(scope, error)?;
+        return Some(resolver.get_promise(scope));
+    }
+    state.import_units.set(units);
+    let referrer = name.map(|name| name.to_rust_string_lossy(scope)).unwrap_or_default();
     state.imports.borrow_mut().push(PendingImport {
         specifier: specifier.to_rust_string_lossy(scope),
         referrer,
