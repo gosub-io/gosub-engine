@@ -87,6 +87,18 @@ impl Document {
         wrap::<R>(s, fragment)
     }
 
+    /// A `TreeWalker` at `root` (DOM 6.2).
+    #[operation]
+    fn create_tree_walker<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        root: R::Object<'s>,
+        #[optional(default = 0xFFFF_FFFF)] what_to_show: u32,
+        #[optional] filter: Option<R::Value<'s>>,
+    ) -> JsResult<R::Object<'s>> {
+        crate::tree_walker::create::<R>(s, root, what_to_show, filter)
+    }
+
     #[attribute(readonly)]
     fn doctype<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
         let doctype = read::<R, _>(s, |doc| doc.doctype_node(this.id()))?;
