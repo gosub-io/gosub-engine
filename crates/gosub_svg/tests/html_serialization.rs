@@ -59,3 +59,23 @@ fn an_inline_svg_without_xmlns_declarations_decodes() -> Result<(), Box<dyn std:
     assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
     Ok(())
 }
+
+/// An `xlink:` attribute that only a shadow tree inside `foreignObject` uses still gets its
+/// declaration: the writer writes shadow trees out, so the scan for prefixes reads them too.
+#[test]
+fn an_xlink_attribute_in_a_shadow_tree_is_declared() -> Result<(), Box<dyn std::error::Error>> {
+    let doc = html_compile::<Config>(
+        r##"<svg id="target" width="20" height="10">
+          <foreignObject><div><template shadowrootmode="open"><svg><a xlink:href="#x"></a></svg></template></div></foreignObject>
+          <rect width="20" height="10"/>
+        </svg>"##,
+    );
+    let id = doc.node_by_named_id("target").ok_or("inline SVG was not parsed")?;
+    let xml = doc.write_xml_from_node(id);
+    assert!(xml.contains("xlink:href"), "the shadow tree must be written: {xml}");
+    assert!(xml.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""), "{xml}");
+
+    let svg = SVGDocument::from_html_doc::<Config>(id, doc)?;
+    assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
+    Ok(())
+}

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::node::NodeType;
@@ -141,27 +143,44 @@ enum Step {
 
 /// Check whether the root element needs namespace declarations for XML parsing.
 /// HTML parsing can adjust foreign attributes without retaining their declarations.
-fn missing_xml_namespaces<C: HasDocument>(root: NodeId, doc: &C::Document) -> (bool, bool) {
+/// Reads what is written: the attributes `attrs` gives as well, and shadow trees. What `attrs`
+/// gives for each element goes into `overrides`, so the writer does not ask a second time.
+fn missing_xml_namespaces<C: HasDocument>(
+    root: NodeId,
+    doc: &C::Document,
+    attrs: &dyn Fn(NodeId) -> Vec<(&'static str, String)>,
+    overrides: &mut HashMap<NodeId, Vec<(&'static str, String)>>,
+) -> (bool, bool) {
     let mut pending = vec![root];
     let mut xlink_used = false;
     let mut root_xlink_declared = false;
     let mut root_default_declared = false;
 
     while let Some(id) = pending.pop() {
-        if let Some(attributes) = doc.attributes(id) {
-            for (name, _) in attributes {
-                if name.starts_with("xlink ") || name.starts_with("xlink:") {
-                    xlink_used = true;
-                }
-                if id == root && (name == "xmlns xlink" || name == "xmlns:xlink") {
-                    root_xlink_declared = true;
-                }
-                if id == root && (name == "xmlns " || name == "xmlns") {
-                    root_default_declared = true;
-                }
+        // Only what `write_node` emits: elements with a name, and the shadow trees it writes out.
+        match doc.node_type(id) {
+            NodeType::ElementNode if doc.tag_name(id).is_some() => {}
+            NodeType::ShadowRootNode if doc.shadow_root_init(id).is_some() => {
+                pending.extend(doc.children(id).iter().copied());
+                continue;
+            }
+            _ => continue,
+        }
+        let given = overrides.entry(id).or_insert_with(|| attrs(id));
+        let stored = doc.attributes(id).into_iter().flatten().map(|(name, _)| name.as_str());
+        for name in stored.chain(given.iter().map(|(name, _)| *name)) {
+            if name.starts_with("xlink ") || name.starts_with("xlink:") {
+                xlink_used = true;
+            }
+            if id == root && (name == "xmlns xlink" || name == "xmlns:xlink") {
+                root_xlink_declared = true;
+            }
+            if id == root && (name == "xmlns " || name == "xmlns") {
+                root_default_declared = true;
             }
         }
         pending.extend(doc.children(id).iter().copied());
+        pending.extend(doc.shadow_root(id));
     }
 
     let needs_svg_namespace = doc.namespace(root) == Some(SVG_NAMESPACE) && !root_default_declared;
@@ -179,9 +198,10 @@ fn write_node<C: HasDocument>(
     buf: &mut String,
 ) {
     let mut stack = vec![Step::Enter(root)];
+    let mut scanned = HashMap::new();
     let (add_svg_namespace, add_xlink_namespace) =
         if format == Format::Xml && doc.node_type(root) == NodeType::ElementNode {
-            missing_xml_namespaces(root, doc)
+            missing_xml_namespaces::<C>(root, doc, attrs, &mut scanned)
         } else {
             (false, false)
         };
@@ -260,7 +280,7 @@ fn write_node<C: HasDocument>(
                 };
                 buf.push('<');
                 buf.push_str(name);
-                let overrides = attrs(id);
+                let overrides = scanned.remove(&id).unwrap_or_else(|| attrs(id));
                 if let Some(attrs) = doc.attributes(id) {
                     for (attr_name, attr_value) in attrs {
                         if overrides.iter().any(|(name, _)| name == attr_name) {
