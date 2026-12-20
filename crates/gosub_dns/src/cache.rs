@@ -46,16 +46,27 @@ struct Inner {
 
 #[derive(Default)]
 struct State {
-    entries: HashMap<Name, Entry>,
+    entries: HashMap<Key, Entry>,
     /// The names by when they were stored, oldest first.
-    order: BTreeMap<u64, Name>,
+    order: BTreeMap<u64, Key>,
     /// Counts up for every entry and every query, so each has an id of its own.
     next: u64,
     /// Raised by a flush: a query started before it is not stored.
     generation: u64,
     /// Queries running now. By purpose too: a `Proxy` lookup must not wait on a `Page` lookup
     /// of the same name, which may go through that proxy.
-    in_flight: HashMap<(Name, Purpose), (u64, Shared<Resolving>)>,
+    in_flight: HashMap<(Key, Purpose), (u64, Shared<Resolving>)>,
+}
+
+/// A name as the cache keeps it: with its trailing dot apart from without, which a search
+/// list may make into another name (`Name` compares the two equal, for the overrides).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key(Name, bool);
+
+impl Key {
+    fn of(name: &Name) -> Key {
+        Key(name.clone(), name.is_rooted())
+    }
 }
 
 struct Entry {
@@ -79,10 +90,10 @@ impl Cache {
 impl Resolver for Cache {
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
         let mut state = self.inner.state.lock();
-        if let Some(found) = state.get(name, now()) {
+        if let Some(found) = state.get(&Key::of(name), now()) {
             return Box::pin(async move { found });
         }
-        let key = (name.clone(), purpose);
+        let key = (Key::of(name), purpose);
         if let Some((_, running)) = state.in_flight.get(&key) {
             return Box::pin(running.clone());
         }
@@ -96,11 +107,11 @@ impl Resolver for Cache {
             key: key.clone(),
             id,
         };
-        let name = name.clone();
+        let entry = Key::of(name);
         let settled = async move {
             let found = query.await;
             match inner.upgrade() {
-                Some(inner) => inner.settle(name, purpose, id, generation, found),
+                Some(inner) => inner.settle(entry, purpose, id, generation, found),
                 None => found,
             }
         };
@@ -145,7 +156,7 @@ impl Resolver for Cache {
 /// A query is only dropped outside the lock, as this takes it.
 struct Running {
     inner: Weak<Inner>,
-    key: (Name, Purpose),
+    key: (Key, Purpose),
     id: u64,
 }
 
@@ -164,7 +175,7 @@ impl Inner {
     /// expiry the cache uses.
     fn settle(
         &self,
-        name: Name,
+        key: Key,
         purpose: Purpose,
         id: u64,
         generation: u64,
@@ -193,9 +204,9 @@ impl Inner {
         if state.generation != generation {
             return found;
         }
-        let running = state.take(&(name.clone(), purpose), id);
+        let running = state.take(&(key.clone(), purpose), id);
         if let Some(until) = until.filter(|until| *until > now) {
-            state.insert(name, found.clone(), until, self.rules.max_entries);
+            state.insert(key, found.clone(), until, self.rules.max_entries);
         }
         drop(state);
         drop(running);
@@ -206,30 +217,30 @@ impl Inner {
 impl State {
     /// Takes the query `id` out of `in_flight`, for the caller to drop once it let go of the
     /// lock.
-    fn take(&mut self, key: &(Name, Purpose), id: u64) -> Option<Shared<Resolving>> {
+    fn take(&mut self, key: &(Key, Purpose), id: u64) -> Option<Shared<Resolving>> {
         if self.in_flight.get(key).is_some_and(|(running_id, _)| *running_id == id) {
             return self.in_flight.remove(key).map(|(_, running)| running);
         }
         None
     }
 
-    /// What is kept for `name` and has not expired, marked as cached.
-    fn get(&mut self, name: &Name, now: Instant) -> Option<Result<Answer, ResolveError>> {
-        let entry = self.entries.get(name)?;
+    /// What is kept for `key` and has not expired, marked as cached.
+    fn get(&mut self, key: &Key, now: Instant) -> Option<Result<Answer, ResolveError>> {
+        let entry = self.entries.get(key)?;
         if entry.until <= now {
             let id = entry.id;
-            self.entries.remove(name);
+            self.entries.remove(key);
             self.order.remove(&id);
             return None;
         }
         Some(entry.found.clone().map(|answer| Answer { cached: true, ..answer }))
     }
 
-    fn insert(&mut self, name: Name, found: Result<Answer, ResolveError>, until: Instant, max_entries: usize) {
+    fn insert(&mut self, key: Key, found: Result<Answer, ResolveError>, until: Instant, max_entries: usize) {
         if max_entries == 0 {
             return;
         }
-        if let Some(old) = self.entries.remove(&name) {
+        if let Some(old) = self.entries.remove(&key) {
             self.order.remove(&old.id);
         }
         while self.entries.len() >= max_entries {
@@ -239,9 +250,9 @@ impl State {
             self.entries.remove(&oldest);
         }
         self.next += 1;
-        self.order.insert(self.next, name.clone());
+        self.order.insert(self.next, key.clone());
         self.entries.insert(
-            name,
+            key,
             Entry {
                 found,
                 until,
@@ -700,13 +711,29 @@ mod tests {
         assert_eq!(upstream.asked(), 2);
     }
 
-    /// `a.test.` and `a.test` are one name.
+    /// `a.test.` and `a.test` are kept apart: a search list may make the second into another
+    /// name. `A.test.` and `a.test.` are one.
     #[tokio::test(start_paused = true)]
-    async fn a_rooted_name_shares_the_entry() {
+    async fn a_rooted_name_is_kept_apart_from_the_name_without_its_dot() {
         let upstream = Upstream::ttl(None);
         let cache = cache(&upstream, 1000, None);
         lookup(&cache, "A.test.", Purpose::Page).await.unwrap();
+        assert!(!lookup(&cache, "a.test", Purpose::Page).await.unwrap().cached);
+        assert!(lookup(&cache, "a.test.", Purpose::Page).await.unwrap().cached);
         assert!(lookup(&cache, "a.test", Purpose::Page).await.unwrap().cached);
-        assert_eq!(upstream.asked(), 1);
+        assert_eq!(upstream.asked(), 2);
+    }
+
+    /// Nor does one wait on a query for the other that is still running.
+    #[tokio::test(start_paused = true)]
+    async fn a_rooted_name_does_not_share_a_running_query() {
+        let (upstream, gate) = Upstream::ttl(None).gated();
+        let cache = cache(&upstream, 1000, None);
+        let plain = cache.resolve(&name("a.test"), Purpose::Page);
+        let rooted = cache.resolve(&name("a.test."), Purpose::Page);
+        assert_eq!(upstream.asked(), 2);
+        gate.add_permits(2);
+        assert!(!plain.await.unwrap().cached);
+        assert!(!rooted.await.unwrap().cached);
     }
 }
