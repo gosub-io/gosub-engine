@@ -1010,6 +1010,7 @@ mod tests {
                     | IoCommand::StartNavigation { .. }
                     | IoCommand::CommitDocument { .. }
                     | IoCommand::SetCacheDisabled { .. }
+                    | IoCommand::RegisterZone { .. }
                     | IoCommand::DnsSettingsChanged
                     | IoCommand::DnsFilesChanged => { /* not used here */ }
                     IoCommand::ShutdownZone { reply_tx, .. } | IoCommand::ClearDnsCache { reply_tx } => {

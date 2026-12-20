@@ -1,6 +1,7 @@
 //! What the resolver is built from: plain data read from the `dns.*` settings, the same on
 //! both sides of the network process link.
 
+use crate::cache::{Cache, CacheRules};
 use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub struct DnsConfig {
     pub overrides: OverrideTable,
     /// What the `nameservers`, `doh` and `dot` modes use; the default in `system` mode.
     pub(crate) remote: Remote,
+    /// What the cache keeps, in every mode (`dns.cache.*`).
+    pub(crate) cache: CacheRules,
     errors: Vec<SettingError>,
     /// What was left out: table entries, a hosts file that could not be read or is too big.
     warnings: Vec<SettingError>,
@@ -197,7 +200,37 @@ impl DnsConfig {
             config.overrides = table;
             config.warnings.extend(warnings);
         }
+        config.cache = config.read_cache(&get);
         config
+    }
+
+    /// The `dns.cache.*` settings. A value outside the schema's range is a warning, and the
+    /// cache goes on as without the setting: these say how long names are kept, never where
+    /// they go.
+    fn read_cache(&mut self, get: &impl Fn(&str) -> String) -> CacheRules {
+        let mut rules = CacheRules::default();
+        let mut number = |setting: &str, max: u64, instead: &str| {
+            let value = get(setting);
+            match value.parse::<u64>() {
+                Ok(number) if number <= max => Some(number),
+                _ => {
+                    self.warnings.push(SettingError {
+                        setting: setting.to_string(),
+                        problem: format!("'{value}' is not a number from 0 to {max}, so {instead}"),
+                    });
+                    None
+                }
+            }
+        };
+        let max_entries = number("dns.cache.max_entries", 1_000_000, "1000 names are kept");
+        if let Some(max_entries) = max_entries {
+            rules.max_entries = max_entries as usize;
+        }
+        if get("dns.cache.ttl.override.enabled") == "true" {
+            rules.ttl_override =
+                number("dns.cache.ttl.override.seconds", 86_400, "the TTL override is off").map(Duration::from_secs);
+        }
+        rules
     }
 
     fn read_remote(
@@ -508,20 +541,46 @@ fn hosts_path() -> String {
     }
 }
 
-/// The resolver `config` describes. With errors it is one that refuses every name it is asked
-/// with [`ResolveError::Misconfigured`]: never [`System`] instead, or a user who chose an
-/// encrypted upstream and mistyped it would resolve in plaintext without knowing. IP literals
-/// and `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them.
-/// So do the overrides.
-pub fn build(config: &DnsConfig) -> Arc<dyn Resolver> {
+/// The two resolvers [`build`] gives, over one upstream: they share its connections and its
+/// outage state, which hold no names.
+#[derive(Clone)]
+pub struct Chains {
+    /// Overrides, then the cache, then the upstream.
+    pub cached: Arc<dyn Resolver>,
+    /// Overrides, then the upstream: nothing it looks up is kept, by this crate. In `system`
+    /// mode the operating system may still keep it (systemd-resolved, nscd, the macOS
+    /// resolver), and in `doh` and `dot` mode with a silent fallback too, while their server is
+    /// unreachable.
+    pub uncached: Arc<dyn Resolver>,
+}
+
+/// The resolvers `config` describes. With errors they refuse every name they are asked with
+/// [`ResolveError::Misconfigured`]: never [`System`] instead, or a user who chose an encrypted
+/// upstream and mistyped it would resolve in plaintext without knowing. IP literals and
+/// `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them. So do
+/// the overrides.
+pub fn build(config: &DnsConfig) -> Chains {
     for warning in &config.warnings {
         log::warn!("dns: {warning}");
     }
-    let upstream = upstream(config);
-    if config.overrides.is_empty() {
-        return upstream;
+    build_over(config, upstream(config))
+}
+
+/// [`build`], with `upstream` in place of the one `config` names: for tests.
+#[doc(hidden)]
+pub fn build_over(config: &DnsConfig, upstream: Arc<dyn Resolver>) -> Chains {
+    let cache: Arc<dyn Resolver> = Arc::new(Cache::new(Arc::clone(&upstream), config.cache));
+    // Above the cache, so an edit to one applies at once.
+    let overrides = |next: Arc<dyn Resolver>| -> Arc<dyn Resolver> {
+        if config.overrides.is_empty() {
+            return next;
+        }
+        Arc::new(Overrides::new(config.overrides.clone(), next))
+    };
+    Chains {
+        cached: overrides(cache),
+        uncached: overrides(upstream),
     }
-    Arc::new(Overrides::new(config.overrides.clone(), upstream))
 }
 
 /// The resolver for names the overrides don't answer.
@@ -608,6 +667,9 @@ mod tests {
                 ("dns.remote.dot.server", ""),
                 ("dns.remote.bootstrap", ""),
                 ("dns.remote.fallback", "off"),
+                ("dns.cache.max_entries", "1000"),
+                ("dns.cache.ttl.override.enabled", "false"),
+                ("dns.cache.ttl.override.seconds", "0"),
             ]);
             all.extend(values.iter().copied());
             Settings {
@@ -687,7 +749,7 @@ mod tests {
                 )],
                 "{entry}"
             );
-            let err = futures_util::FutureExt::now_or_never(lookup(&*build(&config), "a.test", Purpose::Page));
+            let err = futures_util::FutureExt::now_or_never(lookup(&*build(&config).cached, "a.test", Purpose::Page));
             assert!(
                 matches!(err, Some(Err(ResolveError::Misconfigured(_)))),
                 "{entry}: {err:?}"
@@ -917,7 +979,7 @@ mod tests {
             ("dns.local.table", "a.test=192.0.2.7"),
         ])
         .config_with(&[], &Mutex::default());
-        let answer = lookup(&*build(&config), "a.test", Purpose::Page).await.unwrap();
+        let answer = lookup(&*build(&config).cached, "a.test", Purpose::Page).await.unwrap();
         assert_eq!(answer.source, Source::Override);
     }
 
@@ -938,13 +1000,19 @@ mod tests {
         assert!(config.errors().is_empty(), "{:?}", config.errors());
         assert_eq!(
             *settings.read.lock(),
-            ["dns.mode", "dns.local.enabled", "dns.local.table"]
+            [
+                "dns.mode",
+                "dns.local.enabled",
+                "dns.local.table",
+                "dns.cache.max_entries",
+                "dns.cache.ttl.override.enabled"
+            ]
         );
         // Asked past `lookup`, which answers `localhost` without a resolver.
         let Ok(crate::Host::Name(name)) = crate::Host::parse("localhost") else {
             panic!("localhost is a name");
         };
-        let answer = build(&config).resolve(&name, Purpose::Page).await.unwrap();
+        let answer = build(&config).cached.resolve(&name, Purpose::Page).await.unwrap();
         assert_eq!(answer.source, Source::System);
     }
 
@@ -962,7 +1030,7 @@ mod tests {
                 }],
                 "{mode:?}"
             );
-            let resolver = build(&config);
+            let resolver = build(&config).cached;
             let err = lookup(&*resolver, "example.test", Purpose::Page).await.unwrap_err();
             assert_eq!(
                 err,
@@ -994,14 +1062,16 @@ mod tests {
                 ["dns.local.table: 'c.test=1.2.3' is left out: not an IP address"],
                 "{mode}"
             );
-            let resolver = build(&config);
+            let resolver = build(&config).cached;
             let answer = lookup(&*resolver, "a.test", Purpose::Page).await.unwrap();
             assert_eq!(answer.source, Source::Override, "{mode}");
             let blocked = lookup(&*resolver, "b.test", Purpose::Page).await.unwrap_err();
             assert_eq!(blocked, ResolveError::Blocked, "{mode}");
         }
         let config = Settings::new(&[("dns.mode", "doq"), ("dns.local.table", "a.test=127.0.0.1")]).config();
-        let err = lookup(&*build(&config), "other.test", Purpose::Page).await.unwrap_err();
+        let err = lookup(&*build(&config).cached, "other.test", Purpose::Page)
+            .await
+            .unwrap_err();
         assert!(matches!(err, ResolveError::Misconfigured(_)), "{err:?}");
         // A bad table entry is a warning, not an error.
         assert!(Settings::new(&[("dns.local.table", "junk")])
@@ -1019,7 +1089,15 @@ mod tests {
         let config = settings.config();
         assert!(config.overrides.is_empty());
         assert!(config.warnings().is_empty());
-        assert_eq!(*settings.read.lock(), ["dns.mode", "dns.local.enabled"]);
+        assert_eq!(
+            *settings.read.lock(),
+            [
+                "dns.mode",
+                "dns.local.enabled",
+                "dns.cache.max_entries",
+                "dns.cache.ttl.override.enabled"
+            ]
+        );
     }
 
     #[test]
@@ -1230,7 +1308,7 @@ mod tests {
             values.push(("dns.local.table", "pinned.test=192.0.2.9"));
             let config = Settings::new(&values).config();
             assert_eq!(errors(&config), [want.to_string()], "{values:?}");
-            let resolver = build(&config);
+            let resolver = build(&config).cached;
             let err = lookup(&*resolver, "a.test", Purpose::Page).await.unwrap_err();
             assert!(matches!(err, ResolveError::Misconfigured(_)), "{values:?}: {err:?}");
             let pinned = lookup(&*resolver, "pinned.test", Purpose::Page).await.unwrap();
@@ -1260,7 +1338,9 @@ mod tests {
             let errors = errors(&config);
             assert_eq!(errors.len(), 1, "{url}: {errors:?}");
             assert!(!errors[0].contains("s3cret"), "{url}: {errors:?}");
-            let err = lookup(&*build(&config), "a.test", Purpose::Page).await.unwrap_err();
+            let err = lookup(&*build(&config).cached, "a.test", Purpose::Page)
+                .await
+                .unwrap_err();
             assert!(!err.to_string().contains("s3cret"), "{url}: {err}");
         }
     }
@@ -1346,5 +1426,159 @@ mod tests {
         ] {
             assert!(!settings.read.lock().contains(&key.to_string()), "{key}");
         }
+    }
+
+    /// The cache settings are read in every mode, the override's seconds only with the
+    /// override on.
+    #[test]
+    fn the_cache_settings_are_read_in_every_mode() {
+        for mode in [
+            &[("dns.mode", "system")][..],
+            &[("dns.mode", "nameservers"), ("dns.remote.nameservers", "192.0.2.1")],
+            &[("dns.mode", "doq")],
+        ] {
+            let mut values = mode.to_vec();
+            values.extend([
+                ("dns.cache.max_entries", "5"),
+                ("dns.cache.ttl.override.enabled", "true"),
+                ("dns.cache.ttl.override.seconds", "10"),
+            ]);
+            let config = Settings::new(&values).config_with(&[], &Mutex::default());
+            assert_eq!(
+                config.cache,
+                CacheRules {
+                    max_entries: 5,
+                    ttl_override: Some(Duration::from_secs(10))
+                },
+                "{mode:?}"
+            );
+        }
+        let settings = Settings::new(&[
+            ("dns.cache.ttl.override.enabled", "false"),
+            ("dns.cache.ttl.override.seconds", "10"),
+        ]);
+        assert_eq!(settings.config().cache, CacheRules::default());
+        assert!(!settings
+            .read
+            .lock()
+            .contains(&"dns.cache.ttl.override.seconds".to_string()));
+    }
+
+    /// A cache setting out of its range keeps the default, with a warning: it is no reason to
+    /// stop resolving.
+    #[test]
+    fn a_cache_setting_out_of_range_is_a_warning() {
+        let config = Settings::new(&[
+            ("dns.cache.max_entries", "1000001"),
+            ("dns.cache.ttl.override.enabled", "true"),
+            ("dns.cache.ttl.override.seconds", "-1"),
+        ])
+        .config();
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(config.cache, CacheRules::default());
+        let warnings: Vec<String> = config.warnings().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            [
+                "dns.cache.max_entries: '1000001' is not a number from 0 to 1000000, so 1000 names are kept",
+                "dns.cache.ttl.override.seconds: '-1' is not a number from 0 to 86400, so the TTL override is off"
+            ]
+        );
+    }
+
+    /// Counts what it is asked and how often it is flushed; answers 192.0.2.1 without a TTL.
+    #[derive(Default)]
+    struct Counting {
+        asked: std::sync::atomic::AtomicUsize,
+        flushed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Resolver for Counting {
+        fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(crate::Answer {
+                    addrs: vec!["192.0.2.1:0".parse().unwrap()],
+                    valid_until: None,
+                    source: Source::Nameserver,
+                    cached: false,
+                })
+            })
+        }
+
+        fn flush(&self) {
+            self.flushed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Counting {
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The overrides sit above the cache in the chain `build` gives: an override's answer is
+    /// never kept, so it takes no place from an upstream answer.
+    #[tokio::test]
+    async fn an_override_answer_is_never_cached() {
+        let config = Settings::new(&[
+            ("dns.local.table", "pinned.test=192.0.2.9"),
+            ("dns.cache.max_entries", "1"),
+        ])
+        .config();
+        let upstream = Arc::new(Counting::default());
+        let cached = build_over(&config, upstream.clone()).cached;
+        lookup(&*cached, "a.test", Purpose::Page).await.unwrap();
+        for _ in 0..2 {
+            let pinned = lookup(&*cached, "pinned.test", Purpose::Page).await.unwrap();
+            assert_eq!(pinned.source, Source::Override);
+            assert!(!pinned.cached);
+        }
+        assert!(lookup(&*cached, "a.test", Purpose::Page).await.unwrap().cached);
+        assert_eq!(upstream.asked(), 1);
+    }
+
+    /// One upstream under both chains: the cached one asks it once for a name, the other every
+    /// time and keeps nothing the cached one could find. The overrides answer in both.
+    #[tokio::test]
+    async fn build_gives_a_cached_and_an_uncached_chain_over_one_upstream() {
+        let config = Settings::new(&[("dns.local.table", "pinned.test=192.0.2.9")]).config();
+        let upstream = Arc::new(Counting::default());
+        let chains = build_over(&config, upstream.clone());
+        for _ in 0..2 {
+            let answer = lookup(&*chains.uncached, "a.test", Purpose::Page).await.unwrap();
+            assert!(!answer.cached);
+        }
+        assert_eq!(upstream.asked(), 2);
+        assert!(!lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
+        assert!(lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
+        assert_eq!(upstream.asked(), 3);
+        // The uncached chain does not read what the cached one keeps.
+        assert!(!lookup(&*chains.uncached, "a.test", Purpose::Page).await.unwrap().cached);
+        assert_eq!(upstream.asked(), 4);
+        for chain in [&chains.cached, &chains.uncached] {
+            let pinned = lookup(&**chain, "pinned.test", Purpose::Page).await.unwrap();
+            assert_eq!(pinned.source, Source::Override);
+        }
+        chains.cached.flush();
+        assert_eq!(upstream.flushed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
+    }
+
+    /// The overrides sit above the cache: a name the cache holds an upstream answer for is
+    /// answered by an override of it.
+    #[tokio::test]
+    async fn an_override_answers_before_a_cached_answer() {
+        let config = Settings::new(&[]).config();
+        let upstream = Arc::new(Counting::default());
+        let cache = build_over(&config, upstream.clone()).cached;
+        lookup(&*cache, "a.test", Purpose::Page).await.unwrap();
+        assert!(lookup(&*cache, "a.test", Purpose::Page).await.unwrap().cached);
+        let (table, _) = OverrideTable::parse("a.test=192.0.2.9");
+        let edited = Overrides::new(table, cache);
+        let answer = lookup(&edited, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, Source::Override);
+        assert_eq!(answer.addrs, ["192.0.2.9:0".parse().unwrap()]);
+        assert_eq!(upstream.asked(), 1);
     }
 }

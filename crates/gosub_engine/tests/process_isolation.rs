@@ -497,6 +497,29 @@ fn a_dns_settings_change_reaches_the_network_process() {
     );
 }
 
+fn expect_dns_cache(variant: &str) {
+    let out = run_with_backend("engine-dns-cache", variant);
+    assert!(
+        out.status.success(),
+        "engine-dns-cache scenario ({variant}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// With the network process on, a zone without the DNS cache asks the nameserver every time
+/// and leaves nothing for a zone with it; `clear_dns_cache` empties the network process's.
+#[test]
+fn the_network_process_caches_lookups_only_for_zones_with_the_dns_cache() {
+    expect_dns_cache("net");
+}
+
+/// The same in process.
+#[test]
+fn the_engine_caches_lookups_only_for_zones_with_the_dns_cache() {
+    expect_dns_cache("in-process");
+}
+
 /// A `dns.*` change made while the engine starts, before the I/O thread listens for changes,
 /// is not lost.
 #[cfg(feature = "gopher")]

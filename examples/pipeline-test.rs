@@ -16,7 +16,7 @@ use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, Resource
 use gosub_engine::{
     cookies::DefaultCookieJar,
     storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
-    zone::{ZoneConfig, ZoneServices},
+    zone::{DnsCache, ZoneConfig, ZoneServices},
     DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
 };
 use gosub_render_pipeline::render::{DefaultCompositor, Viewport};
@@ -154,6 +154,7 @@ async fn run() -> Result<(), EngineError> {
         cookie_jar: Some(DefaultCookieJar::new().into()),
         partition_policy: PartitionPolicy::None,
         places: None,
+        dns_cache: DnsCache::Shared,
     };
     let mut zone = engine
         .zone_builder()

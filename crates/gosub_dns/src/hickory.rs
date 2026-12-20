@@ -321,6 +321,11 @@ pub(crate) async fn ask(
         failure.answered = answer;
         return Err(failure);
     }
+    // One family failed (a timeout, a server error), so this is half an answer: good for this
+    // lookup, but not to keep.
+    if failure.is_some_and(|f| f.error != ResolveError::NotFound) {
+        valid_until = Some(Instant::now());
+    }
     Ok(Answer {
         addrs,
         valid_until,
@@ -894,6 +899,53 @@ mod tests {
         // A came in at about 0 s, so about 0.7 s is left; from the end it would be 1 s.
         let left = answer.valid_until.unwrap() - Instant::now();
         assert!(left < Duration::from_millis(850), "{left:?}");
+    }
+
+    /// An answer with one family missing because its query failed is used, but expires at
+    /// once, so the cache asks again next time, also with a TTL override.
+    #[tokio::test]
+    async fn an_answer_with_one_family_failed_is_not_kept() {
+        let server = server(Zone {
+            delay_aaaa: Some(Duration::from_secs(2)),
+            ..zone(&[("a.test", &["192.0.2.1", "2001:db8::1"], 300)])
+        })
+        .await;
+        let dns = Hickory::new(&Remote {
+            timeout: Duration::from_millis(300),
+            retries: 0,
+            ..remote(&server)
+        })
+        .unwrap();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(ips(&answer), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert!(answer.valid_until.unwrap() <= Instant::now(), "{answer:?}");
+
+        let dns: Arc<dyn Resolver> = Arc::new(dns);
+        for ttl_override in [None, Some(Duration::from_secs(3600))] {
+            let before = server.asked(RecordType::A).len();
+            let cache = crate::cache::Cache::new(
+                Arc::clone(&dns),
+                crate::cache::CacheRules {
+                    ttl_override,
+                    ..Default::default()
+                },
+            );
+            for _ in 0..2 {
+                let answer = lookup(&cache, "a.test", Purpose::Page).await.unwrap();
+                assert!(!answer.cached, "{ttl_override:?}");
+            }
+            assert_eq!(server.asked(RecordType::A).len(), before + 2, "{ttl_override:?}");
+        }
+    }
+
+    /// Both families answered, one with no records: a whole answer, kept for its TTL.
+    #[tokio::test]
+    async fn an_answer_with_no_records_in_one_family_is_whole() {
+        let server = server(zone(&[("a.test", &["192.0.2.1"], 300)])).await;
+        let dns = Hickory::new(&remote(&server)).unwrap();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        let left = answer.valid_until.unwrap() - Instant::now();
+        assert!(left > Duration::from_secs(290), "{left:?}");
     }
 
     #[tokio::test]

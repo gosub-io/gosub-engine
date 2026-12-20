@@ -17,7 +17,7 @@
 use gosub_engine::events::{EngineEvent, MouseButton, NavigationEvent, TabCommand};
 use gosub_engine::storage::{InMemorySessionStore, PartitionPolicy, SqliteLocalStore, StorageService};
 use gosub_engine::tab::{TabHandle, TabId};
-use gosub_engine::zone::{Zone, ZoneConfig, ZoneId, ZoneServices};
+use gosub_engine::zone::{DnsCache, Zone, ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -247,6 +247,7 @@ impl ApplicationHandler<()> for BrowserApp {
             cookie_jar: None,
             partition_policy: PartitionPolicy::None,
             places: None,
+            dns_cache: DnsCache::Shared,
         };
         let mut zone = engine
             .zone_builder()

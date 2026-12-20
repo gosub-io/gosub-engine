@@ -6,14 +6,14 @@
       "label": "DNS cache size",
       "values": "0-1000000",
       "default": "u:1000",
-      "description": "This setting defines the maximum number of entries that may be stored in the DNS cache before the oldest entry is evicted. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
+      "description": "The most names the DNS cache keeps; past it, the name stored first goes. 0 keeps nothing. The cache works the same in every mode. A zone whose dns_cache service is Off (a private profile) keeps nothing in it, but in system mode the operating system may still keep its lookups (systemd-resolved, nscd, the macOS resolver); only nameservers mode, and doh and dot mode with dns.remote.fallback off, keep them out of every cache."
     },
     {
       "key": "cache.ttl.override.enabled",
       "type": "b",
       "label": "Override DNS TTL",
       "default": "b:false",
-      "description": "When enabled, the TTL of each entry will be overridden with the value defined in resolve.ttl.override. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
+      "description": "When enabled, every answer is kept in the DNS cache for dns.cache.ttl.override.seconds instead of its own TTL, in every mode. Without it an answer is kept for its TTL, or 60 seconds when the mode gives none (system mode). A name that does not exist or has no addresses is kept 30 seconds either way; an answer that has expired when it comes in (a TTL of 0, or one address family failed) is not kept."
     },
     {
       "key": "cache.ttl.override.seconds",
@@ -22,7 +22,7 @@
       "unit": "s",
       "values": "0-86400",
       "default": "u:0",
-      "description": "Number of seconds to override the TTL with. When set to 0, the TTL will expire directly. Every mode, once Gosub has its own DNS cache; nothing reads it yet."
+      "description": "How long every answer is kept in the DNS cache when dns.cache.ttl.override.enabled is on. 0 keeps no answer; a name that does not exist or has no addresses is still kept 30 seconds, and an answer that has expired when it comes in is not kept at all."
     },
     {
       "key": "local.enabled",
