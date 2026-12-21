@@ -70,14 +70,30 @@ impl ResourceKind {
     }
 
     /// What happens to this kind of subresource when a secure document asks for it over plain
-    /// `http` (Mixed Content, "upgrade a mixed content request to a potentially trustworthy
-    /// URL, if appropriate"): images, audio and video are upgraded to `https`, with no fallback;
-    /// everything else is blockable and refused, an image chosen through `srcset` or `<picture>`
-    /// included (its initiator is `imageset`).
+    /// `http` (Mixed Content 4.1, "upgrade a mixed content request to a potentially trustworthy
+    /// URL, if appropriate"): an image is upgraded to `https`, with no fallback, unless its host
+    /// is an IP address; everything else is blockable and refused, an image chosen through
+    /// `srcset` or `<picture>` included (its initiator is `imageset`).
+    ///
+    /// The image rule is sonar's: `Block` upgrades a request with destination `image` on a
+    /// domain host, at every redirect hop, so a plain image goes out with that destination (see
+    /// [`ResourceKind::destination`]). `Media` is upgraded on an IP host too, which 4.1 does
+    /// not do: its destination is audio or video, the kind does not say which, and without one
+    /// sonar's rule would block it on every host.
     pub fn mixed_content(self) -> gosub_sonar::MixedContentPolicy {
         match self {
-            ResourceKind::Image { imageset: false } | ResourceKind::Media => gosub_sonar::MixedContentPolicy::Upgrade,
+            ResourceKind::Media => gosub_sonar::MixedContentPolicy::Upgrade,
             _ => gosub_sonar::MixedContentPolicy::Block,
+        }
+    }
+
+    /// The Fetch destination the fetcher is told, which `Sec-Fetch-Dest` and the mixed-content
+    /// check go by; `None` leaves it `empty`. An `imageset` image gets none: sonar cannot tell
+    /// it from a plain image and would upgrade it, where Mixed Content blocks it.
+    pub fn destination(self) -> Option<gosub_sonar::RequestDestination> {
+        match self {
+            ResourceKind::Image { imageset: false } => Some(gosub_sonar::RequestDestination::Image),
+            _ => None,
         }
     }
 
@@ -106,16 +122,21 @@ pub trait SubresourceOf {
     /// the fetcher judges mixed content and `Sec-Fetch-Site` by at every hop and without which
     /// neither applies; the document as referrer, under `policy`, the document's referrer
     /// policy, which decides how much of it the `Referer` shows; and the mixed-content handling
-    /// `kind` gets.
+    /// and destination `kind` gets.
     fn subresource_of(self, document: &url::Url, policy: gosub_sonar::ReferrerPolicy, kind: ResourceKind) -> Self;
 }
 
 impl SubresourceOf for FetchRequestBuilder {
     fn subresource_of(self, document: &url::Url, policy: gosub_sonar::ReferrerPolicy, kind: ResourceKind) -> Self {
-        self.with_origin(document.origin())
+        let builder = self
+            .with_origin(document.origin())
             .with_referrer(document.clone())
             .with_referrer_policy(policy)
-            .with_mixed_content(kind.mixed_content())
+            .with_mixed_content(kind.mixed_content());
+        match kind.destination() {
+            Some(destination) => builder.with_destination(destination),
+            None => builder,
+        }
     }
 }
 
@@ -455,14 +476,13 @@ mod tests {
         }
     }
 
-    /// Images, audio and video are upgraded when a secure page asks for them over `http`; the
-    /// rest is blockable (Mixed Content, "upgrade a mixed content request"), and so is an image
-    /// from a `srcset` or `<picture>`.
+    /// Only media is upgraded whatever its host. An image's upgrade is sonar's `Block` rule, by
+    /// destination; the rest is blockable (Mixed Content, "upgrade a mixed content request").
     #[test]
     fn only_media_is_upgraded_as_mixed_content() {
         use gosub_sonar::MixedContentPolicy::{Block, Upgrade};
         for (kind, policy) in [
-            (ResourceKind::Image { imageset: false }, Upgrade),
+            (ResourceKind::Image { imageset: false }, Block),
             (ResourceKind::Image { imageset: true }, Block),
             (ResourceKind::Media, Upgrade),
             (ResourceKind::Stylesheet, Block),
@@ -474,22 +494,23 @@ mod tests {
         }
     }
 
-    /// What the media store asks for keeps its initiator, which is what decides the policy.
+    /// What the media store asks for keeps its initiator, which is what decides the destination,
+    /// and with it the upgrade.
     #[test]
     fn an_imageset_request_from_the_media_store_is_blockable() {
         use gosub_render_pipeline::common::media::MediaInitiator;
+        let imageset = ResourceKind::image(MediaInitiator::ImageSet);
+        assert_eq!(imageset.mixed_content(), gosub_sonar::MixedContentPolicy::Block);
+        assert_eq!(imageset.destination(), None);
         assert_eq!(
-            ResourceKind::image(MediaInitiator::ImageSet).mixed_content(),
-            gosub_sonar::MixedContentPolicy::Block
-        );
-        assert_eq!(
-            ResourceKind::image(MediaInitiator::Plain).mixed_content(),
-            gosub_sonar::MixedContentPolicy::Upgrade
+            ResourceKind::image(MediaInitiator::Plain).destination(),
+            Some(gosub_sonar::RequestDestination::Image)
         );
     }
 
     /// A subresource carries its document's origin (without which no mixed-content check runs),
-    /// the document as referrer under its referrer policy, and its kind's mixed-content policy.
+    /// the document as referrer under its referrer policy, and its kind's mixed-content policy
+    /// and destination.
     #[test]
     fn a_subresource_carries_its_document() {
         let doc = Url::parse("https://site.test/page").unwrap();
@@ -503,7 +524,94 @@ mod tests {
         assert_eq!(req.origin, Some(doc.origin()));
         assert_eq!(req.referrer, Some(doc));
         assert_eq!(req.referrer_policy, gosub_sonar::ReferrerPolicy::NoReferrer);
-        assert_eq!(req.mixed_content, Some(gosub_sonar::MixedContentPolicy::Upgrade));
+        assert_eq!(req.mixed_content, Some(gosub_sonar::MixedContentPolicy::Block));
+        assert_eq!(req.destination, gosub_sonar::RequestDestination::Image);
+    }
+
+    /// The verdict the fetcher reaches for a subresource request at a hop to `hop`: it checks
+    /// every hop with the request's own policy, origin and destination.
+    fn mixed_content_verdict(
+        document: &str,
+        kind: ResourceKind,
+        hop: &str,
+    ) -> gosub_sonar::net::mixed_content::MixedContentAction {
+        let req = FetchRequest::builder(http::Method::GET, Url::parse("https://first.test/a").unwrap())
+            .subresource_of(
+                &Url::parse(document).unwrap(),
+                gosub_sonar::ReferrerPolicy::default(),
+                kind,
+            )
+            .build();
+        gosub_sonar::net::mixed_content::evaluate_for(
+            req.mixed_content.expect("a subresource names its policy"),
+            req.origin.as_ref(),
+            &Url::parse(hop).unwrap(),
+            req.destination,
+        )
+    }
+
+    /// Mixed Content 4.1: a secure page's `<img>` over `http` is upgraded on a domain host and,
+    /// on an IP host, left alone and so blocked (4.4); at a redirect hop as at the first.
+    #[test]
+    fn an_image_on_an_ip_host_is_blocked_not_upgraded() {
+        use gosub_sonar::net::mixed_content::MixedContentAction::{Allow, Block, Upgrade};
+        let plain = ResourceKind::Image { imageset: false };
+        let imageset = ResourceKind::Image { imageset: true };
+        let up = |u: &str| Upgrade(Url::parse(u).unwrap());
+        for (document, kind, hop, verdict) in [
+            (
+                "https://site.test/",
+                plain,
+                "http://cdn.test/a.png",
+                up("https://cdn.test/a.png"),
+            ),
+            (
+                "https://site.test/",
+                plain,
+                "http://cdn.test:8080/a.png",
+                up("https://cdn.test:8080/a.png"),
+            ),
+            ("https://site.test/", plain, "http://10.1.2.3/a.png", Block),
+            ("https://site.test/", plain, "http://93.184.216.34:8080/a.png", Block),
+            ("https://site.test/", plain, "http://[2001:db8::1]/a.png", Block),
+            ("https://site.test/", plain, "https://10.1.2.3/a.png", Allow),
+            ("https://site.test/", plain, "http://127.0.0.1/a.png", Allow),
+            ("https://site.test/", plain, "http://localhost/a.png", Allow),
+            ("http://site.test/", plain, "http://10.1.2.3/a.png", Allow),
+            ("file:///home/me/page.html", plain, "http://10.1.2.3/a.png", Allow),
+            ("https://site.test/", imageset, "http://cdn.test/a.png", Block),
+            ("https://site.test/", imageset, "http://10.1.2.3/a.png", Block),
+            (
+                "https://site.test/",
+                ResourceKind::Stylesheet,
+                "http://cdn.test/a.css",
+                Block,
+            ),
+            (
+                "https://site.test/",
+                ResourceKind::Stylesheet,
+                "http://10.1.2.3/a.css",
+                Block,
+            ),
+            (
+                "https://site.test/",
+                ResourceKind::Script { blocking: false },
+                "http://10.1.2.3/a.js",
+                Block,
+            ),
+            (
+                "https://site.test/",
+                ResourceKind::Font,
+                "http://cdn.test/a.woff2",
+                Block,
+            ),
+        ] {
+            assert_eq!(
+                mixed_content_verdict(document, kind, hop),
+                verdict,
+                "{kind:?} at {hop} from {document}"
+            );
+        }
     }
 
     /// Every `Accept` header with a wildcard that matches AVIF refuses it: nothing decodes it, so

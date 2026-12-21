@@ -16,7 +16,7 @@ use gosub_engine::zone::{ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::{
-    anchored_tile_pos, blend_over_argb_u32, scale_premul_argb_u32, CachedTile, ExternalHandle, PixelFormat,
+    blend_over_argb_u32, scale_premul_argb_u32, tile_screen_pos, CachedTile, ExternalHandle, PixelFormat,
 };
 use gosub_render_pipeline::render::DefaultCompositor;
 use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
@@ -53,7 +53,8 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
 /// Lives on the GTK main thread - no locking needed.
 struct TileDrawState {
     tiles: Arc<Vec<CachedTile>>,
-    dpr: u32,
+    /// Device px per CSS px the tiles were drawn at.
+    scale: f64,
 }
 
 fn main() {
@@ -227,13 +228,13 @@ fn main() {
                     }
                 }
                 ExternalHandle::TileCache {
-                    dpr,
+                    scale,
                     scroll_x,
                     scroll_y,
                     tiles,
                     ..
                 } => {
-                    let state = TileDrawState { tiles, dpr };
+                    let state = TileDrawState { tiles, scale };
                     draw_tile_cache(cr, w, h, &state, scroll_x, scroll_y);
                 }
                 _ => {
@@ -573,11 +574,8 @@ fn render_dpr(widget: &impl IsA<gtk4::Widget>) -> u32 {
 
 /// Composite a TileDrawState at the given scroll position into `cr`.
 fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawState, scroll_x: f32, scroll_y: f32) {
-    let dpr_i = state.dpr as i32;
-    let dpr_f = state.dpr as f64;
-
-    let w_phys = w * dpr_i;
-    let h_phys = h * dpr_i;
+    let w_phys = (f64::from(w) * state.scale).round() as i32;
+    let h_phys = (f64::from(h) * state.scale).round() as i32;
 
     // CPU-blit tiles into a single image buffer, then paint it once.
     // This avoids per-tile Cairo compositing (which can produce 1-pixel seams at
@@ -597,17 +595,16 @@ fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawSt
         data.fill(0xFF);
 
         for tile in state.tiles.iter() {
-            // Resolve the tile's viewport position in CSS px - handles scroll, fixed and sticky
-            // uniformly - then scale to device px.
-            let (vx, vy) = anchored_tile_pos(
-                tile.page_x as f64,
-                tile.page_y as f64,
-                scroll_x as f64,
-                scroll_y as f64,
+            // The tile's place in device px - scroll, fixed and sticky alike - rounded as the
+            // tile's own edges were, so neighbours meet at any scale.
+            let (px, py) = tile_screen_pos(
+                f64::from(tile.page_x),
+                f64::from(tile.page_y),
+                f64::from(scroll_x),
+                f64::from(scroll_y),
                 tile.anchor,
+                state.scale,
             );
-            let px = (vx * state.dpr as f64).round() as i64;
-            let py = (vy * state.dpr as f64).round() as i64;
             let tw = tile.width as i64;
             let th = tile.height as i64;
 
@@ -676,14 +673,14 @@ fn draw_tile_cache(cr: &gtk4::cairo::Context, w: i32, h: i32, state: &TileDrawSt
         }
     }
 
-    // Apply device scale so GTK4 maps 1 CSS pixel → dpr physical pixels.
-    dst.set_device_scale(dpr_f, dpr_f);
+    // Apply device scale so GTK4 maps 1 CSS pixel -> `scale` physical pixels.
+    dst.set_device_scale(state.scale, state.scale);
 
     cr.set_source_surface(&dst, 0.0, 0.0).unwrap_or_default();
-    // `dst` is rendered at an integer DPR that is the ceil of the display's (possibly
-    // fractional) scale, so the draw context resamples it to the real device resolution.
-    // `Good` keeps that down/up-scale smooth. There are no internal tile seams to worry
-    // about here because all tiles were already CPU-blitted into this single surface.
+    // `dst` is rendered at the scale the tiles were drawn at, which is the device resolution
+    // once the tab is told the display's scale; until then the draw context resamples it, and
+    // `Good` keeps that smooth. There are no internal tile seams to worry about here because
+    // all tiles were already CPU-blitted into this single surface.
     cr.source().set_filter(gtk4::cairo::Filter::Good);
     cr.paint().unwrap_or_default();
 }

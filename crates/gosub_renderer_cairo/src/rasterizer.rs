@@ -6,6 +6,7 @@ use gosub_render_pipeline::common::texture::TextureId;
 use gosub_render_pipeline::common::TextureStore;
 use gosub_render_pipeline::painter::commands::PaintCommand;
 use gosub_render_pipeline::rasterizer::Rasterable;
+use gosub_render_pipeline::render::backend::tile_device_rect;
 use gosub_render_pipeline::tiler::Tile;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -15,8 +16,6 @@ mod rectangle;
 mod shadow;
 mod svg;
 mod text;
-
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
 
 /// What still shows of the tile, in the page coordinates the commands draw in: the tile itself,
 /// or under a transform the bounding box of the tile mapped back, inside any clip.
@@ -28,8 +27,8 @@ fn visible_area(cr: &cairo::Context, tile: &Tile) -> Rect {
 }
 
 /// Every paint command of the tile's elements, in page coordinates less the tile's origin, on a
-/// context already scaled to device pixels.
-fn paint_tile(cr: &cairo::Context, tile: &Tile, media_store: &MediaStore, dpr: i32) {
+/// context already scaled to device pixels at `scale`.
+fn paint_tile(cr: &cairo::Context, tile: &Tile, media_store: &MediaStore, scale: f64) {
     for element in &tile.elements {
         for command in &element.paint_commands {
             match command {
@@ -74,13 +73,13 @@ fn paint_tile(cr: &cairo::Context, tile: &Tile, media_store: &MediaStore, dpr: i
                     _ = cr.restore();
                 }
                 PaintCommand::Svg(command) => {
-                    svg::do_paint_svg(&cr.clone(), tile, &command.rect, command.media_id, media_store, dpr);
+                    svg::do_paint_svg(&cr.clone(), tile, &command.rect, command.media_id, media_store, scale);
                 }
                 PaintCommand::Rectangle(command) => {
                     rectangle::do_paint_rectangle(&cr.clone(), tile, command, media_store);
                 }
                 PaintCommand::Text(command) => {
-                    if let Err(e) = text::glyphs::do_paint_text(cr, tile, command, media_store, f64::from(dpr)) {
+                    if let Err(e) = text::glyphs::do_paint_text(cr, tile, command, media_store, scale) {
                         log::warn!("Failed to paint text: {:?}", e);
                     }
                 }
@@ -123,12 +122,18 @@ impl Rasterable for CairoRasterizer {
         self.config_font_system.clone()
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed) as i32;
-
-        // Tile surface is created at physical pixel resolution (CSS pixels × DPR).
-        let tile_w = tile.rect.width as i32 * dpr;
-        let tile_h = tile.rect.height as i32 * dpr;
+    fn rasterize(
+        &self,
+        tile: &Tile,
+        scale: f64,
+        texture_store: &mut TextureStore,
+        media_store: &MediaStore,
+    ) -> Option<TextureId> {
+        // The surface covers the device pixels the tile is shown on, at `scale` device px per
+        // CSS px, so it is drawn at the size it is shown rather than drawn larger and shrunk.
+        let (origin_x, origin_y, tile_w, tile_h) =
+            tile_device_rect(tile.rect.x, tile.rect.y, tile.rect.width, tile.rect.height, scale);
+        let (tile_w, tile_h) = (tile_w as i32, tile_h as i32);
 
         let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, tile_w, tile_h) else {
             log::error!("Failed to create Cairo image surface");
@@ -140,10 +145,16 @@ impl Rasterable for CairoRasterizer {
                 log::error!("Failed to create Cairo context");
                 return None;
             };
-            // Scale the context so all CSS-pixel coordinates map to physical pixels.
-            cr.scale(dpr as f64, dpr as f64);
+            // CSS px relative to the tile land on device px `p * scale - origin`, with `p` in page
+            // coordinates: the same mapping in every tile, so what crosses a tile edge lines up
+            // with its other half. At a whole scale the offset is 0.
+            cr.translate(
+                tile.rect.x * scale - origin_x as f64,
+                tile.rect.y * scale - origin_y as f64,
+            );
+            cr.scale(scale, scale);
 
-            paint_tile(&cr, tile, media_store, dpr);
+            paint_tile(&cr, tile, media_store, scale);
             surface.flush();
         }
 
@@ -199,7 +210,7 @@ mod tests {
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 100, 100).expect("surface");
         {
             let cr = cairo::Context::new(&surface).expect("context");
-            paint_tile(&cr, &tile, &MediaStore::new(), 1);
+            paint_tile(&cr, &tile, &MediaStore::new(), 1.0);
         }
         surface.flush();
         let stride = surface.stride() as usize;
@@ -354,7 +365,7 @@ mod tests {
         };
         let mut store = TextureStore::new();
         let id = CairoRasterizer::new()
-            .rasterize(&tile, &mut store, &MediaStore::new())
+            .rasterize(&tile, 1.0, &mut store, &MediaStore::new())
             .expect("rasterized");
         let texture = store.get(id).expect("stored");
         let data = texture.cpu_data().expect("cpu pixels");
@@ -362,5 +373,223 @@ mod tests {
         let alpha = |x: usize, y: usize| data[(y * texture.width + x) * 4 + 3];
         assert_eq!(alpha(5, 5), 255, "inside the clip");
         assert_eq!(alpha(75, 75), 0, "outside the clip, inside the earlier box");
+    }
+
+    /// The tile at page `(x, 0)`, `width` x 256 CSS px, holding "Hello" in 24px sans-serif laid
+    /// out at page (220, 10), rasterized at `scale`: its width and its premultiplied pixels.
+    #[cfg(feature = "pango")]
+    fn hello_tile(x: f64, width: f64, scale: f64) -> (usize, Vec<[u8; 4]>) {
+        use gosub_fontmanager::PangoFontSystem;
+        use gosub_interface::font_system::{FontSystem, TextStyle};
+        use gosub_render_pipeline::common::font::{FontAlignment, FontInfo};
+        use gosub_render_pipeline::painter::commands::text::Text;
+        let font_info = FontInfo {
+            family: "sans-serif".to_string(),
+            size: 24.0,
+            weight: 400,
+            width: 100,
+            slant: 0,
+            line_height: Some(28.0),
+            letter_spacing: 0.0,
+            alignment: FontAlignment::Start,
+            underline: false,
+            line_through: false,
+            word_break: gosub_interface::style::WordBreak::Normal,
+            overflow_wrap: gosub_interface::style::OverflowWrap::Normal,
+        };
+        let mut style = TextStyle::new("sans-serif", 24.0);
+        style.line_height = Some(28.0);
+        style.max_width = Some(180.0);
+        let shaped = Arc::new(PangoFontSystem::new().shape("Hello", &style));
+        let text = Text::new(
+            Rect::new(220.0, 10.0, 180.0, 40.0),
+            "Hello",
+            &font_info,
+            Brush::Solid(Color::BLACK),
+            180.0,
+            shaped,
+        );
+        let rect = Rect::new(x, 0.0, width, 256.0);
+        let tile = Tile {
+            id: TileId::new(0),
+            layer_id: LayerId::new(1),
+            elements: vec![TiledLayoutElement {
+                id: LayoutElementId::new(1),
+                rect,
+                position: Coordinate::new(0.0, 0.0),
+                paint_commands: vec![PaintCommand::Text(text)],
+            }],
+            texture_id: None,
+            state: TileState::Dirty,
+            rect,
+            bgcolor: None,
+        };
+        let mut store = TextureStore::new();
+        let id = CairoRasterizer::new()
+            .rasterize(&tile, scale, &mut store, &MediaStore::new())
+            .expect("rasterized");
+        let texture = store.get(id).expect("stored");
+        let pixels = texture.cpu_data().expect("cpu pixels").as_chunks::<4>().0.to_vec();
+        (texture.width, pixels)
+    }
+
+    /// Text drawn by two tiles at 1.1 is the text one tile twice as wide draws: the glyphs sit at
+    /// the same sub-pixel positions, and the tile edge at device px 282 leaves no trace.
+    #[cfg(feature = "pango")]
+    #[test]
+    fn text_across_tiles_at_a_fractional_scale_is_the_text_drawn_in_one_go() {
+        let (wide, whole) = hello_tile(0.0, 512.0, 1.1);
+        let (left_w, left) = hello_tile(0.0, 256.0, 1.1);
+        let (right_w, right) = hello_tile(256.0, 256.0, 1.1);
+        assert_eq!((left_w, right_w, wide), (282, 281, 563));
+        let inked = whole.iter().filter(|px| px[3] > 0).count();
+        assert!(inked > 100, "the text was drawn: {inked} pixels");
+        let mut worst = 0;
+        for (y, row) in whole.chunks(wide).enumerate() {
+            for (x, px) in row.iter().enumerate() {
+                let tiled = if x < left_w {
+                    left[y * left_w + x]
+                } else {
+                    right[y * right_w + x - left_w]
+                };
+                let diff = px.iter().zip(tiled).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0);
+                worst = worst.max(diff);
+            }
+        }
+        // Cairo puts glyphs on a sub-pixel grid, and `p * 1.1 - 282` and `p * 1.1` a float
+        // rounding apart can fall in neighbouring cells: one pixel of an edge at alpha 6 has been
+        // seen. Text shifted by a fraction of a pixel differs by far more.
+        assert!(worst <= 8, "tiled text differs from one tile by up to {worst}");
+    }
+
+    /// A tile at page `(x, 0)`, 256 CSS px square, holding a red bar over page x 250..262,
+    /// rasterized at `scale`: its width and height, and the alpha and red of each pixel.
+    fn bar_tile(x: f64, scale: f64) -> (usize, usize, Vec<(u8, u8)>) {
+        use gosub_render_pipeline::common::geo::Rect as R;
+        let rect = R::new(x, 0.0, 256.0, 256.0);
+        let tile = Tile {
+            id: TileId::new(0),
+            layer_id: LayerId::new(1),
+            elements: vec![TiledLayoutElement {
+                id: LayoutElementId::new(1),
+                rect,
+                position: Coordinate::new(0.0, 0.0),
+                paint_commands: vec![PaintCommand::Rectangle(
+                    Rectangle::new(R::new(250.0, 0.0, 12.0, 256.0)).with_background(Brush::solid(Color::RED)),
+                )],
+            }],
+            texture_id: None,
+            state: TileState::Dirty,
+            rect,
+            bgcolor: None,
+        };
+        let mut store = TextureStore::new();
+        let id = CairoRasterizer::new()
+            .rasterize(&tile, scale, &mut store, &MediaStore::new())
+            .expect("rasterized");
+        let texture = store.get(id).expect("stored");
+        let data = texture.cpu_data().expect("cpu pixels");
+        // Premultiplied B, G, R, A in memory.
+        let pixels = data.as_chunks::<4>().0.iter().map(|px| (px[3], px[2])).collect();
+        (texture.width, texture.height, pixels)
+    }
+
+    /// The red alpha of each device column in the first row of a tile at the page origin holding
+    /// a solid red SVG in the box `(x, 0, width, 8)`, rasterized at `scale`.
+    fn svg_columns(x: f64, width: f64, scale: f64) -> Vec<u8> {
+        use gosub_render_pipeline::common::geo::Rect as R;
+        use gosub_render_pipeline::common::media::MediaType;
+        let media = MediaStore::new();
+        let svg = media
+            .load_media_from_data(
+                MediaType::Svg,
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#,
+            )
+            .expect("svg");
+        let rect = R::new(0.0, 0.0, 256.0, 256.0);
+        let tile = Tile {
+            id: TileId::new(0),
+            layer_id: LayerId::new(1),
+            elements: vec![TiledLayoutElement {
+                id: LayoutElementId::new(1),
+                rect,
+                position: Coordinate::new(0.0, 0.0),
+                paint_commands: vec![PaintCommand::svg(svg, Rectangle::new(R::new(x, 0.0, width, 8.0)))],
+            }],
+            texture_id: None,
+            state: TileState::Dirty,
+            rect,
+            bgcolor: None,
+        };
+        let mut store = TextureStore::new();
+        let id = CairoRasterizer::new()
+            .rasterize(&tile, scale, &mut store, &media)
+            .expect("rasterized");
+        let texture = store.get(id).expect("stored");
+        let data = texture.cpu_data().expect("cpu pixels");
+        data.as_chunks::<4>().0[..texture.width]
+            .iter()
+            .map(|px| px[3])
+            .collect()
+    }
+
+    /// An SVG fills the box the painter snapped to device px, no more and no less. At 1.5 the box
+    /// at 10.667, 20.667 wide, is device px 16..47; at 2 the box at 10.5, 20.5 wide, is 21..62.
+    ///
+    /// A box the painter does not snap (a form control's icon) keeps its size too: at 0.25 a
+    /// 2 px box is half a device px, though its raster is a whole one.
+    #[test]
+    fn an_svg_fills_its_snapped_box() {
+        for (x, width, scale, (first, end)) in [
+            (16.0 / 1.5, 31.0 / 1.5, 1.5, (16, 47)),
+            (10.5, 20.5, 2.0, (21, 62)),
+            (10.0, 20.0, 1.0, (10, 30)),
+        ] {
+            let columns = svg_columns(x, width, scale);
+            let inked: Vec<usize> = (0..columns.len()).filter(|&i| columns[i] > 128).collect();
+            assert_eq!(
+                (inked.first().copied(), inked.last().map(|l| l + 1), inked.len()),
+                (Some(first), Some(end), end - first),
+                "scale {scale}"
+            );
+        }
+        let half = svg_columns(8.0, 2.0, 0.25);
+        assert!((96..=160).contains(&half[2]) && half[3] == 0, "{:?}", &half[..4]);
+    }
+
+    /// A tile is drawn at the size it is shown at, which need not be a whole number of times its
+    /// CSS size; its device edges are rounded each on its own.
+    #[test]
+    fn a_tile_is_rasterized_at_its_scale() {
+        for (x, scale, size) in [
+            (256.0, 1.0, (256, 256)),
+            (256.0, 2.0, (512, 512)),
+            (256.0, 1.5, (384, 384)),
+            (0.0, 1.1, (282, 282)),
+            (256.0, 1.1, (281, 282)),
+            (256.0, 0.5, (128, 128)),
+        ] {
+            let (w, h, _) = bar_tile(x, scale);
+            assert_eq!((w, h), size, "tile at {x}, scale {scale}");
+        }
+    }
+
+    /// At 1.1 the bar over page x 250..262 covers device px 275..288.2. The tile at 0 ends at
+    /// device px 282 and the next starts there: the bar runs through the edge with no seam and
+    /// ends a fifth into column 288.
+    #[test]
+    fn a_bar_crosses_a_tile_edge_at_a_fractional_scale() {
+        let (w0, _, first) = bar_tile(0.0, 1.1);
+        let (w1, _, second) = bar_tile(256.0, 1.1);
+        let row = 100;
+        let at = |pixels: &[(u8, u8)], w: usize, col: usize| pixels[row * w + col];
+        assert_eq!(at(&first, w0, 274).0, 0, "left of the bar");
+        assert_eq!(at(&first, w0, 275), (255, 255), "the bar's first column");
+        assert_eq!(at(&first, w0, w0 - 1), (255, 255), "the first tile's last column");
+        assert_eq!(at(&second, w1, 0), (255, 255), "the next tile's first column");
+        assert_eq!(at(&second, w1, 5), (255, 255), "device column 287");
+        let edge = at(&second, w1, 6).0;
+        assert!(edge > 20 && edge < 90, "device column 288 is a fifth covered: {edge}");
+        assert_eq!(at(&second, w1, 7).0, 0, "right of the bar");
     }
 }

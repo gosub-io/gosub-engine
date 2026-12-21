@@ -12,7 +12,7 @@ pub(crate) fn do_paint_svg(
     rect: &Rectangle,
     media_id: MediaId,
     media_store: &MediaStore,
-    dpr: i32,
+    scale: f64,
 ) {
     log::debug!("Painting SVG: {:?}", media_id);
     // No SVG and no placeholder to stand in for it, so there is nothing to draw.
@@ -21,26 +21,26 @@ pub(crate) fn do_paint_svg(
     };
 
     let target_dim = rect.rect().dimension();
+    if target_dim.width <= 0.0 || target_dim.height <= 0.0 {
+        return;
+    }
 
-    // Round the placement to integer CSS pixels. The tile context is scaled by `dpr`, so an
-    // integer CSS coordinate maps to an integer device pixel - keeping the glyph/icon on the
-    // device grid. Without this the surface lands on a fractional device pixel (very visible
-    // at dpr ≥ 2) and looks soft and shifted.
-    let dest_x = (rect.rect().x - tile.rect.x).round();
-    let dest_y = (rect.rect().y - tile.rect.y).round();
+    // The painter put the box on the device grid already: placed there, the surface lands on
+    // whole device pixels. Rounding it again, to CSS pixels, moves it off its box.
+    let dest_x = rect.rect().x - tile.rect.x;
+    let dest_y = rect.rect().y - tile.rect.y;
 
-    // Rasterize at physical resolution (CSS size × dpr) so the icon is crisp instead of being
-    // upscaled from CSS-pixel resolution by the dpr-scaled context. The device scale then maps
-    // the physical surface back to its CSS logical size for placement: `dpr` within the pixel
-    // budget, less when `svg_raster_size` had to shrink the raster for a huge box.
-    let dpr_f = dpr.max(1) as f64;
-    let (phys_w, phys_h) = svg_raster_size(target_dim, dpr.max(1) as u32);
+    // Rasterize at physical resolution (CSS size x scale) so the icon is crisp instead of being
+    // upscaled from CSS-pixel resolution by the scaled context. The device scale then maps the
+    // physical surface back to the box's CSS size for placement, so it fills the box whatever
+    // size `svg_raster_size` gave it.
+    let (phys_w, phys_h) = svg_raster_size(target_dim, scale);
     let device_scale = (
-        f64::from(phys_w) / (target_dim.width.floor() * dpr_f).max(1.0) * dpr_f,
-        f64::from(phys_h) / (target_dim.height.floor() * dpr_f).max(1.0) * dpr_f,
+        f64::from(phys_w) / target_dim.width,
+        f64::from(phys_h) / target_dim.height,
     );
     // The cache stores physical pixels, so key it on the physical dimension (which also
-    // encodes dpr) - a dpr change re-renders rather than reusing a stale-resolution bitmap.
+    // encodes the scale) - a scale change re-renders rather than reusing a stale bitmap.
     let phys_dim = Dimension::new(phys_w as f64, phys_h as f64);
 
     {

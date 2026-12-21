@@ -13,6 +13,9 @@ mod worker;
 pub use handle::TabHandle;
 pub use tab::*;
 
+/// The values a [`MediaOverrides`] field takes.
+pub use gosub_css3::media_query::{ColorScheme, Contrast, ForcedColors, MediaType, ReducedMotion};
+pub use options::MediaOverrides;
 pub use options::TabCookieJar;
 pub(crate) use options::TabDefaults;
 pub(crate) use options::TabOverrides;

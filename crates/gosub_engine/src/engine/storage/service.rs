@@ -1,6 +1,8 @@
 use super::area::{LocalStore, SessionStore, StorageArea};
 use super::event::{StorageEvent, StorageScope};
+use super::local::file_store::partition_name;
 use super::types::PartitionKey;
+use crate::engine::cookies::same_site;
 use crate::engine::DEFAULT_CHANNEL_CAPACITY;
 use crate::tab::TabId;
 use crate::zone::ZoneId;
@@ -102,6 +104,46 @@ impl StorageService {
             local.area(zone, part, origin)?
         };
         Ok(self.wrap_notifying(inner, zone, None, part.clone(), origin.clone(), StorageScope::Local))
+    }
+
+    /// The zone's local areas that hold items (as [`LocalStore::areas`] lists them),
+    /// sorted by origin, then partition.
+    pub fn local_areas(&self, zone: ZoneId) -> Result<Vec<(PartitionKey, url::Origin)>> {
+        let mut areas = {
+            // Listing loads areas, as handing one out does.
+            let local = self.local.read();
+            self.handed_out.store(true, std::sync::atomic::Ordering::Release);
+            local.areas(zone)?
+        };
+        areas.sort_by_key(|(part, origin)| (origin.ascii_serialization(), partition_name(part)));
+        Ok(areas)
+    }
+
+    /// Clears every local area of the zone whose origin is on the same site as `host`,
+    /// and every area stored under a top-level origin on that site (a third party's,
+    /// partitioned there). `host` is a host name or IP address. Clearing is the user
+    /// agent's, so no storage event is sent.
+    ///
+    /// Only areas [`LocalStore::areas`] lists are cleared: on a file store, one written
+    /// before it kept an index and not loaded since stays. An area that fails to clear
+    /// does not stop the rest; the first error is returned.
+    pub fn clear_local_site(&self, zone: ZoneId, host: &str) -> Result<()> {
+        let on_site = |origin: &url::Origin| match origin {
+            url::Origin::Tuple(_, origin_host, _) => same_site(&origin_host.to_string(), host),
+            url::Origin::Opaque(_) => false,
+        };
+        let local = self.local.read();
+        self.handed_out.store(true, std::sync::atomic::Ordering::Release);
+        let mut first_error = None;
+        for (part, origin) in local.areas(zone)? {
+            let under_site = matches!(&part, PartitionKey::TopLevel(top) if on_site(top));
+            if on_site(&origin) || under_site {
+                if let Err(e) = local.area(zone, &part, &origin).and_then(|area| area.clear()) {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub fn session_for(
@@ -235,6 +277,130 @@ mod tests {
         let _area = service
             .local_for(ZoneId::new(), &PartitionKey::None, &origin)
             .expect("area");
+        assert!(!service.route_local_through(Arc::new(InMemoryLocalStore::new())));
+    }
+
+    fn o(s: &str) -> url::Origin {
+        url::Url::parse(s).unwrap().origin()
+    }
+
+    /// A site clear takes the site's origins in every partition, and what third
+    /// parties stored while the site was the top-level page; nothing else.
+    fn a_site_clear_takes_the_sites_areas_and_those_partitioned_under_it(local: Arc<dyn LocalStore>) {
+        let service = StorageService::new(local, Arc::new(InMemorySessionStore::new()));
+        let zone = ZoneId::new();
+        let under = |s: &str| PartitionKey::TopLevel(o(s));
+        let kept = [
+            (PartitionKey::None, o("https://example.org")),
+            (PartitionKey::None, o("https://notexample.com")),
+            (under("https://example.org"), o("https://ads.test")),
+        ];
+        let cleared = [
+            (PartitionKey::None, o("https://example.com")),
+            (PartitionKey::None, o("http://www.example.com:8080")),
+            (under("https://example.org"), o("https://cdn.example.com")),
+            (under("https://www.example.com"), o("https://ads.test")),
+            // Under an opaque top-level page (a `data:` URL).
+            (under("data:text/plain,x"), o("https://cdn.example.com")),
+        ];
+        for (part, origin) in kept.iter().chain(&cleared) {
+            service
+                .local_for(zone, part, origin)
+                .unwrap()
+                .set_item("k", "v")
+                .unwrap();
+        }
+        let other_zone = ZoneId::new();
+        service
+            .local_for(other_zone, &PartitionKey::None, &o("https://example.com"))
+            .unwrap()
+            .set_item("k", "v")
+            .unwrap();
+        let listed = service.local_areas(zone).unwrap();
+        assert_eq!(listed.len(), kept.len() + cleared.len(), "{listed:?}");
+        assert!(
+            listed.iter().any(|(part, origin)| {
+                matches!(part, PartitionKey::TopLevel(top) if !top.is_tuple())
+                    && *origin == o("https://cdn.example.com")
+            }),
+            "listed under an opaque top-level origin: {listed:?}"
+        );
+
+        service.clear_local_site(zone, "example.com").unwrap();
+
+        let left = service.local_areas(zone).unwrap();
+        assert_eq!(left.len(), kept.len(), "{left:?}");
+        for area in &kept {
+            assert!(left.contains(area), "{area:?} kept");
+        }
+        assert_eq!(
+            service.local_areas(other_zone).unwrap().len(),
+            1,
+            "another zone is untouched"
+        );
+        for (part, origin) in &cleared {
+            let area = service.local_for(zone, part, origin).unwrap();
+            assert!(area.is_empty(), "{origin:?} under {part:?} cleared");
+        }
+    }
+
+    #[test]
+    fn a_site_clear_over_memory() {
+        a_site_clear_takes_the_sites_areas_and_those_partitioned_under_it(Arc::new(InMemoryLocalStore::new()));
+    }
+
+    #[test]
+    fn a_site_clear_over_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::FileLocalStore::open(dir.path()).unwrap();
+        a_site_clear_takes_the_sites_areas_and_those_partitioned_under_it(Arc::new(store));
+    }
+
+    #[test]
+    fn a_site_clear_over_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::SqliteLocalStore::new(dir.path().join("local.db").to_str().unwrap()).unwrap();
+        a_site_clear_takes_the_sites_areas_and_those_partitioned_under_it(Arc::new(store));
+    }
+
+    /// Partitions of one origin come in a fixed order, whatever the store keeps.
+    #[test]
+    fn an_origins_partitions_are_listed_in_order() {
+        let service = StorageService::new(
+            Arc::new(InMemoryLocalStore::new()),
+            Arc::new(InMemorySessionStore::new()),
+        );
+        let zone = ZoneId::new();
+        let parts = [
+            PartitionKey::Custom("b".into()),
+            PartitionKey::None,
+            PartitionKey::TopLevel(o("https://top.test")),
+            PartitionKey::Custom("a".into()),
+        ];
+        for part in &parts {
+            service
+                .local_for(zone, part, &o("https://a.test"))
+                .unwrap()
+                .set_item("k", "v")
+                .unwrap();
+        }
+        let listed: Vec<String> = service
+            .local_areas(zone)
+            .unwrap()
+            .iter()
+            .map(|(part, _)| partition_name(part))
+            .collect();
+        assert_eq!(listed, ["custom:a", "custom:b", "none", "top:https://top.test"]);
+    }
+
+    /// Listing loads areas: once it ran, the store is fixed as after a hand-out.
+    #[test]
+    fn listing_fixes_the_store() {
+        let service = StorageService::new(
+            Arc::new(InMemoryLocalStore::new()),
+            Arc::new(InMemorySessionStore::new()),
+        );
+        service.local_areas(ZoneId::new()).unwrap();
         assert!(!service.route_local_through(Arc::new(InMemoryLocalStore::new())));
     }
 

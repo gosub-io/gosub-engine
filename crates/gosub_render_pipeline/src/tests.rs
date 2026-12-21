@@ -1045,6 +1045,121 @@ mod rendertree_from_engine {
         assert_eq!(rows.into_iter().collect::<Vec<_>>(), vec![0, 256]);
     }
 
+    /// The tile rows `#card` on `html` is assigned to, at each of `scales`.
+    fn card_rows(html: &str, scales: &[f64]) -> Vec<Vec<i64>> {
+        card_tiles(html, scales)
+            .into_iter()
+            .map(|tiles| {
+                let rows: std::collections::BTreeSet<_> = tiles.into_iter().map(|(_, y)| y).collect();
+                rows.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// The tile columns `#card` on `html` is assigned to, at each of `scales`.
+    fn card_columns(html: &str, scales: &[f64]) -> Vec<Vec<i64>> {
+        card_tiles(html, scales)
+            .into_iter()
+            .map(|tiles| {
+                let columns: std::collections::BTreeSet<_> = tiles.into_iter().map(|(x, _)| x).collect();
+                columns.into_iter().collect()
+            })
+            .collect()
+    }
+
+    /// The tiles (page x, page y) `#card` on `html` is assigned to, at each of `scales`.
+    fn card_tiles(html: &str, scales: &[f64]) -> Vec<Vec<(i64, i64)>> {
+        use crate::common::geo::Dimension;
+        use crate::layering::layer::LayerList;
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout;
+        use crate::tiler::TileList;
+
+        let mut doc = html_compile::<Config>(html);
+        doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+        let adapter = Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc)));
+        let card_node = find_node_by_id_attr(&adapter.doc, adapter.doc.root(), "card").expect("card");
+        let mut render_tree = RenderTree::new(adapter);
+        render_tree.parse().expect("render tree");
+        let layout_tree = TaffyLayouter::new().layout(render_tree, Some(Dimension::new(800.0, 600.0)), 1.0);
+        let card = layout_tree
+            .arena
+            .values()
+            .find(|el| el.dom_node_id == card_node)
+            .map(|el| el.id)
+            .expect("the card is laid out");
+
+        let layer_list = Arc::new(LayerList::new(Arc::new(layout_tree)));
+        scales
+            .iter()
+            .map(|&scale| {
+                let mut tile_list =
+                    TileList::from_arc(Arc::clone(&layer_list), Dimension::new(256.0, 256.0)).with_scale(scale);
+                tile_list.generate();
+                tile_list
+                    .get_tiles_for_element(card)
+                    .into_iter()
+                    .filter_map(|id| {
+                        tile_list
+                            .get_tile(id)
+                            .map(|tile| (tile.rect.x as i64, tile.rect.y as i64))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A box ending a fraction of a pixel short of a tile row belongs to that row too: at a
+    /// scale that is not a whole number the row's first device px starts above its CSS edge
+    /// (at 1.1 the row at 512 starts at device px 563, CSS 511.82), and the box's ink there is
+    /// that row's to draw.
+    #[test]
+    fn a_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+        let html = r#"<html><body style="margin: 0">
+          <div style="height: 300px"></div>
+          <div id="card" style="height: 211.9px; background: red"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        // 300..511.9: at 1.1 the row at 256, and the one at 512 whose first device px it
+        // reaches; at 1 and 2, where the edge is exact, the row at 256 only.
+        assert_eq!(
+            card_rows(html, &[1.1, 1.0, 2.0]),
+            vec![vec![256, 512], vec![256], vec![256]]
+        );
+    }
+
+    /// The same for a box its transform puts there: 2119 px tall at `scale(0.1)` from its top
+    /// ends at 511.9 on the page too. The half device pixel it reaches is half a pixel on the
+    /// page, not a tenth of that.
+    #[test]
+    fn a_transformed_box_just_short_of_a_tile_edge_is_tiled_on_both_sides() {
+        let html = r#"<html><body style="margin: 0">
+          <div style="height: 300px"></div>
+          <div id="card" style="height: 2119px; background: red; transform: scale(0.1); transform-origin: 0 0"></div>
+          <div style="height: 800px"></div>
+        </body></html>"#;
+        assert_eq!(card_rows(html, &[1.1, 1.0]), vec![vec![256, 512], vec![256]]);
+    }
+
+    /// The painter snaps a box to device px in its own coordinates, before its transform, so an
+    /// enlarging transform takes that rounding along. At 1.1 a box 25.95 px wide is painted
+    /// 26.36 wide (29 device px), and `translateX(-4px) scale(10)` puts its right edge at 259.6
+    /// on the page, though its layout box ends at 255.5: it paints into the tile at 256. The same
+    /// at 1, where a box 25.65 wide is painted 26 wide and, from -3, ends at 257.
+    #[test]
+    fn an_enlarged_box_is_tiled_where_its_snapped_edge_lands() {
+        let page = |width: f64, shift: f64| {
+            format!(
+                r#"<html><body style="margin: 0">
+                  <div id="card" style="width: {width}px; height: 10px; background: red;
+                       transform: translateX({shift}px) scale(10); transform-origin: 0 0"></div>
+                </body></html>"#
+            )
+        };
+        assert_eq!(card_columns(&page(25.95, -4.0), &[1.1]), vec![vec![0, 256]]);
+        assert_eq!(card_columns(&page(25.65, -3.0), &[1.0]), vec![vec![0, 256]]);
+    }
+
     /// `:lang()` reads the nearest `lang` attribute up the tree, so a language declared on
     /// `<html>` reaches every element and a nested one overrides it.
     #[test]
@@ -5229,6 +5344,37 @@ mod rendertree_from_engine {
         );
     }
 
+    /// `light-dark()` picks the branch of the scheme the thread styles under, so two tabs styled
+    /// at the same time in different schemes each get their own.
+    #[test]
+    fn light_dark_follows_the_thread_environment() {
+        use crate::common::document::pipeline_doc::PipelineDocument as _;
+        use gosub_css3::media_query::{set_media_environment, ColorScheme, MediaEnvironment};
+        use gosub_interface::style::Color;
+
+        let color_in = |scheme: ColorScheme| {
+            std::thread::spawn(move || {
+                set_media_environment(MediaEnvironment {
+                    color_scheme: scheme,
+                    ..MediaEnvironment::default()
+                });
+                let html = r#"<html><head><style>
+                        #t { color: light-dark(rgb(1, 2, 3), rgb(4, 5, 6)); }
+                    </style></head><body><div id="t">x</div></body></html>"#;
+                let mut doc = html_compile::<Config>(html);
+                doc.add_stylesheet(Css3System::load_default_useragent_stylesheet());
+                let adapter = GosubDocumentAdapter::<Config>::new(Arc::new(doc));
+                let root = adapter.doc.root();
+                let id = find_node_by_id_attr(&adapter.doc, root, "t").expect("#t");
+                adapter.computed_style(id).inherited.color
+            })
+            .join()
+            .expect("the styling thread")
+        };
+        assert_eq!(color_in(ColorScheme::Dark), Color::rgba(4, 5, 6, 255));
+        assert_eq!(color_in(ColorScheme::Light), Color::rgba(1, 2, 3, 255));
+    }
+
     /// Lay `html` out in an 800x600 viewport and return the border box of each element whose
     /// `id` is in `ids`, in that order.
     fn border_boxes(html: &str, ids: &[&str]) -> Vec<crate::common::geo::Rect> {
@@ -7540,6 +7686,8 @@ mod list_markers;
 mod overflow_clip;
 #[cfg(test)]
 mod preserved_white_space;
+#[cfg(test)]
+mod raster_scale;
 #[cfg(test)]
 mod shadow_dom;
 #[cfg(test)]

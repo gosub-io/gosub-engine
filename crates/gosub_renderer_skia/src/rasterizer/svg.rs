@@ -6,9 +6,9 @@ use gosub_render_pipeline::tiler::Tile;
 use resvg::usvg::Transform;
 use skia_safe::{images, AlphaType, Canvas, ColorType, Data, ImageInfo, Paint, Rect as SkRect, SamplingOptions};
 
-/// Rasterize an SVG at physical resolution (CSS size × dpr) and blit it onto the tile canvas.
+/// Rasterize an SVG at physical resolution (CSS size x scale) and blit it onto the tile canvas.
 ///
-/// The tile canvas is already dpr-scaled and translated into page space, so placing the image at
+/// The tile canvas is already scaled and translated into page space, so placing the image at
 /// its CSS-unit rect maps it 1:1 onto device pixels - crisp on HiDPI. The rendered pixels are
 /// cached on the `Svg` and shared with the Cairo backend (same premultiplied-BGRA byte order).
 pub fn do_paint_svg(
@@ -17,7 +17,7 @@ pub fn do_paint_svg(
     media_id: MediaId,
     rect: &Rectangle,
     media_store: &MediaStore,
-    dpr: i32,
+    scale: f64,
 ) {
     // No SVG and no placeholder to stand in for it, so there is nothing to draw.
     let Some(media) = media_store.get_svg(media_id) else {
@@ -25,9 +25,9 @@ pub fn do_paint_svg(
     };
     let target_dim = rect.rect().dimension();
     // Held to the pixel budget for a huge box; `blit` stretches whatever size it is into the rect.
-    let (phys_w, phys_h) = svg_raster_size(target_dim, dpr.max(1) as u32);
-    // Key the cache on physical dimension (which encodes dpr) so a dpr change re-renders instead
-    // of reusing a stale-resolution bitmap.
+    let (phys_w, phys_h) = svg_raster_size(target_dim, scale);
+    // Key the cache on physical dimension (which encodes the scale) so a scale change re-renders
+    // instead of reusing a stale-resolution bitmap.
     let phys_dim = Dimension::new(phys_w as f64, phys_h as f64);
 
     {

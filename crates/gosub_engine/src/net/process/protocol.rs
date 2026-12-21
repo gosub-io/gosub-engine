@@ -186,6 +186,11 @@ pub struct NetFetch {
     /// fetcher's own limit.
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    /// The engine's id of the request (`FetchRequest::req_id`), so the fetcher here reports
+    /// it as the request a later one joined (`NetEventWire::Accepted::joined`). `None`
+    /// gives the request an id of its own.
+    #[serde(default)]
+    pub req_id: Option<uuid::Uuid>,
 }
 
 /// A client identity as it travels: its scope, name, certificate and PKCS#8 key, in DER.
@@ -584,10 +589,10 @@ pub enum NetEventWire {
         truncated: bool,
     },
     /// The fetcher took the request; `joined` when it shares another
-    /// request's fetch.
+    /// request's fetch: the request id of the one that started it.
     Accepted {
         url: String,
-        joined: bool,
+        joined: Option<uuid::Uuid>,
     },
     Started {
         url: String,
@@ -601,6 +606,11 @@ pub enum NetEventWire {
         url: String,
         status: u16,
         headers: HeaderList,
+    },
+    ResponseConnection {
+        url: String,
+        version: crate::net::detail::HttpVersion,
+        peer: crate::net::detail::ConnectionPeer,
     },
     Progress {
         received_bytes: u64,
@@ -697,7 +707,7 @@ impl NetEventWire {
             },
             NetEvent::Accepted { url, joined } => Self::Accepted {
                 url: url.to_string(),
-                joined: *joined,
+                joined: joined.map(|id| id.0),
             },
             NetEvent::Started { url } => Self::Started { url: url.to_string() },
             NetEvent::Redirected { from, to, status } => Self::Redirected {
@@ -709,6 +719,11 @@ impl NetEventWire {
                 url: url.to_string(),
                 status: *status,
                 headers: without_cookie_values(flatten_headers(headers), http::header::SET_COOKIE),
+            },
+            NetEvent::ResponseConnection { url, version, peer } => Self::ResponseConnection {
+                url: url.to_string(),
+                version: detail::HttpVersion::from_net(*version),
+                peer: detail::ConnectionPeer::from_net(*peer),
             },
             NetEvent::Progress {
                 received_bytes,
@@ -854,7 +869,10 @@ impl NetEventWire {
                     truncated: truncated || clipped,
                 }
             }
-            Self::Accepted { url: u, joined } => NetEvent::Accepted { url: url(u)?, joined },
+            Self::Accepted { url: u, joined } => NetEvent::Accepted {
+                url: url(u)?,
+                joined: joined.map(gosub_sonar::types::RequestId),
+            },
             Self::Started { url: u } => NetEvent::Started { url: url(u)? },
             Self::Redirected { from, to, status } => NetEvent::Redirected {
                 from: url(from)?,
@@ -869,6 +887,24 @@ impl NetEventWire {
                 url: url(u)?,
                 status,
                 headers: headers(h),
+            },
+            Self::ResponseConnection { url: u, version, peer } => NetEvent::ResponseConnection {
+                url: url(u)?,
+                version: match version {
+                    detail::HttpVersion::Http09 => http::Version::HTTP_09,
+                    detail::HttpVersion::Http10 => http::Version::HTTP_10,
+                    detail::HttpVersion::Http11 => http::Version::HTTP_11,
+                    detail::HttpVersion::Http2 => http::Version::HTTP_2,
+                    detail::HttpVersion::Http3 => http::Version::HTTP_3,
+                    // Only a child built against another `http` sends a version this
+                    // build has no name for.
+                    detail::HttpVersion::Other => return None,
+                },
+                peer: match peer {
+                    detail::ConnectionPeer::Origin(addr) => types::ConnectionPeer::Origin(addr),
+                    detail::ConnectionPeer::Proxy(addr) => types::ConnectionPeer::Proxy(addr),
+                    detail::ConnectionPeer::Unknown => types::ConnectionPeer::Unknown,
+                },
             },
             Self::Progress {
                 received_bytes,
@@ -1062,6 +1098,9 @@ pub enum FetchOutcome {
     /// reports it, and a rich error type would be one more thing whose
     /// deserialization a compromised child could exercise.
     Error(String),
+    /// The body went over the request's `max_bytes` (`NetError::BodyTooLarge`), so the
+    /// broker can give back the error the in-process fetcher gives. One integer.
+    TooLarge { max: u64 },
     /// An engine protocol's request failed after first visits showed certificates, which
     /// the broker pins as for `Ok`: a server that answered stays pinned.
     Failed {
@@ -1100,7 +1139,7 @@ impl FetchOutcome {
             | Self::Failed { certificates, .. }
             | Self::CertificateChanged { certificates, .. }
             | Self::IdentityAsked { certificates, .. } => certificates,
-            Self::Streaming { .. } | Self::Error(_) => &[],
+            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } => &[],
         }
     }
 }
@@ -1345,18 +1384,50 @@ mod tests {
     }
 
     /// `Accepted` opens a request in the broker as it does in process, and says
-    /// whether it joined another's fetch.
+    /// whose fetch it joined, if any.
     #[test]
     fn accepted_crosses_the_link() {
         use crate::net::events::NetEvent;
         let site = url::Url::parse("https://site.test/a.css").unwrap();
-        for joined in [false, true] {
+        for joined in [None, Some(gosub_sonar::types::RequestId::new())] {
             match across(&NetEvent::Accepted {
                 url: site.clone(),
                 joined,
             }) {
                 Some(NetEvent::Accepted { url, joined: back }) => assert_eq!((url, back), (site.clone(), joined)),
                 other => panic!("not an accepted event: {other:?}"),
+            }
+        }
+    }
+
+    /// The version and the peer of a response reach the broker's observer as the
+    /// child saw them: host or proxy, with its address, or neither.
+    #[test]
+    fn response_connection_crosses_the_link() {
+        use crate::net::events::NetEvent;
+        use gosub_sonar::net::types::ConnectionPeer;
+        let site = url::Url::parse("https://site.test/a.css").unwrap();
+        let v4: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:3128".parse().unwrap();
+        let cases = [
+            (http::Version::HTTP_11, ConnectionPeer::Origin(v4)),
+            (http::Version::HTTP_2, ConnectionPeer::Proxy(v6)),
+            (http::Version::HTTP_10, ConnectionPeer::Unknown),
+            (http::Version::HTTP_09, ConnectionPeer::Origin(v6)),
+            (http::Version::HTTP_3, ConnectionPeer::Proxy(v4)),
+        ];
+        for (version, peer) in cases {
+            match across(&NetEvent::ResponseConnection {
+                url: site.clone(),
+                version,
+                peer,
+            }) {
+                Some(NetEvent::ResponseConnection {
+                    url,
+                    version: v,
+                    peer: p,
+                }) => assert_eq!((url, v, p), (site.clone(), version, peer)),
+                other => panic!("not a connection event: {other:?}"),
             }
         }
     }
@@ -1664,6 +1735,16 @@ mod tests {
             NetEventWire::Cache {
                 url: "not a url".into(),
                 outcome: detail::CacheOutcome::Hit,
+            },
+            NetEventWire::ResponseConnection {
+                url: "not a url".into(),
+                version: detail::HttpVersion::Http11,
+                peer: detail::ConnectionPeer::Unknown,
+            },
+            NetEventWire::ResponseConnection {
+                url: url(),
+                version: detail::HttpVersion::Other,
+                peer: detail::ConnectionPeer::Unknown,
             },
         ];
         for event in unreadable {

@@ -35,7 +35,7 @@ fn snap(grid: Affine, x: f64, y: f64) -> (f32, f32) {
 /// Where page space lands on the device: the glyphs' own `affine` (a tile's or the scroll's
 /// translation, in CSS pixels), then the device scale. The scene is built in CSS pixels and the
 /// renderer scales it to the device afterwards, so `affine` alone does not have it.
-fn device_grid(affine: Affine, device_scale: f64) -> Affine {
+pub(crate) fn device_grid(affine: Affine, device_scale: f64) -> Affine {
     Affine::scale(device_scale) * affine
 }
 

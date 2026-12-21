@@ -51,6 +51,8 @@ pub struct TabIdentity {
     /// after a navigation away from it has started, and `top_level` is then
     /// already the target: its late loads are judged against it here instead.
     pub documents: VecDeque<(RequestReference, Url)>,
+    /// The tab's requests skip the HTTP cache: the developer tools' "Disable cache".
+    pub cache_disabled: bool,
 }
 
 impl TabIdentity {
@@ -63,6 +65,7 @@ impl TabIdentity {
             committed: None,
             initiators: VecDeque::new(),
             documents: VecDeque::new(),
+            cache_disabled: false,
         }
     }
 
@@ -284,6 +287,13 @@ impl TabIdentityRegistry {
     pub fn commit_navigation(&self, tab_id: TabId, navigation: NavigationId) {
         if let Some(mut entry) = self.tabs.get_mut(&tab_id) {
             entry.committed = Some(navigation);
+        }
+    }
+
+    /// Make the tab's requests skip the HTTP cache, or use it again.
+    pub fn set_cache_disabled(&self, tab_id: TabId, disabled: bool) {
+        if let Some(mut entry) = self.tabs.get_mut(&tab_id) {
+            entry.cache_disabled = disabled;
         }
     }
 

@@ -236,7 +236,7 @@ pub(crate) fn observer_for_request(
         _ => None,
     };
     let observer = match role {
-        Some(role) => SecurityRecorder::wrap(observer, tab_id, role, event_tx),
+        Some(role) => SecurityRecorder::wrap(observer, tab_id, role, kind, event_tx),
         None => observer,
     };
 
@@ -637,6 +637,47 @@ mod fetcher_context_tests {
         req.build()
     }
 
+    /// A secure page's `<img>` that redirects to plain `http` on an IP host is refused at that
+    /// hop as mixed content, not upgraded to `https` (Mixed Content 4.1). The fetcher judges each
+    /// hop by the request's destination, `image`, which `Sec-Fetch-Dest` shows on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_redirected_to_an_ip_host_is_blocked_as_mixed_content() {
+        use crate::net::types::SubresourceOf as _;
+        let (listener, port, seen) = listen("127.0.0.1").await;
+        // 198.51.100.0/24 is a documentation range: an upgraded request would hang connecting.
+        serve(listener, seen.clone(), |_| {
+            "HTTP/1.1 302 Found\r\nLocation: http://198.51.100.1/a.png\r\n".to_string()
+        });
+        // A loopback page is a secure context, and its own server is not mixed content.
+        let page = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let (fetcher, reference) = navigating_tab(&page, &page, &[]);
+        let req = crate::net::types::FetchRequest::builder(
+            http::Method::GET,
+            Url::parse(&format!("http://127.0.0.1:{port}/a.png")).unwrap(),
+        )
+        .with_reference(reference)
+        .with_kind(ResourceKind::Asset)
+        .subresource_of(
+            &page,
+            gosub_sonar::ReferrerPolicy::default(),
+            crate::net::types::ResourceKind::Image { imageset: false },
+        )
+        .build();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), fetcher.fetch(req))
+            .await
+            .expect("the redirect is refused, not followed to a host that never answers");
+        match result {
+            FetchResult::Error(gosub_sonar::NetError::Blocked { reason, url }) => {
+                assert_eq!(reason, gosub_sonar::BlockReason::MixedContent);
+                assert_eq!(url.as_str(), "http://198.51.100.1/a.png");
+            }
+            other => panic!("expected a mixed-content block, got {other:?}"),
+        }
+        let first = seen.lock().get("/a.png").cloned().expect("the first hop went out");
+        assert!(first.contains("\r\nsec-fetch-dest: image\r\n"), "{first}");
+    }
+
     /// A navigation answered from a stale cached response is revalidated by a request of the
     /// fetcher's own. That request has a row of its own, but its progress is not the
     /// navigation's: the navigation already finished, and must not look like it loads again.
@@ -729,6 +770,105 @@ mod fetcher_context_tests {
                 "the revalidation reported progress as the navigation's: {event:?}"
             );
         }
+    }
+
+    /// Two identical requests in flight at once share one fetch. The one that joined the other's
+    /// says so on its own row, names the other, and sent nothing; the one that started the fetch
+    /// did not join.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_shares_a_fetch_is_reported_as_joined() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = hits.clone();
+        // The answer waits until the second request has joined, so both are in flight at once.
+        let joined = Arc::new(tokio::sync::Notify::new());
+        let gate = joined.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), gate.notified()).await;
+                let body = "a{}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/css\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a.css")).unwrap();
+        let (resource_tx, mut resources): (crate::engine::types::ResourceChannel, _) =
+            tokio::sync::broadcast::channel(256);
+        let mut watch = resource_tx.subscribe();
+        tokio::spawn(async move {
+            while let Ok(update) = watch.recv().await {
+                if matches!(update.event, ResourceEvent::Joined { .. }) {
+                    joined.notify_one();
+                    return;
+                }
+            }
+        });
+        let (fetcher, reference) =
+            navigating_tab_on(&url, &url, &[], resource_tx, tokio::sync::broadcast::channel(16).0);
+        // Registered, as the engine registers every request it makes.
+        let request = || {
+            let req_id = RequestId::new();
+            REF_REGISTRY.register_request(req_id, EngineResourceKind::Stylesheet, EngineInitiator::Parser);
+            crate::net::types::FetchRequest::builder(http::Method::GET, url.clone())
+                .with_req_id(req_id)
+                .with_reference(reference)
+                .with_kind(ResourceKind::Asset)
+                .build()
+        };
+        let (first, second) = tokio::join!(fetcher.fetch(request()), fetcher.fetch(request()));
+        assert!(matches!(first, FetchResult::Buffered { .. }), "{first:?}");
+        assert!(matches!(second, FetchResult::Buffered { .. }), "{second:?}");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the two requests shared one fetch"
+        );
+
+        // Per request: whether it said it joined, and whether it sent a request line.
+        let mut rows: HashMap<crate::engine::types::RequestId, (bool, bool)> = HashMap::new();
+        let mut leaders = Vec::new();
+        let mut finished = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while finished < 2 {
+            let update = match tokio::time::timeout_at(deadline, resources.recv()).await {
+                Ok(Ok(update)) => update,
+                other => panic!("both requests never finished: {other:?}"),
+            };
+            match update.event {
+                ResourceEvent::Joined { request_id, leader, .. } => {
+                    rows.entry(request_id).or_default().0 = true;
+                    leaders.push(leader);
+                }
+                ResourceEvent::RequestSent { request_id, .. } => rows.entry(request_id).or_default().1 = true,
+                ResourceEvent::Finished { request_id, .. } => {
+                    rows.entry(request_id).or_default();
+                    finished += 1;
+                }
+                _ => {}
+            }
+        }
+        let sender = rows.iter().find(|(_, row)| row.1).map(|(id, _)| *id);
+        let mut seen: Vec<(bool, bool)> = rows.into_values().collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [(false, true), (true, false)],
+            "one request started the fetch and sent it, the other joined it and sent nothing"
+        );
+        assert_eq!(
+            leaders,
+            [sender],
+            "the joined request names the one that sent the fetch"
+        );
     }
 
     fn cookies_at(seen: &Seen, path: &str) -> String {

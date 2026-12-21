@@ -2,7 +2,7 @@ use crate::engine::context::{InputTaken, PageWheel, ScrollKey};
 use crate::engine::errors::{LoadError, NavigationError};
 use crate::engine::events::IoCommand;
 use crate::engine::events::Modifiers;
-use crate::engine::events::{CursorShape, EngineEvent, NavigationEvent};
+use crate::engine::events::{ConsoleMessage, CursorShape, EngineEvent, NavigationEvent};
 use crate::engine::events::{DownloadOfferId, PendingDownload, SourceBody};
 use crate::engine::internal_pages::{InternalPages, TabView};
 use crate::engine::resource_pipeline::ResourcePipelines;
@@ -254,6 +254,9 @@ struct ActiveNav {
     pub history: HistoryIntent,
     /// A POST: the entry it commits is marked, so a restored session can tell.
     pub post: bool,
+    /// The shell's page for the failed load the tab shows (see `load_html`): it keeps that
+    /// failure's security state.
+    pub error_page: bool,
 }
 
 /// What a navigation does to the tab's session history once it commits.
@@ -316,6 +319,7 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// document commits, dropped when another one does.
     waiting_script_asks: Vec<ScriptAsk>,
     /// Answers of the scripts sent to the renderer, from the threads that waited for them.
+    #[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
     remote_script_replies: tokio::sync::mpsc::UnboundedSender<RemoteScriptReply>,
     remote_script_inbox: tokio::sync::mpsc::UnboundedReceiver<RemoteScriptReply>,
     /// The number of the next script sent to the renderer, and of the next answer to
@@ -374,7 +378,8 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Scale and offset last reported with [`EngineEvent::VisualViewportChanged`]; `None` while
     /// nothing has been reported since the layout viewport was last set up.
     reported_visual: Option<(f64, f64, f64)>,
-    /// The embedder's display scale ([`TabCommand::SetDisplayScale`]).
+    /// Device px per CSS px the embedder shows the tab at, page zoom included
+    /// ([`TabCommand::SetDisplayScale`]).
     display_scale: Option<f32>,
     /// The view the GPU tile frame on screen was composited for: a pinch changes it without
     /// changing the page, and still needs a new frame.
@@ -718,6 +723,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let mut crashed = None;
 
         loop {
+            self.follow_clamped_scroll();
             // A scroll since the reset makes the offset the shown page's again.
             if self.scroll_reset && !self.is_loading && (self.scroll_x, self.scroll_y) != (0, 0) {
                 self.scroll_reset = false;
@@ -1014,8 +1020,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     return;
                 }
                 let as_get = self.sink.security.redirected_to_get(nav_id);
-                // Before the document is handed on: its subresources count into this.
-                self.sink.security.commit(nav_id, &final_url);
+                let error_page = self.active_nav.as_ref().is_some_and(|a| a.error_page);
+                if error_page {
+                    self.sink.security.abandon(nav_id);
+                } else {
+                    // Before the document is handed on: its subresources count into this.
+                    self.sink.security.commit(nav_id, &final_url);
+                }
                 // The I/O side judges this document's loads by where this
                 // navigation's response came from - before a renderer is handed
                 // the document and can ask for anything.
@@ -1173,7 +1184,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         title: self.title.clone(),
                     });
                 }
-                self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                if !error_page {
+                    self.send_event(EngineEvent::SecurityChanged { tab_id: self.tab_id });
+                }
                 self.send_event(EngineEvent::Navigation {
                     tab_id: self.tab_id,
                     event: NavigationEvent::Finished { nav_id, url: final_url },
@@ -1798,11 +1811,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 if self.zone_context.render_backend.raster_strategy() != RasterStrategy::None
                     && !self.zone_context.render_backend.gpu_tile_compositing()
                 {
-                    let dpr = self.zone_context.render_backend.device_pixel_ratio();
-                    // Same DPR guard as the render path: cached tiles rasterized at a different
-                    // DPR are the wrong physical size for this frame.
-                    self.context.invalidate_raster_if_dpr_changed(dpr);
-                    if let Some(handle) = self.context.take_scroll_handle(dpr) {
+                    // Same scale guard as the render path: cached tiles rasterized at another
+                    // scale are the wrong size for this frame.
+                    self.context.set_display_scale(self.display_scale());
+                    if let Some(handle) = self.context.take_scroll_handle() {
                         self.runtime.committed_scene_epoch = self.context.scene_epoch();
                         self.submit_frame(handle);
                         return ControlFlow::Continue;
@@ -1860,6 +1872,15 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     CacheMode::NoCache
                 };
                 self.navigate_to(url.as_str(), cache_mode, HistoryIntent::Reload);
+                ControlFlow::Continue
+            }
+            TabCommand::SetCacheDisabled { disabled } => {
+                self.announce_cache_disabled(disabled);
+                ControlFlow::Continue
+            }
+            TabCommand::SetMediaOverrides { overrides } => {
+                self.context.set_media_overrides(overrides);
+                self.runtime.dirty = true;
                 ControlFlow::Continue
             }
             TabCommand::GoBack => {
@@ -1961,6 +1982,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
             TabCommand::SetDisplayScale { scale } => {
                 self.display_scale = (scale.is_finite() && scale > 0.0).then_some(scale);
+                // Now, not at the next frame: the page sees the scale as its device pixel ratio.
+                self.context.set_display_scale(self.display_scale());
+                self.runtime.dirty = true;
+                ControlFlow::Continue
+            }
+            TabCommand::SetDevicePixelRatio { dpr } => {
+                self.context.set_device_pixel_ratio(dpr);
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
@@ -2285,12 +2313,51 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// What the document's scripts reported while its renderer loaded it, as events.
+    /// Pass on what the document's scripts reported while its renderer loaded it.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn publish_remote_script_reports(&mut self) {
         for report in self.context.take_remote_script_reports() {
-            self.send_event(script_report_event(self.tab_id, report));
+            self.publish_script_report(report);
         }
+    }
+
+    /// Pass on what a script in a renderer reported: a console line on the console stream,
+    /// an error or a value as an event. The report is the renderer's claim and is passed on
+    /// as data; a result that is not JSON is an error.
+    fn publish_script_report(&self, report: crate::fork_server::protocol::ScriptReport) {
+        use crate::fork_server::protocol::ScriptReport;
+
+        let tab_id = self.tab_id;
+        let event = match report {
+            ScriptReport::Console { level, text, origin } => {
+                let level = level.into();
+                crate::engine::script::log_console(level, &text);
+                let line = ConsoleMessage {
+                    tab_id,
+                    level,
+                    text,
+                    origin,
+                };
+                let _ = self.zone_context.engine_context.console_tx.send(line);
+                return;
+            }
+            ScriptReport::Error { message, line, column } => EngineEvent::JavaScriptError {
+                tab_id,
+                message,
+                line,
+                column,
+            },
+            ScriptReport::Result { json } => match serde_json::from_str(&json) {
+                Ok(result) => EngineEvent::ScriptResult { tab_id, result },
+                Err(e) => EngineEvent::JavaScriptError {
+                    tab_id,
+                    message: format!("the renderer answered with a value that is not JSON: {e}"),
+                    line: 0,
+                    column: 0,
+                },
+            },
+        };
+        self.send_event(event);
     }
 
     /// A script sent to the renderer has its answer. Answers go out in the order the
@@ -2306,7 +2373,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             match result {
                 Ok(reports) => {
                     for report in reports {
-                        self.send_event(script_report_event(self.tab_id, report));
+                        self.publish_script_report(report);
                     }
                 }
                 Err(why) => {
@@ -2370,7 +2437,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             self.services.accept_language.as_deref(),
         );
         let tab_id = self.tab_id;
-        let event_tx = self.zone_context.event_tx.clone();
+        let console_tx = self.zone_context.engine_context.console_tx.clone();
         // the thread keeps this at the URL of the script that is running
         let origin = Arc::new(parking_lot::Mutex::new(String::new()));
         let running = Arc::clone(&origin);
@@ -2378,7 +2445,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             script::log_console(level, &text);
             #[cfg(all(test, feature = "js"))]
             let gate = text.clone();
-            let _ = event_tx.send(EngineEvent::ConsoleMessage {
+            let _ = console_tx.send(ConsoleMessage {
                 tab_id,
                 level,
                 text,
@@ -3105,13 +3172,27 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// Set the scroll offset immediately (clamped by the context) and re-render.
     fn apply_scroll(&mut self, x: i32, y: i32) {
         self.context.set_scroll(x as f64, y as f64);
+        self.follow_context_scroll();
+        self.runtime.dirty = true;
+        self.runtime.render_now = true;
+    }
+
+    /// A relayout that made the page shorter pulled the context's offset back onto it: take
+    /// that offset, and draw again, since the window there may still have to be asked for.
+    fn follow_clamped_scroll(&mut self) {
+        if self.context.take_scroll_clamped() {
+            self.follow_context_scroll();
+            self.runtime.dirty = true;
+        }
+    }
+
+    /// Take the context's scroll offset as this worker's, and stop any scroll animation.
+    fn follow_context_scroll(&mut self) {
         let (cx, cy) = self.context.scroll_xy();
         self.scroll_x = cx.round() as i32;
         self.scroll_y = cy.round() as i32;
         self.scroll.reset(cx, cy);
         self.scroll_anim_last = None;
-        self.runtime.dirty = true;
-        self.runtime.render_now = true;
     }
 
     /// Navigate to a new URL, cancelling any in-flight navigation. `history` says what the
@@ -3258,7 +3339,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     tile_count,
                     tile_bytes,
                     scene_epoch: self.context.scene_epoch(),
-                    raster_dpr: self.zone_context.render_backend.device_pixel_ratio(),
+                    raster_scale: self.context.raster_scale(),
                 },
             };
             // A page sees the form a document POSTed to it, and which document that was, so
@@ -3308,6 +3389,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: method == Method::POST,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -3576,12 +3658,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// images are still discovered and fetched, resolved against `base_url`) and
     /// completes through the same navigation path as `navigate_to`.
     /// `TabCommand::LoadHtml`: caller-supplied HTML as a fresh navigation to `base_url`.
+    /// HTML at the address of the failed load the tab shows is the shell's page for that
+    /// failure: the tab's security state stays the failure's, as nothing came over the network.
     fn load_html(&mut self, html: String, base_url: String) {
         let url = match self.parse_url(base_url) {
             Ok(u) => u,
             Err(_) => return,
         };
+        let error_page = self.sink.security.shows_failure_at(&url);
         self.begin_local_load(HtmlSource::Text(html), url);
+        if let Some(active) = self.active_nav.as_mut() {
+            active.error_page = error_page;
+        }
     }
 
     /// A fresh navigation to locally supplied HTML (LoadHtml, or a rendered download offer).
@@ -3675,6 +3763,22 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
+    /// Tell the I/O side the tab's requests skip the HTTP cache from here on, or use it
+    /// again, in the same queue as its fetches, like
+    /// [`announce_top_level`](Self::announce_top_level): a fetch already sent keeps the cache
+    /// it was sent with.
+    fn announce_cache_disabled(&self, disabled: bool) {
+        let announced = self.zone_context.io_tx.send(IoCommand::SetCacheDisabled {
+            tab_id: self.tab_id,
+            disabled,
+        });
+        if announced.is_err() {
+            self.zone_context
+                .tab_identities
+                .set_cache_disabled(self.tab_id, disabled);
+        }
+    }
+
     fn load_html_document(&mut self, html: String, url: Url, history: HistoryIntent) {
         self.load_document_source(HtmlSource::Text(html), url, history);
     }
@@ -3720,6 +3824,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             url: url.clone(),
             history,
             post: false,
+            error_page: false,
         });
         self.sink.security.begin(nav_id);
 
@@ -4045,6 +4150,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             if self.context.poll_remote_passes() {
                 self.runtime.dirty = true;
             }
+            // Before the effects: an invalid control is placed at the offset the frame shows.
+            self.follow_clamped_scroll();
             self.apply_input_effects();
             self.publish_remote_script_reports();
         }
@@ -4085,22 +4192,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
         // through to the display-list path below so the backend draws those tiles into a GPU
         // texture and the host presents a `WgpuTextureId` instead of compositing CPU tiles.
         //
-        // DPR comes from the backend: every backend that honours it rasterizes at physical
-        // pixels on a HiDPI host. Only the null backend stays at 1.
+        // Tiles are rasterized at the tab's raster scale, the size they are shown at.
         let remote_render = self.context.remote_render_active();
         if remote_render
             || (render_backend.raster_strategy() != RasterStrategy::None && !render_backend.renders_to_gpu_texture())
         {
-            let dpr = render_backend.device_pixel_ratio();
             let frame_started = std::time::Instant::now();
 
-            // The host can change the DPR behind our back (page zoom writes the global atomic),
-            // which invalidates every cached tile's pixel size. Do this before the scroll fast
-            // path, which would otherwise hand back old tiles stamped with the new DPR.
-            self.context.invalidate_raster_if_dpr_changed(dpr);
+            // A host that sets no scale of its own can change the process-wide default behind
+            // our back, which invalidates every cached tile's pixel size. Do this before the
+            // scroll fast path, which would otherwise hand back old tiles stamped with the new
+            // scale.
+            self.context.set_display_scale(self.display_scale());
 
             // Scroll-only fast path: tiles are still valid, only the offset changed.
-            if let Some(handle) = self.context.take_scroll_handle(dpr) {
+            if let Some(handle) = self.context.take_scroll_handle() {
                 self.runtime.committed_scene_epoch = self.context.scene_epoch();
                 self.submit_frame(handle);
                 self.report_frame("scroll", frame_started);
@@ -4131,7 +4237,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             }
             let scene_epoch = self.context.scene_epoch();
-            if let Some(handle) = self.context.tile_cache_handle(dpr) {
+            if let Some(handle) = self.context.tile_cache_handle() {
                 self.runtime.committed_scene_epoch = scene_epoch;
                 self.submit_frame(handle);
             }
@@ -4151,28 +4257,34 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // The viewport is CSS pixels, the texture is physical ones. Sizing the texture in
             // CSS pixels leaves the host to upscale it, which reads as blurry text rather than
             // as the scaling bug it is. The backend scales its scene to match (or, on the GPU
-            // tile path, rasterizes its tiles at this ratio), so the page is re-rendered at
+            // tile path, rasterizes its tiles at this scale), so the page is re-rendered at
             // this resolution instead of stretched.
             //
-            // Sized from the layout viewport, which is set first: with mobile viewport handling
-            // it is wider than the screen, and the embedder shows the texture scaled to fit.
+            // Sized from the layout viewport, which is set first, at the tab's raster scale: with
+            // mobile viewport handling the layout is wider than the screen, and the raster scale
+            // takes the fit in, so the texture holds the pixels the screen shows.
             // Composited GPU tiles are the exception: their frame is the screen at the display
             // scale, showing the visual viewport, so a zoomed-in page is drawn sharp and the
             // embedder shows it pixel for pixel.
             self.apply_viewport();
-            let dpr = render_backend.device_pixel_ratio().max(1);
+            // Tiles and scenes are drawn at the tab's scale; page zoom (or a move to another
+            // display) changes it under resident tiles, which would be stretched.
+            self.context.set_display_scale(self.display_scale());
             let surface_size = if render_backend.gpu_tile_compositing() {
-                let scale = self.display_scale.map_or(f64::from(dpr), f64::from);
+                let scale = self.display_scale();
                 let px = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
                 SurfaceSize {
                     width: px(self.desired_viewport.width),
                     height: px(self.desired_viewport.height),
                 }
             } else {
-                let mut size = self.context.viewport().as_size();
-                size.width *= dpr;
-                size.height *= dpr;
-                size
+                let scale = self.context.raster_scale();
+                let px = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
+                let viewport = self.context.viewport();
+                SurfaceSize {
+                    width: px(viewport.width),
+                    height: px(viewport.height),
+                }
             };
 
             let surface_recreated = self.ensure_surface_tracked(render_backend.clone(), surface_size)?;
@@ -4183,9 +4295,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
             // `composite_tiles` blits the resident tiles into the surface. Same pipeline, only the
             // tile storage + compositor differ between CPU and GPU backends.
             if render_backend.gpu_tile_compositing() {
-                // Resident tiles were rasterized at the DPR they were made at; page zoom (or a
-                // move to another display) changes it under them, and they would be stretched.
-                self.context.invalidate_raster_if_dpr_changed(dpr);
                 {
                     // If `pipeline.rasterize` shows up here during a pure scroll, the page is being
                     // re-rasterized (it should not be - scroll only re-composites cached tiles).
@@ -4193,7 +4302,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                     self.context.rebuild_pipeline_cache_if_needed();
                 }
                 let scene_epoch = self.context.scene_epoch();
-                let view = self.composite_view(dpr);
+                let view = self.composite_view();
                 let zoom_changed = {
                     let _t = gosub_shared::timing_guard!(gosub_shared::timing::Timing::GpuZoomTiles);
                     self.context.update_zoom_tiles(&view, self.pinch_at.is_none())
@@ -4448,8 +4557,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// Tell the context how finely the page is drawn, for it to tell which scrolls show.
     fn sync_scroll_scale(&mut self) {
-        let dpr = self.zone_context.render_backend.device_pixel_ratio().max(1);
-        let scale = self.composite_view(dpr).scale;
+        let scale = self.composite_view().scale;
         self.context.set_scroll_scale(scale);
     }
 
@@ -4474,14 +4582,23 @@ impl<C: RenderConfiguration> TabWorker<C> {
     }
 
     /// The view a GPU tile composite shows: the visual viewport, drawn at the display scale.
-    fn composite_view(&self, dpr: u32) -> CompositeView {
-        let display_scale = self.display_scale.map_or(f64::from(dpr), f64::from);
+    fn composite_view(&self) -> CompositeView {
         CompositeView {
             scroll: self.context.scroll_xy(),
             origin: self.visual.offset(),
             size: self.visual.size(),
-            scale: self.visual.scale() * display_scale,
+            scale: self.visual.scale() * self.display_scale(),
         }
+    }
+
+    /// Device px per screen CSS px the tab is shown at: the embedder's display scale, page zoom
+    /// included, else the backend's device pixel ratio.
+    fn display_scale(&self) -> f64 {
+        let scale = self.display_scale.map_or_else(
+            || f64::from(self.zone_context.render_backend.device_pixel_ratio()),
+            f64::from,
+        );
+        gosub_render_pipeline::render::display_scale(scale)
     }
 
     /// Bind local+session storage handles into the underlying browsing context.
@@ -4708,40 +4825,6 @@ type RemoteScriptReply = (
     u64,
     Result<Vec<crate::fork_server::protocol::ScriptReport>, String>,
 );
-
-/// The event for what a script in a renderer reported. The report is the renderer's
-/// claim and is passed on as data; a result that is not JSON is an error.
-fn script_report_event(tab_id: TabId, report: crate::fork_server::protocol::ScriptReport) -> EngineEvent {
-    use crate::fork_server::protocol::ScriptReport;
-
-    match report {
-        ScriptReport::Console { level, text, origin } => {
-            let level = level.into();
-            crate::engine::script::log_console(level, &text);
-            EngineEvent::ConsoleMessage {
-                tab_id,
-                level,
-                text,
-                origin,
-            }
-        }
-        ScriptReport::Error { message, line, column } => EngineEvent::JavaScriptError {
-            tab_id,
-            message,
-            line,
-            column,
-        },
-        ScriptReport::Result { json } => match serde_json::from_str(&json) {
-            Ok(result) => EngineEvent::ScriptResult { tab_id, result },
-            Err(e) => EngineEvent::JavaScriptError {
-                tab_id,
-                message: format!("the renderer answered with a value that is not JSON: {e}"),
-                line: 0,
-                column: 0,
-            },
-        },
-    }
-}
 
 fn script_error_event(tab_id: TabId, error: ScriptError) -> EngineEvent {
     EngineEvent::JavaScriptError {

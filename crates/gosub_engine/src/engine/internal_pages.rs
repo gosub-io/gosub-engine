@@ -62,7 +62,7 @@ pub struct TabStats {
     pub tile_count: usize,
     pub tile_bytes: usize,
     pub scene_epoch: u64,
-    pub raster_dpr: u32,
+    pub raster_scale: f64,
 }
 
 /// A rendered internal page. Only HTML for now; a `content_type` field is the obvious
@@ -464,7 +464,7 @@ pub mod builtins {
             ),
             ("Scroll", format!("{:.0}, {:.0}", s.scroll_x, s.scroll_y)),
             ("Page height", format!("{:.0} px", s.page_height)),
-            ("Raster DPR", format!("{}", s.raster_dpr)),
+            ("Raster scale", format!("{:.2}", s.raster_scale)),
             (
                 "Tile cache",
                 format!(

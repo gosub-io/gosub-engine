@@ -55,6 +55,8 @@ pub struct Outbound {
     pub cache_mode: Option<crate::net::process::protocol::CacheModeWire>,
     /// The most body the requester takes; see `NetFetch::max_bytes`.
     pub max_bytes: Option<usize>,
+    /// The engine's id of the request; see `NetFetch::req_id`.
+    pub req_id: Option<gosub_sonar::types::RequestId>,
 }
 
 impl Outbound {
@@ -78,6 +80,7 @@ impl Outbound {
             from: None,
             cache_mode: None,
             max_bytes: None,
+            req_id: None,
         }
     }
 }
@@ -331,6 +334,7 @@ impl ReportedRequest {
             | FetchOutcome::Failed { message, .. }
             | FetchOutcome::CertificateChanged { message, .. }
             | FetchOutcome::IdentityAsked { message, .. } => self.fail(message),
+            FetchOutcome::TooLarge { max } => self.fail(&NetError::BodyTooLarge { max: *max }.to_string()),
         }
     }
 
@@ -1177,6 +1181,7 @@ impl NetProcess {
             from,
             cache_mode,
             max_bytes,
+            req_id,
         } = out;
         let permit = tokio::select! {
             _ = cancel.cancelled() => return NetReply::error("cancelled"),
@@ -1230,6 +1235,7 @@ impl NetProcess {
             from,
             cache_mode,
             max_bytes,
+            req_id: req_id.map(|id| id.0),
         }));
         // The link write can block on a full pipe (bodies can be large), so it
         // runs on a blocking thread rather than a runtime worker.
@@ -1313,6 +1319,7 @@ impl NetProcess {
                 *message = cut_string(std::mem::take(message), MAX_EVENT_STRING);
                 return reply;
             }
+            FetchOutcome::TooLarge { .. } => return reply,
             // An answer from a server the request reached over its own scheme, which pins and
             // so presents identities: what the user is asked to make one for.
             FetchOutcome::IdentityAsked {
@@ -1468,6 +1475,7 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. } => return Err(net_error(e)),
+        FetchOutcome::TooLarge { max } => return Err(NetError::BodyTooLarge { max }),
         // Checked where the reply was received (`plausible_reply`).
         FetchOutcome::IdentityAsked {
             url,
@@ -1630,6 +1638,8 @@ fn drain_ring(ring: RingFd, stream_end: Option<StreamEnd>) -> Arc<gosub_sonar::n
             total_timeout: None,
             // No cap: nothing here holds the body, and the in-process path has none.
             max_size: None,
+            // Only counts towards `max_size`.
+            already_read: 0,
             // What the in-process fetcher keeps for a subscriber that attaches late.
             replay_limit: gosub_sonar::net::shared_body::DEFAULT_REPLAY_LIMIT,
         },
@@ -1666,6 +1676,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.meta().unwrap().peer_addr, Some(peer));
+    }
+
+    /// A body over its limit comes back from the network process as the error the
+    /// in-process fetcher gives, not as text: a caller can tell the limit from other
+    /// failures, and the request's observer hears it failed.
+    #[test]
+    fn a_body_over_its_limit_crosses_as_body_too_large() {
+        let wire = serde_json::to_vec(&FetchOutcome::TooLarge { max: 1024 }).unwrap();
+        let outcome: FetchOutcome = serde_json::from_slice(&wire).unwrap();
+        let reply = NetProcess::plausible_reply(
+            NetReply {
+                outcome,
+                ring: None,
+                stream_end: None,
+                redirects: None,
+            },
+            "https://site.test/",
+            &[],
+        );
+        let (seen, request) = reported();
+        request.finish(&reply.outcome);
+        assert_eq!(*seen.0.lock(), vec!["failed"]);
+        assert!(matches!(
+            outcome_to_result(reply),
+            Err(NetError::BodyTooLarge { max: 1024 })
+        ));
     }
 
     /// A reply's strings and headers are the child's: cut where cutting keeps

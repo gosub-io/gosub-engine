@@ -183,14 +183,24 @@ impl TileBudget {
         self.state.lock().rastered.map(|r| (r.y, r.y + r.height))
     }
 
-    /// Stamp the tiles visible at the given scroll position as most-recently composited.
-    pub fn touch_composited(&self, tiles: &[BakedTile], scroll_x: f64, scroll_y: f64, vp_w: f64, vp_h: f64) {
+    /// Stamp the tiles visible at the given scroll position as most-recently composited. The
+    /// tiles were rasterized at `scale` device px per CSS px.
+    pub fn touch_composited(
+        &self,
+        tiles: &[BakedTile],
+        scroll_x: f64,
+        scroll_y: f64,
+        vp_w: f64,
+        vp_h: f64,
+        scale: f64,
+    ) {
         let mut st = self.state.lock();
         st.tick += 1;
         let tick = st.tick;
         for tile in tiles {
             let (ex, ey) = anchored_tile_pos(tile.page_x, tile.page_y, scroll_x, scroll_y, tile.anchor);
-            let visible = ex < vp_w && ex + tile.width as f64 > 0.0 && ey < vp_h && ey + tile.height as f64 > 0.0;
+            let (w, h) = (f64::from(tile.width) / scale, f64::from(tile.height) / scale);
+            let visible = ex < vp_w && ex + w > 0.0 && ey < vp_h && ey + h > 0.0;
             if !visible {
                 continue;
             }
@@ -227,13 +237,15 @@ impl TileBudget {
     /// Never evicted: tiles overlapping the raster window around `view`, fixed/sticky tiles
     /// (viewport-pinned regardless of scroll), and GPU-resident tiles
     /// (their memory lives in the backend's texture store, not here). Ties in LRU age evict
-    /// the position farthest from the viewport first.
+    /// the position farthest from the viewport first. The tiles were rasterized at `scale` device
+    /// px per CSS px.
     pub fn enforce(
         &self,
         tiles: &mut Vec<BakedTile>,
         pixel_cache: &mut TilePixelCache,
         view: Rect,
         budget_bytes: usize,
+        scale: f64,
     ) -> EvictionReport {
         struct PosInfo {
             bytes: usize,
@@ -269,12 +281,22 @@ impl TileBudget {
             };
 
             for tile in tiles.iter() {
-                let rect = Rect::new(tile.page_x, tile.page_y, tile.width as f64, tile.height as f64);
+                let rect = Rect::new(
+                    tile.page_x,
+                    tile.page_y,
+                    f64::from(tile.width) / scale,
+                    f64::from(tile.height) / scale,
+                );
                 let pinned = !matches!(tile.anchor, TileAnchor::Scroll);
                 add(baked_pos_key(tile), rect, &tile.pixels, pinned);
             }
             for (key, (w, h, pixels)) in pixel_cache.iter() {
-                let rect = Rect::new(f64::from_bits(key.0), f64::from_bits(key.1), *w as f64, *h as f64);
+                let rect = Rect::new(
+                    f64::from_bits(key.0),
+                    f64::from_bits(key.1),
+                    f64::from(*w) / scale,
+                    f64::from(*h) / scale,
+                );
                 add((key.0, key.1, key.2), rect, pixels, false);
             }
         }
@@ -374,7 +396,7 @@ mod tests {
         let mut tiles = column(8);
         let mut cache = TilePixelCache::new();
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 0);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 0, 1.0);
 
         assert_eq!(report.evicted_tiles, 0);
         assert_eq!(tiles.len(), 8);
@@ -388,7 +410,7 @@ mod tests {
         let mut tiles = column(8);
         let mut cache = TilePixelCache::new();
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 3 * TILE_BYTES);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 3 * TILE_BYTES, 1.0);
 
         assert!(report.resident_bytes <= 3 * TILE_BYTES);
         assert_eq!(report.evicted_tiles, 5);
@@ -405,11 +427,34 @@ mod tests {
         let mut tiles = column(2); // both rows inside the band
         let mut cache = TilePixelCache::new();
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1, 1.0);
 
         assert_eq!(report.evicted_tiles, 0);
         assert_eq!(tiles.len(), 2);
         assert!(report.resident_bytes > 1);
+    }
+
+    /// Below a scale of 1 a tile is fewer device px than CSS px: at 0.5 one of 256 CSS px is 128
+    /// px. One composited while its last rows are on screen is stamped as used, and outlives one
+    /// that never was, though that one is nearer the viewport.
+    #[test]
+    fn a_tile_shown_at_half_scale_is_stamped_by_its_css_size() {
+        let half = |y: f64| BakedTile {
+            width: 128,
+            height: 128,
+            pixels: TilePixels::Cpu(bytes::Bytes::from(vec![0u8; 128 * 128 * 4])),
+            ..tile(0.0, y, 0)
+        };
+        let budget = TileBudget::new();
+        let mut tiles = vec![half(4000.0), half(4512.0)];
+        let mut cache = TilePixelCache::new();
+
+        // Rows 4712..4762: inside the tile at 4512 (to 4768), past its first 128 rows.
+        budget.touch_composited(&tiles, 0.0, 4712.0, TILE, 50.0, 0.5);
+
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 128 * 128 * 4, 0.5);
+        assert_eq!(report.evicted_tiles, 1);
+        assert_eq!(tiles[0].page_y, 4512.0, "the tile on screen was evicted");
     }
 
     #[test]
@@ -421,11 +466,11 @@ mod tests {
 
         // Composite passes at their scroll positions: y=4256 last used most recently,
         // y=4000 before that, y=4512 never.
-        budget.touch_composited(&tiles, 0.0, 4000.0, TILE, TILE);
-        budget.touch_composited(&tiles, 0.0, 4256.0, TILE, TILE);
+        budget.touch_composited(&tiles, 0.0, 4000.0, TILE, TILE, 1.0);
+        budget.touch_composited(&tiles, 0.0, 4256.0, TILE, TILE, 1.0);
 
         // Viewport back at the top; budget keeps one of the three.
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), TILE_BYTES);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), TILE_BYTES, 1.0);
 
         assert_eq!(report.evicted_tiles, 2);
         assert!(has_tile_at(&tiles, 4256.0), "most recently composited must survive");
@@ -451,11 +496,11 @@ mod tests {
         let mut tiles = vec![near, far];
 
         // Shared buffers: resident is 2 tiles' worth, not 4.
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 10 * TILE_BYTES);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 10 * TILE_BYTES, 1.0);
         assert_eq!(report.resident_bytes, 2 * TILE_BYTES);
 
         // Force eviction of the far tile; its pixel-cache entry must go with it.
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), TILE_BYTES);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), TILE_BYTES, 1.0);
         assert_eq!(report.evicted_tiles, 1);
         assert!(!has_tile_at(&tiles, 4000.0));
         assert_eq!(cache.len(), 1);
@@ -473,7 +518,7 @@ mod tests {
             (256, 256, orphan.pixels.clone()),
         );
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1, 1.0);
 
         assert_eq!(report.evicted_tiles, 1);
         assert!(cache.is_empty());
@@ -491,7 +536,7 @@ mod tests {
         let mut tiles = vec![fixed, gpu];
         let mut cache = TilePixelCache::new();
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1, 1.0);
 
         assert_eq!(report.evicted_tiles, 0);
         assert_eq!(tiles.len(), 2);
@@ -507,7 +552,7 @@ mod tests {
 
         // Pretend the whole page was rastered, so only eviction can create a hole.
         budget.note_rastered_window(view(PAGE / 2.0, PAGE), page(PAGE));
-        budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 2 * TILE_BYTES);
+        budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 2 * TILE_BYTES, 1.0);
         assert!(!has_tile_at(&tiles, 4000.0));
 
         assert!(
@@ -604,7 +649,7 @@ mod tests {
         let mut tiles = vec![tile(0.0, 0.0, 0), tile(10.0 * TILE, 0.0, 0)];
         let mut cache = TilePixelCache::new();
 
-        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1);
+        let report = budget.enforce(&mut tiles, &mut cache, view(0.0, TILE), 1, 1.0);
 
         assert_eq!(report.evicted_tiles, 1);
         assert_eq!(tiles.len(), 1);

@@ -5,7 +5,7 @@
 //! another, and a process whose last tab leaves is shut down. A process that
 //! died is noticed on the next request for it and replaced.
 
-use crate::fork_server::client::{ForkServer, ResidentRenderer};
+use crate::fork_server::client::{ForkServer, Outbox, ResidentRenderer};
 use crate::tab::TabId;
 use crate::zone::ZoneId;
 use parking_lot::Mutex;
@@ -67,10 +67,10 @@ struct State {
     tabs: HashMap<RendererKey, HashSet<TabId>>,
     /// Where each tab currently lives.
     placement: HashMap<TabId, RendererKey>,
-    /// `OpenTab`s / `CloseTab`s not yet delivered: the renderer was busy when
-    /// the tab arrived or left, and the pool never waits on a renderer.
-    pending_opens: HashMap<RendererKey, Vec<TabId>>,
-    pending_closes: HashMap<RendererKey, Vec<TabId>>,
+    /// Each renderer's outbox, for the `OpenTab`s / `CloseTab`s it could not
+    /// be told yet: it was busy when the tab arrived or left, and the pool
+    /// never waits on a renderer.
+    outboxes: HashMap<RendererKey, Outbox>,
     /// A renderer was let go of while busy; its exit needs collecting later.
     needs_reap: bool,
 }
@@ -164,6 +164,7 @@ impl RendererPool {
                     None => {
                         state.pids.insert(key.clone(), spawned.pid());
                         state.dead_flags.insert(key.clone(), spawned.dead_flag());
+                        state.outboxes.insert(key.clone(), spawned.outbox());
                         let renderer = Arc::new(Mutex::new(spawned));
                         state.renderers.insert(key.clone(), Arc::clone(&renderer));
                         renderer
@@ -183,7 +184,9 @@ impl RendererPool {
             state.placement.insert(tab, key.clone());
             // Announced when the caller's own lock on the renderer is taken:
             // the pool must not wait for a renderer mid-exchange for another tab.
-            state.pending_opens.entry(key).or_default().push(tab);
+            if let Some(outbox) = state.outboxes.get(&key) {
+                outbox.open_tab(&tab.to_string());
+            }
         }
         drop(state);
         self.flush_pending(&renderer);
@@ -378,50 +381,11 @@ impl RendererPool {
         state.placement.clear();
     }
 
-    /// Deliver what a renderer could not be told while it was busy. Called
-    /// with no pool lock held, by whoever is about to use the renderer. Lock
-    /// order is strictly pool → renderer (try), never the reverse: the
-    /// pending messages are collected first, and pushed back if the renderer
-    /// turns out to be mid-exchange.
+    /// Deliver what a renderer could not be told while it was busy, if it is
+    /// free now. Mid-exchange, its outbox goes out ahead of its next request.
     fn flush_pending(&self, renderer: &Arc<Mutex<ResidentRenderer>>) {
-        let (key, opens, closes) = {
-            let mut state = self.state.lock();
-            let key = state
-                .renderers
-                .iter()
-                .find(|(_, r)| Arc::ptr_eq(r, renderer))
-                .map(|(k, _)| k.clone());
-            let Some(key) = key else {
-                return;
-            };
-            let opens = state.pending_opens.remove(&key).unwrap_or_default();
-            let closes = state.pending_closes.remove(&key).unwrap_or_default();
-            (key, opens, closes)
-        };
-        if opens.is_empty() && closes.is_empty() {
-            return;
-        }
-        match renderer.try_lock() {
-            Some(mut guard) => {
-                for tab in &opens {
-                    let _ = guard.open_tab(&tab.to_string());
-                }
-                for tab in &closes {
-                    let _ = guard.close_tab(&tab.to_string());
-                }
-            }
-            None => {
-                // Mid-exchange: put them back for the next opportunity.
-                let mut state = self.state.lock();
-                let front = state.pending_opens.entry(key.clone()).or_default();
-                for (i, tab) in opens.into_iter().enumerate() {
-                    front.insert(i, tab);
-                }
-                let front = state.pending_closes.entry(key).or_default();
-                for (i, tab) in closes.into_iter().enumerate() {
-                    front.insert(i, tab);
-                }
-            }
+        if let Some(mut guard) = renderer.try_lock() {
+            let _ = guard.send_queued();
         }
     }
 
@@ -439,7 +403,11 @@ impl RendererPool {
                 Some(mut guard) => {
                     let _ = guard.close_tab(&tab.to_string());
                 }
-                None => state.pending_closes.entry(key.clone()).or_default().push(tab),
+                None => {
+                    if let Some(outbox) = state.outboxes.get(key) {
+                        outbox.close_tab(&tab.to_string());
+                    }
+                }
             }
         }
         if last {
@@ -451,8 +419,7 @@ impl RendererPool {
         state.tabs.remove(key);
         state.pids.remove(key);
         state.dead_flags.remove(key);
-        state.pending_opens.remove(key);
-        state.pending_closes.remove(key);
+        state.outboxes.remove(key);
         if let Some(renderer) = state.renderers.remove(key) {
             match renderer.try_lock() {
                 Some(mut guard) => guard.shutdown(),

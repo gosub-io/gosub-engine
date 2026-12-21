@@ -35,6 +35,14 @@ pub trait LocalStore: Send + Sync {
     /// Retrieves a storage area for the given zone, partition, and origin.
     fn area(&self, zone: ZoneId, part: &PartitionKey, origin: &url::Origin) -> Result<Arc<dyn StorageArea>>;
 
+    /// The areas of `zone` that hold at least one item, as `(partition, origin)`, in no
+    /// particular order. An area that was only handed out is not one of them, nor is
+    /// one of an opaque origin. A file store also lists an area whose file fails to
+    /// load, so clearing it reports the failure. A [`FileLocalStore`](crate::storage::FileLocalStore)
+    /// lists an area written before it kept an index only once the area has been
+    /// loaded again, and fails while the zone's index cannot be read.
+    fn areas(&self, zone: ZoneId) -> Result<Vec<(PartitionKey, url::Origin)>>;
+
     /// The directory a sandboxed storage service could serve this store's
     /// files from, for stores whose format allows it (see `FileLocalStore`).
     /// `None` keeps the store in-process.

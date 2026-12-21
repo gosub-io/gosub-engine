@@ -975,16 +975,18 @@ mod tests {
     async fn a_server_that_says_slow_down_is_asked_again_only_after_its_delay() {
         let (port, server) = serve_each(&[(A, b"44 Easy\r\n"), (A, b"20 text/gemini\r\nfine")], true).await;
         let at = format!("gemini://127.0.0.1:{port}/");
+        // The delay starts when the 44 comes in, inside the first fetch, so the clock starts
+        // before it.
+        let asked = std::time::Instant::now();
         let first = fetch(&at, None).await.unwrap();
         assert!(
             body(&first).contains("<h1>Slow down (44)</h1><p>Easy</p>") && body(&first).contains("in 1 second"),
             "{}",
             body(&first)
         );
-        let asked = std::time::Instant::now();
         let second = fetch(&at, None).await.unwrap();
         assert!(
-            asked.elapsed() >= slow_down::FIRST_DELAY - std::time::Duration::from_millis(50),
+            asked.elapsed() >= slow_down::FIRST_DELAY,
             "asked again after {:?}",
             asked.elapsed()
         );

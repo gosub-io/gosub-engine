@@ -314,7 +314,13 @@ mod tests {
     /// Something only the document half holds: its rasterizer.
     struct Marker;
     impl Rasterable for Marker {
-        fn rasterize(&self, _tile: &Tile, _store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+        fn rasterize(
+            &self,
+            _tile: &Tile,
+            _scale: f64,
+            _store: &mut TextureStore,
+            _media: &MediaStore,
+        ) -> Option<TextureId> {
             None
         }
     }

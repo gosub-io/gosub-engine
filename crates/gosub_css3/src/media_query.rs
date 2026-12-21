@@ -24,7 +24,7 @@ const MEDIA_QUERY_FONT_SIZE: f32 = 16.0;
 
 /// The `media_type` a query can name. Types outside this set are parsed but never match,
 /// which is what the spec asks for ("unknown media type" is false).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum MediaType {
     /// A screen-like device. What the engine reports while rendering to a window or tile.
     #[default]
@@ -34,7 +34,7 @@ pub enum MediaType {
 }
 
 /// Value of the `prefers-color-scheme` feature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ColorScheme {
     #[default]
     Light,
@@ -42,11 +42,30 @@ pub enum ColorScheme {
 }
 
 /// Value of the `prefers-reduced-motion` feature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ReducedMotion {
     #[default]
     NoPreference,
     Reduce,
+}
+
+/// Value of the `prefers-contrast` feature (Media Queries 5, 12.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Contrast {
+    #[default]
+    NoPreference,
+    More,
+    Less,
+    /// A palette of the user's own that is neither more nor less contrasting, as forced colors are.
+    Custom,
+}
+
+/// Value of the `forced-colors` feature (Media Queries 5, 12.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ForcedColors {
+    #[default]
+    None,
+    Active,
 }
 
 /// Everything a media query can ask about the output device and user preferences.
@@ -70,6 +89,8 @@ pub struct MediaEnvironment {
     pub media_type: MediaType,
     pub color_scheme: ColorScheme,
     pub reduced_motion: ReducedMotion,
+    pub contrast: Contrast,
+    pub forced_colors: ForcedColors,
     /// Whether scripting is enabled for the document being styled, for the `scripting` feature.
     /// It decides whether a `noscript` element is shown, so it has to be the flag the
     /// document was parsed with.
@@ -87,6 +108,8 @@ impl Default for MediaEnvironment {
             media_type: MediaType::Screen,
             color_scheme: ColorScheme::Light,
             reduced_motion: ReducedMotion::NoPreference,
+            contrast: Contrast::NoPreference,
+            forced_colors: ForcedColors::None,
             // as the HTML parser's default options have it
             scripting: true,
         }
@@ -107,6 +130,8 @@ thread_local! {
             media_type: MediaType::Screen,
             color_scheme: ColorScheme::Light,
             reduced_motion: ReducedMotion::NoPreference,
+            contrast: Contrast::NoPreference,
+            forced_colors: ForcedColors::None,
             // as the HTML parser's default options have it
             scripting: true,
         })
@@ -555,7 +580,7 @@ impl MediaFeature {
         match &self.value {
             Some(value) => evaluate_feature(name, bound, value, env),
             // Boolean form: true when the feature's value is neither zero nor `none`.
-            None => evaluate_boolean_feature(name, env),
+            None => evaluate_boolean_feature(name, bound, env),
         }
     }
 }
@@ -734,8 +759,18 @@ fn evaluate_feature(name: &str, bound: Bound, value: &FeatureValue, env: &MediaE
         // Gosub renders to a pointer-driven window with a real mouse.
         "hover" | "any-hover" => keyword == "hover",
         "pointer" | "any-pointer" => keyword == "fine",
-        "prefers-contrast" => keyword == "no-preference",
-        "forced-colors" => keyword == "none",
+        "prefers-contrast" => match keyword {
+            "no-preference" => env.contrast == Contrast::NoPreference,
+            "more" => env.contrast == Contrast::More,
+            "less" => env.contrast == Contrast::Less,
+            "custom" => env.contrast == Contrast::Custom,
+            _ => false,
+        },
+        "forced-colors" => match keyword {
+            "none" => env.forced_colors == ForcedColors::None,
+            "active" => env.forced_colors == ForcedColors::Active,
+            _ => false,
+        },
         "display-mode" => keyword == "browser",
         "update" => keyword == "fast",
         "overflow-block" | "overflow-inline" => keyword == "scroll",
@@ -746,9 +781,13 @@ fn evaluate_feature(name: &str, bound: Bound, value: &FeatureValue, env: &MediaE
 
 /// Evaluate the boolean form `(name)`: true when the feature's value is neither zero nor the
 /// "none" keyword.
-fn evaluate_boolean_feature(name: &str, env: &MediaEnvironment) -> bool {
+fn evaluate_boolean_feature(name: &str, bound: Bound, env: &MediaEnvironment) -> bool {
     if let Some(actual) = numeric_feature_value(name, env) {
         return actual != 0.0;
+    }
+    // Discrete features take no `min-`/`max-` prefix, so `(min-forced-colors)` is no test.
+    if bound != Bound::Exact {
+        return false;
     }
     match name {
         "orientation" | "prefers-color-scheme" | "display-mode" | "update" | "overflow-block" | "overflow-inline" => {
@@ -757,9 +796,10 @@ fn evaluate_boolean_feature(name: &str, env: &MediaEnvironment) -> bool {
         "hover" | "any-hover" | "pointer" | "any-pointer" => true,
         "scripting" => env.scripting,
         // `prefers-reduced-motion`, `prefers-contrast` and `forced-colors` are all false in
-        // their "no-preference"/"none" state, which is what we report.
+        // their "no-preference"/"none" state.
         "prefers-reduced-motion" => env.reduced_motion != ReducedMotion::NoPreference,
-        "prefers-contrast" | "forced-colors" => false,
+        "prefers-contrast" => env.contrast != Contrast::NoPreference,
+        "forced-colors" => env.forced_colors != ForcedColors::None,
         _ => false,
     }
 }
@@ -1003,6 +1043,64 @@ mod tests {
         assert!(matches("(prefers-color-scheme: light)", &light));
         assert!(!matches("(prefers-color-scheme: dark)", &light));
         assert!(matches("(prefers-color-scheme: dark)", &dark));
+    }
+
+    #[test]
+    fn prefers_contrast_answers_the_environment() {
+        let none = MediaEnvironment::default();
+        assert!(matches("(prefers-contrast: no-preference)", &none));
+        assert!(!matches("(prefers-contrast)", &none));
+        for (contrast, keyword) in [
+            (Contrast::More, "more"),
+            (Contrast::Less, "less"),
+            (Contrast::Custom, "custom"),
+        ] {
+            let env = MediaEnvironment {
+                contrast,
+                ..MediaEnvironment::default()
+            };
+            assert!(matches(&format!("(prefers-contrast: {keyword})"), &env), "{keyword}");
+            assert!(matches("(prefers-contrast)", &env), "{keyword} in the boolean form");
+            assert!(!matches("(prefers-contrast: no-preference)", &env), "{keyword}");
+            assert!(!matches("(prefers-contrast: bogus)", &env), "{keyword}");
+        }
+        let more = MediaEnvironment {
+            contrast: Contrast::More,
+            ..MediaEnvironment::default()
+        };
+        assert!(!matches("(prefers-contrast: less)", &more));
+    }
+
+    #[test]
+    fn forced_colors_answers_the_environment() {
+        let none = MediaEnvironment::default();
+        assert!(matches("(forced-colors: none)", &none));
+        assert!(!matches("(forced-colors: active)", &none));
+        assert!(!matches("(forced-colors)", &none));
+        let active = MediaEnvironment {
+            forced_colors: ForcedColors::Active,
+            ..MediaEnvironment::default()
+        };
+        assert!(matches("(forced-colors: active)", &active));
+        assert!(matches("(forced-colors)", &active));
+        assert!(!matches("(forced-colors: none)", &active));
+        assert!(matches("not (forced-colors: none)", &active));
+    }
+
+    #[test]
+    fn a_prefixed_discrete_feature_never_matches_as_a_boolean() {
+        let env = MediaEnvironment {
+            contrast: Contrast::More,
+            forced_colors: ForcedColors::Active,
+            ..MediaEnvironment::default()
+        };
+        assert!(matches("(prefers-contrast)", &env));
+        assert!(matches("(forced-colors)", &env));
+        assert!(!matches("(min-prefers-contrast)", &env));
+        assert!(!matches("(max-prefers-contrast)", &env));
+        assert!(!matches("(min-forced-colors)", &env));
+        assert!(!matches("(max-forced-colors)", &env));
+        assert!(!matches("(min-hover)", &env));
     }
 
     #[test]

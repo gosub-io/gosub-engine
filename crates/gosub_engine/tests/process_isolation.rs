@@ -46,8 +46,9 @@ fn a_request_completes_through_the_network_process() {
 }
 
 /// A request through the network process reports the events an in-process
-/// fetch would - start, request, headers, end - in order, and ends exactly
-/// once however it ends.
+/// fetch would - start, request, headers, connection, end - in order, and ends
+/// exactly once however it ends. One that joins another's fetch names it by
+/// the engine's id.
 #[test]
 fn a_request_through_the_network_process_reports_its_events() {
     let out = run("net-events");
@@ -59,11 +60,24 @@ fn a_request_through_the_network_process_reports_its_events() {
 }
 
 /// A navigation through the network process shows up on the embedder's
-/// resource stream: the document request starts and finishes.
+/// resource stream: the document request starts, reports the HTTP version and
+/// address it was answered over, and finishes.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_navigation_through_the_network_process_reports_its_requests() {
     let out = run("engine-net-events");
+    assert!(
+        out.status.success(),
+        "the document request was not reported:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The same navigation fetched in process reports the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_process_navigation_reports_its_requests() {
+    let out = run_with_backend("engine-net-events", "in-process");
     assert!(
         out.status.success(),
         "the document request was not reported:\n{}",
@@ -128,7 +142,8 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
 }
 
 /// A tab's security state with the network process fetching: an http page, a failed
-/// handshake, and one failed on a redirect hop, which the state names.
+/// handshake and its error page, which keeps the failure, one failed on a redirect hop,
+/// which the state names, and a page's mixed content, listed as blocked and upgraded.
 #[test]
 fn a_tabs_security_state_through_the_network_process() {
     let out = run("engine-security");
@@ -426,6 +441,19 @@ fn a_cache_mode_and_a_body_limit_cross_the_network_process() {
     );
 }
 
+/// A tab's disabled cache holds in the network process: its requests reach the server
+/// although the page is fresh in the cache.
+#[test]
+fn a_disabled_cache_holds_in_the_network_process() {
+    let out = run("engine-cache-disabled");
+    assert!(
+        out.status.success(),
+        "disabled cache scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The wiring: an ordinary navigation with `security.network_process` on resolves
 /// through the child rather than an in-process fetcher.
 #[test]
@@ -634,6 +662,26 @@ fn resident_renderers_are_keyed_by_site_and_live_with_their_tabs() {
     );
 }
 
+/// A resident renderer keeps a document's decoded images for that document, not for the tab's
+/// next document at the same URL, and lets go of them when the tab closes. A tab that leaves
+/// while the renderer is busy and comes back keeps its new page.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resident_renderer_keeps_images_per_document() {
+    let out = run("renderer-document-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "images per document in the resident renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A resident renderer rasterizes around the viewport, extends on scroll and
 /// evicts what falls far behind - the tile budget, out of process.
 #[cfg(target_os = "linux")]
@@ -746,6 +794,63 @@ fn input_through_the_engine_covers_every_control() {
     assert!(
         out.status.success(),
         "engine-remote-controls failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Two tabs in one renderer process style the same page each under its own media overrides,
+/// and new overrides style the pages the renderer retains again.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_tabs_in_one_renderer_style_the_same_page_each_under_its_own_media() {
+    let out = run("engine-remote-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-media failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A retained page scrolled far down that printing makes shorter than the offset is shown at
+/// an offset on the page, with its tiles there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_retained_page_made_shorter_than_its_scroll_offset_is_shown_on_the_page() {
+    let out = run("engine-remote-scroll-clamp");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-scroll-clamp failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The same for a page the renderer let go of before it was printed: the full render that
+/// brings it back is shorter than the offset.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_let_go_of_and_rendered_shorter_than_its_scroll_offset_is_shown_on_the_page() {
+    let out = run("engine-remote-scroll-clamp-lost");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "engine-remote-scroll-clamp-lost failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -903,7 +1008,7 @@ fn a_remote_page_titles_its_history_entry() {
 }
 
 /// The shell's error page standing in for a restored entry, rendered remotely, leaves the
-/// entry's title alone.
+/// entry's title and the failed load's security state alone.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_remote_stand_in_keeps_its_entrys_title() {
@@ -934,6 +1039,43 @@ fn an_image_larger_than_a_frame_reaches_the_renderer() {
     assert!(
         out.status.success(),
         "large image through the renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A tab's disabled cache holds for an image a renderer process loads through the broker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disabled_cache_holds_for_a_renderers_loads() {
+    let out = run("engine-renderer-cache-disabled");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "disabled cache through the renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A renderer process asks for a page's images again on the tab's next load of it, so the HTTP
+/// cache decides, as in process: a disabled cache and a `no-store` image reach the server.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reload_in_a_renderer_loads_its_images_again() {
+    let out = run("engine-renderer-reload-media");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "a reload through the renderer failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1013,6 +1155,10 @@ fn the_engine_spawns_the_renderer_fork_server_behind_its_setting() {
     assert!(
         stdout.contains("tier: Full"),
         "expected the default font system to announce the Full tier through the engine:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("zoomed to 1.5 through a remote resize"),
+        "a zoomed remote page was not laid out again at its scale:\n{stdout}"
     );
 }
 

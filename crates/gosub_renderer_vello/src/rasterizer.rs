@@ -6,8 +6,7 @@ use gosub_render_pipeline::common::texture::TextureId;
 use gosub_render_pipeline::common::TextureStore;
 use gosub_render_pipeline::painter::commands::PaintCommand;
 use gosub_render_pipeline::rasterizer::Rasterable;
-use gosub_render_pipeline::render::backend::TileAnchor;
-use gosub_render_pipeline::render::DEVICE_PIXEL_RATIO;
+use gosub_render_pipeline::render::backend::{tile_device_rect, TileAnchor};
 use gosub_render_pipeline::tiler::Tile;
 
 use crate::backend::WgpuResources;
@@ -141,38 +140,42 @@ impl VelloRasterizer {
     }
 }
 
+/// The tile's scene transform, in two steps: page px to the tile's CSS space, then that to its
+/// texture. Together they put CSS px `p` on device px `p * scale - origin`, the same mapping in
+/// every tile, so what crosses a tile edge lines up with its other half. Glyphs snap on the first
+/// step times `scale` ([`device_grid`](text::glyphs::device_grid)), which is then the texture's
+/// own grid. Were the first step relative to the tile's CSS corner, which is not on a whole
+/// device px at every scale, a glyph would snap a fraction of a pixel off it.
+fn tile_transforms(origin_x: i64, origin_y: i64, scale: f64) -> (Affine, Affine) {
+    let css = Affine::translate(Vec2::new(-origin_x as f64 / scale, -origin_y as f64 / scale));
+    (css, Affine::scale(scale))
+}
+
 impl Rasterable for VelloRasterizer {
     /// Shared with the layouter so layout and render measure against the same instance.
     fn font_system(&self) -> Option<Arc<Mutex<dyn FontSystem>>> {
         Some(Arc::clone(&self.font_system))
     }
 
-    fn rasterize(&self, tile: &Tile, texture_store: &mut TextureStore, media_store: &MediaStore) -> Option<TextureId> {
-        let dpr = DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        self.rasterize_at(tile, f64::from(dpr), texture_store, media_store)
-    }
-
-    fn rasterize_at(
+    fn rasterize(
         &self,
         tile: &Tile,
         scale: f64,
         texture_store: &mut TextureStore,
         media_store: &MediaStore,
     ) -> Option<TextureId> {
-        // Tiles are rasterized at physical pixels, like the CPU rasterizers: the scene is built
-        // in CSS pixels and drawn under the scale into a texture `scale` times the tile's size.
-        // A zoom tile's size is chosen to make that a whole number of pixels.
-        let px = |v: f64| ((v * scale).round() as u32).max(1);
-        let (width, height) = (px(tile.rect.width), px(tile.rect.height));
+        // Tiles are rasterized at device pixels, as the CPU rasterizers do: the texture covers the
+        // device pixels the tile is shown on at `scale`, each edge rounded on its own, so at a
+        // scale that is not a whole number neighbouring tiles share their edges.
+        let (origin_x, origin_y, width, height) =
+            tile_device_rect(tile.rect.x, tile.rect.y, tile.rect.width, tile.rect.height, scale);
+        let (width, height) = (width.max(1), height.max(1));
 
         let mut scene = Scene::new();
 
         let tile_size = Dimension::new(tile.rect.width, tile.rect.height);
 
-        let clip = Rect::new(0.0, 0.0, tile_size.width, tile_size.height);
-        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-
-        let affine = Affine::translate(Vec2::new(-tile.rect.x, -tile.rect.y));
+        let (affine, to_device) = tile_transforms(origin_x, origin_y, scale);
 
         for element in &tile.elements {
             // The tile path applies opacity/anchor at composite, so per-element commands carry no
@@ -188,15 +191,14 @@ impl Rasterable for VelloRasterizer {
             );
         }
 
-        scene.pop_layer();
-
-        let scene = if scale != 1.0 {
-            let mut scaled = Scene::new();
-            scaled.append(&scene, Some(Affine::scale(scale)));
-            scaled
-        } else {
-            scene
-        };
+        // Clipped to the texture, not to the tile's CSS edge, so an edge column is not left part
+        // covered.
+        let mut scaled = Scene::new();
+        let clip = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+        scaled.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+        scaled.append(&scene, Some(to_device));
+        scaled.pop_layer();
+        let scene = scaled;
 
         let device: &vello::wgpu::Device = &self.resources.device;
         let queue: &vello::wgpu::Queue = &self.resources.queue;
@@ -233,5 +235,32 @@ impl Rasterable for VelloRasterizer {
         );
 
         Some(texture_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vello::kurbo::Point;
+
+    /// At 1.1 the tiles at page x 0, 256 and 512 start at device px 0, 282 and 563. The grid the
+    /// glyphs snap on is the tile's whole transform, and that puts page px `p` on `p * 1.1` less
+    /// the tile's device origin, so a glyph snapped in one tile is on the same device px in the
+    /// next.
+    #[test]
+    fn glyphs_snap_on_the_grid_the_tile_is_drawn_on() {
+        let scale = 1.1;
+        for page_x in [0.0, 256.0, 512.0] {
+            let (origin_x, origin_y, _, _) = tile_device_rect(page_x, 256.0, 256.0, 256.0, scale);
+            let (css, to_device) = tile_transforms(origin_x, origin_y, scale);
+            let grid = text::glyphs::device_grid(css, scale);
+            let drawn = to_device * css;
+            for p in [255.5, 300.25, 511.9] {
+                let at = Point::new(p, 300.0);
+                let expected = Point::new(p * scale - origin_x as f64, 300.0 * scale - origin_y as f64);
+                assert!((grid * at - expected).hypot() < 1e-9, "tile {page_x}, p {p}: grid");
+                assert!((drawn * at - expected).hypot() < 1e-9, "tile {page_x}, p {p}: drawn");
+            }
+        }
     }
 }

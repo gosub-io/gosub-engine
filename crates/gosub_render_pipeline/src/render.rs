@@ -14,4 +14,7 @@ pub use compositor::DefaultCompositor;
 pub use render_context::RenderContext;
 pub use render_list::{Color, DisplayItem, RenderList};
 pub use tile_composite::{argb_u32_to_rgba8, composite_tiles, TileTarget};
-pub use viewport::{DevicePixelRatio, Viewport, DEVICE_PIXEL_RATIO};
+pub use viewport::{
+    default_raster_scale, display_scale, raster_scale, DevicePixelRatio, Viewport, DEVICE_PIXEL_RATIO,
+    MAX_RASTER_SCALE, MIN_RASTER_SCALE,
+};

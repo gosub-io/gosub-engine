@@ -4,7 +4,7 @@
 
 use crate::storage::file_store::FileLocalStore;
 use crate::storage::StorageArea as _;
-use crate::storage_service::protocol::{AreaKey, FromStorage, ToStorage};
+use crate::storage_service::protocol::{AreaKey, FromStorage, Tag, ToStorage};
 use gosub_ipc::Endpoint;
 use std::path::PathBuf;
 
@@ -58,6 +58,7 @@ pub fn serve(mut link: Endpoint, dir: PathBuf) -> i32 {
                 tag,
                 len: area(&a).map(|area| area.len() as u64).unwrap_or(0),
             },
+            ToStorage::Areas { tag, zone } => areas(&store, tag, &zone),
             ToStorage::Audit { tag } => FromStorage::Audit {
                 tag,
                 report: gosub_sandbox::audit::run(gosub_sandbox::audit::Role::Storage, &own),
@@ -68,4 +69,80 @@ pub fn serve(mut link: Endpoint, dir: PathBuf) -> i32 {
         }
     }
     0
+}
+
+/// The zone's areas, or `Done` with an error when they cannot be listed or the
+/// listing does not fit one frame: sent anyway, the send would fail and end
+/// the service.
+fn areas(store: &FileLocalStore, tag: Tag, zone: &str) -> FromStorage {
+    let reply = match store.areas_for(zone) {
+        Ok(areas) => FromStorage::Areas { tag, areas },
+        Err(e) => {
+            return FromStorage::Done {
+                tag,
+                error: Some(e.to_string()),
+            }
+        }
+    };
+    if gosub_ipc::frame_len(&reply).is_ok_and(|len| len <= u64::from(gosub_ipc::MAX_FRAME_LEN)) {
+        return reply;
+    }
+    FromStorage::Done {
+        tag,
+        error: Some("the zone's area listing does not fit one frame".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::file_store::area_file_name;
+
+    /// A listing past one frame is answered with an error instead. A zone's
+    /// caps keep a page from getting there; areas from before them, loaded
+    /// with their items, still go on the index.
+    #[test]
+    fn a_listing_past_a_frame_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileLocalStore::open(dir.path()).unwrap();
+        for name in ["a", "b"] {
+            let partition = format!("custom:{}", name.repeat(9 * 1024 * 1024));
+            let file = area_file_name("zone", &partition, "https://a.test");
+            std::fs::write(dir.path().join(file), br#"{"k":"v"}"#).unwrap();
+            store.area_for("zone", &partition, "https://a.test").unwrap();
+        }
+        let whole = FromStorage::Areas {
+            tag: 7,
+            areas: store.areas_for("zone").unwrap(),
+        };
+        assert!(gosub_ipc::frame_len(&whole).unwrap() > u64::from(gosub_ipc::MAX_FRAME_LEN));
+
+        let FromStorage::Done { tag: 7, error: Some(_) } = areas(&store, 7, "zone") else {
+            panic!("an error, not a reply the link cannot send");
+        };
+        let FromStorage::Areas { tag: 7, areas } = areas(&store, 7, "other") else {
+            panic!("a listing that fits is sent");
+        };
+        assert!(areas.is_empty());
+    }
+
+    /// A zone at both caps, every name as long as the byte cap allows, still
+    /// lists in one frame.
+    #[test]
+    fn a_listing_at_the_zones_caps_fits_a_frame() {
+        use crate::storage::file_store::{MAX_ZONE_AREAS, MAX_ZONE_AREA_NAME_BYTES};
+        let per_area = MAX_ZONE_AREA_NAME_BYTES / MAX_ZONE_AREAS;
+        let rest = MAX_ZONE_AREA_NAME_BYTES % MAX_ZONE_AREAS;
+        let areas: Vec<(String, String)> = (0..MAX_ZONE_AREAS)
+            .map(|i| {
+                let origin = format!("https://{i:05}.test");
+                let len = per_area + if i == 0 { rest } else { 0 } - 7 - origin.len();
+                (format!("custom:{}", "p".repeat(len)), origin)
+            })
+            .collect();
+        let bytes: usize = areas.iter().map(|(p, o)| p.len() + o.len()).sum();
+        assert_eq!(bytes, MAX_ZONE_AREA_NAME_BYTES);
+        let reply = FromStorage::Areas { tag: u64::MAX, areas };
+        assert!(gosub_ipc::frame_len(&reply).unwrap() <= u64::from(gosub_ipc::MAX_FRAME_LEN));
+    }
 }

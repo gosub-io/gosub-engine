@@ -2,7 +2,9 @@ use crate::engine::events::{CancelReason, ResourceEvent};
 use crate::engine::types::{EventChannel, RequestId, ResourceChannel};
 use crate::engine::LoadError;
 use crate::events::{EngineEvent, ResourceUpdate};
-use crate::net::detail::{AuthChallenge, AuthTarget, CacheOutcome, RequestChange, UpgradeReason};
+use crate::net::detail::{
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+};
 use crate::net::emitter::{report_url, NetObserver};
 use crate::net::events::NetEvent;
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
@@ -201,7 +203,21 @@ impl NetObserver for EngineEventEmitter {
                 });
             }
             // The request's row opens on the first of these; see `open`.
-            NetEvent::Accepted { url, .. } | NetEvent::Started { url } => self.open(&url),
+            NetEvent::Accepted { url, joined } => {
+                self.open(&url);
+                if let Some(leader) = joined {
+                    // Sonar's id is the engine's for every request the engine made, in the
+                    // network process too. An id the engine has forgotten (the request ended)
+                    // or never registered (sonar's own revalidations) is not passed on.
+                    let leader = REF_REGISTRY.request_meta(leader).map(|_| leader);
+                    self.emit(ResourceEvent::Joined {
+                        request_id: self.req_id,
+                        reference: self.reference,
+                        leader,
+                    });
+                }
+            }
+            NetEvent::Started { url } => self.open(&url),
             NetEvent::Redirected { from, to, status } => {
                 self.emit(ResourceEvent::Redirected {
                     request_id: self.req_id,
@@ -234,6 +250,15 @@ impl NetObserver for EngineEventEmitter {
                             (name, value)
                         })
                         .collect(),
+                });
+            }
+            NetEvent::ResponseConnection { url, version, peer } => {
+                self.emit(ResourceEvent::ResponseConnection {
+                    request_id: self.req_id,
+                    reference: self.reference,
+                    url: report_url(&url).to_string(),
+                    version: HttpVersion::from_net(version),
+                    peer: ConnectionPeer::from_net(peer),
                 });
             }
             NetEvent::Progress {
@@ -447,6 +472,16 @@ mod tests {
         assert!(matches!(classify(&err), LoadError::Transfer { .. }));
     }
 
+    /// A body over its cap fails the transfer, as a broken body does, with sonar's text.
+    #[test]
+    fn a_body_over_its_cap_is_a_transfer_failure() {
+        let err = anyhow::Error::from(NetError::BodyTooLarge { max: 1024 });
+        match classify(&err) {
+            LoadError::Transfer { message } => assert_eq!(message, "body exceeded maximum size of 1024 bytes"),
+            other => panic!("expected a transfer failure, got {other:?}"),
+        }
+    }
+
     /// Build an emitter wired to a channel the test can read back.
     fn emitter() -> (EngineEventEmitter, tokio::sync::broadcast::Receiver<ResourceUpdate>) {
         let (resource_tx, rx) = tokio::sync::broadcast::channel(16);
@@ -531,6 +566,8 @@ mod tests {
             .into_iter()
             .map(|ev| match ev {
                 ResourceEvent::Started { .. } => "started",
+                ResourceEvent::Joined { .. } => "joined",
+                ResourceEvent::Cancelled { .. } => "cancelled",
                 ResourceEvent::Failed { .. } => "failed",
                 ResourceEvent::Finished { .. } => "finished",
                 ResourceEvent::Retrying { .. } => "retrying",
@@ -547,7 +584,7 @@ mod tests {
         let target = url("https://does-not-resolve.test/");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         for attempt in 1..=2 {
             emitter.on_event(NetEvent::Started { url: target.clone() });
@@ -574,7 +611,7 @@ mod tests {
         let target = url("http://insecure.test/a.css");
         emitter.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: false,
+            joined: None,
         });
         emitter.on_event(NetEvent::Blocked {
             url: target.clone(),
@@ -610,14 +647,14 @@ mod tests {
         let (joined, mut rx) = emitter();
         joined.on_event(NetEvent::Accepted {
             url: target.clone(),
-            joined: true,
+            joined: Some(RequestId::new()),
         });
         joined.on_event(NetEvent::Finished {
             url: target.clone(),
             received_bytes: 1,
             elapsed: std::time::Duration::ZERO,
         });
-        assert_eq!(names(&mut rx), ["started", "finished"]);
+        assert_eq!(names(&mut rx), ["started", "joined", "finished"]);
 
         let (loaded, mut rx) = emitter();
         loaded.on_event(NetEvent::Started { url: target.clone() });
@@ -627,6 +664,102 @@ mod tests {
             elapsed: std::time::Duration::ZERO,
         });
         assert_eq!(names(&mut rx), ["started", "finished"]);
+    }
+
+    /// A request that joined another's fetch says so on its own row, after its `Started` and
+    /// under its own id: it is the only thing that tells it apart from a request that went out
+    /// and reported nothing. It names the request whose fetch it joined.
+    #[test]
+    fn a_joined_request_says_it_joined() {
+        let leader = RequestId::new();
+        REF_REGISTRY.register_request(leader, ResourceKind::Stylesheet, Initiator::Parser);
+        let (emitter, mut rx) = emitter();
+        emitter.on_event(NetEvent::Accepted {
+            url: url("https://example.test/a.css"),
+            joined: Some(leader),
+        });
+        REF_REGISTRY.forget_request(leader);
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let ResourceEvent::Joined {
+            request_id,
+            reference,
+            leader: named,
+        } = events[1]
+        else {
+            panic!("expected Joined after Started, got {events:?}");
+        };
+        assert_eq!(request_id, emitter.req_id);
+        assert_eq!(reference, RequestReference::Document(1));
+        assert_eq!(named, Some(leader));
+    }
+
+    /// The request whose fetch was joined may be no engine request in flight: cancelled while
+    /// the fetch went on, or one the network stack made itself. The joined request names none
+    /// rather than an id no row has.
+    #[test]
+    fn a_joined_request_names_no_request_the_engine_does_not_have() {
+        let ended = RequestId::new();
+        REF_REGISTRY.register_request(ended, ResourceKind::Stylesheet, Initiator::Parser);
+        REF_REGISTRY.forget_request(ended);
+        for leader in [ended, RequestId::new()] {
+            let (emitter, mut rx) = emitter();
+            emitter.on_event(NetEvent::Accepted {
+                url: url("https://example.test/a.css"),
+                joined: Some(leader),
+            });
+            let events = drain(&mut rx);
+            assert!(
+                matches!(
+                    events[..],
+                    [
+                        ResourceEvent::Started { .. },
+                        ResourceEvent::Joined { leader: None, .. }
+                    ]
+                ),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// A joined request that fails or is cancelled still said it joined: the end is the
+    /// fetch's, or the request's own, and comes after.
+    #[test]
+    fn a_joined_request_that_does_not_finish_still_joined() {
+        let target = url("https://example.test/a.css");
+        let (failed, mut rx) = emitter();
+        failed.on_event(NetEvent::Accepted {
+            url: target.clone(),
+            joined: Some(RequestId::new()),
+        });
+        failed.on_event(NetEvent::Failed {
+            url: target.clone(),
+            error: anyhow::anyhow!("connection reset"),
+        });
+        assert_eq!(names(&mut rx), ["started", "joined", "failed"]);
+
+        let (cancelled, mut rx) = emitter();
+        cancelled.on_event(NetEvent::Accepted {
+            url: target.clone(),
+            joined: Some(RequestId::new()),
+        });
+        cancelled.on_event(NetEvent::Cancelled {
+            url: target,
+            reason: "caller went away",
+        });
+        assert_eq!(names(&mut rx), ["started", "joined", "cancelled"]);
+    }
+
+    /// A background revalidation that joined a fetch says so too: its row is its own.
+    #[test]
+    fn a_joined_background_revalidation_says_it_joined() {
+        let (emitter, mut rx) = emitter();
+        let emitter = emitter.in_background();
+        emitter.on_event(NetEvent::Accepted {
+            url: url("https://example.test/a.css"),
+            joined: Some(RequestId::new()),
+        });
+        assert_eq!(names(&mut rx), ["started", "joined"]);
     }
 
     /// Every event the receiver saw, in order.
@@ -928,5 +1061,109 @@ mod tests {
             classify(&anyhow::anyhow!("something went wrong")),
             LoadError::Other { .. }
         ));
+    }
+
+    /// The version and the other end of a response reach the embedder on the request's row,
+    /// in the engine's own types.
+    #[test]
+    fn a_response_connection_is_reported_with_its_version_and_peer() {
+        use gosub_sonar::net::types::ConnectionPeer as P;
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let cases = [
+            (
+                http::Version::HTTP_11,
+                P::Origin(addr),
+                HttpVersion::Http11,
+                ConnectionPeer::Origin(addr),
+            ),
+            (
+                http::Version::HTTP_2,
+                P::Proxy(addr),
+                HttpVersion::Http2,
+                ConnectionPeer::Proxy(addr),
+            ),
+            (
+                http::Version::HTTP_10,
+                P::Unknown,
+                HttpVersion::Http10,
+                ConnectionPeer::Unknown,
+            ),
+        ];
+        for (net_version, net_peer, engine_version, engine_peer) in cases {
+            let (ev, id) = forward(NetEvent::ResponseConnection {
+                url: url("https://example.test/a.css"),
+                version: net_version,
+                peer: net_peer,
+            });
+            let ResourceEvent::ResponseConnection {
+                request_id,
+                reference,
+                url,
+                version,
+                peer,
+            } = ev
+            else {
+                panic!("expected ResponseConnection, got {ev:?}");
+            };
+            assert_eq!(request_id, id);
+            assert_eq!(reference, RequestReference::Document(1));
+            assert_eq!(url, "https://example.test/a.css");
+            assert_eq!(version, engine_version);
+            assert_eq!(peer, engine_peer);
+        }
+    }
+
+    /// Its URL is reported like every other: without credentials.
+    ///
+    /// Relies on the sensitive switch being at its default (off), and does not flip it.
+    #[test]
+    fn a_response_connection_url_carries_no_credentials() {
+        let (ev, _) = forward(NetEvent::ResponseConnection {
+            url: url("https://alice:hunter2@example.test/"),
+            version: http::Version::HTTP_2,
+            peer: gosub_sonar::net::types::ConnectionPeer::Unknown,
+        });
+        let ResourceEvent::ResponseConnection { url, .. } = ev else {
+            panic!("expected ResponseConnection, got {ev:?}");
+        };
+        assert_eq!(url, "https://example.test/");
+    }
+
+    /// Each leg of a redirect chain reports its own connection, after its own headers; a
+    /// background revalidation reports on its own row like its headers do.
+    #[test]
+    fn each_response_reports_its_connection_after_its_headers() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let (emitter, mut rx) = emitter();
+        let emitter = emitter.in_background();
+        for (leg, status) in [("http://example.test/", 301), ("https://example.test/", 200)] {
+            emitter.on_event(NetEvent::ResponseHeaders {
+                url: url(leg),
+                status,
+                headers: http::HeaderMap::new(),
+            });
+            emitter.on_event(NetEvent::ResponseConnection {
+                url: url(leg),
+                version: http::Version::HTTP_11,
+                peer: gosub_sonar::net::types::ConnectionPeer::Origin(addr),
+            });
+        }
+        let seen: Vec<String> = drain(&mut rx)
+            .into_iter()
+            .map(|ev| match ev {
+                ResourceEvent::Headers { url, .. } => format!("headers {url}"),
+                ResourceEvent::ResponseConnection { url, .. } => format!("connection {url}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "headers http://example.test/",
+                "connection http://example.test/",
+                "headers https://example.test/",
+                "connection https://example.test/",
+            ]
+        );
     }
 }

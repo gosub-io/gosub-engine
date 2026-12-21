@@ -231,6 +231,7 @@ impl std::error::Error for LoadError {}
 impl LoadError {
     /// The same error with `f` applied to its message. `Blocked` and `ProxyAuthRequired`
     /// carry none, and `ClientCertificate` keeps the server's own, which is shown as it is.
+    #[cfg(feature = "process-isolation")]
     pub(crate) fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
         use LoadError::*;
         match self {
@@ -316,6 +317,8 @@ impl From<&NetError> for LoadError {
             NetError::Read(err) => LoadError::Transfer {
                 message: format!("{err:#}"),
             },
+            // A body cut off at its cap did not arrive whole, like a `Read`.
+            NetError::BodyTooLarge { .. } => LoadError::Transfer { message: e.to_string() },
             NetError::Other(err) => match crate::net::protocols::identities::IdentityAsked::of(e) {
                 Some(asked) => LoadError::ClientCertificate {
                     url: asked.url.to_string(),
