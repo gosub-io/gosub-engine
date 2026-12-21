@@ -130,7 +130,7 @@ fn html(body: &str) -> String {
 }
 
 /// What the engine told, as far as these tests care.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Told {
     Asked(String, DnsFallbackReason),
     Started(TabId, String),
@@ -388,7 +388,9 @@ async fn a_gemini_navigation_is_started_again() {
 }
 
 /// An embedder that answers from its event handler, before the lookup that asked is back:
-/// the navigation still starts again. Over gemini, which sonar does not retry on its own.
+/// the navigation ends on the system resolver, by that lookup or by a second start. Over
+/// gemini, which sonar does not retry on its own. Which of the two it is depends on timing;
+/// the second start alone is tested in `net::dns_fallback`.
 #[cfg(feature = "gemini")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_at_once_starts_the_navigation_again() {
@@ -411,16 +413,20 @@ async fn an_answer_at_once_starts_the_navigation_again() {
     let tab = zone.tab_builder().create().await.expect("tab");
     tab.navigate("gemini://g.test/").await.unwrap();
     let got = told_until(&mut events, |told| told.contains(&Told::Failed(tab.tab_id, false))).await;
-    assert_eq!(
-        got,
-        [
-            Told::Started(tab.tab_id, "gemini://g.test/".into()),
-            Told::Asked("g.test".into(), DnsFallbackReason::Unreachable),
-            Told::Failed(tab.tab_id, true),
-            Told::Started(tab.tab_id, "gemini://g.test/".into()),
-            Told::Failed(tab.tab_id, false)
-        ]
-    );
+    let started = Told::Started(tab.tab_id, "gemini://g.test/".into());
+    let asked = Told::Asked("g.test".into(), DnsFallbackReason::Unreachable);
+    // The answer can be taken before the lookup that asked looks at it again: then that lookup
+    // goes to the system resolver at once. Else the navigation fails waiting and starts again.
+    // Either way it ends on the system resolver's answer, not on the wait.
+    let at_once = [started.clone(), asked.clone(), Told::Failed(tab.tab_id, false)];
+    let again = [
+        started.clone(),
+        asked,
+        Told::Failed(tab.tab_id, true),
+        started,
+        Told::Failed(tab.tab_id, false),
+    ];
+    assert!(got == at_once || got == again, "{got:?}");
 
     answerer.abort();
     task.abort();
