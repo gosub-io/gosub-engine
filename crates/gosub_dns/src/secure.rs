@@ -719,13 +719,19 @@ impl Inner {
                 return Err(error);
             }
         };
-        match reply {
-            Some(reply) => {
-                question.put(reply);
-                Err(ResolveError::FallbackPending)
+        if let Some(reply) = reply {
+            question.put(reply);
+            // The asker may have answered before `put` returned, or refused at once.
+            let consent = self.consent.lock();
+            let host = name.as_str().to_string();
+            if consent.denied.contains(&reason) && !consent.names.contains(&(host.clone(), reason)) {
+                return Err(error);
             }
-            None => self.fallback.resolve(name, purpose).await,
+            if !consent.every_name.contains(&reason) && !consent.names.contains(&(host, reason)) {
+                return Err(ResolveError::FallbackPending);
+            }
         }
+        self.fallback.resolve(name, purpose).await
     }
 }
 
@@ -2141,6 +2147,8 @@ mod tests {
     struct Asker {
         asked: Mutex<Vec<FallbackQuestion>>,
         answers: Mutex<Vec<FallbackReply>>,
+        /// Answers each question before `ask` returns.
+        at_once: Mutex<Option<FallbackAnswer>>,
     }
 
     impl Asker {
@@ -2163,7 +2171,11 @@ mod tests {
     impl AskFallback for Asker {
         fn ask(&self, question: FallbackQuestion, reply: FallbackReply) {
             self.asked.lock().push(question);
-            self.answers.lock().push(reply);
+            let at_once = *self.at_once.lock();
+            match at_once {
+                Some(answer) => reply.answer(answer),
+                None => self.answers.lock().push(reply),
+            }
         }
     }
 
@@ -2640,6 +2652,36 @@ mod tests {
         assert_eq!(failed, Err(ResolveError::Timeout));
         assert!(asker.asked().is_empty());
         assert!(fallback.asked().is_empty());
+    }
+
+    /// A question answered before `ask` returns: a no fails the lookup as `off` does, an
+    /// allow lets the system resolver answer it. Neither waits for an answer that came.
+    #[tokio::test]
+    async fn an_answer_given_at_once_is_the_lookups_answer() {
+        for answer in [
+            FallbackAnswer::Deny,
+            FallbackAnswer::UntilRecovered,
+            FallbackAnswer::ThisName,
+        ] {
+            let (_closed, port) = closed_port();
+            let (ca, _) = certificates(&["dns.test"], false);
+            let (dns, fallback, asker) = asking(
+                &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+                false,
+                PROBE_EVERY,
+                false,
+            );
+            *asker.at_once.lock() = Some(answer);
+            let got = lookup(&dns, "a.test", Purpose::Page).await;
+            match answer {
+                FallbackAnswer::Deny => {
+                    assert!(matches!(got, Err(ResolveError::Upstream(_))), "{got:?}");
+                    assert!(fallback.asked().is_empty());
+                }
+                _ => assert_eq!(got.map(|a| a.source), Ok(Source::System), "{answer:?}"),
+            }
+            assert_eq!(asker.asked().len(), 1, "{answer:?}");
+        }
     }
 
     /// A lookup that finds the outage known, while the server answered since the lookup
