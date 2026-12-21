@@ -768,6 +768,7 @@ async fn a_failed_form_submission_is_not_sent_again() {
     let page =
         "data:text/html,<title>F</title><form method=post action='http://p.test/'><input name=q autofocus></form>";
     let tab = drawn(&mut zone, &mut events, page).await;
+    let sent = Told::Started(tab.tab_id, "http://p.test/".into());
     let mut got = Vec::new();
     for _ in 0..20 {
         tab.send(TabCommand::TextInput { text: "x".into() }).await.unwrap();
@@ -778,18 +779,18 @@ async fn a_failed_form_submission_is_not_sent_again() {
         };
         tab.send(enter).await.unwrap();
         got = told_within(&mut events, Duration::from_millis(500)).await;
-        if got
-            .iter()
-            .any(|t| matches!(t, Told::Failed(id, _) if *id == tab.tab_id))
-        {
+        if got.contains(&sent) {
             break;
         }
     }
-    assert!(
-        got.contains(&Told::Started(tab.tab_id, "http://p.test/".into())),
-        "{got:?}"
-    );
-    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+    // Once sent, no more Enter: the lookup may take longer than the wait above, and a second
+    // submission would cancel this one.
+    let waiting = Told::Failed(tab.tab_id, true);
+    if !got.contains(&waiting) {
+        got.extend(told_until(&mut events, |told| told.contains(&waiting)).await);
+    }
+    assert!(got.contains(&sent), "{got:?}");
+    assert!(got.contains(&waiting), "{got:?}");
 
     answer(&engine, DnsFallbackAnswer::UntilRecovered);
     assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
