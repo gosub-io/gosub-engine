@@ -212,6 +212,13 @@ impl NodeImpl {
         None
     }
 
+    pub fn get_shadow_root_data_mut(&mut self) -> Option<&mut ShadowRootData> {
+        if let NodeDataTypeInternal::ShadowRoot(data) = &mut self.data {
+            return Some(data);
+        }
+        None
+    }
+
     pub fn is_element_node(&self) -> bool {
         self.type_of() == NodeType::ElementNode
     }

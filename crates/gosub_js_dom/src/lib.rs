@@ -33,6 +33,7 @@ mod realm;
 mod report;
 mod script;
 mod selection;
+mod shadow;
 mod style;
 mod token_list;
 mod tree;
@@ -68,6 +69,7 @@ pub use realm::{
 pub use report::{report_uncaught, ErrorEvent, ErrorEventData, PromiseRejectionEvent, PromiseRejectionEventData};
 pub use script::{run_loaded_script, set_script_loader, Loader};
 pub use selection::Selection;
+pub use shadow::ShadowRoot;
 pub use style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 pub use token_list::{DOMTokenList, DOMTokenListData};
 pub use tree::DomTree;
@@ -158,6 +160,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, HTMLScriptElement>(s, global)?;
     interface::<R, Document>(s, global)?;
     interface::<R, DocumentFragment>(s, global)?;
+    interface::<R, ShadowRoot>(s, global)?;
     interface::<R, NodeList>(s, global)?;
     interface::<R, HTMLCollection>(s, global)?;
     interface::<R, DOMTokenList>(s, global)?;

@@ -20,8 +20,8 @@ pub enum NodeType {
     DocumentFragmentNode,
 }
 
-/// Encapsulation mode of a shadow root. Stored but not enforced: `Closed` differs from `Open`
-/// only in what script may reach, and there is no scripting yet.
+/// Encapsulation mode of a shadow root. `Closed` differs from `Open` only in what script may
+/// reach: `element.shadowRoot` is null for it.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum ShadowRootMode {
     Open,
@@ -52,7 +52,7 @@ impl ShadowRootMode {
 }
 
 /// How slottables are assigned to slots. Declarative shadow roots are always `Named`; `Manual`
-/// is only reachable through `attachShadow()`, which does not exist yet.
+/// is only reachable through `attachShadow()`, which does not read `slotAssignment` yet.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum SlotAssignmentMode {
     Named,

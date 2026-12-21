@@ -69,6 +69,12 @@ pub trait DomTree {
     fn fragment_host(&self, id: NodeId) -> Option<NodeId>;
     /// The flags shadow root `id` was attached with.
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;
+    /// Whether shadow root `id` came from markup and no script took it over yet.
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool;
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool);
+    /// A new shadow root for `host`; `None` when `host` cannot have one: not an HTML element,
+    /// not a valid shadow host name, or a host already.
+    fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit) -> Option<NodeId>;
     /// Deletes `root` and every node below it from the document, shadow trees and template
     /// contents included, unless the host holds one of them ([`DocumentImpl::pin`]): then it
     /// deletes nothing and returns false. `root` is the root of a detached tree no script reaches any more.
@@ -443,6 +449,18 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit> {
         Document::shadow_root_init(self, id)
+    }
+
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool {
+        Document::is_declarative_shadow_root(self, id)
+    }
+
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool) {
+        Document::set_declarative_shadow_root(self, id, declarative);
+    }
+
+    fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit) -> Option<NodeId> {
+        Document::attach_shadow_root(self, host, init, Location::default())
     }
 
     fn free_tree(&mut self, root: NodeId) -> bool {

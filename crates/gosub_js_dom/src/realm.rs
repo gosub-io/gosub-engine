@@ -36,6 +36,7 @@ use crate::html_element::{
 use crate::image::HTMLImageElement;
 use crate::lend::DocSource;
 use crate::node::{Comment, DocumentType, Node, NodeData, Text};
+use crate::shadow::ShadowRoot;
 use crate::style::{CSSStyleDeclaration, CSSStyleDeclarationData};
 use crate::token_list::{DOMTokenList, DOMTokenListData};
 use crate::tree::DomTree;
@@ -486,8 +487,8 @@ pub(crate) fn wrap<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult
             Some(Html::Other) => s.new_instance::<HTMLElement>(data),
             None => s.new_instance::<Element>(data),
         },
-        // a ShadowRoot is a DocumentFragment; the ShadowRoot interface is not bound yet
-        NodeType::ShadowRootNode | NodeType::DocumentFragmentNode => s.new_instance::<DocumentFragment>(data),
+        NodeType::ShadowRootNode => s.new_instance::<ShadowRoot>(data),
+        NodeType::DocumentFragmentNode => s.new_instance::<DocumentFragment>(data),
     }?;
     // the nearest wrapped ancestor knows the root, so a first wrap does not walk to it
     let root = {
