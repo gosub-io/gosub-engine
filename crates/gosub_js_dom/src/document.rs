@@ -2,6 +2,7 @@
 
 use gosub_html5::document::mutation::MutationError;
 use gosub_html5::document::query::Collection;
+use gosub_interface::node::NodeType;
 use gosub_interface::script::DocumentReadiness;
 use gosub_js::{DomString, JsResult, Runtime, Scope};
 use gosub_js_api::dom_exception::{self, ErrorName};
@@ -11,12 +12,14 @@ use gosub_js_macros::interface;
 use gosub_shared::node::NodeId;
 
 use crate::child_node;
+use crate::event::{CustomEvent, Event, MouseEvent};
 use crate::html_collection::HTMLCollectionData;
 use crate::node::{Node, NodeData};
 use crate::node_list::{NodeList, NodeListData};
 use crate::parent_node;
 use crate::realm::{self, change, held, node_of, read, settle, wrap, wrap_opt, write};
 use crate::tree::DomTree;
+use crate::ui_event::{FocusEvent, HashChangeEvent, KeyboardEvent};
 
 pub struct Document;
 
@@ -100,6 +103,87 @@ impl Document {
         #[optional] filter: Option<R::Value<'s>>,
     ) -> JsResult<R::Object<'s>> {
         crate::tree_walker::create::<R>(s, root, what_to_show, filter)
+    }
+
+    /// DOM 4.5: takes `node` out of its parent and makes this document the node document of it
+    /// and its descendants. A template's contents stay with their template.
+    #[operation]
+    fn adopt_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        node: R::Object<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        let id = node_of::<R>(s, node, "Document.adoptNode: the node")?;
+        held::<R>(s, this.id())?;
+        held::<R>(s, id)?;
+        let (node_type, host) = read::<R, _>(s, |doc| (doc.node_type(id), doc.fragment_host(id)))?;
+        match node_type {
+            NodeType::DocumentNode => {
+                let message = "Document.adoptNode: a document cannot be adopted";
+                return Err(dom_exception::throw::<R>(s, ErrorName::NotSupportedError, message));
+            }
+            NodeType::ShadowRootNode => {
+                let message = "Document.adoptNode: a shadow root cannot be adopted";
+                return Err(dom_exception::throw::<R>(s, ErrorName::HierarchyRequestError, message));
+            }
+            NodeType::DocumentFragmentNode if host.is_some() => return Ok(node),
+            _ => {}
+        }
+        crate::node::remove_node::<R>(s, id)?;
+        write::<R, _>(s, |doc| doc.adopt(id, this.id()))?;
+        Ok(node)
+    }
+
+    /// DOM 4.5: a copy of `node` whose node document is this one, with its descendants when
+    /// `subtree`.
+    #[operation]
+    fn import_node<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        node: R::Object<'s>,
+        #[optional(default = false)] subtree: bool,
+    ) -> JsResult<R::Object<'s>> {
+        let id = node_of::<R>(s, node, "Document.importNode: the node")?;
+        held::<R>(s, this.id())?;
+        held::<R>(s, id)?;
+        let node_type = read::<R, _>(s, |doc| doc.node_type(id))?;
+        if matches!(node_type, NodeType::DocumentNode | NodeType::ShadowRootNode) {
+            let message = "Document.importNode: a document or a shadow root cannot be imported";
+            return Err(dom_exception::throw::<R>(s, ErrorName::NotSupportedError, message));
+        }
+        let copy = crate::node::copy_node::<R>(s, id, subtree, Some(this.id()))?;
+        wrap::<R>(s, copy)
+    }
+
+    /// DOM 4.5: an event of the interface `interface` names, ASCII case-insensitive, of type
+    /// `""`. `UIEvent` and `UIEvents` give an `Event`, as there is no `UIEvent` yet. A name
+    /// the table does not have, or whose interface the realm lacks, is a `NotSupportedError`.
+    #[operation]
+    fn create_event<'s, R: Runtime>(
+        _this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        interface: DomString,
+    ) -> JsResult<R::Object<'s>> {
+        let name = interface.to_string_lossy();
+        let named = |names: &[&str]| names.iter().any(|wanted| name.eq_ignore_ascii_case(wanted));
+        let constructor = if named(&["event", "events", "htmlevents", "svgevents", "uievent", "uievents"]) {
+            s.constructor::<Event>()?
+        } else if named(&["customevent"]) {
+            s.constructor::<CustomEvent>()?
+        } else if named(&["focusevent"]) {
+            s.constructor::<FocusEvent>()?
+        } else if named(&["hashchangeevent"]) {
+            s.constructor::<HashChangeEvent>()?
+        } else if named(&["keyboardevent"]) {
+            s.constructor::<KeyboardEvent>()?
+        } else if named(&["mouseevent", "mouseevents"]) {
+            s.constructor::<MouseEvent>()?
+        } else {
+            let message = format!("Document.createEvent: '{name}' is not an event interface");
+            return Err(dom_exception::throw::<R>(s, ErrorName::NotSupportedError, &message));
+        };
+        let kind = s.string("")?;
+        s.construct(constructor, &[kind.into()])
     }
 
     #[attribute(readonly)]

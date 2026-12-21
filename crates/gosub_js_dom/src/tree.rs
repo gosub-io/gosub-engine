@@ -131,6 +131,10 @@ pub trait DomTree {
     fn note_write(&mut self) {}
     /// A copy of `id`, not in the tree: with its descendants when `subtree`.
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
+    /// Makes `document` the node document of `id`, which has no parent, and of its
+    /// descendants (DOM 4.5, "adopt"). Does nothing for a document, a shadow root or a
+    /// template's contents.
+    fn adopt(&mut self, id: NodeId, document: NodeId);
     /// Replaces a text node's or a comment's data.
     fn set_character_data(&mut self, id: NodeId, data: DomString);
     /// Marks element `id` as a custom element whose constructor ran, for `:defined`.
@@ -558,6 +562,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         } else {
             self.duplicate_node(id)
         }
+    }
+
+    fn adopt(&mut self, id: NodeId, document: NodeId) {
+        Document::adopt(self, id, document);
     }
 
     fn set_character_data(&mut self, id: NodeId, data: DomString) {

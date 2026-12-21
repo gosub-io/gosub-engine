@@ -1,5 +1,5 @@
-//! The requests a page's scripts make: `fetch` with `Headers` and `Response` (Fetch Standard
-//! 5) and `XMLHttpRequest` (XHR Standard), the parts pages use.
+//! The requests a page's scripts make: `fetch` with `Headers`, `Request` and `Response` (Fetch
+//! Standard 5) and `XMLHttpRequest` (XHR Standard), the parts pages use.
 //!
 //! The realm does not fetch. Each request goes to the host through [`Sender`], which answers
 //! with an id; the host makes the request off the script thread and hands the reply to
@@ -7,9 +7,10 @@
 //! the host refuses at once gets id 0; the realm keeps it, and fails it when [`deliver`] is
 //! called with id 0.
 //!
-//! Not done: `Request`, `AbortController`, a body other than a string or `URLSearchParams`,
-//! `arrayBuffer()`/`blob()`, a synchronous `XMLHttpRequest`, the response's charset (bodies
-//! are read as UTF-8), upload and progress events past the last one.
+//! Not done: `AbortController` (a `Request`'s `signal` is what it was given), a body other than
+//! a string or `URLSearchParams`, a body as bytes (`arrayBuffer()`/`blob()`: the realm gets the
+//! decoded text only), a synchronous `XMLHttpRequest`, the response's charset (bodies are read
+//! as UTF-8), upload and progress events past the last one.
 
 use gosub_js::{ErrorKind, JsResult, Root, Runtime, Scope, ScriptOrigin};
 use gosub_js_macros::{namespace, Trace};
@@ -67,8 +68,8 @@ impl Net {
     }
 }
 
-/// `Headers`, `Response`, `fetch` and `XMLHttpRequest`, over `net.send`. Evaluates to the
-/// function the host calls with each reply.
+/// `Headers`, `Request`, `Response`, `fetch` and `XMLHttpRequest`, over `net.send`. Evaluates
+/// to the function the host calls with each reply.
 const NET: &str = r#"(function (net) {
     'use strict';
     const waiting = new Map();
@@ -129,6 +130,14 @@ const NET: &str = r#"(function (net) {
     }
     function rethrow(error) {
         setTimeout(function () { throw error; }, 0);
+    }
+    // the body of a Request or Response as text, once (Fetch 5.3, "consume body")
+    function consume(state, kind, what) {
+        if (state.used) {
+            return Promise.reject(new TypeError("Failed to execute '" + what + "' on '" + kind + "': body stream already read"));
+        }
+        state.used = true;
+        return Promise.resolve(state.body === null ? '' : state.body);
     }
 
     class Headers {
@@ -225,21 +234,93 @@ const NET: &str = r#"(function (net) {
         get type() { return this[STATE].url === '' ? 'default' : 'basic'; }
         get bodyUsed() { return this[STATE].used; }
         text() {
-            const state = this[STATE];
-            if (state.used) {
-                return Promise.reject(new TypeError("Failed to execute 'text' on 'Response': body stream already read"));
-            }
-            state.used = true;
-            return Promise.resolve(state.body === null ? '' : state.body);
+            return consume(this[STATE], 'Response', 'text');
         }
         json() {
-            return this.text().then(JSON.parse);
+            return consume(this[STATE], 'Response', 'json').then(JSON.parse);
         }
         clone() {
             if (this[STATE].used) {
                 throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
             }
             const copy = Object.create(Response.prototype);
+            copy[STATE] = Object.assign({}, this[STATE], { headers: new Headers(this[STATE].headers) });
+            return copy;
+        }
+    }
+
+    // Fetch 5.4: what `fetch` reads of it is the URL, method, headers and body; the rest is
+    // kept as given
+    class Request {
+        constructor(input, init) {
+            init = init || {};
+            const from = input instanceof Request ? input[STATE] : null;
+            // a null body in init keeps the input's (Fetch 5.4, the constructor)
+            const replaced = init.body !== undefined && init.body !== null;
+            const inherited = from !== null && from.body !== null && !replaced;
+            if (inherited && from.used) {
+                throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+            }
+            const url = from === null ? new URL(String(input), base()).href : from.url;
+            const verb = init.method !== undefined ? method(init.method) : (from === null ? 'GET' : from.method);
+            if ((verb === 'GET' || verb === 'HEAD') && (replaced || inherited)) {
+                throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+            }
+            const headers = new Headers(init.headers !== undefined ? init.headers : (from === null ? undefined : from.headers));
+            let content = from === null ? null : from.body;
+            if (replaced) {
+                const sent = body(init.body);
+                content = sent[0];
+                if (sent[1] !== null && !headers.has('content-type')) { headers.set('content-type', sent[1]); }
+            }
+            // the body moves to the new request
+            if (inherited) { from.used = true; }
+            const given = function (name, otherwise) {
+                if (init[name] !== undefined) { return init[name]; }
+                return from === null ? otherwise : from[name];
+            };
+            this[STATE] = {
+                url: url,
+                method: verb,
+                headers: headers,
+                body: content,
+                used: false,
+                mode: String(given('mode', 'cors')),
+                credentials: String(given('credentials', 'same-origin')),
+                cache: String(given('cache', 'default')),
+                redirect: String(given('redirect', 'follow')),
+                referrer: String(given('referrer', 'about:client')),
+                referrerPolicy: String(given('referrerPolicy', '')),
+                integrity: String(given('integrity', '')),
+                keepalive: Boolean(given('keepalive', false)),
+                signal: given('signal', null)
+            };
+        }
+        get url() { return this[STATE].url; }
+        get method() { return this[STATE].method; }
+        get headers() { return this[STATE].headers; }
+        get mode() { return this[STATE].mode; }
+        get credentials() { return this[STATE].credentials; }
+        get cache() { return this[STATE].cache; }
+        get redirect() { return this[STATE].redirect; }
+        get referrer() { return this[STATE].referrer; }
+        get referrerPolicy() { return this[STATE].referrerPolicy; }
+        get integrity() { return this[STATE].integrity; }
+        get keepalive() { return this[STATE].keepalive; }
+        get signal() { return this[STATE].signal; }
+        get destination() { return ''; }
+        get bodyUsed() { return this[STATE].used; }
+        text() {
+            return consume(this[STATE], 'Request', 'text');
+        }
+        json() {
+            return consume(this[STATE], 'Request', 'json').then(JSON.parse);
+        }
+        clone() {
+            if (this[STATE].used) {
+                throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+            }
+            const copy = Object.create(Request.prototype);
             copy[STATE] = Object.assign({}, this[STATE], { headers: new Headers(this[STATE].headers) });
             return copy;
         }
@@ -278,13 +359,28 @@ const NET: &str = r#"(function (net) {
             let url = input;
             let name = 'GET';
             let headers = init.headers;
-            if (input !== null && typeof input === 'object' && !(input instanceof URL) && 'url' in input) {
+            let content = init.body;
+            let source = null;
+            if (input instanceof Request) {
+                const state = input[STATE];
+                url = state.url;
+                name = state.method;
+                if (headers === undefined) { headers = state.headers; }
+                if ((content === undefined || content === null) && state.body !== null) {
+                    if (state.used) {
+                        throw new TypeError("Failed to execute 'fetch': Cannot construct a Request with a Request object that has already been used.");
+                    }
+                    content = state.body;
+                    source = state;
+                }
+            } else if (input !== null && typeof input === 'object' && !(input instanceof URL) && 'url' in input) {
                 url = input.url;
                 name = input.method || name;
                 if (headers === undefined) { headers = input.headers; }
             }
             if (init.method !== undefined) { name = init.method; }
-            const made = request(name, String(url), new Headers(headers), init.body);
+            const made = request(name, String(url), new Headers(headers), content);
+            if (source !== null) { source.used = true; }
             sent(net.send(made[0], made[1], made[2], made[3]), function (reply) {
                 if (reply === null) {
                     reject(new TypeError('Failed to fetch'));
@@ -479,7 +575,7 @@ const NET: &str = r#"(function (net) {
             Object.defineProperty(XMLHttpRequest.prototype, constant[0], { value: constant[1], enumerable: true });
         });
 
-    [['Headers', Headers], ['Response', Response], ['fetch', fetch], ['XMLHttpRequest', XMLHttpRequest]]
+    [['Headers', Headers], ['Request', Request], ['Response', Response], ['fetch', fetch], ['XMLHttpRequest', XMLHttpRequest]]
         .forEach(function (made) {
             Object.defineProperty(globalThis, made[0], { value: made[1], writable: true, configurable: true });
         });
@@ -498,8 +594,8 @@ const NET: &str = r#"(function (net) {
     };
 })"#;
 
-/// Puts `Headers`, `Response`, `fetch` and `XMLHttpRequest` on the global, their requests
-/// going to `send`. Gives the function [`deliver`] calls. Once per realm; relative URLs
+/// Puts `Headers`, `Request`, `Response`, `fetch` and `XMLHttpRequest` on the global, their
+/// requests going to `send`. Gives the function [`deliver`] calls. Once per realm; relative URLs
 /// resolve against `location`, so after it is installed.
 pub fn install<'s, R: Runtime>(s: &mut R::Scope<'s>, send: Sender) -> JsResult<Root<R>> {
     let origin = ScriptOrigin {

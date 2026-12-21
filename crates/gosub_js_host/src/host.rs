@@ -14,6 +14,7 @@ use gosub_interface::script::{
 use gosub_js::{
     Caught, Ended, JsResult, Position, ProcessOptions, Realm, RealmOptions, Root, Runtime, Scope, Terminator, ValueKind,
 };
+use gosub_js_api::blob::BlobUrls;
 use gosub_js_dom::Lending;
 use gosub_shared::node::NodeId;
 
@@ -444,6 +445,8 @@ pub struct JsHost<R: Runtime> {
     settle_import: Root<R>,
     /// [`ScriptLimits::single_threaded`]: the module graph is fetched on this thread.
     single_threaded: bool,
+    /// The document's blob URLs, which every fetch of the host looks in first.
+    blobs: BlobUrls,
 }
 
 /// Whether the realm has its `document`.
@@ -494,6 +497,7 @@ impl<R: Runtime> JsHost<R> {
         })
         .map_err(|e| unavailable(&format!("no realm: {e}")))?;
 
+        let blobs = BlobUrls::default();
         let (stringify, settle_import) = realm.enter(|s| {
             s.try_catch(|s| console::install::<R>(s, sink))
                 .map_err(|e| unavailable(&format!("no console: {}", caught_text::<R>(e))))?;
@@ -506,6 +510,7 @@ impl<R: Runtime> JsHost<R> {
                 gosub_js_api::url::install::<R>(s)?;
                 gosub_js_api::base64::install::<R>(s)?;
                 gosub_js_api::text_encoding::install::<R>(s)?;
+                gosub_js_api::blob::install::<R>(s, blobs.clone())?;
                 gosub_js_api::window::install_message_channel::<R>(s)?;
                 // run by the page's script thread when they are due (`run_timers_with`)
                 gosub_js_api::timers::install_on_clock::<R>(s)?;
@@ -535,6 +540,7 @@ impl<R: Runtime> JsHost<R> {
             modules: Modules::default(),
             settle_import,
             single_threaded: limits.single_threaded,
+            blobs,
         })
     }
 
@@ -983,7 +989,9 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
             }
             None => origin.url.clone(),
         };
-        self.fetch_graph(&key, fetch).then_some(ModuleScript(key))
+        let blobs = self.blobs.clone();
+        let fetch = move |url: &str| blob_text(&blobs, url).unwrap_or_else(|| fetch(url));
+        self.fetch_graph(&key, &fetch).then_some(ModuleScript(key))
     }
 
     fn execute_module_with(
@@ -1153,11 +1161,18 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
         })
     }
 
+    /// A `blob:` URL is read from the document's blob URLs, not handed to `fetch`.
     fn fetch_scripts_with(&mut self, fetch: ScriptFetch) {
+        let blobs = self.blobs.clone();
+        let fetch: ScriptFetch = Arc::new(move |url| blob_text(&blobs, url).unwrap_or_else(|| fetch(url)));
         *self.loads.fetch.lock() = Some(fetch);
     }
 
+    /// A `blob:` URL is read from the document's blob URLs, not handed to `fetch`.
     fn fetch_requests_with(&mut self, fetch: PageFetch) {
+        let blobs = self.blobs.clone();
+        let fetch: PageFetch =
+            Arc::new(move |request| blob_response(&blobs, request).unwrap_or_else(|| fetch(request)));
         *self.loads.requests.lock() = Some(fetch);
     }
 
@@ -1198,6 +1213,41 @@ fn checkpoint<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Result<(), Ended> {
         }
     }
     s.run_jobs()
+}
+
+/// The text of the blob `url` names, as a script or module source: `Some(None)` for a `blob:`
+/// URL that names none, `None` for a URL that is no blob URL.
+fn blob_text(blobs: &BlobUrls, url: &str) -> Option<Option<String>> {
+    if !url.starts_with("blob:") {
+        return None;
+    }
+    Some(
+        blobs
+            .get(url)
+            .map(|blob| String::from_utf8_lossy(&blob.bytes).into_owned()),
+    )
+}
+
+/// The response to a request for a `blob:` URL (Fetch 4.2, "scheme fetch"): the blob with its
+/// type and size, or a network error for a method other than `GET` or a URL that names no
+/// blob. `None` for a URL that is no blob URL.
+fn blob_response(blobs: &BlobUrls, request: &PageRequest) -> Option<Option<PageResponse>> {
+    if !request.url.starts_with("blob:") {
+        return None;
+    }
+    if request.method != "GET" {
+        return Some(None);
+    }
+    Some(blobs.get(&request.url).map(|blob| PageResponse {
+        url: request.url.clone(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: vec![
+            ("content-length".to_owned(), blob.bytes.len().to_string()),
+            ("content-type".to_owned(), blob.kind),
+        ],
+        body: blob.bytes,
+    }))
 }
 
 /// A request of the realm's as the host's fetcher takes it.
@@ -4774,6 +4824,155 @@ pub(crate) mod tests {
             assert_eq!(modules_seen(&mut host, &mut doc), text("shared"));
             let shared = fetched.lock().iter().filter(|url| url.ends_with("/shared.js")).count();
             assert_eq!(shared, 1);
+        }
+
+        #[test]
+        fn a_blob_joins_its_parts_and_slices_them() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const b = new Blob(['h\\u00e9', new Uint8Array([33]).buffer, \
+                       new Uint8Array([0, 63, 0]).subarray(1, 2), new Blob(['!'])], {type: 'Text/Plain'}); \
+                     Promise.all([b.text(), b.slice(-2).arrayBuffer(), b.slice(1, 3, 'X/Y').bytes()]).then(([t, tail, mid]) => { \
+                       done = [b.size, b.type, t, new Uint8Array(tail).join('.'), mid.length, b.slice(1, 3, 'X/Y').type, \
+                               new Blob(['a\\r\\nb'], {endings: 'native'}).size, new Blob().size, \
+                               b.slice(0, Infinity).size, \
+                               Object.prototype.toString.call(b)].join() })"
+                ),
+                text("6,text/plain,h\u{e9}!?!,63.33,2,x/y,3,0,6,[object Blob]")
+            );
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "try { new Blob('abc'); done = 'made' } catch (e) { done = e.name }"
+                ),
+                text("TypeError")
+            );
+        }
+
+        #[test]
+        fn fetch_reads_a_blob_url_until_it_is_revoked() {
+            let (mut host, mut doc, asked) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const u = URL.createObjectURL(new Blob(['{\"a\":1}'], {type: 'application/json'})); \
+                     fetch(u + '#x').then(r => r.json().then(d => { \
+                       const got = [u.startsWith('blob:https://example.org/'), r.status, \
+                                    r.headers.get('content-type'), r.headers.get('content-length'), d.a].join(); \
+                       URL.revokeObjectURL(u); \
+                       return fetch(u).then(() => 'fetched', e => e.name) \
+                         .then(gone => fetch(URL.createObjectURL(new Blob(['x'])), {method: 'POST', body: 'y'}) \
+                           .then(() => 'posted', e => e.name) \
+                           .then(posted => { done = [got, gone, posted].join() })) }))"
+                ),
+                text("true,200,application/json,7,1,TypeError,TypeError")
+            );
+            // a blob URL never reaches the network
+            assert!(asked.lock().iter().all(|request| !request.url.starts_with("blob:")));
+        }
+
+        #[test]
+        fn a_request_is_what_fetch_sends() {
+            let (mut host, mut doc, asked) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const r = new Request('data.json', {method: 'post', headers: {'X-A': '1'}, body: 'b'}); \
+                     const c = r.clone(); \
+                     fetch(r).then(() => fetch(new Request(c, {method: 'PUT'}))).then(() => { \
+                       let get; try { new Request('x', {body: 'a'}) } catch (e) { get = e.name } \
+                       done = [r.url, r.method, r.headers.get('content-type'), r instanceof Request, \
+                               c.mode, get].join() })"
+                ),
+                text("https://example.org/dir/data.json,POST,text/plain;charset=UTF-8,true,cors,TypeError")
+            );
+            // a body is sent once: fetch and a Request made from one take it; a null body in
+            // init keeps the input's
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const once = new Request('data.json', {method: 'POST', body: 'c'}); \
+                     const kept = new Request(new Request('data.json', {method: 'POST', body: 'k'}), {body: null}); \
+                     let get; try { new Request(kept.clone(), {method: 'GET'}) } catch (e) { get = e.name } \
+                     fetch(once).then(() => fetch(once)).then(() => 'again', e => e.name).then(again => \
+                       kept.text().then(t => { done = [once.bodyUsed, again, t, get].join() }))"
+                ),
+                text("true,TypeError,k,TypeError")
+            );
+            let asked = asked.lock().clone();
+            // the second fetch of `once` is refused before it is sent
+            assert_eq!(asked.len(), 3);
+            assert_eq!(asked[2].body.as_deref(), Some(&b"c"[..]));
+            assert_eq!(asked[0].method, "POST");
+            assert_eq!(asked[0].body.as_deref(), Some(&b"b"[..]));
+            assert!(asked[0].headers.contains(&("x-a".to_owned(), "1".to_owned())));
+            assert_eq!(asked[1].method, "PUT");
+            assert_eq!(asked[1].body.as_deref(), Some(&b"b"[..]));
+        }
+
+        /// The es-module-shims pattern: a module made from a string, importing another one.
+        #[test]
+        fn import_runs_a_module_from_a_blob_url() {
+            let (mut host, mut doc, fetched) = module_host();
+            let source = "globalThis.done = ''; \
+                const inner = URL.createObjectURL(new Blob([\"seen.push('inner'); export const n = 2;\"], \
+                  {type: 'text/javascript'})); \
+                const outer = URL.createObjectURL(new Blob([\"import { n } from '\" + inner + \"'; \
+                  export const m = n * 21;\"], {type: 'text/javascript'})); \
+                import(outer).then(ns => done = ns.m + ' ' + seen.join(), e => done = String(e));";
+
+            host.execute_with(source, &page_origin(), to_change(&mut doc)).unwrap();
+            host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+            let done = |host: &mut JsHost<V8>, doc: &mut Doc| host.execute_with("done", &page_origin(), to_change(doc));
+            run_due(&mut host, &mut doc, |host, doc| done(host, doc) != text(""));
+            assert_eq!(done(&mut host, &mut doc), text("42 inner"));
+            assert!(fetched.lock().is_empty(), "{:?}", fetched.lock());
+        }
+
+        #[test]
+        fn an_inserted_script_and_a_module_graph_read_blob_urls() {
+            let (mut host, mut doc, fetched) = module_host();
+
+            host.execute_with(
+                "globalThis.done = ''; const s = document.createElement('script'); \
+                 s.src = URL.createObjectURL(new Blob([\"seen.push('classic')\"])); \
+                 s.onload = () => done = seen.join(); document.head.appendChild(s);",
+                &page_origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let done = |host: &mut JsHost<V8>, doc: &mut Doc| host.execute_with("done", &page_origin(), to_change(doc));
+            run_due(&mut host, &mut doc, |host, doc| done(host, doc) != text(""));
+            assert_eq!(done(&mut host, &mut doc), text("classic"));
+
+            let Ok(ScriptValue::String(url)) = host.execute_with(
+                "URL.createObjectURL(new Blob([\"seen.push('module')\"]))",
+                &page_origin(),
+                to_change(&mut doc),
+            ) else {
+                panic!("no blob URL");
+            };
+            let source = format!("import '{url}'; seen.push('inline');");
+            let ran = run_module(
+                &mut host,
+                &mut doc,
+                &fetched,
+                Some(&source),
+                "https://example.org/m/page",
+            );
+            assert_eq!(ran, Some(Ok(ScriptValue::Undefined)));
+            assert_eq!(modules_seen(&mut host, &mut doc), text("classic,module,inline"));
+            assert!(fetched.lock().is_empty(), "{:?}", fetched.lock());
         }
     }
 }
