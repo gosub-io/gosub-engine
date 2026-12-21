@@ -51,11 +51,12 @@ pub struct SecurityInfo {
     pub subresources: SubresourceSummary,
     /// Subresources the document asked for in cleartext that were blocked or upgraded as
     /// mixed content, in the order they were refused or rewritten. Only the first
-    /// [`MAX_MIXED_CONTENT`]; `subresources` counts all of them.
+    /// [`MAX_MIXED_CONTENT`]; `subresources` counts all of them. One that is already listed is
+    /// not listed or counted again; past the cap a finding is counted for every load.
     ///
     /// Known gap: a load that sonar joins onto the same request already in flight (from
     /// another tab, say) gets none of its `SecurityUpgraded`, so an upgrade is listed only for
-    /// the load that started the fetch (GOS-722). Blocks are listed for every load.
+    /// the load that started the fetch (GOS-722).
     ///
     /// Shared between the states a tab goes through: a change to anything else, or a finding
     /// past the cap, does not copy it.
@@ -454,12 +455,16 @@ fn tally(summary: &mut SubresourceSummary, hosts: &mut HashSet<String>, url: &Ur
     true
 }
 
-/// Count `finding` into `summary` and keep it in `list` while there is room.
+/// Count `finding` into `summary` and keep it in `list` while there is room. A finding already
+/// listed is not counted again: an image is fetched once for layout and once for its script.
 fn add_finding(
     summary: &mut SubresourceSummary,
     list: &mut Arc<Vec<MixedContentFinding>>,
     finding: MixedContentFinding,
 ) {
+    if list.contains(&finding) {
+        return;
+    }
     match finding.outcome {
         MixedContentOutcome::Blocked => summary.mixed_blocked += 1,
         MixedContentOutcome::Upgraded { .. } => summary.mixed_upgraded += 1,
@@ -1383,6 +1388,33 @@ mod tests {
             ),
             (0, 1, 1)
         );
+        SECURITY.remove(tab_id);
+    }
+
+    /// An image fetched twice, for layout and for its script, is upgraded twice and listed
+    /// and counted once.
+    #[test]
+    fn an_image_upgraded_twice_is_listed_once() {
+        let (tab_id, slot, _) = tab(Role::Subresource(None));
+        slot.commit(NavigationId::new(), &url("https://site.test/"));
+        for _ in 0..2 {
+            let image = load(tab_id, IMAGE);
+            image.on_event(upgraded("http://img.test/a.png", NetUpgradeReason::MixedContent));
+            image.on_event(finished("https://img.test/a.png"));
+        }
+
+        let info = slot.get().unwrap();
+        assert_eq!(
+            *info.mixed_content,
+            vec![finding(
+                "http://img.test/a.png",
+                IMAGE,
+                MixedContentOutcome::Upgraded {
+                    to: url("https://img.test/a.png")
+                }
+            )]
+        );
+        assert_eq!(info.subresources.mixed_upgraded, 1);
         SECURITY.remove(tab_id);
     }
 
