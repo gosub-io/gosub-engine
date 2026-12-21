@@ -836,8 +836,21 @@ fn start_reader(
                         if !room {
                             log::warn!(
                                 "the network process has more than {MOST_DNS_FALLBACK_QUESTIONS} DNS fallback \
-                                 questions out; one goes unanswered"
+                                 questions out; one is answered no"
                             );
+                            // Its resolver would wait for an answer that does not come.
+                            let tx = Arc::clone(&tx);
+                            let answered = std::thread::Builder::new()
+                                .name("net-process-dns-fallback".into())
+                                .spawn(move || {
+                                    let _ = tx.lock().send(&ToNet::DnsFallback {
+                                        id,
+                                        answer: DnsFallbackAnswer::Deny,
+                                    });
+                                });
+                            if let Err(e) = answered {
+                                log::error!("could not answer the network process's DNS fallback question: {e}");
+                            }
                             continue;
                         }
                         let reply: Box<dyn crate::net::dns_fallback::Reply> = Box::new(LinkReply {
@@ -1930,6 +1943,57 @@ mod tests {
             assert!(passes("gemini://other.test:7000/x", "gemini://h/"));
             assert!(!passes("gopher://h/1/", "gemini://h/"));
         }
+    }
+
+    /// A DNS fallback question past the ones the broker keeps is answered no, so the network
+    /// process's resolver does not wait for it; the ones kept wait for the user.
+    #[test]
+    fn a_dns_fallback_question_past_the_cap_is_answered_no() {
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+        let (tx, rx) = gosub_ipc::Endpoint::from_channel(ours).unwrap().split();
+        let (mut child_tx, mut child_rx) = gosub_ipc::Endpoint::from_channel(theirs).unwrap().split();
+        let prompt = Arc::new(DnsFallbackPrompt::default());
+        prompt.set_enabled(true);
+        let (events, _events_rx) = tokio::sync::broadcast::channel(16);
+        let dns_fallback: DnsFallback = Arc::new(Mutex::new(Some((Arc::clone(&prompt), events))));
+        let (ready_tx, _ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        start_reader(
+            rx,
+            Arc::new(Mutex::new(tx)),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            dns_fallback,
+            ready_tx,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let (answers_tx, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(msg) = child_rx.recv::<ToNet>() {
+                let _ = answers_tx.send(msg);
+            }
+        });
+        for id in 1..=MOST_DNS_FALLBACK_QUESTIONS as u64 + 1 {
+            let question = gosub_dns::FallbackQuestion {
+                server: "dns.test".into(),
+                host: format!("n{id}.test"),
+                reason: crate::net::dns_fallback::DnsFallbackReason::Unreachable,
+                proxy: false,
+            };
+            child_tx.send(&FromNet::AskDnsFallback { id, question }).unwrap();
+        }
+        let answer = answers.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(
+                answer,
+                Ok(ToNet::DnsFallback { id, answer: DnsFallbackAnswer::Deny }) if id == MOST_DNS_FALLBACK_QUESTIONS as u64 + 1
+            ),
+            "{answer:?}"
+        );
+        assert!(answers.recv_timeout(std::time::Duration::from_millis(200)).is_err());
     }
 
     /// Pin answers past the cap get no slot until one in flight is sent.
