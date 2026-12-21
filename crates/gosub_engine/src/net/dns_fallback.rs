@@ -51,6 +51,9 @@ struct State {
     /// The last answer was for every name, and no question was put since: a name whose
     /// lookup noted itself only after that answer counts as allowed too.
     every_name: bool,
+    /// Groups whose answer is on its way to the resolvers. Their names still wait until it is
+    /// taken: a navigation started again before that would only fail again.
+    applying: Vec<Group>,
 }
 
 /// A navigation that failed waiting for the answer.
@@ -173,6 +176,24 @@ impl DnsFallbackPrompt {
         let (mut answered, open): (Vec<Open>, Vec<Open>) = std::mem::take(&mut state.open).into_iter().partition(same);
         answered.insert(0, told);
         state.open = open;
+        state.applying.push(group.clone());
+        if !state.open.is_empty() {
+            state.tell(events);
+        }
+        // Not under the lock: a resolver asks about the next name that waited from here.
+        drop(state);
+        let hosts: Vec<String> = answered
+            .iter()
+            .map(|open| name_of(&open.question.host).unwrap_or_else(|| open.question.host.clone()))
+            .collect();
+        for open in answered {
+            open.reply.answer(answer);
+        }
+        // The resolvers have the answer: what waited for it may go now.
+        let mut state = self.state.lock();
+        if let Some(at) = state.applying.iter().position(|applying| *applying == group) {
+            state.applying.remove(at);
+        }
         let only = (answer == DnsFallbackAnswer::ThisName).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
@@ -180,19 +201,11 @@ impl DnsFallbackPrompt {
         if allow {
             // An embedder that answers from the event handler can be in before the lookup that
             // asked has noted its name.
-            for open in &answered {
-                let name = name_of(&open.question.host).unwrap_or_else(|| open.question.host.clone());
+            for name in hosts {
                 state.allow(name);
             }
         }
-        if !state.open.is_empty() {
-            state.tell(events);
-        }
-        // Not under the lock: a resolver asks about the next name that waited from here.
         drop(state);
-        for open in answered {
-            open.reply.answer(answer);
-        }
         for failed in retry {
             retry_tab(failed.tab);
         }
@@ -202,7 +215,8 @@ impl DnsFallbackPrompt {
     pub(crate) fn note_pending(&self, host: &str) {
         let Some(name) = name_of(host) else { return };
         let mut state = self.state.lock();
-        let groups: Vec<Group> = state.open.iter().map(Open::group).collect();
+        let mut groups: Vec<Group> = state.open.iter().map(Open::group).collect();
+        groups.extend(state.applying.iter().cloned());
         if groups.is_empty() || (state.pending.len() >= MOST_PENDING && !state.pending.contains_key(&name)) {
             return;
         }
@@ -268,7 +282,7 @@ impl State {
         }
         for open in &gone {
             let group = open.group();
-            if !self.open.iter().any(|open| open.group() == group) {
+            if !self.open.iter().any(|open| open.group() == group) && !self.applying.contains(&group) {
                 self.settle(&group, None, false);
             }
         }
@@ -835,6 +849,46 @@ mod tests {
         let (b, b_tx, mut b_rx) = tab();
         assert!(prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
         assert!(retried(&mut b_rx).await);
+    }
+
+    /// A navigation that fails while the answer is on its way to the resolver waits for it to
+    /// be taken, and is started again after, not before: started before, it would fail again.
+    #[tokio::test]
+    async fn a_failure_while_the_answer_is_taken_waits_for_it() {
+        struct Taking {
+            prompt: std::sync::Weak<DnsFallbackPrompt>,
+            tab: (TabId, mpsc::WeakSender<TabCommand>),
+            queued: Arc<AtomicBool>,
+        }
+        impl Reply for Taking {
+            fn wanted(&self) -> bool {
+                true
+            }
+            fn answer(self: Box<Self>, _: DnsFallbackAnswer) {
+                let prompt = self.prompt.upgrade().unwrap();
+                prompt.note_pending("a.test");
+                assert!(prompt.note_failed(self.tab.0, &waiting("a.test"), self.tab.1.clone()));
+                let queued = prompt.state.lock().failed.contains_key(&self.tab.0);
+                self.queued.store(queued, Ordering::SeqCst);
+            }
+        }
+        let (events, _rx) = broadcast::channel(8);
+        let prompt = Arc::new(DnsFallbackPrompt::default());
+        prompt.set_enabled(true);
+        let (a, a_tx, mut a_rx) = tab();
+        let queued = Arc::new(AtomicBool::new(false));
+        let reply = Box::new(Taking {
+            prompt: Arc::downgrade(&prompt),
+            tab: (a, a_tx.downgrade()),
+            queued: Arc::clone(&queued),
+        });
+        assert!(prompt.ask(question("a.test"), reply, &events).is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        assert!(
+            queued.load(Ordering::SeqCst),
+            "started before the resolver had the answer"
+        );
+        assert!(retried(&mut a_rx).await);
     }
 
     /// A no to one server's question leaves the navigations that may wait for another's: that
