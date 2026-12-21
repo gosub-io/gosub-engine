@@ -86,9 +86,10 @@ pub struct Registry<R: Runtime> {
     /// The "element definition is running" flag.
     #[trace(skip)]
     defining: Cell<bool>,
-    /// The document's [`DomTree::changes`] after the last [`upgrade_parsed`].
+    /// The document's [`DomTree::next_node_id`] at the last [`upgrade_parsed`]: the nodes
+    /// made before it were looked at then.
     #[trace(skip)]
-    walked: Cell<Option<u64>>,
+    walked: Cell<NodeId>,
 }
 
 impl<R: Runtime> Registry<R> {
@@ -100,7 +101,7 @@ impl<R: Runtime> Registry<R> {
             definitions: RefCell::default(),
             elements: RefCell::default(),
             defining: Cell::new(false),
-            walked: Cell::new(None),
+            walked: Cell::new(NodeId::root()),
         }
     }
 
@@ -754,23 +755,30 @@ fn element_moved<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId) -> JsResult<(
     }
 }
 
-/// Upgrades the elements of the document that have a definition and are not upgraded yet,
-/// such as the ones the parser inserted since the last script. For the host, before it runs a
-/// parser script and when the document becomes interactive. Walks the document only when
-/// something is defined and the document changed since the last walk. Only an ending is an
-/// error.
+/// Upgrades the elements the parser inserted since the last call that have a definition, in
+/// the order it made them. For the host, before it runs a parser script and when the document
+/// becomes interactive. Looks only at the nodes made since the last call, not the whole
+/// document: an element made earlier was upgraded by `define` or by the binding that inserted
+/// it. Only an ending is an error.
 pub fn upgrade_parsed<'s, R: Runtime>(s: &mut R::Scope<'s>) -> JsResult<()> {
     let registry = &dom::<R>(s)?.custom;
     if registry.definitions.borrow().is_empty() {
         return Ok(());
     }
-    let (root, changes) = read::<R, _>(s, |doc| (doc.root(), doc.changes()))?;
-    if registry.walked.get() == Some(changes) {
-        return Ok(());
+    let from = registry.walked.get().as_usize();
+    let (to, elements) = read::<R, _>(s, |doc| {
+        let root = doc.root();
+        let to = doc.next_node_id().as_usize();
+        let elements = (from..to)
+            .map(NodeId::from)
+            .filter(|&id| doc.has_node(id) && doc.is_html_element(id) && doc.owner_document(id) == root)
+            .collect::<Vec<_>>();
+        (to, elements)
+    })?;
+    for id in elements {
+        element_moved::<R>(s, id)?;
     }
-    tree_changed::<R>(s, &[root])?;
-    let changes = read::<R, _>(s, |doc| doc.changes())?;
-    registry.walked.set(Some(changes));
+    registry.walked.set(NodeId::from(to));
     Ok(())
 }
 

@@ -57,6 +57,9 @@ pub trait DomTree {
     fn is_connected(&self, id: NodeId) -> bool;
     /// Whether `id` is a node of the document, in the tree or not.
     fn has_node(&self, id: NodeId) -> bool;
+    /// The id the next node made gets. Ids only grow, so the nodes made since an earlier
+    /// answer are the ones from it up to this one.
+    fn next_node_id(&self) -> NodeId;
     /// The host of shadow root `id`.
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
     /// The shadow root of host `id`.
@@ -420,6 +423,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
 
     fn has_node(&self, id: NodeId) -> bool {
         Document::contains(self, id)
+    }
+
+    fn next_node_id(&self) -> NodeId {
+        Document::peek_next_id(self)
     }
 
     fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
