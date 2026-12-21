@@ -2589,7 +2589,7 @@ mod tests {
             assert!(!failed.contains("did not resolve"), "{failed}");
         }
         assert!(
-            system.asked().contains(&"page.test".to_string()),
+            system.asked().iter().any(|name| name == "page.test"),
             "{:?}",
             system.asked()
         );

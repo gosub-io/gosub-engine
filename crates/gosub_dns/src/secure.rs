@@ -2427,7 +2427,7 @@ mod tests {
         assert_eq!(asker.asked().len(), 3);
         let asked = fallback.asked();
         assert_eq!(asked.first().map(String::as_str), Some("b.test"));
-        assert!(!asked.contains(&"c.test".to_string()), "{asked:?}");
+        assert!(!asked.iter().any(|name| name == "c.test"), "{asked:?}");
     }
 
     /// A rejected certificate asks, with its own reason; once allowed, the system resolver
