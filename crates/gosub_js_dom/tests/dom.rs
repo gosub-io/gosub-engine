@@ -787,6 +787,10 @@ impl gosub_js_dom::DomTree for Counting {
     fn set_character_data(&mut self, id: NodeId, data: DomString) {
         self.inner_mut().set_character_data(id, data);
     }
+
+    fn set_custom_element_defined(&mut self, id: NodeId) {
+        self.inner_mut().set_custom_element_defined(id);
+    }
 }
 
 #[test]

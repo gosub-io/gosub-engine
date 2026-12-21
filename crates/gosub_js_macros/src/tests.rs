@@ -197,6 +197,32 @@ fn receivers_are_checked() {
 }
 
 #[test]
+fn new_target_is_for_a_constructor_and_an_object() {
+    let out = expansion(
+        "",
+        "impl Element { #[constructor] fn c<'s, R: Runtime>(s: &mut R::Scope<'s>, #[new_target] t: R::Object<'s>) -> JsResult<R::Object<'s>> { Ok(t) } }",
+    );
+    assert!(out.contains("new_target ()"), "{out}");
+    assert!(!out.contains("# [new_target]"), "{out}");
+    fails(
+        "",
+        "impl Element { #[static_operation] fn f<'s, R: Runtime>(#[new_target] t: R::Object<'s>) {} }",
+        "#[new_target] is for a constructor",
+    );
+    fails(
+        "",
+        "impl Element { #[constructor] fn c<'s, R: Runtime>(#[new_target] t: R::Value<'s>) -> Self { Element } }",
+        "#[new_target] takes new.target as an object",
+    );
+    fails(
+        "",
+        "impl Element { #[attribute] fn value(&self) -> u32 { 0 } \
+         fn set_value<'s, R: Runtime>(&self, #[new_target] t: R::Object<'s>, v: u32) {} }",
+        "#[new_target] is for a constructor",
+    );
+}
+
+#[test]
 fn arguments_are_checked() {
     fails(
         "",

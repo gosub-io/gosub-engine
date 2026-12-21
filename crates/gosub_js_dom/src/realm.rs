@@ -140,6 +140,8 @@ pub struct DomData<R: Runtime> {
     /// The last is `document.currentScript`; the elements are not freed while they run.
     #[trace(skip)]
     running_scripts: RefCell<Vec<Option<NodeId>>>,
+    /// The custom element registry, and the state of the custom elements.
+    pub(crate) custom: crate::custom::Registry<R>,
 }
 
 impl<R: Runtime> DomData<R> {
@@ -175,6 +177,7 @@ impl<R: Runtime> DomData<R> {
             image_holds: RefCell::default(),
             image_generation: std::cell::Cell::new(0),
             running_scripts: RefCell::new(Vec::new()),
+            custom: crate::custom::Registry::new(),
         }
     }
 
@@ -710,7 +713,9 @@ pub(crate) fn settle<'s, R: Runtime>(s: &mut R::Scope<'s>, moved: &[NodeId]) -> 
             free::<R>(s, dom, root)?;
         }
     }
-    Ok(())
+    // every change the bindings make ends here, so the custom element callbacks run once
+    // the tree is in place
+    crate::custom::tree_changed::<R>(s, moved)
 }
 
 /// Frees the trees whose group was collected since the last change.
@@ -801,6 +806,7 @@ fn free<'s, R: Runtime>(s: &mut R::Scope<'s>, dom: &DomData<R>, root: NodeId) ->
         return Ok(());
     }
     crate::image::freed(dom, &nodes);
+    dom.custom.freed(&nodes);
     // the entries of dead wrappers and groups: a tree's members are all below its root, so
     // the freed nodes cover them
     let mut wrappers = dom.wrappers.borrow_mut();

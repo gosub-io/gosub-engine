@@ -33,6 +33,9 @@ impl Document {
     ) -> JsResult<R::Object<'s>> {
         let local_name = local_name.to_string_lossy();
         held::<R>(s, this.id())?;
+        if let Some(definition) = crate::custom::definition_for::<R>(s, this.id(), &local_name)? {
+            return crate::custom::create::<R>(s, definition);
+        }
         let element = change::<R, _>(s, |doc| doc.create_html_element(this.id(), &local_name))?;
         crate::script::created::<R>(s, element)?;
         wrap::<R>(s, element)

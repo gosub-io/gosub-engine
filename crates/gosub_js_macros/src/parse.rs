@@ -139,7 +139,7 @@ impl Method {
     pub fn js_args(&self) -> impl Iterator<Item = &JsArg> {
         self.params.iter().filter_map(|p| match p {
             Param::Js(arg) => Some(arg),
-            Param::Scope | Param::This => None,
+            Param::Scope | Param::This | Param::NewTarget => None,
         })
     }
 
@@ -165,6 +165,8 @@ pub(crate) enum Param {
     Scope,
     /// `#[this] object: R::Object<'s>`: the receiver itself, whose data the member gets.
     This,
+    /// `#[new_target] target: R::Object<'s>`: the constructor `new` was called on.
+    NewTarget,
     Js(JsArg),
 }
 
@@ -412,6 +414,9 @@ pub(crate) fn interface(definition: Definition, args: InterfaceArgs, block: &mut
                 continue;
             }
         };
+        if marks.kind != Kind::Constructor && method.params.iter().any(|p| matches!(p, Param::NewTarget)) {
+            errors.push(Error::new(marks.span, "#[new_target] is for a constructor"));
+        }
         let js_name = marks
             .name
             .as_ref()
@@ -716,6 +721,7 @@ fn not_an_argument(attrs: &[Attribute], what: &str) -> Option<Error> {
             attr.path().is_ident("optional")
                 || attr.path().is_ident("variadic")
                 || attr.path().is_ident("this")
+                || attr.path().is_ident("new_target")
                 || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust))
         })
         .map(|attr| Error::new_spanned(attr, format!("{what} is not a JS argument")))
@@ -1068,6 +1074,7 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
     let mut params = Vec::new();
     let mut scope = false;
     let mut this_object = false;
+    let mut new_target = false;
     let mut errors = Errors::default();
     let mut optional_seen = false;
     let mut variadic_seen = false;
@@ -1091,6 +1098,34 @@ fn method(f: &ImplItemFn, definition: Definition, has_receiver: bool, own_data: 
             }
             scope = true;
             params.push(Param::Scope);
+            continue;
+        }
+        if let Some(attr) = pat.attrs.iter().find(|attr| attr.path().is_ident("new_target")) {
+            if let Err(e) = attr.meta.require_path_only() {
+                errors.push(e);
+            }
+            let others: Vec<Attribute> = pat
+                .attrs
+                .iter()
+                .filter(|other| !other.path().is_ident("new_target"))
+                .cloned()
+                .collect();
+            if let Some(e) = not_an_argument(&others, "new.target") {
+                errors.push(e);
+            }
+            if new_target {
+                errors.push(Error::new_spanned(attr, "new.target is taken once"));
+            } else if runtime
+                .as_ref()
+                .is_none_or(|rt| handle_type(&pat.ty, rt) != Some(Handle::Object))
+            {
+                errors.push(Error::new_spanned(
+                    &pat.ty,
+                    "#[new_target] takes new.target as an object: `#[new_target] target: R::Object<'s>`",
+                ));
+            }
+            new_target = true;
+            params.push(Param::NewTarget);
             continue;
         }
         if let Some(attr) = pat.attrs.iter().find(|attr| attr.path().is_ident("this")) {
@@ -1231,6 +1266,9 @@ fn configures_out(attr: &Attribute) -> bool {
 fn setter_method(f: &ImplItemFn, has_receiver: bool, own_data: bool) -> syn::Result<Method> {
     // only an interface has setters
     let method = method(f, Definition::Interface, has_receiver, own_data)?;
+    if method.params.iter().any(|p| matches!(p, Param::NewTarget)) {
+        return Err(Error::new_spanned(&f.sig.inputs, "#[new_target] is for a constructor"));
+    }
     let one_required = {
         let mut args = method.js_args();
         matches!(
@@ -1306,6 +1344,7 @@ pub(crate) fn strip_param_attrs(block: &mut ItemImpl) {
                     !(attr.path().is_ident("optional")
                         || attr.path().is_ident("variadic")
                         || attr.path().is_ident("this")
+                        || attr.path().is_ident("new_target")
                         || RESERVED_PARAM.iter().any(|(rust, _)| attr.path().is_ident(rust)))
                 });
             }

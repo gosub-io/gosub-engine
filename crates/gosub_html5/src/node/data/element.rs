@@ -214,6 +214,9 @@ pub struct ElementData {
     /// Shadow root: NodeId of the shadow tree root in the same arena, for a shadow host.
     /// A side pointer like `template_contents`, so the shadow tree stays out of `children`.
     pub shadow_root: Option<NodeId>,
+    /// Made or upgraded as a custom element (HTML 4.13.1, custom element state "custom"),
+    /// which makes an element with a custom element name `:defined`.
+    pub custom: bool,
 }
 
 impl Debug for ElementData {
@@ -236,6 +239,7 @@ impl ElementData {
             class_list,
             template_contents: None,
             shadow_root: None,
+            custom: false,
         }
     }
 

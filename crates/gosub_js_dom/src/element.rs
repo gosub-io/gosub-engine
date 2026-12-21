@@ -146,7 +146,10 @@ impl Element {
         qualified_name: DomString,
         value: DomString,
     ) -> JsResult<()> {
-        change::<R, _>(s, |doc| doc.set_attribute(this.id(), &qualified_name, value))?;
+        let id = this.id();
+        crate::custom::attribute_changing::<R, _>(s, id, &qualified_name, true, |s| {
+            change::<R, _>(s, |doc| doc.set_attribute(id, &qualified_name, value))
+        })?;
         crate::event::handler_attribute_set::<R>(s, this.id(), &qualified_name)?;
         crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)
     }
@@ -157,7 +160,10 @@ impl Element {
         s: &mut R::Scope<'s>,
         qualified_name: DomString,
     ) -> JsResult<()> {
-        write::<R, _>(s, |doc| doc.remove_attribute(this.id(), &qualified_name))?;
+        let id = this.id();
+        crate::custom::attribute_changing::<R, _>(s, id, &qualified_name, false, |s| {
+            write::<R, _>(s, |doc| doc.remove_attribute(id, &qualified_name))
+        })?;
         crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)
     }
 
@@ -168,7 +174,10 @@ impl Element {
         qualified_name: DomString,
         #[optional] force: Option<bool>,
     ) -> JsResult<bool> {
-        let present = change::<R, _>(s, |doc| doc.toggle_attribute(this.id(), &qualified_name, force))?;
+        let id = this.id();
+        let present = crate::custom::attribute_changing::<R, _>(s, id, &qualified_name, false, |s| {
+            change::<R, _>(s, |doc| doc.toggle_attribute(id, &qualified_name, force))
+        })?;
         crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)?;
         Ok(present)
     }
@@ -323,13 +332,16 @@ impl Element {
         value: Option<DomString>,
     ) -> JsResult<()> {
         let markup = value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
-        let nodes = write::<R, _>(s, |doc| {
+        let (nodes, former) = write::<R, _>(s, |doc| {
             let nodes = doc.parse_fragment(Some(this.id()), &markup);
             let target = doc.template_contents(this.id()).unwrap_or(this.id());
+            let former = doc.children(target).to_vec();
             doc.replace_all(target, &nodes);
-            nodes
+            (nodes, former)
         })?;
-        crate::image::request_in::<R>(s, &nodes)
+        crate::image::request_in::<R>(s, &nodes)?;
+        crate::custom::tree_changed::<R>(s, &former)?;
+        crate::custom::tree_changed::<R>(s, &nodes)
     }
 
     /// The serialization of the element itself (HTML 8.5).
@@ -370,7 +382,9 @@ impl Element {
             }
             doc.pre_remove(id, parent).map(|_| nodes)
         })?;
-        crate::image::request_in::<R>(s, &nodes)
+        crate::image::request_in::<R>(s, &nodes)?;
+        crate::custom::tree_changed::<R>(s, &[id])?;
+        crate::custom::tree_changed::<R>(s, &nodes)
     }
 
     /// Parses `text` and inserts the nodes before the element, as its first or last children,
@@ -430,7 +444,10 @@ impl Element {
             }
             Ok(nodes)
         })
-        .and_then(|nodes| crate::image::request_in::<R>(s, &nodes))
+        .and_then(|nodes| {
+            crate::image::request_in::<R>(s, &nodes)?;
+            crate::custom::tree_changed::<R>(s, &nodes)
+        })
     }
 
     /// Inserts `element` before this element, as its first or last child, or after it (DOM
@@ -477,6 +494,16 @@ pub struct HTMLElement;
 // interface HTMLElement : Element, with ElementCSSInlineStyle and HTMLOrSVGElement
 #[interface(name = "HTMLElement", extends = Element)]
 impl HTMLElement {
+    /// For a subclass defined as a custom element only (HTML 3.2.3): `new HTMLElement()`
+    /// throws, as does a class that is not defined.
+    #[constructor]
+    fn constructor<'s, R: Runtime>(
+        s: &mut R::Scope<'s>,
+        #[new_target] new_target: R::Object<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        crate::custom::construct::<R>(s, new_target)
+    }
+
     /// `[SameObject, PutForwards=cssText]`: the same declaration each time, and assigning to
     /// it sets the declaration's `cssText`. Cached by hand, as `classList` is.
     #[attribute]
@@ -791,5 +818,8 @@ fn attribute_or_empty<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, 
 
 fn set<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &NodeData<R>, name: &str, value: DomString) -> JsResult<()> {
     let name = DomString::from(name);
-    change::<R, _>(s, |doc| doc.set_attribute(this.id(), &name, value))
+    let id = this.id();
+    crate::custom::attribute_changing::<R, _>(s, id, &name, true, |s| {
+        change::<R, _>(s, |doc| doc.set_attribute(id, &name, value))
+    })
 }
