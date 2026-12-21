@@ -14,8 +14,8 @@ use crate::net::resource_loader::ResourceLoader;
 use crate::net::types::ResourceKind;
 use gosub_html5::parser::ScriptSource;
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
-    ScriptValue,
+    DocumentReadiness, DomEvent, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
+    ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -129,6 +129,18 @@ impl Inner {
         // an instant, not what is left: the jobs may start later than the script ended
         self.jobs_end = Instant::now() + limit;
         self.bounded(limit, |host| host.execute_with(source, origin, lent))
+    }
+
+    /// [`Self::execute`] for a module script whose graph was fetched.
+    fn execute_module(
+        &mut self,
+        limit: Duration,
+        module: &ModuleScript,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.jobs_end = Instant::now() + limit;
+        self.bounded(limit, |host| host.execute_module_with(module, origin, lent))
     }
 
     /// Runs the promise jobs of the script that ran last, in the time it left. The alarm
@@ -271,6 +283,32 @@ impl ScriptHost for Parsing {
         let mut inner = self.inner.borrow_mut();
         let limit = inner.limit;
         let result = inner.execute(limit, source, origin, lent);
+        if let Err(e) = &result {
+            self.reports.lock().error(e);
+        }
+        result
+    }
+
+    /// Not bounded: what the fetch waits for is the network, as for an external classic script.
+    fn fetch_module_graph(
+        &mut self,
+        source: Option<&str>,
+        origin: &ScriptOrigin,
+        fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Option<ModuleScript> {
+        self.inner.borrow_mut().host.fetch_module_graph(source, origin, fetch)
+    }
+
+    fn execute_module_with(
+        &mut self,
+        module: &ModuleScript,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.reports.lock().origin = clip_script_text(origin.url.clone());
+        let mut inner = self.inner.borrow_mut();
+        let limit = inner.limit;
+        let result = inner.execute_module(limit, module, origin, lent);
         if let Err(e) = &result {
             self.reports.lock().error(e);
         }

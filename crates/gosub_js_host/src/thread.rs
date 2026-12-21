@@ -16,8 +16,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, MouseInput, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
-    ScriptTerminator, ScriptValue,
+    DocumentReadiness, DomEvent, Lent, ModuleScript, MouseInput, ScriptError, ScriptErrorKind, ScriptHost,
+    ScriptOrigin, ScriptTerminator, ScriptValue,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -46,6 +46,14 @@ pub type ScriptTask = Box<dyn FnOnce(&mut Slot, &mut Scripts<'_>) + Send>;
 /// Lends a script that is not the parse's what the page keeps on its script thread: calls the
 /// runner it is given once, with the page's document and interaction state, or with nothing.
 pub type Lender = Box<dyn Fn(&mut Slot, &mut dyn FnMut(Lent<'_>)) + Send>;
+
+/// What [`run_script`] runs.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Classic(&'a str),
+    /// A module script whose graph was fetched.
+    Module(&'a ModuleScript),
+}
 
 /// A script that could not be run, and why.
 pub fn unavailable(why: &str) -> ScriptError {
@@ -492,7 +500,7 @@ fn run_jobs(incoming: &mpsc::Receiver<Work>, shared: &Arc<Shared>) {
                         shared,
                         job.id,
                         false,
-                        &job.source,
+                        Source::Classic(&job.source),
                         &job.origin,
                         &|_| {},
                         lent,
@@ -573,7 +581,7 @@ fn run_script(
     shared: &Shared,
     id: u64,
     by_parse: bool,
-    source: &str,
+    source: Source<'_>,
     origin: &ScriptOrigin,
     report: &dyn Fn(&ScriptError),
     lent: Lent<'_>,
@@ -612,12 +620,15 @@ fn run_script(
 /// ended reports both.
 fn run(
     host: &mut dyn ScriptHost,
-    source: &str,
+    source: Source<'_>,
     origin: &ScriptOrigin,
     report: &dyn Fn(&ScriptError),
     mut lent: Lent<'_>,
 ) -> ScriptResult {
-    let result = host.execute_with(source, origin, lent.reborrow());
+    let result = match source {
+        Source::Classic(source) => host.execute_with(source, origin, lent.reborrow()),
+        Source::Module(module) => host.execute_module_with(module, origin, lent.reborrow()),
+    };
     if let Err(e) = &result {
         report(e);
     }
@@ -654,7 +665,39 @@ impl ScriptHost for ParseHost {
             &self.shared,
             id,
             true,
-            source,
+            Source::Classic(source),
+            origin,
+            &*self.on_error,
+            lent,
+        )
+    }
+
+    /// Not a script's time: what the fetch waits for is the network. The modules are parsed
+    /// here, which runs none of them.
+    fn fetch_module_graph(
+        &mut self,
+        source: Option<&str>,
+        origin: &ScriptOrigin,
+        fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Option<ModuleScript> {
+        let mut kept = self.host.borrow_mut();
+        let module = match kept.get(&self.shared) {
+            Ok(host) => host.fetch_module_graph(source, origin, fetch),
+            Err(_) => None,
+        };
+        kept.end_if_out_of_memory();
+        module
+    }
+
+    /// Timed and reported as a classic script of the parse is, its promise jobs included.
+    fn execute_module_with(&mut self, module: &ModuleScript, origin: &ScriptOrigin, lent: Lent<'_>) -> ScriptResult {
+        let id = self.shared.next_id();
+        run_script(
+            &self.host,
+            &self.shared,
+            id,
+            true,
+            Source::Module(module),
             origin,
             &*self.on_error,
             lent,

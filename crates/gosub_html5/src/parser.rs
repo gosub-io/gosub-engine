@@ -99,8 +99,8 @@ mod stylesheets;
 
 use formatting::ActiveElement;
 use scope::Scope;
-use scripts::ScriptTiming;
 pub use scripts::{is_classic_script_type, ScriptSource};
+use scripts::{Deferred, ScriptTiming};
 pub use stylesheets::StylesheetSource;
 
 pub struct Html5ParserOptions {
@@ -190,9 +190,9 @@ pub struct Html5Parser<'tokens, C: HasDocument> {
     /// What runs the document's scripts, if anything does.
     script_host: Option<Box<dyn ScriptHost>>,
     script_source: Option<Arc<dyn ScriptSource>>,
-    /// URLs of the `defer` and `async` scripts seen so far, in document order. They run
-    /// when the document has been parsed.
-    deferred_scripts: Vec<(NodeId, String, ScriptTiming)>,
+    /// The `defer` and `async` scripts and the module scripts seen so far, in document order.
+    /// They run when the document has been parsed.
+    deferred_scripts: Vec<(NodeId, Deferred, ScriptTiming)>,
     /// Time spent running scripts and waiting for external ones, in microseconds: not part
     /// of the time the parse itself took.
     script_us: u64,

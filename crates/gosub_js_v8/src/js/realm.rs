@@ -73,6 +73,53 @@ pub(crate) struct RealmState {
     /// What no script caught, until the host takes it (`Scope::take_uncaught`). Pushed by the
     /// isolate's message listener and promise reject callback, which run no JS.
     pub(crate) uncaught: RefCell<Vec<Pending>>,
+    /// The modules compiled so far, by the key the host gave each (`Scope::compile_module`).
+    pub(crate) modules: RefCell<HashMap<String, ModuleEntry>>,
+    /// The `import()` calls the host has not taken yet (`Scope::take_imports`).
+    pub(crate) imports: RefCell<Vec<PendingImport>>,
+    /// The length of their specifiers and referrers, in UTF-16 units: copies outside the
+    /// heap, which its limit does not see.
+    pub(crate) import_units: Cell<usize>,
+}
+
+/// The most `import()` calls the host has not taken yet ([`RealmState::imports`]); one more is
+/// rejected.
+const PENDING_IMPORTS_MOST: usize = 4096;
+
+/// The most UTF-16 units of specifier and referrer they may hold together
+/// ([`RealmState::import_units`]).
+const PENDING_IMPORT_UNITS_MOST: usize = 4 * 1024 * 1024;
+
+/// One entry of [`RealmState::modules`].
+pub(crate) struct ModuleEntry {
+    pub(crate) module: v8::Global<v8::Module>,
+    /// Its identity hash, to find the entry of a module V8 hands to a callback.
+    pub(crate) hash: std::num::NonZeroI32,
+    /// Its `import.meta.url`.
+    pub(crate) url: String,
+    /// The key of the module each of its import specifiers names.
+    pub(crate) imports: HashMap<String, String>,
+}
+
+impl RealmState {
+    /// The entry of `module`, which a callback was handed.
+    pub(crate) fn module_entry<'a>(
+        modules: &'a HashMap<String, ModuleEntry>,
+        scope: &v8::PinScope<'_, '_>,
+        module: v8::Local<'_, v8::Module>,
+    ) -> Option<&'a ModuleEntry> {
+        let hash = module.get_identity_hash();
+        modules
+            .values()
+            .find(|entry| entry.hash == hash && v8::Local::new(scope, &entry.module) == module)
+    }
+}
+
+/// One entry of [`RealmState::imports`].
+pub(crate) struct PendingImport {
+    pub(crate) specifier: String,
+    pub(crate) referrer: String,
+    pub(crate) resolver: v8::Global<v8::PromiseResolver>,
 }
 
 /// One entry of [`RealmState::uncaught`].
@@ -257,9 +304,14 @@ impl V8Realm {
             error_prototype,
             value_of,
             uncaught: RefCell::new(Vec::new()),
+            modules: RefCell::new(HashMap::new()),
+            imports: RefCell::new(Vec::new()),
+            import_units: Cell::new(0),
         }));
         isolate.add_message_listener(on_message);
         isolate.set_promise_reject_callback(on_reject);
+        isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_host_initialize_import_meta_object_callback(import_meta);
         // V8 enters an isolate when it is made. Left here, and entered for each use:
         // another realm on this thread may be used in between.
         // SAFETY: it is the current isolate, having just been made
@@ -313,6 +365,60 @@ unsafe extern "C" fn on_reject(message: v8::PromiseRejectMessage) {
         }
         _ => {}
     }
+}
+
+/// A script called `import()`: the promise it gets stays pending until the host has loaded the
+/// module and settles it (`Scope::take_imports`). Runs no JS.
+fn import_dynamically<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _options: v8::Local<'s, v8::Data>,
+    resource_name: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    _attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let state = scope.get_slot::<Rc<RealmState>>()?.clone();
+    // code made by `eval` or `new Function` has no name
+    let name = resource_name
+        .is_string()
+        .then(|| resource_name.to_string(scope))
+        .flatten();
+    // counted before anything is copied
+    let units = state.import_units.get() + specifier.length() + name.map_or(0, |name| name.length());
+    if state.imports.borrow().len() >= PENDING_IMPORTS_MOST || units > PENDING_IMPORT_UNITS_MOST {
+        let message = v8::String::new(scope, "import(): too many imports pending")?;
+        let error = v8::Exception::type_error(scope, message);
+        resolver.reject(scope, error)?;
+        return Some(resolver.get_promise(scope));
+    }
+    state.import_units.set(units);
+    let referrer = name.map(|name| name.to_rust_string_lossy(scope)).unwrap_or_default();
+    state.imports.borrow_mut().push(PendingImport {
+        specifier: specifier.to_rust_string_lossy(scope),
+        referrer,
+        resolver: v8::Global::new(scope, resolver),
+    });
+    Some(resolver.get_promise(scope))
+}
+
+/// The first read of a module's `import.meta`: its `url` is the URL the host compiled it as.
+unsafe extern "C" fn import_meta(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    v8::callback_scope!(unsafe scope, context);
+    let Some(state) = scope.get_slot::<Rc<RealmState>>().cloned() else {
+        return;
+    };
+    let modules = state.modules.borrow();
+    let Some(entry) = RealmState::module_entry(&modules, scope, module) else {
+        return;
+    };
+    let (Some(key), Some(url)) = (v8::String::new(scope, "url"), v8::String::new(scope, &entry.url)) else {
+        return;
+    };
+    let _ = meta.create_data_property(scope, key.into(), url.into());
 }
 
 /// `%Error.prototype%` of a new context: the prototype of an error V8 makes, without

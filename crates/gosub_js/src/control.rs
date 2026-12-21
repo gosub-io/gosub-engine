@@ -54,9 +54,8 @@ pub enum ScriptKind {
     /// A classic script.
     #[default]
     Classic,
-    // Modules come later. They are loaded asynchronously, by the host: the engine asks
-    // for a module and the host answers when it has it (SpiderMonkey's `SetModuleLoadHook`
-    // works that way; V8's synchronous resolve fits under it).
+    // A module is not evaluated from source: it goes through `Scope::compile_module` and
+    // `Scope::evaluate_module`, with the host fetching what it imports first.
 }
 
 /// Ends a realm's script from any thread.

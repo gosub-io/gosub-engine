@@ -11195,16 +11195,31 @@ mod tests {
     /// often each path was requested.
     #[cfg(feature = "js")]
     async fn served_page_output(page: &'static str) -> (Vec<String>, HashMap<String, usize>) {
+        served_page_output_with(page, &[], None).await
+    }
+
+    /// [`served_page_output`], with `files` served at their paths before the rest, and
+    /// `ORIGIN` in the page and the files replaced by the server's origin. With `until`, it
+    /// waits past the page's load for a line that starts with it.
+    #[cfg(feature = "js")]
+    async fn served_page_output_with(
+        page: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        until: Option<&'static str>,
+    ) -> (Vec<String>, HashMap<String, usize>) {
         use crate::events::NavigationEvent;
+        use cow_utils::CowUtils;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
         let requests = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
         let counted = requests.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let counted = counted.clone();
+                let origin = origin.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -11215,12 +11230,21 @@ mod tests {
                     *counted.lock().entry(path.clone()).or_default() += 1;
 
                     let script = path.strip_prefix('/').and_then(|p| p.strip_suffix(".js"));
+                    let file = files.iter().find(|(served, _)| *served == path);
                     let (status, ctype, body) = match script {
+                        _ if file.is_some() => (
+                            "200 OK",
+                            "text/javascript",
+                            file.map(|(_, body)| body.cow_replace("ORIGIN", &origin).into_owned())
+                                .unwrap_or_default(),
+                        ),
                         Some("missing") => ("404 Not Found", "text/plain", "gone".to_owned()),
                         // one with a byte order mark, which is not part of the script
                         Some("bom") => ("200 OK", "text/javascript", "\u{feff}console.log('bom')".to_owned()),
                         Some(name) => ("200 OK", "text/javascript", format!("console.log('{name}')")),
-                        None if path == "/" => ("200 OK", "text/html", page.to_owned()),
+                        None if path == "/" => {
+                            ("200 OK", "text/html", page.cow_replace("ORIGIN", &origin).into_owned())
+                        }
                         None => ("404 Not Found", "text/plain", "gone".to_owned()),
                     };
                     let response = format!(
@@ -11237,9 +11261,14 @@ mod tests {
             .await
             .expect("navigate");
 
-        let mut output = Vec::new();
+        let mut output: Vec<String> = Vec::new();
+        let mut loaded = false;
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
+                let waited = until.is_none_or(|until| output.iter().any(|line| line.starts_with(until)));
+                if loaded && waited {
+                    break;
+                }
                 match events.recv().await {
                     Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
                         // a line is from the script that wrote it; a listener's ("page ...")
@@ -11254,7 +11283,7 @@ mod tests {
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Finished { .. },
                         ..
-                    }) => break,
+                    }) => loaded = true,
                     Ok(_) => continue,
                     Err(e) => panic!("event stream closed: {e}"),
                 }
@@ -11328,6 +11357,66 @@ mod tests {
 
         assert_eq!(output, ["twice", "twice"]);
         assert_eq!(requests.get("/twice.js"), Some(&1), "{requests:?}");
+    }
+
+    /// The modules a module script imports, relative and absolute, run before it and once
+    /// each, also the one two of them import.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_module_graph_runs_each_module_once_in_order() {
+        let page = "<script>globalThis.seen = []; \
+            document.addEventListener('DOMContentLoaded', () => console.log('page ' + seen.join()))</script>\
+            <script type=\"module\">import './mods/a.js'; import 'ORIGIN/b.js'; seen.push('inline');</script>";
+        const FILES: &[(&str, &str)] = &[
+            ("/mods/a.js", "import '../shared.js'; seen.push('a');"),
+            ("/b.js", "import 'ORIGIN/shared.js'; seen.push('b');"),
+            ("/shared.js", "seen.push('shared');"),
+        ];
+
+        let (output, requests) = served_page_output_with(page, FILES, None).await;
+
+        assert_eq!(output, ["page shared,a,b,inline"]);
+        for path in ["/mods/a.js", "/b.js", "/shared.js"] {
+            assert_eq!(requests.get(path), Some(&1), "{path}: {requests:?}");
+        }
+    }
+
+    /// Module scripts run after the parse with the `defer` ones, in document order; one whose
+    /// import cannot be had gets `error` and the next still runs; a `nomodule` one does not.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn module_scripts_run_with_the_deferred_ones_and_nomodule_does_not() {
+        let page = "<script type=\"module\" src=\"/m1.js\"></script>\
+            <script defer src=\"/defer1.js\"></script>\
+            <script type=\"module\" src=\"/imports-missing.js\" onerror=\"console.log('page error')\"></script>\
+            <script>console.log('inline')</script>\
+            <script type=\"module\" async src=\"/async1.js\"></script>\
+            <script nomodule src=\"/nomodule.js\"></script><script nomodule>console.log('nomodule')</script>\
+            <script type=\"module\">console.log('inline-module')</script>";
+        const FILES: &[(&str, &str)] = &[("/imports-missing.js", "import './missing.js'; console.log('no');")];
+
+        let (output, _) = served_page_output_with(page, FILES, None).await;
+
+        assert_eq!(
+            output,
+            ["inline", "m1", "defer1", "page error", "async1", "inline-module"]
+        );
+    }
+
+    /// `import()` loads a module after the page and settles with its namespace; a module
+    /// awaits at top level and knows its own URL.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn import_loads_a_module_and_a_module_awaits_at_top_level() {
+        let page = "<script type=\"module\">\
+            const dynamic = await import('./dyn.js');\
+            console.log('page ' + dynamic.name + ' ' + (import.meta.url === location.href));\
+            </script>";
+        const FILES: &[(&str, &str)] = &[("/dyn.js", "export const name = new URL(import.meta.url).pathname;")];
+
+        let (output, _) = served_page_output_with(page, FILES, Some("page ")).await;
+
+        assert_eq!(output, ["page /dyn.js true"]);
     }
 
     /// A `src` the document scan does not see is fetched when the parser gets to it.

@@ -1,13 +1,13 @@
-//! Running the document's classic scripts during the parse: inline and blocking ones where
-//! they stand, `defer` and `async` ones when the document has been parsed. An external one
-//! gets its `load` or `error` event.
+//! Running the document's scripts during the parse: inline and blocking classic ones where
+//! they stand, `defer` and `async` ones and module scripts when the document has been parsed.
+//! An external one gets its `load` or `error` event.
 
 use crate::node::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::parser::Html5Parser;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::Document;
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, EventDetail, EventTarget, Lent, LentDocument, ScriptOrigin,
+    DocumentReadiness, DomEvent, EventDetail, EventTarget, Lent, LentDocument, ModuleScript, ScriptOrigin,
 };
 use gosub_shared::node::NodeId;
 use gosub_shared::timing::Timer;
@@ -16,7 +16,23 @@ use url::Url;
 /// A script element the parser runs.
 enum Script {
     Inline(String),
-    External { url: String, when: ScriptTiming },
+    External {
+        url: String,
+        when: ScriptTiming,
+    },
+    /// A module script, which runs after the parse ([`ScriptTiming::Defer`]) unless it is
+    /// `async`.
+    Module(Deferred, ScriptTiming),
+}
+
+/// A script kept for the end of the parse.
+pub(crate) enum Deferred {
+    /// A classic script at this URL.
+    Classic(String),
+    /// A module script at this URL.
+    ExternalModule(String),
+    /// An inline module script, with the line of the document its source starts on.
+    InlineModule { source: String, line: u32 },
 }
 
 /// When an external script runs.
@@ -49,6 +65,15 @@ const JAVASCRIPT_MIME_TYPES: [&str; 16] = [
     "text/x-ecmascript",
     "text/x-javascript",
 ];
+
+/// Whether a script element with this `type` attribute is a module script (HTML 4.12.1,
+/// "the script's type").
+fn is_module_script_type(type_attr: Option<&str>) -> bool {
+    type_attr.is_some_and(|t| {
+        t.trim_matches(|c: char| c.is_ascii_whitespace())
+            .eq_ignore_ascii_case("module")
+    })
+}
 
 /// Whether a script element with these `type` and `language` attributes is a classic
 /// script: no type, or a JavaScript MIME type. A module or a data block is not.
@@ -102,7 +127,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
 
         let mut spent = Timer::new(None);
-        let ran = self.run_classic_script(script);
+        let ran = self.run_script_now(script);
         spent.end();
         self.script_us += spent.duration();
 
@@ -121,16 +146,12 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         !self.open_elements.iter().any(in_template)
     }
 
-    fn run_classic_script(&mut self, script: NodeId) -> bool {
-        match self.classic_script(script) {
+    fn run_script_now(&mut self, script: NodeId) -> bool {
+        match self.script_to_run(script) {
             Some(Script::Inline(source)) => {
-                // The tokenizer is just past the end tag; the source starts as many lines
-                // up as it has line breaks.
-                let end_line = u32::try_from(self.tokenizer.get_location().line).unwrap_or(0);
-                let line_breaks = u32::try_from(source.matches('\n').count()).unwrap_or(0);
                 let origin = ScriptOrigin {
-                    url: self.document.url().map(|url| url.to_string()).unwrap_or_default(),
-                    line: end_line.saturating_sub(1).saturating_sub(line_breaks),
+                    url: self.document_url(),
+                    line: self.inline_source_line(&source),
                     element: Some(script),
                 };
                 self.execute_script(&source, &origin)
@@ -140,11 +161,63 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 when: ScriptTiming::Blocking,
             }) => self.run_external_script(script, &url),
             Some(Script::External { url, when }) => {
-                self.deferred_scripts.push((script, url, when));
+                self.deferred_scripts.push((script, Deferred::Classic(url), when));
+                false
+            }
+            Some(Script::Module(module, when)) => {
+                self.deferred_scripts.push((script, module, when));
                 false
             }
             None => false,
         }
+    }
+
+    fn document_url(&self) -> String {
+        self.document.url().map(|url| url.to_string()).unwrap_or_default()
+    }
+
+    /// The line of the document inline script `source` starts on, at its end tag.
+    fn inline_source_line(&self, source: &str) -> u32 {
+        // The tokenizer is just past the end tag; the source starts as many lines up as it
+        // has line breaks.
+        let end_line = u32::try_from(self.tokenizer.get_location().line).unwrap_or(0);
+        let line_breaks = u32::try_from(source.matches('\n').count()).unwrap_or(0);
+        end_line.saturating_sub(1).saturating_sub(line_breaks)
+    }
+
+    /// Fetches the graph of module script `script` and runs it, then fires `load` at an
+    /// external one. One whose graph cannot be had is skipped, with an `error` event (HTML
+    /// 4.12.1.1, "execute the script element"). `source` is an inline one's text; `origin.url`
+    /// is the URL of an external one.
+    fn run_module_script(&mut self, script: NodeId, source: Option<&str>, origin: &ScriptOrigin) {
+        let script_source = self.script_source.clone();
+        let fetch = |url: &str| script_source.as_ref().and_then(|source| source.fetch_blocking(url));
+        let graph = self
+            .script_host
+            .as_mut()
+            .and_then(|host| host.fetch_module_graph(source, origin, &fetch));
+        let Some(graph) = graph else {
+            warn!("Could not load the module script {}", origin.url);
+            self.fire_at_script(script, "error");
+            return;
+        };
+
+        self.execute_module(&graph, origin);
+        // its promise jobs come first: the script's run ends with a checkpoint
+        self.script_checkpoint();
+        if source.is_none() {
+            self.fire_at_script(script, "load");
+        }
+    }
+
+    fn execute_module(&mut self, module: &ModuleScript, origin: &ScriptOrigin) {
+        let held = self.pin_held_nodes();
+        if let Some(host) = self.script_host.as_mut() {
+            if let Err(e) = host.execute_module_with(module, origin, lend(&mut *self.document)) {
+                log::debug!("module script {} failed: {e}", origin.url);
+            }
+        }
+        self.unpin(&held);
     }
 
     /// Fetches and runs external script `script`, then fires `load` at it. One that cannot be
@@ -238,19 +311,39 @@ impl<C: HasDocument> Html5Parser<'_, C> {
         }
     }
 
-    /// Runs the `defer` and `async` scripts, in document order, now that the document has
-    /// been parsed. `async` scripts do not run earlier than this yet.
+    /// Runs the `defer` and `async` scripts and the module scripts, in document order, now
+    /// that the document has been parsed. `async` scripts do not run earlier than this yet.
     pub(crate) fn run_deferred_scripts(&mut self) {
         let mut settled = false;
-        for (script, url, when) in std::mem::take(&mut self.deferred_scripts) {
+        for (script, deferred, when) in std::mem::take(&mut self.deferred_scripts) {
             // a `defer` script waits for the stylesheets of the document, as a blocking
             // script does; an `async` one does not
             if when == ScriptTiming::Defer && !settled {
                 self.settle_stylesheets();
                 settled = true;
             }
-            if self.run_external_script(script, &url) {
-                self.script_checkpoint();
+            match &deferred {
+                Deferred::Classic(url) => {
+                    if self.run_external_script(script, url) {
+                        self.script_checkpoint();
+                    }
+                }
+                Deferred::ExternalModule(url) => {
+                    let origin = ScriptOrigin {
+                        url: url.clone(),
+                        line: 0,
+                        element: Some(script),
+                    };
+                    self.run_module_script(script, None, &origin);
+                }
+                Deferred::InlineModule { source, line } => {
+                    let origin = ScriptOrigin {
+                        url: self.document_url(),
+                        line: *line,
+                        element: Some(script),
+                    };
+                    self.run_module_script(script, Some(source), &origin);
+                }
             }
         }
     }
@@ -299,13 +392,18 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             .any(|&child| self.document.text_value(child).is_some_and(|text| !text.is_empty()))
     }
 
-    /// What there is to run for a script element: `None` when it is not a classic script,
-    /// has nothing in it, or is external with nowhere to get it from.
-    fn classic_script(&self, script: NodeId) -> Option<Script> {
+    /// What there is to run for a script element: `None` when it is neither a classic nor a
+    /// module script, is a `nomodule` classic one, has nothing in it, or is external with
+    /// nowhere to get it from.
+    fn script_to_run(&self, script: NodeId) -> Option<Script> {
         let attributes = self.document.attributes(script);
         let attribute = |name: &str| attributes.and_then(|a| a.get(name));
 
-        if !is_classic_script_type(attribute("type"), attribute("language")) {
+        let module = is_module_script_type(attribute("type"));
+        // a browser that runs modules leaves the fallback for those that do not
+        if !module
+            && (!is_classic_script_type(attribute("type"), attribute("language")) || attribute("nomodule").is_some())
+        {
             return None;
         }
         // an SVG script names its file with `href`; those are not loaded yet
@@ -326,6 +424,14 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 Err(_) => self.document.url()?.join(src).ok()?,
             };
 
+            if module {
+                let when = if attribute("async").is_some() {
+                    ScriptTiming::Async
+                } else {
+                    ScriptTiming::Defer
+                };
+                return Some(Script::Module(Deferred::ExternalModule(url.to_string()), when));
+            }
             return Some(Script::External {
                 url: url.to_string(),
                 when: if attribute("async").is_some() {
@@ -345,7 +451,20 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             .filter_map(|&child| self.document.text_value(child))
             .collect();
 
-        (!source.is_empty()).then_some(Script::Inline(source))
+        if source.is_empty() {
+            return None;
+        }
+        if module {
+            // an inline module is deferred too, unless it is `async` (HTML 4.12.1.1)
+            let when = if attribute("async").is_some() {
+                ScriptTiming::Async
+            } else {
+                ScriptTiming::Defer
+            };
+            let line = self.inline_source_line(&source);
+            return Some(Script::Module(Deferred::InlineModule { source, line }, when));
+        }
+        Some(Script::Inline(source))
     }
 }
 
@@ -407,6 +526,37 @@ mod script_tests {
             if source.starts_with("throw") {
                 return Err(ScriptError::new(ScriptErrorKind::Exception, "thrown"));
             }
+            Ok(ScriptValue::Undefined)
+        }
+
+        /// An inline module that names `missing` imports what cannot be had; an external one is
+        /// fetched with `fetch`. The graph is the module's text.
+        fn fetch_module_graph(
+            &mut self,
+            source: Option<&str>,
+            origin: &ScriptOrigin,
+            fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+        ) -> Option<ModuleScript> {
+            match source {
+                Some(source) if source.contains("missing") => {
+                    fetch("https://example.test/missing.js").map(ModuleScript)
+                }
+                Some(source) => Some(ModuleScript(source.to_owned())),
+                None => fetch(&origin.url).map(ModuleScript),
+            }
+        }
+
+        fn execute_module_with(
+            &mut self,
+            module: &ModuleScript,
+            origin: &ScriptOrigin,
+            _lent: Lent<'_>,
+        ) -> std::result::Result<ScriptValue, ScriptError> {
+            self.0.lock().push(Call::Execute {
+                source: module.0.clone(),
+                url: origin.url.clone(),
+                line: origin.line,
+            });
             Ok(ScriptValue::Undefined)
         }
 
@@ -538,14 +688,17 @@ mod script_tests {
             "language=\"javascript1.5\"",
             // the type decides when both are there
             "type=\"text/javascript\" language=\"vbscript\"",
-            // no module support, so nomodule scripts are for this parser
-            "nomodule",
+            // a module script, after the parse
+            "type=\"module\"",
+            "type=\" MODULE \"",
         ] {
             assert!(run(attrs), "<script {attrs}> did not run");
         }
 
         for attrs in [
-            "type=\"module\"",
+            // the fallback for a browser without modules
+            "nomodule",
+            "type=\"text/javascript\" nomodule",
             "type=\"text/plain\"",
             "type=\"application/json\"",
             "type=\"importmap\"",
@@ -751,6 +904,68 @@ mod script_tests {
         assert_eq!(ran(html), ["inline1()", "block()", "inline2()", "d1()", "a1()", "d2()"]);
     }
 
+    /// HTML 4.12.1.1: a module script is deferred, inline or not, unless it is `async`.
+    #[test]
+    fn module_scripts_run_after_the_parse_in_document_order_with_the_deferred_ones() {
+        let html = "<script type=\"module\">inlineModule()</script><script defer src=\"/d1.js\"></script>\
+                    <script>inline()</script><script type=\"module\" src=\"/m.js\"></script>\
+                    <script type=\"module\" async src=\"/am.js\"></script>\
+                    <script nomodule>fallback()</script><script nomodule src=\"/nm.js\"></script>";
+
+        let (ran, fetched) = external(html);
+        let ran: Vec<&str> = ran.iter().map(|(source, _)| source.as_str()).collect();
+        assert_eq!(ran, ["inline()", "inlineModule()", "d1()", "m()", "am()"]);
+        assert_eq!(
+            fetched,
+            [
+                "https://example.test/d1.js",
+                "https://example.test/m.js",
+                "https://example.test/am.js"
+            ]
+        );
+    }
+
+    /// An external module script fires `load` after it ran; one whose graph cannot be had,
+    /// inline or not, fires `error` and does not run.
+    #[test]
+    fn a_module_script_fires_load_or_error() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let options = Html5ParserOptions {
+            scripting_enabled: true,
+            stylesheets: None,
+            scripts: Some(Box::new(Recorder(Arc::clone(&calls)))),
+            script_sources: Some(Arc::new(Files::default())),
+        };
+        let mut stream = ByteStream::from_str(
+            "<script type=\"module\" src=\"/m.js\"></script><script type=\"module\" src=\"/missing.js\"></script>\
+             <script type=\"module\">import './missing.js'</script>\n<script type=\"module\">\nok()</script>",
+            Encoding::UTF8,
+        );
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut doc = DocumentBuilderImpl::new_document::<Config>(Some(url));
+        let _ = Html5Parser::<Config>::parse_document(&mut stream, &mut doc, Some(options));
+
+        let seen: Vec<String> = calls
+            .lock()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Execute { url, line, .. } => Some(format!("{url} {line}")),
+                Call::Event(kind) => Some(kind.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "https://example.test/m.js 0",
+                "load",
+                "error",
+                "error",
+                "https://example.test/ 1"
+            ]
+        );
+    }
+
     #[test]
     fn each_script_is_followed_by_a_checkpoint() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -835,7 +1050,7 @@ mod script_tests {
     fn external_scripts_that_are_not_fetched() {
         for html in [
             "<script src=\"\"></script>",
-            "<script type=\"module\" src=\"/a.js\"></script>",
+            "<script nomodule src=\"/a.js\"></script>",
             "<script type=\"text/plain\" src=\"/a.js\"></script>",
             "<template><script src=\"/a.js\"></script></template>",
             "<svg><script href=\"/a.js\"></script></svg>",

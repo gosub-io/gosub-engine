@@ -10,8 +10,8 @@ use gosub_interface::css3::CssSystem;
 use gosub_interface::document::Document as _;
 use gosub_interface::node::QuirksMode;
 use gosub_interface::script::{
-    DocumentReadiness, DomEvent, Lent, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin, ScriptTerminator,
-    ScriptValue,
+    DocumentReadiness, DomEvent, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
+    ScriptTerminator, ScriptValue,
 };
 use gosub_shared::byte_stream::{ByteStream, Confidence, Encoding};
 use gosub_sonar::ReferrerPolicy;
@@ -114,6 +114,34 @@ impl ScriptHost for UntilCancelled {
         }
         self.host
             .execute_with(source, origin, with_layout(&mut self.layout, lent))
+    }
+
+    fn fetch_module_graph(
+        &mut self,
+        source: Option<&str>,
+        origin: &ScriptOrigin,
+        fetch: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Option<ModuleScript> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        self.host.fetch_module_graph(source, origin, fetch)
+    }
+
+    fn execute_module_with(
+        &mut self,
+        module: &ModuleScript,
+        origin: &ScriptOrigin,
+        lent: Lent<'_>,
+    ) -> Result<ScriptValue, ScriptError> {
+        if self.cancel.is_cancelled() {
+            return Err(ScriptError::new(
+                ScriptErrorKind::Unavailable,
+                "the navigation was cancelled",
+            ));
+        }
+        self.host
+            .execute_module_with(module, origin, with_layout(&mut self.layout, lent))
     }
 
     fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
