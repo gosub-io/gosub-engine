@@ -37,6 +37,11 @@ type Attempt = Shared<BoxFuture<'static, Result<Answer, Failure>>>;
 /// [`AskFallback::ask`] returns; the answer goes to its [`FallbackReply`], at once or later.
 pub trait AskFallback: Send + Sync {
     fn ask(&self, question: FallbackQuestion, reply: FallbackReply);
+
+    /// The server answered again while a question was out: its reply is no longer wanted, see
+    /// [`FallbackReply::wanted`]. Called after the reply stopped being wanted, under no lock of
+    /// the resolver.
+    fn withdrawn(&self) {}
 }
 
 /// Whether the system's resolver may look names up while the DoH or DoT server cannot be used.
@@ -607,11 +612,19 @@ impl Inner {
         let (answered, outage) = (Arc::clone(&self.answered), Arc::clone(&self.outage));
         let consent = Arc::clone(&self.consent);
         let name = self.server.name.clone();
+        let ask = self.ask.clone();
         let on_reply: OnReply = Arc::new(move || {
             heard(&answered, &outage, &name);
-            let mut consent = consent.lock();
-            if consent.given() {
-                consent.forget();
+            let withdrawn = {
+                let mut consent = consent.lock();
+                let out = consent.asking.is_some();
+                if consent.given() {
+                    consent.forget();
+                }
+                out
+            };
+            if let Some(question) = ask.as_ref().filter(|_| withdrawn) {
+                question.ask.withdrawn();
             }
         });
         client(
@@ -2149,6 +2162,8 @@ mod tests {
         answers: Mutex<Vec<FallbackReply>>,
         /// Answers each question before `ask` returns.
         at_once: Mutex<Option<FallbackAnswer>>,
+        /// How often the resolver said it stopped waiting.
+        withdrawn: std::sync::atomic::AtomicUsize,
     }
 
     impl Asker {
@@ -2176,6 +2191,10 @@ mod tests {
                 Some(answer) => reply.answer(answer),
                 None => self.answers.lock().push(reply),
             }
+        }
+
+        fn withdrawn(&self) {
+            self.withdrawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2382,6 +2401,8 @@ mod tests {
         );
         recover(&server, &dns, probe_every).await;
         assert!(!asker.wanted(), "the open question was not dropped");
+        // Said once, so the asker can take the question away without waiting for the next.
+        assert_eq!(asker.withdrawn.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         server.set(Behaviour::Silent);
         assert_eq!(

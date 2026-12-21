@@ -1023,6 +1023,13 @@ impl gosub_dns::AskFallback for LinkAsker {
             let reply = self.waiting.lock().remove(&id);
             drop(reply);
         }
+        // The server may have answered since the question was numbered, before it was kept
+        // here for `withdrawn` to find.
+        self.withdraw();
+    }
+
+    fn withdrawn(&self) {
+        self.withdraw();
     }
 }
 
