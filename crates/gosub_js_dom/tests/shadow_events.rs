@@ -414,3 +414,27 @@ fn the_target_is_cleared_after_a_dispatch_that_stays_in_a_shadow_tree() {
         ],
     );
 }
+
+/// Builds `deep`, a chain of 20000 elements under the body, deeper than the parser allows,
+/// `other`, a second one, and `ms(f)`, how long `f()` takes in milliseconds.
+const DEEP: &str = "globalThis.deep = document.body; globalThis.other = document.body;
+    for (let i = 0; i < 20000; i++) deep = deep.appendChild(document.createElement('div'));
+    for (let i = 0; i < 20000; i++) other = other.appendChild(document.createElement('p'));
+    globalThis.ms = (f) => { const t = Date.now(); f(); return Date.now() - t; };
+    true";
+
+/// The path of a deep node, and the relatedTarget at each of its stops, take one walk up the
+/// tree, not one for every stop.
+#[test]
+fn the_path_of_a_deep_node_is_built_in_one_walk() {
+    run(
+        "<body></body>",
+        &[
+            Step::Js(DEEP),
+            Step::Js(
+                "const took = ms(() => deep.dispatchEvent(new FocusEvent('x', { bubbles: true, relatedTarget: other })));
+                 took < 3500 || took",
+            ),
+        ],
+    );
+}

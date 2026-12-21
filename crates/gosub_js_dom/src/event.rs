@@ -9,6 +9,7 @@
 //! with it an event that is not initialized), `AbortSignal` for a listener's `signal`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Instant;
@@ -26,7 +27,7 @@ use gosub_interface::node::{NodeType, ShadowRootMode, SlotAssignmentMode};
 use gosub_shared::node::NodeId;
 
 use crate::activation;
-use crate::node::{dom_root, Node};
+use crate::node::Node;
 use crate::realm::{dom, read, wrap};
 use crate::tree::DomTree;
 
@@ -923,7 +924,8 @@ enum Parent {
 /// `related` is the event's relatedTarget when it is a node; `composed` and `load` are what
 /// the event is.
 fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: bool, load: bool) -> (Vec<Step>, bool) {
-    let first_root = dom_root(doc, target);
+    let roots = Roots::new(doc);
+    let first_root = roots.of(target);
     // "get the parent": a non-composed event does not leave the shadow tree it starts in
     let get_parent = |node: NodeId| -> Option<Parent> {
         if let Some(host) = doc.shadow_host(node) {
@@ -934,7 +936,7 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
         }
         assigned_slot(doc, node).or_else(|| doc.parent(node)).map(Parent::Node)
     };
-    let related_at = |against: Option<NodeId>| related.map(|related| retarget(doc, related, against));
+    let related_at = |against: Option<NodeId>| related.map(|related| retarget(&roots, related, against));
 
     let related_here = related_at(Some(target));
     // step 5: an event whose relatedTarget is retargeted to its target goes nowhere
@@ -957,7 +959,7 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
         let mut slot_in_closed_tree = false;
         if slottable.take().is_some() {
             if let Parent::Node(slot) = at {
-                slot_in_closed_tree = is_closed_root(doc, dom_root(doc, slot));
+                slot_in_closed_tree = is_closed_root(doc, roots.of(slot));
             }
         }
         let node = match at {
@@ -973,11 +975,11 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
             slot_in_closed_tree,
         };
         match node {
-            Some(node) if !shadow_including_ancestor(doc, target_root, node) => {
+            Some(node) if !roots.shadow_including_ancestor(target_root, node) => {
                 if related == Some(node) {
                     break;
                 }
-                target_root = dom_root(doc, node);
+                target_root = roots.of(node);
                 steps.push(Step {
                     node: Some(node),
                     target: Some(node),
@@ -994,7 +996,7 @@ fn steps(doc: &dyn DomTree, target: NodeId, related: Option<NodeId>, composed: b
         }
         parent = node.and_then(get_parent);
     }
-    let in_shadow_tree = |node: Option<NodeId>| node.is_some_and(|node| doc.shadow_host(dom_root(doc, node)).is_some());
+    let in_shadow_tree = |node: Option<NodeId>| node.is_some_and(|node| doc.shadow_host(roots.of(node)).is_some());
     let clear = steps
         .iter()
         .rev()
@@ -1009,29 +1011,67 @@ fn is_closed_root(doc: &dyn DomTree, id: NodeId) -> bool {
         .is_some_and(|init| init.mode == ShadowRootMode::Closed)
 }
 
-/// Whether `ancestor` is a shadow-including inclusive ancestor of `node` (DOM 4.2.2).
-fn shadow_including_ancestor(doc: &dyn DomTree, ancestor: NodeId, node: NodeId) -> bool {
-    let mut at = Some(node);
-    while let Some(node) = at {
-        if node == ancestor {
-            return true;
+/// The roots of nodes, each walk up the tree kept: the event path asks for the root of every
+/// stop, and walking up from each one again makes a deep tree's path quadratic.
+struct Roots<'d> {
+    doc: &'d dyn DomTree,
+    known: RefCell<HashMap<NodeId, NodeId>>,
+}
+
+impl<'d> Roots<'d> {
+    fn new(doc: &'d dyn DomTree) -> Self {
+        Self {
+            doc,
+            known: RefCell::new(HashMap::new()),
         }
-        at = doc.parent(node).or_else(|| doc.shadow_host(node));
     }
-    false
+
+    /// The root of `id`, as `dom_root` gives it.
+    fn of(&self, id: NodeId) -> NodeId {
+        let mut known = self.known.borrow_mut();
+        let mut walked = Vec::new();
+        let mut at = id;
+        let root = loop {
+            if let Some(&root) = known.get(&at) {
+                break root;
+            }
+            walked.push(at);
+            match self.doc.parent(at) {
+                Some(parent) => at = parent,
+                None => break at,
+            }
+        };
+        known.extend(walked.into_iter().map(|node| (node, root)));
+        root
+    }
+
+    /// Whether `root`, a root, is a shadow-including inclusive ancestor of `node` (DOM 4.2.2):
+    /// the root of `node`, or of its tree's host, and so on.
+    fn shadow_including_ancestor(&self, root: NodeId, node: NodeId) -> bool {
+        let mut at = self.of(node);
+        loop {
+            if at == root {
+                return true;
+            }
+            match self.doc.shadow_host(at) {
+                Some(host) => at = self.of(host),
+                None => return false,
+            }
+        }
+    }
 }
 
 /// DOM 4.2.2's "retarget" `node` against `against`, a node, or `None` for an object that is
 /// not one: the host of its shadow tree, and of that one's, until the tree is one `against`
 /// is in.
-fn retarget(doc: &dyn DomTree, node: NodeId, against: Option<NodeId>) -> NodeId {
+fn retarget(roots: &Roots<'_>, node: NodeId, against: Option<NodeId>) -> NodeId {
     let mut node = node;
     loop {
-        let root = dom_root(doc, node);
-        let Some(host) = doc.shadow_host(root) else {
+        let root = roots.of(node);
+        let Some(host) = roots.doc.shadow_host(root) else {
             return node;
         };
-        if against.is_some_and(|against| shadow_including_ancestor(doc, root, against)) {
+        if against.is_some_and(|against| roots.shadow_including_ancestor(root, against)) {
             return node;
         }
         node = host;
@@ -1091,7 +1131,7 @@ fn path<'s, R: Runtime>(
         };
         let related = match related_node {
             Some(node) => {
-                let node = read::<R, _>(s, |doc| retarget(doc, node, None))?;
+                let node = read::<R, _>(s, |doc| retarget(&Roots::new(doc), node, None))?;
                 Some(wrap::<R>(s, node)?)
             }
             None => related,
