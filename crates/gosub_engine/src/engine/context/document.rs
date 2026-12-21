@@ -1419,7 +1419,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// Current scroll offset in CSS pixels.
-    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn scroll_xy(&self) -> (f64, f64) {
         (self.scroll_x, self.scroll_y)
     }
