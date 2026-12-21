@@ -4846,9 +4846,9 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mimetype-detector"
-version = "0.3.13"
+version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e4fc4acc63dc55c62fb8531c8cc422705f3a587132a1d3de1ded7c4c2964029"
+checksum = "0d8d9b278a4137dcc2dc48e58d9cca0347440d87f91dd066910d2f9a0bf8d124"
 
 [[package]]
 name = "minicov"
