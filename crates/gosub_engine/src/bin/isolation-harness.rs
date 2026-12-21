@@ -1376,9 +1376,16 @@ fn engine_dns_ask() -> i32 {
                 ));
             }
             // The system's resolver answered the lookup started again; a no that reached the
-            // network process instead would fail it on the DoH server's refused connection.
-            if !error.contains("failed to lookup address information") {
-                return Err(format!("after the allow, the system resolver did not answer: {error}"));
+            // network process instead would fail it on the DoH server. The error is the one the
+            // system's resolver gives here, in the platform's words.
+            let system = match gosub_dns::lookup(&gosub_dns::System, "b.test", gosub_dns::Purpose::Page).await {
+                Ok(answer) => return Err(format!("the system's resolver knows b.test: {answer:?}")),
+                Err(e) => e.to_string(),
+            };
+            if !error.contains(&system) {
+                return Err(format!(
+                    "after the allow, the system resolver did not answer: {error}, want {system}"
+                ));
             }
             Ok(())
         }
