@@ -6,6 +6,9 @@
 //! is shared. Bytes cross into Rust as a binary string, one code unit per byte, as in
 //! `text_encoding`.
 //!
+//! Those copies are out of the script heap, so the store holds at most [`BLOB_URL_BYTES`];
+//! a blob URL that does not fit is a `QuotaExceededError`.
+//!
 //! Not done: `File`, `FileReader`, `stream()`, and the origin check of `revokeObjectURL`.
 
 use std::collections::HashMap;
@@ -15,6 +18,15 @@ use gosub_js::{DomString, ErrorKind, JsResult, Runtime, Scope, ScriptOrigin};
 use gosub_js_macros::{namespace, Trace};
 use parking_lot::Mutex;
 use uuid::Uuid;
+
+use crate::dom_exception::{throw, ErrorName};
+
+/// The most bytes the blob URLs of one document hold together, as [`BlobUrls`] counts them.
+pub const BLOB_URL_BYTES: usize = 64 * 1024 * 1024;
+
+/// What each blob URL counts for on top of its bytes, its URL and its type, so URLs of empty
+/// blobs fill the store too.
+const ENTRY_BYTES: usize = 64;
 
 /// What a blob URL names: the blob's bytes and its `type`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,7 +39,19 @@ pub struct BlobEntry {
 /// The blob URLs of one document, as `URL.createObjectURL` made them and until
 /// `URL.revokeObjectURL` takes them back. Clones share the store.
 #[derive(Clone, Debug, Default)]
-pub struct BlobUrls(Arc<Mutex<HashMap<String, BlobEntry>>>);
+pub struct BlobUrls(Arc<Mutex<Entries>>);
+
+#[derive(Debug, Default)]
+struct Entries {
+    entries: HashMap<String, BlobEntry>,
+    /// What the entries count for together ([`cost`]).
+    bytes: usize,
+}
+
+/// What `url` naming `entry` counts for against [`BLOB_URL_BYTES`].
+fn cost(url: &str, entry: &BlobEntry) -> usize {
+    entry.bytes.len() + entry.kind.len() + url.len() + ENTRY_BYTES
+}
 
 impl BlobUrls {
     /// What `url` names, a fragment left out (File API 8.3.1); `None` for a URL that names no
@@ -35,15 +59,27 @@ impl BlobUrls {
     #[must_use]
     pub fn get(&self, url: &str) -> Option<BlobEntry> {
         let url = url.split_once('#').map_or(url, |(url, _)| url);
-        self.0.lock().get(url).cloned()
+        self.0.lock().entries.get(url).cloned()
     }
 
-    fn insert(&self, url: String, entry: BlobEntry) {
-        self.0.lock().insert(url, entry);
+    /// Adds `url`, a new one; `false`, and nothing added, when it does not fit in
+    /// [`BLOB_URL_BYTES`].
+    fn insert(&self, url: String, entry: BlobEntry) -> bool {
+        let cost = cost(&url, &entry);
+        let mut store = self.0.lock();
+        if store.bytes.saturating_add(cost) > BLOB_URL_BYTES {
+            return false;
+        }
+        store.bytes += cost;
+        store.entries.insert(url, entry);
+        true
     }
 
     fn remove(&self, url: &str) {
-        self.0.lock().remove(url);
+        let mut store = self.0.lock();
+        if let Some(entry) = store.entries.remove(url) {
+            store.bytes -= cost(url, &entry);
+        }
     }
 }
 
@@ -56,14 +92,24 @@ pub struct BlobStore {
 
 #[namespace(name = "BlobStore")]
 impl BlobStore {
-    /// A new blob URL of `origin` for `bytes`, a binary string.
+    /// A new blob URL of `origin` for `bytes`, a binary string; a `QuotaExceededError` when
+    /// the document's blob URLs have no room for it.
     #[operation]
-    fn register(&self, origin: String, bytes: DomString, kind: String) -> String {
+    fn register<'s, R: Runtime>(
+        &self,
+        s: &mut R::Scope<'s>,
+        origin: String,
+        bytes: DomString,
+        kind: String,
+    ) -> JsResult<String> {
         // each unit is a byte: the script made the string so
         let bytes = bytes.to_utf16().into_iter().map(|unit| unit as u8).collect();
         let url = format!("blob:{origin}/{}", Uuid::new_v4());
-        self.urls.insert(url.clone(), BlobEntry { bytes, kind });
-        url
+        if !self.urls.insert(url.clone(), BlobEntry { bytes, kind }) {
+            let message = "Failed to execute 'createObjectURL' on 'URL': the document's blob URLs are full.";
+            return Err(throw::<R>(s, ErrorName::QuotaExceededError, message));
+        }
+        Ok(url)
     }
 
     #[operation]

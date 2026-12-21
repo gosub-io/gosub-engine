@@ -4878,6 +4878,27 @@ pub(crate) mod tests {
             assert!(asked.lock().iter().all(|request| !request.url.starts_with("blob:")));
         }
 
+        /// The bytes of blob URLs are out of the script heap: the document's store has a limit,
+        /// and a revoked URL makes room again.
+        #[test]
+        fn blob_urls_stop_at_the_store_limit() {
+            let (mut host, mut doc, _) = serving();
+
+            assert_eq!(
+                settled(
+                    &mut host,
+                    &mut doc,
+                    "const b = new Blob([new Uint8Array(1 << 20)]); const urls = []; let full; \
+                     try { for (let i = 0; i < 100; i++) { urls.push(URL.createObjectURL(b)) } } \
+                     catch (e) { full = e.name } \
+                     URL.revokeObjectURL(urls[0]); \
+                     fetch(URL.createObjectURL(b)).then(r => r.text()) \
+                       .then(body => { done = [urls.length, full, body.length].join() })"
+                ),
+                text("63,QuotaExceededError,1048576")
+            );
+        }
+
         #[test]
         fn a_request_is_what_fetch_sends() {
             let (mut host, mut doc, asked) = serving();
