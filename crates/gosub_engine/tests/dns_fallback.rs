@@ -111,6 +111,16 @@ async fn serve_recording(
     (port, seen)
 }
 
+/// The requests among `seen` for the page at `/`: not the icon the engine asks for once the
+/// page is in.
+fn page_requests(seen: &parking_lot::Mutex<Vec<String>>) -> Vec<String> {
+    seen.lock()
+        .iter()
+        .filter(|request| request.starts_with("GET / "))
+        .cloned()
+        .collect()
+}
+
 /// A 200 with `body` as HTML.
 fn html(body: &str) -> String {
     format!(
@@ -812,7 +822,7 @@ async fn a_failed_address_with_a_fragment_is_fetched_again() {
     answer(&engine, DnsFallbackAnswer::UntilRecovered);
     let got = told_until(&mut events, finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
-    assert_eq!(seen.lock().len(), 1, "the page was not fetched");
+    assert_eq!(page_requests(&seen).len(), 1, "the page was not fetched once");
 
     let _ = engine.shutdown().await;
     task.abort();
@@ -861,7 +871,7 @@ async fn a_followed_link_keeps_its_referrer_policy() {
     answer(&engine, DnsFallbackAnswer::UntilRecovered);
     let got = told_until(&mut events, finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
-    let requests = seen.lock().clone();
+    let requests = page_requests(&seen);
     assert_eq!(requests.len(), 1, "{requests:?}");
     let referer = requests[0]
         .lines()
