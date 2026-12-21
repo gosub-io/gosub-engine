@@ -1011,14 +1011,15 @@ impl gosub_dns::AskFallback for LinkAsker {
     fn ask(&self, question: gosub_dns::FallbackQuestion, reply: gosub_dns::FallbackReply) {
         self.withdraw();
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.waiting.lock().insert(id, reply);
-        if self
-            .link_tx
-            .lock()
-            .send(&FromNet::AskDnsFallback { id, question })
-            .is_err()
-        {
-            // Dropped unanswered: a no.
+        // The link is held from before the question is kept until it is sent: a withdrawal of
+        // it cannot reach the broker ahead of the question.
+        let failed = {
+            let mut link = self.link_tx.lock();
+            self.waiting.lock().insert(id, reply);
+            link.send(&FromNet::AskDnsFallback { id, question }).is_err()
+        };
+        if failed {
+            // Dropped unanswered, not under the link: a no, which may ask about the next name.
             let reply = self.waiting.lock().remove(&id);
             drop(reply);
         }
