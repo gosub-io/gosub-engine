@@ -1291,8 +1291,8 @@ fn engine_dns_ask() -> i32 {
             return 1;
         };
         // Whether the next navigation of the tab that ends fails waiting for the answer, and
-        // whether the question about `host` was told on the way.
-        let mut ended = async |host: &str| -> Result<(bool, bool), String> {
+        // whether the question about `host` was told on the way; and the error it ended on.
+        let mut ended = async |host: &str| -> Result<(bool, bool, String), String> {
             let mut asked = false;
             let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 loop {
@@ -1302,7 +1302,7 @@ fn engine_dns_ask() -> i32 {
                             tab_id,
                             event: NavigationEvent::Failed { error, .. },
                         }) if tab_id == tab.tab_id => {
-                            return Ok(format!("{error:?}").contains("waits for your answer"));
+                            return Ok(format!("{error:?}"));
                         }
                         Ok(EngineEvent::Navigation {
                             tab_id,
@@ -1315,13 +1315,14 @@ fn engine_dns_ask() -> i32 {
             })
             .await
             .unwrap_or_else(|_| Err("the navigation did not end".to_string()))?;
-            Ok((waited, asked))
+            Ok((waited.contains("waits for your answer"), asked, waited))
         };
         let result = async {
             tab.navigate("http://a.test/")
                 .await
                 .map_err(|e| format!("navigate: {e:?}"))?;
-            let first = ended("a.test").await?;
+            let (waited, asked, _) = ended("a.test").await?;
+            let first = (waited, asked);
             if first != (true, true) {
                 return Err(format!(
                     "first navigation (waited, asked): {first:?}, want (true, true)"
@@ -1337,7 +1338,8 @@ fn engine_dns_ask() -> i32 {
                 tab.navigate("http://b.test/")
                     .await
                     .map_err(|e| format!("navigate: {e:?}"))?;
-                second = ended("b.test").await?;
+                let (waited, asked, _) = ended("b.test").await?;
+                second = (waited, asked);
                 if second.1 {
                     break;
                 }
@@ -1356,11 +1358,17 @@ fn engine_dns_ask() -> i32 {
             }
             engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
             // No navigation of our own: the engine starts the tab's again.
-            let again = ended("b.test").await?;
-            if again != (false, false) {
+            let (waited, asked, error) = ended("b.test").await?;
+            if (waited, asked) != (false, false) {
                 return Err(format!(
-                    "after the allow (waited, asked): {again:?}, want (false, false)"
+                    "after the allow (waited, asked): {:?}, want (false, false)",
+                    (waited, asked)
                 ));
+            }
+            // The system's resolver answered the lookup started again; a no that reached the
+            // network process instead would fail it on the DoH server's refused connection.
+            if !error.contains("failed to lookup address information") {
+                return Err(format!("after the allow, the system resolver did not answer: {error}"));
             }
             Ok(())
         }
