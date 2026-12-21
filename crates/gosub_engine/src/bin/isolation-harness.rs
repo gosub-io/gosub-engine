@@ -182,6 +182,7 @@ fn main() {
         "nameservers" => nameservers(),
         "dns-live" => dns_live(),
         "doh" => doh(),
+        "untrusted" => untrusted(),
         "decode" => decode(),
         "decode-garbage" => decode_garbage(),
         "decode-many" => decode_many(),
@@ -1227,6 +1228,95 @@ fn doh() -> i32 {
         }
         other => {
             eprintln!("doh.test did not load through the network process: {other:?}");
+            1
+        }
+    }
+}
+
+/// A server whose certificate no trust store has, reached from the sandboxed network process
+/// with the platform's verifier: as the DoH server (`doh`) or as a page over HTTPS (`https`).
+/// The verifier has to run there and refuse the certificate; a lookup or connection that ends
+/// any other way (the verifier cannot run in the sandbox) fails the scenario. The server runs
+/// in the test; its port is the argument.
+fn untrusted() -> i32 {
+    use gosub_engine::net::process::client::NetProcess;
+    use gosub_engine::net::process::protocol::FetchOutcome;
+    use gosub_engine::net::ssrf::AddressSpace;
+
+    let args: Vec<String> = std::env::args().collect();
+    let (Some(variant), Some(tls_port)) = (args.get(2), args.get(3)) else {
+        eprintln!("usage: untrusted <doh|https> <TLS server port>");
+        return 2;
+    };
+    let Some(tls_port) = tls_port.parse::<u16>().ok().filter(|&port| port != 0) else {
+        eprintln!("'{tls_port}' is not a port");
+        return 2;
+    };
+    let url = format!("https://dns.test:{tls_port}/dns-query");
+    let (dns, target) = match variant.as_str() {
+        "doh" => {
+            let dns = gosub_dns::DnsConfig::from_settings_and_files(
+                |key| {
+                    match key {
+                        "dns.mode" => "doh",
+                        "dns.remote.doh.url" => url.as_str(),
+                        "dns.remote.bootstrap" => "127.0.0.1",
+                        "dns.remote.fallback" => "off",
+                        "dns.remote.timeout" => "2",
+                        "dns.remote.retries" => "1",
+                        _ => "",
+                    }
+                    .to_string()
+                },
+                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            );
+            if !dns.errors().is_empty() {
+                eprintln!("the DNS settings have errors: {:?}", dns.errors());
+                return 1;
+            }
+            // Never reached: the lookup fails first.
+            (dns, "http://doh.test/".to_string())
+        }
+        "https" => (
+            gosub_dns::DnsConfig::default(),
+            format!("https://localhost:{tls_port}/"),
+        ),
+        other => {
+            eprintln!("unknown variant {other:?}; one of doh, https");
+            return 2;
+        }
+    };
+    let settings = gosub_engine::net::FetcherSettings {
+        dns,
+        ..gosub_engine::net::FetcherSettings::default()
+    };
+    let net = match NetProcess::spawn(None, settings) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("could not spawn the network process: {e}");
+            return 1;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        eprintln!("could not start a runtime");
+        return 1;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let out = gosub_engine::net::process::client::Outbound {
+        reach: AddressSpace::Loopback,
+        ..gosub_engine::net::process::client::Outbound::get(target.clone())
+    };
+    let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
+    net.shutdown();
+    match outcome {
+        // Not just any refusal: without trustd the verifier refuses every certificate, with
+        // an internal error instead.
+        FetchOutcome::Error(e) if e.contains("invalid peer certificate: UnknownIssuer") => {
+            println!("{target} ({variant}): the platform's verifier refused the certificate: {e}");
+            0
+        }
+        other => {
+            eprintln!("{target} ({variant}) did not end on the certificate: {other:?}");
             1
         }
     }

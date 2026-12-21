@@ -568,7 +568,8 @@ fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>
     let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
     let issuer = Issuer::new(ca_params, ca_key);
     let key = KeyPair::generate().expect("server key");
-    let cert = CertificateParams::new(vec!["dns.test".to_string()])
+    // localhost too, for a page fetched from it over HTTPS.
+    let cert = CertificateParams::new(vec!["dns.test".to_string(), "localhost".to_string()])
         .expect("server params")
         .signed_by(&key, &issuer)
         .expect("server certificate");
@@ -677,6 +678,37 @@ fn the_network_process_asks_a_doh_server() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
+}
+
+#[cfg(target_os = "macos")]
+fn expect_untrusted(variant: &str) {
+    let (port, _, asked) = doh_server();
+    let out = Command::new(harness())
+        .args(["untrusted", variant, &port.to_string()])
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "untrusted scenario ({variant}) failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(asked.lock().is_empty(), "{:?}", asked.lock());
+}
+
+/// The platform's verifier checks a DoH server's certificate inside the sandbox: one that no
+/// trust store has is refused. Security.framework needs trustd for that.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_network_process_checks_a_doh_certificate_with_the_platform_verifier() {
+    expect_untrusted("doh");
+}
+
+/// The same for a page over HTTPS.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_network_process_checks_an_https_certificate_with_the_platform_verifier() {
+    expect_untrusted("https");
 }
 
 /// A *spawned* child must run under the restricted token, not fall back to
