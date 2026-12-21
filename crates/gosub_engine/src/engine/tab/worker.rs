@@ -2495,6 +2495,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// ends as cancelled; the page shown so far is in none of the new entries.
     fn restore_history(&mut self, history: History) {
         let (history, target) = history.restored();
+        // The failure the old history ended on is not started again, also when nothing in the
+        // new one loads.
+        self.drop_dns_retry();
+        self.failure_page_due = None;
+        self.failure_page_late = None;
         if let Some((nav_id, url)) = self.active_nav.as_ref().filter(|_| self.is_loading).map(|a| {
             a.cancel.cancel();
             (a.nav_id, a.url.clone())

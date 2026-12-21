@@ -996,3 +996,29 @@ async fn the_shells_page_for_a_second_failure_is_shown() {
     let _ = engine.shutdown().await;
     task.abort();
 }
+
+/// A history restored over a navigation that failed waiting: the allow does not start the old
+/// navigation again, also when nothing in the new history can be shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_history_drops_the_failure_it_replaced() {
+    let (mut engine, _closed) = engine();
+    let task = tokio::spawn(engine.start().expect("engine start"));
+    engine.set_dns_fallback_prompt(true).await;
+    let mut events = engine.subscribe_events();
+    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let tab = zone.tab_builder().create().await.expect("tab");
+
+    tab.navigate("http://a.test/").await.unwrap();
+    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+    let history = gosub_engine::tab::History::default();
+    tab.send(TabCommand::RestoreHistory { history }).await.unwrap();
+    // Give the tab its turn with the restore.
+    let _ = told_within(&mut events, Duration::from_millis(300)).await;
+
+    answer(&engine, DnsFallbackAnswer::UntilRecovered);
+    assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
+
+    let _ = engine.shutdown().await;
+    task.abort();
+}
