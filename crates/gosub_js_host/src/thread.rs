@@ -251,6 +251,11 @@ impl ScriptThread {
     /// in the page's [`Slot`].
     pub fn lend_with(&self, lender: Lender) {
         *self.shared.lender.lock() = Some(lender);
+        // The thread takes the lender with its next work and checks the page's timers after
+        // it. A timer that came due while there was no lender waits for that, so give it one.
+        if let Queue::Started(jobs) = &*self.queue.lock() {
+            let _ = jobs.send(Work::Task(Box::new(|_| {})));
+        }
     }
 
     /// Queues a script and returns its id. Scripts run in the order they are queued, and
@@ -1343,6 +1348,41 @@ mod tests {
         let first = thread.execute("1".to_owned(), ScriptOrigin::default(), LONG).await;
         assert_eq!(first, Ok(ScriptValue::Number(1.0)));
         ended_for_good(&thread, &dropped).await;
+    }
+
+    /// A timer that came due while the thread had no lender fires once one is set, with no
+    /// other work to wake the thread.
+    #[tokio::test]
+    async fn on_v8_a_due_timer_fires_once_a_lender_is_set() {
+        let (said, heard) = std::sync::mpsc::channel();
+        let thread = ScriptThread::new(
+            Box::new(move || {
+                let limits = crate::ScriptLimits {
+                    heap_bytes: 32 * 1024 * 1024,
+                    single_threaded: false,
+                };
+                let sink: crate::ConsoleSink = Arc::new(move |_, text| {
+                    let _ = said.send(text);
+                });
+                crate::JsHost::<gosub_js_v8::V8>::new(limits, sink).map(|host| Box::new(host) as Box<dyn ScriptHost>)
+            }),
+            Arc::default(),
+        );
+        thread.run_task(Box::new(|slot| *slot = Some(Box::new(())))).unwrap();
+        let set = thread
+            .execute(
+                "setTimeout(() => console.log('fired'), 0); 1".to_owned(),
+                ScriptOrigin::default(),
+                LONG,
+            )
+            .await;
+        assert_eq!(set, Ok(ScriptValue::Number(1.0)));
+        // nothing lends the timer the page yet
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+
+        thread.lend_with(Box::new(|_, run| run(Lent::default())));
+
+        assert_eq!(heard.recv_timeout(LONG).as_deref(), Ok("fired"));
     }
 
     /// A thread with a page kept on it (an empty one) and a lender that lends nothing, after a
