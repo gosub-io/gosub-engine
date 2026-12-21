@@ -757,6 +757,34 @@ impl Drop for PinAnswerSlot {
     }
 }
 
+/// How many of the broker's own answers to DNS fallback questions (a no) wait to be sent. A
+/// child that asks past them without reading its answers is not a working one: the link is
+/// closed.
+const MOST_QUEUED_FALLBACK_ANSWERS: usize = 16;
+
+/// Sends the broker's own answers to DNS fallback questions, one after another on one thread:
+/// the reader must not wait on the link, and a child that does not read gets no more threads.
+struct FallbackAnswers(std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>);
+
+impl FallbackAnswers {
+    fn start() -> std::io::Result<FallbackAnswers> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(MOST_QUEUED_FALLBACK_ANSWERS);
+        std::thread::Builder::new()
+            .name("net-process-dns-fallback".into())
+            .spawn(move || {
+                for answer in rx {
+                    answer();
+                }
+            })?;
+        Ok(FallbackAnswers(tx))
+    }
+
+    /// False when as many answers wait already.
+    fn send(&self, answer: impl FnOnce() + Send + 'static) -> bool {
+        self.0.try_send(Box::new(answer)).is_ok()
+    }
+}
+
 /// Read the link until it ends: replies to their waiters, events to their
 /// observers. At the end `alive` is cleared and everything still waiting is
 /// woken, as failed.
@@ -780,6 +808,19 @@ fn start_reader(
         .spawn(move || {
             let pin_answers = PinAnswerSlots::default();
             let fallback_questions = LinkQuestions::default();
+            let fallback_answers = FallbackAnswers::start()
+                .inspect_err(|e| log::error!("no thread for DNS fallback answers ({e}); one closes the link"))
+                .ok();
+            let answer_no = |answer: Box<dyn FnOnce() + Send>| {
+                let sent = fallback_answers.as_ref().is_some_and(|answers| answers.send(answer));
+                if !sent {
+                    log::error!(
+                        "the network process asks DNS fallback questions without reading the answers; \
+                         the link is closed"
+                    );
+                }
+                sent
+            };
             while let Ok(msg) = rx.recv::<FromNet>() {
                 match msg {
                     FromNet::Pong => {
@@ -825,7 +866,7 @@ fn start_reader(
                         }
                     }
                     // The answer comes from the user, through `LinkReply`. A no for want of a
-                    // prompt goes off this thread, as a pin answer does.
+                    // prompt, or of room, goes off this thread, as a pin answer does.
                     FromNet::AskDnsFallback { id, mut question } => {
                         question.server = cut_string(question.server, MAX_EVENT_STRING);
                         question.host = cut_string(question.host, MAX_EVENT_STRING);
@@ -840,16 +881,14 @@ fn start_reader(
                             );
                             // Its resolver would wait for an answer that does not come.
                             let tx = Arc::clone(&tx);
-                            let answered = std::thread::Builder::new()
-                                .name("net-process-dns-fallback".into())
-                                .spawn(move || {
-                                    let _ = tx.lock().send(&ToNet::DnsFallback {
-                                        id,
-                                        answer: DnsFallbackAnswer::Deny,
-                                    });
+                            let no = move || {
+                                let _ = tx.lock().send(&ToNet::DnsFallback {
+                                    id,
+                                    answer: DnsFallbackAnswer::Deny,
                                 });
-                            if let Err(e) = answered {
-                                log::error!("could not answer the network process's DNS fallback question: {e}");
+                            };
+                            if !answer_no(Box::new(no)) {
+                                break;
                             }
                             continue;
                         }
@@ -865,11 +904,8 @@ fn start_reader(
                             None => Some(reply),
                         };
                         if let Some(reply) = refused {
-                            let answered = std::thread::Builder::new()
-                                .name("net-process-dns-fallback".into())
-                                .spawn(move || reply.answer(DnsFallbackAnswer::Deny));
-                            if let Err(e) = answered {
-                                log::error!("could not answer the network process's DNS fallback question: {e}");
+                            if !answer_no(Box::new(move || reply.answer(DnsFallbackAnswer::Deny))) {
+                                break;
                             }
                         }
                     }
@@ -972,6 +1008,10 @@ fn start_reader(
             for request in abandoned {
                 request.fail("the network process went away");
             }
+            // The reader may have stopped on a child that misbehaves: the link is closed for it
+            // as well, though the writer may still hold it.
+            #[cfg(unix)]
+            rx.shutdown();
             // Only then marked dead: the maps are shared with the process a
             // respawn starts, and a request that finds this one dead respawns
             // and registers there. Cleared after that, it would be failed
@@ -1943,6 +1983,76 @@ mod tests {
             assert!(passes("gemini://other.test:7000/x", "gemini://h/"));
             assert!(!passes("gopher://h/1/", "gemini://h/"));
         }
+    }
+
+    /// The broker's own answers wait for one thread, so many at once; past the queue it says
+    /// so, and the reader closes the link rather than start another thread.
+    #[test]
+    fn the_brokers_own_dns_fallback_answers_are_bounded() {
+        let answers = FallbackAnswers::start().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken_tx, taken) = std::sync::mpsc::channel::<()>();
+        // The thread is busy with this one, as with a child that does not read.
+        let first = taken_tx.clone();
+        assert!(answers.send(move || {
+            first.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        taken.recv().unwrap();
+        assert!(answers.send(move || taken_tx.send(()).unwrap()));
+        for _ in 1..MOST_QUEUED_FALLBACK_ANSWERS {
+            assert!(answers.send(|| {}));
+        }
+        assert!(!answers.send(|| {}));
+        release.send(()).unwrap();
+        // The next one is taken off the queue: there is room again.
+        taken.recv().unwrap();
+        assert!(answers.send(|| {}));
+    }
+
+    /// A child that asks past the queue without reading its answers loses the link.
+    #[test]
+    fn a_child_that_does_not_read_its_dns_fallback_answers_loses_the_link() {
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+        let (tx, rx) = gosub_ipc::Endpoint::from_channel(ours).unwrap().split();
+        let (mut child_tx, child_rx) = gosub_ipc::Endpoint::from_channel(theirs).unwrap().split();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (ready_tx, _ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let tx = Arc::new(Mutex::new(tx));
+        // The writer is held, as by an answer stuck on a child that does not read.
+        let held = tx.lock();
+        start_reader(
+            rx,
+            Arc::clone(&tx),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            ready_tx,
+            Arc::clone(&alive),
+        )
+        .unwrap();
+        // No prompt: each question is answered no by the broker.
+        for id in 1..=(MOST_QUEUED_FALLBACK_ANSWERS as u64 + 4) {
+            let question = gosub_dns::FallbackQuestion {
+                server: "dns.test".into(),
+                host: format!("n{id}.test"),
+                reason: crate::net::dns_fallback::DnsFallbackReason::Unreachable,
+                proxy: false,
+            };
+            if child_tx.send(&FromNet::AskDnsFallback { id, question }).is_err() {
+                break;
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive.load(Ordering::Acquire), "the broker still reads the link");
+        assert!(!child_rx.peer_alive(), "the link stayed open for the child");
+        drop(held);
     }
 
     /// A DNS fallback question past the ones the broker keeps is answered no, so the network
