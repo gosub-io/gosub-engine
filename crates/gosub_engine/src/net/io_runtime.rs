@@ -10,12 +10,12 @@ use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReference, REF_REGISTRY};
 use crate::net::ssrf::AddressSpace;
 use crate::net::tab_identity::{TabIdentity, TabIdentityRegistry};
-use crate::net::types::{FetchHandle, FetchRequest, FetchResult};
+use crate::net::types::{FetchHandle, FetchRequest, FetchResult, NetError};
 use crate::tab::TabId;
 use crate::util::spawn_named;
 use crate::zone::{DnsCache, ZoneId};
 use crate::EngineError;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use gosub_sonar::CacheMode;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -159,9 +159,12 @@ pub struct IoRouter {
     /// alike. Each fetcher reaches it through the policy for its reach (`reach_config`).
     /// Replaced in place when the DNS configuration changes.
     dns: DnsChains,
-    /// How each zone's lookups are cached, from `IoCommand::RegisterZone`. A zone not in it,
-    /// or no longer (a late fetch of a closed zone), keeps nothing: it may have been `Off`.
+    /// How each zone's lookups are cached, from `IoCommand::RegisterZone`. A zone never
+    /// registered resolves without the cache.
     zone_dns: DashMap<ZoneId, DnsCache>,
+    /// Zones shut down here. A fetch of one that comes in late is cancelled, not given
+    /// fetchers again; registering the id again takes it off.
+    closed_zones: DashSet<ZoneId>,
     /// What `dns` was built from.
     dns_config: parking_lot::Mutex<gosub_dns::DnsConfig>,
     /// Where the DNS configuration reads the system's resolver files.
@@ -232,6 +235,7 @@ impl IoRouter {
             engine_ctx,
             dns: DnsChains::new(dns),
             zone_dns: DashMap::new(),
+            closed_zones: DashSet::new(),
             dns_config: parking_lot::Mutex::new(dns_config),
             system_files,
             local_ctx,
@@ -402,9 +406,16 @@ impl IoRouter {
         Ok(fetchers)
     }
 
-    /// How `zone_id`'s lookups are cached, from now on.
+    /// How `zone_id`'s lookups are cached, from now on. A zone closed before under this id
+    /// (`ZoneBuilder::id`) is open again.
     pub(crate) fn register_zone(&self, zone_id: ZoneId, dns_cache: DnsCache) {
+        self.closed_zones.remove(&zone_id);
         self.zone_dns.insert(zone_id, dns_cache);
+    }
+
+    /// Whether `zone_id` was shut down and not registered again since.
+    fn zone_closed(&self, zone_id: ZoneId) -> bool {
+        self.closed_zones.contains(&zone_id)
     }
 
     /// The resolver `zone_id` looks names up through.
@@ -425,6 +436,7 @@ impl IoRouter {
     )]
     pub async fn shutdown_zone(&self, zone_id: ZoneId) -> bool {
         log::trace!("removing zone fetcher");
+        self.closed_zones.insert(zone_id);
         self.zone_dns.remove(&zone_id);
         let Some((_, entry)) = self.zones.remove(&zone_id) else {
             return false;
@@ -1119,6 +1131,15 @@ fn spawn_io_thread_with(
                 maybe_req = rx_submit.recv() => {
                     match maybe_req {
                         Some(IoCommand::Fetch { zone_id, tab_id, mut req, handle, reply_tx }) => {
+                            // A request of a zone that has closed, still queued: it gets no
+                            // fetchers, which nothing would take down again. No fetch event ends
+                            // it either, which is what drops its registered metadata otherwise.
+                            if router.zone_closed(zone_id) {
+                                REF_REGISTRY.forget_request(req.req_id);
+                                let closed = NetError::Cancelled(format!("zone {zone_id} has closed"));
+                                let _ = reply_tx.send(FetchResult::Error(closed));
+                                continue;
+                            }
                             // A request made on a tab's behalf through the broker (a
                             // renderer's subresource) names a document of the loader's
                             // own; which tab that is, is known here and nowhere below.
@@ -2016,9 +2037,10 @@ mod tests {
         router.shutdown_all().await;
     }
 
-    /// Shutting down an unknown zone is a no-op (returns false).
+    /// Shutting down an unknown zone stops nothing (returns false); the id is still marked
+    /// closed.
     #[tokio::test(flavor = "current_thread")]
-    async fn router_shutdown_unknown_zone_is_noop() {
+    async fn router_shutdown_of_an_unknown_zone_stops_nothing() {
         let ctx = test_engine_ctx();
 
         let router = IoRouter::new(ctx);
@@ -2394,8 +2416,9 @@ mod tests {
 
     /// Through the I/O thread: a zone registered without the DNS cache asks the upstream for
     /// every fetch and leaves nothing for a zone with the cache, which asks once, and again
-    /// after the cache is cleared. A zone never registered, or shut down, keeps nothing. Over http, served by
-    /// the zone's fetchers, and over gopher, which the engine speaks itself.
+    /// after the cache is cleared. A zone never registered keeps nothing, and one shut down
+    /// looks nothing up at all. Over http, served by the zone's fetchers, and over gopher,
+    /// which the engine speaks itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zone_without_the_dns_cache_asks_every_time_and_keeps_nothing() {
         let schemes: &[&str] = if cfg!(feature = "gopher") {
@@ -2422,11 +2445,15 @@ mod tests {
                 let _ = get(&io, zone, &url).await;
                 asked.push(dns.asked().len() - before);
             }
-            // A fetch that comes in after its zone closed keeps nothing either.
+            // A fetch that comes in after its zone closed is cancelled: nothing is looked up.
             io.shutdown_zone(off).await.unwrap();
             for _ in 0..2 {
                 let before = dns.asked().len();
-                let _ = get(&io, off, &url).await;
+                let got = get(&io, off, &url).await;
+                assert!(
+                    got.as_ref().is_err_and(|e| e.contains("Cancelled")),
+                    "{scheme}: {got:?}"
+                );
                 asked.push(dns.asked().len() - before);
             }
             io.clear_dns_cache().await;
@@ -2437,11 +2464,119 @@ mod tests {
             assert!(n > 0, "{scheme}: {asked:?}");
             assert_eq!(
                 asked,
-                [n, n, 1, 0, n, n, n, n, 1],
+                [n, n, 1, 0, n, n, 0, 0, 1],
                 "{scheme}: off, off, shared, shared, unregistered x2, off after its shutdown x2, cleared"
             );
             io.shutdown().await;
         }
+    }
+
+    /// A zone id used again after its zone closed: a late fetch of the old zone is cancelled
+    /// and spawns no fetchers, so none are left to keep the new zone off the cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zone_id_registered_again_gets_its_own_dns_cache() {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(test_engine_ctx(), {
+            let dns = dns.clone();
+            move |ctx| IoRouter::with_upstream(ctx, dns)
+        });
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{}/", closed_port()));
+        let register = |dns_cache| {
+            io.subscribe()
+                .send(IoCommand::RegisterZone {
+                    zone_id: zone,
+                    dns_cache,
+                })
+                .unwrap();
+        };
+        register(DnsCache::Off);
+        let _ = get(&io, zone, &url).await;
+        io.shutdown_zone(zone).await.unwrap();
+        // A fetch of the closed zone, after its shutdown.
+        let late = get(&io, zone, &url).await;
+        assert!(late.as_ref().is_err_and(|e| e.contains("Cancelled")), "{late:?}");
+        register(DnsCache::Shared);
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let before = dns.asked().len();
+            let _ = get(&io, zone, &url).await;
+            asked.push(dns.asked().len() - before);
+        }
+        assert_eq!(asked, [1, 0], "the zone registered again does not use the cache");
+        io.shutdown().await;
+    }
+
+    /// Every fetch of a shut-down zone is cancelled, also one the engine serves itself and
+    /// also when the zone never fetched before it closed. Another zone is served as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_of_a_closed_zone_is_cancelled_whatever_it_asks_for() {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(test_engine_ctx(), {
+            let dns = dns.clone();
+            move |ctx| IoRouter::with_upstream(ctx, dns)
+        });
+        let (closed, open) = (ZoneId::new(), ZoneId::new());
+        for zone_id in [closed, open] {
+            io.subscribe()
+                .send(IoCommand::RegisterZone {
+                    zone_id,
+                    dns_cache: DnsCache::Off,
+                })
+                .unwrap();
+        }
+        io.shutdown_zone(closed).await.unwrap();
+        let (http, data) = (format!("http://a.test:{}/", closed_port()), "data:text/plain,hi");
+        for url in [http.as_str(), data] {
+            let before = dns.asked().len();
+            let got = get(&io, closed, url).await;
+            assert!(got.as_ref().is_err_and(|e| e.contains("Cancelled")), "{url}: {got:?}");
+            assert_eq!(dns.asked().len(), before, "{url}: looked up for a closed zone");
+        }
+        assert_eq!(get(&io, open, data).await.as_deref(), Ok("hi"));
+        let before = dns.asked().len();
+        let got = get(&io, open, &http).await;
+        assert!(!got.as_ref().is_err_and(|e| e.contains("Cancelled")), "{got:?}");
+        assert!(dns.asked().len() > before, "the open zone looked nothing up");
+        io.shutdown().await;
+    }
+
+    /// A tab's late navigation in a shut-down zone, registered as its requester registers it:
+    /// cancelled, and its metadata is dropped, as a fetch event would drop it for one served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_fetch_of_a_closed_zone_leaves_nothing_registered() {
+        use crate::engine::types::NavigationId;
+        use crate::net::types::{Initiator, ResourceKind};
+
+        let io = spawn_io_thread(test_engine_ctx());
+        let zone = ZoneId::new();
+        io.subscribe()
+            .send(IoCommand::RegisterZone {
+                zone_id: zone,
+                dns_cache: DnsCache::Off,
+            })
+            .unwrap();
+        io.shutdown_zone(zone).await.unwrap();
+        let http = format!("http://127.0.0.1:{}/", closed_port());
+        for url in [http.as_str(), "data:text/plain,hi"] {
+            let nav = NavigationId::new();
+            let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap())
+                .with_reference(REF_REGISTRY.to_net(RequestReference::Navigation(nav)))
+                .build();
+            let req_id = req.req_id;
+            REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
+            REF_REGISTRY.register_navigation(req_id, nav);
+            let (_handle, reply) = submit_to_io(zone, Some(crate::tab::TabId::new()), req, io.subscribe(), None)
+                .await
+                .unwrap();
+            let got = timeout(Duration::from_secs(10), reply).await;
+            assert!(
+                matches!(got, Ok(Ok(FetchResult::Error(NetError::Cancelled(_))))),
+                "{url}: {got:?}"
+            );
+            assert_eq!(REF_REGISTRY.request_meta(req_id), None, "{url}");
+            assert_eq!(REF_REGISTRY.request_navigation(req_id), None, "{url}");
+        }
+        io.shutdown().await;
     }
 
     /// A name the cache holds an upstream answer for, overridden afterwards in
