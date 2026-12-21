@@ -228,6 +228,9 @@ pub(crate) enum IoCommand {
     DnsFilesChanged,
     /// Drop the resolver's cached answers, here and in the network process; replies when done.
     ClearDnsCache { reply_tx: oneshot::Sender<()> },
+    /// The embedder started or stopped answering the DNS fallback question: read the DNS
+    /// configuration again; replies when it is in use, here and in the network process.
+    DnsPromptChanged { reply_tx: oneshot::Sender<()> },
 }
 
 /// Which picker an input opens; the `type` attribute, for the six types the engine does not
@@ -281,6 +284,11 @@ pub enum TabCommand {
     Reload {
         ignore_cache: bool,
     },
+    /// Sent by the engine, not the embedder: start the navigation that failed waiting for the
+    /// answer on the DNS fallback again, as it was started, now that the user allowed it.
+    /// Nothing if the tab navigated since.
+    #[doc(hidden)]
+    RetryAfterDnsFallback,
     /// The developer tools' "Disable cache": while set, every request the tab makes skips the
     /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
     /// read from the cache and nothing is revalidated; responses are still stored, as in other
@@ -1215,6 +1223,28 @@ pub enum EngineEvent {
     ConnectionEstablished {
         tab_id: TabId,
         url: String,
+    },
+    /// `dns.remote.fallback` is `ask` and the DoH or DoT server cannot be used: may the
+    /// system's resolver look names up instead, unencrypted? Answer with
+    /// [`GosubEngine::answer_dns_fallback`](crate::GosubEngine::answer_dns_fallback). Sent only
+    /// after [`GosubEngine::set_dns_fallback_prompt`](crate::GosubEngine::set_dns_fallback_prompt),
+    /// once per outage, one question at a time: lookups fail with a pending error until the
+    /// answer, and an allow starts each navigation that failed that way again. A question the
+    /// resolver stops waiting for (the server is back, the DNS settings changed) is not taken
+    /// back by an event; the next one is sent when it comes. For the engine, not for one tab.
+    DnsFallbackAsked {
+        /// Goes back with the answer, so an answer meant for a question that is gone does not
+        /// answer the next one.
+        token: u64,
+        /// The DoH or DoT server.
+        server: String,
+        /// The host whose lookup asked; an answer for one name is for this one.
+        host: String,
+        /// `CertificateRejected` deserves a warning: someone may be intercepting the connection,
+        /// though a captive portal does the same.
+        reason: crate::net::dns_fallback::DnsFallbackReason,
+        /// A proxy is in use: the system's resolver would go past it.
+        proxy: bool,
     },
 
     // ****************************************

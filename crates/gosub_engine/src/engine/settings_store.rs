@@ -379,10 +379,16 @@ mod test {
         for mode in ["nameservers", "doh", "dot"] {
             assert!(cfg.set("dns.mode", Setting::String(mode.into())).is_ok(), "{mode}");
         }
-        // `ask` comes with the question it asks.
-        assert!(cfg.set("dns.remote.fallback", Setting::String("ask".into())).is_err());
-        assert_eq!(cfg.get_string("dns.remote.fallback"), "off");
-        assert!(cfg.set("dns.remote.fallback", Setting::String("silent".into())).is_ok());
+        let info = cfg.get_info("dns.remote.fallback").unwrap();
+        let values: Vec<&str> = info.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["off", "ask", "silent"]);
+        assert!(cfg.set("dns.remote.fallback", Setting::String("never".into())).is_err());
+        for fallback in ["ask", "silent"] {
+            assert!(
+                cfg.set("dns.remote.fallback", Setting::String(fallback.into())).is_ok(),
+                "{fallback}"
+            );
+        }
     }
 
     #[test]

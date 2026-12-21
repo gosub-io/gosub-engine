@@ -501,6 +501,8 @@ mod tests {
             ResolveError::Misconfigured("dns.mode: x".into()),
             ResolveError::Blocked,
             ResolveError::InvalidName,
+            // Not kept: it would hide the answer once the user gave it.
+            ResolveError::FallbackPending,
         ] {
             let upstream = Upstream::failing(error.clone());
             let cache = cache(&upstream, 1000, Some(3600));

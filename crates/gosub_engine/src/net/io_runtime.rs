@@ -90,6 +90,19 @@ impl IoHandle {
         }
     }
 
+    /// Read the DNS configuration again after the embedder started or stopped answering the
+    /// fallback question; returns once it is in use.
+    pub async fn dns_prompt_changed(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx_submit
+            .send(IoCommand::DnsPromptChanged { reply_tx: tx })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
     /// The escape audit in the network process; `None` without one.
     #[cfg(feature = "process-isolation")]
     pub async fn audit_net(&self) -> Option<gosub_sandbox::audit::AuditReport> {
@@ -184,15 +197,25 @@ impl IoRouter {
 
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
-        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
-        Self::build(engine_ctx, gosub_dns::build(&config), config, files)
+        let config = dns_config_from(&engine_ctx, &files);
+        let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)));
+        Self::build(engine_ctx, chains, config, files)
+    }
+
+    /// A router whose DoH or DoT resolver falls back to `system`.
+    #[cfg(test)]
+    pub(crate) fn with_system(engine_ctx: Arc<EngineContext>, system: Arc<dyn gosub_dns::Resolver>) -> Self {
+        let files = gosub_dns::SystemFiles::default();
+        let config = dns_config_from(&engine_ctx, &files);
+        let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), system);
+        Self::build(engine_ctx, chains, config, files)
     }
 
     /// A router whose fetchers resolve through `dns`, with no cache in front of it.
     #[cfg(test)]
     pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
+        let config = dns_config_from(&engine_ctx, &files);
         let chains = gosub_dns::Chains {
             cached: Arc::clone(&dns),
             uncached: dns,
@@ -204,7 +227,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_upstream(engine_ctx: Arc<EngineContext>, upstream: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, &files);
+        let config = dns_config_from(&engine_ctx, &files);
         Self::build(engine_ctx, gosub_dns::build_over(&config, upstream), config, files)
     }
 
@@ -226,11 +249,13 @@ impl IoRouter {
         };
         #[cfg(feature = "process-isolation")]
         let net_process = start_net_process(&engine_ctx, &dns_config);
+        let prompt = Arc::clone(&engine_ctx.dns_fallback);
+        let note: crate::net::dns_chains::NotePending = Arc::new(move |host: &str| prompt.note_pending(host));
 
         Self {
             zones: DashMap::new(),
             engine_ctx,
-            dns: DnsChains::new(dns),
+            dns: DnsChains::new(dns, note),
             zone_dns: DashMap::new(),
             dns_config: parking_lot::Mutex::new(dns_config),
             system_files,
@@ -309,9 +334,9 @@ impl IoRouter {
         );
         // Off the runtime: the files run to megabytes, and the requests in flight go on.
         let built = tokio::task::spawn_blocking(move || {
-            let config = crate::net::fetcher::dns_config_from(&ctx.config_store, &files);
+            let config = dns_config_from(&ctx, &files);
             (config != current).then(|| {
-                let resolver = gosub_dns::build(&config);
+                let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)));
                 (config, resolver)
             })
         })
@@ -325,7 +350,7 @@ impl IoRouter {
         }
         #[cfg(feature = "process-isolation")]
         if let Some(net) = self.net_process.clone() {
-            let config = config.clone();
+            let config = for_net_process(&config);
             // Awaited: a request sent after this goes out after the new configuration.
             let _ = tokio::task::spawn_blocking(move || net.set_dns(config)).await;
         }
@@ -469,6 +494,61 @@ impl IoRouter {
     }
 }
 
+/// The `dns.*` settings, with what the engine adds: whether a proxy is in use, and whether the
+/// embedder answers the fallback question.
+fn dns_config_from(engine_ctx: &EngineContext, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
+    dns_config_with(engine_ctx, files, |name| std::env::var(name).ok())
+}
+
+/// [`dns_config_from`] with `var` in place of the environment.
+fn dns_config_with(
+    engine_ctx: &EngineContext,
+    files: &gosub_dns::SystemFiles,
+    var: impl Fn(&str) -> Option<String>,
+) -> gosub_dns::DnsConfig {
+    let mut config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, files);
+    config.proxy = proxy_in_use(var);
+    config.prompt = engine_ctx.dns_fallback.enabled();
+    config
+}
+
+/// Whether the environment names a proxy for the engine's connections, read as sonar's
+/// `env_rules` reads it: `HTTP_PROXY` is not taken in a CGI process, `http_proxy` is.
+fn proxy_in_use(var: impl Fn(&str) -> Option<String>) -> bool {
+    let cgi = var("REQUEST_METHOD").is_some();
+    let names: &[&str] = if cgi {
+        &["http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    };
+    names
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.trim().is_empty()))
+}
+
+/// The configuration the network process resolves by. It gets no proxy: the sandbox passes it
+/// only the environment variables on its allowlist, and the proxy variables are not among them,
+/// so its connections are direct and its fallback goes past none.
+// Without the network process only its test calls it.
+#[cfg_attr(not(feature = "process-isolation"), allow(dead_code))]
+fn for_net_process(config: &gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
+    let mut config = config.clone();
+    config.proxy = false;
+    config
+}
+
+/// What a resolver in this process puts the fallback question through.
+fn asker(engine_ctx: &EngineContext) -> Arc<dyn gosub_dns::AskFallback> {
+    engine_ctx.dns_fallback.asker(engine_ctx.event_tx.clone())
+}
+
 /// Start the network process if the setting asks for one.
 #[cfg(feature = "process-isolation")]
 fn start_net_process(
@@ -491,10 +571,11 @@ fn start_net_process(
     // Read once, here: the process and its fetchers serve every zone, and a respawn reuses
     // them. In-process, each zone reads the store when it first fetches. The DNS configuration
     // is the router's, and goes to the process again when it changes (`reconfigure_dns`).
-    let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, dns.clone());
+    let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, for_net_process(dns));
     match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
+            net.on_dns_fallback(Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone());
             let net = Arc::new(net);
             // A respawned vault hands this process a new line through here,
             // and a respawned network process hands the vault its end. Weak
@@ -1446,6 +1527,10 @@ fn spawn_io_thread_with(
                             router.clear_dns_cache().await;
                             let _ = reply_tx.send(());
                         }
+                        Some(IoCommand::DnsPromptChanged { reply_tx }) => {
+                            router.reconfigure_dns().await;
+                            let _ = reply_tx.send(());
+                        }
                         None => break,
                     }
                 }
@@ -1467,6 +1552,7 @@ fn spawn_io_thread_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::events::{EngineEvent, TabCommand};
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
@@ -2371,6 +2457,232 @@ mod tests {
             "{result:?}"
         );
         router.shutdown_all().await;
+    }
+
+    /// `doh` mode at a port that refuses the connection, with `dns.remote.fallback = ask`.
+    fn ask_mode(ctx: &EngineContext) -> tokio::net::TcpSocket {
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let url = format!("https://dns.test:{}/q", closed.local_addr().unwrap().port());
+        let string = |value: &str| gosub_config::settings::Setting::String(value.into());
+        for (key, value) in [
+            ("dns.mode", "doh"),
+            ("dns.remote.doh.url", url.as_str()),
+            ("dns.remote.fallback", "ask"),
+        ] {
+            ctx.config_store.set_transient(key, string(value)).unwrap();
+        }
+        ctx.config_store
+            .set_transient("dns.remote.bootstrap", table("127.0.0.1"))
+            .unwrap();
+        closed
+    }
+
+    /// The fallback questions told on `events` so far, as (host, reason).
+    fn questions(
+        events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+    ) -> Vec<(String, gosub_dns::FallbackReason)> {
+        let mut asked = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::DnsFallbackAsked {
+                host,
+                reason,
+                proxy,
+                server,
+                ..
+            } = event
+            {
+                assert_eq!(server, "dns.test");
+                assert_eq!(proxy, proxy_in_use(|name| std::env::var(name).ok()));
+                asked.push((host, reason));
+            }
+        }
+        asked
+    }
+
+    /// `ask`, the DoH server down, the embedder answering: a request over http and one over
+    /// gemini fail at once with the pending error and nothing goes to the system resolver;
+    /// the embedder is asked once; the names are noted. After the allow the system resolver
+    /// answers both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_fails_until_the_answer_and_an_allow_lets_the_system_resolver_answer() {
+        let Some((port, _)) = first_and_second() else {
+            return;
+        };
+        let ctx = test_engine_ctx();
+        let _closed = ask_mode(&ctx);
+        ctx.dns_fallback.set_enabled(true);
+        let mut events = ctx.event_tx.subscribe();
+        let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(ctx.clone(), {
+            let system = system.clone();
+            move |ctx| IoRouter::with_system(ctx, system)
+        });
+        let zone = ZoneId::new();
+        let http = format!("http://page.test:{port}/");
+        let schemes: Vec<String> = if cfg!(feature = "gemini") {
+            vec![http.clone(), format!("gemini://Gem.Test:{}/", closed_port())]
+        } else {
+            vec![http.clone()]
+        };
+        let mut errors = Vec::new();
+        for url in &schemes {
+            let failed = get(&io, zone, url).await.unwrap_err();
+            assert!(failed.contains("waits for your answer"), "{url}: {failed}");
+            errors.push(failed);
+        }
+        assert_eq!(
+            questions(&mut events),
+            [("page.test".to_string(), gosub_dns::FallbackReason::Unreachable)]
+        );
+        assert!(system.asked().is_empty(), "{:?}", system.asked());
+        // Each error names a name that was noted, so a tab whose navigation failed with it is
+        // started again.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        for (url, error) in schemes.iter().zip(&errors) {
+            let noted = ctx
+                .dns_fallback
+                .note_failed(crate::tab::TabId::new(), error, tx.downgrade());
+            assert!(noted, "{url}: {error}");
+        }
+
+        let token = ctx.dns_fallback.question(&ctx.event_tx).unwrap().token;
+        ctx.dns_fallback
+            .answer(token, gosub_dns::FallbackAnswer::UntilRecovered, &ctx.event_tx);
+        // Taken before `answer` returned: no waiting for it.
+        assert_eq!(get(&io, zone, &http).await.as_deref(), Ok("first"));
+        for url in &schemes {
+            let told = timeout(Duration::from_secs(2), rx.recv()).await;
+            assert!(
+                matches!(told, Ok(Some(TabCommand::RetryAfterDnsFallback))),
+                "{url} was not started again"
+            );
+        }
+        if cfg!(feature = "gemini") {
+            // Resolved now: it fails on the closed port, not on the lookup.
+            let failed = get(&io, zone, &schemes[1]).await.unwrap_err();
+            assert!(!failed.contains("did not resolve"), "{failed}");
+        }
+        assert!(
+            system.asked().contains(&"page.test".to_string()),
+            "{:?}",
+            system.asked()
+        );
+        assert!(questions(&mut events).is_empty());
+        io.shutdown().await;
+    }
+
+    /// `ask` without an embedder that answers: the lookup fails as with `off`, nothing is
+    /// asked and no name waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_without_a_prompt_fails_like_off() {
+        let ctx = test_engine_ctx();
+        let _closed = ask_mode(&ctx);
+        let mut events = ctx.event_tx.subscribe();
+        let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(ctx.clone(), {
+            let system = system.clone();
+            move |ctx| IoRouter::with_system(ctx, system)
+        });
+        let failed = get(&io, ZoneId::new(), &format!("http://page.test:{}/", closed_port()))
+            .await
+            .unwrap_err();
+        assert!(
+            failed.contains("did not resolve") && !failed.contains("waits for your answer"),
+            "{failed}"
+        );
+        assert!(questions(&mut events).is_empty());
+        assert!(system.asked().is_empty());
+        io.shutdown().await;
+    }
+
+    /// The prompt switched on while the engine runs reaches the resolver: the next outage
+    /// asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prompt_switched_on_later_asks() {
+        let ctx = test_engine_ctx();
+        let _closed = ask_mode(&ctx);
+        let mut events = ctx.event_tx.subscribe();
+        let io = spawn_io_thread_with(ctx.clone(), |ctx| {
+            IoRouter::with_system(ctx, crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System))
+        });
+        let url = format!("http://page.test:{}/", closed_port());
+        assert!(!get(&io, ZoneId::new(), &url)
+            .await
+            .unwrap_err()
+            .contains("waits for your answer"));
+        ctx.dns_fallback.set_enabled(true);
+        io.dns_prompt_changed().await;
+        let failed = get(&io, ZoneId::new(), &url).await.unwrap_err();
+        assert!(failed.contains("waits for your answer"), "{failed}");
+        assert_eq!(questions(&mut events).len(), 1);
+        io.shutdown().await;
+    }
+
+    /// A proxy is in use when the environment names one as sonar reads it.
+    #[test]
+    fn a_proxy_is_in_use_when_the_environment_names_one() {
+        let with = |vars: &[(&str, &str)]| {
+            let vars: std::collections::HashMap<String, String> =
+                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            proxy_in_use(|name| vars.get(name).cloned())
+        };
+        assert!(!with(&[]));
+        assert!(!with(&[("HTTPS_PROXY", "  "), ("NO_PROXY", "*")]));
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert!(with(&[(name, "http://proxy.test:3128")]), "{name}");
+        }
+        // Not taken in a CGI process, where it could come from a request header.
+        assert!(!with(&[
+            ("REQUEST_METHOD", "GET"),
+            ("HTTP_PROXY", "http://proxy.test:3128")
+        ]));
+        assert!(with(&[
+            ("REQUEST_METHOD", "GET"),
+            ("http_proxy", "http://proxy.test:3128")
+        ]));
+    }
+
+    /// With a proxy named in the environment, the question the engine's resolver asks says so,
+    /// in the event the embedder gets; without one it says not.
+    #[tokio::test]
+    async fn the_event_says_a_proxy_is_in_use() {
+        for proxy in [false, true] {
+            let ctx = test_engine_ctx();
+            let _closed = ask_mode(&ctx);
+            ctx.dns_fallback.set_enabled(true);
+            let mut events = ctx.event_tx.subscribe();
+            let var = |name: &str| (proxy && name == "HTTPS_PROXY").then(|| "http://proxy.test:3128".to_string());
+            let config = dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
+            let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+            let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), system);
+            let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
+            assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
+            let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    EngineEvent::DnsFallbackAsked { proxy, .. } => Some(proxy),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(told, [proxy]);
+        }
+    }
+
+    /// The network process gets no proxy flag: its connections are direct.
+    #[test]
+    fn the_network_process_is_told_no_proxy() {
+        let mut config = gosub_dns::DnsConfig::default();
+        config.proxy = true;
+        config.prompt = true;
+        let sent = for_net_process(&config);
+        assert!(!sent.proxy && sent.prompt);
     }
 
     /// Clearing the DNS cache flushes the resolver the router resolves through.

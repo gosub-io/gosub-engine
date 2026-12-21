@@ -2,7 +2,9 @@
 //! both sides of the network process link.
 
 use crate::cache::{Cache, CacheRules};
-use crate::{Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System};
+use crate::{
+    AskFallback, Hickory, Name, OverrideTable, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +38,13 @@ pub struct DnsConfig {
     /// reads them, so they do not cross the link.
     #[serde(skip)]
     watched: Vec<PathBuf>,
+    /// A proxy carries the embedder's connections, so a lookup that falls back to the system's
+    /// resolver goes past it. Not a setting: the embedder fills it in, and it only goes into
+    /// the question `ask` puts to the user.
+    pub proxy: bool,
+    /// Something answers the question `ask` puts to the user. Not a setting: the embedder
+    /// fills it in. Without it `ask` acts as `off`.
+    pub prompt: bool,
 }
 
 /// Where the system's resolver files are: the real ones, unless a test gives its own.
@@ -121,6 +130,9 @@ pub(crate) struct Server {
 pub(crate) enum Fallback {
     /// It fails.
     Off,
+    /// The user is asked whether the system's resolver may answer, once per outage; also when
+    /// the server's certificate is rejected.
+    Ask,
     /// The system's resolver answers.
     Silent,
 }
@@ -403,9 +415,10 @@ fn read_server(get: &impl Fn(&str) -> String, doh: bool, error: &mut impl FnMut(
     }
     let fallback = match get("dns.remote.fallback").as_str() {
         "off" => Fallback::Off,
+        "ask" => Fallback::Ask,
         "silent" => Fallback::Silent,
         other => {
-            error("dns.remote.fallback", format!("'{other}' is not off or silent"));
+            error("dns.remote.fallback", format!("'{other}' is not off, ask or silent"));
             ok = false;
             Fallback::Off
         }
@@ -549,8 +562,8 @@ pub struct Chains {
     pub cached: Arc<dyn Resolver>,
     /// Overrides, then the upstream: nothing it looks up is kept, by this crate. In `system`
     /// mode the operating system may still keep it (systemd-resolved, nscd, the macOS
-    /// resolver), and in `doh` and `dot` mode with a silent fallback too, while their server is
-    /// unreachable.
+    /// resolver), and in `doh` and `dot` mode too while their server is unreachable, with a
+    /// silent fallback or once the user allowed the fallback.
     pub uncached: Arc<dyn Resolver>,
 }
 
@@ -560,10 +573,23 @@ pub struct Chains {
 /// `localhost` still answer, as [`lookup`](crate::lookup) never asks a resolver for them. So do
 /// the overrides.
 pub fn build(config: &DnsConfig) -> Chains {
+    build_asking(config, None)
+}
+
+/// [`build`], with `ask` to put the question to the user when `dns.remote.fallback` is `ask`
+/// and [`DnsConfig::prompt`] is set. Without either, `ask` acts as `off`.
+pub fn build_asking(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>) -> Chains {
+    build_asking_with(config, ask, Arc::new(System))
+}
+
+/// [`build_asking`], with `system` as the resolver a DoH or DoT lookup falls back to: for tests.
+#[doc(hidden)]
+pub fn build_asking_with(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, system: Arc<dyn Resolver>) -> Chains {
     for warning in &config.warnings {
         log::warn!("dns: {warning}");
     }
-    build_over(config, upstream(config))
+    let ask = ask.filter(|_| config.prompt);
+    build_over(config, upstream(config, ask, system))
 }
 
 /// [`build`], with `upstream` in place of the one `config` names: for tests.
@@ -584,7 +610,7 @@ pub fn build_over(config: &DnsConfig, upstream: Arc<dyn Resolver>) -> Chains {
 }
 
 /// The resolver for names the overrides don't answer.
-fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
+fn upstream(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, system: Arc<dyn Resolver>) -> Arc<dyn Resolver> {
     if config.errors.is_empty() {
         return match config.mode {
             Mode::System => Arc::new(System),
@@ -595,13 +621,15 @@ fn upstream(config: &DnsConfig) -> Arc<dyn Resolver> {
                     Arc::new(Misconfigured(reason))
                 }
             },
-            Mode::Doh | Mode::Dot => match Secure::new(&config.remote, config.mode == Mode::Doh) {
-                Ok(secure) => Arc::new(secure),
-                Err(reason) => {
-                    log::error!("dns: the DNS server cannot be used, names will not resolve: {reason}");
-                    Arc::new(Misconfigured(reason))
+            Mode::Doh | Mode::Dot => {
+                match Secure::new(&config.remote, config.mode == Mode::Doh, ask, config.proxy, system) {
+                    Ok(secure) => Arc::new(secure),
+                    Err(reason) => {
+                        log::error!("dns: the DNS server cannot be used, names will not resolve: {reason}");
+                        Arc::new(Misconfigured(reason))
+                    }
                 }
-            },
+            }
         };
     }
     let reason = config
@@ -1113,6 +1141,69 @@ mod tests {
         config.remote.server.clone().expect("a server")
     }
 
+    /// Asks nothing it is not asked: records the hosts of the questions, leaves them open.
+    #[derive(Default)]
+    struct Asker {
+        asked: Mutex<Vec<String>>,
+        /// Whether each question said a proxy is in use.
+        proxies: Mutex<Vec<bool>>,
+        /// Kept unanswered.
+        replies: Mutex<Vec<crate::FallbackReply>>,
+    }
+
+    impl AskFallback for Asker {
+        fn ask(&self, question: crate::FallbackQuestion, reply: crate::FallbackReply) {
+            self.asked.lock().push(question.host);
+            self.proxies.lock().push(question.proxy);
+            self.replies.lock().push(reply);
+        }
+    }
+
+    /// `ask` is a fallback mode. It asks only when the embedder says something answers
+    /// (`prompt`); without that, or without an asker, it fails as `off` does. The question says
+    /// whether a proxy is in use as `proxy` does.
+    #[tokio::test]
+    async fn ask_asks_only_with_a_prompt() {
+        // Bound but not listening: the DoH server refuses the connection.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let url: &'static str = format!("https://dns.test:{}/q", closed.local_addr().unwrap().port()).leak();
+        let settings = Settings::new(&[
+            ("dns.mode", "doh"),
+            ("dns.remote.doh.url", url),
+            ("dns.remote.bootstrap", "127.0.0.1"),
+            ("dns.remote.fallback", "ask"),
+        ]);
+        let mut config = settings.config();
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert_eq!(server_of(&config).fallback, Fallback::Ask);
+
+        for (prompt, asker, proxy) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            config.prompt = prompt;
+            config.proxy = proxy;
+            let ask = Arc::new(Asker::default());
+            let system: Arc<dyn Resolver> = Arc::new(Misconfigured("the system resolver was asked".into()));
+            let chains = build_asking_with(&config, asker.then(|| ask.clone() as Arc<dyn AskFallback>), system);
+            let result = lookup(&*chains.uncached, "a.test", Purpose::Page).await;
+            if prompt && asker {
+                assert_eq!(result, Err(ResolveError::FallbackPending));
+                assert_eq!(*ask.asked.lock(), ["a.test"]);
+                assert_eq!(*ask.proxies.lock(), [proxy]);
+            } else {
+                assert!(
+                    matches!(result, Err(ResolveError::Upstream(_))),
+                    "prompt {prompt}, asker {asker}: {result:?}"
+                );
+                assert!(ask.asked.lock().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn doh_takes_the_name_port_and_path_from_the_url() {
         let settings = Settings::new(&[
@@ -1298,9 +1389,9 @@ mod tests {
                 &[
                     ("dns.mode", "doh"),
                     ("dns.remote.doh.url", "https://dns.example/q"),
-                    ("dns.remote.fallback", "ask"),
+                    ("dns.remote.fallback", "never"),
                 ],
-                "dns.remote.fallback: 'ask' is not off or silent",
+                "dns.remote.fallback: 'never' is not off, ask or silent",
             ),
         ];
         for (values, want) in cases {

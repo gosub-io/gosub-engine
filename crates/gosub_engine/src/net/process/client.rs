@@ -1,6 +1,7 @@
 //! The broker's side of the network process: spawn it, talk to it, notice when
 //! it dies.
 
+use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackPrompt};
 use crate::net::emitter::NetObserver;
 use crate::net::fetcher::FetcherSettings;
 use crate::net::process::declared::{self, Declared};
@@ -589,6 +590,49 @@ pub struct NetProcess {
     /// What the fetchers are built from; a respawned process gets the same, with the DNS
     /// configuration it was last sent.
     settings: Mutex<FetcherSettings>,
+    /// Where the process's DNS fallback questions go.
+    dns_fallback: DnsFallback,
+}
+
+/// The engine's DNS fallback prompt, and the bus its question goes out on; `None` answers
+/// every question no.
+type DnsFallback = Arc<Mutex<Option<(Arc<DnsFallbackPrompt>, crate::engine::types::EventChannel)>>>;
+
+/// How many of the network process's DNS fallback questions may be out at once. Its resolver
+/// asks one at a time, and takes back the one it no longer waits for before it asks again
+/// ([`FromNet::DnsFallbackWithdrawn`]); past the cap a question goes unanswered.
+const MOST_DNS_FALLBACK_QUESTIONS: usize = 4;
+
+/// The network process's questions out, by its id.
+type LinkQuestions = Arc<Mutex<std::collections::HashSet<u64>>>;
+
+/// Where the answer to one of the network process's questions goes: back over the link that
+/// asked it, while that process lives and still waits for it.
+struct LinkReply {
+    id: u64,
+    tx: Arc<Mutex<EndpointTx>>,
+    /// The asking process's reader is still running; a respawned process has another.
+    alive: Arc<AtomicBool>,
+    open: LinkQuestions,
+}
+
+impl crate::net::dns_fallback::Reply for LinkReply {
+    fn wanted(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && self.open.lock().contains(&self.id)
+    }
+
+    /// Sent before this returns: a request made after it reaches the process after the answer.
+    fn answer(self: Box<Self>, answer: DnsFallbackAnswer) {
+        if self.wanted() {
+            let _ = self.tx.lock().send(&ToNet::DnsFallback { id: self.id, answer });
+        }
+    }
+}
+
+impl Drop for LinkReply {
+    fn drop(&mut self) {
+        self.open.lock().remove(&self.id);
+    }
 }
 
 /// Audits in flight, by tag: each call waits for its own answer, and a late one
@@ -725,6 +769,7 @@ fn start_reader(
     observers: Reported,
     audit_reply: AuditWaiter,
     declared: Arc<Declared>,
+    dns_fallback: DnsFallback,
     ready_tx: std::sync::mpsc::SyncSender<()>,
     alive: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -734,6 +779,7 @@ fn start_reader(
         .name("net-process-reader".into())
         .spawn(move || {
             let pin_answers = PinAnswerSlots::default();
+            let fallback_questions = LinkQuestions::default();
             while let Ok(msg) = rx.recv::<FromNet>() {
                 match msg {
                     FromNet::Pong => {
@@ -776,6 +822,50 @@ fn start_reader(
                             });
                         if let Err(e) = answered {
                             log::error!("could not answer the network process's pin question: {e}");
+                        }
+                    }
+                    // The answer comes from the user, through `LinkReply`. A no for want of a
+                    // prompt goes off this thread, as a pin answer does.
+                    FromNet::AskDnsFallback { id, mut question } => {
+                        question.server = cut_string(question.server, MAX_EVENT_STRING);
+                        question.host = cut_string(question.host, MAX_EVENT_STRING);
+                        let room = {
+                            let mut open = fallback_questions.lock();
+                            open.len() < MOST_DNS_FALLBACK_QUESTIONS && open.insert(id)
+                        };
+                        if !room {
+                            log::warn!(
+                                "the network process has more than {MOST_DNS_FALLBACK_QUESTIONS} DNS fallback \
+                                 questions out; one goes unanswered"
+                            );
+                            continue;
+                        }
+                        let reply: Box<dyn crate::net::dns_fallback::Reply> = Box::new(LinkReply {
+                            id,
+                            tx: Arc::clone(&tx),
+                            alive: Arc::clone(&alive),
+                            open: Arc::clone(&fallback_questions),
+                        });
+                        let prompt = dns_fallback.lock().clone();
+                        let refused = match prompt {
+                            Some((prompt, events)) => prompt.ask(question, reply, &events).err(),
+                            None => Some(reply),
+                        };
+                        if let Some(reply) = refused {
+                            let answered = std::thread::Builder::new()
+                                .name("net-process-dns-fallback".into())
+                                .spawn(move || reply.answer(DnsFallbackAnswer::Deny));
+                            if let Err(e) = answered {
+                                log::error!("could not answer the network process's DNS fallback question: {e}");
+                            }
+                        }
+                    }
+                    FromNet::DnsFallbackWithdrawn { id } => {
+                        fallback_questions.lock().remove(&id);
+                    }
+                    FromNet::DnsFallbackPending { host } => {
+                        if let Some((prompt, _)) = dns_fallback.lock().as_ref() {
+                            prompt.note_pending(&cut_string(host, MAX_EVENT_STRING));
                         }
                     }
                     // Kept only for a request opened for it, under its own page.
@@ -890,6 +980,7 @@ impl NetProcess {
         let reported: Reported = Arc::new(Mutex::new(HashMap::new()));
         let audit_waiter: AuditWaiter = Arc::new(Mutex::new(HashMap::new()));
         let declared = Arc::new(Declared::default());
+        let dns_fallback: DnsFallback = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let tx = Arc::new(Mutex::new(launched.tx));
@@ -901,6 +992,7 @@ impl NetProcess {
             Arc::clone(&reported),
             Arc::clone(&audit_waiter),
             Arc::clone(&declared),
+            Arc::clone(&dns_fallback),
             ready_tx,
             Arc::clone(&alive),
         )?;
@@ -921,6 +1013,7 @@ impl NetProcess {
             closed: AtomicBool::new(false),
             relink: Mutex::new(None),
             settings: Mutex::new(settings),
+            dns_fallback,
         };
 
         // Confirm the child really is a network process before returning it as
@@ -961,6 +1054,12 @@ impl NetProcess {
     /// Register how a respawned process's vault line reaches the vault.
     pub fn on_relink(&self, relink: Relink) {
         *self.relink.lock() = Some(relink);
+    }
+
+    /// Put the process's DNS fallback questions to `prompt`, which tells the embedder on
+    /// `events`. Until then every one is answered no.
+    pub(crate) fn on_dns_fallback(&self, prompt: Arc<DnsFallbackPrompt>, events: crate::engine::types::EventChannel) {
+        *self.dns_fallback.lock() = Some((prompt, events));
     }
 
     /// Respawn a dead network process: a new one, with a new line to the
@@ -1020,6 +1119,7 @@ impl NetProcess {
             Arc::clone(&self.reported),
             Arc::clone(&self.audit_waiter),
             Arc::clone(&self.declared),
+            Arc::clone(&self.dns_fallback),
             ready_tx,
             Arc::clone(&alive),
         ) {

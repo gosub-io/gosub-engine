@@ -101,7 +101,8 @@ pub enum DnsCache {
     /// No cache: every lookup is asked again, and nothing it finds is kept by the engine, for
     /// a private profile. In the `system` DNS mode the operating system may still keep it
     /// (systemd-resolved, nscd, the macOS resolver), and so may `doh` and `dot` with
-    /// `dns.remote.fallback` silent, which ask it while their server is unreachable.
+    /// `dns.remote.fallback` silent, which ask it while their server is unreachable, or `ask`
+    /// once the user allowed that.
     Off,
 }
 

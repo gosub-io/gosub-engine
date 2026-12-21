@@ -306,6 +306,7 @@ pub mod events {
     };
     pub use crate::engine::types::RequestId;
     pub use crate::engine::LoadError;
+    pub use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackQuestion, DnsFallbackReason};
     pub use crate::net::req_ref_tracker::RequestReference;
     pub use crate::net::security::{
         MixedContentFinding, MixedContentOutcome, ResponseSource, SecurityInfo, SecurityOutcome, SubresourceSummary,
