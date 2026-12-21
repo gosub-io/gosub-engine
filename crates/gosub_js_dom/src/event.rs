@@ -1250,41 +1250,48 @@ fn run<'s, R: Runtime>(
         markup_handler::<R>(s, stop.object, &kind)?;
     }
 
-    for (index, stop) in path.iter().enumerate().rev() {
+    // the shadow-adjusted target of each stop: its own, or that of the nearest one before it
+    let mut last = None;
+    let targets: Vec<Option<R::Object<'s>>> = path
+        .iter()
+        .map(|stop| {
+            last = stop.target.or(last);
+            last
+        })
+        .collect();
+
+    for (stop, &target) in path.iter().zip(&targets).rev() {
         let phase = if stop.target.is_some() {
             Event::AT_TARGET
         } else {
             Event::CAPTURING_PHASE
         };
         data.phase.set(phase);
-        invoke::<R>(s, &path, index, event, data, true)?;
+        invoke::<R>(s, stop, target, event, data, true)?;
     }
-    for (index, stop) in path.iter().enumerate() {
+    for (stop, &target) in path.iter().zip(&targets) {
         let phase = match stop.target {
             Some(_) => Event::AT_TARGET,
             None if data.bubbles.get() => Event::BUBBLING_PHASE,
             None => continue,
         };
         data.phase.set(phase);
-        invoke::<R>(s, &path, index, event, data, false)?;
+        invoke::<R>(s, stop, target, event, data, false)?;
     }
     Ok(clear)
 }
 
-/// DOM's "invoke" and "inner invoke" at stop `index` of `path`, for the capturing or the
-/// bubbling pass. Only a termination ends it early with an error; what a listener throws is
-/// reported.
+/// DOM's "invoke" and "inner invoke" at `stop`, whose shadow-adjusted target is `target`, for
+/// the capturing or the bubbling pass. Only a termination ends it early with an error; what a
+/// listener throws is reported.
 fn invoke<'s, R: Runtime>(
     s: &mut R::Scope<'s>,
-    path: &[Stop<'s, R>],
-    index: usize,
+    stop: &Stop<'s, R>,
+    target: Option<R::Object<'s>>,
     event: R::Object<'s>,
     data: &EventData<R>,
     capturing: bool,
 ) -> JsResult<()> {
-    let stop = &path[index];
-    // the shadow-adjusted target of this stop, or of the nearest one before it with one
-    let target = path[..=index].iter().rev().find_map(|stop| stop.target);
     s.store(data.target.as_ref(), target.map(Into::into));
     s.store(data.related_target.as_ref(), stop.related.map(Into::into));
     if data.stop_propagation.get() {

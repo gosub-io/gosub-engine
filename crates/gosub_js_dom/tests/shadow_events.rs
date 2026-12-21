@@ -438,3 +438,19 @@ fn the_path_of_a_deep_node_is_built_in_one_walk() {
         ],
     );
 }
+
+/// Each stop of a deep node's path finds its shadow-adjusted target without looking back
+/// along the path.
+#[test]
+fn a_deep_node_dispatches_in_time_linear_in_its_depth() {
+    run(
+        "<body></body>",
+        &[
+            Step::Js(DEEP),
+            Step::Js(
+                "const took = ms(() => { for (let i = 0; i < 3; i++) deep.dispatchEvent(new Event('x', { bubbles: true })); });
+                 took < 2000 || took",
+            ),
+        ],
+    );
+}
