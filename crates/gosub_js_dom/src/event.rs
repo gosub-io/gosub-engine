@@ -5,8 +5,9 @@
 //! `EventTarget` instance yet. An exception a listener throws is reported (an `error` event
 //! at the window, see [`crate::report`]) and the dispatch goes on.
 //!
-//! Not here yet: `window.event` and the current event of 2.3, `document.createEvent` (and
-//! with it an event that is not initialized), `AbortSignal` for a listener's `signal`.
+//! Not here yet: `window.event` and the current event of 2.3, an event that is not initialized
+//! (`document.createEvent` gives one that is, of type `""`), `AbortSignal` for a listener's
+//! `signal`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

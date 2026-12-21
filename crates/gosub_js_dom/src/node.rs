@@ -413,13 +413,32 @@ impl Node {
                 "a shadow root cannot be cloned",
             )),
             _ => {
-                let copy = write::<R, _>(s, |doc| doc.clone_node(this.id, subtree))?;
-                copy_control_state::<R>(s, this.id, copy)?;
-                crate::image::cloned::<R>(s, copy)?;
+                let copy = copy_node::<R>(s, this.id, subtree, None)?;
                 wrap::<R>(s, copy)
             }
         }
     }
+}
+
+/// DOM 4.4, "clone" `id`, with its descendants when `subtree`: a copy not in the tree, whose
+/// node document is `document`, or that of `id` when `None`.
+pub(crate) fn copy_node<'s, R: Runtime>(
+    s: &mut R::Scope<'s>,
+    id: NodeId,
+    subtree: bool,
+    document: Option<NodeId>,
+) -> JsResult<NodeId> {
+    let copy = write::<R, _>(s, |doc| {
+        let copy = doc.clone_node(id, subtree);
+        // a node the store refuses to copy comes back as itself, and stays where it is
+        if let Some(document) = document.filter(|_| copy != id) {
+            doc.adopt(copy, document);
+        }
+        copy
+    })?;
+    copy_control_state::<R>(s, id, copy)?;
+    crate::image::cloned::<R>(s, copy)?;
+    Ok(copy)
 }
 
 /// The cloning steps of `input` and `textarea` (HTML 4.10.5, 4.10.11): a copy takes the value

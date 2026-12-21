@@ -11419,6 +11419,25 @@ mod tests {
         assert_eq!(output, ["page /dyn.js true"]);
     }
 
+    /// What es-module-shims does: a module's source is fetched, made a Blob, and imported from
+    /// its blob URL, which imports another one.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_module_made_from_a_blob_is_imported_from_its_blob_url() {
+        let page = "<script type=\"module\">\
+            const dep = URL.createObjectURL(new Blob([await (await fetch('/dep.js')).text()], {type: 'text/javascript'}));\
+            const main = URL.createObjectURL(new Blob([\"import { name } from '\" + dep + \"'; export default name + '!';\"]));\
+            const ns = await import(main);\
+            console.log('page ' + ns.default + ' ' + main.startsWith('blob:ORIGIN/'));\
+            </script>";
+        const FILES: &[(&str, &str)] = &[("/dep.js", "export const name = 'dep';")];
+
+        let (output, requests) = served_page_output_with(page, FILES, Some("page ")).await;
+
+        assert_eq!(output, ["page dep! true"]);
+        assert_eq!(requests.get("/dep.js"), Some(&1), "{requests:?}");
+    }
+
     /// A `src` the document scan does not see is fetched when the parser gets to it.
     #[cfg(feature = "js")]
     #[tokio::test]

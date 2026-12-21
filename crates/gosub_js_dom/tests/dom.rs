@@ -787,6 +787,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId {
         self.inner_mut().clone_node(id, subtree)
     }
+    fn adopt(&mut self, id: NodeId, document: NodeId) {
+        self.inner_mut().adopt(id, document);
+    }
     fn set_character_data(&mut self, id: NodeId, data: DomString) {
         self.inner_mut().set_character_data(id, data);
     }
@@ -4293,6 +4296,73 @@ fn split_text_moves_the_rest_into_a_new_node_after_this_one() {
              lone.data === '' && rest.data === 'ab' && rest.parentNode === null && rest.ownerDocument === document",
             &format!("({THROWN})(() => t.splitText(3)) === 'IndexSizeError 1' && t.data === 'he'"),
             "!('splitText' in Comment.prototype)",
+        ],
+    );
+}
+
+#[test]
+fn create_event_makes_the_interface_its_legacy_name_says() {
+    check(
+        PAGE,
+        &[
+            "[['Event', Event], ['events', Event], ['HTMLEvents', Event], ['UIEvents', Event], \
+              ['CustomEvent', CustomEvent], ['MouseEvents', MouseEvent], ['mouseevent', MouseEvent], \
+              ['KeyboardEvent', KeyboardEvent], ['FocusEvent', FocusEvent]] \
+              .every(([name, made]) => Object.getPrototypeOf(document.createEvent(name)) === made.prototype)",
+            "(() => { const e = document.createEvent('Event'); \
+                return e.type === '' && !e.bubbles && !e.isTrusted })()",
+            "(() => { try { document.createEvent('Bogus') } catch (e) { return e.name === 'NotSupportedError' } })()",
+            "(() => { const e = document.createEvent('CustomEvent'); e.initCustomEvent('hi', true, false, 7); \
+                let got; document.body.addEventListener('hi', ev => got = ev.detail); \
+                document.getElementById('child').dispatchEvent(e); return got === 7 })()",
+            "(() => { const e = document.createEvent('HTMLEvents'); e.initEvent('go', false, true); \
+                let n = 0; document.body.addEventListener('go', () => n++); \
+                document.getElementById('child').dispatchEvent(e); document.body.dispatchEvent(e); \
+                return n === 1 && e.cancelable })()",
+        ],
+    );
+}
+
+#[test]
+fn adopt_node_takes_a_node_out_of_its_parent_into_the_document() {
+    check(
+        PAGE,
+        &[
+            "(() => { const t = document.createElement('template'); t.innerHTML = '<p>x</p>'; \
+                const p = t.content.firstChild; const before = p.ownerDocument !== document; \
+                return before && document.adoptNode(p) === p && p.parentNode === null \
+                  && p.ownerDocument === document && t.content.childNodes.length === 0 })()",
+            "(() => { const c = document.getElementById('child'); \
+                return document.adoptNode(c) === c && c.parentNode === null && !c.isConnected \
+                  && document.getElementById('child') === null && c.ownerDocument === document })()",
+            "(() => { const copy = document.cloneNode(true); const b = copy.body; document.adoptNode(b); \
+                return b.ownerDocument === document && copy.body === null })()",
+            // a template's contents stay with their template
+            "(() => { const t = document.createElement('template'); const f = t.content; \
+                return document.adoptNode(f) === f && f.ownerDocument !== document && t.content === f })()",
+            "(() => { try { document.adoptNode(document) } catch (e) { return e.name === 'NotSupportedError' } })()",
+        ],
+    );
+}
+
+#[test]
+fn import_node_copies_a_node_into_the_document() {
+    check(
+        PAGE,
+        &[
+            "(() => { const t = document.createElement('template'); t.innerHTML = '<p id=q>x<b>y</b></p>'; \
+                const deep = document.importNode(t.content, true); \
+                return deep.ownerDocument === document && deep.firstChild.ownerDocument === document \
+                  && deep.firstChild.childNodes.length === 2 && t.content.childNodes.length === 1 \
+                  && t.content.firstChild.ownerDocument !== document })()",
+            "(() => { const t = document.createElement('template'); t.innerHTML = '<p>x</p>'; \
+                const shallow = document.importNode(t.content.firstChild); \
+                return shallow.ownerDocument === document && shallow.childNodes.length === 0 \
+                  && shallow.parentNode === null })()",
+            "(() => { const t = document.createElement('template'); t.innerHTML = '<i id=imported>z</i>'; \
+                document.body.appendChild(document.importNode(t.content, true)); \
+                return document.getElementById('imported').textContent === 'z' })()",
+            "(() => { try { document.importNode(document) } catch (e) { return e.name === 'NotSupportedError' } })()",
         ],
     );
 }

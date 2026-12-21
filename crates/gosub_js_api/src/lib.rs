@@ -4,6 +4,7 @@
 //!
 
 pub mod base64;
+pub mod blob;
 pub mod console;
 pub mod crypto;
 pub mod dom_exception;

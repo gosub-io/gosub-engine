@@ -31,16 +31,47 @@
 FILE dom/events/Body-FrameSet-Event-Handlers.html
 FILE dom/events/click-on-absolute-pseudo.html
 FILE dom/events/CustomEvent.html
+PASS dom/events/CustomEvent.html :: CustomEvent dispatching.
+PASS dom/events/CustomEvent.html :: First parameter to initCustomEvent should be mandatory.
+PASS dom/events/CustomEvent.html :: initCustomEvent's default parameter values.
 FILE dom/events/Event-cancelBubble.html
+PASS dom/events/Event-cancelBubble.html :: cancelBubble must be false when an event is initially created.
+PASS dom/events/Event-cancelBubble.html :: Initializing an event must set cancelBubble to false.
+PASS dom/events/Event-cancelBubble.html :: stopPropagation() must set cancelBubble to true.
+PASS dom/events/Event-cancelBubble.html :: stopImmediatePropagation() must set cancelBubble to true.
+PASS dom/events/Event-cancelBubble.html :: Event.cancelBubble=false must have no effect.
+PASS dom/events/Event-cancelBubble.html :: Event.cancelBubble=false must have no effect during event propagation.
+PASS dom/events/Event-cancelBubble.html :: cancelBubble must be false after an event has been dispatched.
+PASS dom/events/Event-cancelBubble.html :: Event.cancelBubble=true must set the stop propagation flag.
 FILE dom/events/Event-constants.html
-HARNESS dom/events/Event-constants.html
+PASS dom/events/Event-constants.html :: Constants for eventPhase on Event interface object.
+PASS dom/events/Event-constants.html :: Constants for eventPhase on Event prototype object.
+PASS dom/events/Event-constants.html :: Constants for eventPhase on Event object.
+PASS dom/events/Event-constants.html :: Constants for eventPhase on CustomEvent object.
 FILE dom/events/Event-defaultPrevented-after-dispatch.html
+PASS dom/events/Event-defaultPrevented-after-dispatch.html :: Default prevention via preventDefault
+PASS dom/events/Event-defaultPrevented-after-dispatch.html :: Default prevention via returnValue
 FILE dom/events/Event-defaultPrevented.html
+PASS dom/events/Event-defaultPrevented.html :: When an event is created, defaultPrevented should be initialized to false.
+PASS dom/events/Event-defaultPrevented.html :: initEvent should work correctly (not cancelable).
+PASS dom/events/Event-defaultPrevented.html :: preventDefault() should not change defaultPrevented if cancelable is false.
+PASS dom/events/Event-defaultPrevented.html :: returnValue should not change defaultPrevented if cancelable is false.
+PASS dom/events/Event-defaultPrevented.html :: initEvent should work correctly (cancelable).
+PASS dom/events/Event-defaultPrevented.html :: preventDefault() should change defaultPrevented if cancelable is true.
+PASS dom/events/Event-defaultPrevented.html :: returnValue should change defaultPrevented if cancelable is true.
+PASS dom/events/Event-defaultPrevented.html :: initEvent should unset defaultPrevented.
 FILE dom/events/event-disabled-dynamic.html
 HARNESS dom/events/event-disabled-dynamic.html
 FILE dom/events/Event-dispatch-bubble-canceled.html
+PASS dom/events/Event-dispatch-bubble-canceled.html :: Setting cancelBubble=true prior to dispatchEvent()
 FILE dom/events/Event-dispatch-bubbles-false.html
+PASS dom/events/Event-dispatch-bubbles-false.html :: In window.document with click event
+PASS dom/events/Event-dispatch-bubbles-false.html :: In window.document with load event
+PASS dom/events/Event-dispatch-bubbles-false.html :: In window.document.cloneNode(true)
 FILE dom/events/Event-dispatch-bubbles-true.html
+PASS dom/events/Event-dispatch-bubbles-true.html :: In window.document with click event
+PASS dom/events/Event-dispatch-bubbles-true.html :: In window.document with load event
+PASS dom/events/Event-dispatch-bubbles-true.html :: In window.document.cloneNode(true)
 FILE dom/events/Event-dispatch-click.html
 HARNESS dom/events/Event-dispatch-click.html
 PASS dom/events/Event-dispatch-click.html :: basic with click()
@@ -76,7 +107,8 @@ PASS dom/events/Event-dispatch-click.tentative.html :: disabled radio should not
 PASS dom/events/Event-dispatch-click.tentative.html :: checkbox morphed into another type should not mutate checked state
 PASS dom/events/Event-dispatch-click.tentative.html :: radio morphed into another type should not steal the existing checked state
 FILE dom/events/Event-dispatch-detached-click.html
-HARNESS dom/events/Event-dispatch-detached-click.html
+PASS dom/events/Event-dispatch-detached-click.html :: Click event on an element not in the document
+PASS dom/events/Event-dispatch-detached-click.html :: Click event can be dispatched to an element that is not in the document.
 FILE dom/events/Event-dispatch-detached-input-and-change.html
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached checkbox should not emit input or change events on click().
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: detached radio should not emit input or change events on click().
@@ -87,9 +119,13 @@ PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached radio 
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached checkbox should emit input and change events on dispatchEvent(new MouseEvent('click')).
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached radio should emit input and change events on dispatchEvent(new MouseEvent('click')).
 FILE dom/events/Event-dispatch-handlers-changed.html
+PASS dom/events/Event-dispatch-handlers-changed.html ::  Dispatch additional events inside an event listener 
 FILE dom/events/Event-dispatch-multiple-cancelBubble.html
+PASS dom/events/Event-dispatch-multiple-cancelBubble.html :: Multiple dispatchEvent() and cancelBubble
 FILE dom/events/Event-dispatch-multiple-stopPropagation.html
+PASS dom/events/Event-dispatch-multiple-stopPropagation.html ::  Multiple dispatchEvent() and stopPropagation() 
 FILE dom/events/Event-dispatch-omitted-capture.html
+PASS dom/events/Event-dispatch-omitted-capture.html :: EventTarget.addEventListener with the capture argument omitted
 FILE dom/events/Event-dispatch-on-disabled-elements.html
 HARNESS dom/events/Event-dispatch-on-disabled-elements.html
 PASS dom/events/Event-dispatch-on-disabled-elements.html :: Can dispatch untrusted 'click' Events at disabled HTML elements.
@@ -101,9 +137,11 @@ FILE dom/events/Event-dispatch-order.html
 HARNESS dom/events/Event-dispatch-order.html
 FILE dom/events/Event-dispatch-other-document.html
 FILE dom/events/Event-dispatch-propagation-stopped.html
+PASS dom/events/Event-dispatch-propagation-stopped.html ::  Calling stopPropagation() prior to dispatchEvent() 
 FILE dom/events/Event-dispatch-redispatch.html
 HARNESS dom/events/Event-dispatch-redispatch.html
 FILE dom/events/Event-dispatch-reenter.html
+PASS dom/events/Event-dispatch-reenter.html ::  Dispatch additional events inside an event listener 
 FILE dom/events/Event-dispatch-single-activation-behavior.html
 HARNESS dom/events/Event-dispatch-single-activation-behavior.html
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <INPUT type=checkbox></INPUT> of parent <INPUT type=radio></INPUT>, only child should be activated.
@@ -163,7 +201,9 @@ PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking 
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <DETAILS><SUMMARY></SUMMARY></DETAILS>, only child should be activated.
 PASS dom/events/Event-dispatch-single-activation-behavior.html :: When clicking child <LABEL><BUTTON></BUTTON></LABEL> of parent <LABEL><INPUT type=checkbox></INPUT><SPAN></SPAN></LABEL>, only child should be activated.
 FILE dom/events/Event-dispatch-target-moved.html
+PASS dom/events/Event-dispatch-target-moved.html :: Event propagation path when an element in it is moved within the DOM
 FILE dom/events/Event-dispatch-target-removed.html
+PASS dom/events/Event-dispatch-target-removed.html :: Event propagation path when an element in it is removed from the DOM
 FILE dom/events/Event-dispatch-throwing.html
 PASS dom/events/Event-dispatch-throwing.html :: Throwing in event listener with a single listeners
 PASS dom/events/Event-dispatch-throwing.html :: Throwing in event listener with multiple listeners
@@ -178,6 +218,18 @@ FILE dom/events/event-handler-attribute-replace-preserves-passive.html
 PASS dom/events/event-handler-attribute-replace-preserves-passive.html :: Replacing a wheel event handler attribute on body via setAttribute preserves its passive flag
 PASS dom/events/event-handler-attribute-replace-preserves-passive.html :: Replacing a wheel event handler attribute on document element via setAttribute preserves its passive flag
 FILE dom/events/Event-initEvent.html
+PASS dom/events/Event-initEvent.html :: Properties of initEvent(type, true, true)
+PASS dom/events/Event-initEvent.html :: Properties of initEvent(type, true, false)
+PASS dom/events/Event-initEvent.html :: Properties of initEvent(type, false, true)
+PASS dom/events/Event-initEvent.html :: Properties of initEvent(type, false, false)
+PASS dom/events/Event-initEvent.html :: Calling initEvent multiple times (getting type).
+PASS dom/events/Event-initEvent.html :: Calling initEvent multiple times (not getting type).
+PASS dom/events/Event-initEvent.html :: Calling initEvent must not have an effect during dispatching.
+PASS dom/events/Event-initEvent.html :: Calling initEvent must unset the stop propagation flag.
+PASS dom/events/Event-initEvent.html :: Calling initEvent must unset the stop immediate propagation flag.
+PASS dom/events/Event-initEvent.html :: Calling initEvent during propagation.
+PASS dom/events/Event-initEvent.html :: First parameter to initEvent should be mandatory.
+PASS dom/events/Event-initEvent.html :: Tests initEvent's default parameter values.
 FILE dom/events/Event-init-while-dispatching.html
 PASS dom/events/Event-init-while-dispatching.html :: Calling initCustomEvent while dispatching.
 PASS dom/events/Event-init-while-dispatching.html :: Calling initEvent while dispatching.
@@ -208,13 +260,20 @@ PASS dom/events/EventListenerOptions-capture.html :: Capture option should be ho
 PASS dom/events/EventListenerOptions-capture.html :: Supports capture option
 PASS dom/events/EventListenerOptions-capture.html :: Equivalence of option values
 FILE dom/events/Event-propagation.html
-HARNESS dom/events/Event-propagation.html
+PASS dom/events/Event-propagation.html :: Newly-created Event
+PASS dom/events/Event-propagation.html :: After stopPropagation()
+PASS dom/events/Event-propagation.html :: Reinitialized after stopPropagation()
+PASS dom/events/Event-propagation.html :: After stopImmediatePropagation()
+PASS dom/events/Event-propagation.html :: Reinitialized after stopImmediatePropagation()
+PASS dom/events/Event-propagation.html :: After cancelBubble=true
+PASS dom/events/Event-propagation.html :: Reinitialized after cancelBubble=true
 FILE dom/events/Event-returnValue.html
 PASS dom/events/Event-returnValue.html :: When an event is created, returnValue should be initialized to true.
 PASS dom/events/Event-returnValue.html :: preventDefault() should not change returnValue if cancelable is false.
 PASS dom/events/Event-returnValue.html :: returnValue=false should have no effect if cancelable is false.
 PASS dom/events/Event-returnValue.html :: preventDefault() should change returnValue if cancelable is true.
 PASS dom/events/Event-returnValue.html :: returnValue should change returnValue if cancelable is true.
+PASS dom/events/Event-returnValue.html :: initEvent should unset returnValue.
 PASS dom/events/Event-returnValue.html :: returnValue=true should have no effect once the canceled flag was set.
 FILE dom/events/event-src-element-nullable.html
 PASS dom/events/event-src-element-nullable.html :: Event srcElement should be nullable
@@ -238,9 +297,13 @@ FILE dom/events/EventTarget-add-listener-platform-object.html
 PASS dom/events/EventTarget-add-listener-platform-object.html :: addEventListener with a platform object
 FILE dom/events/EventTarget-dispatchEvent.html
 PASS dom/events/EventTarget-dispatchEvent.html :: Calling dispatchEvent(null).
+PASS dom/events/EventTarget-dispatchEvent.html :: If the event's dispatch flag is set, an InvalidStateError must be thrown.
+PASS dom/events/EventTarget-dispatchEvent.html :: Exceptions from event listeners must not be propagated.
 PASS dom/events/EventTarget-dispatchEvent.html :: Event listeners added during dispatch should be called
 PASS dom/events/EventTarget-dispatchEvent.html :: Capturing event listeners should be called before non-capturing ones
 FILE dom/events/EventTarget-dispatchEvent-returnvalue.html
+PASS dom/events/EventTarget-dispatchEvent-returnvalue.html :: Return value of EventTarget.dispatchEvent() affected by preventDefault().
+PASS dom/events/EventTarget-dispatchEvent-returnvalue.html :: Return value of EventTarget.dispatchEvent() affected by returnValue.
 FILE dom/events/EventTarget-this-of-listener.html
 FILE dom/events/Event-timestamp-cross-realm-getter.html
 HARNESS dom/events/Event-timestamp-cross-realm-getter.html
@@ -249,14 +312,18 @@ FILE dom/events/Event-timestamp-high-resolution.https.html
 FILE dom/events/Event-timestamp-safe-resolution.html
 PASS dom/events/Event-timestamp-safe-resolution.html :: Event timestamp should not have a resolution better than 5 microseconds
 FILE dom/events/Event-type-empty.html
+PASS dom/events/Event-type-empty.html :: initEvent
 PASS dom/events/Event-type-empty.html :: Constructor
 FILE dom/events/Event-type.html
+PASS dom/events/Event-type.html :: Event.type should initially be the empty string
+PASS dom/events/Event-type.html :: Event.type should be initialized by initEvent
 PASS dom/events/Event-type.html :: Event.type should be initialized by the constructor
 FILE dom/events/focus-event-document-move.html
 HARNESS dom/events/focus-event-document-move.html
 FILE dom/events/handler-count.html
 HARNESS dom/events/handler-count.html
 FILE dom/events/KeyEvent-initKeyEvent.html
+PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.initKeyEvent shouldn't be defined (created by createEvent("KeyboardEvent")
 PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.initKeyEvent shouldn't be defined (created by constructor)
 PASS dom/events/KeyEvent-initKeyEvent.html :: KeyboardEvent.prototype.initKeyEvent shouldn't be defined
 FILE dom/events/keypress-dispatch-crash.html
