@@ -38,6 +38,10 @@ const RENDERER_PROFILE: &str = "\
 
 /// The net component is the one role that keeps the network. It is otherwise
 /// confined exactly like the renderer: no file opens, no exec, no Mach/sysctl.
+///
+/// Inbound is UDP only, for a nameserver's answer: the resolver sends from a
+/// socket bound to a port of its own choosing, and Seatbelt counts that bind
+/// and the datagrams coming back as inbound. DNS over TCP needs nothing more.
 #[cfg(feature = "multi-process")]
 const NET_PROFILE: &str = "\
 (version 1)
@@ -46,6 +50,7 @@ const NET_PROFILE: &str = "\
 (allow process-info* (target self))
 (allow network-outbound)
 (allow system-socket)
+(allow network-inbound (local udp \"*:*\"))
 \0";
 
 /// Cap a renderer: pixels only - no network, files, or exec.
