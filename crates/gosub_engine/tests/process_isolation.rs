@@ -534,6 +534,20 @@ fn a_dns_settings_change_made_while_the_engine_starts_applies() {
     );
 }
 
+/// `dns.remote.fallback = ask` with the network process on: its resolver's question reaches
+/// the embedder, the name it failed on reaches the engine, a question its replaced resolver no
+/// longer waits for is taken back, and the allow goes back.
+#[test]
+fn the_network_process_asks_before_falling_back() {
+    let out = run("engine-dns-ask");
+    assert!(
+        out.status.success(),
+        "engine-dns-ask scenario failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A respawned network process resolves by the DNS settings last sent, not those it was
 /// first started with.
 #[test]

@@ -100,8 +100,19 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
     // The broker's `net.*` and `dns.*` settings come first: without them the fetchers
     // would go out with sonar's own user agent and limits, not the engine's, and resolve
     // names the way the broker was told not to.
+    let asker = Arc::new(LinkAsker::new(Arc::clone(&link_tx)));
+    // The broker hears the names a lookup failed on waiting for the answer before the reply of
+    // the request: both go over this link, in order.
+    let note: crate::net::dns_chains::NotePending = {
+        let link_tx = Arc::clone(&link_tx);
+        Arc::new(move |host: &str| {
+            let _ = link_tx
+                .lock()
+                .send(&FromNet::DnsFallbackPending { host: host.to_string() });
+        })
+    };
     let (config, dns) = match link_rx.recv::<ToNet>() {
-        Ok(ToNet::Configure(settings)) => configured(&settings),
+        Ok(ToNet::Configure(settings)) => configured(&settings, Some(asker.clone()), note),
         Ok(_) => {
             eprintln!("[net] the broker sent a request before the fetcher settings");
             return 1;
@@ -190,7 +201,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
             // Requests in flight finish on their connection and their resolver; the next
             // ones resolve again, through the new one.
             ToNet::Dns(config) => {
-                dns.replace(gosub_dns::build(&config));
+                dns.replace(gosub_dns::build_asking(&config, Some(asker.clone())));
                 for fetcher in fetchers.values() {
                     if let Err(e) = fetcher.reset_connections() {
                         eprintln!("[net] could not drop the pooled connections: {e}");
@@ -198,6 +209,7 @@ pub fn serve(link: Endpoint, vault: Option<Endpoint>) -> i32 {
                 }
             }
             ToNet::FlushDns => dns.flush(),
+            ToNet::DnsFallback { id, answer } => asker.answered(id, answer),
             // On a runtime worker, not here: requests run there, so that is
             // where the confinement has to hold. The main thread proved
             // nothing about them once - it reported Landlock active while
@@ -942,11 +954,83 @@ async fn perform_inner(
 /// The fetcher configuration and the resolvers of the process, with the DNS cache and without
 /// it: every fetcher and protocol asks the one its request names, through the policy for its
 /// reach. [`ToNet::Dns`] replaces what they hold.
-fn configured(settings: &crate::net::FetcherSettings) -> (gosub_sonar::FetcherConfig, DnsChains) {
+fn configured(
+    settings: &crate::net::FetcherSettings,
+    ask: Option<Arc<dyn gosub_dns::AskFallback>>,
+    note: crate::net::dns_chains::NotePending,
+) -> (gosub_sonar::FetcherConfig, DnsChains) {
     (
         settings.fetcher_config(),
-        DnsChains::new(gosub_dns::build(&settings.dns)),
+        DnsChains::new(gosub_dns::build_asking(&settings.dns, ask), note),
     )
+}
+
+/// Puts the resolver's DNS fallback questions to the broker, which asks the embedder.
+struct LinkAsker {
+    link_tx: Arc<Mutex<gosub_ipc::EndpointTx>>,
+    next: std::sync::atomic::AtomicU64,
+    /// The questions out, by id.
+    waiting: Mutex<HashMap<u64, gosub_dns::FallbackReply>>,
+}
+
+impl LinkAsker {
+    fn new(link_tx: Arc<Mutex<gosub_ipc::EndpointTx>>) -> LinkAsker {
+        LinkAsker {
+            link_tx,
+            // Not from 1: a late answer meant for a process this one replaced finds no question.
+            next: std::sync::atomic::AtomicU64::new(u64::from(std::process::id()) << 32),
+            waiting: Mutex::default(),
+        }
+    }
+
+    /// The broker's answer to question `id`.
+    fn answered(&self, id: u64, answer: gosub_dns::FallbackAnswer) {
+        let reply = self.waiting.lock().remove(&id);
+        if let Some(reply) = reply {
+            reply.answer(answer);
+        }
+    }
+
+    /// Take back the questions no resolver waits for any more.
+    fn withdraw(&self) {
+        let mut gone = Vec::new();
+        self.waiting.lock().retain(|id, reply| {
+            let wanted = reply.wanted();
+            if !wanted {
+                gone.push(*id);
+            }
+            wanted
+        });
+        for id in gone {
+            let _ = self.link_tx.lock().send(&FromNet::DnsFallbackWithdrawn { id });
+        }
+    }
+}
+
+impl gosub_dns::AskFallback for LinkAsker {
+    fn ask(&self, question: gosub_dns::FallbackQuestion, reply: gosub_dns::FallbackReply) {
+        self.withdraw();
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The link is held from before the question is kept until it is sent: a withdrawal of
+        // it cannot reach the broker ahead of the question.
+        let failed = {
+            let mut link = self.link_tx.lock();
+            self.waiting.lock().insert(id, reply);
+            link.send(&FromNet::AskDnsFallback { id, question }).is_err()
+        };
+        if failed {
+            // Dropped unanswered, not under the link: a no, which may ask about the next name.
+            let reply = self.waiting.lock().remove(&id);
+            drop(reply);
+        }
+        // The server may have answered since the question was numbered, before it was kept
+        // here for `withdrawn` to find.
+        self.withdraw();
+    }
+
+    fn withdrawn(&self) {
+        self.withdraw();
+    }
 }
 
 /// A response's headers for the reply to the broker. Once the vault has the
@@ -988,7 +1072,9 @@ mod configure_tests {
         cfg.set_storage(Box::new(storage));
         let settings = crate::net::FetcherSettings::from_config(&cfg);
 
-        let dns = configured(&settings).1.get(crate::zone::DnsCache::Shared);
+        let dns = configured(&settings, None, std::sync::Arc::new(|_: &str| {}))
+            .1
+            .get(crate::zone::DnsCache::Shared);
         let err = gosub_dns::lookup(&*dns, "example.test", gosub_dns::Purpose::Page)
             .await
             .unwrap_err();
@@ -999,9 +1085,13 @@ mod configure_tests {
 
         // The default settings give the system resolver, asked here past `lookup`, which
         // would answer `localhost` itself.
-        let dns = configured(&crate::net::FetcherSettings::default())
-            .1
-            .get(crate::zone::DnsCache::Shared);
+        let dns = configured(
+            &crate::net::FetcherSettings::default(),
+            None,
+            std::sync::Arc::new(|_: &str| {}),
+        )
+        .1
+        .get(crate::zone::DnsCache::Shared);
         let Ok(gosub_dns::Host::Name(name)) = gosub_dns::Host::parse("localhost") else {
             panic!("localhost is a name");
         };
@@ -1027,9 +1117,13 @@ mod overrides_tests {
         )
         .unwrap();
         cfg.set_storage(Box::new(storage));
-        let dns = configured(&crate::net::FetcherSettings::from_config(&cfg))
-            .1
-            .get(crate::zone::DnsCache::Shared);
+        let dns = configured(
+            &crate::net::FetcherSettings::from_config(&cfg),
+            None,
+            std::sync::Arc::new(|_: &str| {}),
+        )
+        .1
+        .get(crate::zone::DnsCache::Shared);
         let answer = gosub_dns::lookup(&*dns, "a.test", gosub_dns::Purpose::Page)
             .await
             .unwrap();

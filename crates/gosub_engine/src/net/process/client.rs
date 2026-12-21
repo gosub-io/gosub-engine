@@ -1,6 +1,7 @@
 //! The broker's side of the network process: spawn it, talk to it, notice when
 //! it dies.
 
+use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackPrompt};
 use crate::net::emitter::NetObserver;
 use crate::net::fetcher::FetcherSettings;
 use crate::net::process::declared::{self, Declared};
@@ -589,6 +590,49 @@ pub struct NetProcess {
     /// What the fetchers are built from; a respawned process gets the same, with the DNS
     /// configuration it was last sent.
     settings: Mutex<FetcherSettings>,
+    /// Where the process's DNS fallback questions go.
+    dns_fallback: DnsFallback,
+}
+
+/// The engine's DNS fallback prompt, and the bus its question goes out on; `None` answers
+/// every question no.
+type DnsFallback = Arc<Mutex<Option<(Arc<DnsFallbackPrompt>, crate::engine::types::EventChannel)>>>;
+
+/// How many of the network process's DNS fallback questions may be out at once. Its resolver
+/// asks one at a time, and takes back the one it no longer waits for before it asks again
+/// ([`FromNet::DnsFallbackWithdrawn`]); past the cap a question goes unanswered.
+const MOST_DNS_FALLBACK_QUESTIONS: usize = 4;
+
+/// The network process's questions out, by its id.
+type LinkQuestions = Arc<Mutex<std::collections::HashSet<u64>>>;
+
+/// Where the answer to one of the network process's questions goes: back over the link that
+/// asked it, while that process lives and still waits for it.
+struct LinkReply {
+    id: u64,
+    tx: Arc<Mutex<EndpointTx>>,
+    /// The asking process's reader is still running; a respawned process has another.
+    alive: Arc<AtomicBool>,
+    open: LinkQuestions,
+}
+
+impl crate::net::dns_fallback::Reply for LinkReply {
+    fn wanted(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && self.open.lock().contains(&self.id)
+    }
+
+    /// Sent before this returns: a request made after it reaches the process after the answer.
+    fn answer(self: Box<Self>, answer: DnsFallbackAnswer) {
+        if self.wanted() {
+            let _ = self.tx.lock().send(&ToNet::DnsFallback { id: self.id, answer });
+        }
+    }
+}
+
+impl Drop for LinkReply {
+    fn drop(&mut self) {
+        self.open.lock().remove(&self.id);
+    }
 }
 
 /// Audits in flight, by tag: each call waits for its own answer, and a late one
@@ -713,6 +757,34 @@ impl Drop for PinAnswerSlot {
     }
 }
 
+/// How many of the broker's own answers to DNS fallback questions (a no) wait to be sent. A
+/// child that asks past them without reading its answers is not a working one: the link is
+/// closed.
+const MOST_QUEUED_FALLBACK_ANSWERS: usize = 16;
+
+/// Sends the broker's own answers to DNS fallback questions, one after another on one thread:
+/// the reader must not wait on the link, and a child that does not read gets no more threads.
+struct FallbackAnswers(std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>);
+
+impl FallbackAnswers {
+    fn start() -> std::io::Result<FallbackAnswers> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(MOST_QUEUED_FALLBACK_ANSWERS);
+        std::thread::Builder::new()
+            .name("net-process-dns-fallback".into())
+            .spawn(move || {
+                for answer in rx {
+                    answer();
+                }
+            })?;
+        Ok(FallbackAnswers(tx))
+    }
+
+    /// False when as many answers wait already.
+    fn send(&self, answer: impl FnOnce() + Send + 'static) -> bool {
+        self.0.try_send(Box::new(answer)).is_ok()
+    }
+}
+
 /// Read the link until it ends: replies to their waiters, events to their
 /// observers. At the end `alive` is cleared and everything still waiting is
 /// woken, as failed.
@@ -725,6 +797,7 @@ fn start_reader(
     observers: Reported,
     audit_reply: AuditWaiter,
     declared: Arc<Declared>,
+    dns_fallback: DnsFallback,
     ready_tx: std::sync::mpsc::SyncSender<()>,
     alive: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -734,6 +807,20 @@ fn start_reader(
         .name("net-process-reader".into())
         .spawn(move || {
             let pin_answers = PinAnswerSlots::default();
+            let fallback_questions = LinkQuestions::default();
+            let fallback_answers = FallbackAnswers::start()
+                .inspect_err(|e| log::error!("no thread for DNS fallback answers ({e}); one closes the link"))
+                .ok();
+            let answer_no = |answer: Box<dyn FnOnce() + Send>| {
+                let sent = fallback_answers.as_ref().is_some_and(|answers| answers.send(answer));
+                if !sent {
+                    log::error!(
+                        "the network process asks DNS fallback questions without reading the answers; \
+                         the link is closed"
+                    );
+                }
+                sent
+            };
             while let Ok(msg) = rx.recv::<FromNet>() {
                 match msg {
                     FromNet::Pong => {
@@ -776,6 +863,58 @@ fn start_reader(
                             });
                         if let Err(e) = answered {
                             log::error!("could not answer the network process's pin question: {e}");
+                        }
+                    }
+                    // The answer comes from the user, through `LinkReply`. A no for want of a
+                    // prompt, or of room, goes off this thread, as a pin answer does.
+                    FromNet::AskDnsFallback { id, mut question } => {
+                        question.server = cut_string(question.server, MAX_EVENT_STRING);
+                        question.host = cut_string(question.host, MAX_EVENT_STRING);
+                        let room = {
+                            let mut open = fallback_questions.lock();
+                            open.len() < MOST_DNS_FALLBACK_QUESTIONS && open.insert(id)
+                        };
+                        if !room {
+                            log::warn!(
+                                "the network process has more than {MOST_DNS_FALLBACK_QUESTIONS} DNS fallback \
+                                 questions out; one is answered no"
+                            );
+                            // Its resolver would wait for an answer that does not come.
+                            let tx = Arc::clone(&tx);
+                            let no = move || {
+                                let _ = tx.lock().send(&ToNet::DnsFallback {
+                                    id,
+                                    answer: DnsFallbackAnswer::Deny,
+                                });
+                            };
+                            if !answer_no(Box::new(no)) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let reply: Box<dyn crate::net::dns_fallback::Reply> = Box::new(LinkReply {
+                            id,
+                            tx: Arc::clone(&tx),
+                            alive: Arc::clone(&alive),
+                            open: Arc::clone(&fallback_questions),
+                        });
+                        let prompt = dns_fallback.lock().clone();
+                        let refused = match prompt {
+                            Some((prompt, events)) => prompt.ask(question, reply, &events).err(),
+                            None => Some(reply),
+                        };
+                        if let Some(reply) = refused {
+                            if !answer_no(Box::new(move || reply.answer(DnsFallbackAnswer::Deny))) {
+                                break;
+                            }
+                        }
+                    }
+                    FromNet::DnsFallbackWithdrawn { id } => {
+                        fallback_questions.lock().remove(&id);
+                    }
+                    FromNet::DnsFallbackPending { host } => {
+                        if let Some((prompt, _)) = dns_fallback.lock().as_ref() {
+                            prompt.note_pending(&cut_string(host, MAX_EVENT_STRING));
                         }
                     }
                     // Kept only for a request opened for it, under its own page.
@@ -869,6 +1008,10 @@ fn start_reader(
             for request in abandoned {
                 request.fail("the network process went away");
             }
+            // The reader may have stopped on a child that misbehaves: the link is closed for it
+            // as well, though the writer may still hold it.
+            #[cfg(unix)]
+            rx.shutdown();
             // Only then marked dead: the maps are shared with the process a
             // respawn starts, and a request that finds this one dead respawns
             // and registers there. Cleared after that, it would be failed
@@ -890,6 +1033,7 @@ impl NetProcess {
         let reported: Reported = Arc::new(Mutex::new(HashMap::new()));
         let audit_waiter: AuditWaiter = Arc::new(Mutex::new(HashMap::new()));
         let declared = Arc::new(Declared::default());
+        let dns_fallback: DnsFallback = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let tx = Arc::new(Mutex::new(launched.tx));
@@ -901,6 +1045,7 @@ impl NetProcess {
             Arc::clone(&reported),
             Arc::clone(&audit_waiter),
             Arc::clone(&declared),
+            Arc::clone(&dns_fallback),
             ready_tx,
             Arc::clone(&alive),
         )?;
@@ -921,6 +1066,7 @@ impl NetProcess {
             closed: AtomicBool::new(false),
             relink: Mutex::new(None),
             settings: Mutex::new(settings),
+            dns_fallback,
         };
 
         // Confirm the child really is a network process before returning it as
@@ -961,6 +1107,12 @@ impl NetProcess {
     /// Register how a respawned process's vault line reaches the vault.
     pub fn on_relink(&self, relink: Relink) {
         *self.relink.lock() = Some(relink);
+    }
+
+    /// Put the process's DNS fallback questions to `prompt`, which tells the embedder on
+    /// `events`. Until then every one is answered no.
+    pub(crate) fn on_dns_fallback(&self, prompt: Arc<DnsFallbackPrompt>, events: crate::engine::types::EventChannel) {
+        *self.dns_fallback.lock() = Some((prompt, events));
     }
 
     /// Respawn a dead network process: a new one, with a new line to the
@@ -1020,6 +1172,7 @@ impl NetProcess {
             Arc::clone(&self.reported),
             Arc::clone(&self.audit_waiter),
             Arc::clone(&self.declared),
+            Arc::clone(&self.dns_fallback),
             ready_tx,
             Arc::clone(&alive),
         ) {
@@ -1830,6 +1983,127 @@ mod tests {
             assert!(passes("gemini://other.test:7000/x", "gemini://h/"));
             assert!(!passes("gopher://h/1/", "gemini://h/"));
         }
+    }
+
+    /// The broker's own answers wait for one thread, so many at once; past the queue it says
+    /// so, and the reader closes the link rather than start another thread.
+    #[test]
+    fn the_brokers_own_dns_fallback_answers_are_bounded() {
+        let answers = FallbackAnswers::start().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (taken_tx, taken) = std::sync::mpsc::channel::<()>();
+        // The thread is busy with this one, as with a child that does not read.
+        let first = taken_tx.clone();
+        assert!(answers.send(move || {
+            first.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        taken.recv().unwrap();
+        assert!(answers.send(move || taken_tx.send(()).unwrap()));
+        for _ in 1..MOST_QUEUED_FALLBACK_ANSWERS {
+            assert!(answers.send(|| {}));
+        }
+        assert!(!answers.send(|| {}));
+        release.send(()).unwrap();
+        // The next one is taken off the queue: there is room again.
+        taken.recv().unwrap();
+        assert!(answers.send(|| {}));
+    }
+
+    /// A child that asks past the queue without reading its answers loses the link.
+    #[test]
+    fn a_child_that_does_not_read_its_dns_fallback_answers_loses_the_link() {
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+        let (tx, rx) = gosub_ipc::Endpoint::from_channel(ours).unwrap().split();
+        let (mut child_tx, child_rx) = gosub_ipc::Endpoint::from_channel(theirs).unwrap().split();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (ready_tx, _ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let tx = Arc::new(Mutex::new(tx));
+        // The writer is held, as by an answer stuck on a child that does not read.
+        let held = tx.lock();
+        start_reader(
+            rx,
+            Arc::clone(&tx),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            ready_tx,
+            Arc::clone(&alive),
+        )
+        .unwrap();
+        // No prompt: each question is answered no by the broker.
+        for id in 1..=(MOST_QUEUED_FALLBACK_ANSWERS as u64 + 4) {
+            let question = gosub_dns::FallbackQuestion {
+                server: "dns.test".into(),
+                host: format!("n{id}.test"),
+                reason: crate::net::dns_fallback::DnsFallbackReason::Unreachable,
+                proxy: false,
+            };
+            if child_tx.send(&FromNet::AskDnsFallback { id, question }).is_err() {
+                break;
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive.load(Ordering::Acquire), "the broker still reads the link");
+        assert!(!child_rx.peer_alive(), "the link stayed open for the child");
+        drop(held);
+    }
+
+    /// A DNS fallback question past the ones the broker keeps is answered no, so the network
+    /// process's resolver does not wait for it; the ones kept wait for the user.
+    #[test]
+    fn a_dns_fallback_question_past_the_cap_is_answered_no() {
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().unwrap();
+        let (tx, rx) = gosub_ipc::Endpoint::from_channel(ours).unwrap().split();
+        let (mut child_tx, mut child_rx) = gosub_ipc::Endpoint::from_channel(theirs).unwrap().split();
+        let prompt = Arc::new(DnsFallbackPrompt::default());
+        prompt.set_enabled(true);
+        let (events, _events_rx) = tokio::sync::broadcast::channel(16);
+        let dns_fallback: DnsFallback = Arc::new(Mutex::new(Some((Arc::clone(&prompt), events))));
+        let (ready_tx, _ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        start_reader(
+            rx,
+            Arc::new(Mutex::new(tx)),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            dns_fallback,
+            ready_tx,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let (answers_tx, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(msg) = child_rx.recv::<ToNet>() {
+                let _ = answers_tx.send(msg);
+            }
+        });
+        for id in 1..=MOST_DNS_FALLBACK_QUESTIONS as u64 + 1 {
+            let question = gosub_dns::FallbackQuestion {
+                server: "dns.test".into(),
+                host: format!("n{id}.test"),
+                reason: crate::net::dns_fallback::DnsFallbackReason::Unreachable,
+                proxy: false,
+            };
+            child_tx.send(&FromNet::AskDnsFallback { id, question }).unwrap();
+        }
+        let answer = answers.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(
+                answer,
+                Ok(ToNet::DnsFallback { id, answer: DnsFallbackAnswer::Deny }) if id == MOST_DNS_FALLBACK_QUESTIONS as u64 + 1
+            ),
+            "{answer:?}"
+        );
+        assert!(answers.recv_timeout(std::time::Duration::from_millis(200)).is_err());
     }
 
     /// Pin answers past the cap get no slot until one in flight is sent.

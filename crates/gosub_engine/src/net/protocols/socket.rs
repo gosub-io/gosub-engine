@@ -713,6 +713,27 @@ mod tests {
         assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
     }
 
+    /// A lookup that waits for the user's answer on the DNS fallback fails in words the engine
+    /// reads the name back from, for the target and for the proxy.
+    #[tokio::test]
+    async fn a_lookup_that_waits_for_the_answer_names_the_name() {
+        let policy = ReachPolicy::new(
+            FakeDns::failing(gosub_dns::ResolveError::FallbackPending),
+            AddressSpace::Public,
+        );
+        let url = Url::parse("on70://Gopher.Test/").unwrap();
+        let none = Proxies::from_env(|_| None);
+        let vars = [("ALL_PROXY", "socks5h://proxy.test:1080")];
+        let proxied = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        for (proxies, name) in [(&none, "gopher.test"), (&proxied, "proxy.test")] {
+            let err = resolve_with(&On70, &url, "Gopher.Test", 70, &policy, proxies)
+                .await
+                .unwrap_err();
+            let waited = crate::net::dns_fallback::waited_on(&err.to_string());
+            assert_eq!(waited.as_deref(), Some(name), "{err}");
+        }
+    }
+
     /// A proxy whose name does not resolve fails the fetch, naming the proxy.
     #[tokio::test]
     async fn a_proxy_whose_name_does_not_resolve_fails_the_fetch() {

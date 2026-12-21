@@ -20,11 +20,13 @@ mod secure;
 mod swappable;
 mod system;
 
-pub use config::{build, build_over, Chains, DnsConfig, Mode, SettingError, SystemFiles};
+pub use config::{
+    build, build_asking, build_asking_with, build_over, Chains, DnsConfig, Mode, SettingError, SystemFiles,
+};
 pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::{OverrideTable, Overrides};
-pub use secure::Secure;
+pub use secure::{AskFallback, FallbackAnswer, FallbackQuestion, FallbackReason, FallbackReply, Secure};
 pub use swappable::Swappable;
 pub use system::System;
 
@@ -108,6 +110,9 @@ pub enum ResolveError {
     Misconfigured(String),
     /// The upstream failed some other way.
     Upstream(String),
+    /// The DoH or DoT server cannot be used, and the user has been asked whether the system's
+    /// resolver may answer instead (`dns.remote.fallback` is `ask`). Nothing was looked up.
+    FallbackPending,
 }
 
 impl std::fmt::Display for ResolveError {
@@ -120,6 +125,10 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Timeout => f.write_str("the lookup timed out"),
             ResolveError::Misconfigured(reason) => write!(f, "the DNS settings are invalid: {reason}"),
             ResolveError::Upstream(reason) => write!(f, "the lookup failed: {reason}"),
+            ResolveError::FallbackPending => f.write_str(
+                "the DNS server cannot be used, and the lookup waits for your answer on whether the \
+                 system's resolver may answer instead, unencrypted",
+            ),
         }
     }
 }

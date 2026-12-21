@@ -1013,7 +1013,9 @@ mod tests {
                     | IoCommand::RegisterZone { .. }
                     | IoCommand::DnsSettingsChanged
                     | IoCommand::DnsFilesChanged => { /* not used here */ }
-                    IoCommand::ShutdownZone { reply_tx, .. } | IoCommand::ClearDnsCache { reply_tx } => {
+                    IoCommand::ShutdownZone { reply_tx, .. }
+                    | IoCommand::ClearDnsCache { reply_tx }
+                    | IoCommand::DnsPromptChanged { reply_tx } => {
                         let _ = reply_tx.send(());
                     }
                     #[cfg(feature = "process-isolation")]

@@ -174,6 +174,7 @@ fn main() {
         "engine-gopher-override" => engine_gopher_override(),
         "engine-dns-live" => engine_dns_live(),
         "engine-dns-cache" => engine_dns_cache(),
+        "engine-dns-ask" => engine_dns_ask(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
         "oversized" => oversized(),
@@ -1219,6 +1220,172 @@ fn doh() -> i32 {
             1
         }
     }
+}
+
+/// `dns.remote.fallback = ask` with the network process on and its DoH server's port closed:
+/// the navigation fails waiting for the answer and the embedder is asked. A settings change
+/// replaces the process's resolver, which takes the question back, so the next name is asked
+/// about at once. Once the embedder allows the system's resolver the tab's navigation starts
+/// again, and then fails on that resolver (no resolver knows `b.test`) instead of waiting.
+fn engine_dns_ask() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(async move {
+        // Bound and not listening: the port refuses connections while it is held.
+        let closed = tokio::net::TcpSocket::new_v4()
+            .and_then(|s| s.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).map(|_| s))
+            .and_then(|s| s.local_addr().map(|a| (s, a.port())));
+        let Ok((_closed, dns_port)) = closed else {
+            eprintln!("could not hold a closed port");
+            return 1;
+        };
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let settings = [
+            ("security.network_process", Setting::Bool(true)),
+            ("dns.mode", Setting::String("doh".into())),
+            (
+                "dns.remote.doh.url",
+                Setting::String(format!("https://dns.test:{dns_port}/dns-query")),
+            ),
+            ("dns.remote.bootstrap", Setting::Map(vec!["127.0.0.1".into()])),
+            ("dns.remote.fallback", Setting::String("ask".into())),
+        ];
+        for (key, value) in settings {
+            if let Err(e) = engine.settings().set(key, value) {
+                eprintln!("could not set {key}: {e}");
+                return 1;
+            }
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("the network process is not running: the lookup would be made in process");
+            return 1;
+        }
+        engine.set_dns_fallback_prompt(true).await;
+        let Ok(mut zone) = engine.zone_builder().create() else {
+            eprintln!("could not create the zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create the tab");
+            return 1;
+        };
+        // Whether the next navigation of the tab that ends fails waiting for the answer, and
+        // whether the question about `host` was told on the way; and the error it ended on.
+        let mut ended = async |host: &str| -> Result<(bool, bool, String), String> {
+            let mut asked = false;
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::DnsFallbackAsked { host: told, .. }) if told == host => asked = true,
+                        Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Failed { error, .. },
+                        }) if tab_id == tab.tab_id => {
+                            return Ok(format!("{error:?}"));
+                        }
+                        Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) if tab_id == tab.tab_id => return Err("a.test loaded".to_string()),
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(e) => return Err(format!("event channel closed: {e}")),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err("the navigation did not end".to_string()))?;
+            Ok((waited.contains("waits for your answer"), asked, waited))
+        };
+        let result = async {
+            tab.navigate("http://a.test/")
+                .await
+                .map_err(|e| format!("navigate: {e:?}"))?;
+            let (waited, asked, _) = ended("a.test").await?;
+            let first = (waited, asked);
+            if first != (true, true) {
+                return Err(format!(
+                    "first navigation (waited, asked): {first:?}, want (true, true)"
+                ));
+            }
+            engine
+                .settings()
+                .set("dns.remote.timeout", Setting::UInt(3))
+                .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
+            // The change reaches the network process through the I/O thread.
+            let mut second = (false, false);
+            for _ in 0..20 {
+                tab.navigate("http://b.test/")
+                    .await
+                    .map_err(|e| format!("navigate: {e:?}"))?;
+                let (waited, asked, _) = ended("b.test").await?;
+                second = (waited, asked);
+                if second.1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if second != (true, true) {
+                return Err(format!(
+                    "after the settings change (waited, asked about b.test): {second:?}, want (true, true)"
+                ));
+            }
+            let question = engine
+                .dns_fallback_question()
+                .ok_or("no question out after b.test was asked about")?;
+            if question.host != "b.test" {
+                return Err(format!("the question out is about {}, want b.test", question.host));
+            }
+            engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
+            // No navigation of our own: the engine starts the tab's again.
+            let (waited, asked, error) = ended("b.test").await?;
+            if (waited, asked) != (false, false) {
+                return Err(format!(
+                    "after the allow (waited, asked): {:?}, want (false, false)",
+                    (waited, asked)
+                ));
+            }
+            // The system's resolver answered the lookup started again; a no that reached the
+            // network process instead would fail it on the DoH server's refused connection.
+            if !error.contains("failed to lookup address information") {
+                return Err(format!("after the allow, the system resolver did not answer: {error}"));
+            }
+            Ok(())
+        }
+        .await;
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        match result {
+            Ok(()) => {
+                println!("the network process asked, took a question back, and an allow started the navigation again");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    })
 }
 
 /// A 2x2 RGBA PNG: red, green, blue, white.

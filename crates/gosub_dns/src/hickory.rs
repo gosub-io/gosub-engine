@@ -199,7 +199,7 @@ impl Resolver for Hickory {
                 let answer = match query_name(&name) {
                     Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
                         Some(answer) => Ok(answer),
-                        None => ask(&client, query_name, Source::Nameserver)
+                        None => ask(&client, query_name, Source::Nameserver, None)
                             .await
                             .map_err(|failure| failure.error),
                     },
@@ -228,6 +228,8 @@ pub(crate) struct Failure {
     /// The server answered one of the queries: an error code, a DoH error status, or no
     /// records.
     pub(crate) answered: bool,
+    /// The server's certificate was rejected on the way (`Secure` only).
+    pub(crate) rejected: bool,
 }
 
 impl Failure {
@@ -236,6 +238,7 @@ impl Failure {
             error,
             outage: false,
             answered: true,
+            rejected: false,
         }
     }
 }
@@ -246,6 +249,7 @@ impl From<ResolveError> for Failure {
             error,
             outage: false,
             answered: false,
+            rejected: false,
         }
     }
 }
@@ -280,15 +284,17 @@ pub(crate) fn from_hosts(hosts: Option<&Hosts>, name: &hickory_resolver::proto::
     })
 }
 
-/// Asks the servers of `client` for the addresses of `name`.
+/// Asks the servers of `client` for the addresses of `name`. `bound` limits each query, the
+/// connection to the server included: hickory gives that 5 s of its own.
 pub(crate) async fn ask(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     source: Source,
+    bound: Option<Duration>,
 ) -> Result<Answer, Failure> {
     let (v6, v4) = futures_util::join!(
-        addresses(client, name.clone(), RecordType::AAAA),
-        addresses(client, name, RecordType::A)
+        addresses(client, name.clone(), RecordType::AAAA, bound),
+        addresses(client, name, RecordType::A, bound)
     );
     // IPv6 first, as getaddrinfo orders them (RFC 6724) and Happy Eyeballs starts (RFC 8305).
     let mut addrs = Vec::new();
@@ -345,16 +351,28 @@ async fn addresses(
     client: &Client,
     name: hickory_resolver::proto::rr::Name,
     kind: RecordType,
+    bound: Option<Duration>,
 ) -> Result<(Vec<IpAddr>, Option<Instant>), Failure> {
     let mut asked = name.clone();
     let mut seen = vec![name.clone()];
     let mut valid_until: Option<Instant> = None;
     loop {
-        let response = match client
-            .lookup(Query::query(asked.clone(), kind), DnsRequestOptions::default())
-            .next()
-            .await
-        {
+        let mut lookup = client.lookup(Query::query(asked.clone(), kind), DnsRequestOptions::default());
+        let next = match bound {
+            Some(bound) => match tokio::time::timeout(bound, lookup.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(Failure {
+                        error: ResolveError::Timeout,
+                        outage: true,
+                        answered: false,
+                        rejected: false,
+                    })
+                }
+            },
+            None => lookup.next().await,
+        };
+        let response = match next {
             Some(Ok(response)) => response,
             Some(Err(e)) => return no_records(e),
             None => return Err(ResolveError::Upstream("no answer".to_string()).into()),
@@ -442,6 +460,7 @@ fn no_records(error: NetError) -> Result<(Vec<IpAddr>, Option<Instant>), Failure
         error,
         outage,
         answered,
+        rejected: false,
     })
 }
 
@@ -875,7 +894,7 @@ mod tests {
             assert_eq!(server.asked(RecordType::A).last().map(|(n, _)| n.as_str()), Some(name));
         }
         // A backslash is a character, not an escape: the server gets the name given.
-        let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver).await;
+        let _ = ask(&dns.client, query_name("a\\.b.test").unwrap(), Source::Nameserver, None).await;
         let asked = server.asked.lock().last().map(|(n, _, _, _)| n.clone());
         assert_eq!(asked.as_deref(), Some("a\\.b.test"));
 

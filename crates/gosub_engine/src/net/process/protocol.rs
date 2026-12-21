@@ -99,6 +99,8 @@ pub enum ToNet {
     Dns(Box<gosub_dns::DnsConfig>),
     /// Drop the resolver's cached answers.
     FlushDns,
+    /// The answer to [`FromNet::AskDnsFallback`] with this id.
+    DnsFallback { id: u64, answer: gosub_dns::FallbackAnswer },
 }
 
 /// What the broker answers when a request asks for a server's pin.
@@ -554,6 +556,24 @@ pub enum FromNet {
     Event {
         tag: RequestTag,
         event: NetEventWire,
+    },
+    /// The resolver asks whether the system's resolver may answer while the DoH or DoT server
+    /// cannot be used (`dns.remote.fallback = ask`); answered with [`ToNet::DnsFallback`] with
+    /// the same id. Ids are the process's own: two resolvers can each have a question out, one
+    /// built before a settings change and one after.
+    AskDnsFallback {
+        id: u64,
+        question: gosub_dns::FallbackQuestion,
+    },
+    /// The question with this id is no longer waited for: the server answered again, or its
+    /// resolver was replaced. Sent before the next question.
+    DnsFallbackWithdrawn {
+        id: u64,
+    },
+    /// A lookup of `host` failed waiting for that answer. Sent before the reply of the
+    /// request it failed, so the broker knows why the request failed when the reply comes.
+    DnsFallbackPending {
+        host: String,
     },
 }
 

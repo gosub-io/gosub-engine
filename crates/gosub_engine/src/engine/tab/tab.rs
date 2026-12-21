@@ -23,7 +23,15 @@ pub fn create_tab<C: RenderConfiguration>(
     let tab_id = TabId::new();
     let sink = Arc::new(TabSink::new());
 
-    let worker = TabWorker::new(tab_id, zone_id, services, zone_context, sink.clone(), cmd_rx);
+    let worker = TabWorker::new(
+        tab_id,
+        zone_id,
+        services,
+        zone_context,
+        sink.clone(),
+        cmd_rx,
+        cmd_tx.downgrade(),
+    );
 
     let handle = TabHandle { tab_id, cmd_tx, sink };
     Ok((handle, worker))
