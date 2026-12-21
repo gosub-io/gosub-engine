@@ -312,10 +312,12 @@ impl State {
         failed
     }
 
+    /// Full, the old names go: a name just allowed is never refused.
     fn allow(&mut self, name: String) {
-        if self.allowed.len() < MOST_PENDING {
-            self.allowed.entry(name).or_default();
+        if self.allowed.len() >= MOST_PENDING && !self.allowed.contains_key(&name) {
+            self.allowed.clear();
         }
+        self.allowed.entry(name).or_default();
     }
 
     /// Tells the embedder about the first question out.
@@ -808,6 +810,31 @@ mod tests {
         let (c, c_tx, mut c_rx) = tab();
         assert!(!prompt.note_failed(c, &waiting("c.test"), c_tx.downgrade()));
         assert!(!retried(&mut c_rx).await);
+    }
+
+    /// With as many allowed names as are kept, the name of the next answer still counts.
+    #[tokio::test]
+    async fn a_name_allowed_when_the_allowed_names_are_full_is_kept() {
+        let (events, _rx) = broadcast::channel(8);
+        let prompt = DnsFallbackPrompt::default();
+        prompt.set_enabled(true);
+        assert!(prompt
+            .ask(question("a.test"), Resolver::default().reply(), &events)
+            .is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        // a.test is one of them.
+        for n in 1..MOST_PENDING {
+            let (tab_id, tx, _rx) = tab();
+            assert!(prompt.note_failed(tab_id, &waiting(&format!("n{n}.test")), tx.downgrade()));
+        }
+        assert_eq!(prompt.state.lock().allowed.len(), MOST_PENDING);
+        assert!(prompt
+            .ask(question("b.test"), Resolver::default().reply(), &events)
+            .is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        let (b, b_tx, mut b_rx) = tab();
+        assert!(prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
+        assert!(retried(&mut b_rx).await);
     }
 
     /// A no to one server's question leaves the navigations that may wait for another's: that
