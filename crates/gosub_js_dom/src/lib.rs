@@ -14,6 +14,7 @@
 mod activation;
 mod attr;
 mod child_node;
+mod custom;
 mod dataset;
 mod document;
 mod element;
@@ -44,6 +45,7 @@ use std::rc::Rc;
 
 use gosub_js::{Class, ErrorKind, JsResult, PropertyFlags, Runtime, Scope, ScriptOrigin};
 
+pub use custom::{upgrade_parsed, CustomElementRegistry};
 pub use dataset::{DOMStringMap, DOMStringMapData};
 pub use document::{Document, DocumentFragment};
 pub use element::{Element, HTMLElement, HTMLIFrameElement, HTMLTemplateElement};
@@ -164,6 +166,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     interface::<R, Selection>(s, global)?;
     interface::<R, TreeWalker>(s, global)?;
     interface::<R, NodeFilter>(s, global)?;
+    interface::<R, CustomElementRegistry>(s, global)?;
     let node_list = s.constructor::<NodeList>()?;
     value_iterable::<R>(s, node_list)?;
     let token_list = s.constructor::<DOMTokenList>()?;
@@ -187,6 +190,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     // after `dispatchEvent`, which `postMessage` fires with
     window::install::<R>(s, global)?;
     viewport::install::<R>(s, global)?;
+    custom::install::<R>(s, global)?;
     let computed = s.new_function("getComputedStyle", 1, style::get_computed_style::<R>)?;
     s.define(global, "getComputedStyle", computed.into(), PropertyFlags::DEFAULT)?;
     // `[Replaceable]`: a page may assign over it

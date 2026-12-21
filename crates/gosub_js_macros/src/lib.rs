@@ -129,6 +129,9 @@
 //!   was called on, not only its data (`dispatchEvent` makes it the event's target), takes
 //!   `#[this] object: R::Object<'s>`, anywhere after the receiver. It is not a JS argument.
 //!   A namespace member has none: its `this` is not looked at.
+//! - **new.target.** A constructor whose steps need the constructor `new` was called on (the
+//!   HTML element constructors look it up in the custom element registry) takes
+//!   `#[new_target] target: R::Object<'s>`. It is not a JS argument.
 //! - **Arguments** convert with [`FromJs`](gosub_js::FromJs), in order. A call with fewer
 //!   than the required arguments throws a `TypeError`, as WebIDL says.
 //!   - `#[optional] x: Option<T>`: `optional T x`; `None` when missing or `undefined`.

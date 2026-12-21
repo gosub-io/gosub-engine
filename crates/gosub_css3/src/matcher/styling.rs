@@ -807,6 +807,7 @@ fn match_selector_part<C: HasDocument>(
                     && doc.attribute(current_id, "disabled").is_none()
                     && doc.node_type(current_id) == NodeType::ElementNode
             }
+            "defined" => doc.is_defined(current_id),
             "focus" => ix.is_focused(current_id),
             "focus-visible" => ix.is_focus_visible(current_id),
             "focus-within" => ix.is_focus_within(current_id),

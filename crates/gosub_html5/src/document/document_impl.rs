@@ -21,7 +21,9 @@ use crate::node::data::element::ElementData;
 use crate::node::node_impl::{NodeDataTypeInternal, NodeImpl};
 use crate::node::HTML_NAMESPACE;
 use gosub_interface::config::HasDocument;
-use gosub_interface::node::{is_valid_shadow_host_name, NodeType, QuirksMode, ShadowRootInit};
+use gosub_interface::node::{
+    is_valid_custom_element_name, is_valid_shadow_host_name, NodeType, QuirksMode, ShadowRootInit,
+};
 use gosub_shared::byte_stream::Location;
 use gosub_shared::dom_string::DomString;
 use gosub_shared::node::NodeId;
@@ -486,6 +488,31 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         match &node.data {
             NodeDataTypeInternal::Element(e) => e.classlist().contains(name),
             _ => false,
+        }
+    }
+
+    fn is_defined(&self, id: NodeId) -> bool {
+        let Some(node) = self.arena.node_ref(id) else {
+            return false;
+        };
+        match &node.data {
+            NodeDataTypeInternal::Element(e) => {
+                e.custom || e.namespace.as_deref() != Some(HTML_NAMESPACE) || !is_valid_custom_element_name(&e.name)
+            }
+            _ => false,
+        }
+    }
+
+    fn set_custom_element_defined(&mut self, id: NodeId) {
+        let Some(node) = self.arena.node_ref_mut(id) else {
+            return;
+        };
+        if let NodeDataTypeInternal::Element(ref mut e) = node.data {
+            if !e.custom {
+                e.custom = true;
+                // restyles: `:defined` matches it now
+                self.changed();
+            }
         }
     }
 

@@ -725,6 +725,11 @@ impl<R: Runtime> JsHost<R> {
         let page = self.dom == Dom::Installed;
 
         let result = self.realm.enter(|s| {
+            // the custom elements the parser inserted since the last script, which it would
+            // have created as such: the script sees them upgraded
+            if page {
+                let _ = s.try_catch(|s| gosub_js_dom::upgrade_parsed::<R>(s));
+            }
             // the element is `document.currentScript` while its script runs
             let entered = page && gosub_js_dom::enter_script::<R>(s, element).is_ok();
             let caught = s.try_catch(|s| {
@@ -810,6 +815,11 @@ impl<R: Runtime> ScriptHost for JsHost<R> {
                     Ok(())
                 }
                 DocumentReadiness::Interactive => {
+                    // the custom elements the parser inserted after the last script, made
+                    // while the parser still ran
+                    host.realm.enter(|s| {
+                        let _ = s.try_catch(|s| gosub_js_dom::upgrade_parsed::<R>(s));
+                    });
                     set(host, readiness);
                     stamp(host, &["domInteractive"]);
                     // the parser's images: those a script inserts start when they get a URL
@@ -2698,6 +2708,42 @@ pub(crate) mod tests {
             assert_eq!(host.microtask_checkpoint_with(to_change(&mut doc)), Ok(()));
             let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
             assert_eq!(doc.text_value(doc.children(a)[0]), Some("job"));
+        }
+
+        #[test]
+        fn a_custom_element_the_parser_inserts_after_its_definition_is_upgraded_before_the_next_script() {
+            use gosub_html5::node::HTML_NAMESPACE;
+            use gosub_shared::attributes::Attributes;
+            use gosub_shared::byte_stream::Location;
+
+            let mut host = lending_host();
+            let mut doc = parse(PAGE);
+            host.execute_with(
+                "window.log = []; customElements.define('x-y', class extends HTMLElement { \
+                 constructor() { super(); log.push('made ' + document.readyState) } \
+                 connectedCallback() { log.push('connected') } }); \
+                 document.addEventListener('readystatechange', () => { window.seen = log.join() })",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            // as the parser inserts it: without the realm
+            let a = doc.node_by_dom_id_in(NodeId::root(), &"a".into()).unwrap();
+            let x = doc.create_element("x-y", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+            doc.attach(x, a, None).unwrap();
+
+            assert_eq!(
+                host.execute_with("log.join()", &origin(), to_change(&mut doc)),
+                text("made loading,connected")
+            );
+            let y = doc.create_element("x-y", Some(HTML_NAMESPACE), Attributes::new(), Location::default());
+            doc.attach(y, a, None).unwrap();
+            // and the ones after the last script, before the document says it is interactive
+            host.document_readiness(DocumentReadiness::Interactive, to_change(&mut doc));
+            assert_eq!(
+                host.execute_with("seen", &origin(), to_change(&mut doc)),
+                text("made loading,connected,made loading,connected")
+            );
         }
 
         #[test]

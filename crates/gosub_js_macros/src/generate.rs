@@ -391,6 +391,17 @@ fn native(
                 });
                 call_args.push(quote! { this_object });
             }
+            // only a constructor takes it, and its native checked `new` above
+            Param::NewTarget => {
+                body.push(quote! {
+                    let ::core::option::Option::Some(new_target) = args.new_target() else {
+                        return ::core::result::Result::Err(
+                            s.throw_error(::gosub_js::ErrorKind::TypeError, "Illegal constructor: use 'new'"),
+                        );
+                    };
+                });
+                call_args.push(quote! { new_target });
+            }
             Param::Js(arg) => {
                 let local = format_ident!("a{}", index);
                 let default = default_fn(f, index, interface, method, arg, cfgs, defaults);

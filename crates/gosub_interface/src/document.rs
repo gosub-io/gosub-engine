@@ -153,6 +153,14 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     fn add_class(&mut self, id: NodeId, class: &str);
     fn has_class(&self, id: NodeId, name: &str) -> bool;
 
+    /// Whether element `id` is defined, as `:defined` matches (HTML 4.16.3): every element but
+    /// an HTML one with a valid custom element name that was not made or upgraded as a custom
+    /// element yet. False for a node that is not an element.
+    fn is_defined(&self, id: NodeId) -> bool;
+    /// Marks HTML element `id` as a custom element whose constructor ran: it is defined from now
+    /// on. Set by the scripts' custom element registry.
+    fn set_custom_element_defined(&mut self, id: NodeId);
+
     /// The element's presentational hints, as the body of a declaration block.
     ///
     /// A markup language may give some of its attributes a meaning the style system has to

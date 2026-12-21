@@ -621,6 +621,9 @@ impl gosub_js_dom::DomTree for Counting {
     fn has_node(&self, id: NodeId) -> bool {
         Some(id) != self.gone && self.inner().has_node(id)
     }
+    fn next_node_id(&self) -> NodeId {
+        self.inner().next_node_id()
+    }
     fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
         self.inner().shadow_host(id)
     }
@@ -786,6 +789,10 @@ impl gosub_js_dom::DomTree for Counting {
     }
     fn set_character_data(&mut self, id: NodeId, data: DomString) {
         self.inner_mut().set_character_data(id, data);
+    }
+
+    fn set_custom_element_defined(&mut self, id: NodeId) {
+        self.inner_mut().set_custom_element_defined(id);
     }
 }
 
@@ -2648,6 +2655,62 @@ fn an_index_loop_over_a_live_collection_is_linear() {
         ],
     );
     assert_eq!(tree.borrow().walks.get(), 4);
+}
+
+/// What the parser inserts between scripts is upgraded without a walk of the whole document
+/// before each script: a page of many scripts after a definition stays linear.
+#[test]
+fn upgrading_what_the_parser_inserted_does_not_walk_the_document() {
+    let html = format!("<body>{}</body>", "<div><span></span></div>".repeat(500));
+    let Ok(doc) = Rc::try_unwrap(parse_impl(&html)) else {
+        panic!("document still shared");
+    };
+    let tree = Rc::new(RefCell::new(Counting {
+        doc: doc.into_inner(),
+        lists: std::cell::Cell::new(0),
+        walks: std::cell::Cell::new(0),
+        gone: None,
+    }));
+    let mut realm = realm();
+    realm.enter(|s| {
+        if s.try_catch(|s| gosub_js_dom::install::<V8>(s, tree.clone())).is_err() {
+            panic!("install failed");
+        }
+        run(
+            s,
+            "class X extends HTMLElement {}; customElements.define('x-y', X); true",
+        );
+    });
+    let body = {
+        let tree = tree.borrow();
+        let root = gosub_js_dom::DomTree::root(&*tree);
+        let html = gosub_js_dom::DomTree::children(&*tree, root)[0];
+        gosub_js_dom::DomTree::children(&*tree, html)[1]
+    };
+    tree.borrow().lists.set(0);
+    // as the parser does: an element, then a script that sees it upgraded
+    for _ in 0..100 {
+        {
+            let mut tree = tree.borrow_mut();
+            let root = gosub_js_dom::DomTree::root(&*tree);
+            let Ok(element) = gosub_js_dom::DomTree::create_html_element(&mut *tree, root, "x-y") else {
+                panic!("no element");
+            };
+            if gosub_js_dom::DomTree::pre_insert(&mut *tree, element, body, None).is_err() {
+                panic!("not inserted");
+            }
+        }
+        realm.enter(|s| {
+            if s.try_catch(gosub_js_dom::upgrade_parsed::<V8>).is_err() {
+                panic!("upgrade failed");
+            }
+            run(s, "document.body.lastChild instanceof X");
+        });
+    }
+    realm.enter(|s| run(s, "[...document.querySelectorAll('x-y')].every((e) => e instanceof X)"));
+    // a walk of the document asks for some 1500 lists; the scripts ask for a few each
+    let lists = tree.borrow().lists.get();
+    assert!(lists < 1500, "{lists} lists asked for");
 }
 
 /// Writing an attribute a live collection does not read leaves the elements it keeps, so an

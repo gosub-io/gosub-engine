@@ -57,6 +57,9 @@ pub trait DomTree {
     fn is_connected(&self, id: NodeId) -> bool;
     /// Whether `id` is a node of the document, in the tree or not.
     fn has_node(&self, id: NodeId) -> bool;
+    /// The id the next node made gets. Ids only grow, so the nodes made since an earlier
+    /// answer are the ones from it up to this one.
+    fn next_node_id(&self) -> NodeId;
     /// The host of shadow root `id`.
     fn shadow_host(&self, id: NodeId) -> Option<NodeId>;
     /// The shadow root of host `id`.
@@ -130,6 +133,8 @@ pub trait DomTree {
     fn clone_node(&mut self, id: NodeId, subtree: bool) -> NodeId;
     /// Replaces a text node's or a comment's data.
     fn set_character_data(&mut self, id: NodeId, data: DomString);
+    /// Marks element `id` as a custom element whose constructor ran, for `:defined`.
+    fn set_custom_element_defined(&mut self, id: NodeId);
 
     /// The value of element `id`'s attribute `name` (DOM 4.9 "getAttribute": the name is
     /// lower-cased for an HTML element). Names compare by code units.
@@ -420,6 +425,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         Document::contains(self, id)
     }
 
+    fn next_node_id(&self) -> NodeId {
+        Document::peek_next_id(self)
+    }
+
     fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
         Document::shadow_host(self, id)
     }
@@ -559,6 +568,10 @@ impl<C: HasDocument<Document = Self>> DomTree for DocumentImpl<C> {
         }
         let styled = Document::parent(self, id).is_some_and(|parent| self.is_style(parent));
         styles_changed(self, styled);
+    }
+
+    fn set_custom_element_defined(&mut self, id: NodeId) {
+        Document::set_custom_element_defined(self, id);
     }
 
     fn get_attribute(&self, id: NodeId, name: &DomString) -> Option<&DomString> {
