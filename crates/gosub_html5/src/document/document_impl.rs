@@ -628,6 +628,19 @@ impl<C: HasDocument<Document = Self>> Document<C> for DocumentImpl<C> {
         Some(self.arena.node_ref(id)?.get_shadow_root_data()?.init)
     }
 
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool {
+        self.arena
+            .node_ref(id)
+            .and_then(NodeImpl::get_shadow_root_data)
+            .is_some_and(|data| data.declarative)
+    }
+
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool) {
+        if let Some(data) = self.arena.node_ref_mut(id).and_then(NodeImpl::get_shadow_root_data_mut) {
+            data.declarative = declarative;
+        }
+    }
+
     // text / comment / doctype
 
     fn text_value(&self, id: NodeId) -> Option<&str> {

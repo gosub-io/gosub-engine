@@ -213,6 +213,12 @@ pub trait Document<C: HasCssSystem>: Sized + Display + Debug + PartialEq + 'stat
     /// The flags shadow root `id` was created with. `None` when `id` is not a shadow root.
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit>;
 
+    /// Whether shadow root `id` is declarative (DOM 4.8): the parser made it, and no
+    /// `attachShadow()` took it over since. False for any other node.
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool;
+    /// Sets shadow root `id`'s declarative flag. Does nothing to another node.
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool);
+
     // Text / comment / doctype data
 
     /// A text node's data as text, with a lone surrogate as U+FFFD.

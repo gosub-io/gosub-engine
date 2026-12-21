@@ -844,11 +844,13 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             clonable: attributes.contains_key("shadowrootclonable"),
             serializable: attributes.contains_key("shadowrootserializable"),
             // A declarative shadow root is always named; only `attachShadow()` can ask for
-            // manual assignment, and that does not exist yet.
+            // manual assignment, and it does not read it yet.
             slot_assignment: SlotAssignmentMode::Named,
         };
 
-        self.document.attach_shadow_root(host, init, location)
+        let root = self.document.attach_shadow_root(host, init, location)?;
+        self.document.set_declarative_shadow_root(root, true);
+        Some(root)
     }
 
     /// Returns the NodeId of the adjusted current node.

@@ -636,6 +636,15 @@ impl gosub_js_dom::DomTree for Counting {
     fn shadow_root_init(&self, id: NodeId) -> Option<ShadowRootInit> {
         self.inner().shadow_root_init(id)
     }
+    fn is_declarative_shadow_root(&self, id: NodeId) -> bool {
+        self.inner().is_declarative_shadow_root(id)
+    }
+    fn set_declarative_shadow_root(&mut self, id: NodeId, declarative: bool) {
+        self.inner_mut().set_declarative_shadow_root(id, declarative);
+    }
+    fn attach_shadow_root(&mut self, host: NodeId, init: ShadowRootInit) -> Option<NodeId> {
+        self.inner_mut().attach_shadow_root(host, init)
+    }
     fn free_tree(&mut self, root: NodeId) -> bool {
         self.inner_mut().free_tree(root)
     }

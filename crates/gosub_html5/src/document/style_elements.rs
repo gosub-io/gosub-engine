@@ -37,8 +37,8 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
         }
     }
 
-    /// Whether `node` is a `<style>` element or holds one: inserting or removing it may
-    /// change a sheet.
+    /// Whether `node` is a `<style>` element or holds one, also in a shadow tree below it:
+    /// inserting or removing it may change a sheet.
     pub fn holds_style(&self, node: NodeId) -> bool {
         let mut stack = vec![node];
         while let Some(id) = stack.pop() {
@@ -49,6 +49,7 @@ impl<C: HasDocument<Document = Self>> DocumentImpl<C> {
                 return true;
             }
             stack.extend(self.children(id).iter().copied());
+            stack.extend(self.shadow_root(id));
         }
         false
     }

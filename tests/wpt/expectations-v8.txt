@@ -118,6 +118,10 @@ PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached checkb
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached radio should emit input and change events on click().
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached checkbox should emit input and change events on dispatchEvent(new MouseEvent('click')).
 PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached radio should emit input and change events on dispatchEvent(new MouseEvent('click')).
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached to shadow dom checkbox should emit input and change events on click().
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached to shadow dom radio should emit input and change events on click().
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached to shadow dom checkbox should emit input and change events on dispatchEvent(new MouseEvent('click')).
+PASS dom/events/Event-dispatch-detached-input-and-change.html :: attached to shadow dom radio should emit input and change events on dispatchEvent(new MouseEvent('click')).
 FILE dom/events/Event-dispatch-handlers-changed.html
 PASS dom/events/Event-dispatch-handlers-changed.html ::  Dispatch additional events inside an event listener 
 FILE dom/events/Event-dispatch-multiple-cancelBubble.html

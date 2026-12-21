@@ -1,7 +1,7 @@
 //! `Element` (DOM 4.9), `HTMLElement` (HTML 3.2.8, with `style`, `dataset` and `click()`),
 //! `HTMLTemplateElement` (HTML 4.12.3) and `HTMLIFrameElement` (HTML 4.8.5) without its members.
 
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, ShadowRootMode};
 use gosub_js::{DomString, ErrorKind, IntoJs, JsResult, Runtime, Scope};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::interface;
@@ -180,6 +180,27 @@ impl Element {
         })?;
         crate::image::attribute_changed::<R>(s, this.id(), &qualified_name)?;
         Ok(present)
+    }
+
+    #[operation]
+    fn attach_shadow<'s, R: Runtime>(
+        this: &NodeData<R>,
+        s: &mut R::Scope<'s>,
+        init: R::Value<'s>,
+    ) -> JsResult<R::Object<'s>> {
+        crate::shadow::attach_shadow::<R>(s, this.id(), init)
+    }
+
+    /// The shadow root, when it is open.
+    #[attribute(readonly)]
+    fn shadow_root<'s, R: Runtime>(this: &NodeData<R>, s: &mut R::Scope<'s>) -> JsResult<Option<R::Object<'s>>> {
+        let root = read::<R, _>(s, |doc| {
+            doc.shadow_root(this.id()).filter(|&root| {
+                doc.shadow_root_init(root)
+                    .is_some_and(|init| init.mode == ShadowRootMode::Open)
+            })
+        })?;
+        wrap_opt::<R>(s, root)
     }
 
     #[attribute(readonly)]
