@@ -422,6 +422,17 @@ impl Resolver for Secure {
 
 impl Inner {
     async fn resolve(self: &Arc<Self>, name: &Name, purpose: Purpose) -> Result<Answer, ResolveError> {
+        self.resolve_from(Instant::now(), name, purpose).await
+    }
+
+    /// `resolve` for a lookup that started at `tried`: a reply from the server since then
+    /// ended any outage it finds, and asks nothing.
+    async fn resolve_from(
+        self: &Arc<Self>,
+        tried: Instant,
+        name: &Name,
+        purpose: Purpose,
+    ) -> Result<Answer, ResolveError> {
         let query_name = query_name(name.as_str())?;
         // The hosts file answers whether the server can be reached or not.
         if let Some(answer) = from_hosts(self.hosts.as_deref(), &query_name) {
@@ -449,11 +460,10 @@ impl Inner {
                 });
             }
             return self
-                .fall_back(error, name, purpose, FallbackReason::Unreachable, None)
+                .fall_back(error, name, purpose, FallbackReason::Unreachable, Some(tried))
                 .await;
         }
         // An outage ends when the reply comes in, not here: this result may be read long after.
-        let tried = Instant::now();
         match self.ask_once(query_name).await {
             Ok(answer) => Ok(answer),
             Err(Failure {
@@ -2627,6 +2637,33 @@ mod tests {
                 Some(tried),
             )
             .await;
+        assert_eq!(failed, Err(ResolveError::Timeout));
+        assert!(asker.asked().is_empty());
+        assert!(fallback.asked().is_empty());
+    }
+
+    /// A lookup that finds the outage known, while the server answered since the lookup
+    /// started (a probe): the outage is over, so it fails with its error and asks nothing.
+    #[tokio::test]
+    async fn a_known_outage_read_after_the_server_answered_asks_nothing() {
+        let (_closed, port) = closed_port();
+        let (ca, _) = certificates(&["dns.test"], false);
+        let (dns, fallback, asker) = asking(
+            &remote(port, &ca, false, LOOPBACK, Fallback::Off),
+            false,
+            PROBE_EVERY,
+            false,
+        );
+        let tried = Instant::now();
+        *dns.inner.outage.lock() = Some(Outage {
+            error: ResolveError::Timeout,
+            last_try: Instant::now(),
+        });
+        *dns.inner.answered.lock() = Some(Instant::now());
+        let crate::Host::Name(name) = crate::Host::parse("a.test").unwrap() else {
+            panic!("a.test is a name")
+        };
+        let failed = dns.inner.resolve_from(tried, &name, Purpose::Page).await;
         assert_eq!(failed, Err(ResolveError::Timeout));
         assert!(asker.asked().is_empty());
         assert!(fallback.asked().is_empty());
