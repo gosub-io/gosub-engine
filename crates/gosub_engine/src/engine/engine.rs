@@ -2,10 +2,10 @@
 //! [`EngineCommand`]/[`EngineEvent`] bus.
 
 use crate::cookies::CookieStoreHandle;
-use crate::engine::events::{EngineCommand, EngineEvent, ResourceUpdate};
+use crate::engine::events::{ConsoleMessage, EngineCommand, EngineEvent, ResourceUpdate};
 use crate::engine::internal_pages::InternalPages;
-use crate::engine::types::{EventChannel, IoChannel, ResourceChannel};
-use crate::engine::{DEFAULT_CHANNEL_CAPACITY, RESOURCE_CHANNEL_CAPACITY};
+use crate::engine::types::{ConsoleChannel, EventChannel, IoChannel, ResourceChannel};
+use crate::engine::{CONSOLE_CHANNEL_CAPACITY, DEFAULT_CHANNEL_CAPACITY, RESOURCE_CHANNEL_CAPACITY};
 use crate::html::RenderConfiguration;
 use crate::net::req_ref_tracker::RequestReferenceMap;
 use crate::net::tab_identity::TabIdentityRegistry;
@@ -89,6 +89,8 @@ pub struct EngineContext {
     pub event_tx: EventChannel,
     /// Event sender for the high-volume resource stream.
     pub resource_tx: ResourceChannel,
+    /// Event sender for the console lines of page scripts.
+    pub console_tx: ConsoleChannel,
     /// Global engine configuration
     pub config: Arc<EngineConfig>,
     /// Per-engine settings store (key/value config with persistence and change subscriptions).
@@ -146,6 +148,7 @@ impl Default for EngineContext {
         Self {
             event_tx: broadcast::channel::<EngineEvent>(DEFAULT_CHANNEL_CAPACITY).0,
             resource_tx: broadcast::channel::<ResourceUpdate>(RESOURCE_CHANNEL_CAPACITY).0,
+            console_tx: broadcast::channel::<ConsoleMessage>(CONSOLE_CHANNEL_CAPACITY).0,
             config: Arc::new(EngineConfig::default()),
             config_store: crate::engine::settings_store::default_config(),
             io_tx: OnceLock::new(),
@@ -201,14 +204,17 @@ impl<C: RenderConfiguration> GosubEngine<C> {
         // Command channel on which to send and receive engine commands from the UA.
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(DEFAULT_CHANNEL_CAPACITY);
 
-        // Separate buses so per-chunk resource progress cannot evict control events.
+        // Separate buses so per-chunk resource progress and page console output cannot evict
+        // control events.
         let (event_tx, _first_rx) = broadcast::channel::<EngineEvent>(DEFAULT_CHANNEL_CAPACITY);
         let (resource_tx, _first_res_rx) = broadcast::channel::<ResourceUpdate>(RESOURCE_CHANNEL_CAPACITY);
+        let (console_tx, _first_console_rx) = broadcast::channel::<ConsoleMessage>(CONSOLE_CHANNEL_CAPACITY);
 
         Self {
             context: Arc::new(EngineContext {
                 event_tx: event_tx.clone(),
                 resource_tx,
+                console_tx,
                 config: Arc::new(resolved_config),
                 config_store: crate::engine::settings_store::default_config(),
                 io_tx: OnceLock::new(),
@@ -635,8 +641,9 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     /// Return a receiver for engine events.
     ///
     /// The control bus: navigation, tab and zone lifecycle, downloads, input feedback,
-    /// crashes. Per-resource detail is on its own stream - see
-    /// [`subscribe_resource_events`](Self::subscribe_resource_events).
+    /// crashes. Per-resource detail and page console output are on streams of their own - see
+    /// [`subscribe_resource_events`](Self::subscribe_resource_events) and
+    /// [`subscribe_console_events`](Self::subscribe_console_events).
     ///
     /// Bounded: a receiver that falls behind gets
     /// [`RecvError::Lagged`](broadcast::error::RecvError::Lagged) and loses the oldest
@@ -654,6 +661,20 @@ impl<C: RenderConfiguration> GosubEngine<C> {
     /// a shell that shows no per-resource detail never subscribes.
     pub fn subscribe_resource_events(&self) -> broadcast::Receiver<ResourceUpdate> {
         self.context.resource_tx.subscribe()
+    }
+
+    /// Return a receiver for what page scripts write to their console: one
+    /// [`ConsoleMessage`] per `console.*` call.
+    ///
+    /// Separate from [`subscribe_events`](Self::subscribe_events) because a page that logs in
+    /// a loop would otherwise evict control events from a bounded buffer. A receiver that falls
+    /// behind loses the oldest lines. A line is sent before the
+    /// [`ScriptResult`](EngineEvent::ScriptResult) or
+    /// [`JavaScriptError`](EngineEvent::JavaScriptError) that follows it, so it is in this
+    /// stream by the time that event arrives, unless the receiver lagged past it. The order
+    /// between the two streams is not kept otherwise.
+    pub fn subscribe_console_events(&self) -> broadcast::Receiver<ConsoleMessage> {
+        self.context.console_tx.subscribe()
     }
 
     /// The `gosub://` page registry. Register a provider to add an internal page or override
@@ -3929,6 +3950,292 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A local port nothing listens on: a connection to it is refused.
+    fn unused_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// Load a page of HTML into `tab` at `base_url` and return the security state it shows
+    /// once the load finished, with whether `SecurityChanged` came before that.
+    async fn security_after_html(
+        tab: &crate::tab::TabHandle,
+        events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+        base_url: String,
+    ) -> (bool, Option<Arc<crate::events::SecurityInfo>>) {
+        use crate::events::{NavigationEvent, TabCommand};
+        tab.send(TabCommand::LoadHtml {
+            html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
+            base_url,
+        })
+        .await
+        .expect("load html");
+        let mut changed = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::SecurityChanged { tab_id }) if tab_id == tab.tab_id => changed = true,
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => return,
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    }) => panic!("the html failed to load: {error}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the html");
+        (changed, tab.security())
+    }
+
+    /// The shell's page for a failed load, loaded at the failed address, keeps the failure's
+    /// state: a handshake failure that is no certificate error, a blocked port, a refused
+    /// connection, and a redirect whose hop failed. Loaded a second time it still does; the
+    /// next page that loads has its own state again.
+    #[tokio::test]
+    async fn the_error_page_of_a_failed_load_keeps_its_security_state() {
+        use crate::events::SecurityOutcome;
+        use crate::net::protocols::Transport;
+        use crate::net::{BlockReason, TlsFailureKind};
+
+        let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+        let http = serve_head(page.into()).await;
+        // Answers a ClientHello with plain HTTP: the handshake fails.
+        let not_tls = serve_head(page.into()).await;
+        let redirect = serve_head(format!(
+            "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{not_tls}/landing\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let refused = format!("http://127.0.0.1:{}/", unused_port());
+        // A port Fetch blocks.
+        let blocked = "http://127.0.0.1:25/".to_string();
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let handshake = format!("https://127.0.0.1:{not_tls}/");
+        let failed = security_after(&tab, &mut events, handshake.clone()).await;
+        assert!(
+            matches!(
+                &failed.outcome,
+                SecurityOutcome::TlsFailed { kind, .. } if !kind.is_certificate_error()
+            ),
+            "{:?}",
+            failed.outcome
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, handshake.clone()).await;
+        assert_eq!(shown, Some(Arc::clone(&failed)), "the handshake failure's error page");
+        assert!(!changed, "the error page announced a security change");
+        let (changed, shown) = security_after_html(&tab, &mut events, handshake).await;
+        assert_eq!(shown, Some(failed), "the error page loaded again");
+        assert!(!changed, "the error page loaded again announced a security change");
+
+        let failed = security_after(&tab, &mut events, blocked.clone()).await;
+        assert_eq!(
+            failed.outcome,
+            SecurityOutcome::Blocked {
+                reason: BlockReason::BadPort
+            }
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, blocked).await;
+        assert_eq!(shown, Some(failed), "the blocked load's error page");
+        assert!(!changed);
+
+        let failed = security_after(&tab, &mut events, refused.clone()).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, shown) = security_after_html(&tab, &mut events, refused).await;
+        assert_eq!(shown, Some(failed), "the refused load's error page");
+        assert!(!changed);
+
+        // The shell's page goes at the address it asked for, not at the hop that failed.
+        let asked = format!("http://127.0.0.1:{redirect}/");
+        let failed = security_after(&tab, &mut events, asked.clone()).await;
+        assert_eq!(failed.url.as_str(), format!("https://127.0.0.1:{not_tls}/landing"));
+        assert!(matches!(
+            failed.outcome,
+            SecurityOutcome::TlsFailed {
+                kind: TlsFailureKind::Handshake | TlsFailureKind::Other,
+                ..
+            }
+        ));
+        let (changed, shown) = security_after_html(&tab, &mut events, asked).await;
+        assert_eq!(shown, Some(failed), "the failed redirect's error page");
+        assert!(!changed);
+
+        let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await;
+        assert_eq!(info.outcome, SecurityOutcome::Loaded);
+        assert_eq!(info.transport, Some(Transport::Cleartext));
+        assert_eq!(info.url.as_str(), format!("http://127.0.0.1:{http}/"));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A certificate error's page keeps the error, and a page that loads after it has its own
+    /// state.
+    #[cfg(feature = "gemini")]
+    #[tokio::test]
+    async fn the_error_page_of_a_certificate_error_keeps_it() {
+        use crate::events::SecurityOutcome;
+        use crate::net::gemini::testing::{serve, A};
+        use crate::net::protocols::Transport;
+
+        // A self-signed certificate, which the client does not trust.
+        let (untrusted, _server) = serve(&[A, A, A], b"", false).await;
+        let page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+        let http = serve_head(page.into()).await;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let address = format!("https://127.0.0.1:{untrusted}/");
+        let failed = security_after(&tab, &mut events, address.clone()).await;
+        assert!(
+            matches!(&failed.outcome, SecurityOutcome::TlsFailed { kind, .. } if kind.is_certificate_error()),
+            "{:?}",
+            failed.outcome
+        );
+        let (changed, shown) = security_after_html(&tab, &mut events, address).await;
+        assert_eq!(shown, Some(failed), "the certificate error's page");
+        assert!(!changed, "the error page announced a security change");
+
+        let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await;
+        assert_eq!(info.outcome, SecurityOutcome::Loaded);
+        assert_eq!(info.transport, Some(Transport::Cleartext));
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// HTML loaded with no failed load behind it, at another address than the one that failed,
+    /// or at an address whose failure a later page replaced, is a page of its own: loaded, with
+    /// its address's transport.
+    #[tokio::test]
+    async fn html_loaded_at_another_address_is_its_own_page() {
+        use crate::events::SecurityOutcome;
+        use crate::net::protocols::Transport;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        let (changed, shown) = security_after_html(&tab, &mut events, "https://site.test/".into()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed);
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.transport, Some(Transport::Encrypted));
+
+        let failed = security_after(&tab, &mut events, format!("http://127.0.0.1:{}/", unused_port())).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, shown) = security_after_html(&tab, &mut events, "https://other.test/".into()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed);
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.url.as_str(), "https://other.test/");
+
+        // The failure is no longer what the tab shows once another page loaded.
+        let address = format!("http://127.0.0.1:{}/", unused_port());
+        let failed = security_after(&tab, &mut events, address.clone()).await;
+        assert_eq!(failed.outcome, SecurityOutcome::Failed);
+        let (changed, _) = security_after_html(&tab, &mut events, "https://other.test/".into()).await;
+        assert!(changed);
+        let (changed, shown) = security_after_html(&tab, &mut events, address.clone()).await;
+        let shown = shown.expect("a state for the html");
+        assert!(changed, "html at an address whose failure is gone announced no change");
+        assert_eq!(shown.outcome, SecurityOutcome::Loaded);
+        assert_eq!(shown.url.as_str(), address);
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page on a potentially trustworthy origin (loopback) that asks for a stylesheet and an
+    /// image over http on another host: the stylesheet is blocked and the image upgraded, and
+    /// the tab's security state lists both.
+    #[tokio::test]
+    async fn a_tab_lists_the_mixed_content_of_its_page() {
+        use crate::events::{MixedContentFinding, MixedContentOutcome};
+
+        let body = r#"<!DOCTYPE html><link rel="stylesheet" href="http://mixed.test/a.css"><img src="http://mixed.test/b.png">"#;
+        let page = serve_head(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let mut resources = engine.subscribe_resource_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.create_zone(None, services(), None).expect("zone");
+        let tab = zone.create_tab(Default::default(), None).await.expect("tab");
+
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{page}/")).await;
+        // Wait for both loads to end: an upgraded image whose host has no https is retried,
+        // and each attempt reports its upgrade again.
+        let mut ended = [false; 2];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while ended != [true, true] {
+                match resources.recv().await {
+                    Ok(crate::events::ResourceUpdate {
+                        event: crate::events::ResourceEvent::Failed { url, .. },
+                        ..
+                    }) => {
+                        ended[0] |= url.contains("mixed.test/a.css");
+                        ended[1] |= url.contains("mixed.test/b.png");
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("resource stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the stylesheet and the image never ended");
+        let findings: Vec<MixedContentFinding> = tab.security().expect("security state").mixed_content.to_vec();
+        let outcome = |at: &str| {
+            findings
+                .iter()
+                .find(|f| f.url.as_str() == at)
+                .map(|f| (f.kind, f.outcome.clone()))
+        };
+        assert_eq!(
+            outcome("http://mixed.test/a.css"),
+            Some((
+                crate::net::types::ResourceKind::Stylesheet,
+                MixedContentOutcome::Blocked
+            )),
+            "{findings:?}"
+        );
+        assert!(
+            matches!(
+                outcome("http://mixed.test/b.png"),
+                Some((crate::net::types::ResourceKind::Image { .. }, MixedContentOutcome::Upgraded { to }))
+                    if to.as_str() == "https://mixed.test/b.png"
+            ),
+            "{findings:?}"
+        );
+        assert_eq!(findings.len(), 2, "one finding per load: {findings:?}");
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A cookie a redirect sets reaches the jar before the redirect is
     /// followed, and rides on the next hop: the login shape, where a `302`
     /// hands out the session and sends the browser to the page that needs it.
@@ -4514,6 +4821,402 @@ mod tests {
             head.contains("if-none-match: \"v1\""),
             "plain reload without a validator:\n{head}"
         );
+    }
+
+    /// Two tabs show the same page each under its own media: one as printed in the dark
+    /// scheme, one on the screen in the light one. A tab whose overrides change on a page it
+    /// shows styles that page again.
+    #[tokio::test]
+    async fn two_tabs_style_the_same_page_each_under_its_own_media() {
+        use crate::events::{HitTestToken, TabCommand};
+        use crate::tab::{ColorScheme, MediaOverrides, MediaType};
+
+        // Two rows, each showing one of two links: the hit test says which one is shown.
+        let page = r#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px }
+                #print, #dark { display: none }
+                @media print { #screen { display: none } #print { display: block } }
+                @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+            </style></head><body>
+                <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
+                <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+            </body></html>"#;
+        let base = "http://media.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let plain = drawing_tab(&mut zone).await;
+        let emulated = drawing_tab(&mut zone).await;
+        emulated
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides {
+                    media_type: Some(MediaType::Print),
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                },
+            })
+            .await
+            .expect("overrides");
+        for tab in [&plain, &emulated] {
+            tab.send(TabCommand::LoadHtml {
+                html: page.into(),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+        }
+
+        // The links shown in both rows, asked until they are `want`: the tab styles on its
+        // next frame.
+        let mut token = 0;
+        let mut rows = async |tab: &crate::tab::TabHandle, want: [&str; 2]| {
+            let mut seen = Vec::new();
+            for _ in 0..50 {
+                seen.clear();
+                for y in [20.0, 60.0] {
+                    token += 1;
+                    tab.send(TabCommand::QueryHitTest {
+                        x: 5.0,
+                        y,
+                        token: HitTestToken(token),
+                    })
+                    .await
+                    .expect("hit test");
+                    let link = tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Ok(EngineEvent::HitTestResult { tab_id, token: t, hit }) = events.recv().await {
+                                if tab_id == tab.tab_id && t == HitTestToken(token) {
+                                    return hit.link_url;
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .expect("no HitTestResult");
+                    seen.push(link.unwrap_or_default());
+                }
+                if seen == want.map(|path| format!("{base}{path}")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("expected {want:?}, the rows show {seen:?}");
+        };
+        rows(&plain, ["screen", "light"]).await;
+        rows(&emulated, ["print", "dark"]).await;
+
+        plain
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides {
+                    color_scheme: Some(ColorScheme::Dark),
+                    ..MediaOverrides::default()
+                },
+            })
+            .await
+            .expect("overrides");
+        emulated
+            .send(TabCommand::SetMediaOverrides {
+                overrides: MediaOverrides::default(),
+            })
+            .await
+            .expect("cleared");
+        rows(&plain, ["screen", "dark"]).await;
+        rows(&emulated, ["screen", "light"]).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Two tabs show the same page each at the device pixel ratio it sees: one the host's, one
+    /// emulated. A new ratio, or none, styles a page a tab shows again.
+    #[tokio::test]
+    async fn two_tabs_see_the_same_page_each_at_its_own_ratio() {
+        use crate::events::{HitTestToken, TabCommand};
+
+        // Tests elsewhere in this binary set the host ratio to 1 or 2 for a moment; 3 is no
+        // host's here. The hit test says which link is shown.
+        let page = r#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px } #hi { display: none }
+                @media (min-resolution: 3dppx) { #lo { display: none } #hi { display: block } }
+            </style></head><body><a id="lo" href="/lo">l</a><a id="hi" href="/hi">h</a></body></html>"#;
+        let base = "http://dpr.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let plain = drawing_tab(&mut zone).await;
+        let emulated = drawing_tab(&mut zone).await;
+        emulated
+            .send(TabCommand::SetDevicePixelRatio { dpr: Some(3.0) })
+            .await
+            .expect("ratio");
+        for tab in [&plain, &emulated] {
+            tab.send(TabCommand::LoadHtml {
+                html: page.into(),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+        }
+
+        // The link shown, asked until it is `want`: the tab styles on its next frame.
+        let mut token = 0;
+        let mut shown = async |tab: &crate::tab::TabHandle, want: &str| {
+            let mut seen = None;
+            for _ in 0..50 {
+                token += 1;
+                tab.send(TabCommand::QueryHitTest {
+                    x: 5.0,
+                    y: 20.0,
+                    token: HitTestToken(token),
+                })
+                .await
+                .expect("hit test");
+                seen = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Ok(EngineEvent::HitTestResult { tab_id, token: t, hit }) = events.recv().await {
+                            if tab_id == tab.tab_id && t == HitTestToken(token) {
+                                return hit.link_url;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("no HitTestResult");
+                if seen.as_deref() == Some(format!("{base}{want}").as_str()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("expected {want}, the tab shows {seen:?}");
+        };
+        shown(&plain, "lo").await;
+        shown(&emulated, "hi").await;
+
+        plain
+            .send(TabCommand::SetDevicePixelRatio { dpr: Some(3.0) })
+            .await
+            .expect("ratio");
+        emulated
+            .send(TabCommand::SetDevicePixelRatio { dpr: None })
+            .await
+            .expect("cleared");
+        shown(&plain, "hi").await;
+        shown(&emulated, "lo").await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page scrolled far down that a relayout makes shorter than the offset: the tab moves
+    /// the offset onto the page, and reports it as for a scroll. Printing, a device pixel ratio
+    /// and a narrower window each make the page 100px tall.
+    #[tokio::test]
+    async fn a_page_made_shorter_than_its_scroll_offset_scrolls_onto_it() {
+        use crate::events::TabCommand;
+        use crate::tab::{MediaOverrides, MediaType};
+
+        let page = |when: &str| {
+            format!(
+                r#"<html><head><style>
+                    body {{ margin: 0 }} #block {{ height: 5000px }}
+                    @media {when} {{ #block {{ height: 100px }} }}
+                </style></head><body><div id="block">block</div></body></html>"#
+            )
+        };
+        let base = "http://scroll.test/";
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+
+        // 3 is no host's ratio in this test binary.
+        let cases: [(&str, TabCommand); 3] = [
+            (
+                "print",
+                TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        ..MediaOverrides::default()
+                    },
+                },
+            ),
+            (
+                "(min-resolution: 3dppx)",
+                TabCommand::SetDevicePixelRatio { dpr: Some(3.0) },
+            ),
+            (
+                "(max-width: 500px)",
+                TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 600,
+                },
+            ),
+        ];
+        for (when, relayout) in cases {
+            let tab = drawing_tab(&mut zone).await;
+            tab.send(TabCommand::LoadHtml {
+                html: page(when),
+                base_url: base.into(),
+            })
+            .await
+            .expect("load");
+            assert_eq!(finished_url(&mut events).await, base);
+            tab.set_scroll(0, 3000).await.expect("scroll");
+            assert_eq!(current_scroll_becomes(&tab, (0, 3000)).await, (0, 3000), "{when}");
+            tab.send(relayout).await.expect("relayout");
+            assert_eq!(current_scroll_becomes(&tab, (0, 0)).await, (0, 0), "{when}");
+        }
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// With its cache disabled a tab asks the server for the page and its stylesheet each
+    /// time, fresh copies or not, without validators, and a plain reload does too. What it
+    /// fetched is stored: a page first loaded with the cache disabled is answered from the
+    /// cache for another tab of the zone, and for the same tab once the cache is enabled again.
+    #[tokio::test]
+    async fn a_tab_with_its_cache_disabled_asks_the_server_for_everything() {
+        use crate::events::TabCommand;
+        use cow_utils::CowUtils;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let heads: Arc<parking_lot::Mutex<Vec<(String, String)>>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).cow_to_ascii_lowercase().into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (content_type, body) = match path.as_str() {
+                        "/page" => (
+                            "text/html",
+                            "<html><head><link rel=\"stylesheet\" href=\"/s.css\"></head><body>page</body></html>",
+                        ),
+                        "/s.css" => ("text/css", "body { color: green }"),
+                        "/cold" => ("text/html", "<html><body>cold</body></html>"),
+                        _ => ("text/plain", ""),
+                    };
+                    log.lock().push((path, head));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: max-age=3600\r\n\
+                         ETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let asked = |path: &str| heads.lock().iter().filter(|(p, _)| p == path).count();
+        let last_head = |path: &str| {
+            heads
+                .lock()
+                .iter()
+                .rev()
+                .find(|(p, _)| p == path)
+                .map(|(_, head)| head.clone())
+                .unwrap_or_default()
+        };
+        // Until the server has seen both `want` times, or a while has passed: a stylesheet may
+        // arrive after its page has finished.
+        let settle = async |want: usize| {
+            for _ in 0..40 {
+                if asked("/page") >= want && asked("/s.css") >= want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            (asked("/page"), asked("/s.css"))
+        };
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        let page = format!("http://127.0.0.1:{port}/page");
+
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(1).await, (1, 1), "the first load");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(
+            settle(2).await,
+            (1, 1),
+            "a fresh page and stylesheet come from the cache"
+        );
+
+        tab.send(TabCommand::SetCacheDisabled { disabled: true })
+            .await
+            .expect("disable cache");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(
+            settle(2).await,
+            (2, 2),
+            "the cache answered a tab with its cache disabled"
+        );
+        for path in ["/page", "/s.css"] {
+            let head = last_head(path);
+            assert!(
+                head.contains("cache-control: no-cache") && head.contains("pragma: no-cache"),
+                "{path} without no-cache:\n{head}"
+            );
+            assert!(!head.contains("if-none-match"), "{path} sent a validator:\n{head}");
+        }
+
+        tab.send(TabCommand::Reload { ignore_cache: false })
+            .await
+            .expect("reload");
+        finished_url(&mut events).await;
+        assert_eq!(settle(3).await, (3, 3), "a reload with the cache disabled");
+        let head = last_head("/page");
+        assert!(!head.contains("if-none-match"), "a reload revalidated:\n{head}");
+
+        // Not in the cache before: only a store made with the cache disabled can answer it later.
+        let cold = format!("http://127.0.0.1:{port}/cold");
+        tab.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(asked("/cold"), 1, "the first load of /cold");
+
+        // The cache is the zone's; the toggle is the tab's.
+        let other = zone.tab_builder().create().await.expect("tab");
+        other.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(4).await, (3, 3), "another tab of the zone skipped the cache");
+        other.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            asked("/cold"),
+            1,
+            "a page loaded with the cache disabled was not stored"
+        );
+
+        tab.send(TabCommand::SetCacheDisabled { disabled: false })
+            .await
+            .expect("enable cache");
+        tab.navigate(page.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        assert_eq!(settle(4).await, (3, 3), "the cache was not used again once enabled");
+        tab.navigate(cold.clone()).await.expect("navigate");
+        finished_url(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(asked("/cold"), 1, "the cache was not used again once enabled");
+        engine.shutdown().await.expect("shutdown");
     }
 
     /// Session history end to end: two navigations push two entries, GoBack moves the cursor
@@ -7206,6 +7909,125 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.views.lock().push(*view);
             Ok(())
+        }
+    }
+
+    /// A tab shown at 150% renders its scene at 1.5: a texture of 1.5 times the viewport, and a
+    /// scene drawn at that scale, not at the display's whole ratio.
+    #[tokio::test]
+    async fn a_scene_is_rendered_at_the_display_scale() {
+        use crate::events::TabCommand;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><body><p>zoomed</p></body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+
+        let surfaces = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let scales = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let backend = SceneBackend {
+            inner: NullBackend::new(),
+            surfaces: surfaces.clone(),
+            scales: scales.clone(),
+        };
+        let settings = EngineConfig::builder().max_zones(1).build().unwrap();
+        let mut engine: GosubEngine<crate::html::DefaultRenderConfig<SceneBackend>> = GosubEngine::new(
+            Some(settings),
+            Arc::new(backend),
+            Arc::new(DefaultCompositor::default()),
+        );
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        tab.send(TabCommand::SetViewport {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        })
+        .await
+        .expect("viewport");
+        tab.send(TabCommand::SetDisplayScale { scale: 1.5 })
+            .await
+            .expect("display scale");
+        tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+        tab.navigate(format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect("navigate");
+
+        let rendered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if surfaces.lock().contains(&(600, 450)) && scales.lock().contains(&Some(1.5)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            rendered.is_ok(),
+            "surfaces {:?}, scales {:?}",
+            surfaces.lock(),
+            scales.lock()
+        );
+    }
+
+    /// A backend that renders one scene into a GPU texture, as Vello does on a desktop, without
+    /// a GPU: it keeps the size of each surface it made and the scale each render was asked for.
+    struct SceneBackend {
+        inner: NullBackend,
+        surfaces: Arc<parking_lot::Mutex<Vec<(u32, u32)>>>,
+        scales: Arc<parking_lot::Mutex<Vec<Option<f64>>>>,
+    }
+
+    impl gosub_render_pipeline::render::backend::RenderBackend for SceneBackend {
+        fn name(&self) -> &'static str {
+            "scene"
+        }
+        fn create_surface(
+            &self,
+            size: gosub_render_pipeline::render::backend::SurfaceSize,
+            present: gosub_render_pipeline::render::backend::PresentMode,
+        ) -> anyhow::Result<Box<dyn gosub_render_pipeline::render::backend::ErasedSurface + Send>> {
+            self.surfaces.lock().push((size.width, size.height));
+            self.inner.create_surface(size, present)
+        }
+        fn render(
+            &self,
+            ctx: &mut dyn gosub_render_pipeline::render::render_context::RenderContext,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<()> {
+            self.scales.lock().push(ctx.raster_scale());
+            self.inner.render(ctx, surface)
+        }
+        fn snapshot(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+            max_dim: u32,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::RgbaImage> {
+            self.inner.snapshot(surface, max_dim)
+        }
+        fn external_handle(
+            &self,
+            surface: &mut dyn gosub_render_pipeline::render::backend::ErasedSurface,
+        ) -> anyhow::Result<gosub_render_pipeline::render::backend::ExternalHandle> {
+            self.inner.external_handle(surface)
+        }
+        fn renders_to_gpu_texture(&self) -> bool {
+            true
         }
     }
 
@@ -10010,37 +10832,18 @@ mod tests {
         use gosub_interface::script::ConsoleLevel;
 
         let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
         load_html(&tab, &mut events, "<html><body></body></html>").await;
 
-        tab.send(crate::events::TabCommand::ExecuteScript {
-            source: "console.log('a', 1); console.warn('careful'); 7".to_owned(),
-        })
-        .await
-        .expect("send script");
+        let source = "console.log('a', 1); console.warn('careful'); 7";
+        let result = script_value(script_answer(&tab, &mut events, source).await);
 
-        // the lines come before the result of the script that wrote them
+        // the lines are on their stream by the time the result of the script that wrote them is
         let mut seen = Vec::new();
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage {
-                        tab_id,
-                        level,
-                        text,
-                        origin,
-                    }) => {
-                        assert_eq!(tab_id, tab.tab_id);
-                        seen.push((level, text, origin));
-                    }
-                    Ok(EngineEvent::ScriptResult { result, .. }) => return result,
-                    Ok(EngineEvent::JavaScriptError { message, .. }) => panic!("script failed: {message}"),
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
-                }
-            }
-        })
-        .await
-        .expect("no answer to the script");
+        while let Ok(line) = console.try_recv() {
+            assert_eq!(line.tab_id, tab.tab_id);
+            seen.push((line.level, line.text, line.origin));
+        }
 
         assert_eq!(result, serde_json::json!(7.0));
         let origin = "https://example.test/".to_owned();
@@ -10051,6 +10854,77 @@ mod tests {
                 (ConsoleLevel::Warn, "careful".to_owned(), origin),
             ]
         );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A page that logs more than the console stream holds loses console lines, not control
+    /// events: an engine receiver that read nothing while the page ran still has its
+    /// navigation from the start.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn console_flood_does_not_evict_control_events() {
+        use crate::events::{NavigationEvent, TabCommand};
+        use broadcast::error::{RecvError, TryRecvError};
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut idle = engine.subscribe_events();
+        let mut console = engine.subscribe_console_events();
+        let lines = CONSOLE_CHANNEL_CAPACITY + 1000;
+        tab.send(TabCommand::LoadHtml {
+            html: format!("<script>for (let i = 0; i < {lines}; i++) console.log(i)</script>"),
+            base_url: "https://example.test/".into(),
+        })
+        .await
+        .expect("load");
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) => break,
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the page did not load");
+
+        let mut control = Vec::new();
+        loop {
+            match idle.try_recv() {
+                Ok(event) => control.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(e) => panic!("the control bus lost events to console output: {e}"),
+            }
+        }
+        let navigation = |want: fn(&NavigationEvent) -> bool| {
+            control
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Navigation { event, .. } if want(event)))
+        };
+        assert!(
+            navigation(|e| matches!(e, NavigationEvent::Started { .. })),
+            "no navigation start on the control bus: {control:?}"
+        );
+        assert!(
+            navigation(|e| matches!(e, NavigationEvent::Finished { .. })),
+            "no navigation end on the control bus: {control:?}"
+        );
+
+        // the console stream dropped its oldest lines and kept the newest
+        assert!(
+            matches!(console.try_recv(), Err(TryRecvError::Lagged(_))),
+            "{lines} lines fit in the console stream"
+        );
+        let mut last = None;
+        while let Ok(line) = console.try_recv() {
+            last = Some(line.text);
+        }
+        assert_eq!(last, Some((lines - 1).to_string()));
 
         engine.shutdown().await.expect("shutdown");
     }
@@ -10658,8 +11532,8 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
-    /// Loads `html` and returns what its scripts wrote to the console and the errors they
-    /// ended with, as they came.
+    /// Loads `html` and returns what its scripts wrote to the console, then the errors they
+    /// ended with, each in the order they came.
     #[cfg(feature = "js")]
     async fn page_script_output(javascript_enabled: bool, html: &str) -> Vec<String> {
         page_script_output_in(script_tab(javascript_enabled).await, javascript_enabled, html).await
@@ -10674,6 +11548,7 @@ mod tests {
     ) -> Vec<String> {
         use crate::events::{NavigationEvent, TabCommand};
 
+        let mut console = engine.subscribe_console_events();
         tab.send(TabCommand::LoadHtml {
             html: html.to_owned(),
             base_url: "https://example.test/page.html".into(),
@@ -10681,17 +11556,13 @@ mod tests {
         .await
         .expect("load");
 
-        let mut output = Vec::new();
+        let mut errors = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
-                        assert_eq!(origin, "https://example.test/page.html");
-                        output.push(text);
-                    }
                     Ok(EngineEvent::JavaScriptError {
                         message, line, column, ..
-                    }) => output.push(format!("{message} @{line}:{column}")),
+                    }) => errors.push(format!("{message} @{line}:{column}")),
                     Ok(EngineEvent::Navigation {
                         event: NavigationEvent::Finished { .. },
                         ..
@@ -10703,6 +11574,13 @@ mod tests {
         })
         .await
         .expect("the page did not load");
+
+        let mut output = Vec::new();
+        while let Ok(line) = console.try_recv() {
+            assert_eq!(line.origin, "https://example.test/page.html");
+            output.push(line.text);
+        }
+        output.append(&mut errors);
 
         // what the scripts left behind is what a later ExecuteScript sees
         if javascript_enabled {
@@ -10814,7 +11692,7 @@ mod tests {
 
         assert_eq!(
             page_script_output(true, html).await,
-            ["ReferenceError: missing is not defined @4:3", "after"]
+            ["after", "ReferenceError: missing is not defined @4:3"]
         );
     }
 
@@ -10833,10 +11711,9 @@ mod tests {
         let html = "<script>Promise.resolve().then(() => console.log('job')); missing()</script>\
                     <script>console.log('next')</script>";
 
-        // the exception is reported before the jobs run, as the forked renderer has it
         assert_eq!(
             page_script_output(true, html).await,
-            ["ReferenceError: missing is not defined @1:51", "job", "next"]
+            ["job", "next", "ReferenceError: missing is not defined @1:51"]
         );
     }
 
@@ -10854,9 +11731,9 @@ mod tests {
         assert_eq!(
             page_script_output_in(tab, true, html).await,
             [
+                "next",
                 "ReferenceError: missing is not defined @1:48",
-                "script execution was terminated @0:0",
-                "next"
+                "script execution was terminated @0:0"
             ]
         );
     }
@@ -11096,6 +11973,7 @@ mod tests {
         const GATE: &str = "a-page-replaced-while-its-script-runs";
         let _release = test_gate::OpenOnDrop(GATE);
         let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
         // far longer than the test: the gate ends the script, not the limit
         engine
             .settings()
@@ -11110,11 +11988,17 @@ mod tests {
         })
         .await
         .expect("load");
-        let entered = wait_for(
-            &mut events,
-            |ev| matches!(ev, EngineEvent::ConsoleMessage { text, .. } if *text == format!("gate:{GATE}")),
-        )
-        .await;
+        let entered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match console.recv().await {
+                    Ok(line) if line.text == format!("gate:{GATE}") => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
         assert!(entered, "the first page's script did not start");
 
         tab.send(TabCommand::LoadHtml {
@@ -11124,12 +12008,6 @@ mod tests {
         .await
         .expect("load");
 
-        let mut logged = Vec::new();
-        let mut record = |ev: &EngineEvent| {
-            if let EngineEvent::ConsoleMessage { text, .. } = ev {
-                logged.push(text.clone());
-            }
-        };
         // the tab sends Started after it cancelled the first navigation
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -11138,7 +12016,7 @@ mod tests {
                         event: NavigationEvent::Started { url, .. },
                         ..
                     }) if url.path() == "/second.html" => break,
-                    Ok(ev) => record(&ev),
+                    Ok(_) => continue,
                     Err(e) => panic!("event stream closed: {e}"),
                 }
             }
@@ -11154,7 +12032,7 @@ mod tests {
                         event: NavigationEvent::Finished { url, .. },
                         ..
                     }) if url.path() == "/second.html" => break,
-                    Ok(ev) => record(&ev),
+                    Ok(_) => continue,
                     Err(e) => panic!("event stream closed: {e}"),
                 }
             }
@@ -11170,7 +12048,7 @@ mod tests {
             loop {
                 match events.recv().await {
                     Ok(EngineEvent::ScriptResult { result, .. }) => return result,
-                    Ok(ev) => record(&ev),
+                    Ok(_) => continue,
                     Err(e) => panic!("event stream closed: {e}"),
                 }
             }
@@ -11182,8 +12060,9 @@ mod tests {
         // the first page's parse runs nothing after its script. A late line would show up
         // here; a slow machine only makes the test wait longer, it cannot fail it.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        while let Ok(ev) = events.try_recv() {
-            record(&ev);
+        let mut logged = Vec::new();
+        while let Ok(line) = console.try_recv() {
+            logged.push(line.text);
         }
         assert_eq!(logged, [] as [&str; 0]);
 
@@ -11257,10 +12136,22 @@ mod tests {
         });
 
         let (mut engine, mut events, tab) = script_tab(true).await;
+        let mut console = engine.subscribe_console_events();
         tab.navigate(format!("http://127.0.0.1:{port}/"))
             .await
             .expect("navigate");
 
+        // a line is from the script that wrote it; a listener's ("page ...") carries the URL
+        // of the script that ran last
+        let take = |output: &mut Vec<String>, line: ConsoleMessage| {
+            let (text, origin) = (line.text, line.origin);
+            let file = origin.rsplit('/').next().unwrap_or_default();
+            assert!(
+                file.is_empty() || file == format!("{text}.js") || text.starts_with("page "),
+                "{text} logged from {origin}"
+            );
+            output.push(text);
+        };
         let mut output: Vec<String> = Vec::new();
         let mut loaded = false;
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -11269,28 +12160,28 @@ mod tests {
                 if loaded && waited {
                     break;
                 }
-                match events.recv().await {
-                    Ok(EngineEvent::ConsoleMessage { text, origin, .. }) => {
-                        // a line is from the script that wrote it; a listener's ("page ...")
-                        // carries the URL of the script that ran last
-                        let file = origin.rsplit('/').next().unwrap_or_default();
-                        assert!(
-                            file.is_empty() || file == format!("{text}.js") || text.starts_with("page "),
-                            "{text} logged from {origin}"
-                        );
-                        output.push(text);
-                    }
-                    Ok(EngineEvent::Navigation {
-                        event: NavigationEvent::Finished { .. },
-                        ..
-                    }) => loaded = true,
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
+                tokio::select! {
+                    line = console.recv() => match line {
+                        Ok(line) => take(&mut output, line),
+                        Err(e) => panic!("console stream closed: {e}"),
+                    },
+                    event = events.recv() => match event {
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            ..
+                        }) => loaded = true,
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    },
                 }
             }
         })
         .await
         .expect("the page did not load");
+
+        while let Ok(line) = console.try_recv() {
+            take(&mut output, line);
+        }
 
         engine.shutdown().await.expect("shutdown");
         let requests = requests.lock().clone();

@@ -12,9 +12,7 @@
 //! (softbuffer ignores the high byte) or convert it to RGBA8 for a GPU texture via
 //! [`argb_u32_to_rgba8`].
 
-use crate::render::backend::{
-    anchored_tile_pos, blend_over_argb_u32, scale_premul_argb_u32, tile_device_px, CachedTile,
-};
+use crate::render::backend::{blend_over_argb_u32, scale_premul_argb_u32, tile_screen_pos, CachedTile};
 
 /// A rectangular region of a premultiplied-ARGB (`0xAARRGGBB`) `u32` buffer that tiles composite
 /// into.
@@ -36,26 +34,23 @@ pub struct TileTarget<'a> {
 /// Source-over composite the visible `tiles` into `target`, the CPU counterpart to a GPU backend's
 /// own tile compositing.
 ///
-/// Placement resolves each tile's anchor against the page `scroll` (CSS px) via
-/// [`anchored_tile_pos`], then scales to device pixels by `dpr`. Tiles are premultiplied; per-tile
-/// `opacity` fades the layer as a whole before the blend.
-pub fn composite_tiles(tiles: &[CachedTile], dpr: u32, scroll: (f32, f32), target: &mut TileTarget<'_>) {
-    let dpr_f = dpr as f64;
+/// The tiles were rasterized at `scale` device px per CSS px and are copied pixel for pixel; each
+/// goes where [`tile_screen_pos`] puts it for the page `scroll` (CSS px) and its anchor. Tiles are
+/// premultiplied; per-tile `opacity` fades the layer as a whole before the blend.
+pub fn composite_tiles(tiles: &[CachedTile], scale: f64, scroll: (f32, f32), target: &mut TileTarget<'_>) {
     let (scroll_x, scroll_y) = scroll;
     let clip_w = target.width as i64;
     let clip_h = target.height as i64;
 
     for tile in tiles {
-        // Viewport position in CSS px from the engine's authoritative scroll, then device px.
-        let (vx, vy) = anchored_tile_pos(
+        let (px, py) = tile_screen_pos(
             tile.page_x as f64,
             tile.page_y as f64,
             scroll_x as f64,
             scroll_y as f64,
             tile.anchor,
+            scale,
         );
-        let px = tile_device_px(vx, dpr_f) as i64;
-        let py = tile_device_px(vy, dpr_f) as i64;
         let tw = tile.width as i64;
         let th = tile.height as i64;
 
@@ -150,7 +145,7 @@ mod tests {
         // Opaque red at (0,0).
         composite_tiles(
             &[tile_rgba(0.0, 0.0, [255, 0, 0, 255])],
-            1,
+            1.0,
             (0.0, 0.0),
             &mut target_2x2(&mut buf),
         );
@@ -165,7 +160,7 @@ mod tests {
         let mut buf = [WHITE; 4];
         composite_tiles(
             &[tile_rgba(0.0, 1.0, [0, 255, 0, 255])],
-            1,
+            1.0,
             (0.0, 1.0),
             &mut target_2x2(&mut buf),
         );
@@ -178,7 +173,7 @@ mod tests {
         // Far off-screen; must not panic or write.
         composite_tiles(
             &[tile_rgba(1000.0, 1000.0, [255, 0, 0, 255])],
-            1,
+            1.0,
             (0.0, 0.0),
             &mut target_2x2(&mut buf),
         );
@@ -197,9 +192,59 @@ mod tests {
             width: 2,
             height: 1,
         };
-        composite_tiles(&[tile_rgba(0.0, 0.0, [0, 0, 255, 255])], 1, (0.0, 0.0), &mut target);
+        composite_tiles(&[tile_rgba(0.0, 0.0, [0, 0, 255, 255])], 1.0, (0.0, 0.0), &mut target);
         assert_eq!(buf[0], WHITE, "reserved top row untouched");
         assert_eq!(buf[2], 0xFF00_00FF, "tile lands in the offset region (row 1) as blue");
+    }
+
+    /// Tiles along a row at 1.1 device px per CSS px, sized as the rasterizers size them and
+    /// scrolled by a fraction of a pixel, cover the row without a gap or an overlap.
+    #[test]
+    fn tiles_at_a_fractional_scale_cover_the_row() {
+        use crate::render::backend::tile_device_rect;
+        let scale = 1.1;
+        let colours = [[255, 0, 0, 255], [0, 0, 255, 255]];
+        let tiles: Vec<CachedTile> = (0..4)
+            .map(|column| {
+                let page_x = f64::from(column) * 256.0;
+                let (_, _, width, height) = tile_device_rect(page_x, 0.0, 256.0, 1.0, scale);
+                let pixel = colours[column as usize % 2];
+                CachedTile {
+                    page_x: page_x as f32,
+                    page_y: 0.0,
+                    width,
+                    height,
+                    data: Bytes::from(pixel.repeat((width * height) as usize)),
+                    format: PixelFormat::Rgba8,
+                    opacity: 1.0,
+                    anchor: TileAnchor::Scroll,
+                    opaque: true,
+                }
+            })
+            .collect();
+        for scroll in [0.0, 0.3, 0.5, 9.7] {
+            let mut buf = vec![WHITE; 1000];
+            let mut target = TileTarget {
+                buf: &mut buf,
+                stride: 1000,
+                origin_x: 0,
+                origin_y: 0,
+                width: 1000,
+                height: 1,
+            };
+            composite_tiles(&tiles, scale, (scroll, 0.0), &mut target);
+            assert!(
+                !buf.contains(&WHITE),
+                "a column of the background shows at scroll {scroll}"
+            );
+            // Each tile ends where the next starts: the colour changes at the device edges of the
+            // grid, less the scroll, both rounded once.
+            let edge = |page: f64| (page * scale + 0.5).floor() - (f64::from(scroll) * scale + 0.5).floor();
+            for column in 1..4 {
+                let at = edge(f64::from(column) * 256.0) as usize;
+                assert_ne!(buf[at - 1], buf[at], "edge {column} at scroll {scroll}");
+            }
+        }
     }
 
     #[test]

@@ -189,12 +189,16 @@ fn main() {
         "render-file" => with_font_backend!(render_file),
         "render-file-locked" => with_font_backend!(render_file_locked),
         "renderer-lifecycle" => with_font_backend!(renderer_lifecycle),
+        "renderer-document-media" => with_font_backend!(renderer_document_media),
         "renderer-scroll-window" => with_font_backend!(renderer_scroll_window),
         "renderer-hover" => with_font_backend!(renderer_hover),
         "renderer-input" => with_font_backend!(renderer_input),
         "engine-remote-input" => with_font_backend!(engine_remote_input),
         "engine-remote-scripts" => with_font_backend!(engine_remote_scripts),
         "engine-remote-controls" => with_font_backend!(engine_remote_controls),
+        "engine-remote-media" => with_font_backend!(engine_remote_media),
+        "engine-remote-scroll-clamp" => with_font_backend!(engine_remote_scroll_clamp),
+        "engine-remote-scroll-clamp-lost" => with_font_backend!(engine_remote_scroll_clamp_lost),
         "renderer-input-tall" => with_font_backend!(renderer_input_tall),
         "renderer-resize" => with_font_backend!(renderer_resize),
         "renderer-input-retained" => with_font_backend!(renderer_input_retained),
@@ -204,6 +208,8 @@ fn main() {
         "engine-renderer-crash" => with_font_backend!(engine_renderer_crash),
         "engine-renderer-slow-image" => with_font_backend!(engine_renderer_slow_image),
         "engine-renderer-large-image" => with_font_backend!(engine_renderer_large_image),
+        "engine-renderer-cache-disabled" => with_font_backend!(engine_renderer_cache_disabled),
+        "engine-renderer-reload-media" => with_font_backend!(engine_renderer_reload_media),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
         "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
@@ -218,6 +224,7 @@ fn main() {
         "stream" => stream(),
         "engine" => engine(),
         "engine-cache-mode" => engine_cache_mode(),
+        "engine-cache-disabled" => engine_cache_disabled(),
         "guard" => guard(),
         other => {
             eprintln!("unknown scenario {other:?}; see the match above for the scenario names");
@@ -344,6 +351,11 @@ fn resolve() -> i32 {
         | FetchOutcome::IdentityAsked { message: e, .. } => {
             println!("resolution failed as it should: {e}")
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("a .invalid name must not resolve, got a body over {max} bytes");
+            net.shutdown();
+            return 1;
+        }
     }
 
     // 2. The strict fetchers classify the loopback literal at the hop: neither
@@ -363,6 +375,11 @@ fn resolve() -> i32 {
             | FetchOutcome::CertificateChanged { message: e, .. }
             | FetchOutcome::IdentityAsked { message: e, .. } => {
                 eprintln!("{reach:?} fetcher failed for the wrong reason: {e}");
+                net.shutdown();
+                return 1;
+            }
+            FetchOutcome::TooLarge { max } => {
+                eprintln!("{reach:?} fetcher reached loopback, for a body over {max} bytes");
                 net.shutdown();
                 return 1;
             }
@@ -691,7 +708,7 @@ fn render_under_lockdown<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,
@@ -1114,6 +1131,49 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                     None => {}
                 }
 
+                // Zooming a page a resident renderer retains: the renderer lays it out again at
+                // the new scale, as for a resize, and the page is not built again (its scripts
+                // would run again and what was typed would be gone). Tiles come back drawn at it.
+                // Without a rasterizer the frames carry no tiles; the scale they are stamped with
+                // and the passes that ran still say what happened.
+                if matches!(F::confinement(), Confinement::Full) {
+                    let mut telemetry = gosub_engine::telemetry::subscribe();
+                    let _ = tab.send(TabCommand::SetDisplayScale { scale: 1.5 }).await;
+                    let zoom_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let zoomed = loop {
+                        if tokio::time::Instant::now() >= zoom_deadline {
+                            break None;
+                        }
+                        match compositor.frame_for(tab.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, scale, .. })
+                                if scale == 1.5
+                                    && (!cfg!(feature = "cairo-tiles")
+                                        || tiles.first().is_some_and(|t| t.width == 384)) =>
+                            {
+                                break Some(tiles.len());
+                            }
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    };
+                    let Some(count) = zoomed else {
+                        eprintln!("no frame drawn at 1.5 arrived after zooming a remote page");
+                        return 1;
+                    };
+                    let mut kinds = Vec::new();
+                    while let Ok(event) = telemetry.try_recv() {
+                        kinds.push(event.kind.clone());
+                    }
+                    if kinds.iter().any(|k| k == "remote.navigate") {
+                        eprintln!("zooming built the page again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    if !kinds.iter().any(|k| k == "remote.resize") {
+                        eprintln!("zooming did not lay the page out again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    println!("zoomed to 1.5 through a remote resize: {count} tiles");
+                }
+
                 engine.close_zone(zone).await;
             }
 
@@ -1372,7 +1432,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                         width: vw,
                         height: vh,
                     };
-                    composite_tiles(&cached, 1, (0.0, 0.0), &mut target);
+                    composite_tiles(&cached, 1.0, (0.0, 0.0), &mut target);
                     let presented = frame.iter().filter(|&&px| px != BACKGROUND).count();
                     if presented == 0 {
                         eprintln!("compositing the mapped tiles painted nothing over the background");
@@ -1699,7 +1759,7 @@ fn render_file_locked<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,
@@ -1854,6 +1914,221 @@ fn renderer_lifecycle<F: FontSystem + Default>() -> i32 {
                 eprintln!("render after shutdown failed: {e}");
                 return 1;
             }
+        }
+
+        pool.shutdown_all();
+        pool.fork_server().lock().shutdown();
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// A resident renderer keeps the images a document decoded for that document only: rendering
+/// it again asks the broker for nothing, while the tab's next document at the same URL, and
+/// another tab's, ask for them again. What a document the tab has left loaded is let go of, and
+/// so is what a closed tab's document loaded, failed loads included; the site's other tabs keep
+/// theirs and the same renderer. A tab that leaves while the renderer is busy with another tab is
+/// told so before its next request: if it came back meanwhile, it keeps its new page.
+fn renderer_document_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_engine::fork_server::client::ForkServer;
+        use gosub_engine::fork_server::pool::RendererPool;
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::tab::TabId;
+        use gosub_engine::zone::ZoneId;
+
+        let server = match ForkServer::spawn() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("could not spawn the fork server: {e}");
+                return 1;
+            }
+        };
+        if !matches!(server.confinement(), ConfinementTier::Full) {
+            eprintln!(
+                "renderer-document-media needs the Full tier, got {:?}",
+                server.confinement()
+            );
+            return 2;
+        }
+        let pool = RendererPool::new(Arc::new(parking_lot::Mutex::new(server)), None);
+        let zone = ZoneId::new();
+        let (tab_a, tab_b, tab_c, tab_d, tab_e) =
+            (TabId::new(), TabId::new(), TabId::new(), TabId::new(), TabId::new());
+        let loader = HarnessResourceLoader::default();
+        let memory = Default::default();
+        let site = "http://harness.invalid";
+        let other_site = "http://other.invalid";
+        let html = r#"<html><body><img src="/tile.png" width="64" height="64"></body></html>"#;
+        let no_images = r#"<html><body><p>no images</p></body></html>"#;
+        let broken = r#"<html><body><img src="/missing.png" width="64" height="64"></body></html>"#;
+        let asked = || {
+            let paths = loader.paths.lock();
+            let count = |name: &str| paths.iter().filter(|p| p.ends_with(name)).count();
+            (count("/tile.png"), count("/missing.png"))
+        };
+        let pid = || pool.snapshot().into_iter().find(|r| r.key.site == site).map(|r| r.pid);
+
+        enum Step {
+            Render(TabId, &'static str, &'static str, u64),
+            Close(TabId),
+            // placed in the site's renderer without rendering anything
+            Open(TabId),
+            // the tab moves to the other site while the second tab holds the site's renderer
+            AwayWhileBusy(TabId, TabId),
+            // as AwayWhileBusy, then back and rendered before anything else reaches the renderer
+            AwayAndBackWhileBusy(TabId, TabId, &'static str, u64),
+            // an error if the renderer no longer holds the tab's page
+            Scroll(TabId),
+        }
+        use Step::{AwayAndBackWhileBusy, AwayWhileBusy, Close, Open, Render, Scroll};
+
+        let navigate = |renderer: &mut gosub_engine::fork_server::client::ResidentRenderer,
+                        tab: TabId,
+                        at: &str,
+                        page: &str,
+                        document: u64|
+         -> Result<(), String> {
+            renderer
+                .navigate_with(
+                    page,
+                    &format!("{at}/index.html"),
+                    &tab.to_string(),
+                    document,
+                    (800.0, 600.0),
+                    (0.0, 0.0),
+                    &loader,
+                    &memory,
+                    None,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+
+        let run = |step: &Step| -> Result<(), String> {
+            match *step {
+                Render(tab, at, page, document) => {
+                    let renderer = pool.renderer_for(zone, at, tab).map_err(|e| e.to_string())?;
+                    let mut renderer = renderer.lock();
+                    navigate(&mut renderer, tab, at, page, document)
+                }
+                // the site's renderer is held the way `busy`'s own exchange would hold it
+                AwayWhileBusy(tab, busy) => {
+                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
+                    let _busy = held.lock();
+                    pool.renderer_for(zone, other_site, tab)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                AwayAndBackWhileBusy(tab, busy, page, document) => {
+                    let held = pool.renderer_for(zone, site, busy).map_err(|e| e.to_string())?;
+                    let back = {
+                        let _busy = held.lock();
+                        pool.renderer_for(zone, other_site, tab).map_err(|e| e.to_string())?;
+                        pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?
+                    };
+                    let mut renderer = back.lock();
+                    navigate(&mut renderer, tab, site, page, document)
+                }
+                Scroll(tab) => {
+                    let renderer = pool.renderer_for(zone, site, tab).map_err(|e| e.to_string())?;
+                    let page = renderer
+                        .lock()
+                        .scroll(&tab.to_string(), (0.0, 10.0), &loader, &memory)
+                        .map_err(|e| e.to_string())?;
+                    if page.summary.no_page {
+                        return Err("the renderer no longer holds the tab's page".into());
+                    }
+                    Ok(())
+                }
+                Close(tab) => {
+                    pool.release(tab);
+                    Ok(())
+                }
+                Open(tab) => pool
+                    .renderer_for(zone, site, tab)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            }
+        };
+
+        // (what, step, times the image and the missing image were asked for in all)
+        let steps = [
+            ("first document", Render(tab_a, site, html, 1), (1, 0)),
+            ("the same document again", Render(tab_a, site, html, 1), (1, 0)),
+            (
+                "the next document at the same URL",
+                Render(tab_a, site, html, 2),
+                (2, 0),
+            ),
+            ("another tab", Render(tab_b, site, html, 2), (3, 0)),
+            // ids do not come back in the engine; one that does shows the first was let go of
+            ("a document the tab has left", Render(tab_a, site, html, 1), (4, 0)),
+            ("a tab with images closes", Close(tab_a), (4, 0)),
+            ("another tab at the same URL", Render(tab_b, site, html, 2), (4, 0)),
+            // nor do closed tabs come back; one that does shows its document was let go of
+            ("the closed tab's document", Render(tab_a, site, html, 1), (5, 0)),
+            ("a tab with no images", Render(tab_c, site, no_images, 1), (5, 0)),
+            ("a tab with no images closes", Close(tab_c), (5, 0)),
+            ("the other tab after it", Render(tab_b, site, html, 2), (5, 0)),
+            ("a tab that never rendered", Open(tab_d), (5, 0)),
+            ("a tab that never rendered closes", Close(tab_d), (5, 0)),
+            ("the other tab after that", Render(tab_b, site, html, 2), (5, 0)),
+            ("a failed load", Render(tab_e, site, broken, 1), (5, 1)),
+            ("the same failed load again", Render(tab_e, site, broken, 1), (5, 1)),
+            ("a tab with a failed load closes", Close(tab_e), (5, 1)),
+            ("the closed tab's failed load", Render(tab_e, site, broken, 1), (5, 2)),
+            // the tab leaves the site's renderer the way a closed one does
+            (
+                "a tab moves to another site",
+                Render(tab_a, other_site, html, 1),
+                (6, 2),
+            ),
+            ("the tab back at the first site", Render(tab_a, site, html, 1), (7, 2)),
+            (
+                "a tab leaves and comes back while the renderer is busy",
+                AwayAndBackWhileBusy(tab_a, tab_b, html, 3),
+                (8, 2),
+            ),
+            ("its page after that", Scroll(tab_a), (8, 2)),
+            ("its document again", Render(tab_a, site, html, 3), (8, 2)),
+            (
+                "a tab leaves while the renderer is busy",
+                AwayWhileBusy(tab_a, tab_b),
+                (8, 2),
+            ),
+            ("the other tab after the move", Render(tab_b, site, html, 2), (8, 2)),
+            ("the tab back later", Render(tab_a, site, html, 3), (9, 2)),
+        ];
+        let mut first_pid = None;
+        for (what, step, want) in &steps {
+            if let Err(e) = run(step) {
+                eprintln!("{what}: failed: {e}");
+                return 1;
+            }
+            if asked() != *want {
+                eprintln!(
+                    "{what}: the image and the missing image were asked for {:?} times in all, not {want:?} (asked: {:?})",
+                    asked(),
+                    loader.paths.lock()
+                );
+                return 1;
+            }
+            // a respawned renderer would ask again for everything, whatever it was told
+            let now = pid();
+            if now.is_none() || (first_pid.is_some() && now != first_pid) {
+                eprintln!("{what}: the site's renderer went from {first_pid:?} to {now:?}");
+                return 1;
+            }
+            first_pid = first_pid.or(now);
+            println!("{what}: image and missing image asked for {want:?} times in all");
         }
 
         pool.shutdown_all();
@@ -2659,9 +2934,22 @@ async fn next_engine_event(
     }
 }
 
+/// The text of the next console line, if it comes before `deadline`.
+async fn next_console_line(
+    console: &mut tokio::sync::broadcast::Receiver<gosub_engine::events::ConsoleMessage>,
+    deadline: tokio::time::Instant,
+    what: &str,
+) -> Result<String, String> {
+    match tokio::time::timeout_at(deadline, console.recv()).await {
+        Ok(Ok(line)) => Ok(line.text),
+        Ok(Err(e)) => Err(format!("console stream: {e} while waiting for {what}")),
+        Err(_) => Err(format!("timed out waiting for {what}")),
+    }
+}
+
 /// Page scripts in a resident renderer, through the engine: the document's inline,
 /// external and deferred scripts run where it is parsed, under the renderer's
-/// confinement, and their console lines and errors come back as events. Then
+/// confinement, and their console lines and errors come back to the embedder. Then
 /// `ExecuteScript`: values, an exception, the order of the answers, and a script that
 /// never ends - which is ended without the renderer or the page's globals going with it.
 /// Then a tab that never draws, a script whose page is replaced under it, and a page
@@ -2763,6 +3051,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             let mut events = engine.subscribe_events();
+            let mut console = engine.subscribe_console_events();
             let Ok(run) = engine.start() else {
                 eprintln!("engine failed to start");
                 return 1;
@@ -2806,34 +3095,46 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
-            // What scripts say, in the order it comes: console lines as their text,
-            // errors as `error: <message>`, values as `value: <json>`.
+            // What scripts answer, as it comes: errors as `error: <message>`, values as
+            // `value: <json>`. Console lines come on a stream of their own, as their text.
             let said = |event: &EngineEvent| match event {
-                EngineEvent::ConsoleMessage { text, .. } => Some(text.clone()),
                 EngineEvent::JavaScriptError { message, .. } => Some(format!("error: {message}")),
                 EngineEvent::ScriptResult { result, .. } => Some(format!("value: {result}")),
                 _ => None,
             };
-            macro_rules! next {
+            macro_rules! next_answer {
                 ($what:expr) => {
                     next_engine_event(&mut events, deadline, $what, |e| said(e).is_some())
                         .await
                         .map(|event| said(&event).unwrap_or_default())
                 };
             }
+            macro_rules! next_line {
+                ($what:expr) => {
+                    next_console_line(&mut console, deadline, $what).await
+                };
+            }
+            // A line a script wrote before the answer that came: it is on its stream by then.
+            macro_rules! line_before_answer {
+                ($what:expr) => {
+                    console
+                        .try_recv()
+                        .map(|line| line.text)
+                        .map_err(|e| format!("no console line ahead of {}: {e}", $what))
+                };
+            }
 
             // The page's own scripts, run by the renderer while it parsed the page.
-            let page_said = [
-                "inline 2",
-                "external",
-                "error: ReferenceError: missing is not defined",
-                "body 2",
-                "job",
-                "last 0",
-                "deferred 2",
-            ];
+            match next_answer!("the page's scripts") {
+                Ok(line) if line == "error: ReferenceError: missing is not defined" => {}
+                other => {
+                    eprintln!("the page's scripts ended with {other:?}");
+                    return 1;
+                }
+            }
+            let page_said = ["inline 2", "external", "body 2", "job", "last 0", "deferred 2"];
             for expected in page_said {
-                match next!("the page's scripts") {
+                match next_line!("the page's scripts") {
                     Ok(line) if line == expected => {}
                     Ok(line) => {
                         eprintln!("the page's scripts said {line:?} where {expected:?} was due");
@@ -2868,16 +3169,22 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 ("seen * 21", vec!["value: 42.0"]),
                 (
                     "console.log('from a command'); ({ a: [1, 'x'], b: null })",
-                    vec!["from a command", r#"value: {"a":[1,"x"],"b":null}"#],
+                    vec![r#"value: {"a":[1,"x"],"b":null}"#, "from a command"],
                 ),
                 ("throw new Error('boom')", vec!["error: Error: boom"]),
                 ("2n ** 100n", vec![r#"value: "1267650600228229401496703205376""#]),
                 ("var kept = 'kept'; undefined", vec!["value: null"]),
             ];
+            // the answer, then the lines the script wrote ahead of it
             for (source, expected) in &exchanges {
                 run_script!(source);
-                for expected in expected {
-                    match next!("a script's answer") {
+                for (n, expected) in expected.iter().enumerate() {
+                    let got = if n == 0 {
+                        next_answer!("a script's answer")
+                    } else {
+                        line_before_answer!("a script's answer")
+                    };
+                    match got {
                         Ok(line) if line == *expected => {}
                         Ok(line) => {
                             eprintln!("{source:?} said {line:?} where {expected:?} was due");
@@ -2895,7 +3202,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             for n in 0..20 {
                 let expected = format!("value: {n}.0");
-                match next!("twenty answers") {
+                match next_answer!("twenty answers") {
                     Ok(line) if line == expected => {}
                     other => {
                         eprintln!("answer {n} of twenty was {other:?}");
@@ -2903,6 +3210,40 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     }
                 }
             }
+
+            // A script that logs more than the engine's event bus holds costs console
+            // lines only: an engine receiver that read nothing meanwhile lost no event.
+            let mut idle = engine.subscribe_events();
+            run_script!("for (let i = 0; i < 2000; i++) console.log(i); 'flooded'");
+            match next_answer!("the answer of a script that floods the console") {
+                Ok(line) if line == r#"value: "flooded""# => {}
+                other => {
+                    eprintln!("a script that floods the console answered {other:?}");
+                    return 1;
+                }
+            }
+            loop {
+                match idle.try_recv() {
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        eprintln!("console output pushed {n} events off the engine's event bus");
+                        return 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            // what the renderer passed on of it ends with a notice that the rest was dropped
+            loop {
+                match line_before_answer!("the flood's answer") {
+                    Ok(line) if line == "more script output of this page was dropped" => break,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                }
+            }
+            println!("a script that flooded the console left the engine's event bus alone");
 
             // A script that never ends is ended by the renderer, which lives on: the
             // globals of the page are still there for the next script.
@@ -2919,7 +3260,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 "error: script execution was terminated",
                 r#"value: "kept 2""#,
             ] {
-                match next!("the answer after a runaway script") {
+                match next_answer!("the answer after a runaway script") {
                     Ok(line) if line == expected => {}
                     other => {
                         eprintln!("after a runaway script: {other:?} where {expected:?} was due");
@@ -2938,7 +3279,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             // A script that threw and whose promise jobs were ended: the ending is what
             // comes back, so the page can tell it ran out of time.
             run_script!("Promise.resolve().then(() => { for (;;) {} }); missing()");
-            match next!("the answer of a script that threw before its runaway promise jobs") {
+            match next_answer!("the answer of a script that threw before its runaway promise jobs") {
                 Ok(line) if line == "error: script execution was terminated" => {}
                 other => {
                     eprintln!("a script that threw before its runaway promise jobs: {other:?}");
@@ -2961,7 +3302,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 "value: 1.0",
                 "value: 0.0",
             ] {
-                match next!("the answers around a script ended with promise jobs queued") {
+                match next_answer!("the answers around a script ended with promise jobs queued") {
                     Ok(line) if line == expected => {}
                     other => {
                         eprintln!("after a script ended with promise jobs queued: {other:?} where {expected:?} was due");
@@ -2982,7 +3323,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 "const t = Date.now(); while (Date.now() - t < 2000) {} \
                  Promise.resolve().then(() => { for (;;) {} }); 1"
             );
-            match next!("the answer of a script with runaway promise jobs") {
+            match next_answer!("the answer of a script with runaway promise jobs") {
                 Ok(line) if line == "error: script execution was terminated" => {}
                 other => {
                     eprintln!("runaway promise jobs: {other:?}");
@@ -2996,17 +3337,25 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             println!("a script and its promise jobs shared one time limit ({took:?})");
 
+            // A script's answer, then the console lines that came ahead of it.
             macro_rules! expect_said {
-                ($what:expr, $expected:expr) => {
-                    for expected in $expected {
-                        match next!($what) {
-                            Ok(line) if line == expected => {}
+                ($what:expr, $answer:expr $(, $line:expr)*) => {
+                    match next_answer!($what) {
+                        Ok(answer) if answer == $answer => {}
+                        other => {
+                            eprintln!("{}: {other:?} where {:?} was due", $what, $answer);
+                            return 1;
+                        }
+                    }
+                    $(
+                        match line_before_answer!($what) {
+                            Ok(line) if line == $line => {}
                             other => {
-                                eprintln!("{}: {other:?} where {expected:?} was due", $what);
+                                eprintln!("{}: {other:?} where {:?} was due", $what, $line);
                                 return 1;
                             }
                         }
-                    }
+                    )*
                 };
             }
             macro_rules! finished {
@@ -3035,7 +3384,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             finished!(undrawn);
             run_script!(undrawn, "q + 1");
-            expect_said!("a script in a tab that does not draw", ["quiet", "value: 6.0"]);
+            expect_said!("a script in a tab that does not draw", "value: 6.0", "quiet");
 
             // A script still running when its page is replaced answers with an error,
             // not with what it made of the old page; the new page takes scripts.
@@ -3050,10 +3399,10 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             expect_said!(
                 "the answer of a script whose page was replaced",
-                ["error: the page was replaced while the script ran"]
+                "error: the page was replaced while the script ran"
             );
             run_script!(undrawn, "q");
-            expect_said!("a script in the page that replaced it", ["other", "value: 50.0"]);
+            expect_said!("a script in the page that replaced it", "value: 50.0", "other");
 
             // A script of the parse that is ended: the checkpoint the parser has after it
             // runs none of its promise jobs.
@@ -3069,10 +3418,11 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             run_script!(undrawn, "1");
             expect_said!(
                 "a page whose script was ended with promise jobs queued",
-                ["error: script execution was terminated", "after", "value: 1.0"]
+                "error: script execution was terminated"
             );
-            // Scripts of the parse that threw: the exception is reported before their promise
-            // jobs run, and jobs that are ended report that as well, as in the script thread.
+            expect_said!("a page whose script was ended with promise jobs queued", "value: 1.0", "after");
+            // Scripts of the parse that threw: the exception is reported, their promise jobs
+            // still run, and jobs that are ended report that as well, as in the script thread.
             if undrawn.navigate(format!("http://127.0.0.1:{port}/threw")).await.is_err() {
                 eprintln!("navigate failed");
                 return 1;
@@ -3081,14 +3431,21 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             run_script!(undrawn, "1");
             expect_said!(
                 "a page whose scripts threw before their promise jobs",
-                [
-                    "error: ReferenceError: missing is not defined",
-                    "job",
-                    "error: ReferenceError: missing is not defined",
-                    "error: script execution was terminated",
-                    "after",
-                    "value: 1.0"
-                ]
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: ReferenceError: missing is not defined"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "error: script execution was terminated"
+            );
+            expect_said!(
+                "a page whose scripts threw before their promise jobs",
+                "value: 1.0",
+                "job",
+                "after"
             );
             // and back, for what follows
             if let Err(e) = engine.settings().set("scripting.max_run_ms", Setting::UInt(3000)) {
@@ -3101,7 +3458,7 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             finished!(undrawn);
             run_script!(undrawn, "q");
-            expect_said!("the page that replaced it, again", ["other", "value: 50.0"]);
+            expect_said!("the page that replaced it, again", "value: 50.0", "other");
 
             // JavaScript off: the renderer parses without scripting (a noscript element's
             // contents are markup, here a stylesheet and the paragraph it makes tall), shows
@@ -3132,7 +3489,12 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                     }
                     run_script!("1");
                 }
-                match next!("the page with a noscript element") {
+                let got = if on {
+                    next_line!("the page with a noscript element")
+                } else {
+                    next_answer!("the page with a noscript element")
+                };
+                match got {
                     Ok(line) if line.starts_with(expected) => {}
                     other => {
                         eprintln!("JavaScript {on}: {other:?} where {expected:?} was due");
@@ -3169,21 +3531,21 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
                 }
                 finished!(tab);
                 run_script!(tab, "q + 1");
-                expect_said!("a script in one more tab", ["quiet", "value: 6.0"]);
+                expect_said!("a script in one more tab", "value: 6.0", "quiet");
                 crowd.push(tab);
             }
             run_script!(undrawn, "q");
             expect_said!(
                 "a script for a page the renderer let go of",
-                ["error: the page is no longer loaded in its renderer"]
+                "error: the page is no longer loaded in its renderer"
             );
             run_script!(undrawn, "q");
-            expect_said!("the script after it", ["other", "value: 50.0"]);
+            expect_said!("the script after it", "value: 50.0", "other");
 
             // Which page goes is the one used longest ago, and a script is use: of the two
             // crowd tabs still there, the older one runs a script and outlives the newer.
             run_script!(crowd[1], "q = 7; q");
-            expect_said!("a script in the older tab", ["value: 7.0"]);
+            expect_said!("a script in the older tab", "value: 7.0");
             let Ok(extra) = zone.tab_builder().create().await else {
                 eprintln!("could not create one more tab");
                 return 1;
@@ -3194,9 +3556,9 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
             }
             finished!(extra);
             run_script!(extra, "q + 1");
-            expect_said!("a script in the tab that pushed a page out", ["quiet", "value: 6.0"]);
+            expect_said!("a script in the tab that pushed a page out", "value: 6.0", "quiet");
             run_script!(crowd[1], "q");
-            expect_said!("a script in the tab that ran one last", ["value: 7.0"]);
+            expect_said!("a script in the tab that ran one last", "value: 7.0");
             drop(extra);
             drop(crowd);
 
@@ -3977,6 +4339,512 @@ fn engine_remote_controls<F: FontSystem + Default>() -> i32 {
                     exchanges.last().copied().unwrap_or(0)
                 );
             }
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// Two tabs on the same page in one resident renderer, each under its own media: one as
+/// printed in the dark scheme at an emulated 2.5 device pixel ratio, one on the screen in the
+/// light one at the host's. Then the overrides change on the pages the renderer retains: each
+/// is styled again there, by a resize pass at the size it has, without a navigation.
+fn engine_remote_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, HitTestToken, NavigationEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::tab::{ColorScheme, MediaOverrides, MediaType, TabHandle};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-media needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-media needs a Full-tier font system");
+            return 2;
+        }
+        // Two rows, each showing one of two links: the hit test says which one is shown.
+        let page = br#"<html><head><style>
+                body { margin: 0 } a { display: block; height: 40px }
+                #print, #dark, #hi { display: none }
+                @media print { #screen { display: none } #print { display: block } }
+                @media (prefers-color-scheme: dark) { #light { display: none } #dark { display: block } }
+                @media (min-resolution: 2.5dppx) { #lo { display: none } #hi { display: block } }
+            </style></head><body>
+                <div><a id="screen" href="/screen">s</a><a id="print" href="/print">p</a></div>
+                <div><a id="light" href="/light">l</a><a id="dark" href="/dark">d</a></div>
+                <div><a id="lo" href="/lo">l</a><a id="hi" href="/hi">h</a></div>
+            </body></html>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut tabs = Vec::new();
+            for (overrides, dpr) in [
+                (MediaOverrides::default(), None),
+                (
+                    MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        color_scheme: Some(ColorScheme::Dark),
+                        ..MediaOverrides::default()
+                    },
+                    Some(2.5),
+                ),
+            ] {
+                let Ok(tab) = zone.tab_builder().create().await else {
+                    eprintln!("could not create a tab");
+                    return 1;
+                };
+                let _ = tab
+                    .send(TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    })
+                    .await;
+                let _ = tab.send(TabCommand::SetMediaOverrides { overrides }).await;
+                let _ = tab.send(TabCommand::SetDevicePixelRatio { dpr }).await;
+                if tab.navigate(url.clone()).await.is_err() {
+                    eprintln!("navigate failed");
+                    return 1;
+                }
+                let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                let tab_id = tab.tab_id;
+                let finished = move |e: &EngineEvent| {
+                    matches!(
+                        e,
+                        EngineEvent::Navigation {
+                            event: NavigationEvent::Finished { .. },
+                            tab_id: t,
+                            ..
+                        } if *t == tab_id
+                    )
+                };
+                if let Err(e) = next_engine_event(&mut events, deadline, "the page to load", finished).await {
+                    eprintln!("{e}");
+                    return 1;
+                }
+                // The frame must come from the renderer: tiles over shared memory.
+                loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("timed out waiting for a remotely rendered frame");
+                        return 1;
+                    }
+                    match compositor.frame_for(tab.tab_id) {
+                        Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                }
+                tabs.push(tab);
+            }
+
+            // The links the rows of `tab` show, asked until they are `want`.
+            let mut token = 0;
+            let mut rows = async |tab: &TabHandle, want: [&str; 3]| -> Result<(), String> {
+                let want = want.map(|path| format!("{url}{path}"));
+                let mut seen = Vec::new();
+                for _ in 0..100 {
+                    seen.clear();
+                    for y in [20.0, 60.0, 100.0] {
+                        token += 1;
+                        let _ = tab
+                            .send(TabCommand::QueryHitTest {
+                                x: 5.0,
+                                y,
+                                token: HitTestToken(token),
+                            })
+                            .await;
+                        let asked = HitTestToken(token);
+                        let tab_id = tab.tab_id;
+                        match next_engine_event(&mut events, deadline, "a hit test", |e| {
+                            matches!(e, EngineEvent::HitTestResult { tab_id: t, token, .. } if *t == tab_id && *token == asked)
+                        })
+                        .await?
+                        {
+                            EngineEvent::HitTestResult { hit, .. } => seen.push(hit.link_url.unwrap_or_default()),
+                            other => return Err(format!("expected a hit test result, got {other:?}")),
+                        }
+                    }
+                    if seen == want {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(format!("expected {want:?}, the rows show {seen:?}"))
+            };
+            let (plain, emulated) = (&tabs[0], &tabs[1]);
+            for (tab, want, what) in [
+                (plain, ["screen", "light", "lo"], "the plain tab"),
+                (emulated, ["print", "dark", "hi"], "the emulated tab"),
+            ] {
+                if let Err(e) = rows(tab, want).await {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+            }
+            println!("one renderer, two tabs, each in its own media");
+
+            while firehose.try_recv().is_ok() {}
+            let _ = plain
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        color_scheme: Some(ColorScheme::Dark),
+                        ..MediaOverrides::default()
+                    },
+                })
+                .await;
+            let _ = plain.send(TabCommand::SetDevicePixelRatio { dpr: Some(2.5) }).await;
+            let _ = emulated
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides::default(),
+                })
+                .await;
+            let _ = emulated.send(TabCommand::SetDevicePixelRatio { dpr: None }).await;
+            for (tab, want, what) in [
+                (plain, ["screen", "dark", "hi"], "the plain tab, now dark at 2.5"),
+                (emulated, ["screen", "light", "lo"], "the emulated tab, cleared"),
+            ] {
+                if let Err(e) = rows(tab, want).await {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+            }
+            let mut resizes = 0;
+            loop {
+                match firehose.try_recv() {
+                    Ok(event) if event.kind == "remote.resize" => resizes += 1,
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            if resizes < 2 {
+                eprintln!("the retained pages should have been styled again by resize passes, saw {resizes}");
+                return 1;
+            }
+            println!("new overrides restyled both retained pages ({resizes} resize passes)");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// A page a resident renderer retains, scrolled far down, that printing makes shorter than the
+/// offset: the tab moves the offset onto the page, its history says so, and the next frames
+/// hold the page's tiles there.
+fn engine_remote_scroll_clamp<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(false)
+}
+
+/// The same for a page the renderer let go of first (three more tabs on the site push it past
+/// the retention cap): printing renders it again in full, and that render comes back shorter.
+fn engine_remote_scroll_clamp_lost<F: FontSystem + Default>() -> i32 {
+    remote_scroll_clamp::<F>(true)
+}
+
+fn remote_scroll_clamp<F: FontSystem + Default>(lost: bool) -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::tab::{MediaOverrides, MediaType};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-scroll-clamp needs a rasterizer (feature cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-scroll-clamp needs a Full-tier font system");
+            return 2;
+        }
+        let page = br#"<html><head><style>
+                body { margin: 0 } #block { height: 5000px; background: #36c }
+                @media print { #block { height: 100px } }
+            </style></head><body><div id="block"></div></body></html>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let url = format!("http://127.0.0.1:{port}/");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                })
+                .await;
+            if tab.navigate(url.clone()).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            let tab_id = tab.tab_id;
+            let finished = move |e: &EngineEvent| {
+                matches!(
+                    e,
+                    EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        tab_id: t,
+                        ..
+                    } if *t == tab_id
+                )
+            };
+            if let Err(e) = next_engine_event(&mut events, deadline, "the page to load", finished).await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            // Wait until the frame is at `want` with tiles under the viewport's top, from the
+            // screen layout taller than the 600px viewport when `tall`, else from the print
+            // layout that fits in it, and the tab's history holds the same offset.
+            let shown_at = async |want: i32, tall: bool| -> Result<(), String> {
+                let mut seen = None;
+                loop {
+                    let history = tab.history().current_entry().map(|e| e.scroll);
+                    if let Some(ExternalHandle::TileCache {
+                        scroll_y,
+                        tiles,
+                        page_height,
+                        ..
+                    }) = compositor.frame_for(tab.tab_id)
+                    {
+                        let top = scroll_y;
+                        let covered = tiles
+                            .iter()
+                            .any(|t| t.page_y <= top && top < t.page_y + t.height as f32);
+                        let laid_out = (page_height > 600.0) == tall;
+                        if scroll_y == want as f32 && covered && laid_out && history == Some((0, want)) {
+                            return Ok(());
+                        }
+                        seen = Some((scroll_y, covered, page_height, history));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        let layout = if tall { "the screen" } else { "the print" };
+                        return Err(format!(
+                            "timed out waiting for a frame of {layout} layout at {want} with tiles there; last (scroll_y, tiles there, page_height, history): {seen:?}"
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            if let Err(e) = shown_at(0, true).await {
+                eprintln!("first frame: {e}");
+                return 1;
+            }
+            let _ = tab.set_scroll(0, 3000).await;
+            if let Err(e) = shown_at(3000, true).await {
+                eprintln!("scrolled: {e}");
+                return 1;
+            }
+            println!("scrolled to 3000 on the 5000px page");
+            let mut others = Vec::new();
+            if lost {
+                for _ in 0..3 {
+                    let Ok(other) = zone.tab_builder().create().await else {
+                        eprintln!("could not create a tab");
+                        return 1;
+                    };
+                    let _ = other
+                        .send(TabCommand::SetViewport {
+                            x: 0,
+                            y: 0,
+                            width: 800,
+                            height: 600,
+                        })
+                        .await;
+                    if other.navigate(url.clone()).await.is_err() {
+                        eprintln!("navigate failed");
+                        return 1;
+                    }
+                    let _ = other.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                    let other_id = other.tab_id;
+                    let finished = move |e: &EngineEvent| {
+                        matches!(
+                            e,
+                            EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { .. },
+                                tab_id: t,
+                                ..
+                            } if *t == other_id
+                        )
+                    };
+                    if let Err(e) = next_engine_event(&mut events, deadline, "another tab to load", finished).await {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                    loop {
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!("timed out waiting for another tab's frame");
+                            return 1;
+                        }
+                        match compositor.frame_for(other.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, .. }) if !tiles.is_empty() => break,
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    }
+                    others.push(other);
+                }
+                println!("three more tabs on the site: the first page is let go of");
+            }
+            let mut firehose = gosub_engine::telemetry::subscribe();
+            let _ = tab
+                .send(TabCommand::SetMediaOverrides {
+                    overrides: MediaOverrides {
+                        media_type: Some(MediaType::Print),
+                        ..MediaOverrides::default()
+                    },
+                })
+                .await;
+            if let Err(e) = shown_at(0, false).await {
+                eprintln!("printed: {e}");
+                return 1;
+            }
+            // Which path printed the page: a retained page is laid out again by a resize pass,
+            // one let go of answers that pass with no page and is rendered again in full.
+            let tab_name = tab.tab_id.to_string();
+            let mut path = Vec::new();
+            loop {
+                match firehose.try_recv() {
+                    Ok(event) if event.data["tab"] == tab_name.as_str() => match event.kind.as_str() {
+                        "remote.resize" | "remote.navigate" => path.push(event.kind.clone()),
+                        "remote.resize.ended" => path.push(format!(
+                            "remote.resize.ended {}",
+                            event.data["outcome"].as_str().unwrap_or("")
+                        )),
+                        _ => {}
+                    },
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            let want: &[&str] = if lost {
+                &["remote.resize.ended no_page", "remote.navigate"]
+            } else {
+                &["remote.resize"]
+            };
+            if path != want {
+                eprintln!("printed: the passes for the tab were {path:?}, not {want:?}");
+                return 1;
+            }
+            println!("printed, the 100px page is shown at 0");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0
@@ -5414,13 +6282,13 @@ fn engine_gpu_backend_parses<F: FontSystem + Default>() -> i32 {
 
 /// A restored entry whose load fails, then the shell's error page at its URL, rendered
 /// remotely: the page stands in for the entry, so the entry keeps its own title while the
-/// tab shows the error page's.
+/// tab shows the error page's, and the tab's security state stays the failed load's.
 fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
     println!("font backend: {}", std::any::type_name::<F>());
     #[cfg(target_os = "linux")]
     {
         use gosub_config::settings::Setting;
-        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+        use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityOutcome, TabCommand};
         use gosub_engine::GosubEngine;
         use gosub_interface::font_system::Confinement;
         use gosub_render_pipeline::render::backends::null::NullBackend;
@@ -5510,6 +6378,7 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
                 eprintln!("the restored load did not fail");
                 return 1;
             }
+            let failure = tab.security();
             let titled = wait(&mut events, "Problem loading page");
             let _ = tab
                 .send(TabCommand::LoadHtml {
@@ -5528,6 +6397,11 @@ fn engine_remote_stand_in_title<F: FontSystem + Default>() -> i32 {
             let entry = history.current_entry();
             if history.len() != 1 || entry.map(|e| e.title.as_deref()) != Some(Some("Dead")) {
                 eprintln!("the stand-in changed its entry: {history:?}");
+                return 1;
+            }
+            let security = tab.security();
+            if failure.as_ref().is_none_or(|s| s.outcome == SecurityOutcome::Loaded) || security != failure {
+                eprintln!("the error page took a security state of its own: {failure:?} -> {security:?}");
                 return 1;
             }
             println!("the entry under a remotely rendered stand-in keeps its title");
@@ -5596,9 +6470,14 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let places = Arc::new(gosub_engine::places::MemoryPlaces::default());
             let mut events = engine.subscribe_events();
@@ -5778,9 +6657,14 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             // The firehose says what each render was for.
             let mut firehose = gosub_engine::telemetry::subscribe();
@@ -5913,6 +6797,396 @@ fn engine_renderer_slow_image<F: FontSystem + Default>() -> i32 {
     }
 }
 
+/// A tab's disabled cache holds for what a renderer process loads through the broker: an
+/// image fresh in the cache is asked for again by a tab with its cache disabled.
+fn engine_renderer_cache_disabled<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-renderer-cache-disabled needs a Full-tier font system");
+            return 2;
+        }
+        let Ok((port, seen)) = serve_cacheable() else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let asked = || seen.lock().iter().filter(|p| *p == "/i.png").count();
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async {
+            let mut engine: GosubEngine<TileConfig<F>> = GosubEngine::new(
+                None,
+                Arc::new(NullBackend::new()),
+                Arc::new(DefaultCompositor::default()),
+            );
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process, and their loads pass as well.
+                eprintln!("the renderer process did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut resources = engine.subscribe_resource_events();
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let page = format!("http://127.0.0.1:{port}/img");
+            // Opens `page` in a new tab, its cache disabled or not, then waits for that tab to
+            // have loaded the image, from the server or from the cache, and for it to be asked
+            // for `want` times, or for a while when it should not be asked again.
+            let mut open = async |disabled: bool, want: usize| -> Result<usize, String> {
+                let tab = zone.tab_builder().create().await.map_err(|e| format!("tab: {e:?}"))?;
+                let id = tab.tab_id;
+                for command in [
+                    TabCommand::SetViewport {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600,
+                    },
+                    TabCommand::ResumeDrawing { fps: 30 },
+                    TabCommand::SetCacheDisabled { disabled },
+                ] {
+                    tab.send(command).await.map_err(|e| format!("send: {e:?}"))?;
+                }
+                tab.navigate(page.clone())
+                    .await
+                    .map_err(|e| format!("navigate: {e:?}"))?;
+                let wait = async {
+                    loop {
+                        if let Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) = events.recv().await
+                        {
+                            if tab_id == id {
+                                return;
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                    .await
+                    .map_err(|_| "the page did not load".to_string())?;
+                // the count alone also holds when this tab's renderer never loads the image
+                let image = async {
+                    loop {
+                        match resources.recv().await {
+                            Ok(update) if update.tab_id == id => {
+                                if let ResourceEvent::Finished { url, .. } = &update.event {
+                                    if url.path() == "/i.png" {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), image)
+                    .await
+                    .map_err(|_| "the tab did not load the image".to_string())?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while asked() < want && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                // A renderer asks for an image after the load has finished: room for one that
+                // should not be asked for to show up.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(asked())
+            };
+
+            // A tab apiece: the cache is the zone's, so another tab finds the image in it.
+            let steps = [
+                ("first load", false, 1),
+                ("another tab, from the cache", false, 1),
+                ("a tab with its cache disabled", true, 2),
+            ];
+            for (what, disabled, want) in steps {
+                match open(disabled, want).await {
+                    Ok(n) if n == want => {}
+                    Ok(n) => {
+                        eprintln!(
+                            "{what}: the image was asked for {n} times in all, not {want} (asked: {:?})",
+                            seen.lock()
+                        );
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{what}: {e}");
+                        return 1;
+                    }
+                }
+            }
+
+            engine.close_zone(zone).await;
+            if engine.shutdown().await.is_err() {
+                eprintln!("engine shutdown failed");
+                return 1;
+            }
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
+/// A renderer process loads a page's images again for every document of a tab, as in process:
+/// a reload of the same URL in the same tab asks the broker, so the HTTP cache decides - a fresh
+/// image comes from the cache, also on a hard reload, while a `no-store` image and a tab with its
+/// cache disabled go to the server.
+fn engine_renderer_reload_media<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent, TabCommand};
+        use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-renderer-reload-media needs a Full-tier font system");
+            return 2;
+        }
+        let Ok((port, seen)) = serve_cacheable() else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async {
+            let mut engine: GosubEngine<TileConfig<F>> = GosubEngine::new(
+                None,
+                Arc::new(NullBackend::new()),
+                Arc::new(DefaultCompositor::default()),
+            );
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                eprintln!("the renderer process did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let mut resources = engine.subscribe_resource_events();
+            let services = ZoneServices {
+                storage: Arc::new(StorageService::new(
+                    Arc::new(InMemoryLocalStore::new()),
+                    Arc::new(InMemorySessionStore::new()),
+                )),
+                cookie_store: None,
+                cookie_jar: None,
+                partition_policy: PartitionPolicy::None,
+                places: None,
+            };
+            let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let tab = match zone.tab_builder().create().await {
+                Ok(tab) => tab,
+                Err(e) => {
+                    eprintln!("could not create a tab: {e:?}");
+                    return 1;
+                }
+            };
+            let id = tab.tab_id;
+            for command in [
+                TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                },
+                TabCommand::ResumeDrawing { fps: 30 },
+            ] {
+                if tab.send(command).await.is_err() {
+                    eprintln!("could not set the tab up");
+                    return 1;
+                }
+            }
+            let page = format!("http://127.0.0.1:{port}/img");
+            let no_store = format!("http://127.0.0.1:{port}/nsimg");
+            // Sends `commands`, then waits for the page to load, for its renderer to load `image`
+            // through the broker (from the server or from the cache), and for the server to have
+            // been asked for `image` `want` times, or for a while when it should not be asked.
+            let mut step = async |commands: Vec<TabCommand>, image: &str, want: usize| -> Result<usize, String> {
+                // what is left of the step before is not this one's
+                while events.try_recv().is_ok() {}
+                while resources.try_recv().is_ok() {}
+                for command in commands {
+                    tab.send(command).await.map_err(|e| format!("send: {e:?}"))?;
+                }
+                let wait = async {
+                    loop {
+                        if let Ok(EngineEvent::Navigation {
+                            tab_id,
+                            event: NavigationEvent::Finished { .. },
+                        }) = events.recv().await
+                        {
+                            if tab_id == id {
+                                return;
+                            }
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                    .await
+                    .map_err(|_| "the page did not load".to_string())?;
+                let loaded = async {
+                    loop {
+                        match resources.recv().await {
+                            Ok(update) if update.tab_id == id => {
+                                if let ResourceEvent::Finished { url, .. } = &update.event {
+                                    if url.path() == image {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                std::future::pending::<()>().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), loaded)
+                    .await
+                    .map_err(|_| "the renderer did not ask for the image".to_string())?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while asked(image) < want && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                // room for a request that should not happen to show up
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(asked(image))
+            };
+
+            let navigate = |url: &str| vec![TabCommand::Navigate { url: url.to_string() }];
+            let steps = [
+                ("first load", navigate(&page), "/i.png", 1),
+                ("same URL again, from the cache", navigate(&page), "/i.png", 1),
+                // skips the cache for the page alone (see `TabCommand::SetCacheDisabled`)
+                (
+                    "hard reload, image from the cache",
+                    vec![TabCommand::Reload { ignore_cache: true }],
+                    "/i.png",
+                    1,
+                ),
+                ("an image not to be stored", navigate(&no_store), "/ns.png", 1),
+                ("same URL again, not stored", navigate(&no_store), "/ns.png", 2),
+                (
+                    "cache disabled, same URL",
+                    vec![
+                        TabCommand::SetCacheDisabled { disabled: true },
+                        TabCommand::Navigate { url: page.clone() },
+                    ],
+                    "/i.png",
+                    2,
+                ),
+                (
+                    "cache disabled, reload",
+                    vec![TabCommand::Reload { ignore_cache: false }],
+                    "/i.png",
+                    3,
+                ),
+            ];
+            for (what, commands, image, want) in steps {
+                match step(commands, image, want).await {
+                    Ok(n) if n == want => println!("{what}: {image} asked for {n} times in all"),
+                    Ok(n) => {
+                        eprintln!(
+                            "{what}: {image} was asked for {n} times in all, not {want} (asked: {:?})",
+                            seen.lock()
+                        );
+                        return 1;
+                    }
+                    Err(e) => {
+                        eprintln!("{what}: {e}");
+                        return 1;
+                    }
+                }
+            }
+
+            engine.close_zone(zone).await;
+            if engine.shutdown().await.is_err() {
+                eprintln!("engine shutdown failed");
+                return 1;
+            }
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
 /// A page whose image is larger than one link frame (16 MiB) still renders: the
 /// broker hands the body over as a sealed memfd, the renderer reads it under its
 /// own sandbox, and the renderer lives. It used to fail the send, which ended the
@@ -5968,9 +7242,14 @@ fn engine_renderer_large_image<F: FontSystem + Default>() -> i32 {
                 return 1;
             };
             tokio::spawn(run);
-            if engine.renderer_pool().is_none() && !cfg!(feature = "cairo-tiles") {
-                eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
-                return 2;
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
             }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let mut events = engine.subscribe_events();
@@ -7403,6 +8682,7 @@ fn stream() -> i32 {
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
         | FetchOutcome::IdentityAsked { message: e, .. } => Err(format!("fetch failed: {e}")),
+        FetchOutcome::TooLarge { max } => Err(format!("fetch failed: body over {max} bytes")),
     };
     net.shutdown();
     drop(server);
@@ -7502,6 +8782,79 @@ fn vault() -> i32 {
             return 1;
         }
         println!("attach/visible/partition views correct");
+
+        // The embedder's listing carries the attributes, and a site clear
+        // reaches the vault's jar.
+        let listed_zone = ZoneId::new();
+        vault.open_zone(listed_zone, None);
+        let mut listed_jar = VaultCookieJar::new(Arc::clone(&vault), listed_zone);
+        for site in ["https://www.gone.test/", "http://gone.test/", "https://kept.test/"] {
+            let Ok(site) = url::Url::parse(site) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            listed_jar.store_response_cookies(&site, &set_cookie(&["sid=1; HttpOnly; Path=/; SameSite=Strict"]), None);
+        }
+        let listed = match listed_jar.cookies() {
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("the listing failed: {e}");
+                return 1;
+            }
+        };
+        let attributes_kept = listed
+            .iter()
+            .all(|(_, c)| c.http_only && c.same_site.as_deref() == Some("Strict") && c.path.as_deref() == Some("/"));
+        if listed.len() != 3 || !attributes_kept {
+            eprintln!("the listing should hold three cookies with their attributes, got {listed:?}");
+            return 1;
+        }
+        listed_jar.remove_cookies_for_site("gone.test");
+        let left: Vec<String> = match listed_jar.cookies() {
+            Ok(listed) => listed.into_iter().map(|(origin, _)| origin.to_string()).collect(),
+            Err(e) => {
+                eprintln!("the listing after a site clear failed: {e}");
+                return 1;
+            }
+        };
+        if left != ["https://kept.test/"] {
+            eprintln!("a site clear should leave the other site only, got {left:?}");
+            return 1;
+        }
+        vault.close_zone(listed_zone);
+        println!("listing with attributes and site clear through the vault");
+
+        // A listing the vault refuses (past one frame: the jar's budgets leave
+        // out origins, so long hosts get it there) is an error, not an empty
+        // jar; an empty zone still lists as empty.
+        let empty_zone = ZoneId::new();
+        vault.open_zone(empty_zone, None);
+        let empty = VaultCookieJar::new(Arc::clone(&vault), empty_zone).cookies();
+        vault.close_zone(empty_zone);
+        if !empty.as_ref().is_ok_and(Vec::is_empty) {
+            eprintln!("an empty zone should list as empty, got {empty:?}");
+            return 1;
+        }
+        let refused_zone = ZoneId::new();
+        vault.open_zone(refused_zone, None);
+        let mut refused_jar = VaultCookieJar::new(Arc::clone(&vault), refused_zone);
+        for o in 0..17 {
+            let Ok(site) = url::Url::parse(&format!("https://{o}{}.test/", "a".repeat(1_000_000))) else {
+                eprintln!("bad test url");
+                return 1;
+            };
+            refused_jar.store_response_cookies(&site, &set_cookie(&["c=v"]), None);
+        }
+        let refused = refused_jar.cookies();
+        vault.close_zone(refused_zone);
+        if refused.is_ok() {
+            eprintln!(
+                "a listing past one frame should be an error, got {} cookies",
+                refused.map_or(0, |l| l.len())
+            );
+            return 1;
+        }
+        println!("a refused listing is an error, an empty zone lists as empty");
 
         // The network process's line answers granted tickets only, and from
         // the grant's scope - not from what the line claims.
@@ -7801,8 +9154,13 @@ fn vault() -> i32 {
             .and_then(|jar| jar.read().get_request_cookies(&url, None, SameSiteContext::SameSite))
             .unwrap_or_default();
         vault.shutdown();
+        let after_shutdown = jar.cookies();
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+        if after_shutdown.is_ok() {
+            eprintln!("a listing from a vault that is gone should be an error, got {after_shutdown:?}");
+            return 1;
+        }
         if !(back.contains("durable=1") && back.contains("late=1")) {
             eprintln!("the cookie did not reach the store through the broker, got {back:?}");
             return 1;
@@ -8674,7 +10032,9 @@ fn has_child_named(name: &str) -> bool {
 fn storage() -> i32 {
     #[cfg(target_os = "linux")]
     {
-        use gosub_engine::storage::{LocalStore as _, PartitionKey, ServiceLocalStore};
+        use gosub_engine::storage::{
+            InMemorySessionStore, LocalStore as _, PartitionKey, ServiceLocalStore, StorageService,
+        };
         use gosub_engine::zone::ZoneId;
 
         let dir = std::env::temp_dir().join(format!("gosub-storage-{}", std::process::id()));
@@ -8687,7 +10047,7 @@ fn storage() -> i32 {
         let zone = ZoneId::new();
 
         let run = |expect_remote: bool| -> Result<(), String> {
-            let store = ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?;
+            let store = Arc::new(ServiceLocalStore::new(&dir).map_err(|e| e.to_string())?);
             let a = store
                 .area(zone, &PartitionKey::None, &a_origin)
                 .map_err(|e| e.to_string())?;
@@ -8710,6 +10070,33 @@ fn storage() -> i32 {
                 if a.keys() != vec!["k".to_string()] {
                     return Err(format!("keys after remove: {:?}", a.keys()));
                 }
+                // `b` was handed out and never written: not one of the zone's areas.
+                let areas = store.areas(zone).map_err(|e| e.to_string())?;
+                if areas != vec![(PartitionKey::None, a_origin.clone())] {
+                    return Err(format!("the zone's areas through the service: {areas:?}"));
+                }
+                // A site clear through the service: the site's own area and what a
+                // third party stored under it go, the other site stays.
+                let site_zone = ZoneId::new();
+                let under_a = PartitionKey::TopLevel(a_origin.clone());
+                for (part, origin) in [
+                    (&PartitionKey::None, &a_origin),
+                    (&under_a, &b_origin),
+                    (&PartitionKey::None, &b_origin),
+                ] {
+                    store
+                        .area(site_zone, part, origin)
+                        .and_then(|area| area.set_item("k", "1"))
+                        .map_err(|e| e.to_string())?;
+                }
+                let service = StorageService::new(Arc::clone(&store) as _, Arc::new(InMemorySessionStore::new()));
+                service
+                    .clear_local_site(site_zone, "a.test")
+                    .map_err(|e| e.to_string())?;
+                let left = service.local_areas(site_zone).map_err(|e| e.to_string())?;
+                if left != vec![(PartitionKey::None, b_origin.clone())] {
+                    return Err(format!("a site clear through the service left {left:?}"));
+                }
                 let huge = "v".repeat(gosub_engine::storage::file_store::MAX_VALUE_BYTES + 1);
                 if a.set_item("huge", &huge).is_ok() {
                     return Err("an oversize value must be refused".into());
@@ -8717,14 +10104,33 @@ fn storage() -> i32 {
                 if a.get_item("k").as_deref() != Some("1") {
                     return Err("the service must survive a refused write".into());
                 }
+                // A partition name past its cap takes no first item: a zone's
+                // listing must fit one frame.
+                let long =
+                    PartitionKey::Custom("p".repeat(gosub_engine::storage::file_store::MAX_PARTITION_NAME_BYTES));
+                let refused = store
+                    .area(site_zone, &long, &a_origin)
+                    .and_then(|area| area.set_item("k", "1"));
+                if refused.is_ok() {
+                    return Err("a partition name past its cap must be refused".into());
+                }
+                if service.local_areas(site_zone).map_err(|e| e.to_string())? != left {
+                    return Err("a refused partition must not be listed".into());
+                }
                 println!("set/get/keys/remove/quota through the service ok");
             } else {
                 if a.get_item("k").as_deref() != Some("1") || a.len() != 1 {
                     return Err(format!("state did not persist across a restart: {:?}", a.keys()));
                 }
+                if store.areas(zone).map_err(|e| e.to_string())?.len() != 1 {
+                    return Err("the zone's areas did not persist across a restart".into());
+                }
                 a.clear().map_err(|e| e.to_string())?;
                 if !a.is_empty() {
                     return Err("clear must empty the area".into());
+                }
+                if !store.areas(zone).map_err(|e| e.to_string())?.is_empty() {
+                    return Err("a cleared area must leave the zone's areas".into());
                 }
                 println!("state persisted across a service restart");
             }
@@ -8808,6 +10214,10 @@ fn direct() -> i32 {
             eprintln!("fetch through the network process failed: {e}");
             1
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("fetch through the network process failed: body over {max} bytes");
+            1
+        }
     }
 }
 
@@ -8832,6 +10242,7 @@ fn net_events() -> i32 {
                 NetEvent::Started { .. } => "Started",
                 NetEvent::Redirected { .. } => "Redirected",
                 NetEvent::ResponseHeaders { .. } => "ResponseHeaders",
+                NetEvent::ResponseConnection { .. } => "ResponseConnection",
                 NetEvent::Progress { .. } => "Progress",
                 NetEvent::Finished { .. } => "Finished",
                 NetEvent::Failed { .. } => "Failed",
@@ -8911,7 +10322,13 @@ fn net_events() -> i32 {
     recorder.wait_for_terminal();
     let names = recorder.names();
     println!("buffered: {}", names.join(" "));
-    let order = ["Started", "RequestSent", "ResponseHeaders", "Finished"];
+    let order = [
+        "Started",
+        "RequestSent",
+        "ResponseHeaders",
+        "ResponseConnection",
+        "Finished",
+    ];
     let positions: Vec<Option<usize>> = order.iter().map(|w| position(&names, w)).collect();
     if positions.iter().any(Option::is_none) || positions.windows(2).any(|w| w[0] >= w[1]) {
         eprintln!("expected {} in order, got {}", order.join(" < "), names.join(" "));
@@ -9081,6 +10498,83 @@ fn net_events() -> i32 {
         }
     }
 
+    // 5. Two identical requests at once share one fetch in the child, and the one that
+    // joined names the other by the id the engine gave it, not one the child made up.
+    struct Joins(
+        parking_lot::Mutex<Vec<Option<gosub_sonar::types::RequestId>>>,
+        std::sync::mpsc::Sender<()>,
+    );
+    impl NetObserver for Joins {
+        fn on_event(&self, ev: NetEvent) {
+            if let NetEvent::Accepted { joined, .. } = ev {
+                self.0.lock().push(joined);
+                let _ = self.1.send(());
+            }
+        }
+    }
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("could not bind a slow server");
+        net.shutdown();
+        return 1;
+    };
+    let slow_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let (accepted_tx, accepted) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        // Answer once both requests were taken, so the second finds the first still in
+        // flight; a request that never comes is waited for a few seconds only.
+        if let Ok((mut socket, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            for _ in 0..2 {
+                let _ = accepted.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let ids = [
+        gosub_sonar::types::RequestId::new(),
+        gosub_sonar::types::RequestId::new(),
+    ];
+    let joins = [
+        Arc::new(Joins(Default::default(), accepted_tx.clone())),
+        Arc::new(Joins(Default::default(), accepted_tx)),
+    ];
+    let request = |i: usize| Outbound {
+        req_id: Some(ids[i]),
+        ..Outbound::get(format!("http://127.0.0.1:{slow_port}/same"))
+    };
+    let cancel5 = tokio_util::sync::CancellationToken::new();
+    let (first, second) = runtime.block_on(async {
+        tokio::join!(
+            net.fetch(request(0), &cancel5, Some(joins[0].clone())),
+            net.fetch(request(1), &cancel5, Some(joins[1].clone())),
+        )
+    });
+    // Only a server that answered has ended; one nothing reached is left behind.
+    if !matches!(first.outcome, FetchOutcome::Ok { status: 200, .. })
+        || !matches!(second.outcome, FetchOutcome::Ok { status: 200, .. })
+    {
+        eprintln!(
+            "two identical requests did not both succeed: {:?} {:?}",
+            first.outcome, second.outcome
+        );
+        net.shutdown();
+        return 1;
+    }
+    let _ = slow.join();
+    let seen: Vec<Vec<_>> = joins.iter().map(|j| j.0.lock().clone()).collect();
+    println!("joined: {seen:?}");
+    let named = match (&seen[0][..], &seen[1][..]) {
+        ([None], [Some(leader)]) => *leader == ids[0],
+        ([Some(leader)], [None]) => *leader == ids[1],
+        _ => false,
+    };
+    if !named {
+        eprintln!("expected one request to join the other's fetch and name it ({ids:?}), got {seen:?}");
+        net.shutdown();
+        return 1;
+    }
+
     net.shutdown();
     0
 }
@@ -9138,6 +10632,11 @@ fn oversized() -> i32 {
             net.shutdown();
             return 1;
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("the oversized body failed: over {max} bytes, but nothing set a limit");
+            net.shutdown();
+            return 1;
+        }
         FetchOutcome::Ok { body, .. } => {
             eprintln!("a {}-byte body cannot have crossed a frame here", body.len());
             net.shutdown();
@@ -9178,6 +10677,10 @@ fn oversized() -> i32 {
             eprintln!("the link did not survive the oversized body: {e}");
             1
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("second fetch: body over {max} bytes, but nothing set a limit");
+            1
+        }
         FetchOutcome::Streaming { .. } => {
             eprintln!("second fetch: a buffered request came back streamed");
             1
@@ -9186,7 +10689,8 @@ fn oversized() -> i32 {
 }
 
 /// A server that answers every request with a page fresh for ten minutes and counts the
-/// requests by path; `/big` is 4 KiB.
+/// requests by path; `/big` is 4 KiB, `/img` shows the image `/i.png`, and `/nsimg` the image
+/// `/ns.png`, which is `no-store`.
 fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -9201,18 +10705,27 @@ fn serve_cacheable() -> std::io::Result<(u16, Arc<parking_lot::Mutex<Vec<String>
             let Some(path) = request.split_whitespace().nth(1).map(str::to_string) else {
                 continue;
             };
-            let body = if path == "/big" {
-                "x".repeat(4096)
-            } else {
-                "<html><body>page</body></html>".to_string()
+            let (content_type, body) = match path.as_str() {
+                "/big" => ("text/html", "x".repeat(4096).into_bytes()),
+                "/img" => (
+                    "text/html",
+                    b"<html><body><img src=\"/i.png\" width=\"8\" height=\"8\"></body></html>".to_vec(),
+                ),
+                "/nsimg" => (
+                    "text/html",
+                    b"<html><body><img src=\"/ns.png\" width=\"8\" height=\"8\"></body></html>".to_vec(),
+                ),
+                "/i.png" | "/ns.png" => ("image/png", SAMPLE_PNG.to_vec()),
+                _ => ("text/html", b"<html><body>page</body></html>".to_vec()),
             };
+            let cache_control = if path == "/ns.png" { "no-store" } else { "max-age=600" };
             log.lock().push(path);
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.write_all(&body);
         }
     });
     Ok((port, seen))
@@ -9264,6 +10777,11 @@ fn engine_cache_mode() -> i32 {
             return 1;
         };
         tokio::spawn(run);
+        // Without one the fetches below would be the in-process fetcher's, and pass as well.
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("no network process is running");
+            return 1;
+        }
         let services = ZoneServices {
             storage: Arc::new(StorageService::new(
                 Arc::new(InMemoryLocalStore::new()),
@@ -9285,7 +10803,7 @@ fn engine_cache_mode() -> i32 {
 
         let page = format!("http://127.0.0.1:{port}/page");
         let mut next_token = 0;
-        let mut source = async |url: &str, reload: Option<bool>| -> Result<usize, String> {
+        let mut source = async |url: &str, reload: Option<bool>| -> Result<bytes::Bytes, String> {
             next_token += 1;
             let token = SourceToken(next_token);
             tab.send(TabCommand::FetchSource {
@@ -9299,7 +10817,7 @@ fn engine_cache_mode() -> i32 {
                 loop {
                     if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = events.recv().await {
                         if t == token {
-                            return result.map(|body| body.body.len());
+                            return result.map(|body| body.body);
                         }
                     }
                 }
@@ -9316,19 +10834,43 @@ fn engine_cache_mode() -> i32 {
             ("reload ignoring the cache", Some(true), 3),
         ];
         for (what, reload, want) in steps {
-            if let Err(e) = source(&page, reload).await {
-                eprintln!("{what}: {e}");
-                return 1;
+            match source(&page, reload).await {
+                Err(e) => {
+                    eprintln!("{what}: {e}");
+                    return 1;
+                }
+                Ok(body) if body != b"<html><body>page</body></html>"[..] => {
+                    eprintln!("{what}: the source view came back with {body:?}, not the page");
+                    return 1;
+                }
+                Ok(_) => {}
             }
             if asked("/page") != want {
                 eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
                 return 1;
             }
         }
+        // Refused by the limit, not by a timeout or a send that failed, and only after the
+        // server was asked: the source view reports the error's text.
+        let limit = gosub_sonar::net::types::NetError::BodyTooLarge { max: 1024 }.to_string();
         match source(&format!("http://127.0.0.1:{port}/big"), None).await {
-            Err(_) => {}
-            Ok(len) => {
-                eprintln!("a {len}-byte source over the 1024-byte document limit was read whole");
+            Err(e) if e == limit && asked("/big") == 1 => {}
+            Err(e) if e == limit => {
+                eprintln!(
+                    "the 4 KiB source was refused, but the server was asked {} times, not once",
+                    asked("/big")
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("the 4 KiB source failed with {e:?}, not the document limit's {limit:?}");
+                return 1;
+            }
+            Ok(body) => {
+                eprintln!(
+                    "a {}-byte source over the 1024-byte document limit was read whole",
+                    body.len()
+                );
                 return 1;
             }
         }
@@ -9370,6 +10912,193 @@ fn engine_cache_mode() -> i32 {
         if asked("/page") != cached + 1 {
             eprintln!("a reload was answered from the cache (the server was asked {cached} times, as before it)");
             return 1;
+        }
+
+        engine.close_zone(zone).await;
+        let _ = engine.shutdown().await;
+        0
+    })
+}
+
+/// A tab's disabled cache holds in the network process too: with it set, a page fresh in the
+/// cache is asked for again, by a navigation and by a source view, and a page not in the cache
+/// is stored all the same; cleared, the stored copies answer.
+fn engine_cache_disabled() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{EngineEvent, NavigationEvent, SourceToken, TabCommand};
+    use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
+    use gosub_engine::zone::ZoneServices;
+    use gosub_engine::GosubEngine;
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let Ok((port, seen)) = serve_cacheable() else {
+        eprintln!("could not start the test server");
+        return 1;
+    };
+    let asked = |path: &str| seen.lock().iter().filter(|p| *p == path).count();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not build a runtime: {e}");
+            return 1;
+        }
+    };
+
+    runtime.block_on(async move {
+        let mut engine: GosubEngine = GosubEngine::new(
+            None,
+            Arc::new(NullBackend::new()),
+            Arc::new(DefaultCompositor::default()),
+        );
+        if let Err(e) = engine.settings().set("security.network_process", Setting::Bool(true)) {
+            eprintln!("could not set security.network_process: {e}");
+            return 1;
+        }
+        let mut events = engine.subscribe_events();
+        let Ok(run) = engine.start() else {
+            eprintln!("engine failed to start");
+            return 1;
+        };
+        tokio::spawn(run);
+        let services = ZoneServices {
+            storage: Arc::new(StorageService::new(
+                Arc::new(InMemoryLocalStore::new()),
+                Arc::new(InMemorySessionStore::new()),
+            )),
+            cookie_store: None,
+            cookie_jar: None,
+            partition_policy: PartitionPolicy::None,
+            places: None,
+        };
+        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
+            eprintln!("could not create a zone");
+            return 1;
+        };
+        let Ok(tab) = zone.tab_builder().create().await else {
+            eprintln!("could not create a tab");
+            return 1;
+        };
+        // Without one the requests below would be the in-process fetcher's, and pass as well.
+        if engine.net_process_pid().await.is_none() {
+            eprintln!("no network process is running");
+            return 1;
+        }
+
+        let page = format!("http://127.0.0.1:{port}/page");
+        let cold = format!("http://127.0.0.1:{port}/cold");
+        let mut load = async |url: &str| -> bool {
+            if tab.navigate(url).await.is_err() {
+                return false;
+            }
+            let wait = async {
+                loop {
+                    if let Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    }) = events.recv().await
+                    {
+                        return;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .is_ok()
+        };
+
+        for (what, want) in [("first load", 1), ("second load, from the cache", 1)] {
+            if !load(&page).await {
+                eprintln!("{what}: the page did not load");
+                return 1;
+            }
+            if asked("/page") != want {
+                eprintln!("{what}: the server was asked {} times, not {want}", asked("/page"));
+                return 1;
+            }
+        }
+
+        if tab.send(TabCommand::SetCacheDisabled { disabled: true }).await.is_err() {
+            eprintln!("could not disable the cache");
+            return 1;
+        }
+        if !load(&page).await {
+            eprintln!("the page did not load with the cache disabled");
+            return 1;
+        }
+        if asked("/page") != 2 {
+            eprintln!("with the cache disabled the cache answered the navigation");
+            return 1;
+        }
+
+        let token = SourceToken(1);
+        let mut source_events = engine.subscribe_events();
+        if tab
+            .send(TabCommand::FetchSource {
+                url: page.clone(),
+                token,
+                reload: None,
+            })
+            .await
+            .is_err()
+        {
+            eprintln!("could not ask for the source");
+            return 1;
+        }
+        let wait = async {
+            loop {
+                if let Ok(EngineEvent::SourceFetched { token: t, result, .. }) = source_events.recv().await {
+                    if t == token {
+                        return result.map(|source| source.body.len());
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), wait).await {
+            Err(_) => {
+                eprintln!("the source did not arrive");
+                return 1;
+            }
+            Ok(Err(e)) => {
+                eprintln!("the source view failed: {e:?}");
+                return 1;
+            }
+            Ok(Ok(len)) if len != "<html><body>page</body></html>".len() => {
+                eprintln!("the source view came back with {len} bytes, not the page");
+                return 1;
+            }
+            Ok(Ok(_)) => {}
+        }
+        if asked("/page") != 3 {
+            eprintln!("with the cache disabled the cache answered the source view");
+            return 1;
+        }
+        // Not in the cache before: only a store made with the cache disabled answers it below.
+        if !load(&cold).await || asked("/cold") != 1 {
+            eprintln!("the first load of /cold with the cache disabled failed");
+            return 1;
+        }
+
+        if tab
+            .send(TabCommand::SetCacheDisabled { disabled: false })
+            .await
+            .is_err()
+        {
+            eprintln!("could not enable the cache");
+            return 1;
+        }
+        for (url, path, want) in [(&page, "/page", 3), (&cold, "/cold", 1)] {
+            if !load(url).await {
+                eprintln!("{path} did not load with the cache enabled again");
+                return 1;
+            }
+            if asked(path) != want {
+                eprintln!(
+                    "with the cache enabled again the server was asked for {path} {} times, not {want}",
+                    asked(path)
+                );
+                return 1;
+            }
         }
 
         engine.close_zone(zone).await;
@@ -9488,10 +11217,12 @@ fn engine() -> i32 {
 }
 
 /// A navigation through the network process reaches the embedder's resource
-/// stream like an in-process one: the document request starts, and ends.
+/// stream like an in-process one: the document request starts, says what it
+/// was answered over, and ends. argv[2] `in-process` runs the same navigation
+/// without the network process.
 fn engine_net_events() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent, ResourceEvent};
+    use gosub_engine::events::{ConnectionPeer, EngineEvent, HttpVersion, NavigationEvent, ResourceEvent};
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
@@ -9499,6 +11230,7 @@ fn engine_net_events() -> i32 {
     use gosub_render_pipeline::render::DefaultCompositor;
     use std::collections::HashMap;
 
+    let in_process = std::env::args().nth(2).as_deref() == Some("in-process");
     let Ok((port, server)) = serve_once() else {
         eprintln!("could not start the test server");
         return 1;
@@ -9517,8 +11249,11 @@ fn engine_net_events() -> i32 {
             Arc::new(NullBackend::new()),
             Arc::new(DefaultCompositor::default()),
         );
-        if let Err(e) = engine.settings().set("security.network_process", Setting::Bool(true)) {
-            eprintln!("could not enable the network process: {e}");
+        if let Err(e) = engine
+            .settings()
+            .set("security.network_process", Setting::Bool(!in_process))
+        {
+            eprintln!("could not set the network process: {e}");
             return 1;
         }
         let mut events = engine.subscribe_events();
@@ -9588,11 +11323,23 @@ fn engine_net_events() -> i32 {
         // how it ended.
         let mut started: HashMap<String, String> = HashMap::new();
         let mut ended: HashMap<String, &'static str> = HashMap::new();
+        let mut connections: HashMap<String, Vec<(HttpVersion, ConnectionPeer)>> = HashMap::new();
         loop {
             match tokio::time::timeout(std::time::Duration::from_millis(500), resources.recv()).await {
                 Ok(Ok(update)) => match &update.event {
                     ResourceEvent::Started { request_id, url, .. } => {
                         started.insert(format!("{request_id:?}"), url.clone());
+                    }
+                    ResourceEvent::ResponseConnection {
+                        request_id,
+                        version,
+                        peer,
+                        ..
+                    } => {
+                        connections
+                            .entry(format!("{request_id:?}"))
+                            .or_default()
+                            .push((*version, *peer));
                     }
                     ResourceEvent::Finished { request_id, .. } => {
                         ended.insert(format!("{request_id:?}"), "finished");
@@ -9622,6 +11369,15 @@ fn engine_net_events() -> i32 {
         };
         if ended.get(&document).copied() != Some("finished") {
             eprintln!("the document request did not finish: {:?}", ended.get(&document));
+            return 1;
+        }
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let expected = [(HttpVersion::Http11, ConnectionPeer::Origin(server_addr))];
+        if connections.get(&document).map(Vec::as_slice) != Some(&expected[..]) {
+            eprintln!(
+                "the document request should report one HTTP/1.1 response from {server_addr}, got {:?}",
+                connections.get(&document)
+            );
             return 1;
         }
         if let Some((id, u)) = started.iter().find(|(id, _)| !ended.contains_key(*id)) {
@@ -10748,11 +12504,17 @@ a client certificate asked for and presented"
 /// A tab's security state with the network process fetching: a page over http is cleartext
 /// and loaded, and a failed handshake, on the first hop or on the one a redirect leads to,
 /// names the hop that failed. The failure crosses the link as a string, so it is a plain
-/// `Failed` here, not `TlsFailed`; GOS-219 types it.
+/// `Failed` here, not `TlsFailed`; GOS-219 types it. The shell's page for a failure, loaded
+/// at the failed address, keeps the failure's state. A loopback page's http stylesheet and
+/// image on another host are listed as blocked and upgraded mixed content.
 fn engine_security() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent, SecurityInfo, SecurityOutcome};
+    use gosub_engine::events::{
+        EngineEvent, MixedContentOutcome, NavigationEvent, ResourceEvent, ResourceUpdate, SecurityInfo,
+        SecurityOutcome, TabCommand,
+    };
     use gosub_engine::net::protocols::Transport;
+    use gosub_engine::net::types::ResourceKind;
     use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
     use gosub_engine::zone::ZoneServices;
     use gosub_engine::GosubEngine;
@@ -10797,6 +12559,16 @@ fn engine_security() -> i32 {
             eprintln!("could not start the redirecting server");
             return 1;
         };
+        let body = r#"<!DOCTYPE html><link rel="stylesheet" href="http://mixed.test/a.css"><img src="http://mixed.test/b.png">"#;
+        let Some(mixed) = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+        else {
+            eprintln!("could not start the mixed-content server");
+            return 1;
+        };
 
         let mut engine: GosubEngine = GosubEngine::new(
             None,
@@ -10810,6 +12582,7 @@ fn engine_security() -> i32 {
             }
         }
         let mut events = engine.subscribe_events();
+        let mut resources = engine.subscribe_resource_events();
         let Ok(run) = engine.start() else {
             eprintln!("engine failed to start");
             return 1;
@@ -10867,20 +12640,95 @@ fn engine_security() -> i32 {
             tab.security().ok_or_else(|| format!("no security state after {url}"))
         }
 
+        // The state the tab shows once an error page loaded at `url` finished, and whether a
+        // `SecurityChanged` came before that.
+        async fn security_after_error_page(
+            tab: &gosub_engine::tab::TabHandle,
+            events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+            url: String,
+        ) -> Result<(bool, Option<Arc<SecurityInfo>>), String> {
+            tab.send(TabCommand::LoadHtml {
+                html: "<html><head><title>Problem loading page</title></head><body>offline</body></html>".into(),
+                base_url: url.clone(),
+            })
+            .await
+            .map_err(|e| format!("load html at {url}: {e}"))?;
+            let mut changed = false;
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+                    Ok(Ok(EngineEvent::SecurityChanged { tab_id })) if tab_id == tab.tab_id => changed = true,
+                    Ok(Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. },
+                        ..
+                    })) => break,
+                    Ok(Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Failed { error, .. },
+                        ..
+                    })) => return Err(format!("the error page at {url} failed: {error}")),
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(_)) => return Err("event channel closed".into()),
+                    Err(_) => return Err(format!("timed out waiting for the error page at {url}")),
+                }
+            }
+            Ok((changed, tab.security()))
+        }
+
         let checks = async {
             let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{http}/")).await?;
             if info.transport != Some(Transport::Cleartext) || info.outcome != SecurityOutcome::Loaded {
                 return Err(format!("the http page: {info:?}"));
             }
-            let info = security_after(&tab, &mut events, format!("https://127.0.0.1:{not_tls}/")).await?;
+            let handshake = format!("https://127.0.0.1:{not_tls}/");
+            let info = security_after(&tab, &mut events, handshake.clone()).await?;
             if info.transport != Some(Transport::Encrypted) || info.outcome != SecurityOutcome::Failed {
                 return Err(format!("the failed handshake: {info:?}"));
+            }
+            let (changed, shown) = security_after_error_page(&tab, &mut events, handshake).await?;
+            if changed || shown.as_ref() != Some(&info) {
+                return Err(format!(
+                    "the failed handshake's error page (changed: {changed}): {shown:?}"
+                ));
             }
             let info = security_after(&tab, &mut events, format!("http://127.0.0.1:{redirect}/")).await?;
             if info.url.as_str() != format!("https://127.0.0.1:{not_tls}/landing")
                 || info.outcome != SecurityOutcome::Failed
             {
                 return Err(format!("the failed redirect hop: {info:?}"));
+            }
+            security_after(&tab, &mut events, format!("http://127.0.0.1:{mixed}/")).await?;
+            // Both loads end first: an upgraded image whose host has no https is retried, and
+            // each attempt reports its upgrade again.
+            let mut ended = [false; 2];
+            while ended != [true, true] {
+                match tokio::time::timeout(Duration::from_secs(20), resources.recv()).await {
+                    Ok(Ok(ResourceUpdate {
+                        event: ResourceEvent::Failed { url, .. },
+                        ..
+                    })) => {
+                        ended[0] |= url.contains("mixed.test/a.css");
+                        ended[1] |= url.contains("mixed.test/b.png");
+                    }
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(_)) => return Err("resource channel closed".into()),
+                    Err(_) => return Err(format!("the mixed-content loads never ended: {ended:?}")),
+                }
+            }
+            let findings = tab.security().map(|info| info.mixed_content.clone()).unwrap_or_default();
+            let outcome = |at: &str| {
+                findings
+                    .iter()
+                    .find(|f| f.url.as_str() == at)
+                    .map(|f| (f.kind, f.outcome.clone()))
+            };
+            let stylesheet_blocked =
+                outcome("http://mixed.test/a.css") == Some((ResourceKind::Stylesheet, MixedContentOutcome::Blocked));
+            let image_upgraded = matches!(
+                outcome("http://mixed.test/b.png"),
+                Some((ResourceKind::Image { .. }, MixedContentOutcome::Upgraded { to }))
+                    if to.as_str() == "https://mixed.test/b.png"
+            );
+            if findings.len() != 2 || !stylesheet_blocked || !image_upgraded {
+                return Err(format!("the mixed-content page: {findings:?}"));
             }
             Ok(())
         };

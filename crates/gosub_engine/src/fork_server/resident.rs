@@ -110,7 +110,10 @@ pub fn serve<C: RenderConfiguration>(
             ToRenderer::OpenTab { .. } => {}
             ToRenderer::CloseTab { tab } => {
                 pages.remove(&tab);
-                documents.remove(&tab);
+                // Closed, or moved to another site's renderer: nothing here shows its document again.
+                if let Some(partition) = documents.remove(&tab) {
+                    media_store.drop_partition(partition);
+                }
                 scripts.remove(&tab);
                 recent.retain(|t| t != &tab);
             }
@@ -126,6 +129,7 @@ pub fn serve<C: RenderConfiguration>(
                 tab,
                 html,
                 url,
+                document,
                 viewport_width,
                 viewport_height,
                 dpr,
@@ -137,13 +141,18 @@ pub fn serve<C: RenderConfiguration>(
                 scripts: script_settings,
             } => {
                 let _ = &url;
-                renderer::apply_media_prefs(dpr, media);
                 gosub_sandbox::set_process_title(&comm, &title());
                 // A new page: what earlier pages decoded is dead weight past
                 // the budget, and this process lives as long as the site's tabs.
                 media_store.trim(MEDIA_CACHE_BUDGET);
-                let partition = document_partition(&tab, &url);
-                documents.insert(tab.clone(), partition);
+                let partition = document_partition(&tab, &url, document);
+                // The tab's last document is not shown again: a reload is a new one.
+                if let Some(last) = documents
+                    .insert(tab.clone(), partition)
+                    .filter(|last| *last != partition)
+                {
+                    media_store.drop_partition(last);
+                }
                 media_store.set_partition(partition);
                 let known_tiles: HashSet<u64> = known_tiles.into_iter().collect();
                 // The previous document's host goes first: one script heap per tab.
@@ -250,6 +259,7 @@ pub fn serve<C: RenderConfiguration>(
                 viewport_width,
                 viewport_height,
                 dpr,
+                media,
                 scroll_x,
                 scroll_y,
                 known_tiles,
@@ -263,7 +273,13 @@ pub fn serve<C: RenderConfiguration>(
                 let (pass, hit_regions) = match pages.get_mut(&tab) {
                     Some(page) => {
                         touch(&mut recent, &tab);
-                        let out = page.resize((viewport_width, viewport_height), dpr, (scroll_x, scroll_y), &known);
+                        let out = page.resize(
+                            (viewport_width, viewport_height),
+                            dpr,
+                            media,
+                            (scroll_x, scroll_y),
+                            &known,
+                        );
                         (out.pass, page.hit_regions.clone())
                     }
                     None => (no_page_pass(), Vec::new()),
@@ -375,12 +391,14 @@ pub fn serve<C: RenderConfiguration>(
     }
 }
 
-/// The media store partition for `tab` showing `url`. A media pass renders the same document
-/// again under the same name, so it keeps what the document already loaded.
-fn document_partition(tab: &str, url: &str) -> u64 {
+/// The media store partition for `tab` showing `url` as `document` (see
+/// [`ToRenderer::Navigate`]). A media pass renders the same document again under the same name,
+/// so it keeps what the document already loaded; a reload is another document, and loads its
+/// images again, as in process.
+fn document_partition(tab: &str, url: &str, document: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (tab, url).hash(&mut hasher);
+    (tab, url, document).hash(&mut hasher);
     hasher.finish()
 }
 

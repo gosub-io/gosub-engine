@@ -85,7 +85,7 @@ impl<C: RenderConfiguration> DriveInput for DocumentState<C> {
 struct StubRasterizer;
 
 impl Rasterable for StubRasterizer {
-    fn rasterize(&self, tile: &Tile, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
+    fn rasterize(&self, tile: &Tile, _scale: f64, store: &mut TextureStore, _media: &MediaStore) -> Option<TextureId> {
         let (w, h) = (tile.rect.width as usize, tile.rect.height as usize);
         Some(store.add(w, h, vec![0u8; w * h * 4], PixelFormat::PreMulArgb32))
     }

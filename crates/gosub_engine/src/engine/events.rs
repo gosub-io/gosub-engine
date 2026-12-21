@@ -9,7 +9,9 @@
 use crate::cookies::Cookie;
 use crate::engine::errors::LoadError;
 use crate::engine::types::{NavigationId, RequestId};
-use crate::net::detail::{AuthChallenge, AuthTarget, CacheOutcome, RequestChange, UpgradeReason};
+use crate::net::detail::{
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+};
 use crate::net::req_ref_tracker::RequestReference;
 #[cfg(feature = "unstable-api")]
 use crate::net::types::Priority;
@@ -196,6 +198,10 @@ pub(crate) enum IoCommand {
         tab_id: TabId,
         nav_id: crate::engine::types::NavigationId,
     },
+    /// The tab's requests from here on skip the HTTP cache, or use it again (see
+    /// [`TabCommand::SetCacheDisabled`]). Through the same queue as its fetches, so a request
+    /// sent after the command is held to it.
+    SetCacheDisabled { tab_id: TabId, disabled: bool },
     /// Ask IO to shut down a specific zone; replies when fully stopped.
     ShutdownZone {
         zone_id: ZoneId,
@@ -251,6 +257,9 @@ pub enum TabCommand {
     },
     /// Load caller-supplied HTML directly into the tab, bypassing the network.
     /// `base_url` becomes the document URL and is used to resolve relative subresources.
+    /// HTML at the URL of the failed navigation the tab shows (the `url` of its
+    /// `NavigationEvent::Failed`) is taken as the shell's error page: the tab's security state
+    /// stays that failure's, and no `SecurityChanged` is sent for it.
     LoadHtml {
         html: String,
         base_url: String,
@@ -258,6 +267,21 @@ pub enum TabCommand {
     /// Reload current URL (with or without cache)
     Reload {
         ignore_cache: bool,
+    },
+    /// The developer tools' "Disable cache": while set, every request the tab makes skips the
+    /// HTTP cache, as [`Self::Reload`] with `ignore_cache` does for the page alone. Nothing is
+    /// read from the cache and nothing is revalidated; responses are still stored, as in other
+    /// browsers. Holds across navigations until cleared or the tab closes. Off for a new tab.
+    SetCacheDisabled {
+        disabled: bool,
+    },
+    /// The developer tools' media emulation: what the tab's `@media` queries, `light-dark()`
+    /// and engine-drawn controls answer to, field by field instead of the user's settings. It
+    /// replaces the overrides sent before; `MediaOverrides::default()` clears them. The page
+    /// is styled again at once, in process or in its renderer process. Holds across
+    /// navigations until cleared or the tab closes. None for a new tab.
+    SetMediaOverrides {
+        overrides: crate::tab::MediaOverrides,
     },
     /// Cancel the current navigation
     CancelNavigation,
@@ -375,12 +399,26 @@ pub enum TabCommand {
         width: u32,
         height: u32,
     },
-    /// Target pixels per screen CSS px: the embedder's display scale (egui's pixels per point).
-    /// A tab that composites GPU tiles makes its frame the screen's size at this scale, so the
-    /// embedder can show it pixel for pixel whatever the page's zoom. Until it is set, the device
-    /// pixel ratio stands in for it.
+    /// Device pixels per screen CSS px the tab is shown at: the display scale times the page zoom
+    /// (at 150% on a 1x screen, 1.5). The tab rasterizes its tiles at this scale, so the
+    /// embedder draws them pixel for pixel, and the page sees it as its device pixel ratio
+    /// unless [`TabCommand::SetDevicePixelRatio`] says otherwise. A page laid out wider than the
+    /// screen ([`EngineEvent::PageScaleChanged`]) is drawn at this times the scale that fits it.
+    /// What tiles are drawn at is held to 0.25..4; past that the embedder scales them. A tab
+    /// that composites GPU tiles makes its frame the screen's size at this scale. Until it is
+    /// set, the device pixel ratio stands in for it.
     SetDisplayScale {
         scale: f32,
+    },
+    /// The developer tools' device pixel ratio emulation: the ratio the page sees instead of
+    /// the tab's scale ([`TabCommand::SetDisplayScale`]), in `resolution` media queries,
+    /// `srcset` and `<picture>` source choice and the `hairline` border width. Only what the
+    /// page sees: tiles are still drawn at the tab's scale. `None` goes back to the tab's
+    /// scale; so does a ratio that is not finite or not
+    /// above 0. The page is styled again at once, in process or in its renderer process. Holds
+    /// across navigations until cleared or the tab closes. None for a new tab.
+    SetDevicePixelRatio {
+        dpr: Option<f32>,
     },
     /// Zoom the page by `factor` about the screen point (`focus_x`, `focus_y`), screen CSS px:
     /// one step of a pinch, the factor being how much the fingers' distance changed since the
@@ -604,6 +642,23 @@ pub struct ResourceUpdate {
     pub event: ResourceEvent,
 }
 
+/// A line a script in a tab's page wrote to its console.
+///
+/// Delivered on its own stream, not the main event bus - see
+/// [`subscribe_console_events`](crate::GosubEngine::subscribe_console_events).
+#[derive(Debug, Clone)]
+pub struct ConsoleMessage {
+    /// The tab whose page wrote the line.
+    pub tab_id: TabId,
+    /// Which `console` method wrote it.
+    pub level: gosub_interface::script::ConsoleLevel,
+    /// The arguments, stringified and joined with spaces.
+    pub text: String,
+    /// The URL of the script that wrote the line: the document's for an inline script and for
+    /// [`TabCommand::ExecuteScript`].
+    pub origin: String,
+}
+
 /// Events triggered by load resources for a main document. Note that resources can trigger other
 /// resources. @TODO: how do we see this?
 ///
@@ -630,6 +685,23 @@ pub enum ResourceEvent {
         url: String,
         kind: ResourceKind,
         initiator: Initiator,
+    },
+    /// The request shares a fetch another request for the same resource already started, and
+    /// sends nothing of its own. Comes right after its `Started`. Of the fetch it gets
+    /// `Progress`, `SecurityUpgraded`, the end, and a refusal or TLS failure as its `Failed`;
+    /// everything else the fetch reports (`RequestSent`, `Headers`, `Cache`, connection
+    /// timings, redirects) goes to the request that started it.
+    Joined {
+        /// Request this belongs to
+        request_id: RequestId,
+        /// What initiated it
+        reference: RequestReference,
+        /// The request that started the fetch, whose row has its `RequestSent` and `Headers`.
+        /// It may be another tab's: identical requests from tabs can share a fetch. `None`
+        /// when that is no engine request still in flight: one that has already ended
+        /// (cancelled while the fetch went on), or a background revalidation, which only ever
+        /// joins another one.
+        leader: Option<RequestId>,
     },
     /// Resource responded by a redirection to another resource (will trigger a new "Started")
     Redirected {
@@ -738,6 +810,27 @@ pub enum ResourceEvent {
         content_length: Option<u64>,
         content_type: Option<String>,
         headers: Vec<(String, String)>,
+    },
+    /// The HTTP connection a response came over: right after each `Headers` of an `http(s)`
+    /// response, so a redirect chain reports each leg. None for a cache hit, for `file:`,
+    /// `data:` and the schemes the engine fetches itself (gopher, finger, gemini), nor on
+    /// `wasm32`.
+    ///
+    /// Whether the connection was new or reused is not a field: a new one normally reports
+    /// `Connected` before this response's `Headers`, but a CORS preflight's connection is
+    /// reported there too, and a connect that finished can still lose the request to a pooled
+    /// connection that became free.
+    ResponseConnection {
+        /// Request this belongs to
+        request_id: RequestId,
+        /// What initiated it
+        reference: RequestReference,
+        /// URL the response came from
+        url: String,
+        /// HTTP version the response was read with
+        version: HttpVersion,
+        /// The host, the proxy, or unknown
+        peer: ConnectionPeer,
     },
     /// What the HTTP cache did with a hop. A [`CacheOutcome::Hit`] means no request went out:
     /// no `RequestSent` or `Headers` follow it for that hop.
@@ -1192,13 +1285,6 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: Url,
         message: String,
-    },
-    /// A script in the tab's page wrote to its console. `origin` is the URL of the document.
-    ConsoleMessage {
-        tab_id: TabId,
-        level: gosub_interface::script::ConsoleLevel,
-        text: String,
-        origin: String,
     },
     /// A [`TabCommand::ExecuteScript`] that did not run to its end: it threw, did not
     /// compile, was terminated, or there was nothing to run it. `line` and `column` are

@@ -20,26 +20,6 @@ pub const RENDERER_DATA_LIMIT: u64 = 1024 * 1024 * 1024;
 /// rasterizes sequentially, so this is the fork-bomb bound, not a budget.
 pub const RENDERER_MAX_TASKS: u32 = 256;
 
-/// The user's media preferences as last set by [`set_media_prefs`]. The
-/// in-process pipeline treats them as process-wide (one colour scheme per
-/// engine, like the device-pixel ratio); every render request carries them to
-/// the renderer, which has no settings of its own to read.
-static MEDIA_PREFS: parking_lot::Mutex<MediaPrefs> = parking_lot::Mutex::new(MediaPrefs {
-    prefers_dark: false,
-    prefers_reduced_motion: false,
-});
-
-/// Record the preferences a render request should carry; the tab sets them
-/// from its settings before each remote render.
-pub fn set_media_prefs(prefs: MediaPrefs) {
-    *MEDIA_PREFS.lock() = prefs;
-}
-
-/// What the next render request carries - see [`set_media_prefs`].
-pub fn media_prefs() -> MediaPrefs {
-    *MEDIA_PREFS.lock()
-}
-
 /// Remove the scratch directory a child claimed (`claim_scratch_dir`), once it
 /// has exited. The child cannot: its lockdown has no `unlinkat`.
 pub(crate) fn remove_scratch_dir(role: &str, pid: u32) {
@@ -102,6 +82,17 @@ pub trait RenderResources {
     fn load_deferred(&self, url: &url::Url, kind: ResourceKind) -> Result<LoadedResource, LoadError> {
         self.load(url, kind)
     }
+    /// The media preferences of the tab the render is for, which the request
+    /// carries to the renderer. The default is a light screen with no
+    /// preferences, as a fresh engine has.
+    fn media_prefs(&self) -> MediaPrefs {
+        MediaPrefs::default()
+    }
+    /// Device px per CSS px the tab the render is for is drawn at. The
+    /// default is the process-wide one.
+    fn raster_scale(&self) -> f64 {
+        gosub_render_pipeline::render::default_raster_scale()
+    }
 }
 
 impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources for T {
@@ -114,6 +105,11 @@ impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources fo
 pub struct TabResources {
     pub loader: std::sync::Arc<dyn crate::net::resource_loader::ResourceLoader>,
     pub media: std::sync::Arc<RemoteMediaCache>,
+    /// The tab's media environment, taken on the tab's thread when the
+    /// resources were.
+    pub prefs: MediaPrefs,
+    /// The scale the tab is drawn at, taken with `prefs`.
+    pub raster_scale: f64,
 }
 
 impl RenderResources for TabResources {
@@ -124,6 +120,14 @@ impl RenderResources for TabResources {
     fn load_deferred(&self, url: &url::Url, kind: ResourceKind) -> Result<LoadedResource, LoadError> {
         self.media
             .lookup_or_fetch(url, kind, std::sync::Arc::clone(&self.loader))
+    }
+
+    fn media_prefs(&self) -> MediaPrefs {
+        self.prefs
+    }
+
+    fn raster_scale(&self) -> f64 {
+        self.raster_scale
     }
 }
 
@@ -1210,8 +1214,8 @@ impl ForkServer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
-            media: media_prefs(),
+            dpr: loader.raster_scale(),
+            media: loader.media_prefs(),
             known_tiles: known_tiles.hashes(),
             hovered_node,
         };
@@ -1282,6 +1286,7 @@ impl ForkServer {
             pid,
             pidfd: Some(pidfd),
             dead: Default::default(),
+            outbox: Default::default(),
         })
     }
 
@@ -1383,6 +1388,25 @@ pub struct ResidentRenderer {
     /// Shared and atomic so the pool can read it without taking the lock a
     /// failing exchange may be holding.
     dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the pool could not tell the renderer while it was busy.
+    outbox: Outbox,
+}
+
+/// `OpenTab`s and `CloseTab`s for a resident renderer that is mid-exchange
+/// for another tab. Filled without the renderer's lock, and sent in order
+/// ahead of the renderer's next request, whoever makes it: a tab that left
+/// and came back must not have its old close arrive after its new page.
+#[derive(Clone, Default)]
+pub struct Outbox(std::sync::Arc<parking_lot::Mutex<Vec<ToRenderer>>>);
+
+impl Outbox {
+    pub fn open_tab(&self, tab: &str) {
+        self.0.lock().push(ToRenderer::OpenTab { tab: tab.to_string() });
+    }
+
+    pub fn close_tab(&self, tab: &str) {
+        self.0.lock().push(ToRenderer::CloseTab { tab: tab.to_string() });
+    }
 }
 
 impl std::fmt::Debug for ResidentRenderer {
@@ -1404,6 +1428,7 @@ impl ResidentRenderer {
             pid: 0,
             pidfd: None,
             dead: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            outbox: Default::default(),
         }
     }
 
@@ -1424,6 +1449,20 @@ impl ResidentRenderer {
         std::sync::Arc::clone(&self.dead)
     }
 
+    /// A handle to the outbox, usable without this renderer's lock.
+    pub fn outbox(&self) -> Outbox {
+        self.outbox.clone()
+    }
+
+    /// Send what the outbox holds now, without a request of its own.
+    pub fn send_queued(&mut self) -> anyhow::Result<()> {
+        let queued = std::mem::take(&mut *self.outbox.0.lock());
+        for msg in &queued {
+            self.send_now(msg)?;
+        }
+        Ok(())
+    }
+
     /// Dead to the broker is dead: whatever the process is doing - wedged,
     /// spinning, hostile - it ends now, through the pidfd, so a renderer the
     /// broker gave up on never keeps a core or its memory. Idempotent.
@@ -1436,6 +1475,11 @@ impl ResidentRenderer {
     }
 
     fn send(&mut self, msg: &ToRenderer) -> anyhow::Result<()> {
+        self.send_queued()?;
+        self.send_now(msg)
+    }
+
+    fn send_now(&mut self, msg: &ToRenderer) -> anyhow::Result<()> {
         if self.is_dead() {
             anyhow::bail!("renderer process is gone");
         }
@@ -1458,7 +1502,9 @@ impl ResidentRenderer {
     /// and have the renderer retain the page for later [`Self::scroll`]s.
     /// Any failure marks the renderer dead: the exchange strictly alternates,
     /// so a broken one leaves the link in no state a later request could
-    /// rely on.
+    /// rely on. Calls for one `url` are the same document of the tab, which
+    /// keeps the images it decoded until the tab shows another;
+    /// [`Self::navigate_with`] can start a new one at the same `url`.
     #[allow(clippy::too_many_arguments)] // one wire message, spelled out
     pub fn navigate(
         &mut self,
@@ -1475,6 +1521,7 @@ impl ResidentRenderer {
             html,
             url,
             tab,
+            0,
             viewport,
             (scroll_x, scroll_y),
             loader,
@@ -1484,14 +1531,16 @@ impl ResidentRenderer {
         )
     }
 
-    /// [`Self::navigate`] for a tab with JavaScript on: the renderer runs the document's
-    /// scripts within `scripts`, and what they report comes back with the page.
+    /// [`Self::navigate`] for `document` of the tab (see [`ToRenderer::Navigate::document`]).
+    /// With JavaScript on, the renderer runs the document's scripts within `scripts`, and what
+    /// they report comes back with the page.
     #[allow(clippy::too_many_arguments)] // one wire message, spelled out
     pub fn navigate_with(
         &mut self,
         html: &str,
         url: &str,
         tab: &str,
+        document: u64,
         viewport: (f64, f64),
         (scroll_x, scroll_y): (f64, f64),
         loader: &dyn RenderResources,
@@ -1504,10 +1553,11 @@ impl ResidentRenderer {
             tab: tab.to_string(),
             html: html.to_string(),
             url: url.to_string(),
+            document,
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
-            media: media_prefs(),
+            dpr: loader.raster_scale(),
+            media: loader.media_prefs(),
             scroll_x,
             scroll_y,
             known_tiles: known_tiles.hashes(),
@@ -1583,7 +1633,8 @@ impl ResidentRenderer {
         self.exchange(loader, known_tiles)
     }
 
-    /// The viewport of `tab`'s retained page changed size: the page laid out
+    /// The viewport of `tab`'s retained page changed size, or the tab's media
+    /// did (`loader`'s [`RenderResources::media_prefs`]): the page laid out
     /// again, its window shipped by hash against what the broker holds.
     pub fn resize(
         &mut self,
@@ -1597,7 +1648,8 @@ impl ResidentRenderer {
             tab: tab.to_string(),
             viewport_width: viewport.0,
             viewport_height: viewport.1,
-            dpr: gosub_render_pipeline::render::DEVICE_PIXEL_RATIO.load(std::sync::atomic::Ordering::Relaxed),
+            dpr: loader.raster_scale(),
+            media: loader.media_prefs(),
             scroll_x,
             scroll_y,
             known_tiles: known_tiles.hashes(),
@@ -1851,6 +1903,58 @@ mod tests {
         assert!(renderer.is_dead());
         drop(renderer);
         far.join().expect("the far end");
+    }
+
+    /// The scale the tab is drawn at goes to the renderer with every page it lays out: a
+    /// navigation and a resize each carry it, fractional too.
+    #[test]
+    fn a_renderer_is_told_the_tabs_scale() {
+        struct Scaled;
+        impl RenderResources for Scaled {
+            fn load(&self, _: &url::Url, _: ResourceKind) -> Result<LoadedResource, LoadError> {
+                Err(LoadError::Pending)
+            }
+            fn raster_scale(&self) -> f64 {
+                1.5
+            }
+        }
+        let (ours, theirs) = gosub_ipc::channel::Channel::pair().expect("link pair");
+        let mut renderer = ResidentRenderer::around_link_for_test(Endpoint::from_channel(ours).expect("endpoint"));
+        let far = std::thread::spawn(move || {
+            let mut link = Endpoint::from_channel(theirs).expect("endpoint");
+            let mut sent = Vec::new();
+            for _ in 0..2 {
+                let Ok(message) = link.recv::<ToRenderer>() else {
+                    break;
+                };
+                sent.push(match message {
+                    ToRenderer::Navigate { dpr, .. } | ToRenderer::Resize { dpr, .. } => Some(dpr),
+                    _ => None,
+                });
+                if link.send(&rendered()).is_err() {
+                    break;
+                }
+            }
+            sent
+        });
+        let memory = TileMemory::default();
+        renderer
+            .navigate(
+                "<p>x</p>",
+                "https://site.test/",
+                "tab",
+                (800.0, 600.0),
+                (0.0, 0.0),
+                &Scaled,
+                &memory,
+                None,
+            )
+            .expect("navigated");
+        renderer
+            .resize("tab", (400.0, 300.0), (0.0, 0.0), &Scaled, &memory)
+            .expect("resized");
+        drop(renderer);
+        assert_eq!(far.join().expect("the far end"), [Some(1.5), Some(1.5)]);
     }
 
     /// A script the link cannot carry is refused before it is sent.

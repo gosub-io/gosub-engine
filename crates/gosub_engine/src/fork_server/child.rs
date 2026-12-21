@@ -426,7 +426,7 @@ fn fork_and_render<C: RenderConfiguration>(
     tab: &str,
     viewport_width: f64,
     viewport_height: f64,
-    dpr: u32,
+    dpr: f64,
     media: crate::fork_server::protocol::MediaPrefs,
     known_tiles: &std::collections::HashSet<u64>,
     hovered_node: Option<u64>,
@@ -464,7 +464,6 @@ fn fork_and_render<C: RenderConfiguration>(
                 gosub_sandbox::exit_now(1);
             };
             let shared: Arc<Mutex<dyn FontSystem>> = Arc::new(Mutex::new(owned));
-            renderer::apply_media_prefs(dpr, media);
             let (summary, tiles, hit_regions) = renderer::render_page::<C>(
                 renderer::PageRequest {
                     html,

@@ -239,7 +239,7 @@ mod test {
 
         em.on_event(NetEvent::Accepted {
             url: url(),
-            joined: false,
+            joined: None,
         });
         std::thread::sleep(Duration::from_millis(20));
         em.on_event(NetEvent::Started { url: url() });

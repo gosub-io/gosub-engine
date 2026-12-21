@@ -146,6 +146,7 @@ impl ZoomTiles {
                 let painter = painter.get_or_insert_with(|| {
                     Painter::new(Arc::clone(&tile_list.layer_list), rasterizer.font_system())
                         .with_shape_cache(Arc::clone(&tile_list.shape_cache))
+                        .with_scale(self.scale)
                 });
                 let pixels = match self.rasterize(key, layer, tile_list, painter, paint_state, rasterizer, media_store)
                 {
@@ -261,7 +262,7 @@ impl ZoomTiles {
         };
         let mut store = TextureStore::new();
         let pixels = rasterizer
-            .rasterize_at(&tile, self.scale, &mut store, media_store)
+            .rasterize(&tile, self.scale, &mut store, media_store)
             .and_then(|id| store.get(id).map(|t| t.pixels.clone()));
         pixels.map_or(Cell::Failed, Cell::Drawn)
     }
@@ -296,17 +297,17 @@ pub(crate) fn page_layers(tile_list: &TileList) -> Vec<PageLayer> {
 }
 
 /// The tiles to composite for `view`: a layer `zoom` covers on screen comes from it, any other
-/// from the page's own `tiles` (rasterized at `dpr`, in layer order). Without zoom tiles, the
+/// from the page's own `tiles` (cut at `tile_size`, in layer order). Without zoom tiles, the
 /// page's tiles as they are.
 pub(crate) fn place_tiles(
     tiles: &[BakedTile],
-    dpr: f64,
+    tile_size: f64,
     layers: &[PageLayer],
     zoom: Option<&ZoomTiles>,
     view: &CompositeView,
 ) -> Vec<PlacedGpuTile> {
     let Some(zoom) = zoom else {
-        return collect_placed_gpu_tiles(tiles, dpr);
+        return collect_placed_gpu_tiles(tiles, tile_size);
     };
     // The page's tiles are in layer order already; pick a layer at a time from them.
     let mut by_layer: HashMap<u64, Vec<&BakedTile>> = HashMap::new();
@@ -319,7 +320,7 @@ pub(crate) fn place_tiles(
         if zoom.covers(layer.id, rect) {
             placed.extend(zoom.placed(layer, rect));
         } else if let Some(tiles) = by_layer.get(&layer.id.as_u64()) {
-            placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), dpr));
+            placed.extend(collect_placed_gpu_tiles(tiles.iter().copied(), tile_size));
         }
     }
     placed

@@ -50,12 +50,12 @@ pub enum ToForkServer {
         tab: String,
         viewport_width: f64,
         viewport_height: f64,
-        /// The broker's device-pixel ratio. Tile pixels are physical; the
-        /// renderer is another process, so the host's global does not reach it.
-        dpr: u32,
-        /// The user's preferences the page's `@media` queries and
-        /// `light-dark()` answer to - process-wide state in the broker, so
-        /// they travel the same way as `dpr`.
+        /// Device px per CSS px the tab is drawn at, page zoom included. Tile
+        /// pixels are device pixels; the renderer is another process, so the
+        /// tab's scale has to be sent.
+        dpr: f64,
+        /// The tab's media preferences the page's `@media` queries and
+        /// `light-dark()` answer to: the renderer has no settings to read.
         media: MediaPrefs,
         /// Content hashes of tiles the broker still holds from a previous
         /// render of this tab. A tile whose hash is in here is neither
@@ -117,12 +117,17 @@ pub enum ToRenderer {
         tab: String,
         html: String,
         url: String,
+        /// Which of the tab's documents this is. A new value is a new document, which loads its
+        /// images afresh; the same value renders the same document again and keeps what it
+        /// already decoded.
+        document: u64,
         viewport_width: f64,
         viewport_height: f64,
         /// See [`ToForkServer::RenderPage::dpr`]; a retained page keeps it
         /// until the next navigate.
-        dpr: u32,
-        /// See [`ToForkServer::RenderPage::media`]; kept the same way.
+        dpr: f64,
+        /// See [`ToForkServer::RenderPage::media`]; kept until the next
+        /// navigate or a [`ToRenderer::Resize`] that brings others.
         media: MediaPrefs,
         /// Where the viewport is: only the raster window around it is
         /// rasterized and shipped (see [`ToRenderer::Scroll`]).
@@ -180,7 +185,10 @@ pub enum ToRenderer {
         tab: String,
         viewport_width: f64,
         viewport_height: f64,
-        dpr: u32,
+        dpr: f64,
+        /// See [`ToForkServer::RenderPage::media`]. A change lays the page out
+        /// in full: the tab's media overrides changed.
+        media: MediaPrefs,
         scroll_x: f64,
         scroll_y: f64,
         known_tiles: Vec<u64>,
@@ -641,13 +649,47 @@ pub const MAX_HIT_TEXT: usize = 2048;
 /// well inside the transport's frame cap instead of killing the renderer.
 pub const MAX_HIT_TEXT_TOTAL: usize = 4 * 1024 * 1024;
 
-/// The user preferences a render answers `@media` queries with, as the
-/// broker holds them (`renderer.prefers_color_scheme`,
-/// `renderer.prefers_reduced_motion`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The media environment a render answers `@media` queries and `light-dark()`
+/// with, apart from what the render knows itself (viewport, DPR, scripting):
+/// the user's settings with the tab's media overrides over them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaPrefs {
-    pub prefers_dark: bool,
-    pub prefers_reduced_motion: bool,
+    pub media_type: gosub_css3::media_query::MediaType,
+    pub color_scheme: gosub_css3::media_query::ColorScheme,
+    pub reduced_motion: gosub_css3::media_query::ReducedMotion,
+    pub contrast: gosub_css3::media_query::Contrast,
+    pub forced_colors: gosub_css3::media_query::ForcedColors,
+    /// The device pixel ratio the page sees, finite and above 0: the tab's override, else its
+    /// display scale. Tiles are drawn at the render's own `dpr`, which a page fitted to the
+    /// screen or a scale past the raster range makes another number. `None` sees `dpr`.
+    pub device_pixel_ratio: Option<f32>,
+}
+
+impl MediaPrefs {
+    /// The part of `env` a render request carries, its device pixel ratio included: the ratio
+    /// the page sees, which is not the scale its tiles are drawn at.
+    pub fn of(env: &gosub_css3::media_query::MediaEnvironment) -> Self {
+        Self {
+            media_type: env.media_type,
+            color_scheme: env.color_scheme,
+            reduced_motion: env.reduced_motion,
+            contrast: env.contrast,
+            forced_colors: env.forced_colors,
+            device_pixel_ratio: Some(env.device_pixel_ratio),
+        }
+    }
+
+    /// Set these on `env`, keeping the rest.
+    pub fn apply_to(self, env: &mut gosub_css3::media_query::MediaEnvironment) {
+        env.media_type = self.media_type;
+        env.color_scheme = self.color_scheme;
+        env.reduced_motion = self.reduced_motion;
+        env.contrast = self.contrast;
+        env.forced_colors = self.forced_colors;
+        if let Some(dpr) = self.device_pixel_ratio {
+            env.device_pixel_ratio = dpr;
+        }
+    }
 }
 
 /// Everything about one rasterized tile except its pixels, which follow as a

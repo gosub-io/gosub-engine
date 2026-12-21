@@ -40,13 +40,23 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     /// a scroll from its [`Frame`].
     pub(super) scroll_x: f64,
     pub(super) scroll_y: f64,
+    /// A relayout made the page shorter than the scroll offset reached, and the offset was
+    /// pulled back onto it: the tab half is to take it ([`Self::take_scroll_clamped`]).
+    pub(super) scroll_clamped: bool,
     /// True when the scroll moved far enough that the raster window must be extended.
     /// Cheaper than a content rebuild: extending re-uses the cached layout.
     pub(super) raster_dirty: bool,
 
-    /// Device-pixel ratio the cached tiles were rasterized at, or `None` before the first
-    /// render. See [`BrowsingContext::invalidate_raster_if_dpr_changed`].
-    pub(super) cache_dpr: Option<u32>,
+    /// Device px per screen CSS px the tab is shown at, or `None` before the tab first set one;
+    /// see [`BrowsingContext::set_display_scale`].
+    pub(super) display_scale: Option<f64>,
+
+    /// What this document's media environment answers instead of the user's settings; see
+    /// [`BrowsingContext::set_media_overrides`].
+    pub(super) media_overrides: crate::tab::MediaOverrides,
+    /// The device pixel ratio the page sees instead of the host's; see
+    /// [`BrowsingContext::set_device_pixel_ratio`].
+    pub(super) dpr_override: Option<f32>,
 
     /// Counts the passes that laid the page out anew, so tiles painted from an older layout can
     /// tell they are out of date. A repaint drops only the zoom tiles under its damage, and a
@@ -158,7 +168,7 @@ impl Frame {
         let FrameContent::Tiles { tiles, placing, .. } = &self.content else {
             return Vec::new();
         };
-        zoom_tiles::place_tiles(tiles, placing.dpr, &placing.layers, placing.zoom.as_ref(), view)
+        zoom_tiles::place_tiles(tiles, placing.tile_size, &placing.layers, placing.zoom.as_ref(), view)
     }
 }
 
@@ -215,8 +225,10 @@ pub(super) enum FrameContent {
 /// What the tab half places a frame's tiles from for a view ([`Frame::placed_gpu_tiles`]), as
 /// the document half places its own ([`DocumentState::placed_gpu_tiles`]).
 pub(super) struct TilePlacing {
-    /// The device pixel ratio the tiles were rasterized at.
-    pub dpr: f64,
+    /// Device px per CSS px the tiles were drawn at.
+    pub scale: f64,
+    /// The side of a tile, CSS px, as the tiles were cut.
+    pub tile_size: f64,
     /// The page's layers, back to front; empty without a tile list.
     pub layers: Vec<zoom_tiles::PageLayer>,
     /// The page content the tiles show ([`DocumentState::content_generation`]).
@@ -239,7 +251,9 @@ pub(super) struct DocumentSetup {
     pub device_viewport: Viewport,
     pub scroll: (f64, f64),
     pub scroll_scale: f64,
-    pub cache_dpr: Option<u32>,
+    pub display_scale: Option<f64>,
+    pub media_overrides: crate::tab::MediaOverrides,
+    pub dpr_override: Option<f32>,
     pub scene_epoch: u64,
     pub timing_scope: Option<gosub_shared::timing::ScopeId>,
     /// The tab's name on the telemetry firehose.
@@ -269,8 +283,11 @@ impl<C: RenderConfiguration> DocumentState<C> {
             timing_scope: setup.timing_scope,
             scroll_x: setup.scroll.0,
             scroll_y: setup.scroll.1,
+            scroll_clamped: false,
             raster_dirty: false,
-            cache_dpr: setup.cache_dpr,
+            display_scale: setup.display_scale,
+            media_overrides: setup.media_overrides,
+            dpr_override: setup.dpr_override,
             content_generation: 0,
             scroll_scale: setup.scroll_scale,
             zoom_tiles: None,
@@ -454,7 +471,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// [`Self::poll_deferred_fonts`] once a landing was taken: the tab half takes it while this
     /// half is on its thread.
     pub fn register_landed_fonts(&mut self) -> bool {
-        gosub_css3::media_query::set_media_environment(self.media_environment());
+        install_media_environment(self.media_environment());
         self.register_deferred_fonts()
     }
 
@@ -485,26 +502,38 @@ impl<C: RenderConfiguration> DocumentState<C> {
             .map(|doc| crate::engine::diagnostics::gather::<C>(doc))
     }
 
-    /// Drop cached raster output when the device-pixel ratio has moved since it was produced.
-    ///
-    /// Tile pixel data is sized in *physical* pixels, so a DPR change makes every cached tile
-    /// the wrong size for the frame about to be composited. Unlike a viewport change there is
-    /// no command to hang this off: the host writes `DEVICE_PIXEL_RATIO` directly (page zoom
-    /// does exactly that), so the engine only learns about it when a backend reports the new
-    /// value. Without this the cached tiles are handed out stamped with the *new* DPR while
-    /// still holding pixels rasterized at the old one, and the host scales them by a
-    /// correction they do not match - leaving part of the viewport unpainted.
-    ///
-    /// Must run before the scroll fast path, which returns cached tiles without consulting the
-    /// viewport at all.
-    pub fn invalidate_raster_if_dpr_changed(&mut self, dpr: u32) {
-        if self.cache_dpr == Some(dpr) {
+    /// See [`BrowsingContext::set_display_scale`]; `scale` is checked there.
+    pub fn set_display_scale(&mut self, scale: f64) {
+        if self.display_scale == Some(scale) {
             return;
         }
-        let first_render = self.cache_dpr.is_none();
-        self.cache_dpr = Some(dpr);
-        if first_render {
-            // Nothing cached yet; recording the value is enough.
+        // Until now the page was drawn at the default, which may be this scale already.
+        let drawn_at = self.raster_scale();
+        let seen = self.media_environment().device_pixel_ratio;
+        self.display_scale = Some(scale);
+        self.drop_tiles_drawn_at_another_scale(drawn_at);
+        if self.media_environment().device_pixel_ratio != seen {
+            self.restyle_for_media();
+        }
+    }
+
+    /// Device px per screen CSS px the tab is shown at ([`Self::set_display_scale`]).
+    pub(super) fn display_scale(&self) -> f64 {
+        self.display_scale
+            .unwrap_or_else(gosub_render_pipeline::render::default_raster_scale)
+    }
+
+    /// Device px per layout CSS px the page's tiles are drawn at; see
+    /// [`BrowsingContext::raster_scale`].
+    pub(super) fn raster_scale(&self) -> f64 {
+        gosub_render_pipeline::render::raster_scale(self.display_scale() * self.page_scale.scale)
+    }
+
+    /// Drop the tiles and the scene when they were `drawn_at` another raster scale than the one
+    /// there is now: tile pixel data is sized in device pixels. See
+    /// [`BrowsingContext::set_display_scale`].
+    fn drop_tiles_drawn_at_another_scale(&mut self, drawn_at: f64) {
+        if self.raster_scale() == drawn_at {
             return;
         }
         self.pipeline_cache = None;
@@ -540,6 +569,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let screen_moved = (self.device_viewport.width, self.device_viewport.height) != (screen.width, screen.height);
         self.device_viewport.width = screen.width;
         self.device_viewport.height = screen.height;
+        let drawn_at = self.raster_scale();
         self.page_scale = self.resolve_page_scale();
         let mut layout = screen;
         layout.width = self.page_scale.layout_width;
@@ -559,6 +589,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.scene_cache = None;
             self.tile_budget.reset();
             self.raster_dirty = false;
+        }
+        // A layout viewport of the same size can be shown at another scale (a screen of the same
+        // shape at another size), and the tiles kept above are then drawn at the wrong one. A new
+        // size was laid out again at the new scale already.
+        if layout_kept {
+            self.drop_tiles_drawn_at_another_scale(drawn_at);
         }
     }
 
@@ -591,7 +627,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // in device-pixel steps. Compared as rendered positions, not as a distance: a move of
         // less than a device pixel can still cross a rounding boundary. Zoomed in, a device
         // pixel is a smaller part of a CSS one.
-        let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1)).max(self.scroll_scale);
+        let dpr = self.raster_scale().max(self.scroll_scale);
         let device = |v: f64| (v * dpr).round();
         if device(self.scroll_x) == device(x) && device(self.scroll_y) == device(y) {
             return;
@@ -603,6 +639,23 @@ impl<C: RenderConfiguration> DocumentState<C> {
         if self.tile_budget.needs_rerender(self.page_view(), self.page_size()) {
             self.raster_dirty = true;
         }
+    }
+
+    /// Pull the scroll offset back onto a page laid out `page_height` tall, as `set_scroll`
+    /// would have clamped it: a relayout can make the page shorter than the offset, and the
+    /// window rastered there then holds nothing. An offset that still fits is kept.
+    fn clamp_scroll_to(&mut self, page_height: f64) {
+        let max_y = (page_height - self.viewport.height as f64).max(0.0);
+        if self.scroll_y > max_y {
+            self.scroll_y = max_y;
+            self.scroll_clamped = true;
+        }
+    }
+
+    /// Where a relayout since the last call pulled the scroll offset, if one did: see
+    /// `clamp_scroll_to`.
+    pub(super) fn take_scroll_clamped(&mut self) -> Option<(f64, f64)> {
+        std::mem::take(&mut self.scroll_clamped).then(|| self.scroll_xy())
     }
 
     /// The viewport in page space, at the current scroll position.
@@ -620,7 +673,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     }
 
     /// How many device pixels a CSS pixel of the page is drawn over, when that is more than the
-    /// device pixel ratio: a zoomed-in page shows a scroll the DPR would round away.
+    /// raster scale: a zoomed-in page shows a scroll the raster scale would round away.
     pub fn set_scroll_scale(&mut self, scale: f64) {
         self.scroll_scale = if scale.is_finite() { scale } else { 1.0 };
     }
@@ -641,7 +694,44 @@ impl<C: RenderConfiguration> DocumentState<C> {
     pub(crate) fn media_environment(&self) -> MediaEnvironment {
         // the document's own flag, not the tab's setting now: it is what the parser went by
         let scripting = self.document.as_ref().is_some_and(|doc| doc.scripting_enabled());
-        media_environment(&self.config_store, &self.viewport, &self.device_viewport, scripting)
+        media_environment(
+            &self.config_store,
+            &self.viewport,
+            &self.device_viewport,
+            scripting,
+            self.media_overrides,
+            self.dpr_override,
+            self.display_scale(),
+        )
+    }
+
+    /// See [`BrowsingContext::set_media_overrides`].
+    pub fn set_media_overrides(&mut self, overrides: crate::tab::MediaOverrides) {
+        if self.media_overrides == overrides {
+            return;
+        }
+        self.media_overrides = overrides;
+        self.restyle_for_media();
+    }
+
+    /// See [`BrowsingContext::set_device_pixel_ratio`]; `dpr` is checked there.
+    pub fn set_device_pixel_ratio(&mut self, dpr: Option<f32>) {
+        if self.dpr_override == dpr {
+            return;
+        }
+        self.dpr_override = dpr;
+        self.restyle_for_media();
+    }
+
+    /// Style the page again under its media environment, which just changed.
+    fn restyle_for_media(&mut self) {
+        // A restyle whatever the fingerprint says: it does not see `light-dark()`.
+        self.damage.escalate(DamageLevel::Style);
+        self.note_invalidate("media");
+        self.pipeline_cache = None;
+        self.scene_cache = None;
+        self.tile_budget.reset();
+        self.raster_dirty = false;
     }
 
     /// Force a full rebuild on the next frame. Embedders use this when something outside the
@@ -684,7 +774,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// before it computes anything.
     fn style_environment_fingerprint(&self) -> Option<u64> {
         let doc = self.document.as_ref()?;
-        gosub_css3::media_query::set_media_environment(self.media_environment());
+        install_media_environment(self.media_environment());
         <C::CssSystem as CssSystem>::style_environment_fingerprint(doc.stylesheets())
     }
 
@@ -781,7 +871,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // Install the environment that `@media` conditions and viewport-relative CSS units
         // (vw/vh/vmin/vmax, incl. inside clamp()) resolve against. Must precede parse(), which
         // computes styles for display:none filtering.
-        gosub_css3::media_query::set_media_environment(media_env);
+        install_media_environment(media_env);
         // Before anything is measured: a web font whose condition now holds is set in from here.
         let _ = self.register_deferred_fonts();
         self.invalidate_damaged_styles();
@@ -874,6 +964,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
             .unwrap_or_default();
 
         if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+            // Before the window is chosen: it is rastered around the offset.
+            self.clamp_scroll_to(page_height);
             self.pipeline_cache = Some(pipeline_build_cache(
                 layer_list,
                 page_height,
@@ -884,6 +976,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 prev_tile_cache,
                 self.media_store.clone(),
                 self.config_store.get_uint("renderer.tile.size") as f64,
+                self.raster_scale(),
             ));
         }
         self.note_rastered_window();
@@ -931,6 +1024,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             tile_pixel_cache,
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
+            self.raster_scale(),
         ));
         let tiled_after = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
         if let (Some(zoom), Some(before), Some(after)) = (self.zoom_tiles.as_mut(), tiled_before, tiled_after) {
@@ -963,10 +1057,11 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let Some(cache) = self.pipeline_cache.as_mut() else {
             return;
         };
+        let scale = cache.scale;
         let budget = self.config_store.get_uint("renderer.tile.cache_budget_bytes");
         let report = self
             .tile_budget
-            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget);
+            .enforce(&mut cache.tiles, &mut cache.tile_pixel_cache, view, budget, scale);
         if report.evicted_tiles > 0 {
             // The compositor tile list must not keep evicted pixels alive; rebuild it.
             cache.cached_tiles = Arc::new(cpu_cached_tiles(&cache.tiles));
@@ -984,6 +1079,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6 over the whole page.
     fn refresh_pipeline_cache(&mut self) {
         self.sync_interaction();
+        // The tiers that paint without styling (a repaint, a window extension) still draw
+        // engine controls in the tab's colour scheme, which they read off this thread.
+        install_media_environment(self.media_environment());
         let level = self.damage.level();
         if level.needs_geometry() {
             self.rebuild_full_pipeline();
@@ -1031,7 +1129,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.media_store.clone(),
             self.config_store.get_uint("renderer.tile.size") as f64,
             self.repaint_band(),
-            f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+            self.raster_scale(),
         ));
         self.enforce_tile_budget(false);
     }
@@ -1086,12 +1184,14 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // own cache first for the same reason.
         self.scene_cache = None;
         if let Some((layer_list, page_height)) = self.build_layer_list(media_env) {
+            self.clamp_scroll_to(page_height);
             self.scene_cache = Some(pipeline_build_scene(
                 layer_list,
                 page_height,
                 &self.viewport,
                 self.rasterizer.as_deref(),
                 self.media_store.clone(),
+                self.raster_scale(),
             ));
         }
         self.damage = Damage::none();
@@ -1099,7 +1199,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
-    /// Whether anything this half rendered is still there: a change of screen or DPR drops it.
+    /// Whether anything this half rendered is still there: a change of screen or raster scale drops it.
     pub(super) fn has_render(&self) -> bool {
         self.scene_cache.is_some() || self.pipeline_cache.is_some()
     }
@@ -1153,7 +1253,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
                     tiles: cache.tiles.clone(),
                     cached_tiles: Arc::clone(&cache.cached_tiles),
                     placing: TilePlacing {
-                        dpr: f64::from(self.cache_dpr.unwrap_or(1).max(1)),
+                        scale: cache.scale,
+                        tile_size: tile_size(cache, &self.config_store),
                         layers: cache
                             .tile_list
                             .as_ref()
@@ -1245,11 +1346,17 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return Vec::new();
         };
-        let dpr = f64::from(self.cache_dpr.unwrap_or(1).max(1));
+        let tile_size = tile_size(cache, &self.config_store);
         let Some((zoom, tile_list)) = self.current_zoom_tiles().zip(cache.tile_list.as_ref()) else {
-            return collect_placed_gpu_tiles(&cache.tiles, dpr);
+            return collect_placed_gpu_tiles(&cache.tiles, tile_size);
         };
-        zoom_tiles::place_tiles(&cache.tiles, dpr, &zoom_tiles::page_layers(tile_list), Some(zoom), view)
+        zoom_tiles::place_tiles(
+            &cache.tiles,
+            tile_size,
+            &zoom_tiles::page_layers(tile_list),
+            Some(zoom),
+            view,
+        )
     }
 
     /// The zoom tiles, when they were painted from the page content there is now.
@@ -1270,7 +1377,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// `ahead`: at a scale that holds, fill what would be kept around the view as well (see
     /// `ZoomTiles::fill`), for a tab half that composites before the answer comes.
     pub fn update_zoom_tiles(&mut self, view: &CompositeView, settled: bool, ahead: bool) -> bool {
-        let base = f64::from(self.cache_dpr.unwrap_or(1).max(1));
+        let base = self.raster_scale();
         let generation = self.content_generation;
         let tile_list = self.pipeline_cache.as_ref().and_then(|c| c.tile_list.as_ref());
         let (Some(tile_list), Some(rasterizer)) = (tile_list, self.rasterizer.as_deref()) else {
@@ -1304,6 +1411,8 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 zoom_tiles::ZoomTiles::new(view.scale, generation)
             }
         };
+        // Engine controls are drawn in the tab's colour scheme, read off this thread.
+        install_media_environment(self.media_environment());
         changed |= zoom.fill(view, ahead && current, tile_list, rasterizer, &media_store, &state);
         self.zoom_tiles = Some(zoom);
         changed
@@ -1349,7 +1458,12 @@ impl<C: RenderConfiguration> DocumentState<C> {
             Some(regions) if std::sync::Weak::ptr_eq(&regions.of, &Arc::downgrade(layer_list)) => {
                 regions.restyle(layer_list, &restyled);
             }
-            _ => *cached = Some(regions::RegionsOf::new(layer_list, doc)),
+            _ => {
+                // The `<img>` candidate is chosen against the thread's environment, which another
+                // tab on this thread may have installed since this one styled.
+                install_media_environment(self.media_environment());
+                *cached = Some(regions::RegionsOf::new(layer_list, doc));
+            }
         }
         cached.as_ref().map(regions::RegionsOf::regions)
     }
@@ -1641,4 +1755,13 @@ impl<C: RenderConfiguration> input::EventHost for DocumentState<C> {
             height: bb.height,
         })
     }
+}
+
+/// The side `cache`'s tiles were cut at, not the setting: that can change before they are drawn
+/// again.
+fn tile_size(cache: &PipelineCache, config: &Config) -> f64 {
+    cache.tile_list.as_ref().map_or_else(
+        || config.get_uint("renderer.tile.size") as f64,
+        |list| list.default_tile_dimension.width,
+    )
 }

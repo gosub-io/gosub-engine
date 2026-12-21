@@ -8,7 +8,7 @@
 //! only `RENDER_ATTACHMENT` (not `COPY_DST`) - and a render pass gives premultiplied-alpha blending
 //! for free.
 
-use gosub_render_pipeline::render::backend::{anchored_tile_pos, CompositeView, TileAnchor};
+use gosub_render_pipeline::render::backend::{CompositeView, TileAnchor};
 use vello::wgpu;
 
 /// A placed, GPU-resident tile to composite: a texture view plus its page-space rectangle.
@@ -190,8 +190,9 @@ impl BlitPipeline {
             cache: None,
         });
 
-        // Linear, for a pinch zoom draws tiles larger or smaller than they were rasterized. At 1:1
-        // every target pixel samples a texel centre, so linear filtering changes nothing there.
+        // Linear, for a pinch zoom draws tiles larger or smaller than they were rasterized. A tile
+        // drawn at the view's scale is placed at its texture's size (`CompositeView::tile_rect`),
+        // so every target pixel samples a texel centre and linear filtering changes nothing.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("gpu-tiles-blit-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -220,8 +221,8 @@ impl GpuTileCompositor {
     ///
     /// Positions and sizes are CSS pixels, and each texture is drawn over its tile's size whatever
     /// scale it was rasterized at. Each tile's edges land on whole target pixels, rounded the way
-    /// the CPU compositor rounds, so unzoomed both backends put a tile in the same place for the
-    /// same scroll.
+    /// the CPU compositor rounds, so both backends put a tile in the same place for the same
+    /// scroll, and a tile drawn at the view's scale is drawn 1:1.
     #[allow(clippy::too_many_arguments)]
     pub fn composite(
         &mut self,
@@ -266,16 +267,15 @@ impl GpuTileCompositor {
             // Transient per-tile uniform buffers + bind groups, kept alive until the pass ends.
             let mut keep_alive: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::with_capacity(tiles.len());
             for tile in tiles {
-                // Shared helper keeps fixed/sticky placement in lock-step with the CPU compositor.
-                let (ex, ey) = anchored_tile_pos(
-                    tile.page_x as f64,
-                    tile.page_y as f64,
-                    view.scroll.0,
-                    view.scroll.1,
-                    tile.anchor,
-                );
+                // Placed as the CPU compositor places it, fixed and sticky tiles included.
                 let uniform = BlitUniform {
-                    dst: view.target_rect(ex, ey, tile.width as f64, tile.height as f64),
+                    dst: view.tile_rect(
+                        f64::from(tile.page_x),
+                        f64::from(tile.page_y),
+                        f64::from(tile.width),
+                        f64::from(tile.height),
+                        tile.anchor,
+                    ),
                     viewport: [target_w as f32, target_h as f32],
                     opacity: tile.opacity,
                 };
@@ -345,6 +345,136 @@ pub(crate) mod tests {
     use vello::kurbo::{Affine, Rect};
     use vello::peniko::{Color, Fill};
     use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
+
+    /// Two page tiles rasterized by the Vello rasterizer at 1.1 and composited at 1.1, with a
+    /// black bar over page x 250..262 (device px 275..288.2): it runs through the tile edge at
+    /// device px 282 with no light column, the tiles neither overlapping nor leaving a gap.
+    /// Skips if no wgpu adapter is available.
+    #[test]
+    fn tiles_at_a_fractional_scale_meet_without_a_seam() {
+        use gosub_render_pipeline::common::geo::{Coordinate, Rect as GeoRect};
+        use gosub_render_pipeline::common::media::MediaStore;
+        use gosub_render_pipeline::common::TextureStore;
+        use gosub_render_pipeline::layering::layer::LayerId;
+        use gosub_render_pipeline::layouter::LayoutElementId;
+        use gosub_render_pipeline::painter::commands::brush::Brush;
+        use gosub_render_pipeline::painter::commands::color::Color as PaintColor;
+        use gosub_render_pipeline::painter::commands::rectangle::Rectangle;
+        use gosub_render_pipeline::painter::commands::PaintCommand;
+        use gosub_render_pipeline::rasterizer::Rasterable;
+        use gosub_render_pipeline::tiler::{Tile, TileId, TileState, TiledLayoutElement};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: None,
+            power_preference: wgpu::PowerPreference::default(),
+            force_fallback_adapter: false,
+        })) else {
+            eprintln!("no wgpu adapter - skipping tiles_at_a_fractional_scale_meet_without_a_seam");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
+        let renderer = Renderer::new(
+            &device,
+            RendererOptions {
+                antialiasing_support: AaSupport::area_only(),
+                ..Default::default()
+            },
+        )
+        .expect("renderer");
+        let resources = std::sync::Arc::new(crate::backend::WgpuResources {
+            device: std::sync::Arc::new(device),
+            queue: std::sync::Arc::new(queue),
+            renderer: Mutex::new(renderer),
+            tile_textures: Mutex::new(std::collections::HashMap::new()),
+            next_tile_id: std::sync::atomic::AtomicU64::new(1),
+        });
+        let rasterizer = crate::rasterizer::VelloRasterizer::new(std::sync::Arc::clone(&resources));
+
+        let scale = 1.1;
+        let mut store = TextureStore::new();
+        let ids: Vec<u64> = [0.0, 256.0]
+            .into_iter()
+            .map(|x| {
+                let rect = GeoRect::new(x, 0.0, 256.0, 256.0);
+                let tile = Tile {
+                    id: TileId::new(0),
+                    layer_id: LayerId::new(1),
+                    elements: vec![TiledLayoutElement {
+                        id: LayoutElementId::new(1),
+                        rect,
+                        position: Coordinate::new(0.0, 0.0),
+                        paint_commands: vec![PaintCommand::Rectangle(
+                            Rectangle::new(GeoRect::new(250.0, 0.0, 12.0, 256.0))
+                                .with_background(Brush::solid(PaintColor::BLACK)),
+                        )],
+                    }],
+                    texture_id: None,
+                    state: TileState::Dirty,
+                    rect,
+                    bgcolor: None,
+                };
+                let id = rasterizer
+                    .rasterize(&tile, scale, &mut store, &MediaStore::new())
+                    .expect("rasterized");
+                let texture = store.get(id).expect("stored");
+                texture.gpu_id().expect("a gpu tile")
+            })
+            .collect();
+        let views: Vec<wgpu::TextureView> = ids
+            .iter()
+            .map(|&id| resources.tile_view(id).expect("resident"))
+            .collect();
+        let tiles: Vec<PlacedTileTex<'_>> = views
+            .iter()
+            .zip([0.0, 256.0])
+            .map(|(view, page_x)| PlacedTileTex {
+                view,
+                page_x,
+                page_y: 0.0,
+                width: 256.0,
+                height: 256.0,
+                opacity: 1.0,
+                anchor: TileAnchor::Scroll,
+            })
+            .collect();
+
+        let (tw, th) = (563u32, 282u32);
+        let target = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("seam-target"),
+            size: wgpu::Extent3d {
+                width: tw,
+                height: th,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let mut compositor = GpuTileCompositor::default();
+        compositor.composite(
+            &resources.device,
+            &resources.queue,
+            &target_view,
+            wgpu::TextureFormat::Rgba8Unorm,
+            tw,
+            th,
+            &CompositeView::unzoomed((512, 256), (0.0, 0.0), scale),
+            &tiles,
+        );
+        let pixels = read_back(&resources.device, &resources.queue, &target, tw, th);
+        let red = |x: u32| pixels[((100 * tw + x) * 4) as usize];
+        assert!(red(274) > 200, "left of the bar: {}", red(274));
+        for x in 275..288 {
+            assert!(red(x) < 40, "device column {x} of the bar shows light: {}", red(x));
+        }
+        assert!(red(289) > 200, "right of the bar: {}", red(289));
+    }
 
     /// Composites two solid-color tiles side by side and reads back to check placement.
     /// Skips if no wgpu adapter is available.

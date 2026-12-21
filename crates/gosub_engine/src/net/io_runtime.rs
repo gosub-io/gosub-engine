@@ -3,6 +3,7 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
+#[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
 use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::req_ref_tracker::{RequestRefTracker, RequestReference, REF_REGISTRY};
@@ -14,6 +15,7 @@ use crate::util::spawn_named;
 use crate::zone::ZoneId;
 use crate::EngineError;
 use dashmap::DashMap;
+use gosub_sonar::CacheMode;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -477,6 +479,7 @@ fn dispatch_to_net_process(
             from: linked.and_then(|(_, from)| from).map(String::from),
             cache_mode,
             max_bytes,
+            req_id: Some(req_id),
         };
         // A process that died is respawned before the request goes out;
         // blocking, so off the runtime's workers.
@@ -548,22 +551,6 @@ fn dispatch_to_net_process(
 type CookieScope = crate::net::process::protocol::CookieScope;
 #[cfg(not(feature = "process-isolation"))]
 type CookieScope = std::convert::Infallible;
-
-#[cfg(not(feature = "process-isolation"))]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_to_net_process(
-    _net: std::convert::Infallible,
-    _req: FetchRequest,
-    _reach: AddressSpace,
-    _grant: Option<Grant>,
-    _pins: Option<Arc<RequestPins>>,
-    _client_identity: Option<ClientIdentity>,
-    _linked: Option<(String, Option<url::Url>)>,
-    _cancel: tokio_util::sync::CancellationToken,
-    _reply_tx: oneshot::Sender<FetchResult>,
-    _observer: Option<Arc<dyn crate::net::emitter::NetObserver + Send + Sync>>,
-) {
-}
 
 /// The scope a request carries instead of a cookie header: only when the
 /// network process has its own line to the vault *and* this tab's jar is a
@@ -640,7 +627,7 @@ async fn grant_scope(identity: Option<&TabIdentity>, scope: CookieScope) -> Opti
     Some(Grant { vault, scope })
 }
 
-#[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+#[cfg(all(feature = "process-isolation", not(target_os = "linux")))]
 async fn grant_scope(_identity: Option<&TabIdentity>, _scope: CookieScope) -> Option<Grant> {
     None
 }
@@ -831,6 +818,17 @@ fn apply_orb(document: &url::Url, result: FetchResult) -> FetchResult {
     }
 }
 
+/// The cache mode for a request of a tab whose cache is disabled: Fetch's "reload", which
+/// reads nothing from the cache and revalidates nothing but stores the response, as the
+/// developer tools of Chrome (`LOAD_BYPASS_CACHE`) and Firefox do. A request that already
+/// leaves no trace in the cache (`no-store`) keeps that.
+fn bypassing_cache(mode: CacheMode) -> CacheMode {
+    match mode {
+        CacheMode::NoStore => CacheMode::NoStore,
+        _ => CacheMode::Reload,
+    }
+}
+
 /// Submit a fetch on behalf of `tab_id`.
 pub(crate) async fn submit_to_io(
     zone_id: ZoneId,
@@ -953,6 +951,11 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 router.tab_identities().note_document(tab, reference, document.clone());
                             }
                             let identity = tab_id.and_then(|id| router.tab_identities().get(id));
+                            // Set here, before the request goes to a fetcher of this process
+                            // or crosses to the network process, so both hold it.
+                            if identity.as_ref().is_some_and(|id| id.cache_disabled) {
+                                req.cache_mode = bypassing_cache(req.cache_mode);
+                            }
                             // With a vault the network process talks to directly, the
                             // request carries whose cookies it wants and the network
                             // process asks for them per hop. In process, the fetcher asks
@@ -1001,7 +1004,8 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 let document = policy_document(&req, identity.as_ref());
                                 // The vault must hold the grant before the network process
                                 // can ask under it; a refused grant means no cookies at all.
-                                let grant = match cookie_scope {
+                                let grant: Option<Grant> = match cookie_scope {
+                                    #[cfg(feature = "process-isolation")]
                                     Some(scope) => grant_scope(identity.as_ref(), scope).await,
                                     None => None,
                                 };
@@ -1100,6 +1104,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                 };
 
                                 match (net, fetchers) {
+                                    #[cfg(feature = "process-isolation")]
                                     (Some(net), _) => dispatch_to_net_process(
                                         net,
                                         req,
@@ -1110,10 +1115,7 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                                         linked,
                                         handle.cancel.clone(),
                                         reply_tx,
-                                        #[cfg(feature = "process-isolation")]
                                         observer,
-                                        #[cfg(not(feature = "process-isolation"))]
-                                        None,
                                     ),
                                     (None, Some(fetchers)) => match protocol {
                                         Some((protocol, observer)) => {
@@ -1160,6 +1162,9 @@ pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
                         }
                         Some(IoCommand::CommitDocument { tab_id, nav_id }) => {
                             router.tab_identities().commit_navigation(tab_id, nav_id);
+                        }
+                        Some(IoCommand::SetCacheDisabled { tab_id, disabled }) => {
+                            router.tab_identities().set_cache_disabled(tab_id, disabled);
                         }
                         #[cfg(feature = "process-isolation")]
                         Some(IoCommand::NetPid { reply_tx }) => {
@@ -1208,6 +1213,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
+
+    /// A tab with its cache disabled never reads the cache, whatever its request asked for,
+    /// and a request that may not touch the cache at all keeps that.
+    #[test]
+    fn a_disabled_cache_is_never_read() {
+        for mode in [
+            CacheMode::Default,
+            CacheMode::NoCache,
+            CacheMode::Reload,
+            CacheMode::ForceCache,
+            CacheMode::OnlyIfCached,
+        ] {
+            assert_eq!(bypassing_cache(mode), CacheMode::Reload, "{mode:?}");
+        }
+        assert_eq!(bypassing_cache(CacheMode::NoStore), CacheMode::NoStore);
+    }
 
     /// A cross-site `POST` navigation's vault grant holds the cross-site navigation context,
     /// not the `POST`'s: the vault narrows each hop by its own method, so the `GET` a `303`

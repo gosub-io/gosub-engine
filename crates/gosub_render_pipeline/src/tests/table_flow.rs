@@ -217,12 +217,9 @@ fn definite_heights_of_every_kind_hold_when_a_table_grows() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `height` does not apply to an inline box (CSS 2 §10.6.1), so it does not stop the growth. The
-/// values are not the right ones: the first pass sizes this inline box by its `height` all the
-/// same, so the box and its parent are 58px where both should hold the 144px table. They pin
-/// that flow shifts leave the box to the first pass (10px if they took the `height`), until the
-/// first pass stops sizing an inline box by its `height`. `font-size: 0` keeps the parent's line
-/// box out of it, which depends on the font.
+/// `height` does not apply to an inline box (CSS 2 §10.6.1), so it does not stop the growth: the
+/// box and its parent hold the 144px table. `font-size: 0` keeps the parent's line box out of
+/// it, which depends on the font.
 #[test]
 fn inline_box_with_a_height_does_not_keep_it() {
     let (layers, [d, c, after]) = lay_out(
@@ -239,8 +236,68 @@ fn inline_box_with_a_height_does_not_keep_it() {
         border_box(&layers, c),
         border_box(&layers, after),
     );
-    assert_eq!((d.height, c.height), (58.0, 58.0), "inline {d:?} parent {c:?}");
+    assert_eq!((d.height, c.height), (144.0, 144.0), "inline {d:?} parent {c:?}");
     assert_eq!(after.y, c.y + c.height, "after {after:?} parent {c:?}");
+}
+
+/// A non-replaced inline box is as tall as its line, whatever its `height`, `min-height` or
+/// `max-height` say (CSS 2 §10.6.1).
+#[test]
+fn height_does_not_apply_to_an_inline_box() {
+    let wrappers = [
+        (r#"<div id="d">"#, "</div>"),
+        (r#"<table><tr><td id="d" style="padding: 0">"#, "</td></tr></table>"),
+        (r#"<ul style="margin: 0"><li id="d">"#, "</li></ul>"),
+    ];
+    for (open, close) in wrappers {
+        for limit in [
+            "height: 50px",
+            "min-height: 50px",
+            "max-height: 5px",
+            "position: relative; height: 50px",
+        ] {
+            let (layers, [d, s]) = lay_out(
+                &format!(
+                    r#"<html><body style="margin: 0">{open}<span id="s" style="{limit}">text</span>{close}</body></html>"#
+                ),
+                ["d", "s"],
+            );
+            let (d, s) = (border_box(&layers, d), border_box(&layers, s));
+            assert_eq!(s.height, d.height, "{open} {limit}: span {s:?} line {d:?}");
+            assert!(d.height > 5.0 && d.height < 50.0, "{open} {limit}: line {d:?}");
+        }
+    }
+    // An `<object>` showing its fallback is a non-replaced inline box too.
+    let (layers, [d, o]) = lay_out(
+        r#"<html><body style="margin: 0"><div id="d"><object id="o" style="height: 50px">text</object></div></body></html>"#,
+        ["d", "o"],
+    );
+    let (d, o) = (border_box(&layers, d), border_box(&layers, o));
+    assert!(d.height < 50.0 && o.height < 50.0, "object {o:?} line {d:?}");
+    // A replaced element is not such a box, and a span that floats, is absolutely positioned or
+    // is a flex or grid item is blockified: their height applies.
+    for html in [
+        r#"<div><canvas id="s" style="height: 50px"></canvas></div>"#,
+        r#"<div><span id="s" style="float: left; height: 50px">text</span></div>"#,
+        r#"<div style="position: relative"><span id="s" style="position: absolute; height: 50px">text</span></div>"#,
+        r#"<div style="display: flex"><span id="s" style="height: 50px">text</span></div>"#,
+        r#"<div style="display: grid"><span id="s" style="height: 50px">text</span></div>"#,
+        // Widgets are atomic inline boxes under `display: inline` as well (HTML §15.5).
+        r#"<div><button id="s" style="display: inline; box-sizing: border-box; height: 50px">text</button></div>"#,
+        r#"<div><select id="s" style="display: inline; box-sizing: border-box; height: 50px"><option>text</option></select></div>"#,
+        r#"<div><textarea id="s" style="display: inline; box-sizing: border-box; height: 50px">text</textarea></div>"#,
+        r#"<div><progress id="s" style="display: inline; box-sizing: border-box; height: 50px"></progress></div>"#,
+        r#"<div><meter id="s" style="display: inline; box-sizing: border-box; height: 50px"></meter></div>"#,
+    ] {
+        let (layers, [s]) = lay_out(&format!(r#"<html><body style="margin: 0">{html}</body></html>"#), ["s"]);
+        assert_eq!(border_box(&layers, s).height, 50.0, "{html}");
+    }
+    // The root element is blockified too (css-display-3 §2.7).
+    let (layers, [h]) = lay_out(
+        r#"<html id="h" style="display: inline; height: 50px"><body style="margin: 0"><div style="height: 10px"></div></body></html>"#,
+        ["h"],
+    );
+    assert_eq!(border_box(&layers, h).height, 50.0, "inline root");
 }
 
 /// An item's height along a flex column is its flex size (css-flexbox §9.7): here the 50px column

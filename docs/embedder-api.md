@@ -66,6 +66,8 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | `Navigate { url }` | A fragment-only change of the current document does not refetch. |
 | `LoadHtml { html, base_url }` | Bypasses the network; `base_url` resolves relative subresources. |
 | `Reload { ignore_cache }` | Always refetches, fragment or not. |
+| `SetCacheDisabled { disabled }` | Devtools "Disable cache": while set, every request of the tab skips the HTTP cache (no read, no revalidation; responses are still stored), with or without the network process. Per tab, off for a new tab. |
+| `SetMediaOverrides { overrides }` | Devtools media emulation: what the tab's `@media`, `light-dark()` and engine-drawn controls answer to instead of the user's settings, per feature (media type incl. `print`, `prefers-color-scheme`, `prefers-reduced-motion`, `prefers-contrast`, `forced-colors`; `None` follows the setting). Replaces the earlier set; the page is styled again at once, in process or in its renderer process. Per tab, none for a new tab. `print` and `forced-colors: active` only change what `@media` matches. |
 | `CancelNavigation` | |
 | `GoBack` / `GoForward { entry }` / `GoToHistoryEntry { entry }` | History is a tree rather than a stack. `GoForward { None }` takes the most recently visited child. Entry ids come from `NavigationEvent::HistoryChanged`. |
 | `RestoreHistory { history }` | Replace the tab's history with one saved from `tab.history()` and load its current entry at its saved scroll offset. Entries that answer a POST stay in the tree but are not loaded again; back and forward pass them by. |
@@ -75,7 +77,8 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 | **Rendering control** | |
 | `ResumeDrawing { fps }` / `SuspendDrawing` | Nothing paints before the first `ResumeDrawing`. |
 | `SetViewport { x, y, width, height }` | CSS px: the screen area the tab draws into. With [mobile viewport](#mobile-viewport) handling on, the page may be laid out at another size. |
-| `SetDisplayScale { scale }` | Target pixels per screen CSS px (egui's pixels per point). On backends that composite GPU tiles the frame is the screen at this scale. Until set, the device pixel ratio stands in. |
+| `SetDisplayScale { scale }` | Device px per CSS px the tab is shown at: the display scale times the page zoom (1.5 at 150% on a 1x screen). The tab rasterizes its tiles at this scale (held to 0.25..4; past that, scale them), so you draw them pixel for pixel (`composite_tiles`, or place each tile at `tile_screen_pos`), and the page sees it as its device pixel ratio. On backends that composite GPU tiles the frame is the screen at this scale. Until set, `DEVICE_PIXEL_RATIO` stands in. Page zoom: shrink the layout viewport by the zoom (`SetViewport`) and send the new scale. |
+| `SetDevicePixelRatio { dpr: Option<f32> }` | Devtools DPR emulation: the ratio the page sees instead of the tab's display scale (`SetDisplayScale`), in `resolution` queries, `srcset` / `<picture>` choice and the `hairline` border width. Tiles are still drawn at the tab's scale. `None`, or a ratio that is not finite or not above 0, goes back to the display scale. The page is styled again at once, in process or in its renderer process. Per tab, none for a new tab. |
 | `PinchZoom { focus_x, focus_y, factor }` | One step of a pinch, about a screen point: see [mobile viewport](#mobile-viewport). |
 | `SetScroll { x, y }` | Absolute; cancels any scroll animation. See [Scrolling](#scrolling). |
 | `SetTitle { title }` | A UA-set title, e.g. for a `LoadHtml` page with no `<title>`. |
@@ -98,7 +101,7 @@ Sent with `tab.send(cmd).await`. Some have wrappers on `TabHandle` (`navigate`, 
 
 ## Events out: `EngineEvent`
 
-`subscribe_events()` gives each listener its own receiver on the **control bus**: lifecycle, navigation, downloads, input feedback, crashes. Per-resource detail is not on it - see [Two streams](#two-streams).
+`subscribe_events()` gives each listener its own receiver on the **control bus**: lifecycle, navigation, downloads, input feedback, crashes. Per-resource detail and page console output are not on it - see [Three streams](#three-streams).
 
 | Event | Notes |
 |---|---|
@@ -166,31 +169,33 @@ What the network stack did to a request on the way arrives as its own events, pe
 
 | Variant | Notes |
 |---|---|
+| `Joined { leader }` | The request shares a fetch another identical request already started. Comes right after the request's `Started`. Of the fetch it gets `Progress`, `SecurityUpgraded`, the end, and a refusal or TLS failure as its `Failed`; everything else the fetch reports (`RequestSent`, `Headers`, `Cache`, connection timings, redirects) goes to the request that started it. `leader` is that request's `RequestId`, which may be another tab's (identical requests from tabs can share a fetch), or `None` when it is no engine request in flight: one already ended (cancelled while the fetch went on), or a background revalidation. |
 | `Cache { outcome }` | `CacheOutcome`: `Hit` (no request went out, so no `RequestSent` or `Headers` for that hop), `Validated` (a `304`), `Stored`, `Invalidated`. |
 | `AuthRequired { target, challenges, retried }` | A `401` (`AuthTarget::Server`) or `407` (`Proxy`), once per challenged response. Each `AuthChallenge` has the `scheme` and `realm` only; nonces and tokens stay in the network stack. `retried: false` means the `401`/`407` is the response. |
 | `SecurityUpgraded { from, to, reason }` | An `http` hop sent as `https`. `UpgradeReason`: `Hsts`, `MixedContent`. |
 | `RequestModified { url, change }` | A policy changed the hop instead of refusing it, one event per change, before its `RequestSent`. `RequestChange`: credentials removed from the URL, `Referer` reduced, `Origin` sent as `null`, credentials withheld, headers stripped on a cross-origin redirect, method downgraded. Most are invisible in the response. |
 | `Retrying { url, attempt, delay, reason }` | The attempt that just ended with `Failed` will be made again after `delay`; a new `Started` follows. |
 | `CorsPreflight { url }` / `CorsPreflightDone { url, elapsed }` | A preflight `OPTIONS` was sent, and its response arrived. A refusal follows as `Failed` with `BlockReason::Cors`. A hop covered by a cached grant sends neither. |
+| `ResponseConnection { url, version, peer }` | Right after each `Headers` of an `http(s)` response, one per response, so each leg of a redirect chain. `HttpVersion`: `Http09`, `Http10`, `Http11`, `Http2`, `Http3`. `ConnectionPeer`: `Origin(addr)` (the host), `Proxy(addr)` (the proxy's address, not the host's) or `Unknown`. None for a cache hit, `file:`, `data:`, gopher, finger or gemini, nor on `wasm32`. New or reused connection is not a field: a new one normally reports `Connected` before the response's `Headers`, but a CORS preflight's connection does too. |
 
 URLs in these events are reported like every other URL: without `user:password@` unless sensitive values are switched on.
 
 ------------------------------------------------------------------------
 
-## Two streams
+## Three streams
 
-Events arrive on two independent broadcast channels. They differ in volume, and in what it costs to miss one.
+Events arrive on three independent broadcast channels. They differ in volume, and in what it costs to miss one.
 
-| | `subscribe_events()` | `subscribe_resource_events()` |
-|---|---|---|
-| Carries | `EngineEvent` - lifecycle, navigation, downloads, input feedback, crashes | `ResourceUpdate { tab_id, event }` |
-| Volume | A handful per navigation | Network rate: one `Progress` per chunk, per subresource |
-| Buffer | 512 | 4096 |
-| Missing one | Can matter - `TabCrashed` and `DownloadRequested` are on here; `tab.pending_downloads()` recovers the latter | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" |
+| | `subscribe_events()` | `subscribe_resource_events()` | `subscribe_console_events()` |
+|---|---|---|---|
+| Carries | `EngineEvent` - lifecycle, navigation, downloads, input feedback, crashes | `ResourceUpdate { tab_id, event }` | `ConsoleMessage { tab_id, level, text, origin }` |
+| Volume | A handful per navigation | Network rate: one `Progress` per chunk, per subresource | Script rate: one per `console.*` call, unbounded for a page that logs in a loop |
+| Buffer | 512 | 4096 | 4096 |
+| Missing one | Can matter - `TabCrashed` and `DownloadRequested` are on here; `tab.pending_downloads()` recovers the latter | `Progress` loss is harmless; a missed `Finished`/`Failed`/`Cancelled` leaves that resource's state unknown, so treat a lag as "re-derive from the next event" | The oldest console lines are gone; nothing else is |
 
-On a shared bus, a page pulling a hundred subresources can push a `TabCrashed` out of the buffer before a busy shell reads it. Keeping them apart also means a shell that shows no per-resource detail never subscribes to the second channel.
+On a shared bus, a page pulling a hundred subresources, or a script logging in a loop, can push a `TabCrashed` out of the buffer before a busy shell reads it. Keeping them apart also means a shell that shows no per-resource detail or console never subscribes to those channels.
 
-Both are bounded, so both can still lag - see [Contracts](#contracts). Nothing is ordered *between* the two streams; a `ResourceUpdate` and a `NavigationEvent` from the same load have no defined relative order.
+All three are bounded, so all three can still lag - see [Contracts](#contracts). Nothing is ordered *between* the streams; a `ResourceUpdate` and a `NavigationEvent` from the same load have no defined relative order. One rule does hold: a console line is in the console stream before the `ScriptResult` or `JavaScriptError` that follows it is sent, so once that event arrives the line can be read without waiting - unless the receiver lagged and the line was already dropped from the 4096-line buffer. Console lines and `JavaScriptError`s are not otherwise ordered against each other.
 
 ------------------------------------------------------------------------
 
@@ -262,10 +267,10 @@ On a phone, a page written for a desktop window would be squeezed into the scree
 
 `SetViewport` stays the screen size. When the page's layout size differs from it, the tab emits `PageScaleChanged`, and again whenever it changes (a navigation, a rotation). From then on:
 
--   Draw the frame scaled into your screen rect. It covers the layout viewport, or, on backends that composite GPU tiles, the screen at the scale from `SetDisplayScale`, which you then show pixel for pixel.
+-   Draw the frame into your screen rect. It covers the layout viewport, drawn at the scale that fits it to the screen times `SetDisplayScale`'s, so it is already the screen's pixels: show it pixel for pixel. That product is held to 0.25..4, though: past it (a 980px page on a 200px screen at 1x is 0.2) the tiles are drawn at the nearest end, the `scale` the frame carries, and you scale the frame by the product over that `scale` to fit the screen. On backends that composite GPU tiles it is the screen at the scale from `SetDisplayScale`, also shown pixel for pixel.
 -   Send pointer and touch positions and scroll deltas in screen CSS px, as without mobile handling. The tab maps them into the page itself.
 -   Positions the tab reports, such as `PickerRequested`'s and `FormInvalid`'s boxes, are layout-viewport CSS px. Unzoomed they are on screen at `scale` times that; zoomed in, see below.
--   Set `DEVICE_PIXEL_RATIO` to `ceil(display scale × scale)`, or the tab rasterizes far more pixels than the screen shows, then send `ResumeDrawing` so it redraws at the new ratio.
+-   Send `SetDisplayScale` with the display scale (times the page zoom, if any), not times `scale`: the tab draws its tiles at that times `scale` itself, the pixels the screen shows.
 
 A page starts at the scale that fits its width to the screen. On backends that composite GPU tiles the user can then zoom in, between that scale and `max_scale`, unless the page says `user-scalable=no`. Send `PinchZoom` once per frame of a two-finger gesture, with the fingers' midpoint and how much their distance changed since the last step. The tab zooms about that point and answers with `VisualViewportChanged`: the visual viewport, the part of the layout viewport now on screen, at `scale` screen px per page px and at `offset_x`, `offset_y` inside the layout viewport. A position the tab reports is then on screen at `(x - offset_x) × scale`, `(y - offset_y) × scale`. Zoomed in, a swipe moves the visual viewport first, and scrolls the layout viewport only once it reaches its edge, so `position: fixed` content stays with the layout viewport, as in other mobile browsers. While the scale moves, the frame shows the page stretched; once a pinch has held still for a moment the tab draws it again at the new scale, sharp, with no further command. A navigation, a rotation or a new layout viewport starts over unzoomed.
 
@@ -299,7 +304,7 @@ Subscribe to events instead when you need the moment something changes, or detai
 -   **`ResumeDrawing` before anything paints.** See [Lifecycle](#lifecycle-and-ordering) step 7.
 -   **Tokens are yours to mint.** `HitTestToken` and `DownloadId` are chosen by the embedder and echoed back. Uniqueness is your responsibility; the engine does not check.
 -   **`TabCrashed` means the tab is gone.** Stop sending to that handle and recreate the tab.
--   **Handle `Lagged`.** Both streams are bounded, so `broadcast::Receiver::recv` returns `Err(Lagged(n))` when your consumer fell behind and `n` messages were dropped. Continue the loop; treating it as `Closed` and breaking kills your event handling on the first busy page. Lagging the control bus is worth logging - it means something like a `TabCrashed` may have gone missing.
+-   **Handle `Lagged`.** All three streams are bounded, so `broadcast::Receiver::recv` returns `Err(Lagged(n))` when your consumer fell behind and `n` messages were dropped. Continue the loop; treating it as `Closed` and breaking kills your event handling on the first busy page. Lagging the control bus is worth logging - it means something like a `TabCrashed` may have gone missing.
 -   **Zone services are the isolation boundary.** Two zones sharing a `StorageService` or cookie jar are not isolated, whatever their `ZoneId`s say.
 
 ------------------------------------------------------------------------

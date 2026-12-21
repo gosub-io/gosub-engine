@@ -28,7 +28,7 @@ pub(crate) fn do_paint_svg(
 
     // `draw_image` paints one unit per pixel, so a raster held below the box size by the pixel
     // budget is scaled back up to it. Within the budget the raster is the box and this is 1.
-    let (target_w, target_h) = svg_raster_size(target_dim, 1);
+    let (target_w, target_h) = svg_raster_size(target_dim, 1.0);
     let raster_dim = Dimension::new(f64::from(target_w), f64::from(target_h));
     let box_w = target_dim.width.floor().max(1.0);
     let box_h = target_dim.height.floor().max(1.0);

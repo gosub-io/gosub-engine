@@ -179,9 +179,11 @@ impl<C: WgpuContextProvider + Send + Sync> VelloBackend<C> {
 
     /// Build a single Vello scene from the engine's viewport-level paint commands (GPU scene path).
     /// Returns `None` when the context provides no paint scene (i.e. the CPU/display-list path).
-    fn build_scene_from_paint_commands(&self, ctx: &dyn RenderContext, dpr: u32) -> Option<Scene> {
+    fn build_scene_from_paint_commands(&self, ctx: &dyn RenderContext, scale: f64) -> Option<Scene> {
         let ps = ctx.paint_scene()?.downcast_ref::<PaintScene>()?;
+        // On whole device px, so the edges the painter snapped to the device grid stay on it.
         let (sx, sy) = ctx.scroll_offset();
+        let (sx, sy) = ((sx * scale).round() / scale, (sy * scale).round() / scale);
         let (vw, vh) = {
             let vp = ctx.viewport();
             (vp.width, vp.height)
@@ -197,7 +199,7 @@ impl<C: WgpuContextProvider + Send + Sync> VelloBackend<C> {
             &ps.commands,
             size,
             affine,
-            f64::from(dpr),
+            scale,
             (sx, sy),
             &ps.media_store,
         );
@@ -337,9 +339,12 @@ impl<C: WgpuContextProvider + Send + Sync> RenderBackend for VelloBackend<C> {
     }
 
     fn render(&self, ctx: &mut dyn RenderContext, surface: &mut dyn ErasedSurface) -> Result<()> {
-        let dpr = self.device_pixel_ratio();
+        // The tab's scale, page zoom included, else the display's.
+        let scale = ctx
+            .raster_scale()
+            .unwrap_or_else(|| f64::from(self.device_pixel_ratio().max(1)));
         // GPU scene path: one viewport-level paint-command list → one scene, no tiles, no readback.
-        let scene = if let Some(scene) = self.build_scene_from_paint_commands(&*ctx, dpr) {
+        let scene = if let Some(scene) = self.build_scene_from_paint_commands(&*ctx, scale) {
             scene
         } else {
             // Fallback (null/display-list path): build from the tile-blit display list.
@@ -355,9 +360,9 @@ impl<C: WgpuContextProvider + Send + Sync> RenderBackend for VelloBackend<C> {
         // is what turns one into the other, and it happens here rather than inside the scene
         // builders so both of them -- paint commands and the display-list fallback -- are
         // covered by the same transform.
-        let scene = if dpr > 1 {
+        let scene = if scale != 1.0 {
             let mut scaled = Scene::new();
-            scaled.append(&scene, Some(Affine::scale(dpr as f64)));
+            scaled.append(&scene, Some(Affine::scale(scale)));
             scaled
         } else {
             scene

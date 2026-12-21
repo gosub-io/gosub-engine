@@ -43,5 +43,7 @@ impl Display for NavigationId {
 pub type EventChannel = tokio::sync::broadcast::Sender<EngineEvent>;
 /// Sender for the high-volume resource stream - see [`ResourceUpdate`](crate::events::ResourceUpdate).
 pub type ResourceChannel = tokio::sync::broadcast::Sender<crate::events::ResourceUpdate>;
+/// Sender for the console stream - see [`ConsoleMessage`](crate::events::ConsoleMessage).
+pub type ConsoleChannel = tokio::sync::broadcast::Sender<crate::events::ConsoleMessage>;
 pub type IoChannel = tokio::sync::mpsc::UnboundedSender<IoCommand>;
 pub type TabChannel = tokio::sync::mpsc::Sender<TabCommand>;

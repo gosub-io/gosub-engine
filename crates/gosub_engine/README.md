@@ -8,9 +8,10 @@ embedder drives it with `TabCommand` (per tab, via `TabHandle`) and methods on
 
 ## The model
 
-- **`GosubEngine`** — create, `start()`/`run()`, `zone_builder()`, and two event streams:
-  `subscribe_events()` for the control bus and `subscribe_resource_events()` for the
-  high-volume per-resource detail.
+- **`GosubEngine`** — create, `start()`/`run()`, `zone_builder()`, and three event streams:
+  `subscribe_events()` for the control bus, `subscribe_resource_events()` for the
+  high-volume per-resource detail and `subscribe_console_events()` for what page scripts
+  write to their console.
 - **Zones** — separate profiles. Each `Zone` owns its cookie jar and storage isolation;
   tabs live inside a zone.
 - **Tabs** — browsing contexts driven through `TabHandle`; per-tab runtime state

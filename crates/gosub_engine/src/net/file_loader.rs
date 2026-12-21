@@ -68,7 +68,7 @@ pub async fn serve(req: &FetchRequest, enabled: bool, observer: Arc<dyn NetObser
     // Taken, as the fetcher takes a request, before anything decides about it.
     observer.on_event(NetEvent::Accepted {
         url: url.clone(),
-        joined: false,
+        joined: None,
     });
 
     if let Some(reason) = refusal(req, enabled) {
