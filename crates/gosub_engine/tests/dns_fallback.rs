@@ -964,3 +964,35 @@ async fn the_shells_page_for_the_failure_does_not_stop_the_navigation_started_ag
         task.abort();
     }
 }
+
+/// A shell that shows no page for the failure that waited, and one when the navigation started
+/// again fails too: that page is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shells_page_for_a_second_failure_is_shown() {
+    let (mut engine, _closed) = engine();
+    let task = tokio::spawn(engine.start().expect("engine start"));
+    engine.set_dns_fallback_prompt(true).await;
+    let mut events = engine.subscribe_events();
+    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let tab = zone.tab_builder().create().await.expect("tab");
+
+    tab.navigate("http://a.test/").await.unwrap();
+    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
+    answer(&engine, DnsFallbackAnswer::UntilRecovered);
+    // a.test is not a name the system resolver knows either.
+    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    assert!(got.contains(&Told::Failed(tab.tab_id, false)), "{got:?}");
+
+    let shown = TabCommand::LoadHtml {
+        html: "<title>Could not load</title>".into(),
+        base_url: "http://a.test/".into(),
+    };
+    tab.send(shown).await.unwrap();
+    let got = collect(&mut events, Duration::from_secs(3), finished(tab.tab_id)).await;
+    assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
+    assert_eq!(tab.title(), "Could not load");
+
+    let _ = engine.shutdown().await;
+    task.abort();
+}

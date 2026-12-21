@@ -1186,6 +1186,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 }
                 self.state = TabState::Failed(error.to_string());
                 self.runtime.dirty = true;
+                // A navigation started again failed too: the shell's page for this failure is
+                // shown, late page or not.
+                if self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id) {
+                    self.failure_page_late = None;
+                }
 
                 let url = self
                     .active_nav
