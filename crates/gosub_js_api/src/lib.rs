@@ -8,7 +8,6 @@ pub mod blob;
 pub mod console;
 pub mod crypto;
 pub mod dom_exception;
-pub mod events;
 pub mod fetch;
 pub mod headers;
 pub mod history;

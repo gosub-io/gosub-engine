@@ -62,8 +62,6 @@ mod document;
 #[allow(clippy::unreachable)]
 mod forms_tests;
 mod mouse;
-// Not switched on yet: only tests move a document half onto its thread.
-#[cfg_attr(not(test), allow(dead_code))]
 mod page_thread;
 mod regions;
 pub(crate) mod script_layout;
@@ -701,7 +699,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.raster_strategy = strategy;
     }
 
-    /// Binds the storage handles to the browsing context (@TODO: Why not via the ::new()?).
+    /// Binds the storage handles to the browsing context. Not in `new()`: they follow the
+    /// document's origin and partition key, so the tab worker binds them per navigation.
     pub fn bind_storage(&mut self, local: Arc<dyn StorageArea>, session: Arc<dyn StorageArea>) {
         self.storage = Some(StorageHandles { local, session });
     }
@@ -2649,18 +2648,6 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             let effects = page.input(event);
             (effects, page.damage.reports() != before)
         };
-        if self.here().is_none() {
-            return self
-                .page_task_then(take, move |ctx, (effects, changed)| {
-                    ctx.input_effects
-                        .extend(effects.into_iter().map(|effect| (provenance, effect)));
-                    if changed {
-                        ctx.page_notes.dirty = true;
-                        ctx.page_notes.render_now |= !(paced && ctx.is_resizing());
-                    }
-                })
-                .then_some(InputTaken::Posted);
-        }
         let (effects, changed) = self.page_task_here(take)?;
         self.input_effects
             .extend(effects.into_iter().map(|effect| (provenance, effect)));
