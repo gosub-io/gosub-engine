@@ -539,6 +539,11 @@ fn check_created<'s, R: Runtime>(s: &mut R::Scope<'s>, object: R::Object<'s>, na
 /// left alone.
 fn upgrade<'s, R: Runtime>(s: &mut R::Scope<'s>, id: NodeId, index: usize) -> JsResult<()> {
     let registry = &dom::<R>(s)?.custom;
+    // the callbacks of an earlier candidate may have removed this one, and the document freed
+    // it: there is nothing to upgrade
+    if !read::<R, _>(s, |doc| doc.has_node(id))? {
+        return Ok(());
+    }
     {
         let mut elements = registry.elements.borrow_mut();
         if elements.contains_key(&id) {

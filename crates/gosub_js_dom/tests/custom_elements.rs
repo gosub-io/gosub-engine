@@ -285,3 +285,29 @@ fn defined_matches_built_ins_and_upgraded_elements() {
         ],
     );
 }
+
+/// An element an earlier one's callback removed and the document freed is skipped: the rest
+/// are still upgraded and `define` and `upgrade` do not throw.
+#[test]
+fn an_upgrade_skips_a_candidate_an_earlier_callback_freed() {
+    check(
+        "<body><div id=list><x-r id=a></x-r><x-r id=b></x-r></div><x-r id=c></x-r></body>",
+        &[
+            "window.log = []; \
+             class R extends HTMLElement { \
+                 constructor() { super(); log.push('made ' + this.id); } \
+                 connectedCallback() { if (this.id === 'a') this.parentNode.textContent = ''; } \
+             } \
+             customElements.define('x-r', R); log.join() === 'made a,made c'",
+            "document.getElementById('c') instanceof R",
+            // the same through upgrade, on a tree outside the document
+            "log = []; const d = document.createElement('div'); \
+             d.innerHTML = '<p><x-s id=a></x-s><x-s id=b></x-s></p><x-s id=c></x-s>'; \
+             class S extends HTMLElement { \
+                 constructor() { super(); log.push('made ' + this.id); if (this.id === 'a') this.parentNode.textContent = ''; } \
+             } \
+             customElements.define('x-s', S); customElements.upgrade(d); log.join() === 'made a,made c'",
+            "d.lastChild instanceof S",
+        ],
+    );
+}
