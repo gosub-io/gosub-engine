@@ -48,6 +48,9 @@ struct State {
     /// whose failure on one comes in after the answer is started again at once, once: a
     /// lookup that still waits does not start it over and over.
     allowed: HashMap<String, HashSet<TabId>>,
+    /// The last answer was for every name, and no question was put since: a name whose
+    /// lookup noted itself only after that answer counts as allowed too.
+    every_name: bool,
 }
 
 /// A navigation that failed waiting for the answer.
@@ -136,6 +139,7 @@ impl DnsFallbackPrompt {
         let token = state.last_token;
         state.open.push(Open { token, question, reply });
         if state.open.len() == 1 {
+            state.every_name = false;
             state.tell(events);
         }
         Ok(())
@@ -172,6 +176,7 @@ impl DnsFallbackPrompt {
         let only = (answer == DnsFallbackAnswer::ThisName).then_some(host.as_str());
         let allow = answer != DnsFallbackAnswer::Deny;
         let retry = state.settle(&group, only, allow);
+        state.every_name = answer == DnsFallbackAnswer::UntilRecovered;
         if allow {
             // An embedder that answers from the event handler can be in before the lookup that
             // asked has noted its name.
@@ -220,6 +225,9 @@ impl DnsFallbackPrompt {
         if state.pending.contains_key(&name) {
             state.failed.insert(tab_id, Failed { name, tab });
             return true;
+        }
+        if state.every_name && !state.allowed.contains_key(&name) {
+            state.allow(name.clone());
         }
         let Some(started) = state.allowed.get_mut(&name) else {
             return false;
@@ -773,6 +781,33 @@ mod tests {
             );
             assert!(retried(&mut a_rx).await, "{answer:?}");
         }
+    }
+
+    /// A lookup that failed waiting while the question was out, and noted its name only after
+    /// the allow for every name took the last question away: its tab is started again too,
+    /// once. A new question ends that.
+    #[tokio::test]
+    async fn a_name_noted_after_an_allow_for_every_name_starts_again() {
+        let (events, _rx) = broadcast::channel(8);
+        let prompt = DnsFallbackPrompt::default();
+        prompt.set_enabled(true);
+        assert!(prompt
+            .ask(question("a.test"), Resolver::default().reply(), &events)
+            .is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::UntilRecovered, &events);
+        prompt.note_pending("b.test");
+        let (b, b_tx, mut b_rx) = tab();
+        assert!(prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
+        assert!(retried(&mut b_rx).await);
+        assert!(!prompt.note_failed(b, &waiting("b.test"), b_tx.downgrade()));
+
+        assert!(prompt
+            .ask(question("x.test"), Resolver::default().reply(), &events)
+            .is_ok());
+        answer_out(&prompt, DnsFallbackAnswer::ThisName, &events);
+        let (c, c_tx, mut c_rx) = tab();
+        assert!(!prompt.note_failed(c, &waiting("c.test"), c_tx.downgrade()));
+        assert!(!retried(&mut c_rx).await);
     }
 
     /// A no to one server's question leaves the navigations that may wait for another's: that
