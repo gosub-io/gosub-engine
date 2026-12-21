@@ -533,14 +533,17 @@ fn proxy_in_use(var: impl Fn(&str) -> Option<String>) -> bool {
         .any(|name| var(name).is_some_and(|value| !value.trim().is_empty()))
 }
 
-/// The configuration the network process resolves by. It gets no proxy: the sandbox passes it
-/// only the environment variables on its allowlist, and the proxy variables are not among them,
-/// so its connections are direct and its fallback goes past none.
+/// The configuration the network process resolves by. On unix it gets no proxy: the sandbox
+/// passes it only the environment variables on its allowlist, and the proxy variables are not
+/// among them, so its connections are direct and its fallback goes past none. On Windows it
+/// inherits the broker's environment, proxy variables included, so the flag stays.
 // Without the network process only its test calls it.
 #[cfg_attr(not(feature = "process-isolation"), allow(dead_code))]
 fn for_net_process(config: &gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
     let mut config = config.clone();
-    config.proxy = false;
+    if cfg!(unix) {
+        config.proxy = false;
+    }
     config
 }
 
@@ -2675,14 +2678,16 @@ mod tests {
         }
     }
 
-    /// The network process gets no proxy flag: its connections are direct.
+    /// The network process gets no proxy flag where the sandbox leaves the proxy variables
+    /// out of its environment (unix); on Windows it inherits them, and the flag.
     #[test]
     fn the_network_process_is_told_no_proxy() {
         let mut config = gosub_dns::DnsConfig::default();
         config.proxy = true;
         config.prompt = true;
         let sent = for_net_process(&config);
-        assert!(!sent.proxy && sent.prompt);
+        assert_eq!(sent.proxy, !cfg!(unix));
+        assert!(sent.prompt);
     }
 
     /// Clearing the DNS cache flushes the resolver the router resolves through.
