@@ -204,7 +204,26 @@ fn svg_mode_sets_attributes_per_element() {
     };
     assert_eq!(
         doc.write_svg_from_node(svg, &attrs),
-        "<svg viewBox=\"0 0 1 1\" fill=\"#fff\" color=\"a&quot;b\"><path fill=\"blue\" style=\"fill: green\"></path><rect fill=\"red\"></rect></svg>"
+        "<svg viewBox=\"0 0 1 1\" fill=\"#fff\" color=\"a&quot;b\" xmlns=\"http://www.w3.org/2000/svg\"><path fill=\"blue\" style=\"fill: green\"></path><rect fill=\"red\"></rect></svg>"
+    );
+}
+
+/// A namespace declaration the attributes callback gives is not added a second time.
+#[test]
+fn svg_mode_does_not_repeat_a_declaration_from_the_callback() {
+    let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+    let svg = doc.create_element("svg", Some(SVG_NAMESPACE), Attributes::new(), Location::default());
+    doc.attach(svg, doc.root(), None).unwrap();
+    let attrs = |id| {
+        if id == svg {
+            vec![("xmlns", SVG_NAMESPACE.to_string())]
+        } else {
+            Vec::new()
+        }
+    };
+    assert_eq!(
+        doc.write_svg_from_node(svg, &attrs),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
     );
 }
 
@@ -249,4 +268,43 @@ fn attribute_edits_keep_the_list_order() {
     doc.remove_attribute(element, "b");
     doc.set_attribute(element, "d", "5");
     assert_eq!(doc.write_from_node(element), "<p a=\"4\" c=\"3\" d=\"5\"></p>");
+}
+
+/// The namespace scan hands the attributes callback elements only, like the writer does.
+#[test]
+fn svg_mode_calls_the_callback_for_elements_only() {
+    let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+    let svg = doc.create_element("svg", Some(SVG_NAMESPACE), Attributes::new(), Location::default());
+    let space = doc.create_text(" ", Location::default());
+    let rect = doc.create_element("rect", Some(SVG_NAMESPACE), Attributes::new(), Location::default());
+    doc.attach(svg, doc.root(), None).unwrap();
+    doc.attach(space, svg, None).unwrap();
+    doc.attach(rect, svg, None).unwrap();
+    let attrs = |id| {
+        assert!(doc.tag_name(id).is_some(), "callback called for a non-element");
+        Vec::new()
+    };
+    assert_eq!(
+        doc.write_svg_from_node(svg, &attrs),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"> <rect></rect></svg>"
+    );
+}
+
+/// The attributes callback runs once per element, though the namespace scan reads it too.
+#[test]
+fn svg_mode_calls_the_callback_once_per_element() {
+    let mut doc = DocumentBuilderImpl::new_document::<Config>(None);
+    let svg = doc.create_element("svg", Some(SVG_NAMESPACE), Attributes::new(), Location::default());
+    let rect = doc.create_element("rect", Some(SVG_NAMESPACE), Attributes::new(), Location::default());
+    doc.attach(svg, doc.root(), None).unwrap();
+    doc.attach(rect, svg, None).unwrap();
+    let calls = std::cell::RefCell::new(Vec::new());
+    let attrs = |id| {
+        calls.borrow_mut().push(id);
+        Vec::new()
+    };
+    doc.write_svg_from_node(svg, &attrs);
+    let calls = calls.into_inner();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.contains(&svg) && calls.contains(&rect), "{calls:?}");
 }

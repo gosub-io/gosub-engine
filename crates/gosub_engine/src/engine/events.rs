@@ -402,17 +402,22 @@ pub enum TabCommand {
         width: u32,
         height: u32,
     },
-    /// Target pixels per screen CSS px: the embedder's display scale (egui's pixels per point).
-    /// A tab that composites GPU tiles makes its frame the screen's size at this scale, so the
-    /// embedder can show it pixel for pixel whatever the page's zoom. Until it is set, the device
-    /// pixel ratio stands in for it.
+    /// Device pixels per screen CSS px the tab is shown at: the display scale times the page zoom
+    /// (at 150% on a 1x screen, 1.5). The tab rasterizes its tiles at this scale, so the
+    /// embedder draws them pixel for pixel, and the page sees it as its device pixel ratio
+    /// unless [`TabCommand::SetDevicePixelRatio`] says otherwise. A page laid out wider than the
+    /// screen ([`EngineEvent::PageScaleChanged`]) is drawn at this times the scale that fits it.
+    /// What tiles are drawn at is held to 0.25..4; past that the embedder scales them. A tab
+    /// that composites GPU tiles makes its frame the screen's size at this scale. Until it is
+    /// set, the device pixel ratio stands in for it.
     SetDisplayScale {
         scale: f32,
     },
     /// The developer tools' device pixel ratio emulation: the ratio the page sees instead of
-    /// the host's, in `resolution` media queries, `srcset` and `<picture>` source choice and
-    /// the `hairline` border width. Only what the page sees: tiles are still drawn at the
-    /// host's ratio. `None` goes back to the host's; so does a ratio that is not finite or not
+    /// the tab's scale ([`TabCommand::SetDisplayScale`]), in `resolution` media queries,
+    /// `srcset` and `<picture>` source choice and the `hairline` border width. Only what the
+    /// page sees: tiles are still drawn at the tab's scale. `None` goes back to the tab's
+    /// scale; so does a ratio that is not finite or not
     /// above 0. The page is styled again at once, in process or in its renderer process. Holds
     /// across navigations until cleared or the tab closes. None for a new tab.
     SetDevicePixelRatio {

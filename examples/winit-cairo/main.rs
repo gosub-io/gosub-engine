@@ -342,7 +342,7 @@ fn blit_handle_to_buffer(
         }
         ExternalHandle::TileCache {
             tiles,
-            dpr: tile_dpr,
+            scale: tile_scale,
             page_height: ph,
             scroll_x,
             scroll_y,
@@ -353,7 +353,7 @@ fn blit_handle_to_buffer(
             // bar (origin_y = addr_h). softbuffer ignores the high (alpha) byte of each ARGB pixel.
             composite_tiles(
                 &tiles,
-                tile_dpr,
+                tile_scale,
                 (scroll_x, scroll_y),
                 &mut TileTarget {
                     buf: &mut buf[..],

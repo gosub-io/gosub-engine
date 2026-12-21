@@ -132,15 +132,15 @@ impl BrowserApp {
             // the visible tiles into an RGBA buffer, then upload + blit it via wgpu.
             ExternalHandle::TileCache {
                 tiles,
-                dpr,
+                scale,
                 viewport_width,
                 viewport_height,
                 scroll_x,
                 scroll_y,
                 ..
             } => {
-                let w = (viewport_width * dpr) as usize;
-                let h = (viewport_height * dpr) as usize;
+                let w = (f64::from(viewport_width) * scale).round() as usize;
+                let h = (f64::from(viewport_height) * scale).round() as usize;
                 if w == 0 || h == 0 {
                     return;
                 }
@@ -149,7 +149,7 @@ impl BrowserApp {
                 let mut buf = vec![0xFFFF_FFFFu32; w * h];
                 composite_tiles(
                     &tiles,
-                    dpr,
+                    scale,
                     (scroll_x, scroll_y),
                     &mut TileTarget {
                         buf: &mut buf,

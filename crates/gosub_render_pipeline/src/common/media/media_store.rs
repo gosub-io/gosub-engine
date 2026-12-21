@@ -924,7 +924,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
 /// downscaled with `w`x`h` as its intrinsic size. Returns `None` if the pixmap can't be allocated.
 pub fn render_svg_tree_to_image(tree: &resvg::usvg::Tree, w: u32, h: u32) -> Option<Image> {
     let (intrinsic_w, intrinsic_h) = (w, h);
-    let (w, h) = svg_raster_size(Dimension::new(f64::from(w), f64::from(h)), 1);
+    let (w, h) = svg_raster_size(Dimension::new(f64::from(w), f64::from(h)), 1.0);
     let size = tree.size();
     let (iw, ih) = (size.width().max(1.0), size.height().max(1.0));
     let (sx, sy) = (w as f32 / iw, h as f32 / ih);

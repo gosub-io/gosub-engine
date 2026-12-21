@@ -138,6 +138,7 @@ impl ZoomTiles {
                 let painter = painter.get_or_insert_with(|| {
                     Painter::new(Arc::clone(&tile_list.layer_list), rasterizer.font_system())
                         .with_shape_cache(Arc::clone(&tile_list.shape_cache))
+                        .with_scale(self.scale)
                 });
                 let pixels = match self.rasterize(key, layer, tile_list, painter, paint_state, rasterizer, media_store)
                 {
@@ -257,7 +258,7 @@ impl ZoomTiles {
         };
         let mut store = TextureStore::new();
         let pixels = rasterizer
-            .rasterize_at(&tile, self.scale, &mut store, media_store)
+            .rasterize(&tile, self.scale, &mut store, media_store)
             .and_then(|id| store.get(id).map(|t| t.pixels.clone()));
         pixels.map_or(Cell::Failed, Cell::Drawn)
     }

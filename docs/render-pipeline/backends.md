@@ -34,7 +34,7 @@ When only the scroll offset changed (no content or layout change), `take_scroll_
 pub enum ExternalHandle {
     NullHandle        { width, height, frame_id },
     CpuPixelsOwned    { width, height, stride, pixels: Vec<u8>, format: PixelFormat },
-    TileCache         { viewport_width, viewport_height, dpr,
+    TileCache         { viewport_width, viewport_height, scale,
                         scroll_x, scroll_y, page_height,
                         tiles: Arc<Vec<CachedTile>> },
     GlTexture         { tex, target, width, height, frame_id },
@@ -143,7 +143,7 @@ On GTK, `draw_tile_cache()` blits each tile using `cairo::ImageSurface::create_f
 
 ### Pipeline integration
 
-The Skia backend **bypasses the display-list render pipeline entirely**. After stages 1–6 produce a `PipelineCache`, the engine calls `tile_cache_handle(dpr)` (with `dpr = render_backend.device_pixel_ratio()`, which reads the `DEVICE_PIXEL_RATIO` atomic) and submits `TileCache` directly to the compositor. The host composites tiles on its own thread (where the GL context is current if GPU compositing is used).
+The Skia backend **bypasses the display-list render pipeline entirely**. After stages 1–6 produce a `PipelineCache`, the engine calls `tile_cache_handle()`, which carries the tab's raster scale (`SetDisplayScale`, else `render_backend.device_pixel_ratio()`) and submits `TileCache` directly to the compositor. The host composites tiles on its own thread (where the GL context is current if GPU compositing is used).
 
 `SkiaBackend::render()` and `external_handle()` exist and return `CpuPixelsOwned` for cases where the display-list path is needed (e.g. egui integration), but they are not called in the normal Skia render loop.
 
@@ -151,8 +151,8 @@ The Skia backend **bypasses the display-list render pipeline entirely**. After s
 
 `SkiaRasterizer` (in `crates/gosub_renderer_skia/src/rasterizer.rs`) runs during stage 6:
 
-- Creates a `skia_safe::surfaces::raster` surface (explicit `BGRA8888`/`Premul` `ImageInfo`) sized to the tile in CSS pixels × `DEVICE_PIXEL_RATIO`.
-- Pre-translates the canvas by `(-tile.rect.x, -tile.rect.y)` so paint commands work in page coordinates.
+- Creates a `skia_safe::surfaces::raster` surface (explicit `BGRA8888`/`Premul` `ImageInfo`) covering the device pixels the tile is shown on at the tab's raster scale (`tile_device_rect`: each edge rounded on its own, so neighbouring tiles share their edges at a scale that is not a whole number).
+- Maps page coordinates to the surface: CSS px `p` lands on `p * scale - origin`, the same mapping in every tile.
 - Dispatches `PaintCommand` variants:
   - `Rectangle`: `draw_rect` / `draw_round_rect` with solid colour fills and stroke borders.
   - `Text`: greedy word-wrap using `font.measure_str()`; renders lines with `draw_str()`.

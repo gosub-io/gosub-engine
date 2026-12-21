@@ -262,6 +262,69 @@ pub fn tile_device_px(v: f64, dpr: f64) -> f64 {
     (v * dpr + 0.5).floor()
 }
 
+/// The scroll offset a tile with `anchor` is drawn under, in CSS px: the page's scroll for a
+/// normal tile, none for a fixed one, and the scroll less the catch-up for a sticky one. A tile's
+/// viewport position is its page position less this ([`anchored_tile_pos`]).
+#[inline]
+pub fn anchor_offset(scroll_x: f64, scroll_y: f64, anchor: TileAnchor) -> (f64, f64) {
+    match anchor {
+        TileAnchor::Scroll => (scroll_x, scroll_y),
+        TileAnchor::Fixed => (0.0, 0.0),
+        TileAnchor::Sticky(c) => {
+            let (dx, dy) = c.offset(scroll_x, scroll_y);
+            (scroll_x - dx, scroll_y - dy)
+        }
+    }
+}
+
+/// The device pixels a tile covers, from its page rect in CSS px at `scale`: `(x, y, width,
+/// height)`. Each edge rounds on its own ([`tile_device_px`]), so at a scale that is not a whole
+/// number two neighbouring tiles share their edge and widths differ by a pixel at most.
+pub fn tile_device_rect(x: f64, y: f64, width: f64, height: f64, scale: f64) -> (i64, i64, u32, u32) {
+    let (x0, y0) = (tile_device_px(x, scale), tile_device_px(y, scale));
+    let (x1, y1) = (tile_device_px(x + width, scale), tile_device_px(y + height, scale));
+    (
+        x0 as i64,
+        y0 as i64,
+        (x1 - x0).max(0.0) as u32,
+        (y1 - y0).max(0.0) as u32,
+    )
+}
+
+/// Whether the device px `rect` covers (as [`tile_device_rect`] gives them) take any of the area
+/// at `(x, y)`, `width` x `height` CSS px, at `scale`: every device px the area touches counts.
+/// At a fractional scale a tile's first row or column starts up to half a pixel before its CSS
+/// edge, so an area ending there is that tile's to repaint, which comparing CSS rects misses.
+pub fn device_rect_meets(rect: (i64, i64, u32, u32), x: f64, y: f64, width: f64, height: f64, scale: f64) -> bool {
+    let (left, top) = (rect.0 as f64, rect.1 as f64);
+    let (right, bottom) = (left + f64::from(rect.2), top + f64::from(rect.3));
+    left < ((x + width) * scale).ceil()
+        && right > (x * scale).floor()
+        && top < ((y + height) * scale).ceil()
+        && bottom > (y * scale).floor()
+}
+
+/// Where a tile at page position `(page_x, page_y)` goes on screen, in device px at `scale`.
+///
+/// The page position and the offset round each on their own, the page position as in
+/// [`tile_device_rect`]. Rounding the viewport position instead (`page - scroll`) lets two
+/// neighbouring tiles round opposite ways at a scale that is not a whole number, and a column of
+/// the page shows twice or not at all.
+pub fn tile_screen_pos(
+    page_x: f64,
+    page_y: f64,
+    scroll_x: f64,
+    scroll_y: f64,
+    anchor: TileAnchor,
+    scale: f64,
+) -> (i64, i64) {
+    let (ox, oy) = anchor_offset(scroll_x, scroll_y, anchor);
+    (
+        (tile_device_px(page_x, scale) - tile_device_px(ox, scale)) as i64,
+        (tile_device_px(page_y, scale) - tile_device_px(oy, scale)) as i64,
+    )
+}
+
 /// What a tile composite shows: the visual viewport, the part of the layout viewport that is on
 /// screen, and how large it is drawn.
 ///
@@ -313,6 +376,25 @@ impl CompositeView {
         let top = tile_device_px(y - oy, self.scale);
         let right = tile_device_px(x + w - ox, self.scale);
         let bottom = tile_device_px(y + h - oy, self.scale);
+        [left as f32, top as f32, (right - left) as f32, (bottom - top) as f32]
+    }
+
+    /// Where a tile at page position `(x, y)`, `w` x `h` CSS px, with `anchor`, lands in the
+    /// target: `[x, y, w, h]` in whole target pixels.
+    ///
+    /// The page edges and the offset they are shown under round each on their own, as
+    /// [`tile_screen_pos`] does, so a tile rasterized at this view's scale keeps its own size in
+    /// device px and is drawn 1:1. Rounding the viewport position instead ([`Self::target_rect`])
+    /// gives a tile a pixel more or less than its texture at a fractional scale and a scroll that
+    /// is not a whole number of device px, and it is drawn stretched.
+    pub fn tile_rect(&self, x: f64, y: f64, w: f64, h: f64, anchor: TileAnchor) -> [f32; 4] {
+        let (sx, sy) = anchor_offset(self.scroll.0, self.scroll.1, anchor);
+        let off_x = tile_device_px(sx + self.origin.0, self.scale);
+        let off_y = tile_device_px(sy + self.origin.1, self.scale);
+        let left = tile_device_px(x, self.scale) - off_x;
+        let top = tile_device_px(y, self.scale) - off_y;
+        let right = tile_device_px(x + w, self.scale) - off_x;
+        let bottom = tile_device_px(y + h, self.scale) - off_y;
         [left as f32, top as f32, (right - left) as f32, (bottom - top) as f32]
     }
 }
@@ -380,10 +462,13 @@ pub enum ExternalHandle {
     },
 
     /// Pre-rasterized tile cache for zero-copy smooth scrolling.
+    ///
+    /// The tiles are rasterized at `scale` device px per CSS px, which need not be a whole
+    /// number; [`tile_screen_pos`] places them.
     TileCache {
         viewport_width: u32,
         viewport_height: u32,
-        dpr: u32,
+        scale: f64,
         scroll_x: f32,
         scroll_y: f32,
         page_height: f32,
@@ -530,8 +615,9 @@ pub trait RenderBackend: Send {
         RasterStrategy::None
     }
 
-    /// The device-pixel ratio this backend rasterizes at. Cairo, Skia and Vello all override
-    /// this to follow the host's [`DEVICE_PIXEL_RATIO`]; only the null backend keeps 1.
+    /// The display's device-pixel ratio. Cairo, Skia and Vello all override this to follow the
+    /// host's [`DEVICE_PIXEL_RATIO`]; only the null backend keeps 1. A tab rasterizes at its own
+    /// scale once the embedder sets one (`SetDisplayScale`), and at this until then.
     ///
     /// [`DEVICE_PIXEL_RATIO`]: crate::render::DEVICE_PIXEL_RATIO
     fn device_pixel_ratio(&self) -> u32 {
@@ -562,9 +648,9 @@ pub trait RenderBackend: Send {
     ///
     /// GPU analogue of the host's CPU tile compositing: blit the visible GPU tiles into the
     /// surface, after which [`Self::external_handle`] yields the presentable `WgpuTextureId`.
-    /// `tiles` carry backend-owned `texture_id`s in page coordinates, with textures at the
-    /// backend's [`Self::device_pixel_ratio`]; `view.scale` may differ from it (a pinch zoom), and
-    /// the tiles are then drawn scaled.
+    /// `tiles` carry backend-owned `texture_id`s in page coordinates, with textures at the tab's
+    /// raster scale; `view.scale` may differ from it (a pinch zoom), and the tiles are then drawn
+    /// scaled.
     ///
     /// Default is unsupported; only GPU backends override it.
     fn composite_tiles(
@@ -608,6 +694,70 @@ mod tests {
     }
 
     #[test]
+    fn tiles_along_a_row_share_their_edges_at_a_fractional_scale() {
+        // At 1.1 a 256 px tile is 281.6 device px: the row alternates 282 and 281, and each
+        // tile starts where the one before it ends.
+        let mut end = 0;
+        let mut widths = Vec::new();
+        for column in 0..4 {
+            let (x, _, w, h) = tile_device_rect(f64::from(column) * 256.0, 0.0, 256.0, 256.0, 1.1);
+            assert_eq!(x, end, "column {column}");
+            assert_eq!(h, 282);
+            widths.push(w);
+            end = x + i64::from(w);
+        }
+        assert_eq!(widths, [282, 281, 282, 281]);
+        assert_eq!(end, 1126, "four tiles cover 1024 * 1.1, rounded once");
+    }
+
+    #[test]
+    fn a_whole_scale_gives_a_tile_its_size_times_the_scale() {
+        assert_eq!(tile_device_rect(256.0, 512.0, 256.0, 100.0, 2.0), (512, 1024, 512, 200));
+        assert_eq!(tile_device_rect(256.0, 0.0, 256.0, 256.0, 1.0), (256, 0, 256, 256));
+        assert_eq!(tile_device_rect(256.0, 0.0, 256.0, 256.0, 0.5), (128, 0, 128, 128));
+    }
+
+    #[test]
+    fn tiles_placed_at_a_fractional_scale_and_scroll_leave_no_gap() {
+        // Placed by their viewport position rounded, at 1.1 and a scroll of 0.3 the tiles at
+        // 256 and 512 land 282 apart, one more than the 281 the first of them is wide.
+        for scroll in [0.0, 0.3, 0.45, 0.5, 7.7, 100.25] {
+            for column in 0..6 {
+                let page_x = f64::from(column) * 256.0;
+                let (x, _) = tile_screen_pos(page_x, 0.0, scroll, 0.0, TileAnchor::Scroll, 1.1);
+                let (_, _, w, _) = tile_device_rect(page_x, 0.0, 256.0, 256.0, 1.1);
+                let (next, _) = tile_screen_pos(page_x + 256.0, 0.0, scroll, 0.0, TileAnchor::Scroll, 1.1);
+                assert_eq!(x + i64::from(w), next, "scroll {scroll}, column {column}");
+            }
+        }
+    }
+
+    /// At 1.1 the tile at 512 starts at device px 563, CSS 511.82: damage ending at 511.9 is
+    /// in its first column, damage ending at 511 is not. At 1 the edge is exact.
+    #[test]
+    fn damage_reaches_the_tile_whose_device_px_it_touches() {
+        let tile = tile_device_rect(512.0, 0.0, 256.0, 256.0, 1.1);
+        assert_eq!(tile.0, 563);
+        assert!(device_rect_meets(tile, 500.0, 10.0, 11.9, 10.0, 1.1));
+        assert!(!device_rect_meets(tile, 500.0, 10.0, 11.0, 10.0, 1.1));
+        let tile = tile_device_rect(512.0, 0.0, 256.0, 256.0, 1.0);
+        assert!(!device_rect_meets(tile, 500.0, 10.0, 11.9, 10.0, 1.0));
+        assert!(device_rect_meets(tile, 500.0, 10.0, 12.5, 10.0, 1.0));
+    }
+
+    #[test]
+    fn a_fixed_tile_is_placed_without_the_scroll() {
+        assert_eq!(
+            tile_screen_pos(100.0, 50.0, 30.0, 40.0, TileAnchor::Fixed, 1.5),
+            (150, 75)
+        );
+        assert_eq!(
+            tile_screen_pos(100.0, 50.0, 30.0, 40.0, TileAnchor::Scroll, 1.5),
+            (105, 15)
+        );
+    }
+
+    #[test]
     fn an_unzoomed_view_places_tiles_as_a_plain_composite_does() {
         let view = CompositeView::unzoomed((400, 800), (0.0, 0.25), 2.0);
         let (x, y) = anchored_tile_pos(128.0, 256.0, 0.0, 0.25, TileAnchor::Scroll);
@@ -629,6 +779,38 @@ mod tests {
         let first = view.target_rect(0.0, 0.0, 256.0, 256.0);
         let second = view.target_rect(256.0, 0.0, 256.0, 256.0);
         assert_eq!(first[0] + first[2], second[0]);
+    }
+
+    /// At 1.1, scrolled by a whole number of CSS px that is not a whole number of device px, a
+    /// tile drawn at 1.1 is placed at its texture's size, and its neighbours meet it.
+    #[test]
+    fn a_tile_is_placed_at_its_texture_size_at_a_fractional_scale_and_scroll() {
+        for scroll in 0..12 {
+            let view = CompositeView::unzoomed((800, 600), (0.0, f64::from(scroll)), 1.1);
+            let mut bottom = None;
+            for row in 0..3 {
+                let y = f64::from(row) * 256.0;
+                let [_, top, _, h] = view.tile_rect(0.0, y, 256.0, 256.0, TileAnchor::Scroll);
+                let (_, _, _, texture_h) = tile_device_rect(0.0, y, 256.0, 256.0, 1.1);
+                assert_eq!(h, texture_h as f32, "scroll {scroll}, row {row}");
+                if let Some(bottom) = bottom {
+                    assert_eq!(top, bottom, "scroll {scroll}, row {row}");
+                }
+                bottom = Some(top + h);
+            }
+        }
+        // Where the CPU compositor puts it.
+        let view = CompositeView::unzoomed((800, 600), (3.0, 2.0), 1.1);
+        let [x, y, _, _] = view.tile_rect(256.0, 256.0, 256.0, 256.0, TileAnchor::Scroll);
+        assert_eq!(
+            (x as i64, y as i64),
+            tile_screen_pos(256.0, 256.0, 3.0, 2.0, TileAnchor::Scroll, 1.1)
+        );
+        let [x, y, _, _] = view.tile_rect(256.0, 256.0, 256.0, 256.0, TileAnchor::Fixed);
+        assert_eq!(
+            (x as i64, y as i64),
+            tile_screen_pos(256.0, 256.0, 3.0, 2.0, TileAnchor::Fixed, 1.1)
+        );
     }
 
     #[test]

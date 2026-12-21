@@ -358,6 +358,11 @@ fn resolve() -> i32 {
         | FetchOutcome::IdentityAsked { message: e, .. } => {
             println!("resolution failed as it should: {e}")
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("a .invalid name must not resolve, got a body over {max} bytes");
+            net.shutdown();
+            return 1;
+        }
     }
 
     // 2. The strict fetchers classify the loopback literal at the hop: neither
@@ -377,6 +382,11 @@ fn resolve() -> i32 {
             | FetchOutcome::CertificateChanged { message: e, .. }
             | FetchOutcome::IdentityAsked { message: e, .. } => {
                 eprintln!("{reach:?} fetcher failed for the wrong reason: {e}");
+                net.shutdown();
+                return 1;
+            }
+            FetchOutcome::TooLarge { max } => {
+                eprintln!("{reach:?} fetcher reached loopback, for a body over {max} bytes");
                 net.shutdown();
                 return 1;
             }
@@ -1694,7 +1704,7 @@ fn render_under_lockdown<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,
@@ -2118,6 +2128,49 @@ fn engine_renderer_process<F: FontSystem + Default>() -> i32 {
                     None => {}
                 }
 
+                // Zooming a page a resident renderer retains: the renderer lays it out again at
+                // the new scale, as for a resize, and the page is not built again (its scripts
+                // would run again and what was typed would be gone). Tiles come back drawn at it.
+                // Without a rasterizer the frames carry no tiles; the scale they are stamped with
+                // and the passes that ran still say what happened.
+                if matches!(F::confinement(), Confinement::Full) {
+                    let mut telemetry = gosub_engine::telemetry::subscribe();
+                    let _ = tab.send(TabCommand::SetDisplayScale { scale: 1.5 }).await;
+                    let zoom_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let zoomed = loop {
+                        if tokio::time::Instant::now() >= zoom_deadline {
+                            break None;
+                        }
+                        match compositor.frame_for(tab.tab_id) {
+                            Some(ExternalHandle::TileCache { tiles, scale, .. })
+                                if scale == 1.5
+                                    && (!cfg!(feature = "cairo-tiles")
+                                        || tiles.first().is_some_and(|t| t.width == 384)) =>
+                            {
+                                break Some(tiles.len());
+                            }
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                        }
+                    };
+                    let Some(count) = zoomed else {
+                        eprintln!("no frame drawn at 1.5 arrived after zooming a remote page");
+                        return 1;
+                    };
+                    let mut kinds = Vec::new();
+                    while let Ok(event) = telemetry.try_recv() {
+                        kinds.push(event.kind.clone());
+                    }
+                    if kinds.iter().any(|k| k == "remote.navigate") {
+                        eprintln!("zooming built the page again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    if !kinds.iter().any(|k| k == "remote.resize") {
+                        eprintln!("zooming did not lay the page out again in its renderer: {kinds:?}");
+                        return 1;
+                    }
+                    println!("zoomed to 1.5 through a remote resize: {count} tiles");
+                }
+
                 engine.close_zone(zone).await;
             }
 
@@ -2376,7 +2429,7 @@ fn fork_server_roundtrip<F: FontSystem + Default>() -> i32 {
                         width: vw,
                         height: vh,
                     };
-                    composite_tiles(&cached, 1, (0.0, 0.0), &mut target);
+                    composite_tiles(&cached, 1.0, (0.0, 0.0), &mut target);
                     let presented = frame.iter().filter(|&&px| px != BACKGROUND).count();
                     if presented == 0 {
                         eprintln!("compositing the mapped tiles painted nothing over the background");
@@ -2703,7 +2756,7 @@ fn render_file_locked<F: FontSystem + Default>() -> i32 {
                 viewport_height: 720.0,
                 known_tiles: &Default::default(),
                 hovered_node: None,
-                dpr: 1,
+                dpr: 1.0,
                 media: gosub_engine::fork_server::protocol::MediaPrefs::default(),
             },
             shared,
@@ -9538,6 +9591,7 @@ fn stream() -> i32 {
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
         | FetchOutcome::IdentityAsked { message: e, .. } => Err(format!("fetch failed: {e}")),
+        FetchOutcome::TooLarge { max } => Err(format!("fetch failed: body over {max} bytes")),
     };
     net.shutdown();
     drop(server);
@@ -11073,6 +11127,10 @@ fn direct() -> i32 {
             eprintln!("fetch through the network process failed: {e}");
             1
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("fetch through the network process failed: body over {max} bytes");
+            1
+        }
     }
 }
 
@@ -11487,6 +11545,11 @@ fn oversized() -> i32 {
             net.shutdown();
             return 1;
         }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("the oversized body failed: over {max} bytes, but nothing set a limit");
+            net.shutdown();
+            return 1;
+        }
         FetchOutcome::Ok { body, .. } => {
             eprintln!("a {}-byte body cannot have crossed a frame here", body.len());
             net.shutdown();
@@ -11525,6 +11588,10 @@ fn oversized() -> i32 {
         | FetchOutcome::CertificateChanged { message: e, .. }
         | FetchOutcome::IdentityAsked { message: e, .. } => {
             eprintln!("the link did not survive the oversized body: {e}");
+            1
+        }
+        FetchOutcome::TooLarge { max } => {
+            eprintln!("second fetch: body over {max} bytes, but nothing set a limit");
             1
         }
         FetchOutcome::Streaming { .. } => {
@@ -11697,8 +11764,22 @@ fn engine_cache_mode() -> i32 {
                 return 1;
             }
         }
+        // Refused by the limit, not by a timeout or a send that failed, and only after the
+        // server was asked: the source view reports the error's text.
+        let limit = gosub_sonar::net::types::NetError::BodyTooLarge { max: 1024 }.to_string();
         match source(&format!("http://127.0.0.1:{port}/big"), None).await {
-            Err(_) => {}
+            Err(e) if e == limit && asked("/big") == 1 => {}
+            Err(e) if e == limit => {
+                eprintln!(
+                    "the 4 KiB source was refused, but the server was asked {} times, not once",
+                    asked("/big")
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("the 4 KiB source failed with {e:?}, not the document limit's {limit:?}");
+                return 1;
+            }
             Ok(body) => {
                 eprintln!(
                     "a {}-byte source over the 1024-byte document limit was read whole",

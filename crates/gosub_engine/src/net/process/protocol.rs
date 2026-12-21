@@ -1129,6 +1129,9 @@ pub enum FetchOutcome {
     /// reports it, and a rich error type would be one more thing whose
     /// deserialization a compromised child could exercise.
     Error(String),
+    /// The body went over the request's `max_bytes` (`NetError::BodyTooLarge`), so the
+    /// broker can give back the error the in-process fetcher gives. One integer.
+    TooLarge { max: u64 },
     /// An engine protocol's request failed after first visits showed certificates, which
     /// the broker pins as for `Ok`: a server that answered stays pinned.
     Failed {
@@ -1167,7 +1170,7 @@ impl FetchOutcome {
             | Self::Failed { certificates, .. }
             | Self::CertificateChanged { certificates, .. }
             | Self::IdentityAsked { certificates, .. } => certificates,
-            Self::Streaming { .. } | Self::Error(_) => &[],
+            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } => &[],
         }
     }
 }
