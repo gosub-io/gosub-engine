@@ -51,6 +51,9 @@ pub struct FetcherSettings {
 }
 
 impl FetcherSettings {
+    /// The settings from `cfg`, the system files read from where they are. Without the proxy
+    /// and the prompt the engine adds to the DNS configuration: for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn from_config(cfg: &gosub_config::Config) -> Self {
         Self::with_dns(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
     }
@@ -102,7 +105,8 @@ impl FetcherSettings {
 /// The settings' own defaults: what an engine nobody configured sends.
 impl Default for FetcherSettings {
     fn default() -> Self {
-        Self::from_config(&crate::engine::settings_store::default_config())
+        let cfg = crate::engine::settings_store::default_config();
+        Self::with_dns(&cfg, dns_config_from(&cfg, &gosub_dns::SystemFiles::default()))
     }
 }
 
