@@ -176,16 +176,34 @@ fn failure_page(base_url: &str) -> TabCommand {
     load_html("Could not load", base_url)
 }
 
-/// Focuses the first link on the tab's page and follows it.
-async fn follow_first_link(tab: &gosub_engine::tab::TabHandle) {
+/// Focuses the first link on the tab's page and follows it once it has the focus.
+async fn follow_first_link(tab: &gosub_engine::tab::TabHandle, events: &mut Receiver<EngineEvent>) {
     let key = |key: &str| TabCommand::KeyDown {
         key: key.to_string(),
         code: String::new(),
         modifiers: gosub_engine::events::Modifiers::empty(),
     };
     tab.send(key("Tab")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let focused = |event: &EngineEvent| match event {
+        EngineEvent::FocusChanged { tab_id, focused, .. } => *focused && *tab_id == tab.tab_id,
+        _ => false,
+    };
+    wait_for(events, "the link to be focused", focused).await;
     tab.send(key("Enter")).await.unwrap();
+}
+
+/// Waits up to 10 s for an event `done` holds for; the others go by.
+async fn wait_for(events: &mut Receiver<EngineEvent>, what: &str, done: impl Fn(&EngineEvent) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Err(_) => panic!("timed out waiting for {what}"),
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) => panic!("event bus closed"),
+            Ok(Ok(event)) if done(&event) => return,
+            Ok(Ok(_)) => {}
+        }
+    }
 }
 
 /// What the engine told, as far as these tests care.
@@ -554,7 +572,7 @@ async fn a_followed_link_is_started_again_without_a_second_entry() {
         let mut t = asking().await;
         let page = format!("data:text/html,<title>P</title><a href='{target}'>go</a>");
         let tab = drawn(&mut t.zone, &mut t.events, &page).await;
-        follow_first_link(&tab).await;
+        follow_first_link(&tab, &mut t.events).await;
         let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert!(
             got.contains(&Told::Failed(tab.tab_id, true)),
@@ -815,7 +833,7 @@ async fn a_followed_link_keeps_its_referrer_policy() {
 
     let mut t = asking().await;
     let tab = drawn(&mut t.zone, &mut t.events, &page).await;
-    follow_first_link(&tab).await;
+    follow_first_link(&tab, &mut t.events).await;
     let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
     let shown = failure_page(&target);
@@ -919,8 +937,15 @@ async fn a_restored_history_drops_the_failure_it_replaced() {
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
     let history = gosub_engine::tab::History::default();
     tab.send(TabCommand::RestoreHistory { history }).await.unwrap();
-    // Give the tab its turn with the restore.
-    let _ = told_within(&mut t.events, Duration::from_millis(300)).await;
+    // Nothing in the new history can be shown: the restore ends in a cancel.
+    let tab_id = tab.tab_id;
+    let restored = |event: &EngineEvent| match event {
+        EngineEvent::Navigation { tab_id: id, event } => {
+            *id == tab_id && matches!(event, NavigationEvent::Cancelled { .. })
+        }
+        _ => false,
+    };
+    wait_for(&mut t.events, "the restore", restored).await;
 
     answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
     assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
