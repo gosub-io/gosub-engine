@@ -517,6 +517,9 @@ fn run_js<R: Runtime>(
         jitless: true,
         ..Default::default()
     });
+    // The document's `style` reads the property definitions, which load once per process and
+    // take longer than a step may: load them here, before any step is timed.
+    let _ = gosub_css3::matcher::property_definitions::get_css_definitions();
     let mut realm = R::Realm::new(&RealmOptions {
         heap_limit: Some(HEAP_LIMIT),
     })
