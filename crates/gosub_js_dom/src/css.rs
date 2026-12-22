@@ -39,7 +39,9 @@ fn supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResul
         let value = s.to_string(args.get(1))?;
         supports_property(&first, &value)
     } else {
-        SupportsCondition::parse(&first).matches() || SupportsCondition::parse(&format!("({first})")).matches()
+        // text that is no condition is false, not read as far as it goes
+        let matches = |text: &str| SupportsCondition::parse_condition_text(text).is_some_and(|c| c.matches());
+        matches(&first) || matches(&format!("({first})"))
     };
     Ok(s.boolean(supported))
 }

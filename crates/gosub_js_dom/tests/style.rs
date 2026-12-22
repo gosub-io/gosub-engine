@@ -532,3 +532,18 @@ fn a_value_with_junk_after_it_is_refused() {
         ],
     );
 }
+
+#[test]
+fn css_supports_is_false_for_a_condition_that_does_not_parse() {
+    check(
+        "<body></body>",
+        &[
+            "!CSS.supports('(display: grid) garbage') && !CSS.supports('not') && !CSS.supports('(not)')",
+            "!CSS.supports('(display: grid) and') && !CSS.supports('((display: grid) junk)')",
+            "!CSS.supports('(display: grid) and (color: red) or (width: 1px)')",
+            "!CSS.supports('(display: grid) and not (width: red)') && !CSS.supports('not ((display: grid) ])')",
+            "CSS.supports('not (foo: bar)') && CSS.supports('(display: grid) and (not (width: red))')",
+            "CSS.supports(' (display: grid) ') && CSS.supports('display: grid') && CSS.supports('not foo(1)')",
+        ],
+    );
+}
