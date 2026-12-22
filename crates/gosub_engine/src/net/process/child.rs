@@ -382,7 +382,7 @@ fn share_large_body(_: &mut gosub_ipc::EndpointTx, _: RequestTag, outcome: Fetch
 /// The network process has no engine around it: no jar, no tabs. Its events
 /// go back over the link to the broker's observer of the request; its cookie
 /// hooks ask the vault under the request's ticket; what it does enforce
-/// itself is the per-hop URL policy of its strict fetchers.
+/// itself is the per-hop URL policy of its fetchers.
 struct NetProcessContext {
     reach: AddressSpace,
     link_tx: Arc<Mutex<gosub_ipc::EndpointTx>>,

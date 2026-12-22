@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-use gosub_engine::zone::{DnsCache, ZoneServices};
+use gosub_engine::zone::ZoneServices;
 use gosub_engine::{DefaultRenderConfig, EngineConfig, GosubEngine};
 use gosub_render_pipeline::render::backends::null::NullBackend;
 use gosub_render_pipeline::render::{
@@ -19,15 +18,8 @@ use gosub_shared::timing::{snapshot_stats_for, ScopeId};
 
 fn services() -> ZoneServices {
     ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
         cookie_jar: Some(DefaultCookieJar::new().into()),
-        partition_policy: PartitionPolicy::None,
-        places: None,
-        dns_cache: DnsCache::Shared,
+        ..ZoneServices::default()
     }
 }
 

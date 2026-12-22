@@ -236,22 +236,27 @@ async fn connect_within(
         check_reach(*addr, reach, url, host)?;
     }
     let connect = async {
-        let mut last_error = None;
-        for addr in addrs {
-            #[allow(clippy::disallowed_methods)] // an address, resolved through the policy or held to the reach above
-            match TcpStream::connect(addr).await {
-                Ok(s) => {
-                    let peer = s.peer_addr().ok();
-                    return Ok((s, peer));
-                }
-                Err(e) => last_error = Some(io(e)),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| invalid("no address to connect to")))
+        let stream = connect_first(addrs).await.map_err(io)?;
+        let peer = stream.peer_addr().ok();
+        Ok((stream, peer))
     };
     tokio::time::timeout(timeout, connect)
         .await
         .map_err(|_| NetError::Timeout(format!("connecting to {host}")))?
+}
+
+/// A connection to the first of `addrs` that answers, else the last error. The addresses are
+/// the caller's to judge: resolved through the policy or held to the reach.
+pub(crate) async fn connect_first(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut last_error = None;
+    for addr in addrs {
+        #[allow(clippy::disallowed_methods)] // an address the caller resolved or held to the reach
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address to connect to")))
 }
 
 /// Send `line` on a connection to `destination` and read the response to its end, which is

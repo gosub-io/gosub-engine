@@ -1237,20 +1237,7 @@ pub enum EngineEvent {
     /// answer, and an allow starts each navigation that failed that way again. A question the
     /// resolver stops waiting for (the server is back, the DNS settings changed) is not taken
     /// back by an event; the next one is sent when it comes. For the engine, not for one tab.
-    DnsFallbackAsked {
-        /// Goes back with the answer, so an answer meant for a question that is gone does not
-        /// answer the next one.
-        token: u64,
-        /// The DoH or DoT server.
-        server: String,
-        /// The host whose lookup asked; an answer for one name is for this one.
-        host: String,
-        /// `CertificateRejected` deserves a warning: someone may be intercepting the connection,
-        /// though a captive portal does the same.
-        reason: crate::net::dns_fallback::DnsFallbackReason,
-        /// A proxy is in use: the system's resolver would go past it.
-        proxy: bool,
-    },
+    DnsFallbackAsked(crate::net::dns_fallback::DnsFallbackQuestion),
 
     // ****************************************
     // ** Tab lifecycle

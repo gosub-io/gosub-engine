@@ -6,7 +6,7 @@
       "label": "DNS cache size",
       "values": "0-1000000",
       "default": "u:1000",
-      "description": "The most names the DNS cache keeps; past it, the name stored first goes. 0 keeps nothing. The cache works the same in every mode. A zone whose dns_cache service is Off (a private profile) keeps nothing in it, but in system mode the operating system may still keep its lookups (systemd-resolved, nscd, the macOS resolver); only nameservers mode, and doh and dot mode with dns.remote.fallback off, keep them out of every cache."
+      "description": "The most names the DNS cache keeps; past it, the name stored first goes. 0 keeps nothing. The cache works the same in every mode. In system mode the operating system may keep lookups in a cache of its own."
     },
     {
       "key": "cache.ttl.override.enabled",
@@ -36,7 +36,7 @@
       "type": "m",
       "label": "Local DNS entries",
       "default": "m:",
-      "description": "Names pointed at fixed addresses, one entry per name=address; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= with no address blocks the name. *.example.test covers every name under example.test but not example.test itself: add example.test= or example.test=address for that. An entry replaces the resolver's answer, it is not merged with it. Names are matched as a lookup normalizes them (case, a trailing dot, international names). Entries with localhost, an IP address as name, a port, or 0.0.0.0 or :: as address are left out with a warning. At most 100000 entries are used; the rest are left out with a warning. A proxy that resolves names itself does not see this table."
+      "description": "Names pointed at fixed addresses, one name=address per entry; repeat the name for more addresses (a.test=127.0.0.1, a.test=::1). name= blocks the name. *.example.test covers the names under example.test, not example.test itself. An entry replaces the resolver's answer. Entries for localhost or an IP address, with a port, or for 0.0.0.0 or :: are left out, as is everything past 100000 entries. A proxy that resolves names itself does not see this table."
     },
     {
       "key": "mode",
@@ -91,7 +91,7 @@
       "label": "DNS fallback",
       "values": "off,ask,silent",
       "default": "s:off",
-      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused): off fails the lookup; ask fails it too and asks the user, once, whether the system's resolver may answer instead; silent asks the system's resolver at once, unencrypted, and logs it once; someone who can block the connection to the server can bring that about. A server that answers with an error never falls back; one whose certificate is rejected only with ask, which asks with a warning. While the server is unreachable lookups do not wait for it; it is tried again every 30 seconds. ask needs an embedder that answers the question, and acts as off without one. doh and dot modes only.",
+      "description": "What happens while the DoH or DoT server cannot be reached (no answer, connection refused). A server that answers with an error never falls back; one whose certificate is rejected only with ask. The server is tried again every 30 seconds. ask acts as off in a browser that does not ask. doh and dot modes only.",
       "choices": {
         "off": {
           "label": "Off",
@@ -136,7 +136,7 @@
       "type": "b",
       "label": "Use hosts file",
       "default": "b:true",
-      "description": "When enabled, Gosub will use the hosts file to resolve hostnames as well. Every mode but system: there the operating system reads the hosts file itself."
+      "description": "Answer names from the hosts file too. Every mode but system: there the operating system reads the hosts file itself."
     }
   ],
   "net": [

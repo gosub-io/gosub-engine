@@ -10,7 +10,7 @@ pub use gosub_sonar::net::fetcher_context::FetcherContext;
 pub fn fetcher_config_from(cfg: &gosub_config::Config) -> FetcherConfig {
     // Runs on each zone's first fetch; the DNS settings are not needed here, and parsing a
     // large override table every time would be wasted work.
-    FetcherSettings::read(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
+    FetcherSettings::with_dns(cfg, gosub_dns::DnsConfig::default()).fetcher_config()
 }
 
 /// The `dns.*` settings, with the system files they need read from `files`.
@@ -51,17 +51,15 @@ pub struct FetcherSettings {
 }
 
 impl FetcherSettings {
+    /// The settings from `cfg`, the system files read from where they are. Without the proxy
+    /// and the prompt the engine adds to the DNS configuration: for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn from_config(cfg: &gosub_config::Config) -> Self {
-        Self::read(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
+        Self::with_dns(cfg, dns_config_from(cfg, &gosub_dns::SystemFiles::default()))
     }
 
     /// The `net.*` settings from `cfg`, with `dns` read already.
-    #[cfg(feature = "process-isolation")]
     pub(crate) fn with_dns(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
-        Self::read(cfg, dns)
-    }
-
-    fn read(cfg: &gosub_config::Config, dns: gosub_dns::DnsConfig) -> Self {
         use std::time::Duration;
 
         // A body timeout of 0 means "no limit".
@@ -107,7 +105,8 @@ impl FetcherSettings {
 /// The settings' own defaults: what an engine nobody configured sends.
 impl Default for FetcherSettings {
     fn default() -> Self {
-        Self::from_config(&crate::engine::settings_store::default_config())
+        let cfg = crate::engine::settings_store::default_config();
+        Self::with_dns(&cfg, dns_config_from(&cfg, &gosub_dns::SystemFiles::default()))
     }
 }
 

@@ -115,7 +115,7 @@ fn pad(request: &mut DnsRequest) {
 /// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
 /// layer of its own, and the hosts file comes from the broker.
-pub struct Hickory {
+pub(crate) struct Hickory {
     client: Client,
     hosts: Option<Arc<Hosts>>,
     /// Query tasks that ran to the end.
@@ -192,30 +192,35 @@ impl Resolver for Hickory {
         let name = name.as_str().to_string();
         #[cfg(test)]
         let finished = Arc::clone(&self.finished);
-        Box::pin(async move {
-            // A task of its own: a caller that gives up (sonar's connect timeout) does not
-            // cancel the query.
-            let query = tokio::spawn(async move {
-                let answer = match query_name(&name) {
-                    Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
-                        Some(answer) => Ok(answer),
-                        None => ask(&client, query_name, Source::Nameserver, None)
-                            .await
-                            .map_err(|failure| failure.error),
-                    },
-                    Err(e) => Err(e),
-                };
-                #[cfg(test)]
-                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                answer
-            });
-            query
-                .await
-                .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
+        spawned(async move {
+            let answer = match query_name(&name) {
+                Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
+                    Some(answer) => Ok(answer),
+                    None => ask(&client, query_name, Source::Nameserver, None)
+                        .await
+                        .map_err(|failure| failure.error),
+                },
+                Err(e) => Err(e),
+            };
+            #[cfg(test)]
+            finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
         })
     }
 
     fn flush(&self) {}
+}
+
+/// Runs `lookup` as a task of its own: a caller that gives up (sonar's connect timeout) does
+/// not cancel it.
+pub(crate) fn spawned(
+    lookup: impl std::future::Future<Output = Result<Answer, ResolveError>> + Send + 'static,
+) -> Resolving {
+    Box::pin(async move {
+        tokio::spawn(lookup)
+            .await
+            .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
+    })
 }
 
 /// A lookup that got no addresses, and what that says about the server.
@@ -239,6 +244,24 @@ impl Failure {
             outage: false,
             answered: true,
             rejected: false,
+        }
+    }
+
+    pub(crate) fn outage(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: true,
+            answered: false,
+            rejected: false,
+        }
+    }
+
+    pub(crate) fn rejected(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: false,
+            rejected: true,
         }
     }
 }
@@ -361,14 +384,7 @@ async fn addresses(
         let next = match bound {
             Some(bound) => match tokio::time::timeout(bound, lookup.next()).await {
                 Ok(next) => next,
-                Err(_) => {
-                    return Err(Failure {
-                        error: ResolveError::Timeout,
-                        outage: true,
-                        answered: false,
-                        rejected: false,
-                    })
-                }
+                Err(_) => return Err(Failure::outage(ResolveError::Timeout)),
             },
             None => lookup.next().await,
         };
@@ -493,6 +509,7 @@ fn ip(data: &RData) -> Option<IpAddr> {
 mod tests {
     use super::*;
     use crate::lookup;
+    use crate::testing::{ips, padded, response_to};
     use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::rdata::{A, AAAA};
     use hickory_resolver::proto::rr::Record;
@@ -609,10 +626,7 @@ mod tests {
             .map(|label| String::from_utf8_lossy(label).into_owned())
             .collect::<Vec<_>>()
             .join(".");
-        let padded = request
-            .edns
-            .as_ref()
-            .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some());
+        let padded = padded(&request);
         asked.lock().push((name.clone(), query.query_type(), transport, padded));
         if zone.silent {
             return None;
@@ -623,10 +637,8 @@ mod tests {
         if let Some(delay) = zone.delay_aaaa.filter(|_| query.query_type() == RecordType::AAAA) {
             tokio::time::sleep(delay).await;
         }
-        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        let mut response = response_to(&request, &query);
         response.metadata.recursion_desired = request.metadata.recursion_desired;
-        response.metadata.recursion_available = true;
-        response.add_query(query.clone());
         let mut owner = query.name().clone();
         let mut name = name;
         if let Some((target, ttl)) = zone.cnames.get(name.as_str()) {
@@ -702,10 +714,6 @@ mod tests {
         if let Err(e) = Hickory::new(&remote) {
             panic!("{e}");
         }
-    }
-
-    fn ips(answer: &Answer) -> Vec<IpAddr> {
-        answer.addrs.iter().map(SocketAddr::ip).collect()
     }
 
     fn zone(records: &[(&'static str, &[&str], u32)]) -> Zone {

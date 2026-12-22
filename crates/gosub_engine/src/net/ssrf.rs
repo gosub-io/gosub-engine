@@ -147,11 +147,10 @@ fn blocked_v4(v4: Ipv4Addr) -> Option<(AddressSpace, &'static str)> {
     // every .255 would break legitimate public hosts.
 }
 
-/// Why a URL with an IP-literal host may not be fetched by a strict fetcher
-/// serving a document in `reach`, or `None` when it is a hostname (the
-/// resolver's business) or a literal `reach` may reach. This is the per-hop
-/// URL policy; it also refuses non-HTTP schemes, which a strict fetcher never
-/// has business with.
+/// Why a URL with an IP-literal host may not be fetched for a document in
+/// `reach`, or `None` when it is a hostname (the resolver's business) or a
+/// literal `reach` may reach. This is the per-hop URL policy; it also refuses
+/// non-HTTP schemes, which a subresource fetch never has business with.
 pub fn literal_verdict(url: &Url, reach: AddressSpace) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Some(format!("scheme {}:// is not allowed for a subresource", url.scheme()));
@@ -214,38 +213,11 @@ impl ReachPolicy {
 
     /// What `host` resolves to, when every address is within the reach.
     pub async fn lookup(&self, host: &str) -> Result<gosub_dns::Answer, Refused> {
-        self.judged(host, gosub_dns::Purpose::Page, self.reach).await
-    }
-
-    /// Where the proxy at `host` is. Never refused, whatever the reach: the proxy is the
-    /// user's own, and typically loopback (a local Tor on 127.0.0.1:9050). The lookup is
-    /// marked as the proxy's, so a resolver that goes through the proxy connects directly
-    /// for it.
-    pub async fn lookup_proxy(&self, host: &str) -> Result<gosub_dns::Answer, gosub_dns::ResolveError> {
-        match self
-            .judged(host, gosub_dns::Purpose::Proxy, AddressSpace::Loopback)
-            .await
-        {
-            Ok(answer) => Ok(answer),
-            Err(Refused::Unresolved(e)) => Err(e),
-            // Loopback reaches every space.
-            Err(Refused::Beyond { ip, category }) => {
-                Err(gosub_dns::ResolveError::Upstream(format!("{ip} is {category}")))
-            }
-        }
-    }
-
-    async fn judged(
-        &self,
-        host: &str,
-        purpose: gosub_dns::Purpose,
-        reach: AddressSpace,
-    ) -> Result<gosub_dns::Answer, Refused> {
-        let answer = gosub_dns::lookup(&*self.inner, host, purpose)
+        let answer = gosub_dns::lookup(&*self.inner, host, gosub_dns::Purpose::Page)
             .await
             .map_err(Refused::Unresolved)?;
         for addr in &answer.addrs {
-            if let Some(category) = beyond(addr.ip(), reach) {
+            if let Some(category) = beyond(addr.ip(), self.reach) {
                 return Err(Refused::Beyond {
                     ip: addr.ip(),
                     category,
@@ -253,6 +225,14 @@ impl ReachPolicy {
             }
         }
         Ok(answer)
+    }
+
+    /// Where the proxy at `host` is. Never refused, whatever the reach: the proxy is the
+    /// user's own, and typically loopback (a local Tor on 127.0.0.1:9050). The lookup is
+    /// marked as the proxy's, so a resolver that goes through the proxy connects directly
+    /// for it.
+    pub async fn lookup_proxy(&self, host: &str) -> Result<gosub_dns::Answer, gosub_dns::ResolveError> {
+        gosub_dns::lookup(&*self.inner, host, gosub_dns::Purpose::Proxy).await
     }
 }
 
@@ -407,23 +387,10 @@ mod tests {
         }
     }
 
+    /// A link-local literal with a zone id is classified by its address. The spellings
+    /// `parse_ip_literal` reads are tested in gosub_dns.
     #[test]
-    fn alternate_ipv4_encodings_parse_to_loopback() {
-        let loopback = ip("127.0.0.1");
-        for h in [
-            "2130706433",
-            "0x7f000001",
-            "017700000001",
-            "127.1",
-            "[::ffff:127.0.0.1]",
-        ] {
-            let parsed = parse_ip_literal(h).map(|ip| match ip {
-                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-                v4 => v4,
-            });
-            assert_eq!(parsed, Some(loopback), "{h}");
-        }
-        assert_eq!(parse_ip_literal("example.com"), None);
+    fn a_scoped_link_local_literal_is_local() {
         assert_eq!(
             parse_ip_literal("[fe80::1%25eth0]")
                 .and_then(classify_ip)
@@ -507,7 +474,7 @@ mod tests {
             assert!(!refused(u, Local), "{u} from a local document");
         }
         assert!(!refused("http://93.184.216.34/", Local));
-        assert!(refused("ftp://10.0.0.5/", Local), "a strict fetcher is http(s) only");
+        assert!(refused("ftp://10.0.0.5/", Local), "a subresource fetch is http(s) only");
         assert!(Loopback.may_reach(Public) && Local.may_reach(Public) && !Public.may_reach(Local));
     }
 
@@ -567,7 +534,7 @@ mod tests {
     async fn every_source_is_judged_alike() {
         use gosub_dns::Source;
         for source in [Source::Override, Source::Doh, Source::Nameserver, Source::System] {
-            let inner = FakeDns::ips(&["127.0.0.1"], source);
+            let inner = FakeDns::loopback(source);
             for reach in [AddressSpace::Public, AddressSpace::Local] {
                 let err = policy(&inner, reach).resolve("a.test").await.unwrap_err();
                 assert!(err.to_string().contains("private network policy"), "{source:?}: {err}");
@@ -614,7 +581,7 @@ mod tests {
     /// cache, and a public page's subresource to the same name is still refused.
     #[tokio::test]
     async fn a_cached_answer_is_judged_alike() {
-        let upstream = FakeDns::ips(&["127.0.0.1"], gosub_dns::Source::Doh);
+        let upstream = FakeDns::loopback(gosub_dns::Source::Doh);
         let config = gosub_dns::DnsConfig::from_settings(|key| match key {
             "dns.mode" => "system".to_string(),
             "dns.cache.max_entries" => "1000".to_string(),

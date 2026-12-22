@@ -11,6 +11,7 @@
 //!
 //! Design: `design/dns-resolver-2026-12-14.md` in the gosub-docs repository.
 
+mod build;
 mod cache;
 mod config;
 mod hickory;
@@ -19,14 +20,18 @@ mod overrides;
 mod secure;
 mod swappable;
 mod system;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_server;
+#[cfg(test)]
+mod testing;
 
-pub use config::{
-    build, build_asking, build_asking_with, build_over, Chains, DnsConfig, Mode, SettingError, SystemFiles,
-};
-pub use hickory::Hickory;
+pub use build::{build, build_asking, Chains};
+#[cfg(any(test, feature = "testing"))]
+pub use build::{build_asking_with, build_over};
+pub use config::{DnsConfig, Mode, SettingError, SystemFiles};
 pub use host::{parse_ip_literal, Host, Name};
-pub use overrides::{OverrideTable, Overrides};
-pub use secure::{AskFallback, FallbackAnswer, FallbackQuestion, FallbackReason, FallbackReply, Secure};
+pub use overrides::OverrideTable;
+pub use secure::{AskFallback, FallbackAnswer, FallbackQuestion, FallbackReason, FallbackReply};
 pub use swappable::Swappable;
 pub use system::System;
 
@@ -169,36 +174,15 @@ fn fixed(addrs: Vec<IpAddr>, source: Source) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
-
-    /// Answers every name with 192.0.2.1 and records what it was asked.
-    #[derive(Default)]
-    struct Recording {
-        asked: Mutex<Vec<(String, Purpose)>>,
-    }
-
-    impl Resolver for Recording {
-        fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
-            self.asked.lock().push((name.as_str().to_string(), purpose));
-            Box::pin(async { Ok(fixed(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))], Source::System)) })
-        }
-
-        fn flush(&self) {}
-    }
-
-    impl Recording {
-        fn asked(&self) -> Vec<(String, Purpose)> {
-            self.asked.lock().clone()
-        }
-    }
+    use crate::testing::Fake;
 
     #[tokio::test]
     async fn the_resolver_gets_the_normalized_name() {
-        let fake = Recording::default();
-        lookup(&fake, "A.Test.", Purpose::Page).await.unwrap();
-        lookup(&fake, "proxy.test", Purpose::Proxy).await.unwrap();
+        let fake = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        lookup(&*fake, "A.Test.", Purpose::Page).await.unwrap();
+        lookup(&*fake, "proxy.test", Purpose::Proxy).await.unwrap();
         assert_eq!(
-            fake.asked(),
+            fake.asked_for(),
             [
                 ("a.test".to_string(), Purpose::Page),
                 ("proxy.test".to_string(), Purpose::Proxy)
@@ -208,7 +192,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_literal_is_answered_without_the_resolver() {
-        let fake = Recording::default();
+        let fake = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         for host in [
             "127.1",
             "2130706433",
@@ -217,7 +201,7 @@ mod tests {
             "127.0.0.1.",
             "[::ffff:127.0.0.1]",
         ] {
-            let answer = lookup(&fake, host, Purpose::Page).await.unwrap();
+            let answer = lookup(&*fake, host, Purpose::Page).await.unwrap();
             assert_eq!(answer.source, Source::Literal, "{host}");
             let ips: Vec<IpAddr> = answer.addrs.iter().map(|addr| addr.ip()).collect();
             let ip = match ips[..] {
@@ -227,16 +211,16 @@ mod tests {
             };
             assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST), "{host}");
         }
-        let answer = lookup(&fake, "::1", Purpose::Page).await.unwrap();
+        let answer = lookup(&*fake, "::1", Purpose::Page).await.unwrap();
         assert_eq!(answer.addrs, [SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]);
         assert!(fake.asked().is_empty(), "{:?}", fake.asked());
     }
 
     #[tokio::test]
     async fn localhost_is_loopback_without_the_resolver() {
-        let fake = Recording::default();
+        let fake = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         for host in ["localhost", "LOCALHOST.", "app.localhost", "a.b.LocalHost"] {
-            let answer = lookup(&fake, host, Purpose::Page).await.unwrap();
+            let answer = lookup(&*fake, host, Purpose::Page).await.unwrap();
             assert_eq!(answer.source, Source::Localhost, "{host}");
             assert_eq!(
                 answer.addrs,
@@ -248,10 +232,10 @@ mod tests {
             );
         }
         // Not under localhost: a name that only ends in the same letters.
-        lookup(&fake, "notlocalhost", Purpose::Page).await.unwrap();
-        lookup(&fake, "localhost.test", Purpose::Page).await.unwrap();
+        lookup(&*fake, "notlocalhost", Purpose::Page).await.unwrap();
+        lookup(&*fake, "localhost.test", Purpose::Page).await.unwrap();
         assert_eq!(
-            fake.asked(),
+            fake.asked_for(),
             [
                 ("notlocalhost".to_string(), Purpose::Page),
                 ("localhost.test".to_string(), Purpose::Page)
@@ -280,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_invalid_host_goes_to_no_resolver() {
-        let fake = Recording::default();
+        let fake = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         for host in [
             "",
             ".",
@@ -291,7 +275,7 @@ mod tests {
             "a%b",
         ] {
             assert_eq!(
-                lookup(&fake, host, Purpose::Page).await,
+                lookup(&*fake, host, Purpose::Page).await,
                 Err(ResolveError::InvalidName),
                 "{host:?}"
             );

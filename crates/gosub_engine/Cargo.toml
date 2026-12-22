@@ -102,20 +102,20 @@ time = { version = "0.3.41", features = ["wasm-bindgen"] }
 [[bin]]
 name = "isolation-harness"
 path = "src/bin/isolation-harness.rs"
-required-features = ["process-isolation"]
+required-features = ["process-isolation", "testing"]
 
 [dev-dependencies]
 testing_logger = "0.1.1"
 # Builds small Brotli bombs for the web-font size-cap tests.
 brotli = "9"
-# The DoH server the sandboxed network process asks in the process isolation tests.
-h2 = "0.4.17"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
-tokio-rustls = { version = "0.26", default-features = false }
+# Turns `testing` on for the tests and the isolation harness they run.
+gosub_engine = { path = ".", default-features = false, features = ["testing"] }
 
 [features]
 default = ["sqlite_cookie_store", "process-isolation", "gopher", "finger", "gemini"]
+# gosub_dns's test API, for the tests and the isolation harness. The self dev-dependency
+# above turns it on in the workspace's tests.
+testing = ["gosub_dns/testing"]
 sqlite_cookie_store = ["r2d2", "rusqlite"]
 sqlite_places = ["r2d2", "rusqlite"]
 sqlite_known_hosts = ["r2d2", "rusqlite"]

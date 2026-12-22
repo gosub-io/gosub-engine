@@ -3,6 +3,9 @@ use crate::engine::events::IoCommand;
 use crate::engine::types::IoChannel;
 use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
+#[cfg(feature = "process-isolation")]
+use crate::net::dns_config::for_net_process;
+use crate::net::dns_config::{asker, engine_dns_config, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -200,7 +203,7 @@ impl IoRouter {
 
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)));
         Self::build(engine_ctx, chains, config, files)
     }
@@ -209,7 +212,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_system(engine_ctx: Arc<EngineContext>, system: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), system);
         Self::build(engine_ctx, chains, config, files)
     }
@@ -218,7 +221,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::Chains {
             cached: Arc::clone(&dns),
             uncached: dns,
@@ -230,7 +233,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_upstream(engine_ctx: Arc<EngineContext>, upstream: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         Self::build(engine_ctx, gosub_dns::build_over(&config, upstream), config, files)
     }
 
@@ -338,7 +341,7 @@ impl IoRouter {
         );
         // Off the runtime: the files run to megabytes, and the requests in flight go on.
         let built = tokio::task::spawn_blocking(move || {
-            let config = dns_config_from(&ctx, &files);
+            let config = engine_dns_config(&ctx, &files);
             (config != current).then(|| {
                 let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)));
                 (config, resolver)
@@ -506,64 +509,6 @@ impl IoRouter {
     }
 }
 
-/// The `dns.*` settings, with what the engine adds: whether a proxy is in use, and whether the
-/// embedder answers the fallback question.
-fn dns_config_from(engine_ctx: &EngineContext, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
-    dns_config_with(engine_ctx, files, |name| std::env::var(name).ok())
-}
-
-/// [`dns_config_from`] with `var` in place of the environment.
-fn dns_config_with(
-    engine_ctx: &EngineContext,
-    files: &gosub_dns::SystemFiles,
-    var: impl Fn(&str) -> Option<String>,
-) -> gosub_dns::DnsConfig {
-    let mut config = crate::net::fetcher::dns_config_from(&engine_ctx.config_store, files);
-    config.proxy = proxy_in_use(var);
-    config.prompt = engine_ctx.dns_fallback.enabled();
-    config
-}
-
-/// Whether the environment names a proxy for the engine's connections, read as sonar's
-/// `env_rules` reads it: `HTTP_PROXY` is not taken in a CGI process, `http_proxy` is.
-fn proxy_in_use(var: impl Fn(&str) -> Option<String>) -> bool {
-    let cgi = var("REQUEST_METHOD").is_some();
-    let names: &[&str] = if cgi {
-        &["http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    } else {
-        &[
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ]
-    };
-    names
-        .iter()
-        .any(|name| var(name).is_some_and(|value| !value.trim().is_empty()))
-}
-
-/// The configuration the network process resolves by. On unix it gets no proxy: the sandbox
-/// passes it only the environment variables on its allowlist, and the proxy variables are not
-/// among them, so its connections are direct and its fallback goes past none. On Windows it
-/// inherits the broker's environment, proxy variables included, so the flag stays.
-// Without the network process only its test calls it.
-#[cfg_attr(not(feature = "process-isolation"), allow(dead_code))]
-fn for_net_process(config: &gosub_dns::DnsConfig) -> gosub_dns::DnsConfig {
-    let mut config = config.clone();
-    if cfg!(unix) {
-        config.proxy = false;
-    }
-    config
-}
-
-/// What a resolver in this process puts the fallback question through.
-fn asker(engine_ctx: &EngineContext) -> Arc<dyn gosub_dns::AskFallback> {
-    engine_ctx.dns_fallback.asker(engine_ctx.event_tx.clone())
-}
-
 /// Start the network process if the setting asks for one.
 #[cfg(feature = "process-isolation")]
 fn start_net_process(
@@ -587,10 +532,10 @@ fn start_net_process(
     // them. In-process, each zone reads the store when it first fetches. The DNS configuration
     // is the router's, and goes to the process again when it changes (`reconfigure_dns`).
     let settings = crate::net::FetcherSettings::with_dns(&engine_ctx.config_store, for_net_process(dns));
-    match crate::net::process::client::NetProcess::spawn(vault_line, settings) {
+    let dns_fallback = Some((Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone()));
+    match crate::net::process::client::NetProcess::spawn_asking(vault_line, settings, dns_fallback) {
         Ok(net) => {
             log::info!("network stack running in a separate, sandboxed process");
-            net.on_dns_fallback(Arc::clone(&engine_ctx.dns_fallback), engine_ctx.event_tx.clone());
             let net = Arc::new(net);
             // A respawned vault hands this process a new line through here,
             // and a respawned network process hands the vault its end. Weak
@@ -1105,49 +1050,23 @@ pub(crate) async fn submit_to_io(
     Ok((handle, reply_rx))
 }
 
-/// How long the DNS configuration waits after a system file changed before it is read again:
-/// a file is often written in more than one go.
-const DNS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// How long until a watch on the system files that could not be set is tried again, and
-/// the files are read again with it.
-const DNS_WATCH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Sets `due` to `at`, unless it is due before that: a change waits from the first event,
-/// and not for a retry further off.
-fn sooner(due: &mut Option<tokio::time::Instant>, at: tokio::time::Instant) {
-    *due = Some(due.map_or(at, |due| due.min(at)));
-}
-
-/// One command for a burst of settings changes, until the loop takes it.
-#[derive(Default)]
-struct OneQueued(parking_lot::Mutex<bool>);
-
-impl OneQueued {
-    /// Calls `send` unless a command is queued already. Under the lock: a caller that finds
-    /// one queued returns only once it was sent, so a request it makes next queues behind it.
-    fn send(&self, send: impl FnOnce()) {
-        let mut queued = self.0.lock();
-        if !*queued {
-            *queued = true;
-            send();
-        }
-    }
-
-    /// The command was taken: the next change sends another.
-    fn taken(&self) {
-        *self.0.lock() = false;
-    }
+/// Reads the DNS configuration again, and watches the files the new one was read from.
+async fn reload_dns(router: &IoRouter, reload: &mut DnsReload) {
+    router.reconfigure_dns().await;
+    reload.rewatch(&router.dns_watched());
 }
 
 /// Spawns the IO thread and runs a single fetcher on top. The fetcher config is read from
 /// the settings store per zone, when it first fetches.
 pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
-    spawn_io_thread_reading(engine_ctx, gosub_dns::SystemFiles::default())
+    spawn_io_thread_with(engine_ctx, |ctx| {
+        IoRouter::with_system_files(ctx, gosub_dns::SystemFiles::default())
+    })
 }
 
 /// [`spawn_io_thread`], with the DNS configuration reading the system's resolver files from
 /// `files`.
+#[cfg(test)]
 pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> IoHandle {
     spawn_io_thread_with(engine_ctx, move |ctx| IoRouter::with_system_files(ctx, files))
 }
@@ -1182,23 +1101,12 @@ fn spawn_io_thread_with(
     let join_handle = spawn_named("I/O Thread", async move {
         let router = router(engine_ctx);
 
-        let files_changed = move || {
+        let mut reload = DnsReload::new(move || {
             if let Some(tx) = dns_tx.upgrade() {
                 let _ = tx.send(IoCommand::DnsFilesChanged);
             }
-        };
-        let mut watch = crate::net::dns_watch::DnsWatch::default();
-        let mut dns_due: Option<tokio::time::Instant> = None;
-        // The files were read before the watch was set: read them again once it is, so a
-        // change in between is not missed. Also when a symlinked file points elsewhere now.
-        // A watch that could not be set is tried again later, with the files read again.
-        let rewatch = |watch: &mut crate::net::dns_watch::DnsWatch, due: &mut Option<tokio::time::Instant>| {
-            if watch.update(&router.dns_watched(), files_changed.clone()) {
-                let wait = if watch.failed() { DNS_WATCH_RETRY } else { DNS_SETTLE };
-                sooner(due, tokio::time::Instant::now() + wait);
-            }
-        };
-        rewatch(&mut watch, &mut dns_due);
+        });
+        reload.rewatch(&router.dns_watched());
 
         loop {
             tokio::select! {
@@ -1207,10 +1115,9 @@ fn spawn_io_thread_with(
                     log::trace!("I/O thread received global shutdown signal");
                     break;
                 }
-                _ = tokio::time::sleep_until(dns_due.unwrap_or_else(tokio::time::Instant::now)), if dns_due.is_some() => {
-                    dns_due = None;
-                    router.reconfigure_dns().await;
-                    rewatch(&mut watch, &mut dns_due);
+                _ = tokio::time::sleep_until(reload.due().unwrap_or_else(tokio::time::Instant::now)), if reload.due().is_some() => {
+                    reload.taken();
+                    reload_dns(&router, &mut reload).await;
                 }
                 maybe_req = rx_submit.recv() => {
                     match maybe_req {
@@ -1541,18 +1448,15 @@ fn spawn_io_thread_with(
                         }
                         Some(IoCommand::DnsSettingsChanged) => {
                             settings_pending.taken();
-                            router.reconfigure_dns().await;
-                            rewatch(&mut watch, &mut dns_due);
+                            reload_dns(&router, &mut reload).await;
                         }
-                        Some(IoCommand::DnsFilesChanged) => {
-                            sooner(&mut dns_due, tokio::time::Instant::now() + DNS_SETTLE);
-                        }
+                        Some(IoCommand::DnsFilesChanged) => reload.files_changed(),
                         Some(IoCommand::ClearDnsCache { reply_tx }) => {
                             router.clear_dns_cache().await;
                             let _ = reply_tx.send(());
                         }
                         Some(IoCommand::DnsPromptChanged { reply_tx }) => {
-                            router.reconfigure_dns().await;
+                            reload_dns(&router, &mut reload).await;
                             let _ = reply_tx.send(());
                         }
                         None => break,
@@ -1577,64 +1481,10 @@ fn spawn_io_thread_with(
 mod tests {
     use super::*;
     use crate::engine::events::{EngineEvent, TabCommand};
+    use crate::net::dns_config::{engine_dns_config_with, proxy_in_use};
+    use gosub_dns::test_server::closed_port;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
-
-    /// A file change while a retry of the watch is due later is read after the settle, not
-    /// at the retry; a second change does not push the read further out.
-    #[test]
-    fn a_change_is_read_before_a_later_retry() {
-        let now = tokio::time::Instant::now();
-        let mut due = Some(now + DNS_WATCH_RETRY);
-        sooner(&mut due, now + DNS_SETTLE);
-        assert_eq!(due, Some(now + DNS_SETTLE));
-        sooner(&mut due, now + DNS_SETTLE * 2);
-        assert_eq!(due, Some(now + DNS_SETTLE));
-        let mut none = None;
-        sooner(&mut none, now + DNS_SETTLE);
-        assert_eq!(none, Some(now + DNS_SETTLE));
-    }
-
-    /// A second change made while the first one's command is not queued yet waits for it: a
-    /// request it makes next cannot overtake the command.
-    #[test]
-    fn a_change_waits_for_the_command_queued_for_an_earlier_one() {
-        let queued = Arc::new(OneQueued::default());
-        let (sending, sending_rx) = std::sync::mpsc::channel();
-        let (release, release_rx) = std::sync::mpsc::channel::<()>();
-        let first = std::thread::spawn({
-            let queued = Arc::clone(&queued);
-            move || {
-                queued.send(|| {
-                    sending.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                })
-            }
-        });
-        sending_rx.recv().unwrap();
-
-        let (done, done_rx) = std::sync::mpsc::channel();
-        let second = std::thread::spawn({
-            let queued = Arc::clone(&queued);
-            move || {
-                queued.send(|| panic!("a second command for the same burst"));
-                done.send(()).unwrap();
-            }
-        });
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "a change returned before the command for it was queued"
-        );
-        release.send(()).unwrap();
-        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-        first.join().unwrap();
-        second.join().unwrap();
-
-        queued.taken();
-        let (sent, sent_rx) = std::sync::mpsc::channel();
-        queued.send(move || sent.send(()).unwrap());
-        assert!(sent_rx.try_recv().is_ok(), "no command after the last one was taken");
-    }
 
     /// A tab with its cache disabled never reads the cache, whatever its request asked for,
     /// and a request that may not touch the cache at all keeps that.
@@ -2034,12 +1884,8 @@ mod tests {
         let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
         let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
         let fetchers = router.get_or_spawn_zone_fetchers(ZoneId::new()).unwrap();
-        // A port nothing listens on any more: whether the connection is made does not matter.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Whether the connection is made does not matter.
+        let (_closed, port) = closed_port().unwrap();
         let url = url::Url::parse(&format!("http://a.test:{port}/")).unwrap();
         for reach in [AddressSpace::Loopback, AddressSpace::Public] {
             let before = dns.asked().len();
@@ -2172,9 +2018,6 @@ mod tests {
         accepted
     }
 
-    /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
-    /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
-    /// an IPv6 loopback: the test is skipped there.
     /// Only a machine without an IPv6 loopback skips the tests that need one; running out of
     /// descriptors fails them.
     #[cfg(unix)]
@@ -2187,6 +2030,9 @@ mod tests {
         assert!(!no_ipv6_loopback(&error(libc::EACCES)));
     }
 
+    /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
+    /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
+    /// an IPv6 loopback: the test is skipped there.
     fn first_and_second() -> Option<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
         for _ in 0..8 {
             let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2219,6 +2065,32 @@ mod tests {
         #[cfg(not(any(unix, windows)))]
         let unsupported = false;
         unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
+    }
+
+    /// An I/O thread whose chains, the cache included, are built over a resolver that answers
+    /// 127.0.0.1 and says what it was asked.
+    fn io_with_upstream(ctx: Arc<EngineContext>) -> (IoHandle, Arc<crate::net::fake_dns::FakeDns>) {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(ctx, {
+            let dns = dns.clone();
+            move |ctx| IoRouter::with_upstream(ctx, dns)
+        });
+        (io, dns)
+    }
+
+    /// Tells the I/O thread how `zone_id`'s lookups are cached, as the engine does when it
+    /// makes the zone.
+    fn register(io: &IoHandle, zone_id: ZoneId, dns_cache: DnsCache) {
+        io.subscribe()
+            .send(IoCommand::RegisterZone { zone_id, dns_cache })
+            .unwrap();
+    }
+
+    /// How many names `dns` is asked while `fetch` runs.
+    async fn lookups(dns: &crate::net::fake_dns::FakeDns, fetch: impl std::future::Future) -> usize {
+        let before = dns.asked().len();
+        fetch.await;
+        dns.asked().len() - before
     }
 
     /// A GET of `url` through the I/O thread, as a navigation of `zone`: the body, or the error.
@@ -2269,12 +2141,7 @@ mod tests {
             .unwrap();
         let io = spawn_io_thread(ctx.clone());
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Shared,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Shared);
         assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
 
         // The system mode does not read the remote settings.
@@ -2324,8 +2191,8 @@ mod tests {
         let Some((port, _)) = first_and_second() else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!("gosub-dns-hosts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2349,7 +2216,6 @@ mod tests {
 
         std::fs::write(&files.hosts, "::1 a.test\n").unwrap();
         let got = get_until(&io, zone, &url, |got| got.as_deref() == Ok("second")).await;
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.as_deref(), Ok("second"));
         io.shutdown().await;
     }
@@ -2359,8 +2225,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn reading_the_dns_files_again_leaves_the_runtime_running() {
-        let dir = std::env::temp_dir().join(format!("gosub-dns-slow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2404,7 +2270,6 @@ mod tests {
         });
         assert!(router.reconfigure_dns().await, "the new hosts file was not taken");
         let seen = writer.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(seen > 0, "nothing else ran while the files were read");
     }
 
@@ -2413,8 +2278,8 @@ mod tests {
     /// give none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replaced_resolv_conf_reconfigures_only_when_it_says_something_else() {
-        let dir = std::env::temp_dir().join(format!("gosub-dns-resolv-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2444,7 +2309,6 @@ mod tests {
             router.reconfigure_dns().await,
             "another nameserver gave no new configuration"
         );
-        let _ = std::fs::remove_dir_all(&dir);
         router.shutdown_all().await;
     }
 
@@ -2485,10 +2349,9 @@ mod tests {
     }
 
     /// `doh` mode at a port that refuses the connection, with `dns.remote.fallback = ask`.
-    fn ask_mode(ctx: &EngineContext) -> tokio::net::TcpSocket {
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let url = format!("https://dns.test:{}/q", closed.local_addr().unwrap().port());
+    fn ask_mode(ctx: &EngineContext) -> gosub_dns::test_server::ClosedPort {
+        let (closed, port) = closed_port().unwrap();
+        let url = format!("https://dns.test:{port}/q");
         let string = |value: &str| gosub_config::settings::Setting::String(value.into());
         for (key, value) in [
             ("dns.mode", "doh"),
@@ -2509,17 +2372,10 @@ mod tests {
     ) -> Vec<(String, gosub_dns::FallbackReason)> {
         let mut asked = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let EngineEvent::DnsFallbackAsked {
-                host,
-                reason,
-                proxy,
-                server,
-                ..
-            } = event
-            {
-                assert_eq!(server, "dns.test");
-                assert_eq!(proxy, proxy_in_use(|name| std::env::var(name).ok()));
-                asked.push((host, reason));
+            if let EngineEvent::DnsFallbackAsked(question) = event {
+                assert_eq!(question.server, "dns.test");
+                assert_eq!(question.proxy, proxy_in_use(|name| std::env::var(name).ok()));
+                asked.push((question.host, question.reason));
             }
         }
         asked
@@ -2545,8 +2401,9 @@ mod tests {
         });
         let zone = ZoneId::new();
         let http = format!("http://page.test:{port}/");
+        let (_closed, closed) = closed_port().unwrap();
         let schemes: Vec<String> = if cfg!(feature = "gemini") {
-            vec![http.clone(), format!("gemini://Gem.Test:{}/", closed_port())]
+            vec![http.clone(), format!("gemini://Gem.Test:{closed}/")]
         } else {
             vec![http.clone()]
         };
@@ -2609,7 +2466,8 @@ mod tests {
             let system = system.clone();
             move |ctx| IoRouter::with_system(ctx, system)
         });
-        let failed = get(&io, ZoneId::new(), &format!("http://page.test:{}/", closed_port()))
+        let (_closed, port) = closed_port().unwrap();
+        let failed = get(&io, ZoneId::new(), &format!("http://page.test:{port}/"))
             .await
             .unwrap_err();
         assert!(
@@ -2631,7 +2489,8 @@ mod tests {
         let io = spawn_io_thread_with(ctx.clone(), |ctx| {
             IoRouter::with_system(ctx, crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System))
         });
-        let url = format!("http://page.test:{}/", closed_port());
+        let (_closed, port) = closed_port().unwrap();
+        let url = format!("http://page.test:{port}/");
         assert!(!get(&io, ZoneId::new(), &url)
             .await
             .unwrap_err()
@@ -2644,37 +2503,6 @@ mod tests {
         io.shutdown().await;
     }
 
-    /// A proxy is in use when the environment names one as sonar reads it.
-    #[test]
-    fn a_proxy_is_in_use_when_the_environment_names_one() {
-        let with = |vars: &[(&str, &str)]| {
-            let vars: std::collections::HashMap<String, String> =
-                vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            proxy_in_use(|name| vars.get(name).cloned())
-        };
-        assert!(!with(&[]));
-        assert!(!with(&[("HTTPS_PROXY", "  "), ("NO_PROXY", "*")]));
-        for name in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            assert!(with(&[(name, "http://proxy.test:3128")]), "{name}");
-        }
-        // Not taken in a CGI process, where it could come from a request header.
-        assert!(!with(&[
-            ("REQUEST_METHOD", "GET"),
-            ("HTTP_PROXY", "http://proxy.test:3128")
-        ]));
-        assert!(with(&[
-            ("REQUEST_METHOD", "GET"),
-            ("http_proxy", "http://proxy.test:3128")
-        ]));
-    }
-
     /// With a proxy named in the environment, the question the engine's resolver asks says so,
     /// in the event the embedder gets; without one it says not.
     #[tokio::test]
@@ -2685,31 +2513,19 @@ mod tests {
             ctx.dns_fallback.set_enabled(true);
             let mut events = ctx.event_tx.subscribe();
             let var = |name: &str| (proxy && name == "HTTPS_PROXY").then(|| "http://proxy.test:3128".to_string());
-            let config = dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
+            let config = engine_dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
             let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;
             assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
-                    EngineEvent::DnsFallbackAsked { proxy, .. } => Some(proxy),
+                    EngineEvent::DnsFallbackAsked(question) => Some(question.proxy),
                     _ => None,
                 })
                 .collect();
             assert_eq!(told, [proxy]);
         }
-    }
-
-    /// The network process gets no proxy flag where the sandbox leaves the proxy variables
-    /// out of its environment (unix); on Windows it inherits them, and the flag.
-    #[test]
-    fn the_network_process_is_told_no_proxy() {
-        let mut config = gosub_dns::DnsConfig::default();
-        config.proxy = true;
-        config.prompt = true;
-        let sent = for_net_process(&config);
-        assert_eq!(sent.proxy, !cfg!(unix));
-        assert!(sent.prompt);
     }
 
     /// Clearing the DNS cache flushes the resolver the router resolves through.
@@ -2719,16 +2535,6 @@ mod tests {
         let router = IoRouter::with_resolver(test_engine_ctx(), dns.clone());
         router.clear_dns_cache().await;
         assert_eq!(dns.flushed(), 1);
-    }
-
-    /// A port nothing listens on any more: a fetch to it looks its name up and fails, and
-    /// leaves no pooled connection that would skip the next lookup.
-    fn closed_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
     }
 
     /// Through the I/O thread: a zone registered without the DNS cache asks the upstream for
@@ -2744,23 +2550,15 @@ mod tests {
             &["http"]
         };
         for scheme in schemes {
-            let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-            let io = spawn_io_thread_with(test_engine_ctx(), {
-                let dns = dns.clone();
-                move |ctx| IoRouter::with_upstream(ctx, dns)
-            });
+            let (io, dns) = io_with_upstream(test_engine_ctx());
             let (off, shared, unregistered) = (ZoneId::new(), ZoneId::new(), ZoneId::new());
-            for (zone_id, dns_cache) in [(off, DnsCache::Off), (shared, DnsCache::Shared)] {
-                io.subscribe()
-                    .send(IoCommand::RegisterZone { zone_id, dns_cache })
-                    .unwrap();
-            }
-            let url = format!("{scheme}://a.test:{}/", closed_port());
+            register(&io, off, DnsCache::Off);
+            register(&io, shared, DnsCache::Shared);
+            let (_closed, port) = closed_port().unwrap();
+            let url = format!("{scheme}://a.test:{port}/");
             let mut asked = Vec::new();
             for zone in [off, off, shared, shared, unregistered, unregistered] {
-                let before = dns.asked().len();
-                let _ = get(&io, zone, &url).await;
-                asked.push(dns.asked().len() - before);
+                asked.push(lookups(&dns, get(&io, zone, &url)).await);
             }
             // A fetch that comes in after its zone closed is cancelled: nothing is looked up.
             io.shutdown_zone(off).await.unwrap();
@@ -2774,9 +2572,7 @@ mod tests {
                 asked.push(dns.asked().len() - before);
             }
             io.clear_dns_cache().await;
-            let before = dns.asked().len();
-            let _ = get(&io, shared, &url).await;
-            asked.push(dns.asked().len() - before);
+            asked.push(lookups(&dns, get(&io, shared, &url)).await);
             let n = asked[0];
             assert!(n > 0, "{scheme}: {asked:?}");
             assert_eq!(
@@ -2792,32 +2588,19 @@ mod tests {
     /// and spawns no fetchers, so none are left to keep the new zone off the cache.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zone_id_registered_again_gets_its_own_dns_cache() {
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-        let io = spawn_io_thread_with(test_engine_ctx(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
-        let (zone, url) = (ZoneId::new(), format!("http://a.test:{}/", closed_port()));
-        let register = |dns_cache| {
-            io.subscribe()
-                .send(IoCommand::RegisterZone {
-                    zone_id: zone,
-                    dns_cache,
-                })
-                .unwrap();
-        };
-        register(DnsCache::Off);
+        let (io, dns) = io_with_upstream(test_engine_ctx());
+        let (_closed, port) = closed_port().unwrap();
+        let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
+        register(&io, zone, DnsCache::Off);
         let _ = get(&io, zone, &url).await;
         io.shutdown_zone(zone).await.unwrap();
         // A fetch of the closed zone, after its shutdown.
         let late = get(&io, zone, &url).await;
         assert!(late.as_ref().is_err_and(|e| e.contains("Cancelled")), "{late:?}");
-        register(DnsCache::Shared);
+        register(&io, zone, DnsCache::Shared);
         let mut asked = Vec::new();
         for _ in 0..2 {
-            let before = dns.asked().len();
-            let _ = get(&io, zone, &url).await;
-            asked.push(dns.asked().len() - before);
+            asked.push(lookups(&dns, get(&io, zone, &url)).await);
         }
         assert_eq!(asked, [1, 0], "the zone registered again does not use the cache");
         io.shutdown().await;
@@ -2827,22 +2610,13 @@ mod tests {
     /// also when the zone never fetched before it closed. Another zone is served as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fetch_of_a_closed_zone_is_cancelled_whatever_it_asks_for() {
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-        let io = spawn_io_thread_with(test_engine_ctx(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
+        let (io, dns) = io_with_upstream(test_engine_ctx());
         let (closed, open) = (ZoneId::new(), ZoneId::new());
-        for zone_id in [closed, open] {
-            io.subscribe()
-                .send(IoCommand::RegisterZone {
-                    zone_id,
-                    dns_cache: DnsCache::Off,
-                })
-                .unwrap();
-        }
+        register(&io, closed, DnsCache::Off);
+        register(&io, open, DnsCache::Off);
         io.shutdown_zone(closed).await.unwrap();
-        let (http, data) = (format!("http://a.test:{}/", closed_port()), "data:text/plain,hi");
+        let (_closed, port) = closed_port().unwrap();
+        let (http, data) = (format!("http://a.test:{port}/"), "data:text/plain,hi");
         for url in [http.as_str(), data] {
             let before = dns.asked().len();
             let got = get(&io, closed, url).await;
@@ -2866,14 +2640,10 @@ mod tests {
 
         let io = spawn_io_thread(test_engine_ctx());
         let zone = ZoneId::new();
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Off,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Off);
         io.shutdown_zone(zone).await.unwrap();
-        let http = format!("http://127.0.0.1:{}/", closed_port());
+        let (_closed, port) = closed_port().unwrap();
+        let http = format!("http://127.0.0.1:{port}/");
         for url in [http.as_str(), "data:text/plain,hi"] {
             let nav = NavigationId::new();
             let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap())
@@ -2905,22 +2675,14 @@ mod tests {
         let Some((port, _)) = first_and_second() else {
             return;
         };
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
         let ctx = test_engine_ctx();
-        let io = spawn_io_thread_with(ctx.clone(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
+        let (io, dns) = io_with_upstream(ctx.clone());
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Shared,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Shared);
         // Warmed on a closed port: no connection is kept there that a request could reuse
         // without a lookup.
-        let closed = format!("http://a.test:{}/", closed_port());
+        let (_closed, port) = closed_port().unwrap();
+        let closed = format!("http://a.test:{port}/");
         for _ in 0..2 {
             let _ = get(&io, zone, &closed).await;
         }

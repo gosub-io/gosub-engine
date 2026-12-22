@@ -1,11 +1,8 @@
 // Example code: panicking on bad input is the desired behavior, as in any test code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use gosub_engine::{
-    events::EngineEvent,
-    storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService},
-    zone::ZoneConfig,
-    zone::{DnsCache, ZoneServices},
-    DefaultRenderConfig, EngineConfig, EngineError, GosubEngine,
+    events::EngineEvent, zone::ZoneConfig, zone::ZoneServices, DefaultRenderConfig, EngineConfig, EngineError,
+    GosubEngine,
 };
 use gosub_render_pipeline::render::{DefaultCompositor, Viewport};
 
@@ -118,17 +115,7 @@ async fn run() -> Result<(), EngineError> {
 
     // Create the services for this zone. These services are automatically provided to the tabs
     // created in the zone, but can be overridden on a per-tab basis if needed.
-    let zone_services = ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
-        cookie_jar: None,
-        partition_policy: PartitionPolicy::None,
-        places: None,
-        dns_cache: DnsCache::Shared,
-    };
+    let zone_services = ZoneServices::default();
 
     // Create the zone. Note that we can define our own zone ID to keep zones deterministic
     // (like a user profile), and we give the zone handle to the event channel so we can

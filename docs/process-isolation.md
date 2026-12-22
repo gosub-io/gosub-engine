@@ -569,7 +569,8 @@ vault) is tracked separately; see [Known limits](#known-limits-and-roadmap).
   `renderer-soak` hammers one renderer with hundreds of navigations and checks
   memory stays flat; `engine-remote-latency <backend> [local|remote]` times
   keystrokes and toggles from the tab command to the next composited frame
-  in either mode.
+  in either mode. The harness is built with the `testing` feature:
+  `cargo run -p gosub_engine --features testing --bin isolation-harness -- <tool>`.
 - `examples/mini-browser` is a minimal winit embedder with everything switched
   on; `Ctrl+P` prints the live process tree and the renderer pool.
 

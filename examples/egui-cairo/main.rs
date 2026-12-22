@@ -7,9 +7,9 @@
 
 use eframe::{egui, CreationContext};
 use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemorySessionStore, PartitionPolicy, SqliteLocalStore, StorageService};
+use gosub_engine::storage::{InMemorySessionStore, SqliteLocalStore, StorageService};
 use gosub_engine::tab::{TabHandle, TabId};
-use gosub_engine::zone::{DnsCache, Zone, ZoneConfig, ZoneId, ZoneServices};
+use gosub_engine::zone::{Zone, ZoneConfig, ZoneId, ZoneServices};
 use gosub_engine::DefaultRenderConfig;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backend::ExternalHandle;
@@ -120,11 +120,7 @@ impl BrowserApp {
                 Arc::new(SqliteLocalStore::new(":memory:").expect("local store")),
                 Arc::new(InMemorySessionStore::new()),
             )),
-            cookie_store: None,
-            cookie_jar: None,
-            partition_policy: PartitionPolicy::None,
-            places: None,
-            dns_cache: DnsCache::Shared,
+            ..ZoneServices::default()
         };
 
         let mut zone = engine

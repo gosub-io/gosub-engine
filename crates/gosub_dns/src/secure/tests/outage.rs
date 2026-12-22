@@ -1,0 +1,965 @@
+use super::*;
+
+#[tokio::test]
+async fn doh_and_dot_answer() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, fallback) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+            doh,
+            PROBE_EVERY,
+        );
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()],
+            "doh {doh}"
+        );
+        assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+        assert!(answer.valid_until.is_some());
+        assert!(server.asked().iter().any(|name| name == "a.test"));
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// Every query is padded to a multiple of 128 bytes (RFC 8467 section 4.1), so its size
+/// tells the name's length only to the nearest block. The edge name is 128 bytes with an
+/// empty padding option, and one byte more needs the next block; the long one is over 128
+/// bytes unpadded. The alias is asked twice, for itself and for its target.
+#[tokio::test]
+async fn doh_and_dot_queries_are_padded_to_a_multiple_of_128_bytes() {
+    let edge = format!("{}.{}.test", "x".repeat(63), "y".repeat(26));
+    let over = format!("{}.{}.test", "x".repeat(63), "y".repeat(27));
+    let long = format!("{0}.{0}.{0}.test", "z".repeat(63));
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, _) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Off),
+            doh,
+            PROBE_EVERY,
+        );
+        let names = [
+            ("a.test", 128),
+            (edge.as_str(), 128),
+            (over.as_str(), 256),
+            (long.as_str(), 256),
+        ];
+        for (name, size) in names {
+            let _ = lookup(&dns, name, Purpose::Page).await;
+            let asked: Vec<Asked> = server.asked.lock().iter().filter(|a| a.name == name).cloned().collect();
+            assert_eq!(asked.len(), 2, "doh {doh} {name}: {asked:?}");
+            assert!(
+                asked.iter().all(|a| a.padded && a.size == size),
+                "doh {doh} {name}: {asked:?}"
+            );
+        }
+        lookup(&dns, "alias.test", Purpose::Page).await.unwrap();
+        let asked = server.asked.lock().clone();
+        assert!(asked.iter().any(|a| a.name == "alias.test"), "doh {doh}");
+        assert!(
+            asked.iter().all(|a| a.padded && a.size % 128 == 0),
+            "doh {doh}: {asked:?}"
+        );
+    }
+}
+
+/// A server that answers with the alias only is asked for its target over the same
+/// connection. A target that then gets no answer is a timeout, not an outage: the server
+/// answered the alias.
+#[tokio::test]
+async fn an_alias_without_its_addresses_is_followed() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, fallback) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+            doh,
+            PROBE_EVERY,
+        );
+        let answer = lookup(&dns, "alias.test", Purpose::Page).await.unwrap();
+        assert_eq!(
+            ips(&answer),
+            ["2001:db8::1".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()],
+            "doh {doh}"
+        );
+        assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+
+        assert_eq!(
+            lookup(&dns, "toslow.test", Purpose::Page).await,
+            Err(ResolveError::Timeout)
+        );
+        assert!(dns.inner.outage.lock().is_none(), "doh {doh}");
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// An answer is never an outage, whatever it says: a filtering server may block a name
+/// that way.
+#[tokio::test]
+async fn an_error_answer_does_not_fall_back() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, fallback) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+            doh,
+            PROBE_EVERY,
+        );
+        assert_eq!(
+            lookup(&dns, "nx.test", Purpose::Page).await,
+            Err(ResolveError::NotFound)
+        );
+        let failed = lookup(&dns, "fail.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.contains("Server Failure")),
+            "doh {doh}: {failed:?}"
+        );
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+        // Not an outage either: the next lookup asks the server again.
+        lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    }
+}
+
+/// A certificate the trust store does not accept, or one for another name: it fails, and
+/// never falls back. The certificate is checked against the server's name, not the
+/// address it is reached at.
+#[tokio::test]
+async fn a_rejected_certificate_does_not_fall_back() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (stranger, _) = certificates(&["dns.test"], doh);
+        let for_the_ip = serve(doh, &["127.0.0.1"], Behaviour::Answer).await;
+        for (port, ca) in [(server.port, &stranger), (for_the_ip.port, &for_the_ip.ca)] {
+            let (dns, fallback) = secure(&remote(port, ca, doh, LOOPBACK, Fallback::Silent), doh, PROBE_EVERY);
+            let failed = lookup(&dns, "a.test", Purpose::Page).await;
+            assert!(
+                matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+                "doh {doh}: {failed:?}"
+            );
+            assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+        }
+        assert!(server.asked().is_empty() && for_the_ip.asked().is_empty());
+    }
+}
+
+/// A server that takes the query and never answers, and a port nothing listens on: with
+/// `silent` the system resolver answers, with `off` the lookup fails.
+#[tokio::test]
+async fn an_unreachable_server_falls_back_only_with_silent() {
+    for doh in [true, false] {
+        let silent = serve(doh, &["dns.test"], Behaviour::Silent).await;
+        let (_closed, closed_port) = closed_port().unwrap();
+        for (port, what) in [(silent.port, "silent"), (closed_port, "closed")] {
+            let (dns, fallback) = secure(
+                &remote(port, &silent.ca, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                PROBE_EVERY,
+            );
+            let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, Source::System, "doh {doh}, {what}");
+            assert_eq!(ips(&answer), [SYSTEM_IP]);
+            assert_eq!(fallback.asked(), ["a.test"]);
+
+            let (dns, fallback) = secure(
+                &remote(port, &silent.ca, doh, LOOPBACK, Fallback::Off),
+                doh,
+                PROBE_EVERY,
+            );
+            let failed = lookup(&dns, "a.test", Purpose::Page).await;
+            assert!(
+                matches!(failed, Err(ResolveError::Timeout | ResolveError::Upstream(_))),
+                "doh {doh}, {what}: {failed:?}"
+            );
+            assert!(fallback.asked().is_empty());
+        }
+    }
+}
+
+/// A DoH error status is an answer from the server, not an outage. Its body is the
+/// server's text: kept, cut short.
+#[tokio::test]
+async fn a_doh_error_status_does_not_fall_back() {
+    let server = serve(true, &["dns.test"], Behaviour::Unavailable).await;
+    let (dns, fallback) = secure(
+        &remote(server.port, &server.ca, true, LOOPBACK, Fallback::Silent),
+        true,
+        PROBE_EVERY,
+    );
+    let failed = lookup(&dns, "a.test", Purpose::Page).await;
+    let want = format!("the DoH server answered 503 Service Unavailable: {}", "x".repeat(200));
+    assert_eq!(failed, Err(ResolveError::Upstream(want)));
+    assert!(fallback.asked().is_empty());
+}
+
+/// Two addresses, a rejected certificate at one and no answer at the other: hickory makes a
+/// timeout of that, but it is a certificate failure, not an outage.
+#[tokio::test]
+async fn a_rejected_certificate_next_to_a_silent_server_is_still_a_certificate_failure() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let bad = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
+        let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
+        // Only the silent one's CA is trusted.
+        let (dns, fallback) = secure(
+            &remote(bad.port, &silent.ca, doh, BOTH_LOOPBACKS, Fallback::Silent),
+            doh,
+            PROBE_EVERY,
+        );
+        let failed = lookup(&dns, "a.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+            "doh {doh}: {failed:?}"
+        );
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}
+
+/// During an outage a lookup does not wait for the server; after `probe_every` one lookup
+/// tries it again, and its answer ends the outage.
+#[tokio::test]
+async fn an_outage_does_not_wait_and_ends_at_the_first_answer() {
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let probe_every = Duration::from_millis(800);
+    let (dns, _) = secure(
+        &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+        false,
+        probe_every,
+    );
+    let first = lookup(&dns, "a.test", Purpose::Page).await;
+    assert_eq!(first, Err(ResolveError::Timeout));
+    let asked = server.asked().len();
+
+    let started = Instant::now();
+    assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    // Asking the server would take the 500ms timeout.
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.asked().len(), asked, "asked during the outage");
+
+    server.set(Behaviour::Answer);
+    tokio::time::sleep(probe_every).await;
+    // This one goes to the fallback, and tries the server on the side.
+    assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    let mut answer = Err(ResolveError::Timeout);
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer = lookup(&dns, "a.test", Purpose::Page).await;
+        if answer.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(answer.map(|a| a.source), Ok(Source::Dot));
+}
+
+/// No bootstrap address, and the server's name does not resolve when the resolver is
+/// built: it is built anyway, the lookup is an outage, and it works once the name
+/// resolves.
+#[tokio::test]
+async fn a_server_name_that_does_not_resolve_yet_is_an_outage() {
+    let server = serve(true, &["dns.test"], Behaviour::Answer).await;
+    let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    bootstrap.fail.store(true, Ordering::SeqCst);
+    let (dns, _) = secure_over(
+        &remote(server.port, &server.ca, true, &[], Fallback::Silent),
+        true,
+        bootstrap.clone(),
+        Duration::ZERO,
+    );
+    assert!(bootstrap.asked().is_empty(), "looked up at build time");
+    let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    assert_eq!(answer.source, Source::System);
+    assert_eq!(bootstrap.asked(), ["dns.test"]);
+
+    bootstrap.fail.store(false, Ordering::SeqCst);
+    let mut answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    for _ in 0..50 {
+        if answer.source == Source::Doh {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    }
+    assert_eq!(answer.source, Source::Doh);
+    assert!(server.asked().iter().any(|name| name == "a.test"));
+}
+
+/// The hosts file answers during an outage too.
+#[tokio::test]
+async fn the_hosts_file_answers_during_an_outage() {
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let mut remote = remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off);
+    remote.hosts = Some(b"192.0.2.50 h.test\n".to_vec());
+    let (dns, _) = secure(&remote, false, PROBE_EVERY);
+    assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    let answer = lookup(&dns, "h.test", Purpose::Page).await.unwrap();
+    assert_eq!(
+        (answer.source, ips(&answer)),
+        (Source::Hosts, vec!["192.0.2.50".parse().unwrap()])
+    );
+}
+
+/// Without a bootstrap address the server's name is looked up again after an outage, and
+/// after every probe that finds none: the address it had may be what stopped working.
+#[tokio::test]
+async fn the_server_name_is_looked_up_again_after_an_outage() {
+    let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+    // Nothing answers DNS there.
+    let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    let (dns, _) = secure_over(
+        &remote(server.port, &server.ca, false, &[], Fallback::Off),
+        false,
+        bootstrap.clone(),
+        Duration::ZERO,
+    );
+    assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
+    // A probe that still gets nowhere.
+    for _ in 0..100 {
+        if bootstrap.asked().len() >= 2 {
+            break;
+        }
+        let _ = lookup(&dns, "a.test", Purpose::Page).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    *bootstrap.ips.lock() = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let mut answer = lookup(&dns, "a.test", Purpose::Page).await;
+    for _ in 0..100 {
+        if answer.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer = lookup(&dns, "a.test", Purpose::Page).await;
+    }
+    assert_eq!(answer.map(|a| a.source), Ok(Source::Dot));
+    assert!(bootstrap.asked().len() >= 3, "{:?}", bootstrap.asked());
+}
+
+/// A listener on 127.0.0.1 and one on ::1, on the same port: a server has one port. `None`
+/// without IPv6 loopback.
+async fn both_loopbacks() -> Option<(TcpListener, TcpListener)> {
+    for _ in 0..20 {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            Ok(v6) => return Some((v4, v6)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => {
+                eprintln!("skipped: no IPv6 loopback ({e})");
+                return None;
+            }
+        }
+    }
+    panic!("no port free on both loopback addresses");
+}
+
+/// A name the server is slow on, while it answers the rest: a timeout for that name, not
+/// an outage for every name.
+#[tokio::test]
+async fn one_slow_name_is_not_an_outage() {
+    // Answered with addresses, without, and with one query answered at once and the other
+    // never: that one answer counts from when it came in.
+    for other in ["a.test", "empty.test", "half.test"] {
+        for doh in [true, false] {
+            let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+            let (dns, fallback) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+                doh,
+                PROBE_EVERY,
+            );
+            let dns = Arc::new(dns);
+            let slow = tokio::spawn({
+                let dns = Arc::clone(&dns);
+                async move { lookup(&*dns, "slow.test", Purpose::Page).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = lookup(&*dns, other, Purpose::Page).await;
+            assert_eq!(slow.await.unwrap(), Err(ResolveError::Timeout), "{other}, doh {doh}");
+            let answer = lookup(&*dns, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+            assert!(fallback.asked().is_empty(), "{other}: {:?}", fallback.asked());
+        }
+    }
+}
+
+/// A reply that is no DNS message is no answer: it does not show the server is there for
+/// a name that gets nothing.
+#[tokio::test]
+async fn a_reply_that_is_no_answer_does_not_keep_a_slow_name_from_an_outage() {
+    let server = serve(true, &["dns.test"], Behaviour::Answer).await;
+    let (dns, fallback) = secure(
+        &remote(server.port, &server.ca, true, LOOPBACK, Fallback::Silent),
+        true,
+        PROBE_EVERY,
+    );
+    let dns = Arc::new(dns);
+    let slow = tokio::spawn({
+        let dns = Arc::clone(&dns);
+        async move { lookup(&*dns, "slow.test", Purpose::Page).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let garbage = lookup(&*dns, "garbage.test", Purpose::Page).await;
+    assert!(matches!(garbage, Err(ResolveError::Upstream(_))), "{garbage:?}");
+    assert_eq!(slow.await.unwrap().map(|a| a.source), Ok(Source::System));
+    assert_eq!(fallback.asked(), ["slow.test"]);
+}
+
+/// One query of a lookup answered, the other not: the server is there, so it is no
+/// outage, whichever of the two went unanswered.
+#[tokio::test]
+async fn one_query_answered_is_not_an_outage() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (dns, fallback) = secure(
+            &remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent),
+            doh,
+            PROBE_EVERY,
+        );
+        for name in ["mixed.test", "mixed2.test", "half.test"] {
+            let failed = lookup(&dns, name, Purpose::Page).await;
+            assert!(failed.is_err(), "doh {doh}, {name}: {failed:?}");
+        }
+        assert!(fallback.asked().is_empty(), "doh {doh}: {:?}", fallback.asked());
+        lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    }
+}
+
+/// Any answer from the server ends an outage, an error included: the next lookup gets
+/// what the server says.
+#[tokio::test]
+async fn an_error_answer_ends_an_outage() {
+    let server = serve(true, &["dns.test"], Behaviour::Silent).await;
+    let probe_every = Duration::from_millis(1000);
+    let (dns, _) = secure(
+        &remote(server.port, &server.ca, true, LOOPBACK, Fallback::Off),
+        true,
+        probe_every,
+    );
+    assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    server.set(Behaviour::Answer);
+    tokio::time::sleep(probe_every).await;
+    // The probe, with a name that does not exist.
+    assert_eq!(lookup(&dns, "nx.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    // Well before the next probe would be due.
+    let mut answer = Err(ResolveError::Timeout);
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer = lookup(&dns, "a.test", Purpose::Page).await;
+        if answer.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(answer.map(|a| a.source), Ok(Source::Doh));
+}
+
+/// An answer is an answer, even when another address of the server presented a
+/// certificate that was rejected on the way.
+#[tokio::test]
+async fn an_answer_next_to_a_rejected_certificate_is_used() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let good = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
+        // Its CA is not trusted.
+        let _bad = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let (dns, _) = secure(
+            &remote(good.port, &good.ca, doh, BOTH_LOOPBACKS, Fallback::Off),
+            doh,
+            PROBE_EVERY,
+        );
+        for _ in 0..6 {
+            let answer = lookup(&dns, "a.test", Purpose::Page).await;
+            assert!(answer.is_ok(), "doh {doh}: {answer:?}");
+        }
+    }
+}
+
+/// An outage is logged when it starts, not for each lookup in it.
+#[tokio::test]
+async fn an_outage_is_logged_once() {
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let (dns, _) = secure(
+        &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+        false,
+        PROBE_EVERY,
+    );
+    // At once, so all five find the server unreachable.
+    let dns = Arc::new(dns);
+    let lookups: Vec<_> = (0..5)
+        .map(|_| {
+            let dns = Arc::clone(&dns);
+            tokio::spawn(async move { lookup(&*dns, "a.test", Purpose::Page).await })
+        })
+        .collect();
+    for lookup in lookups {
+        assert_eq!(lookup.await.unwrap(), Err(ResolveError::Timeout));
+    }
+    assert_eq!(lookup(&*dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    assert_eq!(dns.inner.logged.load(Ordering::SeqCst), 1);
+}
+
+/// A system resolver that takes `delay` to say a name does not resolve.
+struct SlowFailing {
+    delay: Duration,
+    asked: AtomicUsize,
+}
+
+impl Resolver for SlowFailing {
+    fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Err(ResolveError::Timeout)
+        })
+    }
+
+    fn flush(&self) {}
+}
+
+/// Lookups that come in together while the server's name does not resolve wait for one
+/// lookup of the name, not each for one of their own.
+#[tokio::test]
+async fn lookups_at_once_share_the_failed_server_name_lookup() {
+    for fallback in [Fallback::Off, Fallback::Silent] {
+        let bootstrap = Arc::new(SlowFailing {
+            delay: Duration::from_millis(300),
+            asked: AtomicUsize::new(0),
+        });
+        let (ca, _) = certificates(&["dns.test"], true);
+        let dns = Arc::new(
+            secure_over(
+                &remote(1, &ca, true, &[], fallback),
+                true,
+                bootstrap.clone(),
+                PROBE_EVERY,
+            )
+            .0,
+        );
+        let started = Instant::now();
+        let lookups: Vec<_> = (0..10)
+            .map(|i| {
+                let dns = Arc::clone(&dns);
+                tokio::spawn(async move { lookup(&*dns, &format!("n{i}.test"), Purpose::Page).await })
+            })
+            .collect();
+        for lookup in lookups {
+            let answer = lookup.await.unwrap();
+            assert_eq!(answer.is_ok(), fallback == Fallback::Silent, "{fallback:?}: {answer:?}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(bootstrap.asked.load(Ordering::SeqCst), 1, "{fallback:?}");
+    }
+}
+
+/// An error answer is the server's answer, even when another address of the server
+/// presented a certificate that was rejected on the way.
+#[tokio::test]
+async fn an_error_answer_next_to_a_rejected_certificate_is_the_answer() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let good = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
+        // Its CA is not trusted.
+        let _bad = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
+        let (dns, _) = secure(
+            &remote(good.port, &good.ca, doh, BOTH_LOOPBACKS, Fallback::Off),
+            doh,
+            PROBE_EVERY,
+        );
+        for _ in 0..3 {
+            let missing = lookup(&dns, "nx.test", Purpose::Page).await;
+            assert_eq!(missing, Err(ResolveError::NotFound), "doh {doh}");
+            let empty = lookup(&dns, "empty.test", Purpose::Page).await;
+            assert_eq!(empty, Err(ResolveError::NoAddresses), "doh {doh}");
+            let failed = lookup(&dns, "fail.test", Purpose::Page).await;
+            assert!(
+                matches!(&failed, Err(ResolveError::Upstream(e)) if !e.contains("certificate")),
+                "doh {doh}: {failed:?}"
+            );
+        }
+    }
+}
+
+/// The same name asked again while the first lookup of it waits shares its try, and its
+/// verdict: a rejected certificate next to a silent address stays a certificate failure.
+#[tokio::test]
+async fn a_name_asked_again_while_it_is_asked_gets_the_certificate_failure() {
+    for doh in [true, false] {
+        for fallback_mode in [Fallback::Silent, Fallback::Off] {
+            let Some((v4, v6)) = both_loopbacks().await else { return };
+            // Its CA is not trusted.
+            let bad = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
+            let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
+            let (dns, fallback) = secure(
+                &remote(bad.port, &silent.ca, doh, BOTH_LOOPBACKS, fallback_mode),
+                doh,
+                PROBE_EVERY,
+            );
+            let dns = Arc::new(dns);
+            let first = tokio::spawn({
+                let dns = Arc::clone(&dns);
+                async move { lookup(&*dns, "a.test", Purpose::Page).await }
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let second = lookup(&*dns, "a.test", Purpose::Page).await;
+            for (which, result) in [("first", first.await.unwrap()), ("second", second)] {
+                assert!(
+                    matches!(&result, Err(ResolveError::Upstream(e)) if e.contains("certificate")),
+                    "doh {doh}, {fallback_mode:?}, {which}: {result:?}"
+                );
+            }
+            assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+            assert_eq!(dns.inner.logged.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// A slow name asked again after the server answered another name: the try it joins was
+/// sent before that answer, so it is no outage.
+#[tokio::test]
+async fn a_slow_name_asked_again_after_another_answer_is_not_an_outage() {
+    for doh in [true, false] {
+        for fallback_mode in [Fallback::Silent, Fallback::Off] {
+            let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+            let (dns, fallback) = secure(
+                &remote(server.port, &server.ca, doh, LOOPBACK, fallback_mode),
+                doh,
+                PROBE_EVERY,
+            );
+            let dns = Arc::new(dns);
+            let slow = || {
+                let dns = Arc::clone(&dns);
+                tokio::spawn(async move { lookup(&*dns, "slow.test", Purpose::Page).await })
+            };
+            let first = slow();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            lookup(&*dns, "a.test", Purpose::Page).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let second = slow();
+            for result in [first.await.unwrap(), second.await.unwrap()] {
+                assert_eq!(result, Err(ResolveError::Timeout), "doh {doh}, {fallback_mode:?}");
+            }
+            let answer = lookup(&*dns, "a.test", Purpose::Page).await.unwrap();
+            assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+            assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+            assert_eq!(dns.inner.logged.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// A system resolver that panics the first time it is asked.
+struct PanicsOnce {
+    panicked: AtomicBool,
+    then: Arc<Fake>,
+}
+
+impl Resolver for PanicsOnce {
+    fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("the first lookup panics");
+        }
+        self.then.resolve(name, purpose)
+    }
+
+    fn flush(&self) {}
+}
+
+/// A lookup that takes the result of a shared try only after a newer outage began does
+/// not end that outage: the reply ended an outage when it came in, not when it is read.
+#[tokio::test]
+async fn an_answer_read_late_does_not_end_a_newer_outage() {
+    let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+    let (dns, _) = secure(
+        &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+        false,
+        PROBE_EVERY,
+    );
+    let crate::Host::Name(name) = crate::Host::parse("a.test").unwrap() else {
+        panic!("a.test is a name")
+    };
+    // Starts the try, and is not polled again until the end.
+    let mut late = Box::pin({
+        let inner = Arc::clone(&dns.inner);
+        let name = name.clone();
+        async move { inner.resolve(&name, Purpose::Page).await }
+    });
+    assert!((&mut late).now_or_never().is_none());
+    // Shares the try and drives it to the answer.
+    let inner = Arc::clone(&dns.inner);
+    let first = tokio::spawn(async move { inner.resolve(&name, Purpose::Page).await });
+    assert_eq!(first.await.unwrap().map(|a| a.source), Ok(Source::Dot));
+
+    server.set(Behaviour::Silent);
+    assert_eq!(lookup(&dns, "b.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    assert!(dns.inner.outage.lock().is_some());
+
+    assert_eq!(late.await.map(|a| a.source), Ok(Source::Dot));
+    assert!(dns.inner.outage.lock().is_some(), "the late reader ended the outage");
+}
+
+/// A certificate rejected by the probe ends an outage: the lookups after it fail on the
+/// certificate instead of going to the system resolver.
+#[tokio::test]
+async fn a_rejected_certificate_ends_an_outage() {
+    for doh in [true, false] {
+        // Bound but not listening: connections are refused.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.set_reuseaddr(true).unwrap();
+        closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        let (trusted, _) = certificates(&["dns.test"], doh);
+        let probe_every = Duration::from_millis(200);
+        let (dns, fallback) = secure(
+            &remote(port, &trusted, doh, LOOPBACK, Fallback::Silent),
+            doh,
+            probe_every,
+        );
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, Source::System, "doh {doh}");
+        assert!(dns.inner.outage.lock().is_some());
+
+        // The same port now has a server whose CA is not trusted.
+        drop(closed);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let _stranger = serve_on(listener, doh, &["dns.test"], Behaviour::Answer);
+        tokio::time::sleep(probe_every).await;
+        // Falls back, and probes the server on the side.
+        assert_eq!(
+            lookup(&dns, "a.test", Purpose::Page).await.unwrap().source,
+            Source::System
+        );
+        for _ in 0..50 {
+            if dns.inner.outage.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dns.inner.outage.lock().is_none(), "doh {doh}: the outage did not end");
+        let asked = fallback.asked().len();
+        let failed = lookup(&dns, "a.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+            "doh {doh}: {failed:?}"
+        );
+        assert_eq!(fallback.asked().len(), asked);
+    }
+}
+
+/// A try that panics costs that lookup, not every later lookup of the name.
+#[tokio::test]
+async fn a_try_that_panics_is_taken_off_the_list() {
+    let server = serve(false, &["dns.test"], Behaviour::Answer).await;
+    let bootstrap = Arc::new(PanicsOnce {
+        panicked: AtomicBool::new(false),
+        then: Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    });
+    let (dns, _) = secure_over(
+        &remote(server.port, &server.ca, false, &[], Fallback::Off),
+        false,
+        bootstrap,
+        PROBE_EVERY,
+    );
+    let first = lookup(&dns, "a.test", Purpose::Page).await;
+    assert!(
+        matches!(&first, Err(ResolveError::Upstream(e)) if e.contains("the lookup stopped")),
+        "{first:?}"
+    );
+    assert!(dns.inner.asking.lock().is_empty());
+    let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    assert_eq!(answer.source, Source::Dot);
+}
+
+/// A try still running when the runtime stops does not keep the resolver alive.
+#[test]
+fn a_try_cut_short_by_the_runtime_lets_the_resolver_go() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let inner = runtime.block_on(async {
+        let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+        let (dns, _) = secure(
+            &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+            false,
+            PROBE_EVERY,
+        );
+        let inner = Arc::downgrade(&dns.inner);
+        tokio::spawn(async move { lookup(&dns, "a.test", Purpose::Page).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        inner
+    });
+    drop(runtime);
+    assert_eq!(inner.strong_count(), 0);
+}
+
+/// An error answer that a retry then gets no answer for is still an answer: hickory
+/// returns the last error, a timeout, but the server was there.
+#[tokio::test]
+async fn an_error_answer_before_a_retry_times_out_is_not_an_outage() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let mut remote = remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Silent);
+        remote.retries = 1;
+        let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
+        let failed = lookup(&dns, "once.test", Purpose::Page).await;
+        assert!(failed.is_err(), "doh {doh}: {failed:?}");
+        assert!(fallback.asked().is_empty(), "doh {doh}: {:?}", fallback.asked());
+        assert_eq!(dns.inner.logged.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A SERVFAIL from one address of the server next to an address that is silent: hickory
+/// ranks the timeout above the SERVFAIL, but the server answered.
+#[tokio::test]
+async fn an_error_answer_next_to_a_silent_address_is_not_an_outage() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let answering = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
+        let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
+        let mut remote = remote(answering.port, &answering.ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
+        remote.test_roots.push(silent.ca.clone());
+        let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
+        let failed = lookup(&dns, "fail.test", Purpose::Page).await;
+        assert!(failed.is_err(), "doh {doh}: {failed:?}");
+        assert!(fallback.asked().is_empty(), "doh {doh}: {:?}", fallback.asked());
+        assert_eq!(dns.inner.logged.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// One probe at a time: a probe that waits for its answer is not joined by another one
+/// for the next name.
+#[tokio::test]
+async fn one_probe_runs_at_a_time() {
+    let server = serve(false, &["dns.test"], Behaviour::Silent).await;
+    let (dns, _) = secure(
+        &remote(server.port, &server.ca, false, LOOPBACK, Fallback::Off),
+        false,
+        Duration::from_millis(50),
+    );
+    assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+    for i in 0..6 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = lookup(&dns, &format!("p{i}.test"), Purpose::Page).await;
+    }
+    let probes: std::collections::BTreeSet<String> = server
+        .asked()
+        .into_iter()
+        .filter(|name| name.starts_with('p'))
+        .collect();
+    assert_eq!(probes.len(), 1, "{probes:?}");
+}
+
+/// A probe that gets a reply that is no DNS message does not end the outage.
+#[tokio::test]
+async fn a_probe_with_a_reply_that_is_no_answer_does_not_end_the_outage() {
+    let server = serve(true, &["dns.test"], Behaviour::Silent).await;
+    let probe_every = Duration::from_millis(300);
+    let (dns, fallback) = secure(
+        &remote(server.port, &server.ca, true, LOOPBACK, Fallback::Silent),
+        true,
+        probe_every,
+    );
+    let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    assert_eq!(answer.source, Source::System);
+    server.set(Behaviour::Answer);
+    tokio::time::sleep(probe_every).await;
+    // The probe.
+    lookup(&dns, "garbage.test", Purpose::Page).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+    assert_eq!(answer.source, Source::System);
+    assert_eq!(fallback.asked(), ["a.test", "garbage.test", "a.test"]);
+}
+
+/// A probe answered with an error, whose retry then gets no answer: hickory returns the
+/// timeout, but the server answered, and that ends the outage.
+#[tokio::test]
+async fn a_probe_answered_with_an_error_before_a_silent_retry_ends_the_outage() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Silent).await;
+        let mut remote = remote(server.port, &server.ca, doh, LOOPBACK, Fallback::Off);
+        remote.retries = 1;
+        let probe_every = Duration::from_millis(2500);
+        let (dns, _) = secure(&remote, doh, probe_every);
+        assert_eq!(lookup(&dns, "a.test", Purpose::Page).await, Err(ResolveError::Timeout));
+        assert!(dns.inner.outage.lock().is_some());
+        server.set(Behaviour::Answer);
+        tokio::time::sleep(probe_every).await;
+        // The probe: SERVFAIL for both queries at once, then each retry gets no answer.
+        let _ = lookup(&dns, "once.test", Purpose::Page).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let heard = dns.inner.answered.lock().is_some();
+        let outage = dns.inner.outage.lock().is_some();
+        assert!(heard, "doh {doh}: the probe was not answered");
+        assert!(
+            !outage,
+            "doh {doh}: the server answered the probe, the outage is still on"
+        );
+    }
+}
+
+/// A probe answered with an error by one address while the other stays silent: hickory
+/// returns the timeout, but the server answered, and that ends the outage.
+#[tokio::test]
+async fn a_probe_answered_with_an_error_next_to_a_silent_address_ends_the_outage() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        let back = serve_on(v4, doh, &["dns.test"], Behaviour::Silent);
+        let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
+        let mut remote = remote(back.port, &back.ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
+        remote.test_roots.push(silent.ca.clone());
+        let probe_every = Duration::from_millis(1500);
+        let (dns, fallback) = secure(&remote, doh, probe_every);
+        let first = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(first.source, Source::System);
+        back.set(Behaviour::Answer);
+        tokio::time::sleep(probe_every).await;
+        let _ = lookup(&dns, "fail.test", Purpose::Page).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let heard = dns.inner.answered.lock().is_some();
+        let outage = dns.inner.outage.lock().is_some();
+        let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
+        assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+        assert_eq!(fallback.asked(), ["a.test", "fail.test"]);
+        assert!(heard, "doh {doh}: the probe was not answered");
+        assert!(
+            !outage,
+            "doh {doh}: the server answered the probe, the outage is still on"
+        );
+    }
+}
+
+/// A handshake signature that does not verify (the server has the certificate but not its
+/// key) next to a silent address: a certificate failure, not an outage.
+#[tokio::test]
+async fn a_bad_handshake_signature_next_to_a_silent_address_is_a_certificate_failure() {
+    for doh in [true, false] {
+        let Some((v4, v6)) = both_loopbacks().await else { return };
+        // A valid chain for dns.test, served with another key.
+        let (ca, cert, _) = issue(&["dns.test"]);
+        let config = server_config(cert, &KeyPair::generate().unwrap(), doh);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let port = v4.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = v4.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(tcp).await;
+                });
+            }
+        });
+        let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
+        let mut remote = remote(port, &ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
+        remote.test_roots.push(silent.ca.clone());
+        let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
+        let failed = lookup(&dns, "a.test", Purpose::Page).await;
+        assert!(
+            matches!(&failed, Err(ResolveError::Upstream(e)) if e.starts_with("the certificate of dns.test was rejected")),
+            "doh {doh}: {failed:?}"
+        );
+        assert!(fallback.asked().is_empty(), "{:?}", fallback.asked());
+    }
+}

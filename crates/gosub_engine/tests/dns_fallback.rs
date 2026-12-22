@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gosub_config::settings::Setting;
+use gosub_dns::test_server::{closed_port, ClosedPort};
 use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::{DnsFallbackAnswer, DnsFallbackReason, EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
 use gosub_engine::tab::TabId;
-use gosub_engine::zone::{DnsCache, ZoneServices};
+use gosub_engine::zone::ZoneServices;
 use gosub_engine::{EngineConfig, GosubEngine};
 use gosub_render_pipeline::render::backends::null::NullBackend;
 use gosub_render_pipeline::render::DefaultCompositor;
@@ -20,25 +20,16 @@ use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 fn services() -> ZoneServices {
     ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
         cookie_jar: Some(DefaultCookieJar::new().into()),
-        partition_policy: PartitionPolicy::None,
-        places: None,
-        dns_cache: DnsCache::Shared,
+        ..ZoneServices::default()
     }
 }
 
-/// An engine in `doh` mode, with `ask`, at a server whose port refuses the connection. The
-/// socket holds the port.
-fn engine() -> (GosubEngine, tokio::net::TcpSocket) {
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let engine = engine_at(closed.local_addr().unwrap().port());
-    (engine, closed)
+/// An engine in `doh` mode, with `ask`, at a server whose port refuses the connection, held
+/// by the `ClosedPort`.
+fn engine() -> (GosubEngine, ClosedPort) {
+    let (closed, port) = closed_port().unwrap();
+    (engine_at(port), closed)
 }
 
 /// An engine in `doh` mode, with `ask`, at a server on `port` on loopback.
@@ -68,6 +59,46 @@ fn engine_at(port: u16) -> GosubEngine {
     engine
 }
 
+/// A started engine with its events and a zone.
+struct Asking {
+    engine: GosubEngine,
+    task: tokio::task::JoinHandle<()>,
+    events: Receiver<EngineEvent>,
+    zone: gosub_engine::zone::Zone,
+    /// Holds the port the DoH server is at.
+    _closed: Option<ClosedPort>,
+}
+
+impl Asking {
+    async fn stop(mut self) {
+        let _ = self.engine.shutdown().await;
+        self.task.abort();
+    }
+}
+
+/// `engine()`, started, with the prompt on.
+async fn asking() -> Asking {
+    let (engine, closed) = engine();
+    started(engine, Some(closed), true).await
+}
+
+/// Starts `engine`, with the prompt on if `prompt`, and makes a zone.
+async fn started(mut engine: GosubEngine, closed: Option<ClosedPort>, prompt: bool) -> Asking {
+    let task = tokio::spawn(engine.start().expect("engine start"));
+    if prompt {
+        engine.set_dns_fallback_prompt(true).await;
+    }
+    let events = engine.subscribe_events();
+    let zone = engine.zone_builder().services(services()).create().expect("zone");
+    Asking {
+        engine,
+        task,
+        events,
+        zone,
+        _closed: closed,
+    }
+}
+
 /// Answers the question out, as an embedder that saw its event does.
 fn answer(engine: &GosubEngine, answer: DnsFallbackAnswer) {
     let token = engine.dns_fallback_question().expect("a question is out").token;
@@ -76,14 +107,15 @@ fn answer(engine: &GosubEngine, answer: DnsFallbackAnswer) {
 
 /// A server on `ip` that answers every request with `reply` (status line, headers, blank line
 /// and body). Gives its port.
-async fn serve(ip: std::net::IpAddr, reply: &'static str) -> u16 {
-    serve_recording(ip, move |_| reply.to_string()).await.0
+async fn serve(ip: std::net::IpAddr, reply: String) -> u16 {
+    serve_recording(ip, Duration::ZERO, move |_| reply.clone()).await.0
 }
 
 /// A server on `ip` that answers each request with what `reply` makes of its request line and
-/// headers. Gives its port, and the requests it got.
+/// headers, `delay` after it came in. Gives its port, and the requests it got.
 async fn serve_recording(
     ip: std::net::IpAddr,
+    delay: Duration,
     reply: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> (u16, Arc<parking_lot::Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
@@ -103,6 +135,7 @@ async fn serve_recording(
                 let request = String::from_utf8_lossy(&buf[..n]).to_string();
                 let answer = reply(&request);
                 requests.lock().push(request);
+                tokio::time::sleep(delay).await;
                 let _ = stream.write_all(answer.as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
@@ -127,6 +160,49 @@ fn html(body: &str) -> String {
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// HTML titled `title`, shown at `base_url`, as a shell shows its own pages.
+fn load_html(title: &str, base_url: &str) -> TabCommand {
+    TabCommand::LoadHtml {
+        html: format!("<title>{title}</title>"),
+        base_url: base_url.to_string(),
+    }
+}
+
+/// The shell's page for a failure at `base_url`.
+fn failure_page(base_url: &str) -> TabCommand {
+    load_html("Could not load", base_url)
+}
+
+/// Focuses the first link on the tab's page and follows it once it has the focus.
+async fn follow_first_link(tab: &gosub_engine::tab::TabHandle, events: &mut Receiver<EngineEvent>) {
+    let key = |key: &str| TabCommand::KeyDown {
+        key: key.to_string(),
+        code: String::new(),
+        modifiers: gosub_engine::events::Modifiers::empty(),
+    };
+    tab.send(key("Tab")).await.unwrap();
+    let focused = |event: &EngineEvent| match event {
+        EngineEvent::FocusChanged { tab_id, focused, .. } => *focused && *tab_id == tab.tab_id,
+        _ => false,
+    };
+    wait_for(events, "the link to be focused", focused).await;
+    tab.send(key("Enter")).await.unwrap();
+}
+
+/// Waits up to 10 s for an event `done` holds for; the others go by.
+async fn wait_for(events: &mut Receiver<EngineEvent>, what: &str, done: impl Fn(&EngineEvent) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Err(_) => panic!("timed out waiting for {what}"),
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) => panic!("event bus closed"),
+            Ok(Ok(event)) if done(&event) => return,
+            Ok(Ok(_)) => {}
+        }
+    }
 }
 
 /// What the engine told, as far as these tests care.
@@ -160,7 +236,7 @@ async fn collect(events: &mut Receiver<EngineEvent>, wait: Duration, done: impl 
             Ok(Ok(event)) => event,
         };
         match event {
-            EngineEvent::DnsFallbackAsked { host, reason, .. } => seen.push(Told::Asked(host, reason)),
+            EngineEvent::DnsFallbackAsked(question) => seen.push(Told::Asked(question.host, question.reason)),
             EngineEvent::Navigation {
                 tab_id,
                 event: NavigationEvent::Started { url, .. },
@@ -197,15 +273,11 @@ fn finished(tab: TabId) -> impl Fn(&[Told]) -> bool {
 /// more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
-    let a = zone.tab_builder().create().await.expect("tab");
+    let a = t.zone.tab_builder().create().await.expect("tab");
     a.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut events, failed(a.tab_id)).await;
+    let got = told_until(&mut t.events, failed(a.tab_id)).await;
     assert_eq!(
         got,
         [
@@ -214,10 +286,10 @@ async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
             Told::Failed(a.tab_id, true),
         ]
     );
-    let b = zone.tab_builder().create().await.expect("tab");
+    let b = t.zone.tab_builder().create().await.expect("tab");
     b.navigate("http://b.test/").await.unwrap();
     // The question about a.test is still out: b.test waits behind it.
-    let got = told_until(&mut events, failed(b.tab_id)).await;
+    let got = told_until(&mut t.events, failed(b.tab_id)).await;
     assert_eq!(
         got,
         [
@@ -226,8 +298,8 @@ async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
         ]
     );
 
-    answer(&engine, DnsFallbackAnswer::ThisName);
-    let got = told_until(&mut events, failed(a.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::ThisName);
+    let got = told_until(&mut t.events, failed(a.tab_id)).await;
     assert!(
         got.contains(&Told::Asked("b.test".into(), DnsFallbackReason::Unreachable)),
         "{got:?}"
@@ -244,11 +316,11 @@ async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
         "{got:?}"
     );
 
-    answer(&engine, DnsFallbackAnswer::Deny);
-    assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
+    answer(&t.engine, DnsFallbackAnswer::Deny);
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
     // Denied for the rest of the outage: no question, and the lookup fails as with `off`.
     b.navigate("http://b.test/").await.unwrap();
-    let got = told_until(&mut events, failed(b.tab_id)).await;
+    let got = told_until(&mut t.events, failed(b.tab_id)).await;
     assert_eq!(
         got,
         [
@@ -257,8 +329,7 @@ async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
         ]
     );
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A navigation and a subresource fail on the same name in one outage: the allow starts the
@@ -266,33 +337,29 @@ async fn an_allow_starts_the_failed_navigation_again_and_a_deny_does_not() {
 /// elsewhere since is not sent back either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_failed_navigation_is_started_again() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
-    let navigation = zone.tab_builder().create().await.expect("tab");
+    let navigation = t.zone.tab_builder().create().await.expect("tab");
     navigation.navigate("http://n.test/").await.unwrap();
-    let got = told_until(&mut events, failed(navigation.tab_id)).await;
+    let got = told_until(&mut t.events, failed(navigation.tab_id)).await;
     assert!(got.contains(&Told::Failed(navigation.tab_id, true)), "{got:?}");
 
-    let page = zone.tab_builder().create().await.expect("tab");
+    let page = t.zone.tab_builder().create().await.expect("tab");
     page.navigate("data:text/html,<title>P</title><img src='http://n.test/x.png'>")
         .await
         .unwrap();
-    told_until(&mut events, finished(page.tab_id)).await;
+    told_until(&mut t.events, finished(page.tab_id)).await;
 
-    let moved = zone.tab_builder().create().await.expect("tab");
+    let moved = t.zone.tab_builder().create().await.expect("tab");
     moved.navigate("http://n.test/").await.unwrap();
-    let got = told_until(&mut events, failed(moved.tab_id)).await;
+    let got = told_until(&mut t.events, failed(moved.tab_id)).await;
     assert!(got.contains(&Told::Failed(moved.tab_id, true)), "{got:?}");
     moved.navigate("data:text/html,<title>Q</title>").await.unwrap();
-    told_until(&mut events, finished(moved.tab_id)).await;
+    told_until(&mut t.events, finished(moved.tab_id)).await;
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let mut got = told_until(&mut events, failed(navigation.tab_id)).await;
-    got.extend(told_within(&mut events, Duration::from_secs(1)).await);
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let mut got = told_until(&mut t.events, failed(navigation.tab_id)).await;
+    got.extend(told_within(&mut t.events, Duration::from_secs(1)).await);
     assert!(
         got.contains(&Told::Started(navigation.tab_id, "http://n.test/".into())),
         "{got:?}"
@@ -300,8 +367,7 @@ async fn only_a_failed_navigation_is_started_again() {
     let others = |t: &Told| matches!(t, Told::Started(tab, _) if *tab != navigation.tab_id);
     assert!(!got.iter().any(others), "{got:?}");
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A tab that moved on since its navigation failed is not sent back: not after a local load at
@@ -309,40 +375,32 @@ async fn only_a_failed_navigation_is_started_again() {
 /// the failed address, is not a move: that tab is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_that_moved_on_is_not_sent_back() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
     let page = "data:text/html,<title>P</title><p id=x>x";
-    let local = zone.tab_builder().create().await.expect("tab");
-    let fragment = zone.tab_builder().create().await.expect("tab");
-    let error_page = zone.tab_builder().create().await.expect("tab");
+    let local = t.zone.tab_builder().create().await.expect("tab");
+    let fragment = t.zone.tab_builder().create().await.expect("tab");
+    let error_page = t.zone.tab_builder().create().await.expect("tab");
     fragment.navigate(page).await.unwrap();
-    told_until(&mut events, finished(fragment.tab_id)).await;
+    told_until(&mut t.events, finished(fragment.tab_id)).await;
     for tab in [&local, &fragment, &error_page] {
         tab.navigate("http://a.test/").await.unwrap();
-        let got = told_until(&mut events, failed(tab.tab_id)).await;
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
     }
 
-    let html = |title: &str, base_url: &str| TabCommand::LoadHtml {
-        html: format!("<title>{title}</title>"),
-        base_url: base_url.to_string(),
-    };
-    let elsewhere = html("Other", "http://127.0.0.1:9/other");
+    let elsewhere = load_html("Other", "http://127.0.0.1:9/other");
     local.send(elsewhere).await.unwrap();
-    told_until(&mut events, finished(local.tab_id)).await;
+    told_until(&mut t.events, finished(local.tab_id)).await;
     fragment.navigate(format!("{page}#x")).await.unwrap();
-    told_until(&mut events, finished(fragment.tab_id)).await;
-    let shown = html("Could not load", "http://a.test/");
+    told_until(&mut t.events, finished(fragment.tab_id)).await;
+    let shown = failure_page("http://a.test/");
     error_page.send(shown).await.unwrap();
-    told_until(&mut events, finished(error_page.tab_id)).await;
+    told_until(&mut t.events, finished(error_page.tab_id)).await;
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let mut got = told_until(&mut events, failed(error_page.tab_id)).await;
-    got.extend(told_within(&mut events, Duration::from_secs(1)).await);
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let mut got = told_until(&mut t.events, failed(error_page.tab_id)).await;
+    got.extend(told_within(&mut t.events, Duration::from_secs(1)).await);
     assert!(
         got.contains(&Told::Started(error_page.tab_id, "http://a.test/".into())),
         "{got:?}"
@@ -350,31 +408,26 @@ async fn a_tab_that_moved_on_is_not_sent_back() {
     let others = |t: &Told| matches!(t, Told::Started(tab, _) if *tab != error_page.tab_id);
     assert!(!got.iter().any(others), "{got:?}");
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// The same for a navigation over gemini, which the engine resolves itself.
 #[cfg(feature = "gemini")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gemini_navigation_is_started_again() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let tab = t.zone.tab_builder().create().await.expect("tab");
     tab.navigate("gemini://g.test/").await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(
         got.contains(&Told::Asked("g.test".into(), DnsFallbackReason::Unreachable)),
         "{got:?}"
     );
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert_eq!(
         got,
         [
@@ -383,8 +436,7 @@ async fn a_gemini_navigation_is_started_again() {
         ]
     );
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// An embedder that answers from its event handler, before the lookup that asked is back:
@@ -394,25 +446,20 @@ async fn a_gemini_navigation_is_started_again() {
 #[cfg(feature = "gemini")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_at_once_starts_the_navigation_again() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let engine = Arc::new(engine);
-    let mut asked = engine.subscribe_events();
-    let answering = Arc::clone(&engine);
+    let mut t = asking().await;
+    let mut asked = t.engine.subscribe_events();
+    let answering = Arc::new(t.engine);
     let answerer = tokio::spawn(async move {
         while let Ok(event) = asked.recv().await {
-            if let EngineEvent::DnsFallbackAsked { token, .. } = event {
-                answering.answer_dns_fallback(token, DnsFallbackAnswer::UntilRecovered);
+            if let EngineEvent::DnsFallbackAsked(question) = event {
+                answering.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
             }
         }
     });
 
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let tab = t.zone.tab_builder().create().await.expect("tab");
     tab.navigate("gemini://g.test/").await.unwrap();
-    let got = told_until(&mut events, |told| told.contains(&Told::Failed(tab.tab_id, false))).await;
+    let got = told_until(&mut t.events, |told| told.contains(&Told::Failed(tab.tab_id, false))).await;
     let started = Told::Started(tab.tab_id, "gemini://g.test/".into());
     let asked = Told::Asked("g.test".into(), DnsFallbackReason::Unreachable);
     // The answer can be taken before the lookup that asked looks at it again: then that lookup
@@ -429,7 +476,7 @@ async fn an_answer_at_once_starts_the_navigation_again() {
     assert!(got == at_once || got == again, "{got:?}");
 
     answerer.abort();
-    task.abort();
+    t.task.abort();
 }
 
 /// A navigation redirected to a name that waits is started again from where it started, though
@@ -438,31 +485,26 @@ async fn an_answer_at_once_starts_the_navigation_again() {
 async fn a_navigation_redirected_to_a_waiting_name_is_started_again() {
     let port = serve(
         std::net::Ipv4Addr::LOCALHOST.into(),
-        "HTTP/1.1 302 Found\r\nLocation: http://r.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: http://r.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
     )
     .await;
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
     let start = format!("http://127.0.0.1:{port}/");
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let tab = t.zone.tab_builder().create().await.expect("tab");
     tab.navigate(start.clone()).await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(
         got.contains(&Told::Asked("r.test".into(), DnsFallbackReason::Unreachable)),
         "{got:?}"
     );
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert_eq!(got, [Told::Started(tab.tab_id, start), Told::Failed(tab.tab_id, false)]);
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// The machine's own name, and an address the system's resolver gives for it. `None` where it
@@ -483,17 +525,9 @@ async fn a_failed_restore_is_loaded_again_in_place() {
         eprintln!("skipped: the system's resolver knows no name for this machine");
         return;
     };
-    let port = serve(
-        ip,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 16\r\nConnection: close\r\n\r\n<title>T</title>",
-    )
-    .await;
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let port = serve(ip, html("<title>T</title>")).await;
+    let mut t = asking().await;
+    let tab = t.zone.tab_builder().create().await.expect("tab");
 
     let target = format!("http://{name}:{port}/");
     let mut history = gosub_engine::tab::History::default();
@@ -503,12 +537,12 @@ async fn a_failed_restore_is_loaded_again_in_place() {
     );
     history.push(url::Url::parse(&target).unwrap(), Some("T".into()));
     tab.send(TabCommand::RestoreHistory { history }).await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
     let before = tab.history().snapshot();
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let got = told_until(&mut events, finished(tab.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_until(&mut t.events, finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
     let after = tab.history().snapshot();
     assert_eq!(
@@ -519,8 +553,7 @@ async fn a_failed_restore_is_loaded_again_in_place() {
     assert_eq!(after.current, before.current);
     assert_eq!(tab.url(), Some(url::Url::parse(&target).unwrap()));
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A link leads to a name that waits. Started again, the navigation adds its entry as it
@@ -528,61 +561,31 @@ async fn a_failed_restore_is_loaded_again_in_place() {
 /// of its own, it takes that entry's place instead of adding a second one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_is_started_again_without_a_second_entry() {
-    use gosub_engine::events::Modifiers;
     let Some((name, ip)) = own_name().await else {
         eprintln!("skipped: the system's resolver knows no name for this machine");
         return;
     };
-    let port = serve(
-        ip,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 16\r\nConnection: close\r\n\r\n<title>T</title>",
-    )
-    .await;
+    let port = serve(ip, html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
     for error_page in [false, true] {
-        let (mut engine, _closed) = engine();
-        let task = tokio::spawn(engine.start().expect("engine start"));
-        engine.set_dns_fallback_prompt(true).await;
-        let mut events = engine.subscribe_events();
-        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-        let tab = zone.tab_builder().create().await.expect("tab");
-        let viewport = TabCommand::SetViewport {
-            x: 0,
-            y: 0,
-            width: 800,
-            height: 600,
-        };
-        tab.send(viewport).await.unwrap();
-        tab.navigate(format!("data:text/html,<title>P</title><a href='{target}'>go</a>"))
-            .await
-            .unwrap();
-        told_until(&mut events, finished(tab.tab_id)).await;
-        let key = |key: &str| TabCommand::KeyDown {
-            key: key.to_string(),
-            code: String::new(),
-            modifiers: Modifiers::empty(),
-        };
-        // Focus the link, then follow it.
-        tab.send(key("Tab")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        tab.send(key("Enter")).await.unwrap();
-        let got = told_until(&mut events, failed(tab.tab_id)).await;
+        let mut t = asking().await;
+        let page = format!("data:text/html,<title>P</title><a href='{target}'>go</a>");
+        let tab = drawn(&mut t.zone, &mut t.events, &page).await;
+        follow_first_link(&tab, &mut t.events).await;
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert!(
             got.contains(&Told::Failed(tab.tab_id, true)),
             "error page {error_page}: {got:?}"
         );
         if error_page {
-            let shown = TabCommand::LoadHtml {
-                html: "<title>Could not load</title>".into(),
-                base_url: target.clone(),
-            };
+            let shown = failure_page(&target);
             tab.send(shown).await.unwrap();
-            told_until(&mut events, finished(tab.tab_id)).await;
+            told_until(&mut t.events, finished(tab.tab_id)).await;
         }
         let before = tab.history().snapshot().entries.len();
 
-        answer(&engine, DnsFallbackAnswer::UntilRecovered);
-        let got = told_until(&mut events, finished(tab.tab_id)).await;
+        answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+        let got = told_until(&mut t.events, finished(tab.tab_id)).await;
         assert!(
             got.contains(&Told::Finished(tab.tab_id)),
             "error page {error_page}: {got:?}"
@@ -598,8 +601,7 @@ async fn a_followed_link_is_started_again_without_a_second_entry() {
         assert_eq!(urls.len(), want, "error page {error_page}: {urls:?}");
         assert_eq!(tab.url(), Some(url::Url::parse(&target).unwrap()));
 
-        let _ = engine.shutdown().await;
-        task.abort();
+        t.stop().await;
     }
 }
 
@@ -607,31 +609,27 @@ async fn a_followed_link_is_started_again_without_a_second_entry() {
 /// is taken back, and the next name is asked about at once rather than waiting behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_of_a_replaced_resolver_does_not_hold_the_next_back() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
-    let a = zone.tab_builder().create().await.expect("tab");
+    let a = t.zone.tab_builder().create().await.expect("tab");
     a.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut events, failed(a.tab_id)).await;
+    let got = told_until(&mut t.events, failed(a.tab_id)).await;
     assert!(
         got.contains(&Told::Asked("a.test".into(), DnsFallbackReason::Unreachable)),
         "{got:?}"
     );
-    let first = engine.dns_fallback_question().expect("a question is out");
+    let first = t.engine.dns_fallback_question().expect("a question is out");
 
-    engine
+    t.engine
         .settings()
         .set_transient("dns.remote.timeout", Setting::UInt(3))
         .unwrap();
     // The change reaches the resolver on the I/O thread; ask until the new one has it.
-    let b = zone.tab_builder().create().await.expect("tab");
+    let b = t.zone.tab_builder().create().await.expect("tab");
     let mut asked = false;
     for _ in 0..20 {
         b.navigate("http://b.test/").await.unwrap();
-        let got = told_until(&mut events, failed(b.tab_id)).await;
+        let got = told_until(&mut t.events, failed(b.tab_id)).await;
         if got.contains(&Told::Asked("b.test".into(), DnsFallbackReason::Unreachable)) {
             asked = true;
             break;
@@ -642,31 +640,28 @@ async fn a_question_of_a_replaced_resolver_does_not_hold_the_next_back() {
 
     // Meant for the question about a.test, which is gone: it does not answer the one about
     // b.test.
-    engine.answer_dns_fallback(first.token, DnsFallbackAnswer::ThisName);
-    assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
-    assert_eq!(engine.dns_fallback_question().map(|q| q.host), Some("b.test".into()));
-    answer(&engine, DnsFallbackAnswer::ThisName);
-    let got = told_until(&mut events, failed(b.tab_id)).await;
+    t.engine.answer_dns_fallback(first.token, DnsFallbackAnswer::ThisName);
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
+    assert_eq!(t.engine.dns_fallback_question().map(|q| q.host), Some("b.test".into()));
+    answer(&t.engine, DnsFallbackAnswer::ThisName);
+    let got = told_until(&mut t.events, failed(b.tab_id)).await;
     assert!(
         got.contains(&Told::Started(b.tab_id, "http://b.test/".into())),
         "{got:?}"
     );
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// Without an embedder that answers, `ask` acts as `off`: no question, no waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_prompt_nothing_is_asked() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let (engine, closed) = engine();
+    let mut t = started(engine, Some(closed), false).await;
 
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let tab = t.zone.tab_builder().create().await.expect("tab");
     tab.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert_eq!(
         got,
         [
@@ -675,8 +670,7 @@ async fn without_the_prompt_nothing_is_asked() {
         ]
     );
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A DoH server that takes the connection and never finishes the TLS handshake, and one whose
@@ -700,15 +694,11 @@ async fn a_server_that_never_finishes_the_handshake_asks() {
         } else {
             _unaccepted = Some(listener);
         }
-        let mut engine = engine_at(port);
-        let task = tokio::spawn(engine.start().expect("engine start"));
-        engine.set_dns_fallback_prompt(true).await;
-        let mut events = engine.subscribe_events();
-        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let mut t = started(engine_at(port), None, true).await;
 
-        let tab = zone.tab_builder().create().await.expect("tab");
+        let tab = t.zone.tab_builder().create().await.expect("tab");
         tab.navigate("http://a.test/").await.unwrap();
-        let got = told_until(&mut events, failed(tab.tab_id)).await;
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert_eq!(
             got,
             [
@@ -718,8 +708,8 @@ async fn a_server_that_never_finishes_the_handshake_asks() {
             ],
             "accepting {accepting}"
         );
-        answer(&engine, DnsFallbackAnswer::UntilRecovered);
-        let got = told_until(&mut events, failed(tab.tab_id)).await;
+        answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert_eq!(
             got,
             [
@@ -729,8 +719,7 @@ async fn a_server_that_never_finishes_the_handshake_asks() {
             "accepting {accepting}"
         );
 
-        let _ = engine.shutdown().await;
-        task.abort();
+        t.stop().await;
     }
 }
 
@@ -759,15 +748,11 @@ async fn drawn(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_form_submission_is_not_sent_again() {
     use gosub_engine::events::Modifiers;
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+    let mut t = asking().await;
 
     let page =
         "data:text/html,<title>F</title><form method=post action='http://p.test/'><input name=q autofocus></form>";
-    let tab = drawn(&mut zone, &mut events, page).await;
+    let tab = drawn(&mut t.zone, &mut t.events, page).await;
     let sent = Told::Started(tab.tab_id, "http://p.test/".into());
     let mut got = Vec::new();
     for _ in 0..20 {
@@ -778,7 +763,7 @@ async fn a_failed_form_submission_is_not_sent_again() {
             modifiers: Modifiers::empty(),
         };
         tab.send(enter).await.unwrap();
-        got = told_within(&mut events, Duration::from_millis(500)).await;
+        got = told_within(&mut t.events, Duration::from_millis(500)).await;
         if got.contains(&sent) {
             break;
         }
@@ -787,16 +772,15 @@ async fn a_failed_form_submission_is_not_sent_again() {
     // submission would cancel this one.
     let waiting = Told::Failed(tab.tab_id, true);
     if !got.contains(&waiting) {
-        got.extend(told_until(&mut events, |told| told.contains(&waiting)).await);
+        got.extend(told_until(&mut t.events, |told| told.contains(&waiting)).await);
     }
     assert!(got.contains(&sent), "{got:?}");
     assert!(got.contains(&waiting), "{got:?}");
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A navigation to an address with a fragment, with the shell's page for the failure shown at
@@ -807,76 +791,56 @@ async fn a_failed_address_with_a_fragment_is_fetched_again() {
         eprintln!("skipped: the system's resolver knows no name for this machine");
         return;
     };
-    let (port, seen) = serve_recording(ip, |_| html("<title>T</title>")).await;
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let (port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
+    let mut t = asking().await;
+    let tab = t.zone.tab_builder().create().await.expect("tab");
 
     let target = format!("http://{name}:{port}/#part");
     tab.navigate(target.clone()).await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
-    let shown = TabCommand::LoadHtml {
-        html: "<title>Could not load</title>".into(),
-        base_url: target.clone(),
-    };
+    let shown = failure_page(&target);
     tab.send(shown).await.unwrap();
-    told_until(&mut events, finished(tab.tab_id)).await;
+    told_until(&mut t.events, finished(tab.tab_id)).await;
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let got = told_until(&mut events, finished(tab.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_until(&mut t.events, finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
     assert_eq!(page_requests(&seen).len(), 1, "the page was not fetched once");
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A followed link started again goes out with the referrer policy of the page it was followed
 /// from, not that of the shell's page for the failure shown since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_link_keeps_its_referrer_policy() {
-    use gosub_engine::events::Modifiers;
     let Some((name, ip)) = own_name().await else {
         eprintln!("skipped: the system's resolver knows no name for this machine");
         return;
     };
-    let (target_port, seen) = serve_recording(ip, |_| html("<title>T</title>")).await;
+    let (target_port, seen) = serve_recording(ip, Duration::ZERO, |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{target_port}/");
     let link = html(&format!(
         "<meta name=referrer content=unsafe-url><title>P</title><a href='{target}'>go</a>"
     ));
-    let (page_port, _) = serve_recording(std::net::Ipv4Addr::LOCALHOST.into(), move |_| link.clone()).await;
+    let (page_port, _) = serve_recording(std::net::Ipv4Addr::LOCALHOST.into(), Duration::ZERO, move |_| {
+        link.clone()
+    })
+    .await;
     let page = format!("http://127.0.0.1:{page_port}/page");
 
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let tab = drawn(&mut zone, &mut events, &page).await;
-    let key = |key: &str| TabCommand::KeyDown {
-        key: key.to_string(),
-        code: String::new(),
-        modifiers: Modifiers::empty(),
-    };
-    tab.send(key("Tab")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    tab.send(key("Enter")).await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let mut t = asking().await;
+    let tab = drawn(&mut t.zone, &mut t.events, &page).await;
+    follow_first_link(&tab, &mut t.events).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
-    let shown = TabCommand::LoadHtml {
-        html: "<title>Could not load</title>".into(),
-        base_url: target.clone(),
-    };
+    let shown = failure_page(&target);
     tab.send(shown).await.unwrap();
-    told_until(&mut events, finished(tab.tab_id)).await;
+    told_until(&mut t.events, finished(tab.tab_id)).await;
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    let got = told_until(&mut events, finished(tab.tab_id)).await;
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    let got = told_until(&mut t.events, finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
     let requests = page_requests(&seen);
     assert_eq!(requests.len(), 1, "{requests:?}");
@@ -889,34 +853,7 @@ async fn a_followed_link_keeps_its_referrer_policy() {
         .map(str::to_string);
     assert_eq!(referer.as_deref(), Some(page.as_str()), "{}", requests[0]);
 
-    let _ = engine.shutdown().await;
-    task.abort();
-}
-
-/// A server on `ip` that answers each request with a page titled "T" after `delay`. Gives its
-/// port and how many requests it got.
-async fn serve_slowly(ip: std::net::IpAddr, delay: Duration) -> (u16, Arc<parking_lot::Mutex<usize>>) {
-    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(parking_lot::Mutex::new(0usize));
-    let requests = Arc::clone(&seen);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let requests = Arc::clone(&requests);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                *requests.lock() += 1;
-                tokio::time::sleep(delay).await;
-                let _ = stream.write_all(html("<title>T</title>").as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (port, seen)
+    t.stop().await;
 }
 
 /// The shell's page for the failure comes in after the allow started the navigation again
@@ -929,46 +866,37 @@ async fn the_shells_page_for_the_failure_does_not_stop_the_navigation_started_ag
         return;
     };
     // Slow, so the navigation started again is still loading when the HTML comes in.
-    let (port, seen) = serve_slowly(ip, Duration::from_millis(1500)).await;
+    let (port, seen) = serve_recording(ip, Duration::from_millis(1500), |_| html("<title>T</title>")).await;
     let target = format!("http://{name}:{port}/");
     for other in [false, true] {
-        *seen.lock() = 0;
-        let (mut engine, _closed) = engine();
-        let task = tokio::spawn(engine.start().expect("engine start"));
-        engine.set_dns_fallback_prompt(true).await;
-        let mut events = engine.subscribe_events();
-        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-        let tab = zone.tab_builder().create().await.expect("tab");
+        seen.lock().clear();
+        let mut t = asking().await;
+        let tab = t.zone.tab_builder().create().await.expect("tab");
 
         tab.navigate(target.clone()).await.unwrap();
-        let got = told_until(&mut events, failed(tab.tab_id)).await;
+        let got = told_until(&mut t.events, failed(tab.tab_id)).await;
         assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
-        answer(&engine, DnsFallbackAnswer::UntilRecovered);
+        answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
         let started = |told: &[Told]| told.iter().any(|t| matches!(t, Told::Started(..)));
-        told_until(&mut events, started).await;
+        told_until(&mut t.events, started).await;
 
-        let (title, base_url) = if other {
-            ("Other", "http://127.0.0.1:9/other".to_string())
+        let shown = if other {
+            load_html("Other", "http://127.0.0.1:9/other")
         } else {
-            ("Could not load", target.clone())
-        };
-        let shown = TabCommand::LoadHtml {
-            html: format!("<title>{title}</title>"),
-            base_url,
+            failure_page(&target)
         };
         tab.send(shown).await.unwrap();
-        let mut got = told_until(&mut events, finished(tab.tab_id)).await;
-        got.extend(told_within(&mut events, Duration::from_secs(2)).await);
+        let mut got = told_until(&mut t.events, finished(tab.tab_id)).await;
+        got.extend(told_within(&mut t.events, Duration::from_secs(2)).await);
         let want = if other { "Other" } else { "T" };
         assert_eq!(tab.title(), want, "other {other}: {got:?}");
         if !other {
             // The page asked for, and maybe its icon.
-            assert!(*seen.lock() >= 1);
+            assert!(!seen.lock().is_empty());
             assert_eq!(tab.url(), Some(url::Url::parse(&target).unwrap()));
         }
 
-        let _ = engine.shutdown().await;
-        task.abort();
+        t.stop().await;
     }
 }
 
@@ -976,56 +904,50 @@ async fn the_shells_page_for_the_failure_does_not_stop_the_navigation_started_ag
 /// again fails too: that page is shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shells_page_for_a_second_failure_is_shown() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let mut t = asking().await;
+    let tab = t.zone.tab_builder().create().await.expect("tab");
 
     tab.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
     // a.test is not a name the system resolver knows either.
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, false)), "{got:?}");
 
-    let shown = TabCommand::LoadHtml {
-        html: "<title>Could not load</title>".into(),
-        base_url: "http://a.test/".into(),
-    };
+    let shown = failure_page("http://a.test/");
     tab.send(shown).await.unwrap();
-    let got = collect(&mut events, Duration::from_secs(3), finished(tab.tab_id)).await;
+    let got = collect(&mut t.events, Duration::from_secs(3), finished(tab.tab_id)).await;
     assert!(got.contains(&Told::Finished(tab.tab_id)), "{got:?}");
     assert_eq!(tab.title(), "Could not load");
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }
 
 /// A history restored over a navigation that failed waiting: the allow does not start the old
 /// navigation again, also when nothing in the new history can be shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_history_drops_the_failure_it_replaced() {
-    let (mut engine, _closed) = engine();
-    let task = tokio::spawn(engine.start().expect("engine start"));
-    engine.set_dns_fallback_prompt(true).await;
-    let mut events = engine.subscribe_events();
-    let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-    let tab = zone.tab_builder().create().await.expect("tab");
+    let mut t = asking().await;
+    let tab = t.zone.tab_builder().create().await.expect("tab");
 
     tab.navigate("http://a.test/").await.unwrap();
-    let got = told_until(&mut events, failed(tab.tab_id)).await;
+    let got = told_until(&mut t.events, failed(tab.tab_id)).await;
     assert!(got.contains(&Told::Failed(tab.tab_id, true)), "{got:?}");
     let history = gosub_engine::tab::History::default();
     tab.send(TabCommand::RestoreHistory { history }).await.unwrap();
-    // Give the tab its turn with the restore.
-    let _ = told_within(&mut events, Duration::from_millis(300)).await;
+    // Nothing in the new history can be shown: the restore ends in a cancel.
+    let tab_id = tab.tab_id;
+    let restored = |event: &EngineEvent| match event {
+        EngineEvent::Navigation { tab_id: id, event } => {
+            *id == tab_id && matches!(event, NavigationEvent::Cancelled { .. })
+        }
+        _ => false,
+    };
+    wait_for(&mut t.events, "the restore", restored).await;
 
-    answer(&engine, DnsFallbackAnswer::UntilRecovered);
-    assert_eq!(told_within(&mut events, Duration::from_secs(1)).await, []);
+    answer(&t.engine, DnsFallbackAnswer::UntilRecovered);
+    assert_eq!(told_within(&mut t.events, Duration::from_secs(1)).await, []);
 
-    let _ = engine.shutdown().await;
-    task.abort();
+    t.stop().await;
 }

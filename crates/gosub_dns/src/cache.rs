@@ -283,7 +283,8 @@ fn now() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lookup, Host, Source};
+    use crate::testing::name;
+    use crate::{lookup, Source};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -362,13 +363,6 @@ mod tests {
                 ttl_override: ttl_override.map(Duration::from_secs),
             },
         )
-    }
-
-    fn name(host: &str) -> Name {
-        match Host::parse(host) {
-            Ok(Host::Name(name)) => name,
-            other => panic!("{host}: {other:?}"),
-        }
     }
 
     async fn advance(secs: u64) {

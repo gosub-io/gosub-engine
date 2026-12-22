@@ -27,6 +27,21 @@ fn run_with_backend(scenario: &str, backend: &str) -> std::process::Output {
         .expect("spawn isolation-harness")
 }
 
+/// Runs the harness with `args` and fails with what it printed unless it succeeds.
+fn expect_ok(args: &[&str]) {
+    let out = Command::new(harness())
+        .args(args)
+        .output()
+        .expect("spawn isolation-harness");
+    assert!(
+        out.status.success(),
+        "isolation-harness {} failed:\n{}\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The boundary itself: a request crosses into a separate, sandboxed process and
 /// the response comes back byte-for-byte.
 ///
@@ -152,13 +167,7 @@ fn a_gopher_navigation_is_served_from_the_network_process() {
 #[cfg(feature = "gopher")]
 #[test]
 fn a_gopher_navigation_resolves_from_the_override_table() {
-    let out = run("engine-gopher-override");
-    assert!(
-        out.status.success(),
-        "gopher override scenario failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["engine-gopher-override"]);
 }
 
 /// A tab's security state with the network process fetching: an http page, a failed
@@ -430,56 +439,36 @@ fn the_network_process_survives_hostname_resolution() {
     );
 }
 
-fn expect_nameservers(variant: &str) {
-    let out = run_with_backend("nameservers", variant);
-    assert!(
-        out.status.success(),
-        "nameservers scenario ({variant}) failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// The sandboxed network process asks a nameserver itself, over UDP.
 #[test]
 fn the_network_process_asks_a_nameserver_over_udp() {
-    expect_nameservers("udp");
+    expect_ok(&["nameservers", "udp"]);
 }
 
 /// A truncated answer is asked again over TCP, from inside the sandbox.
 #[test]
 fn the_network_process_asks_a_nameserver_over_tcp_after_a_truncated_answer() {
-    expect_nameservers("tcp");
+    expect_ok(&["nameservers", "tcp"]);
 }
 
 /// The hosts file comes from the broker: the child answers from contents it could not have
 /// read itself, and the nameserver is not asked.
 #[test]
 fn the_network_process_answers_from_the_hosts_file_the_broker_sent() {
-    expect_nameservers("hosts");
-}
-
-fn expect_dns_live(variant: &str) {
-    let out = run_with_backend("dns-live", variant);
-    assert!(
-        out.status.success(),
-        "dns-live scenario ({variant}) failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["nameservers", "hosts"]);
 }
 
 /// A name moved in the DNS settings is looked up again by the running network process, and
 /// the connection pooled to its old address is not reused.
 #[test]
 fn the_network_process_follows_a_name_moved_in_the_dns_settings() {
-    expect_dns_live("moved");
+    expect_ok(&["dns-live", "moved"]);
 }
 
 /// A name blocked in the DNS settings fails in the running network process.
 #[test]
 fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
-    expect_dns_live("blocked");
+    expect_ok(&["dns-live", "blocked"]);
 }
 
 /// A `dns.*` change made through the settings store reaches the running network process: an
@@ -488,36 +477,20 @@ fn the_network_process_stops_loading_a_name_blocked_in_the_dns_settings() {
 #[cfg(feature = "gopher")]
 #[test]
 fn a_dns_settings_change_reaches_the_network_process() {
-    let out = run("engine-dns-live");
-    assert!(
-        out.status.success(),
-        "engine-dns-live scenario failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn expect_dns_cache(variant: &str) {
-    let out = run_with_backend("engine-dns-cache", variant);
-    assert!(
-        out.status.success(),
-        "engine-dns-cache scenario ({variant}) failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["engine-dns-live"]);
 }
 
 /// With the network process on, a zone without the DNS cache asks the nameserver every time
 /// and leaves nothing for a zone with it; `clear_dns_cache` empties the network process's.
 #[test]
 fn the_network_process_caches_lookups_only_for_zones_with_the_dns_cache() {
-    expect_dns_cache("net");
+    expect_ok(&["engine-dns-cache", "net"]);
 }
 
 /// The same in process.
 #[test]
 fn the_engine_caches_lookups_only_for_zones_with_the_dns_cache() {
-    expect_dns_cache("in-process");
+    expect_ok(&["engine-dns-cache", "in-process"]);
 }
 
 /// A `dns.*` change made while the engine starts, before the I/O thread listens for changes,
@@ -525,13 +498,7 @@ fn the_engine_caches_lookups_only_for_zones_with_the_dns_cache() {
 #[cfg(feature = "gopher")]
 #[test]
 fn a_dns_settings_change_made_while_the_engine_starts_applies() {
-    let out = run_with_backend("engine-dns-live", "early");
-    assert!(
-        out.status.success(),
-        "engine-dns-live scenario (early) failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["engine-dns-live", "early"]);
 }
 
 /// `dns.remote.fallback = ask` with the network process on: its resolver's question reaches
@@ -539,53 +506,24 @@ fn a_dns_settings_change_made_while_the_engine_starts_applies() {
 /// longer waits for is taken back, and the allow goes back.
 #[test]
 fn the_network_process_asks_before_falling_back() {
-    let out = run("engine-dns-ask");
-    assert!(
-        out.status.success(),
-        "engine-dns-ask scenario failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["engine-dns-ask"]);
 }
 
 /// A respawned network process resolves by the DNS settings last sent, not those it was
 /// first started with.
 #[test]
 fn a_respawned_network_process_keeps_the_changed_dns_settings() {
-    expect_dns_live("respawn");
+    expect_ok(&["dns-live", "respawn"]);
 }
 
 /// A DoH server on loopback, for `dns.test`, in a thread of its own: it answers every A
 /// query with 127.0.0.1 and every other query with no records. Gives its port, the CA that
 /// signed its certificate (DER) and the names it was asked.
 fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use std::sync::Arc;
 
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_key = KeyPair::generate().expect("CA key");
-    let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
-    let issuer = Issuer::new(ca_params, ca_key);
-    let key = KeyPair::generate().expect("server key");
     // localhost too, for a page fetched from it over HTTPS.
-    let cert = CertificateParams::new(vec!["dns.test".to_string(), "localhost".to_string()])
-        .expect("server params")
-        .signed_by(&key, &issuer)
-        .expect("server certificate");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("TLS versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .expect("server config");
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-
+    let (ca, config) = gosub_dns::test_server::certificates(&["dns.test", "localhost"], true);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoH server");
     listener.set_nonblocking(true).expect("nonblocking");
     let port = listener.local_addr().expect("local address").port();
@@ -598,40 +536,15 @@ fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>
             .expect("runtime");
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-            while let Ok((tcp, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
-                let log = Arc::clone(&log);
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else { return };
-                    let Ok(mut connection) = h2::server::handshake(tls).await else {
-                        return;
-                    };
-                    while let Some(Ok((request, mut respond))) = connection.accept().await {
-                        let log = Arc::clone(&log);
-                        tokio::spawn(async move {
-                            let mut body = request.into_body();
-                            let mut query = Vec::new();
-                            while let Some(Ok(chunk)) = body.data().await {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                query.extend_from_slice(&chunk);
-                            }
-                            let Some((name, reply)) = dns_reply(&query) else { return };
-                            log.lock().push(name);
-                            let response = http::Response::builder()
-                                .header("content-type", "application/dns-message")
-                                .header("content-length", reply.len())
-                                .body(())
-                                .expect("response");
-                            if let Ok(mut send) = respond.send_response(response, false) {
-                                let _ = send.send_data(bytes::Bytes::from(reply), true);
-                            }
-                        });
-                    }
-                });
-            }
+            gosub_dns::test_server::serve_doh(listener, config, move |query| {
+                let (name, reply) = dns_reply(query)?;
+                log.lock().push(name);
+                Some((200, reply))
+            })
+            .await;
         });
     });
-    (port, ca.der().to_vec(), asked)
+    (port, ca, asked)
 }
 
 /// The name asked in `query`, and the answer: 127.0.0.1 for an A query, no records for any
@@ -667,32 +580,14 @@ fn dns_reply(query: &[u8]) -> Option<(String, Vec<u8>)> {
 fn the_network_process_asks_a_doh_server() {
     let (port, ca, asked) = doh_server();
     let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
-    let out = Command::new(harness())
-        .args(["doh", &port.to_string(), &ca])
-        .output()
-        .expect("spawn isolation-harness");
-    assert!(
-        out.status.success(),
-        "doh scenario failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["doh", &port.to_string(), &ca]);
     assert!(asked.lock().iter().any(|name| name == "doh.test"), "{:?}", asked.lock());
 }
 
 #[cfg(target_os = "macos")]
 fn expect_untrusted(variant: &str) {
     let (port, _, asked) = doh_server();
-    let out = Command::new(harness())
-        .args(["untrusted", variant, &port.to_string()])
-        .output()
-        .expect("spawn isolation-harness");
-    assert!(
-        out.status.success(),
-        "untrusted scenario ({variant}) failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    expect_ok(&["untrusted", variant, &port.to_string()]);
     assert!(asked.lock().is_empty(), "{:?}", asked.lock());
 }
 

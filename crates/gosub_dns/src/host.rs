@@ -68,10 +68,9 @@ impl Host {
     /// make a name that getaddrinfo reads as the one without it, but that compares unequal
     /// to it, and so would miss an override for it.
     ///
-    /// A host [`parse_ip_literal`] reads only because it is lenient (`+2130706433`,
-    /// `127.0.0.1..`, `[127.0.0.1]`) is [`ResolveError::InvalidName`] too: it is no address
-    /// to the URL standard, so answering it as one would send a request where no other
-    /// client would, and no lookup finds it as a name either.
+    /// A literal only the lenient parser reads (`+2130706433`, `127.0.0.1..`, `[127.0.0.1]`)
+    /// is [`ResolveError::InvalidName`] too: no other client sends a request there, and no
+    /// lookup finds it as a name.
     pub fn parse(host: &str) -> Result<Host, ResolveError> {
         if let Some(ip) = parse_ip_literal(host) {
             if !spelled_as_literal(host) {
@@ -93,9 +92,9 @@ impl Host {
     }
 }
 
-/// Parse a host as an IP literal, accepting the alternate IPv4 encodings that
-/// `inet_aton(3)` and browsers accept (a single decimal/octal/hex number, or
-/// fewer than four dotted parts) - the encodings SSRF filters classically miss.
+/// `host` as an IP literal, also in the IPv4 spellings `inet_aton(3)` and browsers read: one
+/// decimal, octal or hex number, or fewer than four dotted parts. A check that knows only the
+/// dotted quad lets those through.
 pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     // Strip an IPv6 zone id (`fe80::1%eth0`, or percent-encoded `%25eth0`) so a
@@ -267,9 +266,8 @@ mod tests {
         assert_eq!(parse_ip_literal("0x100000000"), None);
     }
 
-    /// Deterministic stand-in for a fuzz target: the literal parser must classify
-    /// or reject any string without panicking - a parser panic in the one
-    /// process allowed to open sockets is itself a bug.
+    /// A fuzz target without the fuzzer: no string makes the literal parser panic. It runs in
+    /// the process that opens the sockets.
     #[test]
     fn literal_parsing_never_panics_on_arbitrary_hosts() {
         let alpha = b"[]%:.0123456789abcdefABCDEFxX-";
