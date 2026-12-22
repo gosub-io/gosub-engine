@@ -547,7 +547,7 @@ mod tests {
     async fn every_source_is_judged_alike() {
         use gosub_dns::Source;
         for source in [Source::Override, Source::Doh, Source::Nameserver, Source::System] {
-            let inner = FakeDns::ips(&["127.0.0.1"], source);
+            let inner = FakeDns::loopback(source);
             for reach in [AddressSpace::Public, AddressSpace::Local] {
                 let err = policy(&inner, reach).resolve("a.test").await.unwrap_err();
                 assert!(err.to_string().contains("private network policy"), "{source:?}: {err}");
@@ -594,7 +594,7 @@ mod tests {
     /// cache, and a public page's subresource to the same name is still refused.
     #[tokio::test]
     async fn a_cached_answer_is_judged_alike() {
-        let upstream = FakeDns::ips(&["127.0.0.1"], gosub_dns::Source::Doh);
+        let upstream = FakeDns::loopback(gosub_dns::Source::Doh);
         let config = gosub_dns::DnsConfig::from_settings(|key| match key {
             "dns.mode" => "system".to_string(),
             "dns.cache.max_entries" => "1000".to_string(),
