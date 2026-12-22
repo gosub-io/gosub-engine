@@ -509,7 +509,7 @@ fn ip(data: &RData) -> Option<IpAddr> {
 mod tests {
     use super::*;
     use crate::lookup;
-    use crate::testing::ips;
+    use crate::testing::{ips, padded, response_to};
     use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::rdata::{A, AAAA};
     use hickory_resolver::proto::rr::Record;
@@ -626,10 +626,7 @@ mod tests {
             .map(|label| String::from_utf8_lossy(label).into_owned())
             .collect::<Vec<_>>()
             .join(".");
-        let padded = request
-            .edns
-            .as_ref()
-            .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some());
+        let padded = padded(&request);
         asked.lock().push((name.clone(), query.query_type(), transport, padded));
         if zone.silent {
             return None;
@@ -640,10 +637,8 @@ mod tests {
         if let Some(delay) = zone.delay_aaaa.filter(|_| query.query_type() == RecordType::AAAA) {
             tokio::time::sleep(delay).await;
         }
-        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        let mut response = response_to(&request, &query);
         response.metadata.recursion_desired = request.metadata.recursion_desired;
-        response.metadata.recursion_available = true;
-        response.add_query(query.clone());
         let mut owner = query.name().clone();
         let mut name = name;
         if let Some((target, ttl)) = zone.cnames.get(name.as_str()) {

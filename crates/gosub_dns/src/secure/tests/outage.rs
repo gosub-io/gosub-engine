@@ -197,10 +197,9 @@ async fn a_rejected_certificate_next_to_a_silent_server_is_still_a_certificate_f
         let Some((v4, v6)) = both_loopbacks().await else { return };
         let bad = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
         let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
         // Only the silent one's CA is trusted.
         let (dns, fallback) = secure(
-            &remote(bad.port, &silent.ca, doh, &both, Fallback::Silent),
+            &remote(bad.port, &silent.ca, doh, BOTH_LOOPBACKS, Fallback::Silent),
             doh,
             PROBE_EVERY,
         );
@@ -261,17 +260,12 @@ async fn a_server_name_that_does_not_resolve_yet_is_an_outage() {
     let server = serve(true, &["dns.test"], Behaviour::Answer).await;
     let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
     bootstrap.fail.store(true, Ordering::SeqCst);
-    let fallback = Fake::new(SYSTEM_IP);
-    let dns = Secure::with(
+    let (dns, _) = secure_over(
         &remote(server.port, &server.ca, true, &[], Fallback::Silent),
         true,
-        fallback.clone(),
         bootstrap.clone(),
         Duration::ZERO,
-        None,
-        false,
-    )
-    .unwrap();
+    );
     assert!(bootstrap.asked().is_empty(), "looked up at build time");
     let answer = lookup(&dns, "a.test", Purpose::Page).await.unwrap();
     assert_eq!(answer.source, Source::System);
@@ -312,16 +306,12 @@ async fn the_server_name_is_looked_up_again_after_an_outage() {
     let server = serve(false, &["dns.test"], Behaviour::Answer).await;
     // Nothing answers DNS there.
     let bootstrap = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    let dns = Secure::with(
+    let (dns, _) = secure_over(
         &remote(server.port, &server.ca, false, &[], Fallback::Off),
         false,
-        Fake::new(SYSTEM_IP),
         bootstrap.clone(),
         Duration::ZERO,
-        None,
-        false,
-    )
-    .unwrap();
+    );
     assert!(lookup(&dns, "a.test", Purpose::Page).await.is_err());
     // A probe that still gets nowhere.
     for _ in 0..100 {
@@ -471,9 +461,8 @@ async fn an_answer_next_to_a_rejected_certificate_is_used() {
         let good = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
         // Its CA is not trusted.
         let _bad = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
         let (dns, _) = secure(
-            &remote(good.port, &good.ca, doh, &both, Fallback::Off),
+            &remote(good.port, &good.ca, doh, BOTH_LOOPBACKS, Fallback::Off),
             doh,
             PROBE_EVERY,
         );
@@ -538,16 +527,13 @@ async fn lookups_at_once_share_the_failed_server_name_lookup() {
         });
         let (ca, _) = certificates(&["dns.test"], true);
         let dns = Arc::new(
-            Secure::with(
+            secure_over(
                 &remote(1, &ca, true, &[], fallback),
                 true,
-                Fake::new(SYSTEM_IP),
                 bootstrap.clone(),
                 PROBE_EVERY,
-                None,
-                false,
             )
-            .unwrap(),
+            .0,
         );
         let started = Instant::now();
         let lookups: Vec<_> = (0..10)
@@ -578,9 +564,8 @@ async fn an_error_answer_next_to_a_rejected_certificate_is_the_answer() {
         let good = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
         // Its CA is not trusted.
         let _bad = serve_on(v6, doh, &["dns.test"], Behaviour::Answer);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
         let (dns, _) = secure(
-            &remote(good.port, &good.ca, doh, &both, Fallback::Off),
+            &remote(good.port, &good.ca, doh, BOTH_LOOPBACKS, Fallback::Off),
             doh,
             PROBE_EVERY,
         );
@@ -608,9 +593,8 @@ async fn a_name_asked_again_while_it_is_asked_gets_the_certificate_failure() {
             // Its CA is not trusted.
             let bad = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
             let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
-            let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
             let (dns, fallback) = secure(
-                &remote(bad.port, &silent.ca, doh, &both, fallback_mode),
+                &remote(bad.port, &silent.ca, doh, BOTH_LOOPBACKS, fallback_mode),
                 doh,
                 PROBE_EVERY,
             );
@@ -772,16 +756,12 @@ async fn a_try_that_panics_is_taken_off_the_list() {
         panicked: AtomicBool::new(false),
         then: Fake::new(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     });
-    let dns = Secure::with(
+    let (dns, _) = secure_over(
         &remote(server.port, &server.ca, false, &[], Fallback::Off),
         false,
-        Fake::new(SYSTEM_IP),
         bootstrap,
         PROBE_EVERY,
-        None,
-        false,
-    )
-    .unwrap();
+    );
     let first = lookup(&dns, "a.test", Purpose::Page).await;
     assert!(
         matches!(&first, Err(ResolveError::Upstream(e)) if e.contains("the lookup stopped")),
@@ -839,8 +819,7 @@ async fn an_error_answer_next_to_a_silent_address_is_not_an_outage() {
         let Some((v4, v6)) = both_loopbacks().await else { return };
         let answering = serve_on(v4, doh, &["dns.test"], Behaviour::Answer);
         let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
-        let mut remote = remote(answering.port, &answering.ca, doh, &both, Fallback::Silent);
+        let mut remote = remote(answering.port, &answering.ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
         remote.test_roots.push(silent.ca.clone());
         let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
         let failed = lookup(&dns, "fail.test", Purpose::Page).await;
@@ -930,8 +909,7 @@ async fn a_probe_answered_with_an_error_next_to_a_silent_address_ends_the_outage
         let Some((v4, v6)) = both_loopbacks().await else { return };
         let back = serve_on(v4, doh, &["dns.test"], Behaviour::Silent);
         let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
-        let mut remote = remote(back.port, &back.ca, doh, &both, Fallback::Silent);
+        let mut remote = remote(back.port, &back.ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
         remote.test_roots.push(silent.ca.clone());
         let probe_every = Duration::from_millis(1500);
         let (dns, fallback) = secure(&remote, doh, probe_every);
@@ -961,32 +939,9 @@ async fn a_bad_handshake_signature_next_to_a_silent_address_is_a_certificate_fai
     for doh in [true, false] {
         let Some((v4, v6)) = both_loopbacks().await else { return };
         // A valid chain for dns.test, served with another key.
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
-        let ca = ca_params.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::new(ca_params, ca_key);
-        let key = KeyPair::generate().unwrap();
-        let cert = CertificateParams::new(vec!["dns.test".to_string()])
-            .unwrap()
-            .signed_by(&key, &issuer)
-            .unwrap();
-        let other_key = KeyPair::generate().unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let signing = provider
-            .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(other_key.serialize_der().into()))
-            .unwrap();
-        let certified = rustls::sign::CertifiedKey::new(vec![cert.der().clone()], signing);
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
-        if doh {
-            config.alpn_protocols = vec![b"h2".to_vec()];
-        }
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (ca, cert, _) = issue(&["dns.test"]);
+        let config = server_config(cert, &KeyPair::generate().unwrap(), doh);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let port = v4.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = v4.accept().await {
@@ -997,8 +952,7 @@ async fn a_bad_handshake_signature_next_to_a_silent_address_is_a_certificate_fai
             }
         });
         let silent = serve_on(v6, doh, &["dns.test"], Behaviour::Silent);
-        let both = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
-        let mut remote = remote(port, ca.der(), doh, &both, Fallback::Silent);
+        let mut remote = remote(port, &ca, doh, BOTH_LOOPBACKS, Fallback::Silent);
         remote.test_roots.push(silent.ca.clone());
         let (dns, fallback) = secure(&remote, doh, PROBE_EVERY);
         let failed = lookup(&dns, "a.test", Purpose::Page).await;

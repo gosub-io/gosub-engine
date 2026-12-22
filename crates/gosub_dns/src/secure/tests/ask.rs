@@ -324,17 +324,7 @@ async fn an_error_answer_asks_nothing() {
 async fn ask_without_an_asker_fails_like_off() {
     let (_closed, port) = closed_port();
     let (ca, _) = certificates(&["dns.test"], true);
-    let fallback = Fake::new(SYSTEM_IP);
-    let dns = Secure::with(
-        &remote(port, &ca, true, LOOPBACK, Fallback::Ask),
-        true,
-        fallback.clone(),
-        Fake::new(SYSTEM_IP),
-        PROBE_EVERY,
-        None,
-        false,
-    )
-    .unwrap();
+    let (dns, fallback) = secure(&remote(port, &ca, true, LOOPBACK, Fallback::Ask), true, PROBE_EVERY);
     for _ in 0..2 {
         let failed = lookup(&dns, "a.test", Purpose::Page).await;
         assert!(matches!(failed, Err(ResolveError::Upstream(_))), "{failed:?}");

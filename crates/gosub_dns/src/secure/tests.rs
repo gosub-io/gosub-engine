@@ -2,9 +2,8 @@ mod ask;
 mod outage;
 
 use super::*;
-use crate::testing::{closed_port, ips, Fake};
+use crate::testing::{closed_port, ips, padded, response_to, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
-use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -56,6 +55,12 @@ impl TestServer {
 
 /// A CA, and a server configuration with a certificate it signed for `names`.
 fn certificates(names: &[&str], doh: bool) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let (ca, cert, key) = issue(names);
+    (ca, server_config(cert, &key, doh))
+}
+
+/// A CA, and a certificate it signed for `names` with that certificate's key.
+fn issue(names: &[&str]) -> (Vec<u8>, CertificateDer<'static>, KeyPair) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
@@ -64,20 +69,27 @@ fn certificates(names: &[&str], doh: bool) -> (Vec<u8>, Arc<rustls::ServerConfig
     let key = KeyPair::generate().unwrap();
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let cert = CertificateParams::new(names).unwrap().signed_by(&key, &issuer).unwrap();
+    (ca.der().to_vec(), cert.der().clone(), key)
+}
+
+/// A server configuration that shows `cert` and signs the handshake with `key`, which need not
+/// be the certificate's.
+fn server_config(cert: CertificateDer<'static>, key: &KeyPair, doh: bool) -> Arc<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let signing = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+        .unwrap();
+    let certified = rustls::sign::CertifiedKey::new(vec![cert], signing);
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .unwrap();
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
     if doh {
         config.alpn_protocols = vec![b"h2".to_vec()];
     }
-    (ca.der().to_vec(), Arc::new(config))
+    Arc::new(config)
 }
 
 async fn serve(doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
@@ -197,10 +209,7 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
     let query = request.queries.first()?.clone();
     let name = query.name().to_ascii();
     let name = name.trim_end_matches('.').to_string();
-    let padded = request
-        .edns
-        .as_ref()
-        .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some());
+    let padded = padded(&request);
     let times = {
         let mut asked = asked.lock();
         asked.push(Asked {
@@ -210,9 +219,7 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
         });
         asked.iter().filter(|asked| asked.name == name).count()
     };
-    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
-    response.metadata.recursion_available = true;
-    response.add_query(query.clone());
+    let mut response = response_to(&request, &query);
     let kind = query.query_type();
     match (name.as_str(), kind) {
         (slow, _) if slow.starts_with("slow") => return None,
@@ -271,18 +278,17 @@ fn remote(port: u16, ca: &[u8], doh: bool, bootstrap: &[IpAddr], fallback: Fallb
 
 const LOOPBACK: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::LOCALHOST)];
 
+/// Both loopback addresses, for a server on each (`both_loopbacks`).
+const BOTH_LOOPBACKS: &[IpAddr] = &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+
 /// `remote` with a fake system resolver behind it, and no probe until `probe_every`.
 fn secure(remote: &Remote, doh: bool, probe_every: Duration) -> (Secure, Arc<Fake>) {
+    secure_over(remote, doh, Fake::new(SYSTEM_IP), probe_every)
+}
+
+/// [`secure`], with `bootstrap` looking the server's name up.
+fn secure_over(remote: &Remote, doh: bool, bootstrap: Arc<dyn Resolver>, probe_every: Duration) -> (Secure, Arc<Fake>) {
     let fallback = Fake::new(SYSTEM_IP);
-    let secure = Secure::with(
-        remote,
-        doh,
-        fallback.clone(),
-        Fake::new(SYSTEM_IP),
-        probe_every,
-        None,
-        false,
-    )
-    .unwrap();
+    let secure = Secure::with(remote, doh, fallback.clone(), bootstrap, probe_every, None, false).unwrap();
     (secure, fallback)
 }

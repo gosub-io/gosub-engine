@@ -1,6 +1,8 @@
 //! What this crate's tests share.
 
 use crate::{Answer, Host, Name, Purpose, ResolveError, Resolver, Resolving, Source};
+use hickory_resolver::proto::op::{Message, Query};
+use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
 use parking_lot::Mutex;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,6 +14,22 @@ pub(crate) fn name(host: &str) -> Name {
         Ok(Host::Name(name)) => name,
         other => panic!("{host}: {other:?}"),
     }
+}
+
+/// Whether a test server's query asked for padding.
+pub(crate) fn padded(request: &Message) -> bool {
+    request
+        .edns
+        .as_ref()
+        .is_some_and(|edns| edns.option(EdnsCode::Padding).is_some())
+}
+
+/// A test server's response to `query` of `request`, with no answer yet.
+pub(crate) fn response_to(request: &Message, query: &Query) -> Message {
+    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+    response.metadata.recursion_available = true;
+    response.add_query(query.clone());
+    response
 }
 
 pub(crate) fn ips(answer: &Answer) -> Vec<IpAddr> {
