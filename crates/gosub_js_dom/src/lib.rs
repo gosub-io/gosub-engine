@@ -14,6 +14,7 @@
 mod activation;
 mod attr;
 mod child_node;
+mod css;
 mod custom;
 mod dataset;
 mod document;
@@ -196,6 +197,7 @@ fn install_source<'s, R: Runtime>(s: &mut R::Scope<'s>, doc: Rc<dyn lend::DocSou
     custom::install::<R>(s, global)?;
     let computed = s.new_function("getComputedStyle", 1, style::get_computed_style::<R>)?;
     s.define(global, "getComputedStyle", computed.into(), PropertyFlags::DEFAULT)?;
+    css::install::<R>(s, global)?;
     // `[Replaceable]`: a page may assign over it
     s.define(global, "self", global.into(), PropertyFlags::DEFAULT)
 }
@@ -300,8 +302,9 @@ fn style_properties<'s, R: Runtime>(s: &mut R::Scope<'s>, interface: R::Function
     let Some(define) = s.as_function(define) else {
         return Err(s.throw_error(ErrorKind::TypeError, "the style properties could not be defined"));
     };
-    let mut names = Vec::with_capacity(style::PROPERTIES.len());
-    for name in style::PROPERTIES {
+    let properties = style::properties();
+    let mut names = Vec::with_capacity(properties.len());
+    for name in properties {
         names.push(s.string(name)?.into());
     }
     let names = s.new_array(&names)?;

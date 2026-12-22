@@ -2,17 +2,31 @@
 //! `style` attribute; and as what `getComputedStyle` gives, the element's computed values.
 //!
 //! The attribute is the state. Each member splits it into declarations, and a change writes
-//! the block back to it, where the cascade reads it. Values are kept as text: nothing here
-//! checks a value against its property's grammar, and a shorthand is not expanded into its
-//! longhands, so `style.borderTop` reads `""` after `style.border = "1px solid"`.
+//! the block back to it, where the cascade reads it. A value a script sets is parsed by
+//! `gosub_css3` and checked against its property's grammar: one that does not match changes
+//! nothing, and one that does is stored as the grammar serializes it (`#f00` as
+//! `rgb(255, 0, 0)`). An attribute the page wrote is read as written.
+//!
+//! A shorthand is kept as set until a longhand under it is set or removed, and then gives way
+//! to its longhands. `length`, `item()` and a longhand's value read the block with each
+//! shorthand expanded, as a block holds longhands (CSSOM 6.6): after `style.gap = "1px 2px"`,
+//! `style.rowGap` is `1px`. A shorthand whose longhands were set one by one reads `""`.
 //!
 //! A computed style reads each value from the layout the host lent (`LayoutQuery`), so it
 //! follows the document as scripts change it, and throws a `NoModificationAllowedError` on
 //! every change.
 
+use std::cell::RefCell;
+
+use gosub_css3::matcher::property_definitions::get_css_definitions;
+use gosub_css3::matcher::shorthands::{expand_shorthand, longhands_of};
+use gosub_css3::stylesheet::CssValue;
+use gosub_css3::Css3;
+use gosub_interface::css3::CssOrigin;
 use gosub_js::{Args, DomString, ErrorKind, JsResult, Runtime, Scope, Thrown, ValueKind};
 use gosub_js_api::dom_exception::{self, ErrorName};
 use gosub_js_macros::{interface, Trace};
+use gosub_shared::config::ParserConfig;
 use gosub_shared::node::NodeId;
 
 use crate::realm::{change, query_layout, read};
@@ -69,14 +83,22 @@ impl CSSStyleDeclaration {
         value: DomString,
     ) -> JsResult<()> {
         read_only::<R>(s, this)?;
-        store::<R>(s, this, &parse(&value.to_string_lossy()))
+        // a declaration gosub_css3 does not accept is dropped, as when the attribute is parsed
+        let declarations: Vec<Declaration> = parse(&value.to_string_lossy())
+            .into_iter()
+            .filter_map(|d| {
+                let value = canonical(&d.name, &d.value)?;
+                Some(Declaration { value, ..d })
+            })
+            .collect();
+        store::<R>(s, this, &declarations)
     }
 
     #[attribute(readonly)]
     fn length<'s, R: Runtime>(this: &CSSStyleDeclarationData, s: &mut R::Scope<'s>) -> JsResult<u32> {
         let count = match &this.computed {
             Some(computed) => computed_names::<R>(s, this.element, computed)?.len(),
-            None => declarations::<R>(s, this)?.len(),
+            None => expand(&declarations::<R>(s, this)?).len(),
         };
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
@@ -89,7 +111,7 @@ impl CSSStyleDeclaration {
             let names = computed_names::<R>(s, this.element, computed)?;
             return Ok(names.get(index).cloned().unwrap_or_default());
         }
-        let declarations = declarations::<R>(s, this)?;
+        let declarations = expand(&declarations::<R>(s, this)?);
         Ok(declarations.get(index).map(|d| d.name.clone()).unwrap_or_default())
     }
 
@@ -104,7 +126,7 @@ impl CSSStyleDeclaration {
             return computed_value::<R>(s, this.element, computed, &name);
         }
         let declarations = declarations::<R>(s, this)?;
-        Ok(find(&declarations, &name).map(|d| d.value.clone()).unwrap_or_default())
+        Ok(lookup(&declarations, &name).map(|d| d.value).unwrap_or_default())
     }
 
     #[operation]
@@ -118,12 +140,13 @@ impl CSSStyleDeclaration {
         }
         let name = property_name(&property.to_string_lossy());
         let declarations = declarations::<R>(s, this)?;
-        let important = find(&declarations, &name).is_some_and(|d| d.important);
+        let important = lookup(&declarations, &name).is_some_and(|d| d.important);
         Ok(if important { "important" } else { "" }.to_owned())
     }
 
-    /// An empty value removes the property. A priority other than `""` or `important`, or a
-    /// value that is not one declaration's (`red; width: 0`), changes nothing.
+    /// An empty value removes the property. A priority other than `""` or `important`, a value
+    /// that is not one declaration's (`red; width: 0`), or one the property's grammar does not
+    /// match (`width: red`), changes nothing.
     #[operation]
     fn set_property<'s, R: Runtime>(
         this: &CSSStyleDeclarationData,
@@ -147,7 +170,7 @@ impl CSSStyleDeclaration {
             Some(_) => return Ok(()),
         };
         // a string or bracket left open would take the declarations after it along
-        let (parsed, open) = scan(&format!("{name}: {value}"));
+        let (parsed, open, _) = scan(&format!("{name}: {value}"));
         let [declaration] = parsed.as_slice() else {
             return Ok(());
         };
@@ -157,12 +180,16 @@ impl CSSStyleDeclaration {
         if declaration.name != name || declaration.important {
             return Ok(());
         }
-        let mut declarations = declarations::<R>(s, this)?;
-        let new = Declaration {
-            name,
-            value: declaration.value.clone(),
-            important,
+        let Some(value) = canonical(&name, &declaration.value) else {
+            return Ok(());
         };
+        let mut declarations = declarations::<R>(s, this)?;
+        // a shorthand over this property gives way to its longhands, and what this property
+        // stands for in full goes: `border` replaces an earlier `border-top-color`
+        materialise(&mut declarations, &name);
+        let mine = covered(&name);
+        declarations.retain(|d| d.name == name || !covered(&d.name).iter().all(|l| mine.contains(l)));
+        let new = Declaration { name, value, important };
         match declarations.iter_mut().find(|d| d.name == new.name) {
             Some(slot) => *slot = new,
             None => declarations.push(new),
@@ -184,177 +211,22 @@ impl CSSStyleDeclaration {
 }
 
 /// The properties a script reaches by name on a declaration (`style.fontSize`,
-/// `style['font-size']`): the CSSOM has one attribute per supported property, and these are
-/// the ones pages use most.
-pub(crate) const PROPERTIES: &[&str] = &[
-    "align-content",
-    "align-items",
-    "align-self",
-    "animation",
-    "animation-delay",
-    "animation-direction",
-    "animation-duration",
-    "animation-fill-mode",
-    "animation-iteration-count",
-    "animation-name",
-    "animation-play-state",
-    "animation-timing-function",
-    "appearance",
-    "aspect-ratio",
-    "background",
-    "background-attachment",
-    "background-clip",
-    "background-color",
-    "background-image",
-    "background-origin",
-    "background-position",
-    "background-repeat",
-    "background-size",
-    "border",
-    "border-bottom",
-    "border-bottom-color",
-    "border-bottom-left-radius",
-    "border-bottom-right-radius",
-    "border-bottom-style",
-    "border-bottom-width",
-    "border-collapse",
-    "border-color",
-    "border-left",
-    "border-left-color",
-    "border-left-style",
-    "border-left-width",
-    "border-radius",
-    "border-right",
-    "border-right-color",
-    "border-right-style",
-    "border-right-width",
-    "border-spacing",
-    "border-style",
-    "border-top",
-    "border-top-color",
-    "border-top-left-radius",
-    "border-top-right-radius",
-    "border-top-style",
-    "border-top-width",
-    "border-width",
-    "bottom",
-    "box-shadow",
-    "box-sizing",
-    "caret-color",
-    "clear",
-    "clip",
-    "clip-path",
-    "color",
-    "column-count",
-    "column-gap",
-    "columns",
-    "content",
-    "cursor",
-    "direction",
-    "display",
-    "fill",
-    "filter",
-    "flex",
-    "flex-basis",
-    "flex-direction",
-    "flex-flow",
-    "flex-grow",
-    "flex-shrink",
-    "flex-wrap",
-    "float",
-    "font",
-    "font-family",
-    "font-size",
-    "font-style",
-    "font-variant",
-    "font-weight",
-    "gap",
-    "grid",
-    "grid-area",
-    "grid-column",
-    "grid-row",
-    "grid-template-areas",
-    "grid-template-columns",
-    "grid-template-rows",
-    "height",
-    "hyphens",
-    "inset",
-    "justify-content",
-    "left",
-    "letter-spacing",
-    "line-height",
-    "list-style",
-    "list-style-image",
-    "list-style-position",
-    "list-style-type",
-    "margin",
-    "margin-bottom",
-    "margin-left",
-    "margin-right",
-    "margin-top",
-    "max-height",
-    "max-width",
-    "min-height",
-    "min-width",
-    "object-fit",
-    "object-position",
-    "opacity",
-    "order",
-    "outline",
-    "outline-color",
-    "outline-offset",
-    "outline-style",
-    "outline-width",
-    "overflow",
-    "overflow-wrap",
-    "overflow-x",
-    "overflow-y",
-    "padding",
-    "padding-bottom",
-    "padding-left",
-    "padding-right",
-    "padding-top",
-    "pointer-events",
-    "position",
-    "resize",
-    "right",
-    "row-gap",
-    "scroll-behavior",
-    "stroke",
-    "table-layout",
-    "text-align",
-    "text-decoration",
-    "text-decoration-color",
-    "text-decoration-line",
-    "text-decoration-style",
-    "text-indent",
-    "text-overflow",
-    "text-shadow",
-    "text-transform",
-    "top",
-    "touch-action",
-    "transform",
-    "transform-origin",
-    "transition",
-    "transition-delay",
-    "transition-duration",
-    "transition-property",
-    "transition-timing-function",
-    "user-select",
-    "vertical-align",
-    "visibility",
-    "white-space",
-    "width",
-    "will-change",
-    "word-break",
-    "word-spacing",
-    "word-wrap",
-    "writing-mode",
-    "z-index",
-];
+/// `style['font-size']`): the CSSOM has one attribute per supported property, and these are the
+/// ones `gosub_css3` has a definition for.
+pub(crate) fn properties() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = get_css_definitions()
+        .properties
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !name.starts_with("--"))
+        .collect();
+    names.sort_unstable();
+    names
+}
 
-/// Defines an accessor on the prototype for each of [`PROPERTIES`], under its CSS name and its
-/// camel-case one, plus `cssFloat` for `float` (CSSOM 6.7.1).
+/// Defines an accessor on the prototype for each of [`properties`], under its CSS name, its
+/// camel-case one and, for a `-webkit-` one, its webkit-case one, plus `cssFloat` for `float`
+/// (CSSOM 6.7.1).
 pub(crate) const DEFINE_PROPERTIES: &str = "(function (proto, names) {
     // the operations as installed, so a page that replaces one does not change these
     const get = proto.getPropertyValue, set = proto.setProperty;
@@ -368,7 +240,10 @@ pub(crate) const DEFINE_PROPERTIES: &str = "(function (proto, names) {
         define(css, css);
         const camel = css.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         if (camel !== css) define(camel, css);
+        if (css.startsWith('-webkit-')) define('webkit' + camel.slice(6), css);
     }
+    // legacy name aliases (css-cascade-4): the prefixed name sets the unprefixed property,
+    // also where gosub_css3 defines the prefixed one apart
     for (const css of ['transform', 'transition', 'animation', 'appearance', 'user-select']) {
         const camel = css.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         const prefixed = camel[0].toUpperCase() + camel.slice(1);
@@ -480,7 +355,7 @@ fn not_an_element<'s, R: Runtime>(s: &mut R::Scope<'s>) -> Thrown {
 }
 
 /// A property name as the block holds it: ASCII lower case, except a custom property's.
-fn property_name(name: &str) -> String {
+pub(crate) fn property_name(name: &str) -> String {
     let mut name = name.to_owned();
     if !name.starts_with("--") {
         name.make_ascii_lowercase();
@@ -500,8 +375,14 @@ fn declarations<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &CSSStyleDeclaration
             .map(|style| parse(&style.to_string_lossy()))
             .unwrap_or_default()
     })?;
-    let mut block: Vec<Declaration> = Vec::with_capacity(parsed.len());
-    for declaration in parsed {
+    Ok(collapse(parsed))
+}
+
+/// One declaration per property: of two, the last wins and keeps its place, unless only the
+/// first is important.
+fn collapse(declarations: impl IntoIterator<Item = Declaration>) -> Vec<Declaration> {
+    let mut block: Vec<Declaration> = Vec::new();
+    for declaration in declarations {
         // an important declaration is not replaced by a later one that is not
         if block
             .iter()
@@ -512,7 +393,177 @@ fn declarations<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &CSSStyleDeclaration
         block.retain(|d| d.name != declaration.name);
         block.push(declaration);
     }
-    Ok(block)
+    block
+}
+
+thread_local! {
+    /// The last block [`expand`] expanded, by its serialization: a script that walks a block
+    /// with `item()` and reads each value expands the same one each time.
+    static EXPANDED: RefCell<Option<(String, Vec<Declaration>)>> = const { RefCell::new(None) };
+}
+
+/// The block with each shorthand replaced by the longhands it sets.
+fn expand(declarations: &[Declaration]) -> Vec<Declaration> {
+    let key = serialize(declarations);
+    let cached = EXPANDED.with_borrow(|last| {
+        last.as_ref()
+            .filter(|(text, _)| *text == key)
+            .map(|(_, expanded)| expanded.clone())
+    });
+    if let Some(expanded) = cached {
+        return expanded;
+    }
+    let expanded = collapse(
+        declarations
+            .iter()
+            .flat_map(|d| longhands(d).unwrap_or_else(|| vec![d.clone()])),
+    );
+    EXPANDED.set(Some((key, expanded.clone())));
+    expanded
+}
+
+/// The declaration of `name`: a longhand from the expanded block, where a later shorthand wins
+/// over it, and a shorthand as the block holds it. The block is only expanded when a shorthand
+/// in it covers `name`.
+fn lookup(declarations: &[Declaration], name: &str) -> Option<Declaration> {
+    let under_a_shorthand = declarations
+        .iter()
+        .any(|d| d.name != name && covered(&d.name).iter().any(|l| l == name));
+    if under_a_shorthand {
+        if let Some(declaration) = find(&expand(declarations), name) {
+            return Some(declaration.clone());
+        }
+    }
+    find(declarations, name).cloned()
+}
+
+/// The longhands `name` stands for: its expansion for a shorthand, itself otherwise.
+fn covered(name: &str) -> Vec<String> {
+    let longhands = longhands_of(name);
+    if longhands.is_empty() {
+        vec![name.to_owned()]
+    } else {
+        longhands
+    }
+}
+
+/// The longhand declarations shorthand `declaration` sets, with its priority. `None` for a
+/// longhand, and for a shorthand gosub_css3 cannot expand into longhands that read back as
+/// written (see [`canonical`]).
+fn longhands(declaration: &Declaration) -> Option<Vec<Declaration>> {
+    if longhands_of(&declaration.name).is_empty() {
+        return None;
+    }
+    if escaped_outside_a_string(&declaration.value) {
+        return None;
+    }
+    let value = parse_value(&declaration.name, &declaration.value)?;
+    let longhands = expand_shorthand(&declaration.name, &value)?;
+    longhands
+        .into_iter()
+        .map(|(name, value)| {
+            Some(Declaration {
+                value: serialized(&name, &value)?,
+                name,
+                important: declaration.important,
+            })
+        })
+        .collect()
+}
+
+/// Replaces each shorthand whose longhands overlap `name`'s, other than `name` itself, by its
+/// longhands, in place, and keeps one declaration per property: of `margin: 0; margin-top: 5px`
+/// the `margin-top` that wins is the second.
+fn materialise(declarations: &mut Vec<Declaration>, name: &str) {
+    let mine = covered(name);
+    let mut index = 0;
+    while index < declarations.len() {
+        let declaration = &declarations[index];
+        let overlaps = declaration.name != name && covered(&declaration.name).iter().any(|l| mine.contains(l));
+        if overlaps {
+            if let Some(longhands) = longhands(declaration) {
+                let count = longhands.len();
+                declarations.splice(index..=index, longhands);
+                index += count;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    *declarations = collapse(std::mem::take(declarations));
+}
+
+/// `value` of property `name` as gosub_css3 serializes it, `None` when it is not a value of the
+/// property. A custom property takes any value that parses, kept as written, and so does a value
+/// with an escape outside a string: gosub_css3 writes an identifier without its escapes, so
+/// `a\,b` (one font family) would come back as `a,b` (two). A string it writes back escaped.
+fn canonical(name: &str, value: &str) -> Option<String> {
+    let parsed = parse_value(name, value)?;
+    if name.starts_with("--") || escaped_outside_a_string(value) {
+        return Some(value.trim().to_owned());
+    }
+    Some(serialized(name, &parsed).unwrap_or_else(|| value.trim().to_owned()))
+}
+
+/// Whether `value` has a `\` that is not inside a quoted string.
+fn escaped_outside_a_string(value: &str) -> bool {
+    let mut quote = None;
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '\\') => return true,
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(open), _) if ch == open => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `value` as gosub_css3 serializes it, when that text reads back as one value of `name`; a
+/// number past f64's range comes out as `inf`, which does not.
+fn serialized(name: &str, value: &CssValue) -> Option<String> {
+    let text = value.to_string();
+    parse_value(name, &text).is_some().then_some(text)
+}
+
+/// `value` of property `name`, parsed by gosub_css3 and in the canonical form of the
+/// property's grammar; `None` when the grammar does not match it, or `name` is no property
+/// gosub_css3 knows.
+///
+/// The declaration is parsed as the only one of a rule, and must stay that: a value that closes
+/// the rule (`10px} *{color: red`) or adds a declaration (`10px; color: red`) is refused, so it
+/// cannot reach the attribute, where the cascade would read it as more than one declaration.
+/// So is one with a bracket it leaves open or did not open, or a `;` outside them (`10px;`).
+pub(crate) fn parse_value(name: &str, value: &str) -> Option<CssValue> {
+    let (_, open, separated) = scan(value);
+    if open || separated {
+        return None;
+    }
+    let config = ParserConfig {
+        ignore_errors: true,
+        ..Default::default()
+    };
+    let sheet = Css3::parse_str(&format!("*{{{name}:{value}}}"), config, CssOrigin::Author, "").ok()?;
+    let [rule] = sheet.rules.as_slice() else {
+        return None;
+    };
+    let [declaration] = rule.declarations().as_slice() else {
+        return None;
+    };
+    if declaration.important || !declaration.property.as_str().eq_ignore_ascii_case(name) {
+        return None;
+    }
+    if name.starts_with("--") {
+        return Some((*declaration.value).clone());
+    }
+    let definition = get_css_definitions().find_property(name)?;
+    definition
+        .canonical(declaration.value.to_slice())
+        .map(CssValue::from_vec)
 }
 
 fn store<'s, R: Runtime>(
@@ -526,15 +577,24 @@ fn store<'s, R: Runtime>(
     })
 }
 
-/// Removes every declaration of `name`; the value of the last one, `""` when there was none.
+/// Removes the declaration of `name`, and of the longhands it stands for; the value it had,
+/// `""` when it had none.
 fn remove<'s, R: Runtime>(s: &mut R::Scope<'s>, this: &CSSStyleDeclarationData, name: &str) -> JsResult<String> {
     let mut declarations = declarations::<R>(s, this)?;
-    let Some(previous) = find(&declarations, name).map(|d| d.value.clone()) else {
+    let previous = lookup(&declarations, name).map(|d| d.value);
+    let mine = covered(name);
+    // a shorthand split into its longhands has no declaration of its own left, but still takes
+    // them along
+    let under = |d: &Declaration| covered(&d.name).iter().any(|l| mine.contains(l));
+    if previous.is_none() && !declarations.iter().any(under) {
         return Ok(String::new());
-    };
-    declarations.retain(|d| d.name != name);
+    }
+    // a longhand taken out of a shorthand leaves the shorthand's other longhands; a shorthand
+    // takes everything under it
+    materialise(&mut declarations, name);
+    declarations.retain(|d| !covered(&d.name).iter().all(|l| mine.contains(l)));
     store::<R>(s, this, &declarations)?;
-    Ok(previous)
+    Ok(previous.unwrap_or_default())
 }
 
 /// "Serialize a CSS declaration block" (CSSOM 6.7.2), each declaration as written.
@@ -562,10 +622,13 @@ fn parse(block: &str) -> Vec<Declaration> {
     scan(block).0
 }
 
-/// [`parse`], and whether the block ends inside a string or a bracket, or on an escape.
-fn scan(block: &str) -> (Vec<Declaration>, bool) {
+/// [`parse`], whether the block ends inside a string or a bracket, or on an escape, or closes a
+/// bracket it did not open, and whether it has a `;` outside them.
+fn scan(block: &str) -> (Vec<Declaration>, bool, bool) {
     let mut declarations = Vec::new();
     let mut escape_open = false;
+    let mut unmatched = false;
+    let mut separated = false;
     let mut current = String::new();
     let mut depth = 0u32;
     let mut quote = None;
@@ -597,8 +660,12 @@ fn scan(block: &str) -> (Vec<Declaration>, bool) {
             }
             (None, '"' | '\'') => quote = Some(ch),
             (None, '(' | '[' | '{') => depth += 1,
-            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ')' | ']' | '}') => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => unmatched = true,
+            },
             (None, ';') if depth == 0 => {
+                separated = true;
                 declarations.extend(declaration(&current));
                 current.clear();
                 continue;
@@ -608,7 +675,11 @@ fn scan(block: &str) -> (Vec<Declaration>, bool) {
         current.push(ch);
     }
     declarations.extend(declaration(&current));
-    (declarations, escape_open || quote.is_some() || depth > 0)
+    (
+        declarations,
+        escape_open || unmatched || quote.is_some() || depth > 0,
+        separated,
+    )
 }
 
 fn declaration(text: &str) -> Option<Declaration> {
