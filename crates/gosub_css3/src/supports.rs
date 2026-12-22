@@ -147,9 +147,10 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     }
 
     // Reuse the real declaration parser rather than re-implementing value parsing: wrap the
-    // declaration in a throwaway rule, exactly as the inline-style path does.
+    // declaration in a throwaway rule, exactly as the inline-style path does. Errors are not
+    // ignored: the parser would drop junk after the value (`2px ?`) and keep the rest.
     let config = ParserConfig {
-        ignore_errors: true,
+        ignore_errors: false,
         ..Default::default()
     };
     let Ok(sheet) = Css3::parse_str(&format!("*{{{property}:{value}}}"), config, CssOrigin::Author, "") else {
@@ -459,6 +460,8 @@ mod tests {
         assert!(!matches("(display: bogus-value)"));
         assert!(!matches("(not-a-property: 1px)"));
         assert!(!matches("(color: 42deg)"));
+        // junk the parser would recover from by dropping it
+        assert!(!matches("(width: 2px ?)"));
     }
 
     #[test]

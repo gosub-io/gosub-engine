@@ -515,3 +515,20 @@ fn a_shorthand_with_a_var_reference_is_not_split() {
         ],
     );
 }
+
+/// The parser recovers from junk after a value by dropping it; the value is not one of the
+/// property's then, and is refused whole.
+#[test]
+fn a_value_with_junk_after_it_is_refused() {
+    check(
+        "<body><p id=p style='width: 1px'>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.width = '2px ?'; p.style.width === '1px'",
+            "p.style.setProperty('width', '2px @'); p.style.width === '1px'",
+            "p.style.margin = '1px ?'; p.style.margin === ''",
+            "p.style.setProperty('--x', 'a ?'); p.style.getPropertyValue('--x') === 'a ?'",
+            "p.style.cssText = 'width: 3px ?; color: red'; p.getAttribute('style') === 'color: red;'",
+            "!CSS.supports('width', '2px ?') && !CSS.supports('width', '2px $x') && !CSS.supports('width: 2px ?')",
+        ],
+    );
+}

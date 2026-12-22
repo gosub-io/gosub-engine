@@ -551,13 +551,15 @@ fn serialized(name: &str, value: &CssValue) -> Option<String> {
 /// the rule (`10px} *{color: red`) or adds a declaration (`10px; color: red`) is refused, so it
 /// cannot reach the attribute, where the cascade would read it as more than one declaration.
 /// So is one with a bracket it leaves open or did not open, or a `;` outside them (`10px;`).
+/// Errors are not ignored: the parser would drop junk after the value (`2px ?`) and keep the
+/// rest.
 pub(crate) fn parse_value(name: &str, value: &str) -> Option<CssValue> {
     let (_, open, separated) = scan(value);
     if open || separated {
         return None;
     }
     let config = ParserConfig {
-        ignore_errors: true,
+        ignore_errors: false,
         ..Default::default()
     };
     let sheet = Css3::parse_str(&format!("*{{{name}:{value}}}"), config, CssOrigin::Author, "").ok()?;
