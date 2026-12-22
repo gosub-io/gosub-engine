@@ -520,33 +520,10 @@ fn a_respawned_network_process_keeps_the_changed_dns_settings() {
 /// query with 127.0.0.1 and every other query with no records. Gives its port, the CA that
 /// signed its certificate (DER) and the names it was asked.
 fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use std::sync::Arc;
 
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_key = KeyPair::generate().expect("CA key");
-    let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
-    let issuer = Issuer::new(ca_params, ca_key);
-    let key = KeyPair::generate().expect("server key");
     // localhost too, for a page fetched from it over HTTPS.
-    let cert = CertificateParams::new(vec!["dns.test".to_string(), "localhost".to_string()])
-        .expect("server params")
-        .signed_by(&key, &issuer)
-        .expect("server certificate");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("TLS versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .expect("server config");
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-
+    let (ca, config) = gosub_dns::test_server::certificates(&["dns.test", "localhost"], true);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the DoH server");
     listener.set_nonblocking(true).expect("nonblocking");
     let port = listener.local_addr().expect("local address").port();
@@ -559,40 +536,15 @@ fn doh_server() -> (u16, Vec<u8>, std::sync::Arc<parking_lot::Mutex<Vec<String>>
             .expect("runtime");
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
-            while let Ok((tcp, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
-                let log = Arc::clone(&log);
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else { return };
-                    let Ok(mut connection) = h2::server::handshake(tls).await else {
-                        return;
-                    };
-                    while let Some(Ok((request, mut respond))) = connection.accept().await {
-                        let log = Arc::clone(&log);
-                        tokio::spawn(async move {
-                            let mut body = request.into_body();
-                            let mut query = Vec::new();
-                            while let Some(Ok(chunk)) = body.data().await {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                query.extend_from_slice(&chunk);
-                            }
-                            let Some((name, reply)) = dns_reply(&query) else { return };
-                            log.lock().push(name);
-                            let response = http::Response::builder()
-                                .header("content-type", "application/dns-message")
-                                .header("content-length", reply.len())
-                                .body(())
-                                .expect("response");
-                            if let Ok(mut send) = respond.send_response(response, false) {
-                                let _ = send.send_data(bytes::Bytes::from(reply), true);
-                            }
-                        });
-                    }
-                });
-            }
+            gosub_dns::test_server::serve_doh(listener, config, move |query| {
+                let (name, reply) = dns_reply(query)?;
+                log.lock().push(name);
+                Some((200, reply))
+            })
+            .await;
         });
     });
-    (port, ca.der().to_vec(), asked)
+    (port, ca, asked)
 }
 
 /// The name asked in `query`, and the answer: 127.0.0.1 for an A query, no records for any

@@ -2,12 +2,12 @@ mod ask;
 mod outage;
 
 use super::*;
+use crate::test_server::{certificates, issue, serve_doh, server_config};
 use crate::testing::{closed_port, ips, padded, response_to, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::pki_types::PrivateKeyDer;
+use rcgen::KeyPair;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,45 +53,6 @@ impl TestServer {
     }
 }
 
-/// A CA, and a server configuration with a certificate it signed for `names`.
-fn certificates(names: &[&str], doh: bool) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
-    let (ca, cert, key) = issue(names);
-    (ca, server_config(cert, &key, doh))
-}
-
-/// A CA, and a certificate it signed for `names` with that certificate's key.
-fn issue(names: &[&str]) -> (Vec<u8>, CertificateDer<'static>, KeyPair) {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca_key = KeyPair::generate().unwrap();
-    let ca = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::new(ca_params, ca_key);
-    let key = KeyPair::generate().unwrap();
-    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let cert = CertificateParams::new(names).unwrap().signed_by(&key, &issuer).unwrap();
-    (ca.der().to_vec(), cert.der().clone(), key)
-}
-
-/// A server configuration that shows `cert` and signs the handshake with `key`, which need not
-/// be the certificate's.
-fn server_config(cert: CertificateDer<'static>, key: &KeyPair, doh: bool) -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let signing = provider
-        .key_provider
-        .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
-        .unwrap();
-    let certified = rustls::sign::CertifiedKey::new(vec![cert], signing);
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
-    if doh {
-        config.alpn_protocols = vec![b"h2".to_vec()];
-    }
-    Arc::new(config)
-}
-
 async fn serve(doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     serve_on(listener, doh, names, behaviour)
@@ -99,7 +60,6 @@ async fn serve(doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
 
 fn serve_on(listener: TcpListener, doh: bool, names: &[&str], behaviour: Behaviour) -> TestServer {
     let (ca, config) = certificates(names, doh);
-    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let server = TestServer {
         port: listener.local_addr().unwrap().port(),
         ca,
@@ -108,6 +68,18 @@ fn serve_on(listener: TcpListener, doh: bool, names: &[&str], behaviour: Behavio
     };
     let asked = Arc::clone(&server.asked);
     let behaviour = Arc::clone(&server.behaviour);
+    if doh {
+        tokio::spawn(serve_doh(listener, config, move |query| {
+            let reply = reply(query, &asked)?;
+            match *behaviour.lock() {
+                Behaviour::Silent => None,
+                Behaviour::Answer => Some((200, reply)),
+                Behaviour::Unavailable => Some((503, "x".repeat(300).into_bytes())),
+            }
+        }));
+        return server;
+    }
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
@@ -115,11 +87,7 @@ fn serve_on(listener: TcpListener, doh: bool, names: &[&str], behaviour: Behavio
             let behaviour = Arc::clone(&behaviour);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else { return };
-                if doh {
-                    serve_doh(tls, asked, behaviour).await;
-                } else {
-                    serve_dot(tls, asked, behaviour).await;
-                }
+                serve_dot(tls, asked, behaviour).await;
             });
         }
     });
@@ -150,47 +118,6 @@ async fn serve_dot(
             let len = u16::try_from(reply.len()).unwrap();
             let _ = writer.write_u16(len).await;
             let _ = writer.write_all(&reply).await;
-        });
-    }
-}
-
-async fn serve_doh(
-    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    asked: Arc<Mutex<Vec<Asked>>>,
-    behaviour: Arc<Mutex<Behaviour>>,
-) {
-    let Ok(mut connection) = h2::server::handshake(tls).await else {
-        return;
-    };
-    while let Some(Ok((request, mut respond))) = connection.accept().await {
-        let asked = Arc::clone(&asked);
-        let behaviour = *behaviour.lock();
-        tokio::spawn(async move {
-            let mut body = request.into_body();
-            let mut query = Vec::new();
-            while let Some(Ok(chunk)) = body.data().await {
-                let _ = body.flow_control().release_capacity(chunk.len());
-                query.extend_from_slice(&chunk);
-            }
-            let Some(reply) = reply(&query, &asked) else {
-                // Never answered: the stream stays open.
-                std::future::pending::<()>().await;
-                return;
-            };
-            let (status, body) = match behaviour {
-                Behaviour::Silent => std::future::pending().await,
-                Behaviour::Answer => (200, reply),
-                Behaviour::Unavailable => (503, "x".repeat(300).into_bytes()),
-            };
-            let response = http::Response::builder()
-                .status(status)
-                .header("content-type", "application/dns-message")
-                .header("content-length", body.len())
-                .body(())
-                .unwrap();
-            if let Ok(mut send) = respond.send_response(response, false) {
-                let _ = send.send_data(bytes::Bytes::from(body), true);
-            }
         });
     }
 }

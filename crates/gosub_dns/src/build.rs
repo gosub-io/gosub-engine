@@ -37,7 +37,6 @@ pub fn build_asking(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>) -> Ch
 }
 
 /// [`build_asking`], with `system` as the resolver a DoH or DoT lookup falls back to: for tests.
-#[doc(hidden)]
 pub fn build_asking_with(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, system: Arc<dyn Resolver>) -> Chains {
     for warning in config.warnings() {
         log::warn!("dns: {warning}");
@@ -47,7 +46,6 @@ pub fn build_asking_with(config: &DnsConfig, ask: Option<Arc<dyn AskFallback>>, 
 }
 
 /// [`build`], with `upstream` in place of the one `config` names: for tests.
-#[doc(hidden)]
 pub fn build_over(config: &DnsConfig, upstream: Arc<dyn Resolver>) -> Chains {
     let cache: Arc<dyn Resolver> = Arc::new(Cache::new(Arc::clone(&upstream), config.cache));
     // Above the cache, so an edit to one applies at once.

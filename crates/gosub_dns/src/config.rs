@@ -177,7 +177,8 @@ impl DnsConfig {
     }
 
     /// [`DnsConfig::from_settings`], with `read` in place of reading `/etc/resolv.conf` and
-    /// the hosts file from disk.
+    /// the hosts file from disk: for tests.
+    #[cfg(any(test, feature = "testing"))]
     pub fn from_settings_and_files(
         get: impl Fn(&str) -> String,
         read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
@@ -396,7 +397,7 @@ impl DnsConfig {
     /// DoH or DoT server. For tests, whose servers have certificates of their own: on Windows
     /// and macOS the platform verifier still asks the system about an extra root, and rejects
     /// one made by the test.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn trust_only(&mut self, der: Vec<u8>) {
         self.remote.test_roots.push(der);
     }

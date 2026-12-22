@@ -20,10 +20,14 @@ mod overrides;
 mod secure;
 mod swappable;
 mod system;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_server;
 #[cfg(test)]
 mod testing;
 
-pub use build::{build, build_asking, build_asking_with, build_over, Chains};
+pub use build::{build, build_asking, Chains};
+#[cfg(any(test, feature = "testing"))]
+pub use build::{build_asking_with, build_over};
 pub use config::{DnsConfig, Mode, SettingError, SystemFiles};
 pub use host::{parse_ip_literal, Host, Name};
 pub use overrides::OverrideTable;
