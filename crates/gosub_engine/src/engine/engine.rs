@@ -8138,6 +8138,99 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// A navigation replaced by a newer one is over: it neither fails the tab nor ends under
+    /// the newer one's URL, and leaves no history entry.
+    #[tokio::test]
+    async fn a_superseded_navigation_reports_no_end() {
+        use crate::events::NavigationEvent;
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        tab.navigate(page("slow")).await.expect("navigate");
+        tab.navigate(page("a")).await.expect("navigate");
+
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
+        // To the end of the newer navigation, and a little on for a late report.
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+            let EngineEvent::Navigation { event, .. } = event else {
+                continue;
+            };
+            match event {
+                NavigationEvent::Started { nav_id, url } => started.push((nav_id, url.to_string())),
+                NavigationEvent::Finished { nav_id, url } => {
+                    ended.push(format!("finished {url}"));
+                    assert_eq!(Some(nav_id), started.last().map(|(id, _)| *id));
+                    deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                }
+                NavigationEvent::Failed { url, error, .. } => ended.push(format!("failed {url}: {error}")),
+                NavigationEvent::Cancelled { url, reason, .. } => ended.push(format!("cancelled {url}: {reason}")),
+                _ => {}
+            }
+        }
+        let urls: Vec<&str> = started.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, [page("slow"), page("a")]);
+        assert_eq!(ended, [format!("finished {}", page("a"))]);
+        assert_eq!(tab.history().len(), 1);
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A navigation that cannot start, for want of storage, has still stopped the load before
+    /// it: the tab is no longer loading, and the page left up takes scrolls again.
+    #[tokio::test]
+    async fn a_navigation_without_storage_ends_the_load_it_replaced() {
+        use crate::events::NavigationEvent;
+        use crate::storage::{LocalStore, StorageArea};
+
+        struct NoneFor(&'static str, InMemoryLocalStore);
+        impl LocalStore for NoneFor {
+            fn area(
+                &self,
+                zone: ZoneId,
+                part: &crate::storage::PartitionKey,
+                origin: &url::Origin,
+            ) -> anyhow::Result<Arc<dyn StorageArea>> {
+                anyhow::ensure!(!origin.ascii_serialization().ends_with(self.0), "no storage here");
+                self.1.area(zone, part, origin)
+            }
+            fn areas(&self, zone: ZoneId) -> anyhow::Result<Vec<(crate::storage::PartitionKey, url::Origin)>> {
+                self.1.areas(zone)
+            }
+        }
+
+        let (port, _) = history_site().await;
+        let page = |p: &str| format!("http://127.0.0.1:{port}/{p}");
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut services = services();
+        services.storage = Arc::new(StorageService::new(
+            Arc::new(NoneFor("refused.test", InMemoryLocalStore::new())),
+            Arc::new(InMemorySessionStore::new()),
+        ));
+        let mut zone = engine.zone_builder().services(services).create().expect("zone");
+
+        let tab = drawing_tab(&mut zone).await;
+        tab.navigate(page("b")).await.expect("navigate");
+        assert_eq!(finished_url(&mut events).await, page("b"));
+        tab.navigate(page("slow")).await.expect("navigate");
+        tab.navigate("http://refused.test/").await.expect("navigate");
+        let refused = |ev: &EngineEvent| {
+            matches!(ev, EngineEvent::Navigation { event: NavigationEvent::Failed { url, .. }, .. }
+                if url.host_str() == Some("refused.test"))
+        };
+        assert!(wait_for(&mut events, refused).await, "the navigation did not fail");
+        tab.set_scroll(0, 300).await.expect("scroll");
+        assert_eq!(current_scroll_becomes(&tab, (0, 300)).await, (0, 300));
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A fragment of a POST answer is the same document: its entry is marked too, and a
     /// restore does not ask for it with GET.
     #[tokio::test]
