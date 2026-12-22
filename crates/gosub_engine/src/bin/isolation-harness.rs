@@ -674,6 +674,122 @@ fn serve_tagged(listener: TcpListener, body: &'static str) -> Arc<std::sync::ato
     requests
 }
 
+/// A gopher server on `listener` that answers every selector with one line. Counts them.
+#[cfg(feature = "gopher")]
+fn serve_gopher(listener: TcpListener) -> Arc<std::sync::atomic::AtomicUsize> {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
+        }
+    });
+    requests
+}
+
+type EngineEvents = tokio::sync::broadcast::Receiver<gosub_engine::events::EngineEvent>;
+
+/// An engine with `settings` set, started, and its events from before the start.
+async fn start_engine(
+    settings: impl IntoIterator<Item = (&'static str, gosub_config::settings::Setting)>,
+) -> Result<(gosub_engine::GosubEngine, EngineEvents), String> {
+    use gosub_render_pipeline::render::backends::null::NullBackend;
+    use gosub_render_pipeline::render::DefaultCompositor;
+
+    let mut engine: gosub_engine::GosubEngine = gosub_engine::GosubEngine::new(
+        None,
+        Arc::new(NullBackend::new()),
+        Arc::new(DefaultCompositor::default()),
+    );
+    for (key, value) in settings {
+        engine
+            .settings()
+            .set(key, value)
+            .map_err(|e| format!("could not set {key}: {e}"))?;
+    }
+    let events = engine.subscribe_events();
+    let run = engine.start().map_err(|_| "engine failed to start".to_string())?;
+    tokio::spawn(run);
+    Ok((engine, events))
+}
+
+/// Fails unless the network process runs (`on`) or does not.
+async fn net_process_is(engine: &gosub_engine::GosubEngine, on: bool) -> Result<(), String> {
+    if engine.net_process_pid().await.is_some() == on {
+        Ok(())
+    } else {
+        Err(format!("the network process is not as asked (on: {on})"))
+    }
+}
+
+/// A runtime for a scenario that runs an engine.
+fn engine_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not build a runtime: {e}"))
+}
+
+/// A scenario's exit code: 0 for done, which is printed, 1 for the error, which is too.
+fn exit_code(result: Result<String, String>) -> i32 {
+    match result {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Waits up to 15 s for the next navigation to finish: a failure is an error.
+#[cfg(feature = "gopher")]
+async fn finished(events: &mut EngineEvents, url: &str) -> Result<(), String> {
+    use gosub_engine::events::{EngineEvent, NavigationEvent};
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let done = |event: &EngineEvent| {
+        matches!(
+            event,
+            EngineEvent::Navigation {
+                event: NavigationEvent::Finished { .. },
+                ..
+            }
+        )
+    };
+    next_engine_event(events, deadline, url, done).await.map(|_| ())
+}
+
+/// The DoH settings of the network process scenarios, for a server at `url`, with no
+/// fallback.
+fn doh_config(url: &str) -> Result<gosub_dns::DnsConfig, String> {
+    let dns = gosub_dns::DnsConfig::from_settings_and_files(
+        |key| {
+            match key {
+                "dns.mode" => "doh",
+                "dns.remote.doh.url" => url,
+                "dns.remote.bootstrap" => "127.0.0.1",
+                "dns.remote.fallback" => "off",
+                "dns.remote.timeout" => "2",
+                "dns.remote.retries" => "1",
+                _ => "",
+            }
+            .to_string()
+        },
+        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    );
+    if dns.errors().is_empty() {
+        Ok(dns)
+    } else {
+        Err(format!("the DNS settings have errors: {:?}", dns.errors()))
+    }
+}
+
 /// The `dns.*` settings applied to a running network process (`NetProcess::set_dns`).
 /// `a.test` is first in `dns.local.table` at 127.0.0.1, where a server keeps the
 /// connection open; the same port on ::1 answers differently.
@@ -807,29 +923,7 @@ fn dns_live() -> i32 {
 #[cfg(feature = "gopher")]
 fn engine_dns_live() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent};
-
-    use gosub_engine::zone::ZoneServices;
-    use gosub_engine::GosubEngine;
-    use gosub_render_pipeline::render::backends::null::NullBackend;
-    use gosub_render_pipeline::render::DefaultCompositor;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// A gopher server on `listener` that answers every selector with one line. Counts them.
-    fn serve_gopher(listener: TcpListener) -> Arc<AtomicUsize> {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let served = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                served.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
-            }
-        });
-        requests
-    }
+    use std::sync::atomic::Ordering;
 
     let early = std::env::args().nth(2).as_deref() == Some("early");
     let pairs = (loopback_pair(), loopback_pair());
@@ -849,80 +943,41 @@ fn engine_dns_live() -> i32 {
     let http = (serve_tagged(http_v4, "first"), serve_tagged(http_v6, "second"));
     let gopher = (serve_gopher(gopher_v4), serve_gopher(gopher_v6));
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match engine_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("could not build a runtime: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    runtime.block_on(async move {
-        let mut engine: GosubEngine = GosubEngine::new(
-            None,
-            Arc::new(NullBackend::new()),
-            Arc::new(DefaultCompositor::default()),
-        );
-        let settings = [
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
             ("security.network_process", Setting::Bool(true)),
             ("dns.local.table", Setting::Map(vec!["a.test=127.0.0.1".into()])),
-        ];
-        for (key, value) in settings {
-            if let Err(e) = engine.settings().set(key, value) {
-                eprintln!("could not set {key}: {e}");
-                return 1;
-            }
-        }
-        let mut events = engine.subscribe_events();
-        let Ok(run) = engine.start() else {
-            eprintln!("engine failed to start");
-            return 1;
-        };
-        tokio::spawn(run);
+        ])
+        .await?;
         // While the I/O thread is still starting the network process.
         if early {
-            if let Err(e) = engine
+            engine
                 .settings()
                 .set("dns.local.table", Setting::Map(vec!["a.test=::1".into()]))
-            {
-                eprintln!("could not set dns.local.table: {e}");
-                return 1;
-            }
+                .map_err(|e| format!("could not set dns.local.table: {e}"))?;
         }
-        if engine.net_process_pid().await.is_none() {
-            eprintln!("the network process is not running: the request would be served in process");
-            return 1;
-        }
-        let services = ZoneServices::default();
-        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
-            eprintln!("could not create a zone");
-            return 1;
-        };
-        let Ok(tab) = zone.tab_builder().create().await else {
-            eprintln!("could not create a tab");
-            return 1;
-        };
+        net_process_is(&engine, true).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
         let mut visit = async |url: String| -> Result<(), String> {
             tab.navigate(url.clone())
                 .await
                 .map_err(|e| format!("navigate {url}: {e:?}"))?;
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                loop {
-                    match events.recv().await {
-                        Ok(EngineEvent::Navigation {
-                            event: NavigationEvent::Finished { .. },
-                            ..
-                        }) => return Ok(()),
-                        Ok(EngineEvent::Navigation {
-                            event: NavigationEvent::Failed { error, .. },
-                            ..
-                        }) => return Err(format!("{url} failed: {error}")),
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(e) => return Err(format!("event channel closed: {e}")),
-                    }
-                }
-            })
-            .await;
-            outcome.unwrap_or_else(|_| Err(format!("{url} neither finished nor failed")))
+            finished(&mut events, &url).await
         };
         let http_url = format!("http://a.test:{http_port}/");
         let result = async {
@@ -965,17 +1020,8 @@ fn engine_dns_live() -> i32 {
         .await;
         engine.close_zone(zone).await;
         let _ = engine.shutdown().await;
-        match result {
-            Ok(()) => {
-                println!("http and gopher followed a.test to ::1 in the network process");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        }
-    })
+        result.map(|()| "http and gopher followed a.test to ::1 in the network process".to_string())
+    }))
 }
 
 #[cfg(not(feature = "gopher"))]
@@ -1003,9 +1049,6 @@ fn engine_dns_cache() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{EngineEvent, NavigationEvent};
     use gosub_engine::zone::DnsCache;
-    use gosub_engine::GosubEngine;
-    use gosub_render_pipeline::render::backends::null::NullBackend;
-    use gosub_render_pipeline::render::DefaultCompositor;
 
     let net = match std::env::args().nth(2).as_deref() {
         Some("net") => true,
@@ -1023,20 +1066,15 @@ fn engine_dns_cache() -> i32 {
         eprintln!("could not hold a closed port");
         return 1;
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match engine_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("could not build a runtime: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    runtime.block_on(async move {
-        let mut engine: GosubEngine = GosubEngine::new(
-            None,
-            Arc::new(NullBackend::new()),
-            Arc::new(DefaultCompositor::default()),
-        );
-        let settings = [
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
             ("security.network_process", Setting::Bool(net)),
             ("dns.mode", Setting::String("nameservers".into())),
             (
@@ -1044,55 +1082,35 @@ fn engine_dns_cache() -> i32 {
                 Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
             ),
             ("dns.remote.use_hosts_file", Setting::Bool(false)),
-        ];
-        for (key, value) in settings {
-            if let Err(e) = engine.settings().set(key, value) {
-                eprintln!("could not set {key}: {e}");
-                return 1;
-            }
-        }
-        let mut events = engine.subscribe_events();
-        let Ok(run) = engine.start() else {
-            eprintln!("engine failed to start");
-            return 1;
-        };
-        tokio::spawn(run);
-        if engine.net_process_pid().await.is_some() != net {
-            eprintln!("the network process is not as asked (on: {net})");
-            return 1;
-        }
+        ])
+        .await?;
+        net_process_is(&engine, net).await?;
         let (Ok(mut off), Ok(mut shared)) = (
             engine.zone_builder().dns_cache(DnsCache::Off).create(),
             engine.zone_builder().create(),
         ) else {
-            eprintln!("could not create the zones");
-            return 1;
+            return Err("could not create the zones".to_string());
         };
         let (Ok(off_tab), Ok(shared_tab)) = (off.tab_builder().create().await, shared.tab_builder().create().await)
         else {
-            eprintln!("could not create the tabs");
-            return 1;
+            return Err("could not create the tabs".to_string());
         };
         // The names the nameserver was asked for once the navigation to `url` ended either way.
         let mut visit = async |tab: &gosub_engine::tab::TabHandle, url: &str| -> Result<usize, String> {
-            let url = url.to_string();
-            tab.navigate(url.clone())
+            tab.navigate(url.to_string())
                 .await
                 .map_err(|e| format!("navigate {url}: {e:?}"))?;
-            let ended = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                loop {
-                    match events.recv().await {
-                        Ok(EngineEvent::Navigation {
-                            event: NavigationEvent::Finished { .. } | NavigationEvent::Failed { .. },
-                            ..
-                        }) => return Ok(()),
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(e) => return Err(format!("event channel closed: {e}")),
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let ended = |event: &EngineEvent| {
+                matches!(
+                    event,
+                    EngineEvent::Navigation {
+                        event: NavigationEvent::Finished { .. } | NavigationEvent::Failed { .. },
+                        ..
                     }
-                }
-            })
-            .await;
-            ended.unwrap_or_else(|_| Err(format!("{url} neither finished nor failed")))?;
+                )
+            };
+            next_engine_event(&mut events, deadline, url, ended).await?;
             Ok(asked.lock().iter().filter(|a| a.starts_with("dns.test ")).count())
         };
         let mut urls = vec![format!("http://dns.test:{port}/")];
@@ -1130,17 +1148,8 @@ fn engine_dns_cache() -> i32 {
         engine.close_zone(off).await;
         engine.close_zone(shared).await;
         let _ = engine.shutdown().await;
-        match result {
-            Ok(counts) => {
-                println!("the DNS cache held for the shared zone only (net: {net}): {counts:?}");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        }
-    })
+        result.map(|counts| format!("the DNS cache held for the shared zone only (net: {net}): {counts:?}"))
+    }))
 }
 
 /// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
@@ -1173,26 +1182,13 @@ fn doh() -> i32 {
         eprintln!("could not start the test server");
         return 1;
     };
-    let url = format!("https://dns.test:{dns_port}/dns-query");
-    let mut dns = gosub_dns::DnsConfig::from_settings_and_files(
-        |key| {
-            match key {
-                "dns.mode" => "doh",
-                "dns.remote.doh.url" => url.as_str(),
-                "dns.remote.bootstrap" => "127.0.0.1",
-                "dns.remote.fallback" => "off",
-                "dns.remote.timeout" => "2",
-                "dns.remote.retries" => "1",
-                _ => "",
-            }
-            .to_string()
-        },
-        |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-    );
-    if !dns.errors().is_empty() {
-        eprintln!("the DNS settings have errors: {:?}", dns.errors());
-        return 1;
-    }
+    let mut dns = match doh_config(&format!("https://dns.test:{dns_port}/dns-query")) {
+        Ok(dns) => dns,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     dns.trust_only(ca);
     let settings = gosub_engine::net::FetcherSettings {
         dns,
@@ -1248,28 +1244,15 @@ fn untrusted() -> i32 {
         eprintln!("'{tls_port}' is not a port");
         return 2;
     };
-    let url = format!("https://dns.test:{tls_port}/dns-query");
     let (dns, target) = match variant.as_str() {
         "doh" => {
-            let dns = gosub_dns::DnsConfig::from_settings_and_files(
-                |key| {
-                    match key {
-                        "dns.mode" => "doh",
-                        "dns.remote.doh.url" => url.as_str(),
-                        "dns.remote.bootstrap" => "127.0.0.1",
-                        "dns.remote.fallback" => "off",
-                        "dns.remote.timeout" => "2",
-                        "dns.remote.retries" => "1",
-                        _ => "",
-                    }
-                    .to_string()
-                },
-                |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-            );
-            if !dns.errors().is_empty() {
-                eprintln!("the DNS settings have errors: {:?}", dns.errors());
-                return 1;
-            }
+            let dns = match doh_config(&format!("https://dns.test:{tls_port}/dns-query")) {
+                Ok(dns) => dns,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
             // Never reached: the lookup fails first.
             (dns, "http://doh.test/".to_string())
         }
@@ -1326,28 +1309,17 @@ fn untrusted() -> i32 {
 fn engine_dns_ask() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
-    use gosub_engine::GosubEngine;
-    use gosub_render_pipeline::render::backends::null::NullBackend;
-    use gosub_render_pipeline::render::DefaultCompositor;
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match engine_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("could not build a runtime: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    runtime.block_on(async move {
-        let Ok((_closed, dns_port)) = closed_port() else {
-            eprintln!("could not hold a closed port");
-            return 1;
-        };
-        let mut engine: GosubEngine = GosubEngine::new(
-            None,
-            Arc::new(NullBackend::new()),
-            Arc::new(DefaultCompositor::default()),
-        );
-        let settings = [
+    exit_code(runtime.block_on(async move {
+        let (_closed, dns_port) = closed_port().map_err(|e| format!("could not hold a closed port: {e}"))?;
+        let (mut engine, mut events) = start_engine([
             ("security.network_process", Setting::Bool(true)),
             ("dns.mode", Setting::String("doh".into())),
             (
@@ -1356,32 +1328,19 @@ fn engine_dns_ask() -> i32 {
             ),
             ("dns.remote.bootstrap", Setting::Map(vec!["127.0.0.1".into()])),
             ("dns.remote.fallback", Setting::String("ask".into())),
-        ];
-        for (key, value) in settings {
-            if let Err(e) = engine.settings().set(key, value) {
-                eprintln!("could not set {key}: {e}");
-                return 1;
-            }
-        }
-        let mut events = engine.subscribe_events();
-        let Ok(run) = engine.start() else {
-            eprintln!("engine failed to start");
-            return 1;
-        };
-        tokio::spawn(run);
-        if engine.net_process_pid().await.is_none() {
-            eprintln!("the network process is not running: the lookup would be made in process");
-            return 1;
-        }
+        ])
+        .await?;
+        net_process_is(&engine, true).await?;
         engine.set_dns_fallback_prompt(true).await;
-        let Ok(mut zone) = engine.zone_builder().create() else {
-            eprintln!("could not create the zone");
-            return 1;
-        };
-        let Ok(tab) = zone.tab_builder().create().await else {
-            eprintln!("could not create the tab");
-            return 1;
-        };
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create the zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create the tab".to_string())?;
         // Whether the next navigation of the tab that ends fails waiting for the answer, and
         // whether the question about `host` was told on the way; and the error it ended on.
         let mut ended = async |host: &str| -> Result<(bool, bool, String), String> {
@@ -1474,17 +1433,10 @@ fn engine_dns_ask() -> i32 {
         .await;
         engine.close_zone(zone).await;
         let _ = engine.shutdown().await;
-        match result {
-            Ok(()) => {
-                println!("the network process asked, took a question back, and an allow started the navigation again");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        }
-    })
+        result.map(|()| {
+            "the network process asked, took a question back, and an allow started the navigation again".to_string()
+        })
+    }))
 }
 
 /// A 2x2 RGBA PNG: red, green, blue, white.
@@ -12701,13 +12653,7 @@ fn engine_gopher() -> i32 {
 #[cfg(feature = "gopher")]
 fn engine_gopher_override() -> i32 {
     use gosub_config::settings::Setting;
-    use gosub_engine::events::{EngineEvent, NavigationEvent};
-
-    use gosub_engine::zone::ZoneServices;
-    use gosub_engine::GosubEngine;
-    use gosub_render_pipeline::render::backends::null::NullBackend;
-    use gosub_render_pipeline::render::DefaultCompositor;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
         eprintln!("could not start the test server");
@@ -12716,100 +12662,47 @@ fn engine_gopher_override() -> i32 {
     let Ok(port) = listener.local_addr().map(|a| a.port()) else {
         return 1;
     };
-    let requests = Arc::new(AtomicUsize::new(0));
-    let served = Arc::clone(&requests);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            served.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.write_all(b"iHello\t\t\t\r\n.\r\n");
-        }
-    });
+    let requests = serve_gopher(listener);
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match engine_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("could not build a runtime: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
-    runtime.block_on(async move {
-        let mut engine: GosubEngine = GosubEngine::new(
-            None,
-            Arc::new(NullBackend::new()),
-            Arc::new(DefaultCompositor::default()),
-        );
-        let settings = [
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
             ("security.network_process", Setting::Bool(true)),
             ("dns.local.table", Setting::Map(vec!["gopher.test=127.0.0.1".into()])),
-        ];
-        for (key, value) in settings {
-            if let Err(e) = engine.settings().set(key, value) {
-                eprintln!("could not set {key}: {e}");
-                return 1;
+        ])
+        .await?;
+        net_process_is(&engine, true).await?;
+        let mut zone = engine
+            .zone_builder()
+            .create()
+            .map_err(|_| "could not create a zone".to_string())?;
+        let tab = zone
+            .tab_builder()
+            .create()
+            .await
+            .map_err(|_| "could not create a tab".to_string())?;
+        let url = format!("gopher://gopher.test:{port}/1/");
+        let result = async {
+            tab.navigate(url.clone())
+                .await
+                .map_err(|e| format!("navigate {url}: {e:?}"))?;
+            finished(&mut events, &url).await?;
+            if requests.load(Ordering::SeqCst) == 0 {
+                return Err("the navigation finished but no request reached the server".to_string());
             }
+            Ok(format!("{url} resolved from dns.local.table in the network process"))
         }
-        let mut events = engine.subscribe_events();
-        let Ok(run) = engine.start() else {
-            eprintln!("engine failed to start");
-            return 1;
-        };
-        tokio::spawn(run);
-        if engine.net_process_pid().await.is_none() {
-            eprintln!("the network process is not running: the request would be served in process");
-            return 1;
-        }
-        let services = ZoneServices::default();
-        let Ok(mut zone) = engine.zone_builder().services(services).create() else {
-            eprintln!("could not create a zone");
-            return 1;
-        };
-        let Ok(tab) = zone.tab_builder().create().await else {
-            eprintln!("could not create a tab");
-            return 1;
-        };
-        if tab.navigate(format!("gopher://gopher.test:{port}/1/")).await.is_err() {
-            eprintln!("navigate failed");
-            return 1;
-        }
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::Navigation {
-                        event: NavigationEvent::Finished { .. },
-                        ..
-                    }) => return Ok(()),
-                    Ok(EngineEvent::Navigation {
-                        event: NavigationEvent::Failed { error, .. },
-                        ..
-                    }) => return Err(error.to_string()),
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(e) => return Err(format!("event channel closed: {e}")),
-                }
-            }
-        })
         .await;
-        let code = match outcome {
-            Ok(Ok(())) if requests.load(Ordering::SeqCst) > 0 => 0,
-            Ok(Ok(())) => {
-                eprintln!("the navigation finished but no request reached the server");
-                1
-            }
-            Ok(Err(error)) => {
-                eprintln!("navigation failed: {error}");
-                1
-            }
-            Err(_) => {
-                eprintln!("the navigation neither finished nor failed");
-                1
-            }
-        };
         engine.close_zone(zone).await;
         let _ = engine.shutdown().await;
-        code
-    })
+        result
+    }))
 }
 
 #[cfg(not(feature = "gopher"))]
