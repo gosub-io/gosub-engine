@@ -185,24 +185,24 @@ impl DnsConfig {
         // An unset key gives the schema's default, so the store never hands out "" for one;
         // anything but a known mode is a value this engine cannot honour, from a newer one or
         // typed into the store by hand.
-        match get("dns.mode").as_str() {
-            "system" => config.mode = Mode::System,
-            "nameservers" => {
-                config.mode = Mode::Nameservers;
+        let mode = match get("dns.mode").as_str() {
+            "system" => Some(Mode::System),
+            "nameservers" => Some(Mode::Nameservers),
+            "doh" => Some(Mode::Doh),
+            "dot" => Some(Mode::Dot),
+            other => {
+                config.errors.push(SettingError {
+                    setting: "dns.mode".to_string(),
+                    problem: format!("'{other}' is not a mode this engine has"),
+                });
+                None
+            }
+        };
+        if let Some(mode) = mode {
+            config.mode = mode;
+            if mode != Mode::System {
                 config.remote = config.read_remote(&get, files, &read);
             }
-            "doh" => {
-                config.mode = Mode::Doh;
-                config.remote = config.read_remote(&get, files, &read);
-            }
-            "dot" => {
-                config.mode = Mode::Dot;
-                config.remote = config.read_remote(&get, files, &read);
-            }
-            other => config.errors.push(SettingError {
-                setting: "dns.mode".to_string(),
-                problem: format!("'{other}' is not a mode this engine has"),
-            }),
         }
         if get("dns.local.enabled") == "true" {
             let (table, warnings) = OverrideTable::parse(&get("dns.local.table"));
@@ -248,9 +248,10 @@ impl DnsConfig {
         files: &SystemFiles,
         read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Remote {
-        let resolv_conf = files.resolv_conf.display().to_string();
         let mut remote = Remote::default();
-        let mut skipped = Vec::new();
+        if self.mode == Mode::Nameservers {
+            remote.nameservers = self.read_nameservers(get, files, read);
+        }
         let mut error = |setting: &str, problem: String| {
             self.errors.push(SettingError {
                 setting: setting.to_string(),
@@ -261,55 +262,6 @@ impl DnsConfig {
             Mode::Doh => remote.server = read_server(get, true, &mut error),
             Mode::Dot => remote.server = read_server(get, false, &mut error),
             _ => {}
-        }
-        let list = match self.mode {
-            Mode::Nameservers => get("dns.remote.nameservers"),
-            _ => String::new(),
-        };
-        let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
-        for entry in &entries {
-            match parse_nameserver(entry) {
-                Some(addr) => remote.nameservers.push(addr),
-                None if matches!(entry.parse(), Ok(SocketAddr::V6(v6)) if v6.scope_id() != 0) => error(
-                    "dns.remote.nameservers",
-                    format!("'{entry}' has a scope, which a nameserver address cannot keep"),
-                ),
-                None => error(
-                    "dns.remote.nameservers",
-                    format!("'{entry}' is not an IP address with an optional port"),
-                ),
-            }
-        }
-        if entries.is_empty() && self.mode == Mode::Nameservers {
-            // Watched also when it cannot be read: it may come.
-            self.watched.push(files.resolv_conf.clone());
-            match read(&files.resolv_conf) {
-                Err(e) => error(
-                    "dns.remote.nameservers",
-                    format!("empty, and {resolv_conf} could not be read: {e}"),
-                ),
-                // Read up to the hosts limit; a cut line could name another server.
-                Ok(contents) if contents.len() > MAX_HOSTS_LEN => error(
-                    "dns.remote.nameservers",
-                    format!("empty, and {resolv_conf} is over 8 MiB"),
-                ),
-                Ok(contents) => {
-                    let (parsed, _) = resolv_conf::Config::parse_with_errors(&contents);
-                    for ip in parsed.nameservers {
-                        match ip {
-                            // Unreachable without its zone, and a nameserver is an IpAddr.
-                            resolv_conf::ScopedIp::V6(ip, Some(zone)) => skipped.push(format!("{ip}%{zone}")),
-                            ip => remote.nameservers.push(SocketAddr::new(IpAddr::from(ip), 53)),
-                        }
-                    }
-                    if remote.nameservers.is_empty() {
-                        error(
-                            "dns.remote.nameservers",
-                            format!("empty, and {resolv_conf} names no nameserver"),
-                        );
-                    }
-                }
-            }
         }
         // The schema's ranges: a value typed into the store by hand can be anything, and a
         // huge timeout overflows hickory's deadline.
@@ -330,38 +282,115 @@ impl DnsConfig {
                 format!("'{}' is not a number from 0 to 10", get("dns.remote.retries")),
             ),
         }
+        if get("dns.remote.use_hosts_file") == "true" {
+            remote.hosts = self.read_hosts_file(files, read);
+        }
+        remote
+    }
+
+    /// `dns.remote.nameservers`, or the servers of `/etc/resolv.conf` when it is empty.
+    fn read_nameservers(
+        &mut self,
+        get: &impl Fn(&str) -> String,
+        files: &SystemFiles,
+        read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Vec<SocketAddr> {
+        let resolv_conf = files.resolv_conf.display().to_string();
+        let mut nameservers = Vec::new();
+        let mut skipped = Vec::new();
+        let mut error = |setting: &str, problem: String| {
+            self.errors.push(SettingError {
+                setting: setting.to_string(),
+                problem,
+            })
+        };
+        let list = get("dns.remote.nameservers");
+        let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+        for entry in &entries {
+            match parse_nameserver(entry) {
+                Some(addr) => nameservers.push(addr),
+                None if matches!(entry.parse(), Ok(SocketAddr::V6(v6)) if v6.scope_id() != 0) => error(
+                    "dns.remote.nameservers",
+                    format!("'{entry}' has a scope, which a nameserver address cannot keep"),
+                ),
+                None => error(
+                    "dns.remote.nameservers",
+                    format!("'{entry}' is not an IP address with an optional port"),
+                ),
+            }
+        }
+        if entries.is_empty() {
+            // Watched also when it cannot be read: it may come.
+            self.watched.push(files.resolv_conf.clone());
+            match read(&files.resolv_conf) {
+                Err(e) => error(
+                    "dns.remote.nameservers",
+                    format!("empty, and {resolv_conf} could not be read: {e}"),
+                ),
+                // Read up to the hosts limit; a cut line could name another server.
+                Ok(contents) if contents.len() > MAX_HOSTS_LEN => error(
+                    "dns.remote.nameservers",
+                    format!("empty, and {resolv_conf} is over 8 MiB"),
+                ),
+                Ok(contents) => {
+                    let (parsed, _) = resolv_conf::Config::parse_with_errors(&contents);
+                    for ip in parsed.nameservers {
+                        match ip {
+                            // Unreachable without its zone, and a nameserver is an IpAddr.
+                            resolv_conf::ScopedIp::V6(ip, Some(zone)) => skipped.push(format!("{ip}%{zone}")),
+                            ip => nameservers.push(SocketAddr::new(IpAddr::from(ip), 53)),
+                        }
+                    }
+                    if nameservers.is_empty() {
+                        error(
+                            "dns.remote.nameservers",
+                            format!("empty, and {resolv_conf} names no nameserver"),
+                        );
+                    }
+                }
+            }
+        }
         for entry in skipped {
             self.warnings.push(SettingError {
                 setting: "dns.remote.nameservers".to_string(),
                 problem: format!("{resolv_conf} names {entry}, a scoped address that cannot be used, so it is skipped"),
             });
         }
+        nameservers
+    }
+
+    /// The hosts file, cut at a line when it is over the limit. `None` when it cannot be read.
+    fn read_hosts_file(
+        &mut self,
+        files: &SystemFiles,
+        read: &impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
         let hosts = files.hosts.display().to_string();
-        if get("dns.remote.use_hosts_file") == "true" {
-            self.watched.push(files.hosts.clone());
-            match read(&files.hosts) {
-                Ok(mut contents) => {
-                    if contents.len() > MAX_HOSTS_LEN {
-                        // Up to the last whole line that fits.
-                        let end = contents[..MAX_HOSTS_LEN]
-                            .iter()
-                            .rposition(|&b| b == b'\n')
-                            .map_or(0, |i| i + 1);
-                        contents.truncate(end);
-                        self.warnings.push(SettingError {
-                            setting: "dns.remote.use_hosts_file".to_string(),
-                            problem: format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
-                        });
-                    }
-                    remote.hosts = Some(contents);
+        self.watched.push(files.hosts.clone());
+        match read(&files.hosts) {
+            Ok(mut contents) => {
+                if contents.len() > MAX_HOSTS_LEN {
+                    // Up to the last whole line that fits.
+                    let end = contents[..MAX_HOSTS_LEN]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |i| i + 1);
+                    contents.truncate(end);
+                    self.warnings.push(SettingError {
+                        setting: "dns.remote.use_hosts_file".to_string(),
+                        problem: format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
+                    });
                 }
-                Err(e) => self.warnings.push(SettingError {
+                Some(contents)
+            }
+            Err(e) => {
+                self.warnings.push(SettingError {
                     setting: "dns.remote.use_hosts_file".to_string(),
                     problem: format!("{hosts} could not be read, so it is not used: {e}"),
-                }),
+                });
+                None
             }
         }
-        remote
     }
 
     /// Trust `der`, a certificate, instead of the platform's trust store when checking the
