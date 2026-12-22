@@ -2067,6 +2067,32 @@ mod tests {
         unsupported || e.kind() == std::io::ErrorKind::AddrNotAvailable
     }
 
+    /// An I/O thread whose chains, the cache included, are built over a resolver that answers
+    /// 127.0.0.1 and says what it was asked.
+    fn io_with_upstream(ctx: Arc<EngineContext>) -> (IoHandle, Arc<crate::net::fake_dns::FakeDns>) {
+        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
+        let io = spawn_io_thread_with(ctx, {
+            let dns = dns.clone();
+            move |ctx| IoRouter::with_upstream(ctx, dns)
+        });
+        (io, dns)
+    }
+
+    /// Tells the I/O thread how `zone_id`'s lookups are cached, as the engine does when it
+    /// makes the zone.
+    fn register(io: &IoHandle, zone_id: ZoneId, dns_cache: DnsCache) {
+        io.subscribe()
+            .send(IoCommand::RegisterZone { zone_id, dns_cache })
+            .unwrap();
+    }
+
+    /// How many names `dns` is asked while `fetch` runs.
+    async fn lookups(dns: &crate::net::fake_dns::FakeDns, fetch: impl std::future::Future) -> usize {
+        let before = dns.asked().len();
+        fetch.await;
+        dns.asked().len() - before
+    }
+
     /// A GET of `url` through the I/O thread, as a navigation of `zone`: the body, or the error.
     async fn get(io: &IoHandle, zone: ZoneId, url: &str) -> Result<String, String> {
         let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap()).build();
@@ -2115,12 +2141,7 @@ mod tests {
             .unwrap();
         let io = spawn_io_thread(ctx.clone());
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Shared,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Shared);
         assert_eq!(get(&io, zone, &url).await.as_deref(), Ok("first"));
 
         // The system mode does not read the remote settings.
@@ -2536,24 +2557,15 @@ mod tests {
             &["http"]
         };
         for scheme in schemes {
-            let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-            let io = spawn_io_thread_with(test_engine_ctx(), {
-                let dns = dns.clone();
-                move |ctx| IoRouter::with_upstream(ctx, dns)
-            });
+            let (io, dns) = io_with_upstream(test_engine_ctx());
             let (off, shared, unregistered) = (ZoneId::new(), ZoneId::new(), ZoneId::new());
-            for (zone_id, dns_cache) in [(off, DnsCache::Off), (shared, DnsCache::Shared)] {
-                io.subscribe()
-                    .send(IoCommand::RegisterZone { zone_id, dns_cache })
-                    .unwrap();
-            }
+            register(&io, off, DnsCache::Off);
+            register(&io, shared, DnsCache::Shared);
             let (_closed, port) = closed_port();
             let url = format!("{scheme}://a.test:{port}/");
             let mut asked = Vec::new();
             for zone in [off, off, shared, shared, unregistered, unregistered] {
-                let before = dns.asked().len();
-                let _ = get(&io, zone, &url).await;
-                asked.push(dns.asked().len() - before);
+                asked.push(lookups(&dns, get(&io, zone, &url)).await);
             }
             // A fetch that comes in after its zone closed is cancelled: nothing is looked up.
             io.shutdown_zone(off).await.unwrap();
@@ -2567,9 +2579,7 @@ mod tests {
                 asked.push(dns.asked().len() - before);
             }
             io.clear_dns_cache().await;
-            let before = dns.asked().len();
-            let _ = get(&io, shared, &url).await;
-            asked.push(dns.asked().len() - before);
+            asked.push(lookups(&dns, get(&io, shared, &url)).await);
             let n = asked[0];
             assert!(n > 0, "{scheme}: {asked:?}");
             assert_eq!(
@@ -2585,33 +2595,19 @@ mod tests {
     /// and spawns no fetchers, so none are left to keep the new zone off the cache.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zone_id_registered_again_gets_its_own_dns_cache() {
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-        let io = spawn_io_thread_with(test_engine_ctx(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
+        let (io, dns) = io_with_upstream(test_engine_ctx());
         let (_closed, port) = closed_port();
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
-        let register = |dns_cache| {
-            io.subscribe()
-                .send(IoCommand::RegisterZone {
-                    zone_id: zone,
-                    dns_cache,
-                })
-                .unwrap();
-        };
-        register(DnsCache::Off);
+        register(&io, zone, DnsCache::Off);
         let _ = get(&io, zone, &url).await;
         io.shutdown_zone(zone).await.unwrap();
         // A fetch of the closed zone, after its shutdown.
         let late = get(&io, zone, &url).await;
         assert!(late.as_ref().is_err_and(|e| e.contains("Cancelled")), "{late:?}");
-        register(DnsCache::Shared);
+        register(&io, zone, DnsCache::Shared);
         let mut asked = Vec::new();
         for _ in 0..2 {
-            let before = dns.asked().len();
-            let _ = get(&io, zone, &url).await;
-            asked.push(dns.asked().len() - before);
+            asked.push(lookups(&dns, get(&io, zone, &url)).await);
         }
         assert_eq!(asked, [1, 0], "the zone registered again does not use the cache");
         io.shutdown().await;
@@ -2621,20 +2617,10 @@ mod tests {
     /// also when the zone never fetched before it closed. Another zone is served as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fetch_of_a_closed_zone_is_cancelled_whatever_it_asks_for() {
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
-        let io = spawn_io_thread_with(test_engine_ctx(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
+        let (io, dns) = io_with_upstream(test_engine_ctx());
         let (closed, open) = (ZoneId::new(), ZoneId::new());
-        for zone_id in [closed, open] {
-            io.subscribe()
-                .send(IoCommand::RegisterZone {
-                    zone_id,
-                    dns_cache: DnsCache::Off,
-                })
-                .unwrap();
-        }
+        register(&io, closed, DnsCache::Off);
+        register(&io, open, DnsCache::Off);
         io.shutdown_zone(closed).await.unwrap();
         let (_closed, port) = closed_port();
         let (http, data) = (format!("http://a.test:{port}/"), "data:text/plain,hi");
@@ -2661,12 +2647,7 @@ mod tests {
 
         let io = spawn_io_thread(test_engine_ctx());
         let zone = ZoneId::new();
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Off,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Off);
         io.shutdown_zone(zone).await.unwrap();
         let (_closed, port) = closed_port();
         let http = format!("http://127.0.0.1:{port}/");
@@ -2701,19 +2682,10 @@ mod tests {
         let Some((port, _)) = first_and_second() else {
             return;
         };
-        let dns = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
         let ctx = test_engine_ctx();
-        let io = spawn_io_thread_with(ctx.clone(), {
-            let dns = dns.clone();
-            move |ctx| IoRouter::with_upstream(ctx, dns)
-        });
+        let (io, dns) = io_with_upstream(ctx.clone());
         let (zone, url) = (ZoneId::new(), format!("http://a.test:{port}/"));
-        io.subscribe()
-            .send(IoCommand::RegisterZone {
-                zone_id: zone,
-                dns_cache: DnsCache::Shared,
-            })
-            .unwrap();
+        register(&io, zone, DnsCache::Shared);
         // Warmed on a closed port: no connection is kept there that a request could reuse
         // without a lookup.
         let (_closed, port) = closed_port();
