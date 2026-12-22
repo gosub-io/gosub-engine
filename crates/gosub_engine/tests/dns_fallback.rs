@@ -9,9 +9,8 @@ use std::time::Duration;
 use gosub_config::settings::Setting;
 use gosub_engine::cookies::DefaultCookieJar;
 use gosub_engine::events::{DnsFallbackAnswer, DnsFallbackReason, EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
 use gosub_engine::tab::TabId;
-use gosub_engine::zone::{DnsCache, ZoneServices};
+use gosub_engine::zone::ZoneServices;
 use gosub_engine::{EngineConfig, GosubEngine};
 use gosub_render_pipeline::render::backends::null::NullBackend;
 use gosub_render_pipeline::render::DefaultCompositor;
@@ -20,15 +19,8 @@ use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 fn services() -> ZoneServices {
     ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
         cookie_jar: Some(DefaultCookieJar::new().into()),
-        partition_policy: PartitionPolicy::None,
-        places: None,
-        dns_cache: DnsCache::Shared,
+        ..ZoneServices::default()
     }
 }
 

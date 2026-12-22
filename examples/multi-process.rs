@@ -77,8 +77,7 @@
 
 use gosub_config::settings::Setting;
 use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
-use gosub_engine::storage::{InMemoryLocalStore, InMemorySessionStore, PartitionPolicy, StorageService};
-use gosub_engine::zone::{DnsCache, ZoneServices};
+use gosub_engine::zone::ZoneServices;
 use gosub_engine::GosubEngine;
 use gosub_render_pipeline::render::backends::null::NullBackend;
 use gosub_render_pipeline::render::DefaultCompositor;
@@ -181,17 +180,7 @@ async fn run(urls: Vec<String>) {
         println!("  (pages render in this process: see the log above for why)");
     }
 
-    let services = ZoneServices {
-        storage: Arc::new(StorageService::new(
-            Arc::new(InMemoryLocalStore::new()),
-            Arc::new(InMemorySessionStore::new()),
-        )),
-        cookie_store: None,
-        cookie_jar: None,
-        partition_policy: PartitionPolicy::None,
-        places: None,
-        dns_cache: DnsCache::Shared,
-    };
+    let services = ZoneServices::default();
     let mut zone = engine.zone_builder().services(services).create().expect("create zone");
 
     // Several tabs in one zone, all fetching through the single network process.
