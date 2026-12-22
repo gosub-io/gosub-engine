@@ -323,15 +323,13 @@ pub async fn connect(proxy: &Proxy, at: &[SocketAddr], host: &str, port: u16) ->
 
 /// A connection to the first of `at` that answers.
 async fn reach_proxy(proxy: &Proxy, at: &[SocketAddr]) -> std::io::Result<TcpStream> {
-    let mut last_error = None;
-    for addr in at {
-        #[allow(clippy::disallowed_methods)] // an address, resolved by the caller
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_error = Some(e),
-        }
+    if at.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("the proxy {proxy} has no address"),
+        ));
     }
-    Err(last_error.unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, format!("the proxy {proxy} has no address"))))
+    super::socket::connect_first(at).await
 }
 
 /// Where the proxy is asked to connect: an address, sent in its canonical form whatever the
