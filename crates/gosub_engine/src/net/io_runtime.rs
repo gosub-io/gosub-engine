@@ -2018,9 +2018,6 @@ mod tests {
         accepted
     }
 
-    /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
-    /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
-    /// an IPv6 loopback: the test is skipped there.
     /// Only a machine without an IPv6 loopback skips the tests that need one; running out of
     /// descriptors fails them.
     #[cfg(unix)]
@@ -2033,6 +2030,9 @@ mod tests {
         assert!(!no_ipv6_loopback(&error(libc::EACCES)));
     }
 
+    /// One port, answered with "first" on 127.0.0.1 and "second" on ::1; both are bound before
+    /// either is served. Gives the port and the connections 127.0.0.1 accepted. `None` without
+    /// an IPv6 loopback: the test is skipped there.
     fn first_and_second() -> Option<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
         for _ in 0..8 {
             let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

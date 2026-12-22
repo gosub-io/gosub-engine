@@ -195,14 +195,7 @@ async fn serve_doh(
     }
 }
 
-/// a.test has an IPv4 and an IPv6 address, nx.test does not exist, fail.test is a
-/// SERVFAIL, empty.test exists without addresses, garbage.test gets three bytes that are
-/// no DNS message, once.test is a SERVFAIL the first time and then gets no answer; any
-/// other name does not exist either. `None` is no answer at all: for a name
-/// starting with "slow", for the AAAA query of mixed.test (whose A query is a SERVFAIL)
-/// and half.test (whose A query has no records), and for the A query of mixed2.test
-/// (whose AAAA query is a SERVFAIL). alias.test and toslow.test are answered with an alias
-/// only, to a.test and slow.test.
+/// The test server's answer to `query`, by the name asked; `None` is no answer at all.
 fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
     let size = query.len();
     let request = Message::from_vec(query).ok()?;
@@ -223,6 +216,7 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
     let kind = query.query_type();
     match (name.as_str(), kind) {
         (slow, _) if slow.starts_with("slow") => return None,
+        // One address each, and no answer for the other family.
         ("v4.test", RecordType::AAAA) | ("v6.test", RecordType::A) => return None,
         ("v4.test" | "v6.test", _) => {
             let data = match kind {
@@ -231,12 +225,17 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
             };
             response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
         }
+        // One family not answered, the other a SERVFAIL (mixed) or no records (half).
         ("mixed.test" | "half.test", RecordType::AAAA) | ("mixed2.test", RecordType::A) => return None,
         ("mixed.test" | "mixed2.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // Exists, without addresses.
         ("half.test" | "empty.test", _) => {}
+        // No DNS message.
         ("garbage.test", _) => return Some(vec![1, 2, 3]),
+        // A SERVFAIL the first time (both queries), then no answer.
         ("once.test", _) if times > 2 => return None,
         ("once.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // An IPv4 and an IPv6 address.
         ("a.test", _) => {
             let data = match query.query_type() {
                 RecordType::A => RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
@@ -246,12 +245,14 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
             response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
         }
         ("fail.test", _) => response.metadata.response_code = ResponseCode::ServFail,
+        // Only an alias, to a.test and slow.test.
         (alias @ ("alias.test" | "toslow.test"), _) => {
             let target = if alias == "alias.test" { "a.test." } else { "slow.test." };
             let target = hickory_resolver::proto::rr::Name::from_ascii(target).unwrap();
             let data = RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target));
             response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
         }
+        // nx.test and any other name do not exist.
         _ => response.metadata.response_code = ResponseCode::NXDomain,
     }
     response.to_vec().ok()
