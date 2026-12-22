@@ -214,38 +214,11 @@ impl ReachPolicy {
 
     /// What `host` resolves to, when every address is within the reach.
     pub async fn lookup(&self, host: &str) -> Result<gosub_dns::Answer, Refused> {
-        self.judged(host, gosub_dns::Purpose::Page, self.reach).await
-    }
-
-    /// Where the proxy at `host` is. Never refused, whatever the reach: the proxy is the
-    /// user's own, and typically loopback (a local Tor on 127.0.0.1:9050). The lookup is
-    /// marked as the proxy's, so a resolver that goes through the proxy connects directly
-    /// for it.
-    pub async fn lookup_proxy(&self, host: &str) -> Result<gosub_dns::Answer, gosub_dns::ResolveError> {
-        match self
-            .judged(host, gosub_dns::Purpose::Proxy, AddressSpace::Loopback)
-            .await
-        {
-            Ok(answer) => Ok(answer),
-            Err(Refused::Unresolved(e)) => Err(e),
-            // Loopback reaches every space.
-            Err(Refused::Beyond { ip, category }) => {
-                Err(gosub_dns::ResolveError::Upstream(format!("{ip} is {category}")))
-            }
-        }
-    }
-
-    async fn judged(
-        &self,
-        host: &str,
-        purpose: gosub_dns::Purpose,
-        reach: AddressSpace,
-    ) -> Result<gosub_dns::Answer, Refused> {
-        let answer = gosub_dns::lookup(&*self.inner, host, purpose)
+        let answer = gosub_dns::lookup(&*self.inner, host, gosub_dns::Purpose::Page)
             .await
             .map_err(Refused::Unresolved)?;
         for addr in &answer.addrs {
-            if let Some(category) = beyond(addr.ip(), reach) {
+            if let Some(category) = beyond(addr.ip(), self.reach) {
                 return Err(Refused::Beyond {
                     ip: addr.ip(),
                     category,
@@ -253,6 +226,14 @@ impl ReachPolicy {
             }
         }
         Ok(answer)
+    }
+
+    /// Where the proxy at `host` is. Never refused, whatever the reach: the proxy is the
+    /// user's own, and typically loopback (a local Tor on 127.0.0.1:9050). The lookup is
+    /// marked as the proxy's, so a resolver that goes through the proxy connects directly
+    /// for it.
+    pub async fn lookup_proxy(&self, host: &str) -> Result<gosub_dns::Answer, gosub_dns::ResolveError> {
+        gosub_dns::lookup(&*self.inner, host, gosub_dns::Purpose::Proxy).await
     }
 }
 
