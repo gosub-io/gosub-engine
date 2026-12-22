@@ -547,3 +547,14 @@ fn css_supports_is_false_for_a_condition_that_does_not_parse() {
         ],
     );
 }
+
+#[test]
+fn css_supports_takes_an_empty_custom_property_in_a_condition() {
+    check(
+        "<body></body>",
+        &[
+            "CSS.supports('(--x:)') && CSS.supports('(--x: )') && CSS.supports('--x:')",
+            "CSS.supports('--x', '') && !CSS.supports('(width:)') && !CSS.supports('width', '')",
+        ],
+    );
+}

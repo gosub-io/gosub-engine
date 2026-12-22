@@ -150,13 +150,13 @@ impl SupportsCondition {
 pub fn supports_declaration(property: &str, value: &str) -> bool {
     let property = property.trim().cow_to_lowercase();
     let value = value.trim();
-    if property.is_empty() || value.is_empty() {
-        return false;
-    }
-
-    // Custom properties accept any value by definition, and the engine does cascade them.
+    // Custom properties accept any value by definition, an empty one too, and the engine does
+    // cascade them.
     if property.starts_with("--") {
         return true;
+    }
+    if property.is_empty() || value.is_empty() {
+        return false;
     }
 
     if is_unimplemented(&property, value) {
@@ -498,8 +498,9 @@ fn split_declaration(inner: &str) -> Option<(&str, &str)> {
             ':' if depth == 0 => {
                 let property = inner.get(..offset)?.trim();
                 let value = inner.get(offset + 1..)?.trim();
-                // A leading `:` means a pseudo-class, not a property.
-                if property.is_empty() || value.is_empty() {
+                // A leading `:` means a pseudo-class, not a property. A custom property's value
+                // may be empty.
+                if property.is_empty() || (value.is_empty() && !property.starts_with("--")) {
                     return None;
                 }
                 return Some((property, value));
@@ -562,6 +563,7 @@ mod tests {
     #[test]
     fn custom_properties_are_always_supported() {
         assert!(matches("(--anything: whatever you like)"));
+        assert!(matches("(--empty:)") && !matches("(width:)"));
     }
 
     /// A colon inside a nested group must not be mistaken for a declaration separator.
