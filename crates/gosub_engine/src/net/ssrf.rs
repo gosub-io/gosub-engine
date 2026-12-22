@@ -147,11 +147,10 @@ fn blocked_v4(v4: Ipv4Addr) -> Option<(AddressSpace, &'static str)> {
     // every .255 would break legitimate public hosts.
 }
 
-/// Why a URL with an IP-literal host may not be fetched by a strict fetcher
-/// serving a document in `reach`, or `None` when it is a hostname (the
-/// resolver's business) or a literal `reach` may reach. This is the per-hop
-/// URL policy; it also refuses non-HTTP schemes, which a strict fetcher never
-/// has business with.
+/// Why a URL with an IP-literal host may not be fetched for a document in
+/// `reach`, or `None` when it is a hostname (the resolver's business) or a
+/// literal `reach` may reach. This is the per-hop URL policy; it also refuses
+/// non-HTTP schemes, which a subresource fetch never has business with.
 pub fn literal_verdict(url: &Url, reach: AddressSpace) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Some(format!("scheme {}:// is not allowed for a subresource", url.scheme()));
@@ -488,7 +487,7 @@ mod tests {
             assert!(!refused(u, Local), "{u} from a local document");
         }
         assert!(!refused("http://93.184.216.34/", Local));
-        assert!(refused("ftp://10.0.0.5/", Local), "a strict fetcher is http(s) only");
+        assert!(refused("ftp://10.0.0.5/", Local), "a subresource fetch is http(s) only");
         assert!(Loopback.may_reach(Public) && Local.may_reach(Public) && !Public.may_reach(Local));
     }
 
