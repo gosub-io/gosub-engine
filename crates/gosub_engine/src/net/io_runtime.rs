@@ -1059,11 +1059,14 @@ async fn reload_dns(router: &IoRouter, reload: &mut DnsReload) {
 /// Spawns the IO thread and runs a single fetcher on top. The fetcher config is read from
 /// the settings store per zone, when it first fetches.
 pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
-    spawn_io_thread_reading(engine_ctx, gosub_dns::SystemFiles::default())
+    spawn_io_thread_with(engine_ctx, |ctx| {
+        IoRouter::with_system_files(ctx, gosub_dns::SystemFiles::default())
+    })
 }
 
 /// [`spawn_io_thread`], with the DNS configuration reading the system's resolver files from
 /// `files`.
+#[cfg(test)]
 pub(crate) fn spawn_io_thread_reading(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> IoHandle {
     spawn_io_thread_with(engine_ctx, move |ctx| IoRouter::with_system_files(ctx, files))
 }
