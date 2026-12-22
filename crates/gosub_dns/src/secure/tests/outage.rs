@@ -146,10 +146,7 @@ async fn a_rejected_certificate_does_not_fall_back() {
 async fn an_unreachable_server_falls_back_only_with_silent() {
     for doh in [true, false] {
         let silent = serve(doh, &["dns.test"], Behaviour::Silent).await;
-        // Bound but not listening: it refuses connections, and no other test can take it.
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let closed_port = closed.local_addr().unwrap().port();
+        let (_closed, closed_port) = closed_port();
         for (port, what) in [(silent.port, "silent"), (closed_port, "closed")] {
             let (dns, fallback) = secure(
                 &remote(port, &silent.ca, doh, LOOPBACK, Fallback::Silent),
@@ -335,7 +332,7 @@ async fn the_server_name_is_looked_up_again_after_an_outage() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(700)).await;
-    *bootstrap.ip.lock() = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    *bootstrap.ips.lock() = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
     let mut answer = lookup(&dns, "a.test", Purpose::Page).await;
     for _ in 0..100 {
         if answer.is_ok() {

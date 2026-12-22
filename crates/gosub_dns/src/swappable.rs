@@ -44,63 +44,26 @@ impl Resolver for Swappable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lookup, Answer, ResolveError, Source};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::lookup;
+    use crate::testing::{ips, Fake};
+    use std::net::IpAddr;
 
-    /// Answers every name with one address after `wait`, and counts flushes.
-    struct One {
-        ip: IpAddr,
-        wait: Option<Arc<tokio::sync::Notify>>,
-        flushed: AtomicUsize,
-    }
-
-    impl One {
-        fn new(last: u8) -> Arc<One> {
-            Arc::new(One {
-                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
-                wait: None,
-                flushed: AtomicUsize::new(0),
-            })
-        }
-    }
-
-    impl Resolver for One {
-        fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
-            let (ip, wait) = (self.ip, self.wait.clone());
-            Box::pin(async move {
-                if let Some(wait) = wait {
-                    wait.notified().await;
-                }
-                Ok::<_, ResolveError>(Answer {
-                    addrs: vec![SocketAddr::new(ip, 0)],
-                    valid_until: None,
-                    source: Source::System,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {
-            self.flushed.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn ip(answer: Answer) -> IpAddr {
-        answer.addrs[0].ip()
+    /// Answers every name with 192.0.2.`last`.
+    fn one(last: u8) -> Arc<Fake> {
+        Fake::new(IpAddr::from([192, 0, 2, last]))
     }
 
     #[tokio::test]
     async fn the_next_lookup_asks_the_new_resolver() {
-        let dns = Swappable::new(One::new(1));
+        let dns = Swappable::new(one(1));
         assert_eq!(
-            ip(lookup(&dns, "a.test", Purpose::Page).await.unwrap()),
-            IpAddr::from([192, 0, 2, 1])
+            ips(&lookup(&dns, "a.test", Purpose::Page).await.unwrap()),
+            [IpAddr::from([192, 0, 2, 1])]
         );
-        dns.replace(One::new(2));
+        dns.replace(one(2));
         assert_eq!(
-            ip(lookup(&dns, "a.test", Purpose::Page).await.unwrap()),
-            IpAddr::from([192, 0, 2, 2])
+            ips(&lookup(&dns, "a.test", Purpose::Page).await.unwrap()),
+            [IpAddr::from([192, 0, 2, 2])]
         );
     }
 
@@ -108,10 +71,7 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_running_during_a_swap_finishes_on_the_old_resolver() {
         let wait = Arc::new(tokio::sync::Notify::new());
-        let old = Arc::new(One {
-            wait: Some(Arc::clone(&wait)),
-            ..Arc::into_inner(One::new(1)).unwrap()
-        });
+        let old = Fake::waiting(IpAddr::from([192, 0, 2, 1]), Arc::clone(&wait));
         let held = Arc::downgrade(&old);
         let dns = Arc::new(Swappable::new(old));
         let running = tokio::spawn({
@@ -119,28 +79,28 @@ mod tests {
             async move { lookup(&*dns, "a.test", Purpose::Page).await }
         });
         tokio::task::yield_now().await;
-        dns.replace(One::new(2));
+        dns.replace(one(2));
         assert_eq!(
             held.strong_count(),
             1,
             "the swap dropped the resolver of a running lookup"
         );
         wait.notify_one();
-        assert_eq!(ip(running.await.unwrap().unwrap()), IpAddr::from([192, 0, 2, 1]));
+        assert_eq!(ips(&running.await.unwrap().unwrap()), [IpAddr::from([192, 0, 2, 1])]);
         assert_eq!(held.strong_count(), 0, "the old resolver outlived its last lookup");
         assert_eq!(
-            ip(lookup(&*dns, "a.test", Purpose::Page).await.unwrap()),
-            IpAddr::from([192, 0, 2, 2])
+            ips(&lookup(&*dns, "a.test", Purpose::Page).await.unwrap()),
+            [IpAddr::from([192, 0, 2, 2])]
         );
     }
 
     #[test]
     fn flush_reaches_the_current_resolver_only() {
-        let (old, new) = (One::new(1), One::new(2));
+        let (old, new) = (one(1), one(2));
         let dns = Swappable::new(old.clone());
         dns.replace(new.clone());
         dns.flush();
-        assert_eq!(old.flushed.load(Ordering::SeqCst), 0);
-        assert_eq!(new.flushed.load(Ordering::SeqCst), 1);
+        assert_eq!(old.flushed(), 0);
+        assert_eq!(new.flushed(), 1);
     }
 }

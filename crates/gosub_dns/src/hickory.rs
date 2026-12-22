@@ -509,6 +509,7 @@ fn ip(data: &RData) -> Option<IpAddr> {
 mod tests {
     use super::*;
     use crate::lookup;
+    use crate::testing::ips;
     use hickory_resolver::proto::op::Message;
     use hickory_resolver::proto::rr::rdata::{A, AAAA};
     use hickory_resolver::proto::rr::Record;
@@ -718,10 +719,6 @@ mod tests {
         if let Err(e) = Hickory::new(&remote) {
             panic!("{e}");
         }
-    }
-
-    fn ips(answer: &Answer) -> Vec<IpAddr> {
-        answer.addrs.iter().map(SocketAddr::ip).collect()
     }
 
     fn zone(records: &[(&'static str, &[&str], u32)]) -> Zone {

@@ -114,8 +114,10 @@ mod tests {
     use super::*;
     use crate::config::tests::{server_of, Settings};
     use crate::config::Fallback;
+    use crate::testing::{closed_port, Fake};
     use crate::{lookup, OverrideTable, Source};
     use parking_lot::Mutex;
+    use std::net::{IpAddr, Ipv4Addr};
 
     /// The overrides answer before the nameservers.
     #[tokio::test]
@@ -219,10 +221,9 @@ mod tests {
     /// whether a proxy is in use as `proxy` does.
     #[tokio::test]
     async fn ask_asks_only_with_a_prompt() {
-        // Bound but not listening: the DoH server refuses the connection.
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let url: &'static str = format!("https://dns.test:{}/q", closed.local_addr().unwrap().port()).leak();
+        // The DoH server refuses the connection.
+        let (_closed, port) = closed_port();
+        let url: &'static str = format!("https://dns.test:{port}/q").leak();
         let settings = Settings::new(&[
             ("dns.mode", "doh"),
             ("dns.remote.doh.url", url),
@@ -259,37 +260,6 @@ mod tests {
         }
     }
 
-    /// Counts what it is asked and how often it is flushed; answers 192.0.2.1 without a TTL.
-    #[derive(Default)]
-    struct Counting {
-        asked: std::sync::atomic::AtomicUsize,
-        flushed: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Resolver for Counting {
-        fn resolve(&self, _name: &Name, _purpose: Purpose) -> Resolving {
-            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async {
-                Ok(crate::Answer {
-                    addrs: vec!["192.0.2.1:0".parse().unwrap()],
-                    valid_until: None,
-                    source: Source::Nameserver,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {
-            self.flushed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    impl Counting {
-        fn asked(&self) -> usize {
-            self.asked.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
     /// The overrides sit above the cache in the chain `build` gives: an override's answer is
     /// never kept, so it takes no place from an upstream answer.
     #[tokio::test]
@@ -299,7 +269,7 @@ mod tests {
             ("dns.cache.max_entries", "1"),
         ])
         .config();
-        let upstream = Arc::new(Counting::default());
+        let upstream = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         let cached = build_over(&config, upstream.clone()).cached;
         lookup(&*cached, "a.test", Purpose::Page).await.unwrap();
         for _ in 0..2 {
@@ -308,7 +278,7 @@ mod tests {
             assert!(!pinned.cached);
         }
         assert!(lookup(&*cached, "a.test", Purpose::Page).await.unwrap().cached);
-        assert_eq!(upstream.asked(), 1);
+        assert_eq!(upstream.asked().len(), 1);
     }
 
     /// One upstream under both chains: the cached one asks it once for a name, the other every
@@ -316,25 +286,25 @@ mod tests {
     #[tokio::test]
     async fn build_gives_a_cached_and_an_uncached_chain_over_one_upstream() {
         let config = Settings::new(&[("dns.local.table", "pinned.test=192.0.2.9")]).config();
-        let upstream = Arc::new(Counting::default());
+        let upstream = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         let chains = build_over(&config, upstream.clone());
         for _ in 0..2 {
             let answer = lookup(&*chains.uncached, "a.test", Purpose::Page).await.unwrap();
             assert!(!answer.cached);
         }
-        assert_eq!(upstream.asked(), 2);
+        assert_eq!(upstream.asked().len(), 2);
         assert!(!lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
         assert!(lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
-        assert_eq!(upstream.asked(), 3);
+        assert_eq!(upstream.asked().len(), 3);
         // The uncached chain does not read what the cached one keeps.
         assert!(!lookup(&*chains.uncached, "a.test", Purpose::Page).await.unwrap().cached);
-        assert_eq!(upstream.asked(), 4);
+        assert_eq!(upstream.asked().len(), 4);
         for chain in [&chains.cached, &chains.uncached] {
             let pinned = lookup(&**chain, "pinned.test", Purpose::Page).await.unwrap();
             assert_eq!(pinned.source, Source::Override);
         }
         chains.cached.flush();
-        assert_eq!(upstream.flushed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(upstream.flushed(), 1);
         assert!(!lookup(&*chains.cached, "a.test", Purpose::Page).await.unwrap().cached);
     }
 
@@ -343,7 +313,7 @@ mod tests {
     #[tokio::test]
     async fn an_override_answers_before_a_cached_answer() {
         let config = Settings::new(&[]).config();
-        let upstream = Arc::new(Counting::default());
+        let upstream = Fake::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         let cache = build_over(&config, upstream.clone()).cached;
         lookup(&*cache, "a.test", Purpose::Page).await.unwrap();
         assert!(lookup(&*cache, "a.test", Purpose::Page).await.unwrap().cached);
@@ -352,6 +322,6 @@ mod tests {
         let answer = lookup(&edited, "a.test", Purpose::Page).await.unwrap();
         assert_eq!(answer.source, Source::Override);
         assert_eq!(answer.addrs, ["192.0.2.9:0".parse().unwrap()]);
-        assert_eq!(upstream.asked(), 1);
+        assert_eq!(upstream.asked().len(), 1);
     }
 }

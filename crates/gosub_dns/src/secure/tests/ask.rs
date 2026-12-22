@@ -65,14 +65,6 @@ fn asking(remote: &Remote, doh: bool, probe_every: Duration, proxy: bool) -> (Se
     (secure, fallback, asker)
 }
 
-/// A port nothing listens on: it refuses connections, and no other test can take it.
-fn closed_port() -> (tokio::net::TcpSocket, u16) {
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let port = closed.local_addr().unwrap().port();
-    (closed, port)
-}
-
 /// `ask`, a server that does not answer and one that refuses the connection: the lookup
 /// fails at once with `FallbackPending` and nothing goes to the system resolver. The
 /// lookups that come in while the question is open, of that name or another, fail the same

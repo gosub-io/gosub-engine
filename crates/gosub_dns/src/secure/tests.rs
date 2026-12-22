@@ -2,13 +2,14 @@ mod ask;
 mod outage;
 
 use super::*;
+use crate::testing::{closed_port, ips, Fake};
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::opt::EdnsCode;
 use hickory_resolver::proto::rr::rdata::{A, AAAA};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::PrivateKeyDer;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -249,47 +250,6 @@ fn reply(query: &[u8], asked: &Mutex<Vec<Asked>>) -> Option<Vec<u8>> {
     response.to_vec().ok()
 }
 
-/// A resolver that answers every name with one address, or fails; records what it was
-/// asked.
-struct Fake {
-    ip: Mutex<IpAddr>,
-    fail: AtomicBool,
-    asked: Mutex<Vec<String>>,
-}
-
-impl Fake {
-    fn new(ip: IpAddr) -> Arc<Fake> {
-        Arc::new(Fake {
-            ip: Mutex::new(ip),
-            fail: AtomicBool::new(false),
-            asked: Mutex::default(),
-        })
-    }
-
-    fn asked(&self) -> Vec<String> {
-        self.asked.lock().clone()
-    }
-}
-
-impl Resolver for Fake {
-    fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
-        self.asked.lock().push(name.as_str().to_string());
-        let answer = if self.fail.load(Ordering::SeqCst) {
-            Err(ResolveError::NotFound)
-        } else {
-            Ok(Answer {
-                addrs: vec![SocketAddr::new(*self.ip.lock(), 0)],
-                valid_until: None,
-                source: Source::System,
-                cached: false,
-            })
-        };
-        Box::pin(async move { answer })
-    }
-
-    fn flush(&self) {}
-}
-
 const SYSTEM_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 
 /// The settings for `server`, trusting its CA, with a short timeout and no retries.
@@ -325,8 +285,4 @@ fn secure(remote: &Remote, doh: bool, probe_every: Duration) -> (Secure, Arc<Fak
     )
     .unwrap();
     (secure, fallback)
-}
-
-fn ips(answer: &Answer) -> Vec<IpAddr> {
-    answer.addrs.iter().map(SocketAddr::ip).collect()
 }

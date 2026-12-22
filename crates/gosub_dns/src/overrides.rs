@@ -235,44 +235,19 @@ impl Resolver for Overrides {
 mod tests {
     use super::*;
     use crate::lookup;
-    use crate::Answer;
-    use parking_lot::Mutex;
+    use crate::testing::{ips, Fake};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    /// Fake upstream: answers 192.0.2.1 and 2001:db8::1, records the names asked.
-    #[derive(Default)]
-    struct Upstream {
-        asked: Mutex<Vec<String>>,
+    /// Answers 192.0.2.1 and 2001:db8::1.
+    fn upstream() -> Arc<Fake> {
+        Fake::all(&[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), "2001:db8::1".parse().unwrap()])
     }
 
-    impl Resolver for Upstream {
-        fn resolve(&self, name: &Name, _purpose: Purpose) -> Resolving {
-            self.asked.lock().push(name.as_str().to_string());
-            Box::pin(async {
-                Ok(Answer {
-                    addrs: vec![
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 0),
-                        SocketAddr::new("2001:db8::1".parse().unwrap(), 0),
-                    ],
-                    valid_until: None,
-                    source: Source::System,
-                    cached: false,
-                })
-            })
-        }
-
-        fn flush(&self) {}
-    }
-
-    fn resolver(text: &str) -> (Overrides, Arc<Upstream>) {
+    fn resolver(text: &str) -> (Overrides, Arc<Fake>) {
         let (table, warnings) = OverrideTable::parse(text);
         assert!(warnings.is_empty(), "{warnings:?}");
-        let upstream = Arc::new(Upstream::default());
+        let upstream = upstream();
         (Overrides::new(table, upstream.clone()), upstream)
-    }
-
-    fn ips(answer: &Answer) -> Vec<IpAddr> {
-        answer.addrs.iter().map(SocketAddr::ip).collect()
     }
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -286,7 +261,7 @@ mod tests {
         assert_eq!(answer.source, Source::Override);
         assert_eq!(answer.valid_until, None);
         assert!(!answer.cached);
-        assert!(upstream.asked.lock().is_empty());
+        assert!(upstream.asked().is_empty());
         // Also for the proxy's own name.
         assert_eq!(ips(&lookup(&dns, "a.test", Purpose::Proxy).await.unwrap()), [LOCAL]);
     }
@@ -296,7 +271,7 @@ mod tests {
         let (dns, upstream) = resolver("a.test=127.0.0.1");
         let answer = lookup(&dns, "b.test", Purpose::Page).await.unwrap();
         assert_eq!(answer.source, Source::System);
-        assert_eq!(*upstream.asked.lock(), ["b.test"]);
+        assert_eq!(upstream.asked(), ["b.test"]);
     }
 
     #[tokio::test]
@@ -320,7 +295,7 @@ mod tests {
         assert_eq!(ips(&answer), ["127.0.0.2".parse::<IpAddr>().unwrap()]);
         let answer = lookup(&dns, "x.b.test", Purpose::Page).await.unwrap();
         assert_eq!(ips(&answer), ["127.0.0.3".parse::<IpAddr>().unwrap()]);
-        assert!(upstream.asked.lock().is_empty());
+        assert!(upstream.asked().is_empty());
     }
 
     /// The table takes the hosts the URL parser takes, odd ones included, so each can be
@@ -342,7 +317,7 @@ mod tests {
             let answer = lookup(&dns, &host, Purpose::Page).await.unwrap();
             assert_eq!(ips(&answer), [LOCAL], "{url}");
         }
-        assert!(upstream.asked.lock().is_empty());
+        assert!(upstream.asked().is_empty());
     }
 
     #[tokio::test]
@@ -379,7 +354,7 @@ mod tests {
                 "{host}"
             );
         }
-        assert!(upstream.asked.lock().is_empty());
+        assert!(upstream.asked().is_empty());
     }
 
     #[tokio::test]
@@ -400,7 +375,7 @@ mod tests {
             lookup(&dns, "xdev.test", Purpose::Page).await.unwrap().source,
             Source::System
         );
-        assert_eq!(*upstream.asked.lock(), ["dev.test", "xdev.test"]);
+        assert_eq!(upstream.asked(), ["dev.test", "xdev.test"]);
     }
 
     #[tokio::test]
@@ -471,7 +446,7 @@ mod tests {
                 }],
                 "{entry}"
             );
-            let dns = Overrides::new(table, Arc::new(Upstream::default()));
+            let dns = Overrides::new(table, upstream());
             assert_eq!(
                 ips(&lookup(&dns, "good.test", Purpose::Page).await.unwrap()),
                 [LOCAL],
@@ -491,13 +466,13 @@ mod tests {
                 problem: format!("only the first {MAX_ENTRIES} entries are used; 2 more are left out"),
             }]
         );
-        let upstream = Arc::new(Upstream::default());
+        let upstream = upstream();
         let dns = Overrides::new(table, upstream.clone());
         let last = format!("n{}.test", MAX_ENTRIES - 1);
         assert_eq!(ips(&lookup(&dns, &last, Purpose::Page).await.unwrap()), [LOCAL]);
         let past = format!("n{MAX_ENTRIES}.test");
         lookup(&dns, &past, Purpose::Page).await.unwrap();
-        assert_eq!(*upstream.asked.lock(), [past]);
+        assert_eq!(upstream.asked(), [past]);
     }
 
     #[tokio::test]

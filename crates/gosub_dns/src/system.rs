@@ -47,14 +47,7 @@ fn query(name: &Name) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Host;
-
-    fn name(host: &str) -> Name {
-        match Host::parse(host) {
-            Ok(Host::Name(name)) => name,
-            other => panic!("{host}: {other:?}"),
-        }
-    }
+    use crate::testing::name;
 
     /// `localhost` itself never reaches a resolver, but the system's answer for it is the one
     /// name every machine has.
