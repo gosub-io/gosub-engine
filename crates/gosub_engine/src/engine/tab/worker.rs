@@ -926,6 +926,27 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
+    /// A navigation to `url` that ends before it has an id. It has cancelled the one before it,
+    /// whose result is dropped when it comes in, so the tab stops loading here.
+    fn fail_to_start(&mut self, url: Url, error: &anyhow::Error) {
+        self.load = None;
+        self.is_loading = false;
+        self.is_error = true;
+        self.document_visual = None;
+        self.state = TabState::Failed(error.to_string());
+        self.runtime.dirty = true;
+        self.send_event(EngineEvent::Navigation {
+            tab_id: self.tab_id,
+            event: NavigationEvent::Failed {
+                nav_id: None,
+                url,
+                error: LoadError::Io {
+                    message: format!("{error:#}"),
+                },
+            },
+        });
+    }
+
     fn on_nav_result(&mut self, res: NavigationResult<C>) {
         match res {
             NavigationResult::Ok {
@@ -1147,22 +1168,26 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             }
             NavigationResult::Err { nav_id, error } => {
-                self.is_loading = false;
-                self.is_error = true;
-                // The zoom stays reset, and a later navigation keeps the zoom from then on. Not
-                // for a superseded navigation's result: the newer one is keeping the page's zoom.
-                if self.active_nav.as_ref().is_some_and(|a| a.nav_id == nav_id) {
-                    self.document_visual = None;
-                }
-                self.state = TabState::Failed(error.to_string());
-                self.runtime.dirty = true;
-
-                let url = self
+                // A superseded navigation fails with its cancellation. The tab's state, its zoom
+                // and the URL to report are the newer one's.
+                let Some(url) = self
                     .active_nav
                     .as_ref()
+                    .filter(|a| a.nav_id == nav_id)
                     .map(|a| a.url.clone())
-                    .or_else(|| self.pending_url.clone())
-                    .unwrap_or_else(about_blank);
+                else {
+                    log::debug!(
+                        "Tab {:?}: dropping the error of an ended navigation: {error}",
+                        self.tab_id
+                    );
+                    return;
+                };
+                self.is_loading = false;
+                self.is_error = true;
+                // The zoom stays reset, and a later navigation keeps the zoom from then on.
+                self.document_visual = None;
+                self.state = TabState::Failed(error.to_string());
+                self.runtime.dirty = true;
 
                 let error = LoadError::from(error);
                 if self.sink.security.fail(nav_id, &url, &error).is_some() {
@@ -2939,16 +2964,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
 
         if let Err(e) = self.bind_storage_for(url.clone()) {
-            self.send_event(EngineEvent::Navigation {
-                tab_id: self.tab_id,
-                event: NavigationEvent::Failed {
-                    nav_id: None,
-                    url: url.clone(),
-                    error: LoadError::Io {
-                        message: format!("{e:#}"),
-                    },
-                },
-            });
+            self.fail_to_start(url, &e);
             return;
         }
 
@@ -3366,16 +3382,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
     /// previous navigation.
     fn load_document_source(&mut self, source: HtmlSource, url: Url, history: HistoryIntent) {
         if let Err(e) = self.bind_storage_for(url.clone()) {
-            self.send_event(EngineEvent::Navigation {
-                tab_id: self.tab_id,
-                event: NavigationEvent::Failed {
-                    nav_id: None,
-                    url: url.clone(),
-                    error: LoadError::Io {
-                        message: format!("{e:#}"),
-                    },
-                },
-            });
+            self.fail_to_start(url, &e);
             return;
         }
 
