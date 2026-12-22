@@ -105,14 +105,20 @@ impl Open {
     }
 }
 
-/// The question the embedder was told about, as [`EngineEvent::DnsFallbackAsked`] told it.
+/// The question [`EngineEvent::DnsFallbackAsked`] tells the embedder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsFallbackQuestion {
-    /// Goes back with the answer.
+    /// Goes back with the answer, so an answer meant for a question that is gone does not
+    /// answer the next one.
     pub token: u64,
+    /// The DoH or DoT server.
     pub server: String,
+    /// The host whose lookup asked; an answer for one name is for this one.
     pub host: String,
+    /// `CertificateRejected` deserves a warning: someone may be intercepting the connection,
+    /// though a captive portal does the same.
     pub reason: DnsFallbackReason,
+    /// A proxy is in use: the system's resolver would go past it.
     pub proxy: bool,
 }
 
@@ -337,14 +343,7 @@ impl State {
     /// Tells the embedder about the first question out.
     fn tell(&self, events: &EventChannel) {
         if let Some(open) = self.open.first() {
-            let told = open.told();
-            let _ = events.send(EngineEvent::DnsFallbackAsked {
-                token: told.token,
-                server: told.server,
-                host: told.host,
-                reason: told.reason,
-                proxy: told.proxy,
-            });
+            let _ = events.send(EngineEvent::DnsFallbackAsked(open.told()));
         }
     }
 }
@@ -458,8 +457,8 @@ mod tests {
     fn asked(events: &mut broadcast::Receiver<EngineEvent>) -> Vec<String> {
         let mut hosts = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let EngineEvent::DnsFallbackAsked { host, .. } = event {
-                hosts.push(host);
+            if let EngineEvent::DnsFallbackAsked(question) = event {
+                hosts.push(question.host);
             }
         }
         hosts
@@ -532,7 +531,7 @@ mod tests {
         assert!(
             matches!(
                 &told[..],
-                [EngineEvent::DnsFallbackAsked { token: 1, server, host, reason: DnsFallbackReason::Unreachable, proxy: true }]
+                [EngineEvent::DnsFallbackAsked(DnsFallbackQuestion { token: 1, server, host, reason: DnsFallbackReason::Unreachable, proxy: true })]
                     if server == "dns.test" && host == "a.test"
             ),
             "{told:?}"

@@ -219,7 +219,7 @@ async fn collect(events: &mut Receiver<EngineEvent>, wait: Duration, done: impl 
             Ok(Ok(event)) => event,
         };
         match event {
-            EngineEvent::DnsFallbackAsked { host, reason, .. } => seen.push(Told::Asked(host, reason)),
+            EngineEvent::DnsFallbackAsked(question) => seen.push(Told::Asked(question.host, question.reason)),
             EngineEvent::Navigation {
                 tab_id,
                 event: NavigationEvent::Started { url, .. },
@@ -434,8 +434,8 @@ async fn an_answer_at_once_starts_the_navigation_again() {
     let answering = Arc::new(t.engine);
     let answerer = tokio::spawn(async move {
         while let Ok(event) = asked.recv().await {
-            if let EngineEvent::DnsFallbackAsked { token, .. } = event {
-                answering.answer_dns_fallback(token, DnsFallbackAnswer::UntilRecovered);
+            if let EngineEvent::DnsFallbackAsked(question) = event {
+                answering.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
             }
         }
     });

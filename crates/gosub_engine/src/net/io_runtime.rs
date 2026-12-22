@@ -2372,17 +2372,10 @@ mod tests {
     ) -> Vec<(String, gosub_dns::FallbackReason)> {
         let mut asked = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let EngineEvent::DnsFallbackAsked {
-                host,
-                reason,
-                proxy,
-                server,
-                ..
-            } = event
-            {
-                assert_eq!(server, "dns.test");
-                assert_eq!(proxy, proxy_in_use(|name| std::env::var(name).ok()));
-                asked.push((host, reason));
+            if let EngineEvent::DnsFallbackAsked(question) = event {
+                assert_eq!(question.server, "dns.test");
+                assert_eq!(question.proxy, proxy_in_use(|name| std::env::var(name).ok()));
+                asked.push((question.host, question.reason));
             }
         }
         asked
@@ -2527,7 +2520,7 @@ mod tests {
             assert_eq!(failed, Err(gosub_dns::ResolveError::FallbackPending));
             let told: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok())
                 .filter_map(|event| match event {
-                    EngineEvent::DnsFallbackAsked { proxy, .. } => Some(proxy),
+                    EngineEvent::DnsFallbackAsked(question) => Some(question.proxy),
                     _ => None,
                 })
                 .collect();

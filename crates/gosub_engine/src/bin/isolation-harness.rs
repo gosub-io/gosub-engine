@@ -1348,7 +1348,7 @@ fn engine_dns_ask() -> i32 {
             let waited = tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 loop {
                     match events.recv().await {
-                        Ok(EngineEvent::DnsFallbackAsked { host: told, .. }) if told == host => asked = true,
+                        Ok(EngineEvent::DnsFallbackAsked(told)) if told.host == host => asked = true,
                         Ok(EngineEvent::Navigation {
                             tab_id,
                             event: NavigationEvent::Failed { error, .. },
