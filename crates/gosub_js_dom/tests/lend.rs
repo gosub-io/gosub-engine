@@ -142,6 +142,17 @@ fn between_loans_the_realm_has_no_document() {
 }
 
 #[test]
+fn a_lent_realm_has_the_css_namespace_between_loans_too() {
+    let lending = lending();
+    let mut doc = parse(PAGE);
+    let mut realm = installed(&lending, &mut doc);
+    assert_eq!(
+        run(&mut realm, "CSS.supports('display', 'grid') && CSS.escape('1')"),
+        "\\31 "
+    );
+}
+
+#[test]
 fn a_shared_document_is_read_and_a_change_throws() {
     let lending = lending();
     let mut doc = parse(PAGE);

@@ -1917,12 +1917,16 @@ PASS css/css-values/minmax-percentage-serialize.html :: 'min(3%, 2%, 1%)' as a s
 PASS css/css-values/minmax-percentage-serialize.html :: 'min(3%, 2%, 1%)' as a computed value should serialize as 'min(3%, 2%, 1%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'min(-1%, 1%)' as a specified value should serialize as 'min(-1%, 1%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'min(-1%, 1%)' as a computed value should serialize as 'min(-1%, 1%)'.
+PASS css/css-values/minmax-percentage-serialize.html :: 'min(-0%, 0%)' as a specified value should serialize as 'min(0%, 0%)'.
+PASS css/css-values/minmax-percentage-serialize.html :: 'min(-0%, 0%)' as a computed value should serialize as 'min(0%, 0%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(1%, 2%, 3%)' as a specified value should serialize as 'max(1%, 2%, 3%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(1%, 2%, 3%)' as a computed value should serialize as 'max(1%, 2%, 3%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(3%, 2%, 1%)' as a specified value should serialize as 'max(3%, 2%, 1%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(3%, 2%, 1%)' as a computed value should serialize as 'max(3%, 2%, 1%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(-1%, 1%)' as a specified value should serialize as 'max(-1%, 1%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'max(-1%, 1%)' as a computed value should serialize as 'max(-1%, 1%)'.
+PASS css/css-values/minmax-percentage-serialize.html :: 'max(-0%, 0%)' as a specified value should serialize as 'max(0%, 0%)'.
+PASS css/css-values/minmax-percentage-serialize.html :: 'max(-0%, 0%)' as a computed value should serialize as 'max(0%, 0%)'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'min(1%, 2%, 3%) 0px' as a specified value should serialize as 'min(1%, 2%, 3%) 0px'.
 PASS css/css-values/minmax-percentage-serialize.html :: 'min(1%, 2%, 3%) 0px' as a computed value should serialize as 'min(1%, 2%, 3%) 0px'.
 FILE css/css-values/minmax-time-computed.html

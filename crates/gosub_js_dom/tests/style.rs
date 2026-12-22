@@ -301,3 +301,272 @@ fn the_hidden_attribute_reflects() {
         ],
     );
 }
+
+#[test]
+fn a_value_the_grammar_does_not_match_is_refused() {
+    check(
+        "<body><p id=p style='width: 1px'>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.width = 'red'; p.style.width === '1px'",
+            "p.style.setProperty('color', 'solid'); p.style.color === ''",
+            "p.style.setProperty('no-such-property', '1'); p.style.getPropertyValue('no-such-property') === ''",
+            "p.style.setProperty('width', '1px} *{color: red'); p.style.width === '1px'",
+            "p.getAttribute('style') === 'width: 1px'",
+        ],
+    );
+}
+
+#[test]
+fn a_value_is_stored_as_gosub_css3_serializes_it() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.width = '1E2px'; p.style.width === '100px'",
+            "p.style.color = '#f00'; p.style.color === 'rgb(255, 0, 0)'",
+            "p.style.display = 'NONE'; p.style.display === 'none'",
+            "p.style.setProperty('--Custom', ' a  b '); p.style.getPropertyValue('--Custom') === 'a  b'",
+            "p.getAttribute('style') === 'width: 100px; color: rgb(255, 0, 0); display: none; --Custom: a  b;'",
+            // a var() reference is checked once it is substituted, not here
+            "p.style.color = 'var(--x)'; p.style.color === 'var(--x)'",
+            "p.style.width = 'calc(var(--w) * 2)'; p.style.width === 'calc(var(--w) * 2)'",
+        ],
+    );
+}
+
+#[test]
+fn a_whole_number_is_stored_as_it_was_set() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.zIndex = '+2147483647'; p.style.zIndex === '2147483647'",
+            "p.style.setProperty('order', '+16777217'); p.style.order === '16777217'",
+            "p.style.cssText = 'z-index: +999999999; width: 16777217.0px'; \
+           p.getAttribute('style') === 'z-index: 999999999; width: 16777217px;'",
+        ],
+    );
+}
+
+#[test]
+fn a_value_written_with_an_escape_is_kept_as_written() {
+    // gosub_css3 serializes an identifier without its escapes: stored that way, `a\;color\:red`
+    // would be a second declaration in the attribute
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.color = 'blue'; \
+           p.style.animationName = 'a\\\\;color\\\\:red'; p.style.color === 'blue'",
+            "p.style.animationName === 'a\\\\;color\\\\:red'",
+            "p.style.setProperty('font-family', 'a\\\\,b', 'important'); p.style.fontFamily === 'a\\\\,b'",
+            "p.style.cssText = 'animation-name: a\\\\\"b; color: red; width: 1px'; \
+           p.style.length === 3 && p.style.color === 'red'",
+            // a shorthand with an escape is not split into longhands that would lose it
+            "p.style.animation = 'x\\\\;color\\\\:green 1s'; p.style.animationDuration = '2s'; \
+           p.style.color === 'red' && p.style.animationDuration === '2s'",
+            // an escape inside a string is gosub_css3's to write back
+            "p.style.hyphenateCharacter = '\"\\\\2d\"'; p.style.hyphenateCharacter === '\"-\"'",
+            // nor is a number past f64's range written as `inf`
+            "p.style.left = '1e400px'; p.style.left === '1e400px'",
+        ],
+    );
+}
+
+#[test]
+fn clearing_a_shorthand_that_gave_way_to_its_longhands_removes_them() {
+    check(
+        "<body><p id=a>x</p><p id=b>x</p><p id=c>x</p><p id=d>x</p></body>",
+        &[
+            "const a = document.getElementById('a'); a.style.margin = '1px'; a.style.marginTop = '2px'; \
+           a.style.margin = ''; a.getAttribute('style') === ''",
+            "const b = document.getElementById('b'); b.style.border = '1px solid red'; \
+           b.style.borderTopColor = 'blue'; b.style.removeProperty('border') === '' && b.style.length === 0",
+            "const c = document.getElementById('c'); c.style.overflow = 'hidden'; c.style.overflowY = 'auto'; \
+           c.style.setProperty('overflow', ''); c.style.length === 0",
+            "const d = document.getElementById('d'); d.style.padding = '5px'; d.style.removeProperty('padding-left'); \
+           d.style.setProperty('padding', ''); d.style.length === 0",
+            // a longhand outside the shorthand stays
+            "a.style.width = '1px'; a.style.margin = '1px'; a.style.marginLeft = '0px'; \
+           a.style.removeProperty('margin'); a.getAttribute('style') === 'width: 1px;'",
+        ],
+    );
+}
+
+#[test]
+fn css_text_drops_the_declarations_the_grammar_does_not_match() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.cssText = 'width: red; height: 2PX; color: #0f0'; \
+           p.style.cssText === 'height: 2px; color: rgb(0, 255, 0);'",
+        ],
+    );
+}
+
+#[test]
+fn every_property_gosub_css3_knows_has_a_named_attribute() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); 'accentColor' in p.style && 'accent-color' in p.style",
+            "p.style.accentColor = 'red'; p.getAttribute('style') === 'accent-color: red;'",
+            "p.style['accent-color'] = 'blue'; p.style.accentColor === 'blue'",
+            "!Object.prototype.hasOwnProperty.call(p.style, 'accent-color')",
+            "p.style.webkitLineClamp = '2'; p.style.getPropertyValue('-webkit-line-clamp') === '2'",
+            // a legacy name alias sets the unprefixed property
+            "p.style.cssText = ''; p.style.webkitAppearance = 'none'; p.style.webkitUserSelect = 'none'; \
+             p.getAttribute('style') === 'appearance: none; user-select: none;'",
+        ],
+    );
+}
+
+#[test]
+fn a_shorthand_sets_its_longhands() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.gap = '1px 2px'; \
+             p.style.gap === '1px 2px' && p.style.rowGap === '1px' && p.style.columnGap === '2px'",
+            "p.style.length === 2 && p.style.item(0) === 'row-gap' && p.style.item(1) === 'column-gap'",
+            "p.style.rowGap = '3px'; p.getAttribute('style') === 'row-gap: 3px; column-gap: 2px;'",
+            "p.style.gap = '4px'; p.getAttribute('style') === 'gap: 4px;'",
+            "p.style.removeProperty('column-gap') === '4px' && p.getAttribute('style') === 'row-gap: 4px;'",
+            "p.style.gap = '5px'; p.style.removeProperty('gap') === '5px' && p.style.length === 0",
+        ],
+    );
+}
+
+#[test]
+fn css_supports_asks_what_an_at_supports_rule_asks() {
+    check(
+        "<body></body>",
+        &[
+            "typeof CSS === 'object' && !Object.keys(globalThis).includes('CSS')",
+            "CSS.supports('display', 'grid') && CSS.supports('DISPLAY', 'grid') && !CSS.supports('width', 'red')",
+            "CSS.supports('(display: grid)') && CSS.supports('display: grid') && !CSS.supports('(width: red)')",
+            "CSS.supports('(width: 1px) and (not (width: red))') && !CSS.supports('width: red')",
+            "!CSS.supports('width', '1px) or (color: red') && CSS.supports('--x', 'anything') && CSS.supports('--x', '')",
+            "!CSS.supports('width', '1px; color: zzz') && !CSS.supports('width', '1px !important')",
+            "!CSS.supports('width', '1px;') && !CSS.supports('--x', 'a;')",
+            "!CSS.supports('width', '1px}') && !CSS.supports(' width', '1px') && !CSS.supports('no-such', '1px')",
+            "Object.prototype.toString.call(CSS) === '[object CSS]'",
+            "(() => { try { CSS.supports(); return false; } catch (e) { return e instanceof TypeError; } })()",
+        ],
+    );
+}
+
+#[test]
+fn css_escape_serializes_an_identifier() {
+    check(
+        "<body></body>",
+        &[
+            "CSS.escape('a-b_c') === 'a-b_c' && CSS.escape('1a') === '\\\\31 a' && CSS.escape('-') === '\\\\-'",
+            "CSS.escape('a b#c') === 'a\\\\ b\\\\#c' && CSS.escape('\\0') === '\\uFFFD' && CSS.escape(12) === '\\\\31 2'",
+        ],
+    );
+}
+
+#[test]
+fn a_longhand_set_after_its_shorthand_in_the_block_replaces_the_one_there() {
+    check(
+        "<body><p id=p style='margin: 0; margin-top: 5px'>x</p><p id=q>y</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.marginTop = '9px'; p.style.marginTop === '9px'",
+            "p.getAttribute('style').split('margin-top').length === 2 && p.style.marginLeft === '0px'",
+            "const q = document.getElementById('q'); q.setAttribute('style', 'border: 1px solid red; border-top-color: blue'); \
+             q.style.borderTopColor = 'green'; q.style.borderTopColor === 'green' && q.style.borderLeftColor === 'red'",
+            "q.style.cssText = 'margin-top: 5px; margin: 1px'; q.style.marginTop === '1px' && q.style.length === 4",
+            "q.style.marginTop = '9px'; q.style.marginTop === '9px' && q.style.marginBottom === '1px' \
+             && q.getAttribute('style').split('margin-top').length === 2",
+        ],
+    );
+}
+
+#[test]
+fn a_shorthand_gives_way_to_its_longhands_with_its_priority() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.setProperty('border', '1px solid red', 'important'); \
+             p.style.getPropertyPriority('border-top-color') === 'important' && p.style.length === 12",
+            "p.style.borderTopColor = 'blue'; p.style.borderTopColor === 'blue' \
+             && p.style.getPropertyPriority('border-top-color') === '' && p.style.borderRightColor === 'red' \
+             && p.style.getPropertyValue('border') === ''",
+            "p.style = 'width: red; height: 1PX'; p.getAttribute('style') === 'height: 1px;'",
+        ],
+    );
+}
+
+/// A shorthand with a `var()` in it has no longhand values until the variable is substituted, so
+/// it stays as written when a longhand under it changes: split, it would store the initial
+/// values of the longhands instead.
+#[test]
+fn a_shorthand_with_a_var_reference_is_not_split() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.flex = 'var(--f)'; p.style.flexGrow === ''",
+            "p.style.flexGrow = '2'; p.getAttribute('style') === 'flex: var(--f); flex-grow: 2;'",
+            "p.style.flexGrow === '2' && p.style.flexShrink === ''",
+            "p.style.removeProperty('flex-grow') === '2' && p.getAttribute('style') === 'flex: var(--f);'",
+            "p.style = 'margin: 1px var(--m)'; p.style.marginTop = '3px'; \
+             p.getAttribute('style') === 'margin: 1px var(--m); margin-top: 3px;'",
+            "p.style = ''; p.style.setProperty('border', 'var(--b)', 'important'); p.style.borderTopColor = 'blue'; \
+             p.getAttribute('style') === 'border: var(--b) !important; border-top-color: blue;'",
+            "p.style.getPropertyPriority('border-left-color') === 'important' && p.style.borderLeftColor === ''",
+        ],
+    );
+}
+
+/// The parser recovers from junk after a value by dropping it; the value is not one of the
+/// property's then, and is refused whole.
+#[test]
+fn a_value_with_junk_after_it_is_refused() {
+    check(
+        "<body><p id=p style='width: 1px'>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.width = '2px ?'; p.style.width === '1px'",
+            "p.style.setProperty('width', '2px @'); p.style.width === '1px'",
+            "p.style.margin = '1px ?'; p.style.margin === ''",
+            "p.style.setProperty('--x', 'a ?'); p.style.getPropertyValue('--x') === 'a ?'",
+            "p.style.cssText = 'width: 3px ?; color: red'; p.getAttribute('style') === 'color: red;'",
+            "!CSS.supports('width', '2px ?') && !CSS.supports('width', '2px $x') && !CSS.supports('width: 2px ?')",
+        ],
+    );
+}
+
+#[test]
+fn css_supports_is_false_for_a_condition_that_does_not_parse() {
+    check(
+        "<body></body>",
+        &[
+            "!CSS.supports('(display: grid) garbage') && !CSS.supports('not') && !CSS.supports('(not)')",
+            "!CSS.supports('(display: grid) and') && !CSS.supports('((display: grid) junk)')",
+            "!CSS.supports('(display: grid) and (color: red) or (width: 1px)')",
+            "!CSS.supports('(display: grid) and not (width: red)') && !CSS.supports('not ((display: grid) ])')",
+            "CSS.supports('not (foo: bar)') && CSS.supports('(display: grid) and (not (width: red))')",
+            "CSS.supports(' (display: grid) ') && CSS.supports('display: grid') && CSS.supports('not foo(1)')",
+        ],
+    );
+}
+
+#[test]
+fn css_supports_takes_an_empty_custom_property_in_a_condition() {
+    check(
+        "<body></body>",
+        &[
+            "CSS.supports('(--x:)') && CSS.supports('(--x: )') && CSS.supports('--x:')",
+            "CSS.supports('--x', '') && !CSS.supports('(width:)') && !CSS.supports('width', '')",
+        ],
+    );
+}
+
+/// A custom property's name is anything after `--` (css-conditional-3 7.1), not text to parse.
+#[test]
+fn css_supports_takes_any_custom_property_name() {
+    check(
+        "<body></body>",
+        &[
+            "CSS.supports('--a:b', 'red') && CSS.supports('--a', 'red') && CSS.supports('--a}', 'red')",
+            "!CSS.supports('--a:b', 'red;') && !CSS.supports('--a:b', 'red}')",
+        ],
+    );
+}

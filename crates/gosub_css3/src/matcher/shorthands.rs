@@ -1015,8 +1015,9 @@ pub fn longhands_of(property: &str) -> Vec<String> {
 
 /// Expand one shorthand declaration into the longhands it sets, each with its value: what the
 /// cascade records for it, the ones the value leaves out at their initial value, in the order
-/// of [`longhands_of`]. `None` when `property` is not a shorthand the resolver can expand, or
-/// when `value` does not match its grammar.
+/// of [`longhands_of`]. `None` when `property` is not a shorthand the resolver can expand, when
+/// `value` does not match its grammar, or when it holds a `var()`: its longhands have no values
+/// until that is substituted, and the initial values would stand in for them.
 ///
 /// This is the CSSOM's view of a shorthand: `element.style.gap = "10px 20px"` is stored as
 /// `row-gap: 10px; column-gap: 20px`.
@@ -1028,6 +1029,9 @@ pub fn expand_shorthand(property: &str, value: &CssValue) -> Option<Vec<(String,
         return None;
     }
     let input = value.to_slice();
+    if crate::matcher::syntax_matcher::contains_substitution(input) {
+        return None;
+    }
     let mut fix_list = FixList::new();
     fix_list.set_info(FixListInfo::new(
         CssOrigin::Author,

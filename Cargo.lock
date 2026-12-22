@@ -3283,6 +3283,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cow-utils",
+ "gosub_css3",
  "gosub_html5",
  "gosub_interface",
  "gosub_js",
