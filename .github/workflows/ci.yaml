@@ -159,13 +159,6 @@ jobs:
               -E 'test(=suites_match_the_expectations)'
         env:
           WPT_ROOT: ${{ runner.temp }}/wpt
-      - name: Run the WPT suites on V8
-        if: always()
-        run: |
-          cargo nextest run --locked --release -p gosub-wpt --test wpt_conformance --no-capture \
-              -E 'test(=v8_suites_match_the_expectations)'
-        env:
-          WPT_ROOT: ${{ runner.temp }}/wpt
       - name: Build the coverage report
         if: always()
         run: |

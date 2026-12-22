@@ -27,16 +27,10 @@ fn workspace_file(relative: &str) -> PathBuf {
 
 #[test]
 fn suites_match_the_expectations() {
-    run_against("tests/wpt/expectations.txt", &[]);
+    run_against("tests/wpt/expectations.txt");
 }
 
-/// The same suites on V8, against its own baseline.
-#[test]
-fn v8_suites_match_the_expectations() {
-    run_against("tests/wpt/expectations-v8.txt", &["--engine", "v8"]);
-}
-
-fn run_against(baseline: &str, engine: &[&str]) {
+fn run_against(baseline: &str) {
     let Ok(wpt_root) = std::env::var("WPT_ROOT") else {
         eprintln!("WPT_ROOT is not set, skipping the WPT conformance run");
         return;
@@ -50,7 +44,6 @@ fn run_against(baseline: &str, engine: &[&str]) {
 
     let output = Command::new(env!("CARGO_BIN_EXE_gosub-wpt"))
         .arg(&wpt_root)
-        .args(engine)
         .arg("--all")
         .arg("--expect")
         .arg(&expectations)

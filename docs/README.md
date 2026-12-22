@@ -51,7 +51,7 @@ descriptions say what they should cover so we can decide what to write next.
 - [WPT quickstart](wpt-quickstart.md) — clone to a fixed test in about ten minutes; the
   fastest route to a first contribution.
 - [Web-platform-tests](wpt.md) — the two WPT harnesses: `testharness.js` suites driven through
-  the test-only `gosub_js_rquickjs_dom` bindings, and reftests rendered and pixel-compared
+  the `gosub_js_dom` bindings on V8, and reftests rendered and pixel-compared
   through `gosub-screenshot`. Which parts of the corpus each can run, where the numbers stand,
   and what CI does with them.
 - [Fonts](fonts.md) — the two font backend families: *font systems* (measure text for
