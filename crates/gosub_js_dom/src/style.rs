@@ -433,6 +433,19 @@ fn lookup(declarations: &[Declaration], name: &str) -> Option<Declaration> {
         if let Some(declaration) = find(&expand(declarations), name) {
             return Some(declaration.clone());
         }
+        // a shorthand that waits for a var() is not expanded: its longhands have no value yet,
+        // but its priority
+        if let Some(shorthand) = declarations
+            .iter()
+            .rev()
+            .find(|d| d.name != name && covered(&d.name).iter().any(|l| l == name))
+        {
+            return Some(Declaration {
+                name: name.to_owned(),
+                value: String::new(),
+                important: shorthand.important,
+            });
+        }
     }
     find(declarations, name).cloned()
 }

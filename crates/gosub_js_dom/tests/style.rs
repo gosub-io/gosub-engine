@@ -494,3 +494,24 @@ fn a_shorthand_gives_way_to_its_longhands_with_its_priority() {
         ],
     );
 }
+
+/// A shorthand with a `var()` in it has no longhand values until the variable is substituted, so
+/// it stays as written when a longhand under it changes: split, it would store the initial
+/// values of the longhands instead.
+#[test]
+fn a_shorthand_with_a_var_reference_is_not_split() {
+    check(
+        "<body><p id=p>x</p></body>",
+        &[
+            "const p = document.getElementById('p'); p.style.flex = 'var(--f)'; p.style.flexGrow === ''",
+            "p.style.flexGrow = '2'; p.getAttribute('style') === 'flex: var(--f); flex-grow: 2;'",
+            "p.style.flexGrow === '2' && p.style.flexShrink === ''",
+            "p.style.removeProperty('flex-grow') === '2' && p.getAttribute('style') === 'flex: var(--f);'",
+            "p.style = 'margin: 1px var(--m)'; p.style.marginTop = '3px'; \
+             p.getAttribute('style') === 'margin: 1px var(--m); margin-top: 3px;'",
+            "p.style = ''; p.style.setProperty('border', 'var(--b)', 'important'); p.style.borderTopColor = 'blue'; \
+             p.getAttribute('style') === 'border: var(--b) !important; border-top-color: blue;'",
+            "p.style.getPropertyPriority('border-left-color') === 'important' && p.style.borderLeftColor === ''",
+        ],
+    );
+}
