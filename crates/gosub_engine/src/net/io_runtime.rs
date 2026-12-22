@@ -5,7 +5,7 @@ use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
 #[cfg(feature = "process-isolation")]
 use crate::net::dns_config::for_net_process;
-use crate::net::dns_config::{asker, dns_config_from, DnsReload, OneQueued};
+use crate::net::dns_config::{asker, engine_dns_config, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -203,7 +203,7 @@ impl IoRouter {
 
     /// A router that reads the system's resolver files from `files`.
     pub(crate) fn with_system_files(engine_ctx: Arc<EngineContext>, files: gosub_dns::SystemFiles) -> Self {
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::build_asking(&config, Some(asker(&engine_ctx)));
         Self::build(engine_ctx, chains, config, files)
     }
@@ -212,7 +212,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_system(engine_ctx: Arc<EngineContext>, system: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::build_asking_with(&config, Some(asker(&engine_ctx)), system);
         Self::build(engine_ctx, chains, config, files)
     }
@@ -221,7 +221,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_resolver(engine_ctx: Arc<EngineContext>, dns: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         let chains = gosub_dns::Chains {
             cached: Arc::clone(&dns),
             uncached: dns,
@@ -233,7 +233,7 @@ impl IoRouter {
     #[cfg(test)]
     pub(crate) fn with_upstream(engine_ctx: Arc<EngineContext>, upstream: Arc<dyn gosub_dns::Resolver>) -> Self {
         let files = gosub_dns::SystemFiles::default();
-        let config = dns_config_from(&engine_ctx, &files);
+        let config = engine_dns_config(&engine_ctx, &files);
         Self::build(engine_ctx, gosub_dns::build_over(&config, upstream), config, files)
     }
 
@@ -341,7 +341,7 @@ impl IoRouter {
         );
         // Off the runtime: the files run to megabytes, and the requests in flight go on.
         let built = tokio::task::spawn_blocking(move || {
-            let config = dns_config_from(&ctx, &files);
+            let config = engine_dns_config(&ctx, &files);
             (config != current).then(|| {
                 let resolver = gosub_dns::build_asking(&config, Some(asker(&ctx)));
                 (config, resolver)
@@ -1478,7 +1478,7 @@ fn spawn_io_thread_with(
 mod tests {
     use super::*;
     use crate::engine::events::{EngineEvent, TabCommand};
-    use crate::net::dns_config::{dns_config_with, proxy_in_use};
+    use crate::net::dns_config::{engine_dns_config_with, proxy_in_use};
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
@@ -2500,7 +2500,7 @@ mod tests {
             ctx.dns_fallback.set_enabled(true);
             let mut events = ctx.event_tx.subscribe();
             let var = |name: &str| (proxy && name == "HTTPS_PROXY").then(|| "http://proxy.test:3128".to_string());
-            let config = dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
+            let config = engine_dns_config_with(&ctx, &gosub_dns::SystemFiles::default(), var);
             let system = crate::net::fake_dns::FakeDns::loopback(gosub_dns::Source::System);
             let chains = gosub_dns::build_asking_with(&config, Some(asker(&ctx)), system);
             let failed = gosub_dns::lookup(&*chains.cached, "page.test", gosub_dns::Purpose::Page).await;

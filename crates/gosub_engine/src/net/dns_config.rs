@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 /// The `dns.*` settings, with what the engine adds: whether a proxy is in use, and whether the
 /// embedder answers the fallback question.
-pub(crate) fn dns_config_from(engine_ctx: &EngineContext, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
-    dns_config_with(engine_ctx, files, |name| std::env::var(name).ok())
+pub(crate) fn engine_dns_config(engine_ctx: &EngineContext, files: &gosub_dns::SystemFiles) -> gosub_dns::DnsConfig {
+    engine_dns_config_with(engine_ctx, files, |name| std::env::var(name).ok())
 }
 
-/// [`dns_config_from`] with `var` in place of the environment.
-pub(crate) fn dns_config_with(
+/// [`engine_dns_config`] with `var` in place of the environment.
+pub(crate) fn engine_dns_config_with(
     engine_ctx: &EngineContext,
     files: &gosub_dns::SystemFiles,
     var: impl Fn(&str) -> Option<String>,
