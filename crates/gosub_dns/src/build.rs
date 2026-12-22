@@ -2,7 +2,10 @@
 
 use crate::cache::Cache;
 use crate::config::{DnsConfig, Mode, SettingError};
-use crate::{AskFallback, Hickory, Name, Overrides, Purpose, ResolveError, Resolver, Resolving, Secure, System};
+use crate::hickory::Hickory;
+use crate::overrides::Overrides;
+use crate::secure::Secure;
+use crate::{AskFallback, Name, Purpose, ResolveError, Resolver, Resolving, System};
 use std::sync::Arc;
 
 /// The two resolvers [`build`] gives, over one upstream: they share its connections and its

@@ -43,7 +43,7 @@ const PROBE_EVERY: Duration = Duration::from_secs(30);
 type Attempt = Shared<BoxFuture<'static, Result<Answer, Failure>>>;
 
 /// Asks one DoH or DoT server, and falls back while it cannot be reached.
-pub struct Secure {
+pub(crate) struct Secure {
     inner: Arc<Inner>,
 }
 

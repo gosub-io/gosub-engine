@@ -15,7 +15,7 @@ const MAX_ENTRIES: usize = 100_000;
 
 /// What a table entry resolves to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Target {
+pub(crate) enum Target {
     /// Fixed addresses, in the order they were written.
     Addrs(Vec<IpAddr>),
     /// Lookups fail with [`ResolveError::Blocked`].
@@ -33,7 +33,7 @@ pub struct OverrideTable {
 impl OverrideTable {
     /// Parses `dns.local.table`: comma-separated `name=address` entries. Bad entries, and
     /// entries after the first [`MAX_ENTRIES`], are skipped and reported as warnings.
-    pub fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
+    pub(crate) fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
         let mut warnings = Vec::new();
         let mut warn = |entry: &str, problem: &str| {
             warnings.push(SettingError {
@@ -203,14 +203,14 @@ fn parse_addr(addr: &str) -> Result<IpAddr, &'static str> {
 }
 
 /// Answers from the override table and passes other names to `next`.
-pub struct Overrides {
+pub(crate) struct Overrides {
     table: OverrideTable,
     longest: usize,
     next: Arc<dyn Resolver>,
 }
 
 impl Overrides {
-    pub fn new(table: OverrideTable, next: Arc<dyn Resolver>) -> Overrides {
+    pub(crate) fn new(table: OverrideTable, next: Arc<dyn Resolver>) -> Overrides {
         let longest = table.longest_wildcard();
         Overrides { table, longest, next }
     }

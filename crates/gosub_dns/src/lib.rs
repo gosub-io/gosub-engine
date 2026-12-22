@@ -23,10 +23,9 @@ mod system;
 
 pub use build::{build, build_asking, build_asking_with, build_over, Chains};
 pub use config::{DnsConfig, Mode, SettingError, SystemFiles};
-pub use hickory::Hickory;
 pub use host::{parse_ip_literal, Host, Name};
-pub use overrides::{OverrideTable, Overrides};
-pub use secure::{AskFallback, FallbackAnswer, FallbackQuestion, FallbackReason, FallbackReply, Secure};
+pub use overrides::OverrideTable;
+pub use secure::{AskFallback, FallbackAnswer, FallbackQuestion, FallbackReason, FallbackReply};
 pub use swappable::Swappable;
 pub use system::System;
 

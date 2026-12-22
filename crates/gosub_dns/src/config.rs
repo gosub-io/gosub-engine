@@ -69,11 +69,11 @@ pub enum Mode {
     /// The operating system's resolver ([`System`](crate::System)).
     #[default]
     System,
-    /// The user's nameservers, or those of `/etc/resolv.conf`, asked directly ([`Hickory`](crate::Hickory)).
+    /// The user's nameservers, or those of `/etc/resolv.conf`, asked directly (`Hickory`).
     Nameservers,
-    /// One server, over HTTPS ([`Secure`](crate::Secure)).
+    /// One server, over HTTPS (`Secure`).
     Doh,
-    /// One server, over TLS ([`Secure`](crate::Secure)).
+    /// One server, over TLS (`Secure`).
     Dot,
 }
 

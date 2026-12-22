@@ -115,7 +115,7 @@ fn pad(request: &mut DnsRequest) {
 /// Asks the nameservers itself, over UDP with TCP when an answer is truncated. hickory's
 /// resolver is not used: it keeps a cache, and reads the hosts file from disk. Caching is a
 /// layer of its own, and the hosts file comes from the broker.
-pub struct Hickory {
+pub(crate) struct Hickory {
     client: Client,
     hosts: Option<Arc<Hosts>>,
     /// Query tasks that ran to the end.
