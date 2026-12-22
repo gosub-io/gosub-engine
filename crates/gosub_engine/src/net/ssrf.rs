@@ -387,23 +387,10 @@ mod tests {
         }
     }
 
+    /// A link-local literal with a zone id is classified by its address. The spellings
+    /// `parse_ip_literal` reads are tested in gosub_dns.
     #[test]
-    fn alternate_ipv4_encodings_parse_to_loopback() {
-        let loopback = ip("127.0.0.1");
-        for h in [
-            "2130706433",
-            "0x7f000001",
-            "017700000001",
-            "127.1",
-            "[::ffff:127.0.0.1]",
-        ] {
-            let parsed = parse_ip_literal(h).map(|ip| match ip {
-                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-                v4 => v4,
-            });
-            assert_eq!(parsed, Some(loopback), "{h}");
-        }
-        assert_eq!(parse_ip_literal("example.com"), None);
+    fn a_scoped_link_local_literal_is_local() {
         assert_eq!(
             parse_ip_literal("[fe80::1%25eth0]")
                 .and_then(classify_ip)
