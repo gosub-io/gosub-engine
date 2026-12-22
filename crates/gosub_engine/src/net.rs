@@ -63,6 +63,7 @@ mod data_url;
 mod decision;
 pub mod detail;
 pub(crate) mod dns_chains;
+pub(crate) mod dns_config;
 pub mod dns_fallback;
 pub(crate) mod dns_watch;
 pub(crate) mod emitter;
