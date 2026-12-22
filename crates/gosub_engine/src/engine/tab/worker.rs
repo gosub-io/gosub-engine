@@ -468,7 +468,7 @@ pub struct TabWorker<C: RenderConfiguration> {
 /// A fragment navigation waiting for the answers to what was posted to the document thread
 /// before it, as `navigate_request` was asked for it.
 struct WaitingNavigation {
-    /// The posts whose answers come first.
+    /// The last command to the document half whose answer comes first (`page_seq`).
     after: u64,
     url: Url,
     method: Method,
@@ -3291,7 +3291,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 && self.context.page_replies_due()
             {
                 self.waiting_navigations.push_back(WaitingNavigation {
-                    after: self.context.page_posts(),
+                    after: self.context.page_seq(),
                     url,
                     method,
                     body,
