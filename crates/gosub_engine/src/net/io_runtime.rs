@@ -5,7 +5,7 @@ use crate::engine::EngineContext;
 use crate::net::dns_chains::DnsChains;
 #[cfg(feature = "process-isolation")]
 use crate::net::dns_config::for_net_process;
-use crate::net::dns_config::{asker, dns_config_from, sooner, OneQueued, DNS_SETTLE, DNS_WATCH_RETRY};
+use crate::net::dns_config::{asker, dns_config_from, DnsReload, OneQueued};
 use crate::net::fetcher::{fetcher_config_from, reach_config, EngineNetContext, Fetcher};
 #[cfg(feature = "process-isolation")]
 use crate::net::protocols::identities::ClientIdentity;
@@ -1050,6 +1050,12 @@ pub(crate) async fn submit_to_io(
     Ok((handle, reply_rx))
 }
 
+/// Reads the DNS configuration again, and watches the files the new one was read from.
+async fn reload_dns(router: &IoRouter, reload: &mut DnsReload) {
+    router.reconfigure_dns().await;
+    reload.rewatch(&router.dns_watched());
+}
+
 /// Spawns the IO thread and runs a single fetcher on top. The fetcher config is read from
 /// the settings store per zone, when it first fetches.
 pub(crate) fn spawn_io_thread(engine_ctx: Arc<EngineContext>) -> IoHandle {
@@ -1092,23 +1098,12 @@ fn spawn_io_thread_with(
     let join_handle = spawn_named("I/O Thread", async move {
         let router = router(engine_ctx);
 
-        let files_changed = move || {
+        let mut reload = DnsReload::new(move || {
             if let Some(tx) = dns_tx.upgrade() {
                 let _ = tx.send(IoCommand::DnsFilesChanged);
             }
-        };
-        let mut watch = crate::net::dns_watch::DnsWatch::default();
-        let mut dns_due: Option<tokio::time::Instant> = None;
-        // The files were read before the watch was set: read them again once it is, so a
-        // change in between is not missed. Also when a symlinked file points elsewhere now.
-        // A watch that could not be set is tried again later, with the files read again.
-        let rewatch = |watch: &mut crate::net::dns_watch::DnsWatch, due: &mut Option<tokio::time::Instant>| {
-            if watch.update(&router.dns_watched(), files_changed.clone()) {
-                let wait = if watch.failed() { DNS_WATCH_RETRY } else { DNS_SETTLE };
-                sooner(due, tokio::time::Instant::now() + wait);
-            }
-        };
-        rewatch(&mut watch, &mut dns_due);
+        });
+        reload.rewatch(&router.dns_watched());
 
         loop {
             tokio::select! {
@@ -1117,10 +1112,9 @@ fn spawn_io_thread_with(
                     log::trace!("I/O thread received global shutdown signal");
                     break;
                 }
-                _ = tokio::time::sleep_until(dns_due.unwrap_or_else(tokio::time::Instant::now)), if dns_due.is_some() => {
-                    dns_due = None;
-                    router.reconfigure_dns().await;
-                    rewatch(&mut watch, &mut dns_due);
+                _ = tokio::time::sleep_until(reload.due().unwrap_or_else(tokio::time::Instant::now)), if reload.due().is_some() => {
+                    reload.taken();
+                    reload_dns(&router, &mut reload).await;
                 }
                 maybe_req = rx_submit.recv() => {
                     match maybe_req {
@@ -1451,18 +1445,15 @@ fn spawn_io_thread_with(
                         }
                         Some(IoCommand::DnsSettingsChanged) => {
                             settings_pending.taken();
-                            router.reconfigure_dns().await;
-                            rewatch(&mut watch, &mut dns_due);
+                            reload_dns(&router, &mut reload).await;
                         }
-                        Some(IoCommand::DnsFilesChanged) => {
-                            sooner(&mut dns_due, tokio::time::Instant::now() + DNS_SETTLE);
-                        }
+                        Some(IoCommand::DnsFilesChanged) => reload.files_changed(),
                         Some(IoCommand::ClearDnsCache { reply_tx }) => {
                             router.clear_dns_cache().await;
                             let _ = reply_tx.send(());
                         }
                         Some(IoCommand::DnsPromptChanged { reply_tx }) => {
-                            router.reconfigure_dns().await;
+                            reload_dns(&router, &mut reload).await;
                             let _ = reply_tx.send(());
                         }
                         None => break,
