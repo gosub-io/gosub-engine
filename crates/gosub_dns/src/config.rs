@@ -143,6 +143,15 @@ pub struct SettingError {
     pub problem: String,
 }
 
+impl SettingError {
+    pub(crate) fn new(setting: &str, problem: String) -> SettingError {
+        SettingError {
+            setting: setting.to_string(),
+            problem,
+        }
+    }
+}
+
 impl std::fmt::Display for SettingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.setting, self.problem)
@@ -191,10 +200,10 @@ impl DnsConfig {
             "doh" => Some(Mode::Doh),
             "dot" => Some(Mode::Dot),
             other => {
-                config.errors.push(SettingError {
-                    setting: "dns.mode".to_string(),
-                    problem: format!("'{other}' is not a mode this engine has"),
-                });
+                config.errors.push(SettingError::new(
+                    "dns.mode",
+                    format!("'{other}' is not a mode this engine has"),
+                ));
                 None
             }
         };
@@ -223,10 +232,10 @@ impl DnsConfig {
             match value.parse::<u64>() {
                 Ok(number) if number <= max => Some(number),
                 _ => {
-                    self.warnings.push(SettingError {
-                        setting: setting.to_string(),
-                        problem: format!("'{value}' is not a number from 0 to {max}, so {instead}"),
-                    });
+                    self.warnings.push(SettingError::new(
+                        setting,
+                        format!("'{value}' is not a number from 0 to {max}, so {instead}"),
+                    ));
                     None
                 }
             }
@@ -252,12 +261,7 @@ impl DnsConfig {
         if self.mode == Mode::Nameservers {
             remote.nameservers = self.read_nameservers(get, files, read);
         }
-        let mut error = |setting: &str, problem: String| {
-            self.errors.push(SettingError {
-                setting: setting.to_string(),
-                problem,
-            })
-        };
+        let mut error = |setting: &str, problem: String| self.errors.push(SettingError::new(setting, problem));
         match self.mode {
             Mode::Doh => remote.server = read_server(get, true, &mut error),
             Mode::Dot => remote.server = read_server(get, false, &mut error),
@@ -298,12 +302,7 @@ impl DnsConfig {
         let resolv_conf = files.resolv_conf.display().to_string();
         let mut nameservers = Vec::new();
         let mut skipped = Vec::new();
-        let mut error = |setting: &str, problem: String| {
-            self.errors.push(SettingError {
-                setting: setting.to_string(),
-                problem,
-            })
-        };
+        let mut error = |setting: &str, problem: String| self.errors.push(SettingError::new(setting, problem));
         let list = get("dns.remote.nameservers");
         let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
         for entry in &entries {
@@ -351,10 +350,10 @@ impl DnsConfig {
             }
         }
         for entry in skipped {
-            self.warnings.push(SettingError {
-                setting: "dns.remote.nameservers".to_string(),
-                problem: format!("{resolv_conf} names {entry}, a scoped address that cannot be used, so it is skipped"),
-            });
+            self.warnings.push(SettingError::new(
+                "dns.remote.nameservers",
+                format!("{resolv_conf} names {entry}, a scoped address that cannot be used, so it is skipped"),
+            ));
         }
         nameservers
     }
@@ -376,18 +375,18 @@ impl DnsConfig {
                         .rposition(|&b| b == b'\n')
                         .map_or(0, |i| i + 1);
                     contents.truncate(end);
-                    self.warnings.push(SettingError {
-                        setting: "dns.remote.use_hosts_file".to_string(),
-                        problem: format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
-                    });
+                    self.warnings.push(SettingError::new(
+                        "dns.remote.use_hosts_file",
+                        format!("{hosts} is over 8 MiB; only its first {end} bytes are used"),
+                    ));
                 }
                 Some(contents)
             }
             Err(e) => {
-                self.warnings.push(SettingError {
-                    setting: "dns.remote.use_hosts_file".to_string(),
-                    problem: format!("{hosts} could not be read, so it is not used: {e}"),
-                });
+                self.warnings.push(SettingError::new(
+                    "dns.remote.use_hosts_file",
+                    format!("{hosts} could not be read, so it is not used: {e}"),
+                ));
                 None
             }
         }

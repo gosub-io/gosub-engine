@@ -36,10 +36,7 @@ impl OverrideTable {
     pub(crate) fn parse(text: &str) -> (OverrideTable, Vec<SettingError>) {
         let mut warnings = Vec::new();
         let mut warn = |entry: &str, problem: &str| {
-            warnings.push(SettingError {
-                setting: SETTING.to_string(),
-                problem: format!("'{entry}' is left out: {problem}"),
-            });
+            warnings.push(SettingError::new(SETTING, format!("'{entry}' is left out: {problem}")));
         };
         // Per name: blocked or not, and its addresses, in input order. `index` finds a name's
         // slot without scanning the list.
@@ -87,10 +84,10 @@ impl OverrideTable {
         }
         let skipped = entries.count();
         if skipped > 0 {
-            warnings.push(SettingError {
-                setting: SETTING.to_string(),
-                problem: format!("only the first {MAX_ENTRIES} entries are used; {skipped} more are left out"),
-            });
+            warnings.push(SettingError::new(
+                SETTING,
+                format!("only the first {MAX_ENTRIES} entries are used; {skipped} more are left out"),
+            ));
         }
 
         let mut table = OverrideTable::default();
@@ -100,10 +97,10 @@ impl OverrideTable {
                 (false, false) => Target::Addrs(addrs),
                 _ => {
                     let shown = if wildcard { format!("*.{name}") } else { name.clone() };
-                    warnings.push(SettingError {
-                        setting: SETTING.to_string(),
-                        problem: format!("'{shown}' is left out: it is both blocked and given an address"),
-                    });
+                    warnings.push(SettingError::new(
+                        SETTING,
+                        format!("'{shown}' is left out: it is both blocked and given an address"),
+                    ));
                     continue;
                 }
             };

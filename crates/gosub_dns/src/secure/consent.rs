@@ -79,11 +79,14 @@ impl Consent {
         self.asking.is_some() || !self.every_name.is_empty() || !self.denied.is_empty() || !self.names.is_empty()
     }
 
+    /// Whether the user allowed the fallback for `host` for `reason`.
+    pub(super) fn allows(&self, host: &str, reason: FallbackReason) -> bool {
+        self.every_name.contains(&reason) || self.names.contains(&(host.to_string(), reason))
+    }
+
     /// Whether the user answered about `host` for `reason` already.
     pub(super) fn answered(&self, host: &str, reason: FallbackReason) -> bool {
-        self.every_name.contains(&reason)
-            || self.denied.contains(&reason)
-            || self.names.contains(&(host.to_string(), reason))
+        self.allows(host, reason) || self.denied.contains(&reason)
     }
 
     /// Records that the question about `host` goes out; put it with [`Question::put`] once the

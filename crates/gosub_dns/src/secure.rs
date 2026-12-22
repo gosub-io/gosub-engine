@@ -16,7 +16,7 @@ mod tests;
 mod verifier;
 
 use crate::config::{Fallback, Remote, Server};
-use crate::hickory::{ask, client, from_hosts, hosts, query_name, Client, Failure, OnReply};
+use crate::hickory::{ask, client, from_hosts, hosts, query_name, spawned, Client, Failure, OnReply};
 use crate::{lookup, Answer, Name, Purpose, ResolveError, Resolver, Resolving, Source, System};
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::FutureExt;
@@ -211,14 +211,8 @@ impl Resolver for Secure {
     fn resolve(&self, name: &Name, purpose: Purpose) -> Resolving {
         let inner = Arc::clone(&self.inner);
         let name = name.clone();
-        Box::pin(async move {
-            // A task of its own: a caller that gives up (sonar's connect timeout) does not
-            // cancel the query, and an outage it runs into is still recorded.
-            let lookup = tokio::spawn(async move { inner.resolve(&name, purpose).await });
-            lookup
-                .await
-                .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
-        })
+        // An outage the lookup runs into is recorded also when its caller gives up.
+        spawned(async move { inner.resolve(&name, purpose).await })
     }
 
     fn flush(&self) {}
@@ -340,15 +334,10 @@ impl Inner {
             // it fail on the certificate instead of falling back.
             heard(&self.answered, &self.outage, &self.server.name);
             let reason = self.verifier.last.lock().clone();
-            return Err(Failure {
-                error: ResolveError::Upstream(format!(
-                    "the certificate of {} was rejected: {reason}",
-                    self.server.name
-                )),
-                outage: false,
-                answered: false,
-                rejected: true,
-            });
+            return Err(Failure::rejected(ResolveError::Upstream(format!(
+                "the certificate of {} was rejected: {reason}",
+                self.server.name
+            ))));
         }
         if !failure.outage {
             return Err(failure);
@@ -368,12 +357,7 @@ impl Inner {
             return Ok(client);
         }
         // Offline at start: an outage that ends once the name resolves.
-        let failed = |error: ResolveError| Failure {
-            error,
-            outage: true,
-            answered: false,
-            rejected: false,
-        };
+        let failed = Failure::outage;
         // The lookup this one waited for failed: that is the answer for this one too.
         if let Some((at, error)) = building.as_ref() {
             if *at >= waited {
@@ -516,7 +500,7 @@ impl Inner {
             }
             let host = name.as_str().to_string();
             // A name allowed on its own stays allowed after a no to the next one.
-            if consent.every_name.contains(&reason) || consent.names.contains(&(host.clone(), reason)) {
+            if consent.allows(&host, reason) {
                 None
             } else if consent.denied.contains(&reason) {
                 return Err(error);
@@ -539,7 +523,7 @@ impl Inner {
             if consent.denied.contains(&reason) && !consent.names.contains(&(host.clone(), reason)) {
                 return Err(error);
             }
-            if !consent.every_name.contains(&reason) && !consent.names.contains(&(host, reason)) {
+            if !consent.allows(&host, reason) {
                 return Err(ResolveError::FallbackPending);
             }
         }

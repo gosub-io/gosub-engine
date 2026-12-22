@@ -192,30 +192,35 @@ impl Resolver for Hickory {
         let name = name.as_str().to_string();
         #[cfg(test)]
         let finished = Arc::clone(&self.finished);
-        Box::pin(async move {
-            // A task of its own: a caller that gives up (sonar's connect timeout) does not
-            // cancel the query.
-            let query = tokio::spawn(async move {
-                let answer = match query_name(&name) {
-                    Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
-                        Some(answer) => Ok(answer),
-                        None => ask(&client, query_name, Source::Nameserver, None)
-                            .await
-                            .map_err(|failure| failure.error),
-                    },
-                    Err(e) => Err(e),
-                };
-                #[cfg(test)]
-                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                answer
-            });
-            query
-                .await
-                .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
+        spawned(async move {
+            let answer = match query_name(&name) {
+                Ok(query_name) => match from_hosts(hosts.as_deref(), &query_name) {
+                    Some(answer) => Ok(answer),
+                    None => ask(&client, query_name, Source::Nameserver, None)
+                        .await
+                        .map_err(|failure| failure.error),
+                },
+                Err(e) => Err(e),
+            };
+            #[cfg(test)]
+            finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
         })
     }
 
     fn flush(&self) {}
+}
+
+/// Runs `lookup` as a task of its own: a caller that gives up (sonar's connect timeout) does
+/// not cancel it.
+pub(crate) fn spawned(
+    lookup: impl std::future::Future<Output = Result<Answer, ResolveError>> + Send + 'static,
+) -> Resolving {
+    Box::pin(async move {
+        tokio::spawn(lookup)
+            .await
+            .unwrap_or_else(|e| Err(ResolveError::Upstream(format!("the lookup stopped: {e}"))))
+    })
 }
 
 /// A lookup that got no addresses, and what that says about the server.
@@ -239,6 +244,24 @@ impl Failure {
             outage: false,
             answered: true,
             rejected: false,
+        }
+    }
+
+    pub(crate) fn outage(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: true,
+            answered: false,
+            rejected: false,
+        }
+    }
+
+    pub(crate) fn rejected(error: ResolveError) -> Failure {
+        Failure {
+            error,
+            outage: false,
+            answered: false,
+            rejected: true,
         }
     }
 }
@@ -361,14 +384,7 @@ async fn addresses(
         let next = match bound {
             Some(bound) => match tokio::time::timeout(bound, lookup.next()).await {
                 Ok(next) => next,
-                Err(_) => {
-                    return Err(Failure {
-                        error: ResolveError::Timeout,
-                        outage: true,
-                        answered: false,
-                        rejected: false,
-                    })
-                }
+                Err(_) => return Err(Failure::outage(ResolveError::Timeout)),
             },
             None => lookup.next().await,
         };
