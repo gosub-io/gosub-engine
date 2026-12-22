@@ -50,8 +50,10 @@ fn supports<'s, R: Runtime>(s: &mut R::Scope<'s>, args: &Args<'s, R>) -> JsResul
 /// regard to ASCII case, a custom property's case as written. A value that is not exactly one
 /// declaration's (`1px; color: red`, `1px !important`) is not one.
 fn supports_property(property: &str, value: &str) -> bool {
+    // any name after `--` is a custom property's (`--a:b` too), so the value is parsed under
+    // one that reads back as written
     if property.starts_with("--") {
-        return value.trim().is_empty() || crate::style::parse_value(property, value).is_some();
+        return value.trim().is_empty() || crate::style::parse_value("--x", value).is_some();
     }
     let property = crate::style::property_name(property);
     crate::style::parse_value(&property, value).is_some() && supports_declaration(&property, value)

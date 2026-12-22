@@ -558,3 +558,15 @@ fn css_supports_takes_an_empty_custom_property_in_a_condition() {
         ],
     );
 }
+
+/// A custom property's name is anything after `--` (css-conditional-3 7.1), not text to parse.
+#[test]
+fn css_supports_takes_any_custom_property_name() {
+    check(
+        "<body></body>",
+        &[
+            "CSS.supports('--a:b', 'red') && CSS.supports('--a', 'red') && CSS.supports('--a}', 'red')",
+            "!CSS.supports('--a:b', 'red;') && !CSS.supports('--a:b', 'red}')",
+        ],
+    );
+}
