@@ -2170,8 +2170,8 @@ mod tests {
         let Some((port, _)) = first_and_second() else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!("gosub-dns-hosts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2195,7 +2195,6 @@ mod tests {
 
         std::fs::write(&files.hosts, "::1 a.test\n").unwrap();
         let got = get_until(&io, zone, &url, |got| got.as_deref() == Ok("second")).await;
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.as_deref(), Ok("second"));
         io.shutdown().await;
     }
@@ -2205,8 +2204,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn reading_the_dns_files_again_leaves_the_runtime_running() {
-        let dir = std::env::temp_dir().join(format!("gosub-dns-slow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2250,7 +2249,6 @@ mod tests {
         });
         assert!(router.reconfigure_dns().await, "the new hosts file was not taken");
         let seen = writer.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(seen > 0, "nothing else ran while the files were read");
     }
 
@@ -2259,8 +2257,8 @@ mod tests {
     /// give none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replaced_resolv_conf_reconfigures_only_when_it_says_something_else() {
-        let dir = std::env::temp_dir().join(format!("gosub-dns-resolv-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let files = gosub_dns::SystemFiles {
             resolv_conf: dir.join("resolv.conf"),
             hosts: dir.join("hosts"),
@@ -2290,7 +2288,6 @@ mod tests {
             router.reconfigure_dns().await,
             "another nameserver gave no new configuration"
         );
-        let _ = std::fs::remove_dir_all(&dir);
         router.shutdown_all().await;
     }
 
