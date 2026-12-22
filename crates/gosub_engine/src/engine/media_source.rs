@@ -9,7 +9,7 @@
 use crate::engine::types::{IoChannel, RequestId};
 use crate::net::req_ref_tracker::{RequestReference, REF_REGISTRY};
 use crate::net::submit_to_io;
-use crate::net::types::{FetchRequest, FetchResult, Initiator, Priority, ResourceKind, SubresourceOf};
+use crate::net::types::{FetchRequest, Initiator, Priority, ResourceKind, SubresourceOf};
 use crate::tab::TabId;
 use crate::zone::ZoneId;
 use gosub_render_pipeline::common::media::{Acquired, MediaInitiator, MediaSource};
@@ -156,14 +156,10 @@ impl EngineMediaSource {
                 }
             };
             crate::telemetry::net_load(&url, Some(tab_id), started, result.as_ref());
-            let delivered = match result {
-                Some(FetchResult::Buffered { meta, body }) if meta.status == 200 && !body.is_empty() => {
-                    Some((meta.content_type.clone(), body.to_vec()))
+            match result.and_then(super::resource_pipeline::html::usable) {
+                Some(fetched) => {
+                    gosub_shared::subresource::complete(scope, &key, fetched.content_type, fetched.bytes);
                 }
-                _ => None,
-            };
-            match delivered {
-                Some((content_type, bytes)) => gosub_shared::subresource::complete(scope, &key, content_type, bytes),
                 // Always answered, one way or the other: a consumer waiting on this URL is
                 // otherwise left waiting for bytes that are never coming.
                 None => gosub_shared::subresource::abandon(scope, &key),

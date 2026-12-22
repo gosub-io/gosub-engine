@@ -5,10 +5,11 @@ use crate::parser::Html5Parser;
 use gosub_interface::config::HasDocument;
 use gosub_interface::css3::{CssOrigin, CssSystem};
 use gosub_interface::document::{Document, PendingStylesheet};
-use gosub_interface::node::NodeType;
+use gosub_interface::node::{NodeType, QuirksMode};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::config::{Context, ParserConfig};
 use gosub_shared::node::NodeId;
+use gosub_shared::stylesheet::{decode_stylesheet, is_css_content_type};
 use gosub_shared::timing::{self, Timer};
 use log::warn;
 use url::Url;
@@ -26,6 +27,53 @@ fn import_scheme_allowed(base: Option<&Url>, resolved: &Url) -> bool {
     !base_is_remote || matches!(resolved.scheme(), "http" | "https")
 }
 
+/// A stylesheet as it was fetched.
+#[derive(Debug, Clone)]
+pub struct FetchedStylesheet {
+    /// Where it came from in the end, after any redirect. Its relative URLs resolve against this.
+    pub url: String,
+    /// The `Content-Type` of the response, when it had one.
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl FetchedStylesheet {
+    /// The text of this sheet when `document` refers to it, or `None` when it does not apply
+    /// there for what its `Content-Type` says it is.
+    pub fn text_for<C: HasDocument>(&self, document: &C::Document) -> Option<String> {
+        if !self.applies_to::<C>(document) {
+            return None;
+        }
+        Some(decode_stylesheet(
+            &self.bytes,
+            self.content_type.as_deref(),
+            document.encoding(),
+        ))
+    }
+
+    /// HTML, "Link type stylesheet": what is not `text/css` is not a stylesheet, unless it
+    /// comes from the document's own origin and the document is in quirks mode. A response
+    /// that does not say what it is counts as `text/css`, the link type's default type.
+    fn applies_to<C: HasDocument>(&self, document: &C::Document) -> bool {
+        let Some(content_type) = self.content_type.as_deref().filter(|ct| !ct.trim().is_empty()) else {
+            log::debug!("Stylesheet from {} has no content type", self.url);
+            return true;
+        };
+        if is_css_content_type(content_type) {
+            return true;
+        }
+        let same_origin = || {
+            let sheet = Url::parse(&self.url).ok().map(|url| url.origin());
+            sheet.is_some() && sheet == document.url().map(|url| url.origin())
+        };
+        let applies = document.quirks_mode() == QuirksMode::Quirks && same_origin();
+        if !applies {
+            warn!("Not applying the stylesheet from {}: it is {content_type}", self.url);
+        }
+        applies
+    }
+}
+
 /// Somewhere the parser can get a linked stylesheet from, when it has to have one *now*.
 ///
 /// The parser does not fetch, but a classic script may not run until the sheets before it
@@ -34,12 +82,9 @@ fn import_scheme_allowed(base: Option<&Url>, resolved: &Url) -> bool {
 pub trait StylesheetSource: Send + Sync + std::fmt::Debug {
     /// Block until each URL has been fetched, and answer in the same order.
     ///
-    /// Each answer is the URL the sheet came from in the end, after any redirect, and its
-    /// bytes: the sheet's relative URLs resolve against the former.
-    ///
     /// `None` for a sheet that could not be had. A failure must come back as `None` rather
     /// than never returning: a page whose stylesheet 404s still has to finish parsing.
-    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<(String, Vec<u8>)>>;
+    fn fetch_blocking(&self, urls: &[String]) -> Vec<Option<FetchedStylesheet>>;
 }
 
 impl<C: HasDocument> Html5Parser<'_, C> {
@@ -117,14 +162,14 @@ impl<C: HasDocument> Html5Parser<'_, C> {
 
         let mut inserted = 0usize;
         for (PendingStylesheet { position, url, media }, body) in pending.into_iter().zip(bodies) {
-            let Some((url, bytes)) = body else {
+            let Some(sheet) = body else {
                 warn!("Could not load external stylesheet from {url}");
                 continue;
             };
-            let Ok(css) = String::from_utf8(bytes) else {
-                warn!("External stylesheet from {url} is not valid UTF-8");
+            let Some(css) = sheet.text_for::<C>(self.document) else {
                 continue;
             };
+            let url = sheet.url;
             let config = ParserConfig {
                 source: Some(url.clone()),
                 ignore_errors: true,
@@ -198,13 +243,10 @@ impl<C: HasDocument> Html5Parser<'_, C> {
             .set(self.blocked_on_css_us.get() + waited.duration());
 
         match body {
-            Some((fetched_from, bytes)) => match String::from_utf8(bytes) {
-                Ok(css) => Some((fetched_from, css)),
-                Err(err) => {
-                    warn!("Imported stylesheet from {url} is not valid UTF-8: {err}");
-                    None
-                }
-            },
+            Some(sheet) => {
+                let css = sheet.text_for::<C>(self.document)?;
+                Some((sheet.url, css))
+            }
             None => {
                 warn!("Could not load imported stylesheet from {url}");
                 None

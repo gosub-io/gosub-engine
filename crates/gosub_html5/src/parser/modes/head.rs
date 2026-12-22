@@ -70,6 +70,10 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 // so later declarations are ignored (WHATWG HTML 13.2.3.4).
                 if let Some(enc) = encoding {
                     self.tokenizer.stream.change_encoding(enc);
+                    // A fragment is not the source of the document it is parsed into.
+                    if !self.is_fragment_case {
+                        self.document.set_encoding(self.tokenizer.stream.encoding());
+                    }
                 }
             }
             Token::StartTag { name, .. } if name == "title" => {
