@@ -1646,6 +1646,17 @@ fn write_string(f: &mut std::fmt::Formatter<'_>, text: &str) -> std::fmt::Result
     f.write_char('"')
 }
 
+/// Write `num` as [`CssValue`]'s `Display` does: a whole number as it is, a fraction at f32
+/// width. `-0` is written `0`, as CSSOM serializes it.
+fn write_number(f: &mut std::fmt::Formatter<'_>, num: f64) -> std::fmt::Result {
+    // 2^53: past it an f64 no longer holds every whole number, so it is no more exact than f32
+    if num.fract() == 0.0 && num.abs() < 9_007_199_254_740_992.0 {
+        write!(f, "{}", num as i64)
+    } else {
+        write!(f, "{}", num as f32)
+    }
+}
+
 impl Display for CssValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1654,16 +1665,23 @@ impl Display for CssValue {
             // form is not a serialization any CSS consumer expects; it was a debug rendering.
             CssValue::Color(col) => write!(f, "{col}"),
             CssValue::Zero => write!(f, "0"),
-            // Values are carried at f64 so a sum does not accumulate error on the way, but they
-            // are *printed* at f32 width, which is the precision the value actually has by the
-            // time anything reads it. Printing at f64 width reports digits that are an artifact
-            // of binary fractions rather than of the value: `calc(0.1 + 0.2)` would serialize as
-            // `0.30000000000000004`.
-            CssValue::Number(num, _) => write!(f, "{}", *num as f32),
-            CssValue::Percentage(p) => write!(f, "{}%", *p as f32),
+            // Values are carried at f64 so a sum does not accumulate error on the way, but a
+            // fraction is *printed* at f32 width, which is the precision the value actually has
+            // by the time anything reads it. Printing at f64 width reports digits that are an
+            // artifact of binary fractions rather than of the value: `calc(0.1 + 0.2)` would
+            // serialize as `0.30000000000000004`. A whole number has no such digits and prints
+            // as it is: `z-index: 2147483647` is not `2147483600`.
+            CssValue::Number(num, _) => write_number(f, *num),
+            CssValue::Percentage(p) => {
+                write_number(f, *p)?;
+                f.write_char('%')
+            }
             CssValue::String(s) | CssValue::Delim(s) => write!(f, "{s}"),
             CssValue::QuotedString(s) => write_string(f, s),
-            CssValue::Unit(val, unit) => write!(f, "{}{unit}", *val as f32),
+            CssValue::Unit(val, unit) => {
+                write_number(f, *val)?;
+                f.write_str(unit)
+            }
             // A `url()` always serializes with its argument quoted, whatever the author wrote.
             // The unquoted `url(x)` form is a token the CSS syntax defines, not a string, and
             // writing it back out unquoted loses the distinction for anything containing a
@@ -2408,6 +2426,19 @@ mod test {
             CssValue::Color(RgbColor::new(1.0, 2.0, 3.0, 128.0).into()).to_string(),
             "rgba(1, 2, 3, 0.502)"
         );
+    }
+
+    #[test]
+    fn a_whole_number_serializes_as_it_is_and_a_fraction_at_f32_width() {
+        let number = |n: f64| CssValue::Number(n, NumberKind::Integer);
+        assert_eq!(number(2147483647.0).to_string(), "2147483647");
+        assert_eq!(number(16777217.0).to_string(), "16777217");
+        assert_eq!(number(-999999999.0).to_string(), "-999999999");
+        assert_eq!(number(-0.0).to_string(), "0");
+        assert_eq!(CssValue::Unit(16777217.0, "px".to_string()).to_string(), "16777217px");
+        assert_eq!(CssValue::Percentage(123456789.0).to_string(), "123456789%");
+        assert_eq!(CssValue::Unit(0.1 + 0.2, "px".to_string()).to_string(), "0.3px");
+        assert_eq!(CssValue::Percentage(33.333333).to_string(), "33.333332%");
     }
 
     #[test]
