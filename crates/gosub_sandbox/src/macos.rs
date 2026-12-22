@@ -18,6 +18,12 @@ extern "C" {
     fn sandbox_free_error(errorbuf: *mut c_char);
 }
 
+#[cfg(feature = "multi-process")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFBundleGetMainBundle() -> *const std::ffi::c_void;
+}
+
 // Profiles start from `(deny default)` and re-grant only what an
 // already-initialized component touches. A renderer reaches lockdown with
 // dyld done and its IPC socket/stderr open; empirically it needs nothing
@@ -37,7 +43,13 @@ const RENDERER_PROFILE: &str = "\
 \0";
 
 /// The net component is the one role that keeps the network. It is otherwise
-/// confined exactly like the renderer: no file opens, no exec, no Mach/sysctl.
+/// confined like the renderer: no file opens, no exec, no sysctl, and of Mach
+/// only trustd, which checks certificates for the platform verifier (HTTPS,
+/// DoH, DoT).
+///
+/// Inbound is UDP only, for a nameserver's answer: the resolver sends from a
+/// socket bound to a port of its own choosing, and Seatbelt counts that bind
+/// and the datagrams coming back as inbound. DNS over TCP needs nothing more.
 #[cfg(feature = "multi-process")]
 const NET_PROFILE: &str = "\
 (version 1)
@@ -46,6 +58,8 @@ const NET_PROFILE: &str = "\
 (allow process-info* (target self))
 (allow network-outbound)
 (allow system-socket)
+(allow network-inbound (local udp \"*:*\"))
+(allow mach-lookup (global-name \"com.apple.trustd.agent\"))
 \0";
 
 /// Cap a renderer: pixels only - no network, files, or exec.
@@ -66,6 +80,13 @@ pub fn lock_down_decoder() {
 #[cfg(feature = "multi-process")]
 pub fn lock_down_net() {
     deny_debugger_attach();
+    // The platform verifier's TLS policy needs the main bundle, which
+    // CoreFoundation finds by reading the executable's directory - a file
+    // access the profile does not allow. Made now, it is kept for the life of
+    // the process.
+    // SAFETY: takes nothing; the bundle belongs to CoreFoundation, which keeps
+    // it.
+    unsafe { CFBundleGetMainBundle() };
     enforce("net", NET_PROFILE);
 }
 

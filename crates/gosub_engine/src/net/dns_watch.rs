@@ -222,6 +222,12 @@ mod tests {
         rx.recv_timeout(within).is_ok()
     }
 
+    /// Lets the changes made before the watch was set go by: FSEvents reports the writes of
+    /// the last moment too, inotify only what comes after.
+    fn settle(rx: &mpsc::Receiver<()>) {
+        while heard(rx, Duration::from_millis(500)) {}
+    }
+
     /// A file replaced by a rename, as systemd-resolved and NetworkManager write resolv.conf,
     /// is seen, and so is one written in place.
     #[test]
@@ -248,6 +254,7 @@ mod tests {
         let file = dir.join("hosts");
         std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
         let (_watch, rx) = watch(std::slice::from_ref(&file));
+        settle(&rx);
 
         std::fs::read(&file).unwrap();
         assert!(!heard(&rx, Duration::from_millis(500)), "a read was taken for a change");
@@ -261,6 +268,7 @@ mod tests {
         let file = dir.join("hosts");
         std::fs::write(&file, "127.0.0.1 a.test\n").unwrap();
         let (_watch, rx) = watch(std::slice::from_ref(&file));
+        settle(&rx);
 
         std::fs::write(dir.join("hosts.allow"), "ALL: LOCAL\n").unwrap();
         assert!(
